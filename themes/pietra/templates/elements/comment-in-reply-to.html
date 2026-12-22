@@ -1,0 +1,11 @@
+{#- Whom a reply at depths 1 to 3 answers. Below 30rem these replies stack
+    as sibling cards and the line says it; above, the reply sits inside its
+    parent's card and pietra.css hides the line. The kernel's thread says it
+    from depth 4. -#}
+{%- if comment.depth >= 1 and comment.depth < 4 %}
+{%- if comment.in_reply_to %}
+            <p class="comment__in-reply-to comment__in-reply-to--near">{{ t(s="In reply to {name}", name=comment.in_reply_to) }}</p>
+{%- elif comment.in_reply_to_earlier_page %}
+            <p class="comment__in-reply-to comment__in-reply-to--near">{{ t(s="In reply to a comment on an earlier page") }}</p>
+{%- endif %}
+{%- endif %}

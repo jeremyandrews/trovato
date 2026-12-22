@@ -3866,11 +3866,20 @@ carry no comment count.
   start of each comment; the kernel ships none, and the include trims its
   whitespace, so stock and every other theme render byte for byte as
   before.
-- **Each theme's templates parsed once.** Every theme loads the stock
-  templates again under its own, and `build_tera` parsed each file twice:
-  once to name a file that does not parse (B138), once to load it. It now
-  loads first and parses file by file only when loading fails, with the
-  same errors. A fifth theme had made each `trovato theme set` in the
+- **Whom a shallower reply answers.** The thread's context now gives every
+  reply its parent's author (`in_reply_to`, or `in_reply_to_earlier_page`)
+  from depth 1, not only from depth 4, read from the comments already on
+  the page with no lookup. The kernel's template still prints it from
+  depth 4, and after it includes `elements/comment-in-reply-to.html` with
+  `ignore missing`, trimmed as the avatar hook is, for a theme that says it
+  sooner.
+- **One parse fewer for each theme's templates.** Every theme loads the
+  stock templates again under its own, and `build_tera` parsed each file
+  once to name a file that does not parse (B138) and again to load it (a
+  display template a third time, for its lint). It now loads first and
+  parses file by file only when loading fails, with the same errors;
+  building the shipped themes' engines took 1.2 s instead of 2.6 s in a
+  debug build. A fifth theme had made each `trovato theme set` in the
   Theme accessibility job about 4 s slower on CI, 62 times a shard, and
   pushed Bolina's shard to its 30 minute limit; with the change the
   command uses 1.6 s of debug CPU with five themes, against 2.6 s with
@@ -3893,8 +3902,9 @@ carry no comment count.
   page keeps the kernel's read count and log cell hook. A list story has no
   "Comments (n)" link: the row knows neither the count nor whether its type
   shows comments, and either would be a statement more per front page.
-  `elements/comment-avatar.html` puts the avatar beside each comment, and
-  `comment-page.html` is the kernel's comment pages with the reply page's
+  `elements/comment-avatar.html` puts the avatar beside each comment,
+  `elements/comment-in-reply-to.html` says whom a reply at depths 1 to 3
+  answers, and `comment-page.html` is the kernel's comment pages with the reply page's
   heading "Reply to <name>" and the form in a `section` labelled by it.
 - **The front page** keeps the kernel's `full` list: the newest story whole
   first, older ones whole below, paged as the front page pages. The
@@ -3906,6 +3916,11 @@ carry no comment count.
   most 70vh tall. The kernel stores no image size, so a box the photo's own
   shape could not be drawn before the file arrives, and the job's layout
   shift limit (0.01) would fail; a landscape photograph fills the box.
+  The words under it (title, byline, body) are at the site's measure
+  (`line_length`), centred in the column the photo spans.
+  `featured_images` off hides the photo in lists only; the story's page
+  keeps it, as the setting's contract says. No class names the content
+  type: the kernel's lenses add `--<type>` suffixes, Pietra's do not.
 - **Comments as a conversation.** Each comment is a grid: the avatar at
   the inline start, the name, date and words beside it. Above 30rem a
   comment to depth 2 is a `--surface` card holding its replies, indented
@@ -3914,11 +3929,11 @@ carry no comment count.
   parent's, and every deeper reply a sibling card under it at the same
   indent with the kernel's "In reply to <name>" above its body, which
   Pietra shows at every width. At 30rem and below no card holds another:
-  each comment is its own card, indented 1rem a level up to depth 3. This
-  is the kernel's nested list with CSS (`:has()` on the depth classes), so
-  a screen reader still hears each reply's level; replies at depths 1 to 3
-  on a phone carry no "In reply to" line, as the kernel writes it from
-  depth 4.
+  each comment is its own card, indented 1rem a level up to depth 3, and a
+  reply at depths 1 to 3 says "In reply to <name>" above its body too
+  (hidden above 30rem, where the card it sits in says it). This is the
+  kernel's nested list with CSS (`:has()` on the depth classes), so a
+  screen reader still hears each reply's level.
 - **No sidebar option.** Tiles placed in `sidebar` or `sidebar_second`
   come after the story as soft cards, the first region then the second; a
   page with none has nothing there. Every other region is a card or a quiet
@@ -3953,19 +3968,26 @@ carry no comment count.
   `featured_images`. `conversation.spec.mjs`, in the `pietra` shard only,
   checks the six deep thread: a reply to depth 3 inside its parent's card
   at 1440, every card a sibling at 390, no card past the screen's edge at
-  either width, and "In reply to" shown from depth 4.
+  either width, "In reply to" shown from depth 4 at both and from depth 1
+  at 390; then the story page's words at the narrow and wide measures, and
+  its lead photo kept with `featured_images` off while the front page's are
+  hidden.
 - **Tests.** `theme/pietra_tests.rs` (Pietra loads with its options,
   palettes and font budget; the byline draws the avatar, the writer and the
   date in every story template; a story without `field_image` has no lead
   photo and no image twice; each comment carries its writer's initials; the
-  reply page is labelled "Reply to <name>"; a story page shows its read
-  count), which builds Pietra's templates once a process and keeps its
+  reply page holds its form in the section "Reply to <name>" names; a reply
+  at depths 1 to 3 says whom it answers; a story page shows its read
+  count; no class names the content type), which builds Pietra's templates once a process and keeps its
   helpers' names its own so the flake gate selects only the theme tests,
   and `display/catalogue_tests.rs` (a row template reads `author` and
   `item.created`).
 - **Not built here:** the header image (part (j)); a picture for an
-  account; the "Comments (n)" link on a list story; "In reply to" on a phone
-  above depth 4; Pietra's styling of the six standard menus, which BG100
+  account (the demo's `users.data.avatar` is a file id, and drawing it
+  would need its file looked up on every page that shows the writer); the
+  "Comments (n)" link on a list story; a name on the inline reply form,
+  which the kernel's `comment-reply.js` labels with the comment's id for
+  every theme; Pietra's styling of the six standard menus, which BG100
   adds to every theme when it lands.
 
 ## Part (h), second half: what this run built

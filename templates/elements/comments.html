@@ -49,6 +49,8 @@
             {% elif comment.depth >= 4 and comment.in_reply_to_earlier_page %}
             <p class="comment__in-reply-to">{{ t(s="In reply to a comment on an earlier page") }}</p>
             {% endif %}
+            {#- A theme that says whom a reply above depth 4 answers puts it here. #}
+            {%- include "elements/comment-in-reply-to.html" ignore missing %}
             {% if comment.tombstone %}
             <p class="comment__body">{{ t(s="Comment deleted") }}</p>
             {% elif comment.body_html %}

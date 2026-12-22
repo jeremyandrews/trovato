@@ -1,8 +1,10 @@
 // Pietra's comments as a conversation (themes/pietra/static/css/pietra.css),
 // on the six deep family thread: above 30rem a reply to depth 3 sits inside
 // its parent's card and deeper replies are sibling cards at depth 3's
-// indent; at 30rem and below no card holds another; at either width no card
-// runs past the screen's edge and a reply from depth 4 says whom it answers.
+// indent; at 30rem and below no card holds another and every reply says whom
+// it answers; at either width no card runs past the screen's edge and a reply
+// from depth 4 says whom it answers. Then the story page itself: its words at
+// the site's measure, and its lead photo kept when list photos are off.
 import { expect } from '@playwright/test';
 import { lineage, open, pages, palettes, test, useSettings } from './demo.mjs';
 
@@ -30,7 +32,8 @@ if (lineage.includes('pietra')) {
               depth: Number(article.className.match(/comment--depth-(\d+)/)[1]),
               card: filled(article) || filled(item),
               itemCard: filled(item),
-              insideParent: !!outer && box.left >= outer.left && box.right <= outer.right && box.top >= outer.top,
+              insideParent: !!outer && box.left >= outer.left && box.right <= outer.right &&
+                box.top >= outer.top && box.bottom <= outer.bottom,
               parentIsCard: !!parent && filled(parent),
               right: box.right,
               answers: answers ? answers.checkVisibility() : null,
@@ -41,6 +44,11 @@ if (lineage.includes('pietra')) {
           expect(c.card, `depth ${c.depth} is a card`).toBe(true);
           expect(c.right, `depth ${c.depth} within the screen`).toBeLessThanOrEqual(width);
           if (c.depth >= 4) expect(c.answers, `depth ${c.depth} says whom it answers`).toBe(true);
+          if (c.depth >= 1 && c.depth <= 3) {
+            // A phone stacks every reply as a sibling card, so each says whom
+            // it answers; a wider screen nests it in its parent's card instead.
+            expect(c.answers, `depth ${c.depth} says whom it answers at ${width}`).toBe(width <= 480);
+          }
           if (width > 480) {
             if (c.depth >= 1 && c.depth <= 3) expect(c.parentIsCard && c.insideParent, `depth ${c.depth} inside its parent's card`).toBe(true);
             if (c.depth >= 4) expect(c.parentIsCard, `depth ${c.depth} a sibling card`).toBe(false);
@@ -51,5 +59,59 @@ if (lineage.includes('pietra')) {
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
       });
     }
+  });
+
+  // The width of the story's first paragraph and of its lead photo.
+  const story = (page) =>
+    page.evaluate(() => ({
+      text: document.querySelector('.item__content p').getBoundingClientRect().width,
+      photo: document.querySelector('.story__photo')?.checkVisibility() ?? false,
+      photoWidth: document.querySelector('.story__photo')?.getBoundingClientRect().width ?? 0,
+    }));
+
+  test.describe('story page, words at the measure', () => {
+    for (const line_length of ['narrow', 'wide']) {
+      test(`line_length ${line_length}`, async ({ page }) => {
+        await useSettings({ palette: palettes[0], line_length });
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await open(page, thread, shows);
+        const { text, photoWidth } = await story(page);
+        const measure = { narrow: 45, wide: 75 }[line_length];
+        // The measure in pixels, in the paragraph's own face and size.
+        const most = await page.evaluate((chars) => {
+          const probe = document.createElement('div');
+          probe.style.inlineSize = `${chars}ch`;
+          document.querySelector('.item__content p').append(probe);
+          const width = probe.getBoundingClientRect().width;
+          probe.remove();
+          return width;
+        }, measure);
+        const column = await page.evaluate(() => document.querySelector('.page-layout__main').getBoundingClientRect().width);
+        expect(text, `${line_length} text width`).toBeLessThanOrEqual(most + 1);
+        expect(text, `${line_length} text width`).toBeGreaterThanOrEqual(Math.min(most, column) - 1);
+        expect(photoWidth, 'the photo keeps the column').toBeGreaterThanOrEqual(text);
+      });
+    }
+  });
+
+  test.describe('featured images off', () => {
+    test.beforeAll(async () => {
+      await useSettings({ palette: palettes[0], featured_images: 'off' });
+    });
+    test.afterAll(async () => {
+      await useSettings({ palette: palettes[0] });
+    });
+
+    test('the story page keeps its lead photo, the list hides it', async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await open(page, thread, shows);
+      expect((await story(page)).photo, 'the story page shows its photo').toBe(true);
+      const [, front, heading] = pages.find(([name]) => name === 'front');
+      await open(page, front, heading);
+      const shown = await page.locator('.post-list .story__photo').evaluateAll((photos) =>
+        photos.map((photo) => photo.checkVisibility()));
+      expect(shown.length, 'the front page has stories with photos').toBeGreaterThan(0);
+      expect(shown.every((visible) => !visible), 'no list photo shows').toBe(true);
+    });
   });
 }

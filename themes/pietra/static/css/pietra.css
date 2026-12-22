@@ -311,8 +311,19 @@ a {
     object-fit: contain;
 }
 
-.theme-images--off .story__photo {
+/* `featured_images` off hides a story's photo in lists; the story's own
+   page keeps it. */
+.theme-images--off .post-list .story__photo {
     display: none;
+}
+
+/* A story's words at the site's measure (`line_length`), the lead photo at
+   the column's width above them. */
+.story > :not(.story__photo),
+.item > :not(.story__photo) {
+    box-sizing: border-box;
+    max-inline-size: var(--measure);
+    margin-inline: auto;
 }
 
 /* The byline: the round avatar, the writer's name in the body face's
@@ -587,6 +598,14 @@ th, td {
 .comment__in-reply-to {
     display: block;
     font-style: italic;
+}
+
+/* Above 30rem a reply at depths 1 to 3 sits inside its parent's card,
+   which says whom it answers. */
+@media (width > 30rem) {
+    .comment__in-reply-to--near {
+        display: none;
+    }
 }
 
 .comment__body {

@@ -8,31 +8,52 @@ fn pietra_root() -> std::path::PathBuf {
 }
 
 /// Pietra as discovery loads it, with no shipped theme refused.
-fn pietra_theme(name: &str) -> super::registry::ThemeInfo {
+fn pietra_theme() -> super::registry::ThemeInfo {
     let (themes, refused) =
         super::registry::discover_with_refusals(&[pietra_root().join("themes")]);
     assert!(refused.is_empty(), "{refused:?}");
     themes
         .into_iter()
-        .find(|t| t.machine_name == name)
-        .unwrap_or_else(|| panic!("themes/{name}"))
+        .find(|t| t.machine_name == "pietra")
+        .unwrap_or_else(|| panic!("themes/pietra"))
 }
 
-/// `template` drawn by the shipped theme `theme`.
-fn pietra_render(theme: &str, template: &str, context: serde_json::Value) -> String {
-    pietra_render_with(theme, template, context, |_| {})
+/// The templates Pietra draws with, built once a process: building an
+/// engine discovers every theme and checks every palette, which a test
+/// rendering several templates would otherwise pay each time.
+static PIETRA_TERA: std::sync::LazyLock<tera::Tera> = std::sync::LazyLock::new(|| {
+    let stock = pietra_root().join("templates");
+    let (themes, _) = super::registry::discover_with_refusals(&[pietra_root().join("themes")]);
+    let engine = super::ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
+        .unwrap()
+        .with_themes(themes, std::slice::from_ref(&stock), None);
+    engine.set_active(super::ActiveThemes {
+        default: "pietra".into(),
+        admin: "stock".into(),
+    });
+    assert_eq!(engine.active().default, "pietra", "pietra is not refused");
+    // Outside a request's render scope every render is stock.
+    pietra_runtime().block_on(super::scope_request("/", async { engine.tera().clone() }))
+});
+
+/// `template` drawn by Pietra.
+fn pietra_render(template: &str, context: serde_json::Value) -> String {
+    pietra_draw(&PIETRA_TERA, template, context)
 }
 
-/// [`pietra_render`], with `adjust` first changing a copy of the theme's
+/// [`pietra_render`], with `adjust` first changing a copy of Pietra's
 /// templates.
 fn pietra_render_with(
-    theme: &str,
     template: &str,
     context: serde_json::Value,
     adjust: impl FnOnce(&mut tera::Tera),
 ) -> String {
-    let mut tera = pietra_templates(theme);
+    let mut tera = PIETRA_TERA.clone();
     adjust(&mut tera);
+    pietra_draw(&tera, template, context)
+}
+
+fn pietra_draw(tera: &tera::Tera, template: &str, context: serde_json::Value) -> String {
     let context = tera::Context::from_value(context).unwrap();
     pietra_runtime()
         .block_on(super::scope_request("/", async {
@@ -45,37 +66,6 @@ fn pietra_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-}
-
-/// The templates `theme` draws with, built once a process: building an
-/// engine discovers every theme and checks every palette, which a test
-/// rendering several templates would otherwise pay each time.
-fn pietra_templates(theme: &str) -> tera::Tera {
-    static PIETRA_BUILT: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, tera::Tera>>,
-    > = std::sync::LazyLock::new(std::sync::Mutex::default);
-    let mut built = PIETRA_BUILT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    built
-        .entry(theme.to_string())
-        .or_insert_with(|| {
-            let stock = pietra_root().join("templates");
-            let (themes, _) =
-                super::registry::discover_with_refusals(&[pietra_root().join("themes")]);
-            let engine =
-                super::ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
-                    .unwrap()
-                    .with_themes(themes, std::slice::from_ref(&stock), None);
-            engine.set_active(super::ActiveThemes {
-                default: theme.into(),
-                admin: "stock".into(),
-            });
-            assert_eq!(engine.active().default, theme, "{theme} is not refused");
-            // Outside a request's render scope every render is stock.
-            pietra_runtime().block_on(super::scope_request("/", async { engine.tera().clone() }))
-        })
-        .clone()
 }
 
 /// The lens templates a story is drawn through: in a `full` list, and on
@@ -127,12 +117,12 @@ fn pietra_story_with(
         .as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    pietra_render("pietra", template, context)
+    pietra_render(template, context)
 }
 
 #[test]
 fn pietra_loads_with_its_options_palettes_and_font_budget() {
-    let pietra = pietra_theme("pietra");
+    let pietra = pietra_theme();
     let schema = &pietra.schema;
     let palettes: Vec<&str> = schema.palettes.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(palettes, ["travertino", "cotto", "oliveto"]);
@@ -217,6 +207,10 @@ fn the_lead_photo_is_field_image_above_the_title_and_never_twice() {
             serde_json::Value::Null,
         );
         assert_eq!(html.matches("<img").count(), 1, "{template}: {html}");
+        assert!(
+            !html.contains("demo_post"),
+            "{template}: no content type in a class: {html}"
+        );
         let photo = html
             .find("class=\"story__photo\"")
             .unwrap_or_else(|| panic!("{html}"));
@@ -270,7 +264,6 @@ fn a_story_page_shows_its_read_count() {
 #[test]
 fn each_comment_carries_its_writers_initials() {
     let html = pietra_render(
-        "pietra",
         "elements/comments.html",
         serde_json::json!({
             "total": 1, "item_id": "i1", "can_reply": false, "comment_outcome": "", "can_comment": false,
@@ -291,7 +284,6 @@ fn each_comment_carries_its_writers_initials() {
 #[test]
 fn the_reply_form_is_labelled_reply_to_the_writer() {
     let html = pietra_render_with(
-        "pietra",
         "comment-page.html",
         serde_json::json!({
             "mode": "reply", "page_title": "Reply to comment", "item_title": "The roof is on", "item_path": "/item/1",
@@ -307,9 +299,81 @@ fn the_reply_form_is_labelled_reply_to_the_writer() {
         html.contains("<h1 id=\"comment-page-title\">Reply to Nonna Rosa</h1>"),
         "{html}"
     );
-    let form = html.find("<form").unwrap();
-    let label = html
-        .find("aria-labelledby=\"comment-page-title\"")
+    // The form sits inside the section the heading names, and nothing else
+    // is in that section.
+    let section = html
+        .find("<section class=\"comment-page__form\" aria-labelledby=\"comment-page-title\">")
         .unwrap_or_else(|| panic!("{html}"));
-    assert!(label < form, "{html}");
+    let inside = &html[section..];
+    let inside = &inside[..inside.find("</section>").unwrap()];
+    assert!(
+        inside.contains("<form class=\"comment-form\"></form>"),
+        "{html}"
+    );
+    assert_eq!(html.matches("<form").count(), 1, "{html}");
+}
+
+/// The thread with a reply at each depth from 0 to 4, each answering the
+/// one before, by the writers in `names`.
+fn pietra_thread(names: [&str; 5]) -> String {
+    let comments: Vec<serde_json::Value> = names
+        .iter()
+        .enumerate()
+        .map(|(depth, name)| {
+            serde_json::json!({
+                "id": format!("c{depth}"), "depth": depth, "author_name": name, "created": 1_764_000_000,
+                "body_html": "<p>Brava.</p>", "replies_follow": depth < 4, "lists_closed": if depth == 4 { 4 } else { 0 },
+                "in_reply_to": depth.checked_sub(1).map(|parent| names[parent]),
+            })
+        })
+        .collect();
+    pietra_render(
+        "elements/comments.html",
+        serde_json::json!({
+            "total": 5, "item_id": "i1", "can_reply": false, "comment_outcome": "", "can_comment": false,
+            "comments_open": true, "user_logged_in": true, "comment_page": 1, "comment_pages": 1, "current_path": "/item/i1",
+            "comments": comments,
+        }),
+    )
+}
+
+#[test]
+fn a_reply_at_depths_one_to_three_says_whom_it_answers_for_a_phone() {
+    let html = pietra_thread([
+        "Nonna Rosa",
+        "Marta Bellandi",
+        "Luca Bellandi",
+        "Bruno",
+        "Elena",
+    ]);
+    for (depth, parent) in [
+        (1, "Nonna Rosa"),
+        (2, "Marta Bellandi"),
+        (3, "Luca Bellandi"),
+    ] {
+        let start = html
+            .find(&format!("id=\"comment-c{depth}\""))
+            .unwrap_or_else(|| panic!("{html}"));
+        let article = &html[start..];
+        let article = &article[..article.find("</article>").unwrap()];
+        let line = article
+            .find(&format!(
+                "<p class=\"comment__in-reply-to comment__in-reply-to--near\">In reply to {parent}</p>"
+            ))
+            .unwrap_or_else(|| panic!("depth {depth}: {article}"));
+        assert!(
+            line < article.find("comment__body").unwrap(),
+            "above the body: {article}"
+        );
+    }
+    // Depth 4 has the kernel's own line, on every width; depth 0 answers no one.
+    assert_eq!(
+        html.matches("comment__in-reply-to--near").count(),
+        3,
+        "{html}"
+    );
+    assert!(
+        html.contains("<p class=\"comment__in-reply-to\">In reply to Bruno</p>"),
+        "{html}"
+    );
 }
