@@ -10,7 +10,8 @@
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
-# (scripts/ci-check-self-hosted-triggers.sh), the image contents check
+# (scripts/ci-check-self-hosted-triggers.sh) and its actor check (crates/ci-tools,
+# run as its binary), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
 # (crates/ci-tools, run as its binary), the site manifests trigger
 # check and the Flake gate's cache key check (likewise), the Coverage shard script
@@ -2422,6 +2423,76 @@ done
 site_edit new 1 "    uses: ./.github/workflows/infrastructure.yml" "    uses: ./.github/workflows/lean.yml"
 expect "site manifests: site-manifests.yml without the infrastructure checks fails" 1 site_wf
 
+# ── ci-check-self-hosted-actor (S25j) ───────────────────────────────────────
+# The runner's job started hook refuses any actor but jeremyandrews, so every
+# runs-on route to ks-amd64 must require that actor: Build tests' push clause
+# did not, and the pin bump bot's merges to main went there and failed. The
+# cases run on ci.yml as committed and on Build tests' expression as it stood
+# before the fix; the crate's unit tests have the expression's other shapes.
+
+sha_bin() { "$CI_CHECK_SELF_HOSTED_ACTOR" "$@"; }
+sha() { # sha <workflow text> [file name]: the check run on a directory holding it
+  rm -rf "$WORK/sha" && mkdir "$WORK/sha" && printf '%s\n' "$1" > "$WORK/sha/${2:-w.yml}"
+  sha_bin "$WORK/sha"
+}
+expect "self hosted actor: the repository's workflows pass" 0 sha_bin
+# Build tests' runs-on as it stood before S25j: its push clause lacked the actor.
+expect "self hosted actor: Build tests' unfixed push clause fails" 1 sha "jobs:
+  build-tests:
+    runs-on: >-
+      \${{ (github.repository == 'jeremyandrews/trovato'
+           && (   (vars.TROVATO_SELF_HOSTED == 'on'
+                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                       || (github.event_name == 'workflow_dispatch' && github.actor == 'jeremyandrews')
+                       || (github.event_name == 'pull_request'
+                           && github.event.pull_request.head.repo.full_name == github.repository
+                           && github.actor == 'jeremyandrews')))
+               || (github.event_name == 'workflow_dispatch'
+                   && github.actor == 'jeremyandrews'
+                   && inputs.build_tests_runner == 'ks-amd64')))
+          && 'ks-amd64' || 'ubuntu-latest' }}"
+cp "$WORK/out" "$WORK/sha.out"
+expect "self hosted actor: and the failure names the push clause" 0 grep -qF "w.yml:3: runs-on routes to ks-amd64 when github.repository == 'jeremyandrews/trovato' && vars.TROVATO_SELF_HOSTED == 'on' && github.event_name == 'push' && github.ref == 'refs/heads/main' without requiring github.actor == 'jeremyandrews'" "$WORK/sha.out"
+expect "self hosted actor: ci.yml as committed passes" 0 sha_bin "$ROOT/.github/workflows/ci.yml"
+expect "self hosted actor: a plain runs-on ks-amd64 fails" 1 sha 'on: push
+jobs:
+  b:
+    runs-on: ks-amd64'
+expect "self hosted actor: a label list fails" 1 sha 'jobs: {b: {runs-on: [self-hosted, ks-amd64]}}'
+expect "self hosted actor: a route without the actor fails" 1 sha "jobs:
+  b:
+    runs-on: \${{ github.event_name == 'push' && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: the actor on one clause of two fails" 1 sha "jobs:
+  b:
+    runs-on: >-
+      \${{ ((github.event_name == 'push' && github.actor == 'jeremyandrews')
+            || github.event_name == 'schedule')
+           && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: a negated actor test fails" 1 sha "jobs:
+  b:
+    runs-on: \${{ github.actor != 'jeremyandrews' && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: an unreadable expression fails" 1 sha "jobs:
+  b:
+    runs-on: \${{ (github.actor == 'jeremyandrews' && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: a .yaml file is checked too" 1 sha 'jobs: {b: {runs-on: ks-amd64}}' w.yaml
+expect "self hosted actor: a route requiring the actor passes" 0 sha "jobs:
+  b:
+    runs-on: >-
+      \${{ (github.event_name == 'push' || github.event_name == 'pull_request')
+           && github.actor == 'jeremyandrews'
+           && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: ks-amd64 in a comment or an input passes" 0 sha 'on:
+  workflow_dispatch:
+    inputs:
+      r: {type: choice, options: [hosted, ks-amd64]}
+jobs:
+  b:
+    # never ks-amd64
+    runs-on: ubuntu-latest  # nor ks-amd64'
+expect "self hosted actor: a missing directory fails" 1 sha_bin "$WORK/no-such-directory"
+rm -rf "$WORK/sha-empty" && mkdir "$WORK/sha-empty"
+expect "self hosted actor: a directory with no workflow fails" 1 sha_bin "$WORK/sha-empty"
+
 # ── ci-tools-bin.sh (B575ad) ────────────────────────────────────────────────
 # A failed build, or one that names no binary, leaves no CI_CHECK_ path
 # behind, even one the caller inherited from another build or checkout, so a
@@ -2440,7 +2511,7 @@ helper_left_nothing() {
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
-expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV" -a -x "$CI_CHECK_SELF_HOSTED_ACTOR"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 

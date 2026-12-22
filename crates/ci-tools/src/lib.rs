@@ -24,6 +24,8 @@
 //!   line ([`pending_list`]).
 //! * `ci-check-site-manifests`: `ci.yml` skips `deploy/aws/sites/` alone, and
 //!   `site-manifests.yml` covers it ([`site_manifests`]).
+//! * `ci-check-self-hosted-actor`: every `runs-on` route to the self hosted
+//!   runner requires `github.actor == 'jeremyandrews'` ([`self_hosted_actor`]).
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
@@ -36,6 +38,7 @@ pub mod no_new_python;
 pub mod paths;
 pub mod pending_list;
 pub mod pystr;
+pub mod self_hosted_actor;
 pub mod site_manifests;
 
 /// A GitHub Actions error annotation for `message`, escaped as the runner

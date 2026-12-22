@@ -343,13 +343,21 @@ jobs:
     # for Jeremy's pushes to main, dispatches and same repository pull
     # requests while the repository variable TROVATO_SELF_HOSTED is `on`, or
     # for one dispatch that asks for it (`build_tests_runner`); `ubuntu-latest`
-    # in every other case. Setting the variable to anything but `on` sends
-    # everything back to `ubuntu-latest`. docs/testing-ci.md, "Build tests on
-    # the self hosted runner", says how the job differs there.
+    # in every other case, pushes to main by anyone else included (the advisory
+    # pin bump bot, trovato-pin-bump[bot], merges there daily): the hook refuses
+    # them, so routing them to `ks-amd64` would fail Build tests and every
+    # shard behind it (S25j). Every clause naming `ks-amd64` requires
+    # `github.actor == 'jeremyandrews'`; crates/ci-tools's
+    # ci-check-self-hosted-actor fails CI if one does not. Setting the variable
+    # to anything but `on` sends everything back to `ubuntu-latest` except
+    # a dispatch by Jeremy whose `build_tests_runner` asks for `ks-amd64`.
+    # docs/testing-ci.md, "Build tests on the self hosted runner", says how
+    # the job differs there.
     runs-on: >-
       ${{ (github.repository == 'jeremyandrews/trovato'
            && (   (vars.TROVATO_SELF_HOSTED == 'on'
-                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main'
+                           && github.actor == 'jeremyandrews')
                        || (github.event_name == 'workflow_dispatch' && github.actor == 'jeremyandrews')
                        || (github.event_name == 'pull_request'
                            && github.event.pull_request.head.repo.full_name == github.repository
