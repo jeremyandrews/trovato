@@ -1,1 +1,3 @@
 Gather paging is now proven in Lean: for every data set, viewer, page size and scan cap, a page asked for by number is exactly that page of the rows the viewer may see (or, past the scan cap, a flagged prefix of it), no denied row and no field the viewer may not read appears in a result, and pages never skip or repeat a row. A differential test holds the Rust paging planner and field filter to the model in CI, nightly at a million cases.
+
+CI: the Theme accessibility shards get a 45 minute budget instead of 30. A shard takes up to about 30 minutes (a cold kernel build and the browser checks), so the old limit cancelled one or two shards a run, on main too, while their checks were still passing.
