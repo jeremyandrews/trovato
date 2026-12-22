@@ -11,9 +11,15 @@
 //! * `ci-check-no-new-python`: no tracked Python file outside the allowlist
 //!   ([`no_new_python`]).
 //! * `flake-gate`: the tests a change adds or changes run 20 times in two
-//!   shuffled lanes before it merges ([`flake_gate`]).
+//!   shuffled lanes before it merges, at least once when the pull
+//!   request's time budget allows no more ([`flake_gate`]).
+//! * `flake-gate-issues`: the daily flake gate run on `main` opens or
+//!   comments on a `flake` issue for each test it finds failing
+//!   ([`flake_gate::issues`]).
 //! * `flake-lint`: no test skips where CI would report it green
 //!   ([`flake_lint`]).
+//! * `ci-check-pending-list`: the tools coverage pending list never gains a
+//!   line ([`pending_list`]).
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
@@ -23,6 +29,7 @@ pub mod flake_lint;
 pub mod image_registries;
 pub mod no_new_python;
 pub mod paths;
+pub mod pending_list;
 pub mod pystr;
 
 /// A GitHub Actions error annotation for `message`, escaped as the runner

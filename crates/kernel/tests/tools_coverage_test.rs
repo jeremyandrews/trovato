@@ -1,8 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! The admin coverage guard (B419h): every state changing handler outside
-//! `/api/` performs its change through `tools::invoke`, or is on the reviewed
-//! allowlist (`trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED`), or
-//! is on the `pending` list, which may only shrink.
+//! The admin coverage guard (B419h, B624a): every state changing handler
+//! outside `/api/` performs its change through `tools::invoke`, or is on the
+//! reviewed allowlist (`trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED`),
+//! or is one of the handlers that predate the rule, each a line of
+//! `tests/tools_coverage_pending.txt`.
+//!
+//! **Adding an admin write?** Put it on the invoker before you write the
+//! handler: declare a tool for just that action and call it from the handler
+//! through `routes::web_tool::run`. The recipe is "Adding an admin write" in
+//! `docs/design/tools-coverage.md`; `admin_field_access::save` and its tool
+//! `field_access_set` (`tools/content_type_ops.rs`) are the worked example. The
+//! pending list never gains a line: a handler that is not on it fails here, and
+//! `ci-check-pending-list` (crates/ci-tools) fails a change that adds a line.
+//! A converted or removed handler's line goes: the guard fails until it is
+//! deleted, and `UPDATE_TOOLS_COVERAGE=1` deletes it (it never adds one).
 //!
 //! The axum router cannot be asked for its routes, so the guard reads the
 //! source: every `.route(path, post(handler))` (and the `/user` account route
@@ -21,22 +32,13 @@ use std::path::PathBuf;
 use trovato_kernel::tools::registry;
 use trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED;
 
-/// The number of state changing handlers still on `pending`. It only goes
-/// down: when a domain moves onto the invoker, lower it to the count the test
-/// prints.
-// 139: main added `admin_site_plugins::turn_on` and `turn_off` (plugins domain) after the
-// item domain moved; they are two new pending entries, not growth from items.
-// 140: B358 adds `plugin_admin::plugin_settings_submit`, the plugin settings screen save, beside
-// `plugin_admin::toggle_plugin` on the same screen family; one new pending entry.
-// 146: B93b adds the six webhook admin writes (add, edit, delete, rotate, test event, redeliver),
-// new pending entries beside the redirect admin forms they are modelled on.
-// 148: the theme customise save and "Use this theme" are two more screen writes beside
-// `admin_appearance::appearance_submit`.
-// 149: B531 adds `admin_field_access::save`, the Field access screen save on a content type,
-// beside the other `admin_content_type` screen writes that are pending.
-// 155: B478h adds the six image style and image set admin writes (add, edit and delete of
-// each), new pending entries beside the redirect admin forms they are modelled on.
-const PENDING_MAX: usize = 155;
+/// The handlers that predate the rule and are not on the invoker yet, one
+/// `METHOD path file::handler` line each, sorted by path and method. The file
+/// only loses lines: see the module docs.
+const PENDING_LIST: &str = "tests/tools_coverage_pending.txt";
+
+/// Where an agent adding an admin write reads how to put it on the invoker.
+const RECIPE: &str = "docs/design/tools-coverage.md, section \"Adding an admin write\"";
 
 /// The domain order the prompts that follow take (also written in
 /// `docs/design/tools-coverage.md`).
@@ -404,6 +406,95 @@ fn defined_functions(source: &str) -> BTreeSet<String> {
     names
 }
 
+/// `body` without its comments: `//` to the end of the line, and `/* */`
+/// (nested) with its line breaks kept, wherever they start outside a string or
+/// character literal. Literals stay whole, so a quoted tool name still counts.
+fn code_lines(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let at = |i: usize| chars.get(i).copied();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        match (c, at(i + 1)) {
+            ('/', Some('/')) => {
+                while at(i).is_some_and(|c| c != '\n') {
+                    i += 1;
+                }
+            }
+            ('/', Some('*')) => {
+                let mut depth = 0usize;
+                while let Some(c) = at(i) {
+                    if c == '/' && at(i + 1) == Some('*') {
+                        depth += 1;
+                        i += 2;
+                    } else if c == '*' && at(i + 1) == Some('/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        if c == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            ('"', _) => {
+                // A raw string `r#"…"#` ends at a quote and as many hashes as
+                // opened it; any other string at an unescaped quote.
+                let hashes = out.chars().rev().take_while(|c| *c == '#').count();
+                let raw = out.chars().rev().nth(hashes) == Some('r');
+                out.push('"');
+                i += 1;
+                while let Some(c) = at(i) {
+                    out.push(c);
+                    i += 1;
+                    if !raw && c == '\\' {
+                        if let Some(escaped) = at(i) {
+                            out.push(escaped);
+                            i += 1;
+                        }
+                    } else if c == '"' && (!raw || (0..hashes).all(|k| at(i + k) == Some('#'))) {
+                        break;
+                    }
+                }
+            }
+            ('\'', next) => {
+                // A character literal (`'"'`, `'\''`), or a lifetime, which
+                // has no closing quote.
+                let end = if next == Some('\\') {
+                    (i + 3..chars.len()).find(|&j| at(j) == Some('\''))
+                } else if at(i + 2) == Some('\'') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                let end = end.unwrap_or(i);
+                out.extend(&chars[i..=end]);
+                i = end + 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` names the tool `tool` through its name constant, the tool's
+/// name in capitals (`FIELD_ACCESS_SET` for `field_access_set`), as a whole
+/// word.
+fn names_constant(text: &str, tool: &str) -> bool {
+    let constant = tool.to_uppercase();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(&constant).any(|(at, _)| {
+        !word(text[..at].chars().next_back()) && !word(text[at + constant.len()..].chars().next())
+    })
+}
+
 /// A handler's own text and that of every function of its file it reaches.
 fn reachable(source: &str, handler: &str) -> String {
     let defined = defined_functions(source);
@@ -417,9 +508,11 @@ fn reachable(source: &str, handler: &str) -> String {
         let Some(body) = function_body(source, &name) else {
             continue;
         };
-        text.push_str(body);
+        // A comment that names `web_tool::` puts nothing on the invoker.
+        let body = code_lines(body);
+        text.push_str(&body);
         text.push('\n');
-        for callee in callees(body, &defined) {
+        for callee in callees(&body, &defined) {
             queue.push(callee.to_string());
         }
     }
@@ -559,7 +652,7 @@ fn entries() -> Vec<Entry> {
             };
         let mut tools: Vec<String> = tool_names
             .iter()
-            .filter(|t| text.contains(&format!("\"{t}\"")))
+            .filter(|t| text.contains(&format!("\"{t}\"")) || names_constant(&text, t))
             .cloned()
             .collect();
         tools.sort();
@@ -637,6 +730,63 @@ fn pending_by_domain(entries: &[Entry]) -> BTreeMap<&'static str, usize> {
     by
 }
 
+/// The pending list's line for a handler.
+fn pending_line(e: &Entry) -> String {
+    format!(
+        "{} {} {}::{}",
+        e.method,
+        e.path,
+        e.file.trim_end_matches(".rs"),
+        e.handler
+    )
+}
+
+fn pending_list_path() -> PathBuf {
+    manifest().join(PENDING_LIST)
+}
+
+/// The list's file: its comment header (lines that start with `#`, and blank
+/// lines), and its handler lines in file order.
+fn read_pending_list() -> (Vec<String>, Vec<String>) {
+    let path = pending_list_path();
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} cannot be read: {e}", path.display()));
+    let (mut header, mut lines) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        if lines.is_empty() && (line.starts_with('#') || line.trim().is_empty()) {
+            header.push(line.to_string());
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    (header, lines)
+}
+
+/// The order the list is kept in: by path, then method, then handler.
+fn list_order(line: &str) -> (String, String, String) {
+    let mut parts = line.splitn(2, ' ');
+    let method = parts.next().unwrap_or("").to_string();
+    let rest = parts.next().unwrap_or("");
+    let (path, handler) = rest.rsplit_once(' ').unwrap_or((rest, ""));
+    (path.to_string(), method, handler.to_string())
+}
+
+/// What the guard says about a state changing handler that is neither on the
+/// invoker, nor allowlisted, nor on the list. No number and no way round it:
+/// the one way out is the recipe.
+fn not_on_the_invoker_message(lines: &[String]) -> String {
+    format!(
+        "these state changing handlers do not go through tools::invoke:\n  {}\n\
+         Put each on the invoker: declare a tool for just that action and call it from the \
+         handler through routes::web_tool::run, as admin_field_access::save calls \
+         field_access_set. The recipe is in {RECIPE}. The pending list ({PENDING_LIST}) is \
+         the handlers from before the rule; it never gains lines. A handler that changes no \
+         site data at all (signing in, session plumbing) takes a reviewed entry in \
+         tools/surface_allowlist.rs::ROUTES_ALLOWED instead.",
+        lines.join("\n  ")
+    )
+}
+
 #[test]
 fn every_state_changing_handler_is_on_the_invoker_allowed_or_pending() {
     let entries = entries();
@@ -653,9 +803,10 @@ fn every_state_changing_handler_is_on_the_invoker_allowed_or_pending() {
         .iter()
         .filter(|e| e.status == Status::Covered)
         .count();
-    let pending: Vec<&Entry> = entries
+    let pending: BTreeSet<String> = entries
         .iter()
         .filter(|e| e.status == Status::Pending)
+        .map(pending_line)
         .collect();
     println!(
         "handlers: {}, covered: {covered}, allowlisted: {}, pending: {}",
@@ -666,18 +817,62 @@ fn every_state_changing_handler_is_on_the_invoker_allowed_or_pending() {
     for (domain, n) in pending_by_domain(&entries) {
         println!("  pending in {domain}: {n}");
     }
+
+    let (header, listed) = read_pending_list();
+    let listed_set: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+
+    // A state changing handler that is not on the list: it must go on the invoker.
+    let unlisted: Vec<String> = pending
+        .iter()
+        .filter(|line| !listed_set.contains(line.as_str()))
+        .cloned()
+        .collect();
     assert!(
-        pending.len() <= PENDING_MAX,
-        "pending grew to {} (the checked in count is {PENDING_MAX}): a state changing handler \
-         must go through tools::invoke, or take a reviewed entry in \
-         tools/surface_allowlist.rs::ROUTES_ALLOWED",
-        pending.len()
+        unlisted.is_empty(),
+        "{}",
+        not_on_the_invoker_message(&unlisted)
     );
+
+    // A line whose handler is covered now, allowlisted, renamed or gone: it goes.
+    let stale: Vec<&String> = listed
+        .iter()
+        .filter(|line| !pending.contains(line.as_str()))
+        .collect();
+    if !stale.is_empty() && std::env::var_os("UPDATE_TOOLS_COVERAGE").is_some() {
+        // The one rewrite there is: lines go, none comes.
+        let kept: Vec<&String> = listed
+            .iter()
+            .filter(|line| pending.contains(line.as_str()))
+            .collect();
+        let mut text = String::new();
+        for line in header.iter().chain(kept) {
+            text.push_str(line);
+            text.push('\n');
+        }
+        std::fs::write(pending_list_path(), text).unwrap();
+        return;
+    }
+    assert!(
+        stale.is_empty(),
+        "{PENDING_LIST} names handlers that are no longer pending (on the invoker now, \
+         allowlisted, renamed or removed): delete these lines, or run \
+         UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test tools_coverage_test, \
+         which deletes them:\n  {}",
+        stale
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    );
+
+    // One line per handler, in one order, so two changes that each delete a
+    // line touch only that line.
+    let mut sorted = listed.clone();
+    sorted.sort_by_key(|l| list_order(l));
+    sorted.dedup();
     assert_eq!(
-        pending.len(),
-        PENDING_MAX,
-        "pending shrank: lower PENDING_MAX to {}",
-        pending.len()
+        listed, sorted,
+        "{PENDING_LIST} must hold each line once, sorted by path, then method"
     );
 }
 
@@ -797,4 +992,57 @@ fn router() -> Router<AppState> {
             ("POST", "/z", "closure_target"),
         ]
     );
+}
+
+#[test]
+fn a_comment_naming_the_invoker_does_not_cover_a_handler() {
+    let source = "async fn save() {\n    // TODO: super::web_tool::run once the domain moves\n    \
+                  helper();\n}\n\nfn helper() {\n    // tools::invoke later\n    write();\n}\n\n\
+                  async fn moved() {\n    super::web_tool::run(&state, id, \"t\", input).await;\n}\n";
+    let save = reachable(source, "save");
+    assert!(save.contains("write();"), "{save}");
+    assert!(
+        !save.contains("web_tool::") && !save.contains("tools::invoke"),
+        "{save}"
+    );
+    assert!(reachable(source, "moved").contains("web_tool::"));
+}
+
+#[test]
+fn a_tool_is_named_by_its_string_or_its_constant() {
+    assert!(names_constant(
+        "run(&s, id, FIELD_ACCESS_SET, input)",
+        "field_access_set"
+    ));
+    assert!(!names_constant(
+        "run(&s, id, FIELD_ACCESS_SETS, input)",
+        "field_access_set"
+    ));
+    assert!(!names_constant(
+        "run(&s, id, MY_FIELD_ACCESS_SET, i)",
+        "field_access_set"
+    ));
+}
+
+#[test]
+fn an_inline_or_block_comment_naming_the_invoker_does_not_cover_a_handler() {
+    let source = "async fn inline() {\n    write(); // TODO: web_tool::run\n}\n\n\
+                  async fn block() {\n    /* tools::invoke later, /* nested */ web_tool:: */\n    \
+                  write();\n}\n\n\
+                  async fn literals() {\n    let url = \"https://x/\"; let q = '\"'; let e = '\\'';\n    \
+                  let r = r#\"a \" // b\"#; let l: &'static str = \"\";\n    \
+                  super::web_tool::run(&state, id, \"t\", input).await; // done\n}\n";
+    for handler in ["inline", "block"] {
+        let text = reachable(source, handler);
+        assert!(text.contains("write();"), "{text}");
+        assert!(
+            !text.contains("web_tool::") && !text.contains("tools::invoke"),
+            "{text}"
+        );
+    }
+    let text = reachable(source, "literals");
+    assert!(text.contains("super::web_tool::run"), "{text}");
+    assert!(text.contains("\"t\""), "{text}");
+    assert!(text.contains("\"https://x/\""), "{text}");
+    assert!(!text.contains("// done"), "{text}");
 }

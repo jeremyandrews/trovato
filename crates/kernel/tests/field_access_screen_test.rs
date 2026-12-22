@@ -24,6 +24,7 @@ fn app() -> &'static TestApp {
 
 struct Screen {
     admin: String,
+    admin_id: Uuid,
     type_name: String,
     path: String,
     crew: Uuid,
@@ -65,8 +66,22 @@ impl Screen {
         let admin = app
             .create_and_login_admin(&name, "test-password-123", &format!("{name}@example.com"))
             .await;
+        let admin_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .expect("the admin just made");
         let db = app.db.clone();
         defer_cleanup(move || async move {
+            // The save is the tool `field_access_set`: its audit rows are this
+            // admin's, and go with it.
+            sqlx::query(
+                "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE name = $1)",
+            )
+            .bind(&name)
+            .execute(&db)
+            .await
+            .ok();
             sqlx::query("DELETE FROM users WHERE name = $1")
                 .bind(&name)
                 .execute(&db)
@@ -75,6 +90,7 @@ impl Screen {
         });
         Self {
             admin,
+            admin_id,
             path: format!("/admin/structure/types/{type_name}/access"),
             type_name,
             crew: crew.id,
@@ -82,10 +98,14 @@ impl Screen {
     }
 
     async fn page(&self, app: &TestApp) -> String {
+        self.page_as(app, &self.admin).await
+    }
+
+    async fn page_as(&self, app: &TestApp, cookies: &str) -> String {
         let response = app
             .request_with_cookies(
                 Request::get(&self.path).body(Body::empty()).unwrap(),
-                &self.admin,
+                cookies,
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -97,7 +117,17 @@ impl Screen {
 
     /// Save with exactly `ticked` boxes ticked.
     async fn save(&self, app: &TestApp, ticked: &[String]) -> (StatusCode, String) {
-        let html = self.page(app).await;
+        self.save_as(app, &self.admin, ticked).await
+    }
+
+    /// Save as the holder of `cookies` with exactly `ticked` boxes ticked.
+    async fn save_as(
+        &self,
+        app: &TestApp,
+        cookies: &str,
+        ticked: &[String],
+    ) -> (StatusCode, String) {
+        let html = self.page_as(app, cookies).await;
         let mut body = format!(
             "_token={}&_form_build_id={}",
             urlencoding::encode(&common::input_value_in(&html, "_token").unwrap()),
@@ -112,7 +142,7 @@ impl Screen {
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(body))
                     .unwrap(),
-                &self.admin,
+                cookies,
             )
             .await;
         let status = response.status();
@@ -290,5 +320,161 @@ fn revoking_a_deleted_fields_permissions_keeps_the_other_fields_grants() {
             .unwrap();
         assert!(!s.granted(app, "view", "note").await);
         assert!(s.granted(app, "edit", "budget").await);
+    });
+}
+
+#[test]
+fn the_tool_and_the_screen_store_the_same_rules() {
+    run_test(async {
+        let app = app();
+        let by_screen = Screen::new(app).await;
+        let by_tool = Screen::new(app).await;
+
+        // Note open; budget seen and changed by the crew only.
+        let ticked = vec![
+            Screen::any("note", "view"),
+            Screen::any("note", "edit"),
+            by_screen.role("budget", "view"),
+            by_screen.role("budget", "edit"),
+        ];
+        let (status, body) = by_screen.save(app, &ticked).await;
+        assert!(status.is_redirection(), "{status}: {body}");
+
+        let token = common::tool_token(app, by_tool.admin_id).await;
+        let rule = |field: &str, operation: &str, roles: &[Uuid]| {
+            serde_json::json!({
+                "field": field,
+                "operation": operation,
+                "anyone": roles.is_empty(),
+                "roles": roles,
+            })
+        };
+        let crew = [by_tool.crew];
+        let (status, out) = common::call_tool(
+            app,
+            &token,
+            "field_access_set",
+            serde_json::json!({
+                "content_type": by_tool.type_name,
+                "rules": [
+                    rule("note", "view", &[]),
+                    rule("note", "edit", &[]),
+                    rule("budget", "view", &crew),
+                    rule("budget", "edit", &crew),
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+
+        for field in ["note", "budget"] {
+            assert_eq!(
+                by_screen.access_of(app, field).await,
+                by_tool.access_of(app, field).await,
+                "the limit on {field}"
+            );
+            for op in ["view", "edit"] {
+                assert_eq!(
+                    by_screen.granted(app, op, field).await,
+                    by_tool.granted(app, op, field).await,
+                    "the crew's {op} grant on {field}"
+                );
+            }
+        }
+        assert!(by_tool.access_of(app, "note").await.is_null());
+        assert!(!by_tool.access_of(app, "budget").await.is_null());
+        assert!(by_tool.granted(app, "view", "budget").await);
+        assert!(by_tool.granted(app, "edit", "budget").await);
+
+        // A rule the screen refuses, the tool refuses too, and stores nothing.
+        let (status, out) = common::call_tool(
+            app,
+            &token,
+            "field_access_set",
+            serde_json::json!({
+                "content_type": by_tool.type_name,
+                "rules": [rule("note", "view", &crew), rule("note", "edit", &[])],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+        assert!(by_tool.access_of(app, "note").await.is_null());
+        assert!(!by_tool.granted(app, "view", "note").await);
+        assert!(!by_tool.granted(app, "edit", "note").await);
+        assert!(!by_tool.access_of(app, "budget").await.is_null());
+        assert!(by_tool.granted(app, "view", "budget").await);
+        assert!(by_tool.granted(app, "edit", "budget").await);
+    });
+}
+
+#[test]
+fn opening_a_limited_field_needs_the_access_a_grant_needs() {
+    run_test(async {
+        let app = app();
+        let s = Screen::new(app).await;
+        // Note seen and changed by the crew only; budget open.
+        let stored = vec![
+            s.role("note", "view"),
+            s.role("note", "edit"),
+            Screen::any("budget", "view"),
+            Screen::any("budget", "edit"),
+        ];
+        let (status, body) = s.save(app, &stored).await;
+        assert!(status.is_redirection(), "{status}: {body}");
+
+        // An editor who runs the site but may not see or change note.
+        let sfx = Uuid::now_v7().simple().to_string();
+        let editors = Role::create(&app.db, &format!("editors{}", &sfx[sfx.len() - 10..]))
+            .await
+            .unwrap();
+        common::track_test_role(&app.db, editors.id);
+        for permission in ["administer site", "access administration pages"] {
+            Role::add_permission(&app.db, editors.id, permission)
+                .await
+                .unwrap();
+        }
+        let name = common::username("b531editor");
+        let db = app.db.clone();
+        let n = name.clone();
+        defer_cleanup(move || async move {
+            sqlx::query(
+                "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE name = $1)",
+            )
+            .bind(&n)
+            .execute(&db)
+            .await
+            .ok();
+            sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(&n)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        let editor = app
+            .create_and_login_user(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let editor_id = common::user_id_of(app, &name).await;
+        Role::assign_to_user(&app.db, editor_id, editors.id)
+            .await
+            .unwrap();
+
+        // Opening note would show it to everyone who sees the item: refused.
+        let opened = vec![
+            Screen::any("note", "view"),
+            Screen::any("note", "edit"),
+            Screen::any("budget", "view"),
+            Screen::any("budget", "edit"),
+        ];
+        let (status, body) = s.save_as(app, &editor, &opened).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("you do not have that"), "{body}");
+        assert!(!s.access_of(app, "note").await.is_null());
+        assert!(s.granted(app, "view", "note").await);
+        assert!(s.granted(app, "edit", "note").await);
+
+        // Leaving note as it is stored is no grant, and saves.
+        let (status, body) = s.save_as(app, &editor, &stored).await;
+        assert!(status.is_redirection(), "{status}: {body}");
+        assert!(!s.access_of(app, "note").await.is_null());
     });
 }

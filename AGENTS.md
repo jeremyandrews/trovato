@@ -45,8 +45,9 @@ Run `./scripts/ci-build-plugins.sh` once per checkout first:
 ```sh
 ./scripts/test-changed.sh                     # the inner loop: only what your change touches
 ./scripts/test-all.sh                         # the last step: every test, in parallel lanes
-./scripts/flake-gate.sh                       # your new and changed tests, 20 runs, as CI's Flake gate
 ```
+
+CI's Flake gate runs on the pull request; run `./scripts/flake-gate.sh --test <target> <test>` locally only to reproduce a failure CI reported, for that test alone.
 
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
 `createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
@@ -59,6 +60,25 @@ Refresh the generated facts below after changing what they list:
 ```sh
 UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 ```
+
+## Adding a route or an admin screen
+
+A handler that changes site data (any `post`, `put`, `patch` or `delete`
+route outside `/api/`) makes its change through `tools::invoke`, even when the
+rest of its domain is not on the invoker yet. Before writing the handler,
+declare a tool for just that action in the domain's file under
+`crates/kernel/src/tools/` and call it from the handler through
+`routes::web_tool::run`. The recipe, with a forty line skeleton, is
+"Adding an admin write" in
+[docs/design/tools-coverage.md](docs/design/tools-coverage.md#adding-an-admin-write);
+the worked example is `admin_field_access::save` and its tool
+`field_access_set` in `crates/kernel/src/tools/content_type_ops.rs`.
+
+`tools_coverage_test` fails on a state changing handler that is neither on the
+invoker nor on the reviewed allowlist (`ROUTES_ALLOWED`, only for handlers that
+change no site data). `crates/kernel/tests/tools_coverage_pending.txt` lists
+the handlers from before the rule; it never gains a line, and the guard
+`crates/ci-tools/src/bin/ci-check-pending-list.rs` fails a change that adds one.
 
 ## Hard rules
 
@@ -80,7 +100,8 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   (`tempfile::tempdir()`), asserts no wall clock time, depends on no order or
   other test's data, and fails in CI rather than skips when a service it needs
   is missing. The flake gate runs every test a pull request adds or changes 20
-  times (5 for those past a sample of 40), two processes at once, shuffled,
+  times (5 for those past a sample of 40; fewer, at least once, when that
+  would outlast the slowest Test shard), two processes at once, shuffled,
   before it can merge
   ([docs/testing-ci.md](docs/testing-ci.md#tests-that-never-flake)).
 - A kernel migration is created with `./scripts/new-migration.sh <name>`, never
@@ -95,6 +116,9 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
 - Every state changing endpoint uses `require_csrf`
   ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
+- Every state changing handler outside `/api/` changes site data through
+  `tools::invoke`, and the tools coverage pending list never gains a line
+  ([docs/design/tools-coverage.md](docs/design/tools-coverage.md#adding-an-admin-write)).
 - Every `| safe` in a Tera template carries a `{# SAFE: reason #}` comment
   ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
 - A new `#[allow(clippy::...)]` carries a comment saying why
