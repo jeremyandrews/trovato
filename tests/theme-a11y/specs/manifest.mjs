@@ -23,21 +23,21 @@ export function value(text, key) {
 // An array's entries, which TOML lets run over several lines.
 export const list = (text, key) => text.match(new RegExp(`^${key}\\s*=\\s*\\[([^\\]]*)\\]`, 'm'))?.[1];
 
-// The theme first, then each base it inherits from, each as its name and
-// manifest text, down to but not including stock, which is built into the
+// The theme first, then each base it inherits from, each as its name,
+// directory and manifest text, down to but not including stock, which is built into the
 // kernel and has no manifest. `dirs` are absolute, a later one's theme
 // replacing an earlier one's, as the kernel's THEMES_DIR entries do.
 export function chainOf(theme, dirs) {
   const manifestOf = (name) => {
     for (const dir of [...dirs].reverse()) {
       const file = join(dir, name, 'theme.toml');
-      if (existsSync(file)) return readFileSync(file, 'utf8');
+      if (existsSync(file)) return { name, dir: join(dir, name), text: readFileSync(file, 'utf8') };
     }
     throw new Error(`no theme ${name} in ${dirs.join(delimiter)}`);
   };
   const chain = [];
   for (let name = theme; name && name !== 'stock'; name = value(table(chain.at(-1).text, ''), 'base')) {
-    chain.push({ name, text: manifestOf(name) });
+    chain.push(manifestOf(name));
   }
   return chain;
 }

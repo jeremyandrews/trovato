@@ -7,6 +7,7 @@ pub mod metadata;
 pub mod migrate;
 pub mod range;
 pub mod service;
+pub mod site_static;
 pub mod storage;
 
 pub use limits::{
