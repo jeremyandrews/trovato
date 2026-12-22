@@ -812,7 +812,9 @@ mod tests {
     }
 
     /// Kernel migrations newer than this were written under the rule; older
-    /// ones are history and are not re-litigated.
+    /// ones are history and are not re-litigated. The 1.0.0 release moves it
+    /// (and [`KERNEL_HISTORY`]) past the last `_incompatible_` file, which
+    /// [`check_file`] refuses from then on.
     const KERNEL_CUTOFF: u64 = 20261127160002;
 
     /// How many kernel migrations are at or below the cutoff. Pinned, so a file

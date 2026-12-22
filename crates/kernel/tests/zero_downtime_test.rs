@@ -657,6 +657,62 @@ async fn a_no_transaction_concurrent_index_migration_applies() {
     assert!(valid, "the index is valid");
 }
 
+/// A pending concurrent index clears the lock timeout for its own file only:
+/// an `ALTER` pending beside it still gives up on a long read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_concurrent_index_leaves_the_lock_timeout_on_the_other_migrations() {
+    let db = ScratchDb::create("b551_cic_beside_alter").await;
+    let dir = TempDir::new("b551-cic-beside");
+    let create = temp_migrator(
+        &dir,
+        &[(
+            "1_tables.sql",
+            "CREATE TABLE thing (x INT);\nCREATE TABLE other (x INT);\n",
+        )],
+    )
+    .await;
+    let mut lock = trovato_kernel::migrate::MigrationLock::connect(&db.url())
+        .await
+        .unwrap();
+    trovato_kernel::migrate::run_kernel(&mut lock, &create)
+        .await
+        .unwrap();
+    let mut reader = PgConnection::connect(&db.url()).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+    sqlx::query("SELECT count(*) FROM thing")
+        .execute(&mut reader)
+        .await
+        .unwrap();
+    let both = temp_migrator(
+        &dir,
+        &[
+            ("2_alter.sql", "ALTER TABLE thing ADD COLUMN y INT;\n"),
+            (
+                "3_index.sql",
+                "-- no-transaction\nCREATE INDEX CONCURRENTLY idx_other_x ON other (x);\n",
+            ),
+        ],
+    )
+    .await;
+    lock.set_policy(trovato_kernel::migrate::Policy {
+        lock_timeout: Duration::from_secs(1),
+        attempts: 1,
+        backoff: Duration::from_millis(10),
+    })
+    .await
+    .unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        trovato_kernel::migrate::run_kernel(&mut lock, &both),
+    )
+    .await
+    .expect("the ALTER is bounded by the lock timeout")
+    .expect_err("the ALTER times out behind the read");
+    assert!(format!("{err:#}").contains("lock timeout"), "{err:#}");
+    sqlx::query("COMMIT").execute(&mut reader).await.unwrap();
+    drop(lock);
+}
+
 /// Write `files` to a directory and load them as a migrator.
 async fn temp_migrator(dir: &TempDir, files: &[(&str, &str)]) -> sqlx::migrate::Migrator {
     for (name, sql) in files {
@@ -2516,9 +2572,26 @@ async fn migrate_behind_a_reader(
 }
 
 /// The slowest read of `thing` in `window`, taken on a connection of its own
-/// every 20 ms, while a migration waits for a table lock.
+/// every 20 ms, while a migration waits for a table lock. The window opens
+/// once the `ALTER` is first seen waiting, however slowly the child started.
 async fn slowest_read(url: &str, window: Duration) -> Duration {
     let mut conn = PgConnection::connect(url).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+               AND query LIKE 'ALTER TABLE thing%'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the ALTER never waited");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let end = Instant::now() + window;
     let mut worst = Duration::ZERO;
     while Instant::now() < end {

@@ -181,7 +181,7 @@ impl MigrationLock {
     }
 
     /// The table held longest by another open transaction, and its last query,
-    /// as ", blocked on <table> by <query>"; Postgres does not say which
+    /// as ", likely blocked on <table> by <query>"; Postgres does not say which
     /// statement of a file it cancelled, so this is the likeliest culprit.
     async fn blocker(&mut self) -> Result<String> {
         let row: Option<(String, String)> = sqlx::query_as(
@@ -198,7 +198,7 @@ impl MigrationLock {
         .fetch_optional(&mut self.conn)
         .await?;
         Ok(row
-            .map(|(table, query)| format!(", blocked on table {table} by: {query}"))
+            .map(|(table, query)| format!(", likely blocked on table {table} by: {query}"))
             .unwrap_or_default())
     }
 
@@ -562,35 +562,38 @@ async fn run_kernel_once(lock: &mut MigrationLock, migrator: &Migrator) -> Resul
     }
     // A `CREATE INDEX CONCURRENTLY` waits, by design, for every older
     // transaction, and `lock_timeout` would cancel it and leave an INVALID
-    // index. A kernel half that includes a no-transaction migration waits
-    // instead; the timeout is put back for what runs after it (the plugins).
-    let pending: HashSet<i64> = report.pending.iter().map(|(v, _)| *v).collect();
-    let clear_timeout = migrator
+    // index. So each pending migration runs on its own, and only a
+    // no-transaction one runs with the timeout cleared.
+    let no_tx: HashSet<i64> = migrator
         .iter()
-        .any(|m| m.no_tx && pending.contains(&m.version));
-    if clear_timeout {
-        lock.apply_lock_timeout(Some(Duration::ZERO)).await?;
-        info!(
-            "a pending kernel migration runs outside a transaction; lock_timeout cleared for the kernel half"
-        );
-    }
+        .filter(|m| m.no_tx)
+        .map(|m| m.version)
+        .collect();
     // Our own check above has vetted every unknown migration, so sqlx's blanket
     // refusal of them is switched off.
     let mut tolerant = Migrator::with_migrations(migrator.iter().cloned().collect());
     tolerant.set_ignore_missing(true);
-    // `run_direct` rather than `run`: `run` is generic over `Acquire`, which on
-    // a borrowed connection makes every caller's future fail the `Send`
-    // check (sqlx documents `run_direct` as the way around exactly that).
-    let ran = tolerant
-        .run_direct(None, lock.conn(), false)
-        .await
-        .context("failed to run kernel migrations");
-    if clear_timeout {
-        let configured = lock.lock_timeout;
-        lock.apply_lock_timeout(configured).await?;
-    }
-    ran?;
     for (version, description) in &report.pending {
+        let clear_timeout = no_tx.contains(version);
+        if clear_timeout {
+            lock.apply_lock_timeout(Some(Duration::ZERO)).await?;
+            info!(
+                version,
+                "a kernel migration runs outside a transaction, without lock_timeout"
+            );
+        }
+        // `run_direct` rather than `run`: `run` is generic over `Acquire`, which
+        // on a borrowed connection makes every caller's future fail the `Send`
+        // check (sqlx documents `run_direct` as the way around exactly that).
+        let ran = tolerant
+            .run_direct(Some(*version), lock.conn(), false)
+            .await
+            .context("failed to run kernel migrations");
+        if clear_timeout {
+            let configured = lock.lock_timeout;
+            lock.apply_lock_timeout(configured).await?;
+        }
+        ran?;
         info!(version, description = %description, "applied kernel migration");
     }
     Ok(report.pending.len())

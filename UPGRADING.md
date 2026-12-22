@@ -339,8 +339,8 @@ server's own start time migrations give a statement one second to get its table
 lock. A statement that cannot is cancelled, so no query on that table waits
 more than about a second behind it, and tried again in a fresh transaction, up
 to 20 times with a random, doubling backoff (100 ms, capped at 5 s). A
-migration that is out of attempts fails, naming the table and the blocking
-query, and the serving release is untouched. `--lock-timeout`,
+migration that is out of attempts fails, naming the likeliest blocking table
+and query, and the serving release is untouched. `--lock-timeout`,
 `--lock-attempts` and `--retry-backoff-ms` change these.
 
 ### Rolling back

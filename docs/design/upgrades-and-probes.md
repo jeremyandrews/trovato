@@ -111,7 +111,8 @@ trovato migrate --dry-run    # list what would be applied; change nothing
   that is out of attempts fails the run, naming the table and the last query of
   the oldest transaction holding one, if Postgres shows it; nothing of that
   file is recorded, and the Job's `backoffLimit` is the last backstop. A
-  `-- no-transaction` kernel half still runs with the timeout cleared.
+  `-- no-transaction` kernel migration runs with the timeout cleared, and
+  only that file: each pending kernel migration runs on its own.
 - **Which plugins.** The same set `serve` would run: plugins enabled in
   `plugin_status`, plus discovered plugins not yet in `plugin_status` that
   `serve` would auto-enable (`default_enabled`, not in `DISABLED_PLUGINS`). The
@@ -176,9 +177,9 @@ Allowed at any time ("expand"):
   one. `IF NOT EXISTS` is refused: a failed or cancelled build leaves an
   INVALID index under its name, and the retry must fail on it loudly (fix:
   `DROP INDEX CONCURRENTLY <name>` by hand, then rerun) rather than record the
-  migration over it. A kernel half that includes such a file runs with
+  migration over it. Such a file runs with
   `lock_timeout` cleared, because the build waits for older transactions by
-  design; the timeout is put back before the plugin migrations. A `UNIQUE`
+  design; the timeout is put back for every other migration. A `UNIQUE`
   index on an existing table is a new constraint and needs a marker. A
   `DROP INDEX CONCURRENTLY` likewise needs a `-- no-transaction` file of its
   own, and a marker, as every index drop does. A marker waives the
