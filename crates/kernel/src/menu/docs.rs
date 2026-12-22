@@ -4,10 +4,19 @@
 //! Built from the viewer's menu tree the page context already holds
 //! ([`super::SiteMenus::menus_by_name`]), so it costs no query. Hidden links
 //! and links the viewer may not follow are gone from that tree already.
+//! [`cards`] draws the menu's top level for a project's front page.
+
+use std::collections::HashMap;
 
 use serde::Serialize;
+use uuid::Uuid;
 
 use super::MenuTreeLink;
+use super::navigation::{ConfigMenus, config_menus};
+use crate::content::page_meta::plain_text;
+use crate::display::brief;
+use crate::state::AppState;
+use crate::tap::UserContext;
 
 /// One entry of a docs tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,6 +52,120 @@ pub struct DocsPage {
     pub prev: Option<PagerLink>,
     /// The page after this one, depth first.
     pub next: Option<PagerLink>,
+}
+
+/// A page of the docs menu on a project's front page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocsCard {
+    /// The link text.
+    pub title: String,
+    /// Where it goes.
+    pub href: String,
+    /// The first paragraph of the page's summary, else of its body, when the
+    /// link leads to a page the viewer may read that has one.
+    pub summary: Option<String>,
+}
+
+/// The first paragraph of each text field of a translation, as a plain text
+/// value under the field's name: all of it a card needs, so the menu cache
+/// never holds whole pages.
+pub type Openings = serde_json::Map<String, serde_json::Value>;
+
+/// A card for each of `links`, the top level of the `docs` menu as `viewer`
+/// sees it in `language`. The pages come from the item cache and their
+/// translations from the menu cache, so a warm front page runs no query for
+/// them.
+pub async fn cards(
+    state: &AppState,
+    viewer: &UserContext,
+    language: &str,
+    links: &[MenuTreeLink],
+) -> Vec<DocsCard> {
+    let menus = config_menus(state, crate::models::stage::LIVE_STAGE_ID, language).await;
+    let known = state.known_languages();
+    let targets: Vec<Option<Uuid>> = links
+        .iter()
+        .map(|link| menus.item_at(&link.path, &known))
+        .collect();
+    let ids: Vec<Uuid> = targets.iter().flatten().copied().collect();
+    let mut pages = state.items().load_many(&ids).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to load the docs menu's pages");
+        Vec::new()
+    });
+    if let Some(translated) = openings(state, &menus, language).await {
+        for page in &mut pages {
+            if let (Some(opening), Some(fields)) =
+                (translated.get(&page.id), page.fields.as_object_mut())
+            {
+                fields.extend(opening.clone());
+            }
+        }
+    }
+    let summaries: HashMap<Uuid, String> = state
+        .items()
+        .filter_viewable(pages, viewer, "view")
+        .await
+        .into_iter()
+        .filter_map(|page| {
+            let definitions = state.content_types().get(&page.item_type)?.fields.clone();
+            let summary = brief::summary(&definitions, &page.fields, first_paragraph)?;
+            Some((page.id, summary))
+        })
+        .collect();
+    links
+        .iter()
+        .zip(targets)
+        .map(|(link, target)| DocsCard {
+            title: link.title.clone(),
+            href: link.path.clone(),
+            summary: target.and_then(|id| summaries.get(&id).cloned()),
+        })
+        .collect()
+}
+
+/// The openings of the docs menu's pages in `language`, read once per fill of
+/// the menu cache; `None` where the site has no translations to read.
+async fn openings<'a>(
+    state: &AppState,
+    menus: &'a ConfigMenus,
+    language: &str,
+) -> Option<&'a HashMap<Uuid, Openings>> {
+    if language == state.default_language()
+        || !state.is_plugin_enabled("trovato_content_translation")
+    {
+        return None;
+    }
+    menus
+        .docs_openings
+        .get_or_try_init(|| async {
+            let ids = menus.items_of("docs");
+            let translated = state.items().translated_fields_for(&ids, language).await?;
+            anyhow::Ok(
+                translated
+                    .into_iter()
+                    .filter_map(|(id, fields)| {
+                        let openings = fields.as_object()?.iter().filter_map(|(name, value)| {
+                            let text = brief::field_text(value, first_paragraph)?;
+                            Some((name.clone(), text.into()))
+                        });
+                        Some((id, openings.collect()))
+                    })
+                    .collect(),
+            )
+        })
+        .await
+        .inspect_err(|e| tracing::warn!(error = %e, "failed to load the docs menu's translations"))
+        .ok()
+}
+
+/// The first paragraph of `html` with any text, or all its text when it has
+/// no paragraph.
+fn first_paragraph(html: &str) -> String {
+    html.split("</p>")
+        .filter_map(|part| Some(&part[part.rfind("<p>").or_else(|| part.rfind("<p "))?..]))
+        .map(plain_text)
+        .find(|text| !text.is_empty())
+        .unwrap_or_else(|| plain_text(html))
 }
 
 /// The page `is_page` picks out (by a link's path) in `menu`, or `None` when

@@ -1,0 +1,12 @@
+{#- The kernel's page contents inside a disclosure, as the docs tree is. -#}
+<nav class="page-contents" aria-label="{{ t(s='On this page') }}">
+<p class="docs-fold__label" aria-hidden="true">{{ t(s='On this page') }}</p>
+<details class="docs-fold">
+<summary class="docs-fold__summary">{{ t(s='On this page') }}</summary>
+<ul class="page-contents__list">
+{%- for heading in headings %}
+<li class="page-contents__item page-contents__item--h{{ heading.level }}"><a href="#{{ heading.id }}">{{ heading.text }}</a></li>
+{%- endfor %}
+</ul>
+</details>
+</nav>

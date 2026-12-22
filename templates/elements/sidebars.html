@@ -1,0 +1,7 @@
+{% set region_name = "sidebar" %}{% set region_class = "page-layout__sidebar" %}
+    {% include "elements/region.html" %}
+    {% set region_name = "sidebar_second" %}{% set region_class = "page-layout__sidebar" %}
+    {% include "elements/region.html" %}
+{#- The page layout's sidebars, after its main column. A theme that needs one
+    before the column draws it in `elements/sidebar-before.html`, which stock
+    does not have, and leaves it out of its own copy of this. -#}

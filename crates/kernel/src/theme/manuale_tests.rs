@@ -8,9 +8,7 @@ use serde_json::{Value, json};
 
 use super::bolina_tests::{draw, root};
 use super::registry::{ThemeInfo, discover_with_refusals};
-use super::settings::{
-    FeaturedImages, FontId, HeaderStyle, PostList, Sidebar, Signature, font_kb,
-};
+use super::settings::{FeaturedImages, FontId, HeaderStyle, PostList, Sidebar, Signature, font_kb};
 
 fn theme(name: &str) -> ThemeInfo {
     let (themes, refused) = discover_with_refusals(&[
@@ -109,7 +107,11 @@ fn the_landing_leaves_out_each_empty_block() {
     let front = |context| draw("manuale", json!({}), "page--front.html", context);
     let full = front(landing());
     for (_, _, class) in &blocks {
-        assert_eq!(full.matches(&format!("class=\"{class}\"")).count(), 1, "{class}");
+        assert_eq!(
+            full.matches(&format!("class=\"{class}\"")).count(),
+            1,
+            "{class}"
+        );
     }
     assert!(full.contains("<h1 class=\"project__name\">Canapo</h1>"));
     assert_eq!(full.matches("class=\"project__button").count(), 2);
@@ -135,7 +137,12 @@ fn the_landing_leaves_out_each_empty_block() {
 /// A docs page of `theme` as the tiles fill its regions.
 fn docs_page(theme: &str, settings: Value) -> String {
     let tile = |display: &str, context: Value| {
-        draw(theme, settings.clone(), &format!("elements/tile--{display}.html"), context)
+        draw(
+            theme,
+            settings.clone(),
+            &format!("elements/tile--{display}.html"),
+            context,
+        )
     };
     let page = json!({ "title": "Installing", "href": "/docs/installing", "current": true, "open": true, "children": [] });
     let regions = json!({
@@ -163,7 +170,10 @@ fn docs_page(theme: &str, settings: Value) -> String {
 fn a_docs_page_holds_the_tree_the_contents_and_the_pager_once_each() {
     for sidebar in ["left", "right", "none"] {
         let html = docs_page("manuale", json!({ "sidebar": sidebar }));
-        assert!(html.contains(&format!("theme-sidebar--{sidebar}")), "{html}");
+        assert!(
+            html.contains(&format!("theme-sidebar--{sidebar}")),
+            "{html}"
+        );
         let at = |needle: &str| {
             assert_eq!(html.matches(needle).count(), 1, "{needle} in {html}");
             html.find(needle).unwrap()
@@ -174,8 +184,14 @@ fn a_docs_page_holds_the_tree_the_contents_and_the_pager_once_each() {
         let body = at("<article>The page</article>");
         assert!(tree < body && body < pager && pager < contents);
         for summary in ["Documentation", "On this page"] {
-            let summary = at(&format!("<summary class=\"docs-fold__summary\">{summary}</summary>"));
-            assert!(html[..summary].trim_end().ends_with("<details class=\"docs-fold\">"));
+            let summary = at(&format!(
+                "<summary class=\"docs-fold__summary\">{summary}</summary>"
+            ));
+            assert!(
+                html[..summary]
+                    .trim_end()
+                    .ends_with("<details class=\"docs-fold\">")
+            );
         }
         let labels: Vec<&str> = html
             .split("aria-label=\"")

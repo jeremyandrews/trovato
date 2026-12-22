@@ -1574,6 +1574,7 @@ body = "<p>The field before the harvest.</p>"
 [[site]]
 machine_name = "progetto"
 name = "Canapo"
+slogan = "One file for every task, each run in its turn"
 authors = ["priya", "oskar"]
 
 [[site.menu]]

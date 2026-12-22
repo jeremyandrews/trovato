@@ -25,7 +25,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use moka::sync::Cache;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::MenuDefinition;
@@ -136,7 +136,7 @@ pub fn clear_local_config_menus() {
 }
 
 /// One link of a navigation tree, as a template draws it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuTreeLink {
     /// The link text.
     pub title: String,
@@ -166,9 +166,28 @@ pub struct ConfigMenus {
     links: Vec<CachedLink>,
     /// What each link path that is an alias stands for.
     sources: HashMap<String, String>,
+    /// The openings of the `docs` menu's translated pages, read when a page
+    /// first draws them ([`super::docs::cards`]) and dropped with the menus.
+    pub(super) docs_openings: tokio::sync::OnceCell<HashMap<Uuid, super::docs::Openings>>,
 }
 
 impl ConfigMenus {
+    /// The item a link of these menus, as localized, leads to: its own path,
+    /// or what its alias stands for.
+    pub(super) fn item_at(&self, path: &str, known_languages: &[String]) -> Option<Uuid> {
+        let page = without_language(strip_query(path), known_languages);
+        item_id_from_source(self.sources.get(&page).unwrap_or(&page))
+    }
+
+    /// The items the top level links of the menu called `name` lead to.
+    pub(super) fn items_of(&self, name: &str) -> Vec<Uuid> {
+        self.links
+            .iter()
+            .filter(|c| c.link.menu_name == name && c.link.parent_id.is_none())
+            .filter_map(|c| self.item_at(&c.follow_path, &[]))
+            .collect()
+    }
+
     /// Whether the stage has a menu called `name` at all, whoever is looking.
     pub fn has_menu(&self, name: &str) -> bool {
         self.links.iter().any(|c| c.link.menu_name == name)
@@ -275,6 +294,7 @@ async fn load_config_menus(
             .map(|(link, follow_path)| CachedLink { link, follow_path })
             .collect(),
         sources,
+        docs_openings: tokio::sync::OnceCell::new(),
     })
 }
 
@@ -833,6 +853,7 @@ mod tests {
             sources: (0..100_000)
                 .map(|n| (format!("/alias-{n}"), format!("/item/{n}")))
                 .collect(),
+            ..ConfigMenus::default()
         });
         assert_eq!(config_menus_weight(&large), 100_001);
         for site in 1..=20u128 {

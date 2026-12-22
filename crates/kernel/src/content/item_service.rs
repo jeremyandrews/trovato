@@ -2492,6 +2492,27 @@ impl ItemService {
             .collect())
     }
 
+    /// The translated fields of many items at once, of those that have a
+    /// translation in `language`.
+    pub async fn translated_fields_for(
+        &self,
+        item_ids: &[Uuid],
+        language: &str,
+    ) -> Result<Vec<(Uuid, serde_json::Value)>> {
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as(
+            "SELECT item_id, fields FROM item_translation \
+             WHERE item_id = ANY($1) AND language = $2",
+        )
+        .bind(item_ids)
+        .bind(language)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to load translated fields")
+    }
+
     /// Load an item and invoke tap_item_view for rendering.
     ///
     /// Enforces item-level access, then **drops the fields this viewer may not
