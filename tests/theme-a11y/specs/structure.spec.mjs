@@ -3,7 +3,12 @@
 // link first, `lang` and `dir`, comment replies nested in their parent's
 // list, no caption repeated as alt text, and no text drawn over an image.
 import { expect } from '@playwright/test';
-import { open, pages, test } from './demo.mjs';
+import { open, pages, palettes, test, useSettings } from './demo.mjs';
+
+// The theme's last palette, whichever checks ran before these.
+test.beforeAll(async () => {
+  await useSettings({ palette: palettes.at(-1) });
+});
 
 for (const [name, address, shows] of pages) {
   test(`${name} has the structure`, async ({ page }) => {
