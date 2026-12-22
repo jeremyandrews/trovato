@@ -478,8 +478,9 @@ fn content_type_of(response: &axum::response::Response) -> String {
 
 /// A browser GET (`Accept: text/html`): its status, content type and body,
 /// the body with `uri` (raw, URL encoded and HTML escaped) written as
-/// `{path}`, so the not found pages of two paths compare equal when they
-/// differ only in the path they were asked for.
+/// `{path}`, and its per request CSRF tokens written as `{token}`, so the not
+/// found pages of two paths compare equal when they differ only in the path
+/// they were asked for.
 async fn page_at(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String, String) {
     let response = app
         .request_with_cookies(
@@ -497,6 +498,11 @@ async fn page_at(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String
         .replace(&*urlencoding::encode(uri), "{path}")
         .replace(uri, "{path}")
         .replace(&uri.replace('/', "&#x2F;"), "{path}");
+    let body =
+        regex::Regex::new(r#"(name="csrf-token" content="|name="_token" value=")[0-9a-f]+""#)
+            .unwrap()
+            .replace_all(&body, "${1}{token}\"")
+            .into_owned();
     (status, kind, body)
 }
 
