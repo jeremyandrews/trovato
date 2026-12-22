@@ -107,7 +107,8 @@ pub async fn cards(
         .await
         .into_iter()
         .filter_map(|page| {
-            let definitions = state.content_types().get(&page.item_type)?.fields.clone();
+            let definitions =
+                crate::display::listing::definitions_for(state, &page.item_type, &[&page.fields]);
             let summary = brief::summary(&definitions, &page.fields, first_paragraph)?;
             Some((page.id, summary))
         })

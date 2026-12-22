@@ -4553,6 +4553,87 @@ a menu of that name.
   `docs` row in `tenant_isolation_test.rs`'s menus and tiles test, and unit
   tests in `content/headings.rs` and `menu/docs.rs`.
 
+## Part (m), last third: what this run built
+
+**Facts rechecked on `origin/main` at `4983b88b8` (2026-12-23).** BG46a,
+BG46b and BG101 are on `main`, BG100 (menus as configuration) is not, so
+menus are left as they are. Three facts differ from the design above. The
+kernel gives a code block no `tabindex` and no label, so a block that
+scrolled would be out of a keyboard's reach: Manuale wraps long lines, as
+Cronaca and Foglio do. The front page's list has no pager. And below 75rem
+"On this page" follows the body, where its region stands in the document,
+rather than opening it.
+
+- **Templates,** each because the markup differs: `page--front.html` (the
+  landing); `elements/tile--docs_tree.html` and
+  `elements/tile--page_contents.html` (the kernel's lists, each in a closed
+  `<details>`); `elements/sidebar-before.html` and `elements/sidebars.html`
+  (below). The header is stock's: the language switcher is a tile in the
+  `header` region, which the sheet sets at the inline end.
+- **Two pieces of stock's `page.html` are partials now,** so a theme can
+  replace one without copying the page, and stock's output is the same
+  bytes: `elements/wordmark.html` (the site's name) and
+  `elements/sidebars.html` (the two sidebars after the main column). A
+  theme that has `elements/sidebar-before.html` draws it before the main
+  column. Manuale draws the `sidebar` region there when it holds the docs
+  tree, whatever the `sidebar` setting, so the reading and focus order is
+  the order on a phone; a sidebar of anything else follows the content.
+- **One markup, folded or in a column.** The tree and the contents are
+  closed disclosures in the page. Where their region is a column (the tree
+  from 48rem with `sidebar` `left` or `right`, the contents from 75rem) the
+  sheet shows a plain label for the `summary` and makes
+  `::details-content` visible, so nothing depends on a script or is in the
+  page twice. A browser without `::details-content` keeps the disclosure in
+  the column.
+- **The signature `project`** gives the front page `docs_cards`: the top
+  level links of the viewer's `docs` menu, each with the first paragraph of
+  its page's summary, else of its body, as plain text cut at 200 characters
+  (`menu::docs::cards`). The pages come from the item cache through the view
+  access and field access checks, and a link to anything else, or to a page
+  the viewer may not read, has its title alone. The translated paragraphs
+  are read once per fill of the menu cache and kept in it, so a warm front
+  page runs no statement for them. Posts are drawn one heading level down,
+  under "News". No other theme's front page does any of this.
+- **The header** `compact` stays in view from 64rem only while it holds one
+  row: the name, the slogan (which gives way first), the navigation (which
+  scrolls) and the language switcher. Any other tile in the `header` region,
+  or one in `navigation`, makes it as tall as its content, so it scrolls
+  away. `scroll-padding-block-start` on the root clears it.
+- **Tiles.** `[[tiles]]` places the docs tree, the contents, the pager and
+  the language switcher the first time a site uses the theme.
+- **Fonts.** Public Sans over JetBrains Mono is 163 KB. The budget is 195,
+  as Cronaca's: every theme offers Atkinson Hyperlegible Next, which comes to
+  195 KB beside the code face.
+- **Palettes** carry the design's key values, the rest derived by the rules
+  under "The seven themes". Moved, because a part (d) rule refused the value:
+
+@@PALETTES@@
+- **A project's own site as a child.**
+  `crates/kernel/tests/fixtures/bg46c_themes/manuale_child` is the worked
+  example, not shipped: a `theme.toml` with `base = "manuale"`, one palette
+  beside Manuale's three, `extra_only = true` so that only a site whose
+  `themes_extra` names it is offered it, and `elements/wordmark.html` as its
+  one template. It has Manuale's options, sheet, landing and docs layout. A
+  child is given none of its base's tiles, so it repeats the `[[tiles]]`. To
+  make a project's site one: copy that directory into a directory of
+  `THEMES_DIR`, rename it, change the palette and the wordmark, add its name
+  to the site's `themes_extra` and choose it there.
+- **The job** finds Manuale by itself. `project.spec.mjs` runs for a theme
+  with the `project` signature: axe, focus and reflow on the front page and
+  the reference page, in English and Italian, light and dark, at 320, 390 and
+  1440, at each `sidebar` value; the columns; an anchor below the header;
+  and the disclosures from the keyboard with scripts off.
+- **Tests:** `theme/manuale_tests.rs` (options, fonts and tiles; each
+  landing block without its source; the docs page's order and labels; the
+  child), `lead_stories_test.rs` (a site with a `docs` menu alone gets the
+  grid and the docs layout), `docs_tiles_test.rs` (a card opens in the
+  reader's language).
+
+Contact sheets: [Manuale](../images/bg46c/manuale.png),
+[its regions](../images/bg46c/manuale-regions.png), the seven base themes in
+[light](../images/bg46c/seven-light.png) and
+[dark](../images/bg46c/seven-dark.png).
+
 ## Stock palette aware: what this run built
 
 Stock offers one palette, `stock`. The kernel derives it once from the

@@ -359,7 +359,7 @@ fn a_docs_menu_alone_gives_a_manuale_site_its_grid_and_docs_layout() {
         story(app, tenant, by, "Canapo 0.6", 1, false).await;
 
         let body = |first: &str| {
-            json!({ "field_body": { "format": "filtered_html", "value": format!(
+            json!({ "body": { "format": "filtered_html", "value": format!(
                 "<h2>One</h2><p>{first}</p><p>More.</p><h2>Two</h2><h2>Three</h2>"
             ) } })
         };

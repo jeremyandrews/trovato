@@ -303,7 +303,11 @@ const CATEGORY_LOOKS: &[&str] = &[
 /// type registered without its fields), that body as a long text field, and
 /// likewise a summary as a text field, so a teaser never loses the text a
 /// row holds.
-fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<FieldDefinition> {
+pub(crate) fn definitions_for(
+    state: &AppState,
+    item_type: &str,
+    rows: &[&Value],
+) -> Vec<FieldDefinition> {
     let mut definitions = state
         .content_types()
         .get(item_type)
@@ -312,7 +316,7 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
     if lens::body_field(&definitions).is_none()
         && let Some(name) = lens::BODY_FIELD_NAMES
             .iter()
-            .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
+            .find(|name| rows.iter().any(|fields| fields.get(**name).is_some()))
     {
         definitions.push(FieldDefinition::new(name, FieldType::TextLong).label("Body"));
     }
@@ -321,7 +325,7 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
     if lens::summary_field(&definitions).is_none()
         && let Some(name) = lens::SUMMARY_FIELD_NAMES
             .iter()
-            .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
+            .find(|name| rows.iter().any(|fields| fields.get(**name).is_some()))
     {
         definitions.push(
             FieldDefinition::new(name, FieldType::Text { max_length: None }).label("Summary"),
@@ -378,7 +382,11 @@ pub async fn render(
         .map(|r| r.item_type.clone())
         .collect::<BTreeSet<_>>()
     {
-        let of_type: Vec<&Row> = rows.iter().filter(|r| r.item_type == item_type).collect();
+        let of_type: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r.item_type == item_type)
+            .map(|r| &r.fields)
+            .collect();
         let definitions = definitions_for(state, &item_type, &of_type);
         let mut resolved = with_image_rule(
             store::resolve(&item_type, options.lens, &definitions),

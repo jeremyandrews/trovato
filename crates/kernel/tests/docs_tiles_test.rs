@@ -789,7 +789,7 @@ fn a_docs_card_opens_with_the_translation() {
         .unwrap();
         trovato_kernel::menu::navigation::invalidate_config_menus();
 
-        let viewer = UserContext::anonymous();
+        let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
         for (language, openings) in [
             ("en", ["English opening.", "Only English."]),
             ("it", ["Inizio italiano.", "Only English."]),
