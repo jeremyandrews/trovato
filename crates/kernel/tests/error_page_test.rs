@@ -227,9 +227,12 @@ fn a_page_id_that_is_not_a_uuid_is_not_found() {
             "/item/99/delete".to_string(),
             "/item/99/revisions".to_string(),
             "/item/99/latest".to_string(),
+            "/item/99/revisions/compare".to_string(),
             format!("/item/{MISSING}/revisions/58"),
             format!("/item/{MISSING}/revisions/58/delete"),
             "/user/99/cancel".to_string(),
+            "/comment/99/edit".to_string(),
+            "/comment/99/delete".to_string(),
         ] {
             let a = get(app, &path, Some(BROWSER), &cookies).await;
             assert_themed(&a, StatusCode::NOT_FOUND, "/", &path);
@@ -241,5 +244,27 @@ fn a_page_id_that_is_not_a_uuid_is_not_found() {
         assert_themed(&a, StatusCode::BAD_REQUEST, "/admin", "admin cancel");
         let a = get(app, "/api/v1/item/99", None, &cookies).await;
         assert_app_error(&a, StatusCode::BAD_REQUEST, "item API");
+
+        // The item edit and delete posts serve JSON clients as well as their
+        // forms: a JSON post with an id that is not a UUID keeps its 400.
+        for path in ["/item/99/edit", "/item/99/delete"] {
+            let request = Request::post(path)
+                .header("x-forwarded-for", test_ip_for("b84-page"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = app.request_with_cookies(request, &cookies).await;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let a = Answer {
+                status,
+                content_type: String::new(),
+                location: None,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            };
+            assert_app_error(&a, StatusCode::BAD_REQUEST, &format!("{path}, JSON post"));
+        }
     });
 }

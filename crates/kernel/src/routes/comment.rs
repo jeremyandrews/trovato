@@ -1788,7 +1788,7 @@ async fn edit_page(
 async fn edit_submit(
     State(state): State<AppState>,
     session: Session,
-    PageId(id): PageId<Uuid>,
+    Path(id): Path<Uuid>,
     axum::Form(pairs): axum::Form<Vec<(String, String)>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -1942,7 +1942,7 @@ async fn render_delete_page(
 async fn delete_submit(
     State(state): State<AppState>,
     session: Session,
-    PageId(id): PageId<Uuid>,
+    Path(id): Path<Uuid>,
     axum::Form(pairs): axum::Form<Vec<(String, String)>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;

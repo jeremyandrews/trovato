@@ -1988,7 +1988,7 @@ async fn update_item(
     session: Session,
     headers: HeaderMap,
     token: Option<Extension<crate::middleware::api_token::ApiTokenAuth>>,
-    PageId(id): PageId<Uuid>,
+    Path(id): Path<Uuid>,
     request: ItemSubmission,
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
@@ -2307,7 +2307,7 @@ async fn delete_item(
     session: Session,
     headers: HeaderMap,
     token: Option<Extension<crate::middleware::api_token::ApiTokenAuth>>,
-    PageId(id): PageId<Uuid>,
+    Path(id): Path<Uuid>,
     request: axum::extract::Request,
 ) -> Result<Response, AppError> {
     let is_form = headers
@@ -2935,7 +2935,7 @@ async fn revision_form_submitted(
 async fn revert_revision(
     State(state): State<AppState>,
     session: Session,
-    PageId((id, rev_id)): PageId<(Uuid, Uuid)>,
+    Path((id, rev_id)): Path<(Uuid, Uuid)>,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<Response, AppError> {
     let posted = PostedForm(pairs);
@@ -3069,7 +3069,7 @@ async fn confirm_delete_revision(
 async fn delete_revision(
     State(state): State<AppState>,
     session: Session,
-    PageId((id, rev_id)): PageId<(Uuid, Uuid)>,
+    Path((id, rev_id)): Path<(Uuid, Uuid)>,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<Response, AppError> {
     let posted = PostedForm(pairs);
