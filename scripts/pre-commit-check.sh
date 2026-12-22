@@ -8,8 +8,8 @@
 #   ./scripts/pre-commit-check.sh          # all checks
 #   ./scripts/pre-commit-check.sh --quick  # fmt + clippy only (fastest, ~30s)
 #   ./scripts/pre-commit-check.sh --full   # all checks + release build + WASM plugins
-#                                          # + the flake gate (needs Postgres and Redis
-#                                          #   when the change selects integration tests)
+#                                          # + what CI's flake gate selects (printed;
+#                                          #   the gate itself runs in CI)
 
 set -euo pipefail
 
@@ -149,10 +149,11 @@ if [[ "$MODE" == "full" ]]; then
         FAILED=1
     fi
     echo ""
-    # Every test this change adds or changes, 20 times, two processes at once,
-    # shuffled (mirrors CI: the Flake gate job; docs/testing-ci.md, "The flake
-    # gate"). After the plugin build: the tests load the plugins.
-    run_check "Flake gate" ./scripts/flake-gate.sh
+    # What CI's Flake gate will select for this change, printed, not run:
+    # the gate runs on the pull request, and outside CI it runs only a test
+    # named to reproduce a failure CI reported (docs/testing-ci.md, "The
+    # flake gate").
+    run_check "Flake gate selection" ./scripts/flake-gate.sh --select-only
 fi
 
 if [[ "$FAILED" -eq 0 ]]; then
