@@ -617,12 +617,12 @@ The production sequence for `trovato.site`, with sites at
    identity's DKIM records the same way (DNS only).
 
 4. Build the network's image and push it to its ECR repository, by digest.
-   The kernel image ships only the kernel's own plugins; a network's site
-   plugins (`trovato_site`, which gives trovato.rs its front page, docs and
-   news types) come from `deploy/hosted/catalogue.toml`.
-   `build-network-image.sh` builds them with `deploy/hosted/build-catalogue.sh`
-   and layers them on the kernel image at `/app/plugins-extra`, on
-   `PLUGINS_DIR`, for both architectures. Give it the release's kernel image
+   trovato.rs is a stock site: every plugin it runs is in the kernel image, and
+   `deploy/hosted/catalogue.toml`, the list of site plugins that are not, is
+   empty. `build-network-image.sh` then copies the kernel image, unchanged and
+   for both architectures, to the network's repository. (With an entry in the
+   catalogue it builds those plugins and layers them on the kernel image at
+   `/app/plugins-extra`, on `PLUGINS_DIR`.) Give it the release's kernel image
    by digest:
 
    ```sh
@@ -661,15 +661,18 @@ The production sequence for `trovato.site`, with sites at
    ```
 
    `../trovato-site` is a checkout of `jeremyandrews/trovato-site` at the
-   commit `deploy/hosted/catalogue.toml` pins, with `config/` unchanged.
+   commit `deploy/hosted/sites/trovato-rs/setup.sh` pins (`PINNED_REV`), with
+   `config/` unchanged.
    `OWNER` is the site's owner: a new account of the site `trovato-rs` (not
    the network's administrator), made with no password. The script imports
    `deploy/network-site/config`, runs `deploy/hosted/sites/trovato-rs/setup.sh`
    in one server pod, and prints at the end the two commands that set the
    owner's password (typed, not shown) and restart the servers. Run them. It
-   is safe to run again. A plugin the image does not carry (an image copied
-   from `ghcr.io` rather than built in step 4 has no `trovato_site`) is listed
-   and left out: nothing is built here.
+   is safe to run again: a rerun changes nothing, and a site loaded before
+   trovato.rs became a stock site is brought up to date in place. What the
+   hosted site still does differently from the standalone one is in
+   `deploy/hosted/sites/trovato-rs/STATUS.md`: read its open rows before the
+   next step.
 
 7. In Cloudflare, point the names at the load balancer from step 4, each a
    proxied CNAME (orange cloud): `trovato.site` and `*.trovato.site` in the
@@ -694,8 +697,20 @@ git add deploy/aws/sites/trovato-rs/50-deployment.yaml && git commit -m "trovato
 ```
 
 A hosted network deploys the image `build-network-image.sh` prints for the
-new kernel release (step 4 of A hosted network), not the kernel image itself,
-so its site plugins come along.
+new kernel release (step 4 of A hosted network): the kernel image as its own
+repository holds it, with the catalogue's site plugins when there are any.
+
+**The `network` site's image also carries AgriturismoPuro** (since
+2026-12-22): the plugins `agp_booking` and `agp_site` in `/app/plugins-extra`,
+the theme Castagno in `/app/themes-extra`, and the site's area map and house
+painting in `/app/static-extra/agp`, on `PLUGINS_DIR`, `THEMES_DIR` and
+`STATIC_DIR`. Every later image of `network` must therefore be built by running
+that repository's `deploy/hosted/aws-image.sh <base image@sha256:digest>` over
+the new base, and the digest it prints is the one to give `deploy.sh`. Deploy
+the base itself and `agriturismopuro.trovato.site` loses its pages and its
+look. The repository is on the Studio only
+(`/Users/jandrews/jesse-runs/local/agriturismopuro.git`); its
+`docs/hosted/AWS.md` has the steps.
 
 `deploy.sh` runs the release's migrations as a Job first; if they fail, the
 running release is untouched. Then it rolls the servers one at a time.

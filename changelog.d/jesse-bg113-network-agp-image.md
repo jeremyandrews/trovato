@@ -1,0 +1,1 @@
+The AWS `network` site runs an image that also carries AgriturismoPuro's plugins, theme and pictures, for the new site `agriturismopuro.trovato.site`. An AWS pod mounts nothing from a host, so what the Studio install mounts is a layer of the image there, and `deploy/aws/README.md` says how every later image of that site has to be built.
