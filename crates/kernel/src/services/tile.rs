@@ -58,6 +58,9 @@ pub struct TileRenderContext<'a> {
     /// placed in a region can filter out, or filter by a field of, the item
     /// it is rendered beside.
     pub current_item: Option<&'a crate::models::Item>,
+    /// The `h2` and `h3` of the page's rendered body, for an "On this page"
+    /// tile: an item page sets them; `None` elsewhere.
+    pub headings: Option<&'a [crate::content::headings::Heading]>,
     /// The arguments of the gather route this page was reached by (B415a):
     /// the route's path segments by name, and the gather arguments they map
     /// to. `None` on a page that is no gather route. A `gather_query` tile
@@ -213,7 +216,12 @@ impl TileService {
 async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
     let body = match tile.tile_type.as_str() {
         "custom_html" => render_custom_html_tile(tile, render)?,
-        "menu" => render_menu_tile(tile, render),
+        "menu" => match tile.config.get("display").and_then(|v| v.as_str()) {
+            Some(display) if DOCS_DISPLAYS.contains(&display) => {
+                return render_docs_tile(tile, display, render);
+            }
+            _ => render_menu_tile(tile, render),
+        },
         "gather_query" => render_gather_tile(tile, render).await?,
         "language_switcher" => render_language_switcher_tile(tile, render)?,
         "user_login" => render_login_tile(tile, render).await?,
@@ -228,13 +236,23 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
 /// The markup every tile shares around its body: the tile's own classes and
 /// id, and its label as a heading.
 fn wrap_tile(tile: &Tile, body: &str) -> String {
+    tile_box(
+        tile,
+        &tile.tile_type,
+        &format!(
+            "<h3 class=\"tile__title\">{label}</h3>\n\
+             <div class=\"tile__content\">\n{body}</div>\n",
+            label = html_escape(&tile.label),
+        ),
+    )
+}
+
+/// The outer `div` of a tile drawn as `kind` (its type, or a docs display).
+fn tile_box(tile: &Tile, kind: &str, inner: &str) -> String {
     format!(
-        "<div class=\"tile tile--{kind} tile--{name}\" id=\"tile-{name}\">\n\
-         <h3 class=\"tile__title\">{label}</h3>\n\
-         <div class=\"tile__content\">\n{body}</div>\n</div>\n",
-        kind = html_escape(&tile.tile_type),
+        "<div class=\"tile tile--{kind} tile--{name}\" id=\"tile-{name}\">\n{inner}</div>\n",
+        kind = html_escape(kind),
         name = html_escape(&tile.machine_name),
-        label = html_escape(&tile.label),
     )
 }
 
@@ -502,10 +520,21 @@ fn render_tile_template(
     render: &TileRenderContext<'_>,
     context: &tera::Context,
 ) -> String {
+    render_template_for(tile, &tile.tile_type, render, context)
+}
+
+/// [`render_tile_template`] for a tile drawn as `kind`: its own type, or a
+/// docs display.
+fn render_template_for(
+    tile: &Tile,
+    kind: &str,
+    render: &TileRenderContext<'_>,
+    context: &tera::Context,
+) -> String {
     let theme = render.state.theme();
     let suggestions = [
-        format!("elements/tile--{}--{}", tile.tile_type, tile.machine_name),
-        format!("elements/tile--{}", tile.tile_type),
+        format!("elements/tile--{kind}--{}", tile.machine_name),
+        format!("elements/tile--{kind}"),
     ];
     let refs: Vec<&str> = suggestions.iter().map(String::as_str).collect();
     let Some(template) = theme.resolve_template(&refs) else {
@@ -707,11 +736,7 @@ async fn render_search_form_tile(tile: &Tile, render: &TileRenderContext<'_>) ->
 /// `main`), filtered for the viewer, from the menus already built for this
 /// render.
 fn render_menu_tile(tile: &Tile, render: &TileRenderContext<'_>) -> String {
-    let menu_name = tile
-        .config
-        .get("menu_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("main");
+    let menu_name = menu_name(tile);
     let mut context = tera::Context::new();
     context.insert("tile", tile);
     context.insert("menu_name", menu_name);
@@ -724,6 +749,71 @@ fn render_menu_tile(tile: &Tile, render: &TileRenderContext<'_>) -> String {
             .unwrap_or_default(),
     );
     render_tile_template(tile, render, &context)
+}
+
+/// The displays a `menu` tile can have beside the menu itself: the docs
+/// tree, the previous and next links, and the "On this page" list. Each is
+/// drawn only on a page its menu links to, through `elements/tile--<display>.html`.
+pub const DOCS_DISPLAYS: &[&str] = &["docs_tree", "docs_pager", "page_contents"];
+
+/// A `menu` tile with one of [`DOCS_DISPLAYS`]: `None` on a page its menu
+/// does not link to, and for a pager with no neighbour or contents with
+/// fewer than three headings.
+///
+/// Drawn without the tile's own title: each is a `nav` labelled from the
+/// locale strings, so the label follows the page's language.
+fn render_docs_tile(tile: &Tile, display: &str, render: &TileRenderContext<'_>) -> Option<String> {
+    let headings = match (display, render.headings) {
+        ("page_contents", Some(headings)) if headings.len() >= 3 => Some(headings),
+        ("page_contents", _) => return None,
+        _ => None,
+    };
+    let menu = render.menus_by_name.get(menu_name(tile))?;
+    let known = render.state.known_languages();
+    let page = |path: &str| {
+        crate::middleware::path_alias::strip_language_prefix(
+            path.split(['?', '#']).next().unwrap_or(path),
+            &known,
+        )
+    };
+    let this_page: Vec<String> = std::iter::once(render.current_path.to_string())
+        .chain(render.current_item.map(|item| format!("/item/{}", item.id)))
+        .chain(
+            render
+                .translations
+                .into_iter()
+                .flatten()
+                .map(|t| t.path.clone()),
+        )
+        .map(|path| page(&path).0)
+        .collect();
+    // A link written with a language prefix is that language's page only,
+    // as the menu's own active marking reads it (`menu::navigation`).
+    let docs = crate::menu::docs::docs_page(menu, |path| {
+        let (path, language) = page(path);
+        language.is_none_or(|l| l == render.language) && this_page.contains(&path)
+    })?;
+    let mut context = tera::Context::new();
+    context.insert("tile", tile);
+    match display {
+        "docs_tree" => context.insert("tree", &docs.tree),
+        "docs_pager" if docs.prev.is_some() || docs.next.is_some() => {
+            context.insert("prev", &docs.prev);
+            context.insert("next", &docs.next);
+        }
+        "page_contents" => context.insert("headings", &headings),
+        _ => return None,
+    }
+    let body = render_template_for(tile, display, render, &context);
+    (!body.is_empty()).then(|| tile_box(tile, display, &body))
+}
+
+/// The menu a `menu` tile names, `main` when it names none.
+fn menu_name(tile: &Tile) -> &str {
+    tile.config
+        .get("menu_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main")
 }
 
 /// Render the chat widget HTML.

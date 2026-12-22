@@ -2,7 +2,7 @@
 //!
 //! The values are checked as the comment forms check them (a subject or a
 //! body, a subject within its limit, a parent on the same item); the text
-//! format as for an administrator: any the site has. Whether the item's type
+//! format: any the site has (with `--as`, one that user may use). Whether the item's type
 //! takes new comments is not asked: that setting decides what visitors may post, and a
 //! closed thread keeps the comments it already has. The database triggers set
 //! the depth, the item's comment count and its search vector, as they do for
@@ -48,9 +48,7 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         .body_format
         .clone()
         .unwrap_or_else(|| "filtered_html".to_string());
-    if !run.formats.contains(&body_format) {
-        anyhow::bail!("text format '{body_format}' is not one the site has");
-    }
+    super::require_format(run, &body_format)?;
     let status = r.status.unwrap_or(CommentStatus::Published.as_i16());
     if CommentStatus::from_i16(status).is_none() {
         anyhow::bail!("status must be 0, 1, 2 or 3, not {status}");

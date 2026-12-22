@@ -76,6 +76,9 @@ pub struct ThemeInfo {
     /// The regions tiles can be placed in: its base's, then its own
     /// (`[[regions]]`); the standard set for the stock theme.
     pub regions: Vec<super::regions::Region>,
+    /// The tiles it places on a site that first uses it (`[[tiles]]`): its
+    /// own, not its base's.
+    pub tiles: Vec<super::default_tiles::DefaultTile>,
     /// The theme directories its templates and static files are looked up
     /// in, the furthest base first and this theme last; empty for stock.
     #[serde(skip)]
@@ -106,6 +109,7 @@ impl ThemeInfo {
             font_budget_reason: String::new(),
             schema: super::settings::ThemeSchema::default(),
             regions: super::regions::standard(),
+            tiles: Vec::new(),
             chain: Vec::new(),
         }
     }
@@ -206,6 +210,9 @@ struct Manifest {
     /// `[[regions]]`: regions this theme adds to its base's.
     #[serde(default)]
     regions: Vec<super::regions::ManifestRegion>,
+    /// `[[tiles]]`: tiles placed on a site the first time it uses the theme.
+    #[serde(default)]
+    tiles: Vec<super::default_tiles::DefaultTile>,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens` (B478b).
     #[serde(flatten)]
     tokens: super::tokens::ManifestTokens,
@@ -325,6 +332,7 @@ pub fn discover_with_refusals(
                 font_budget_reason: manifest.font_budget_reason.clone(),
                 schema: super::settings::ThemeSchema::default(),
                 regions: super::regions::standard(),
+                tiles: Vec::new(),
                 chain: Vec::new(),
             };
             found.retain(|(t, _)| t.machine_name != machine_name);
@@ -426,11 +434,13 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
             };
             let schema = manifest.settings()?.apply(&base_schema, base_is_stock)?;
             let regions = super::regions::combine(&base_regions, &manifest.regions)?;
+            super::default_tiles::check(&manifest.tiles, &regions)?;
             let mut chain = base_chain;
             chain.extend(info.dir.clone());
             Ok(ThemeInfo {
                 schema,
                 regions,
+                tiles: manifest.tiles.clone(),
                 chain,
                 ..info.clone()
             })

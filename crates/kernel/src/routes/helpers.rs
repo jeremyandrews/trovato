@@ -613,6 +613,12 @@ pub async fn inject_site_context_for(
         .get("item")
         .and_then(|value| serde_json::from_value(value.clone()).ok());
 
+    // The `h2` and `h3` of the item route's rendered body, read back the
+    // same way, for an "On this page" tile.
+    let headings: Option<Vec<crate::content::headings::Heading>> = context
+        .get("page_headings")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+
     // The arguments of the gather route this page was reached by, when it was
     // reached by one: the gather route puts them in the context as
     // `route_args`, read back the same way, for a `gather_query` tile set to
@@ -636,6 +642,7 @@ pub async fn inject_site_context_for(
         current_path: &requested_path,
         translations: translations.as_deref(),
         current_item: current_item.as_ref(),
+        headings: headings.as_deref(),
         route_args: route_args.as_ref(),
         assets: &tile_assets,
         visitor_chat,

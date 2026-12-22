@@ -1,0 +1,16 @@
+{#
+  A `menu` tile shown as previous and next links, in the menu's depth first
+  order, on a page its menu links to. Override it for one tile with
+  `elements/tile--docs_pager--{machine_name}.html`.
+
+  Given: `tile` (the tile row), and `prev` and `next`, each `{ title, href }`
+  or null at either end.
+#}
+<nav class="docs-pager" aria-label="{{ t(s='Previous and next page') }}">
+{%- if prev %}
+<a class="docs-pager__link docs-pager__link--prev" href="{{ prev.href }}" rel="prev"><span class="docs-pager__label">{{ t(s='Previous') }}</span> <span class="docs-pager__title">{{ prev.title }}</span></a>
+{%- endif %}
+{%- if next %}
+<a class="docs-pager__link docs-pager__link--next" href="{{ next.href }}" rel="next"><span class="docs-pager__label">{{ t(s='Next') }}</span> <span class="docs-pager__title">{{ next.title }}</span></a>
+{%- endif %}
+</nav>
