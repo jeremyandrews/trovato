@@ -18,6 +18,7 @@
 //! own promoted items, never the network's front page. The network host, a
 //! single site and `header` mode read the network's value.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -81,7 +82,7 @@ pub(crate) async fn render_front_page(
     requested_path: Option<String>,
 ) -> Response {
     let viewer = super::item::get_user_context(session, state).await;
-    let (listing, lead_photo, authors) =
+    let (listing, lead_photo, aside) =
         render_promoted_listing(state, &viewer, &active_language).await;
     let content = listing.html;
 
@@ -99,8 +100,8 @@ pub(crate) async fn render_front_page(
         context.insert("requested_path", requested_path);
     }
     inject_site_context(state, session, &mut context, "/").await;
-    if let Some(authors) = authors {
-        prepend_to_region(&mut context, "sidebar", &authors);
+    if let Some(aside) = aside {
+        prepend_to_region(&mut context, "sidebar", &aside);
     }
 
     match state.theme().render_page(
@@ -469,7 +470,8 @@ fn insert_language_context(context: &mut tera::Context, active_language: &str) {
 ///
 /// A theme with the `lead` signature draws the first items above the list,
 /// and with its sidebar on, also gets each author's latest item from the
-/// same rows, for the sidebar.
+/// same rows, for the sidebar; one with `most_discussed`, with its sidebar
+/// on, the week's most discussed items of those rows.
 async fn render_promoted_listing(
     state: &AppState,
     viewer: &UserContext,
@@ -494,6 +496,18 @@ async fn render_promoted_listing(
         .list_promoted(limit * 3, 0)
         .await
         .unwrap_or_default();
+    // Only a theme that shows comment counts (`most_discussed`: its aside
+    // and its dense rows) keeps them.
+    let signature = state.theme().current_signature();
+    let comments: HashMap<Uuid, i64> = if signature == Some(Signature::MostDiscussed) {
+        candidates
+            .iter()
+            .map(|p| (p.item.id, i64::from(p.comment_count)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let candidates = candidates.into_iter().map(|p| p.item).collect();
     let mut promoted = state
         .items()
         .filter_page_for_view(candidates, viewer, "view", limit as usize)
@@ -507,20 +521,21 @@ async fn render_promoted_listing(
     if promoted.is_empty() {
         return (crate::display::post_list::Drawn::default(), None, None);
     }
-    let theme = state.theme();
+    let sidebar = state.theme().current_settings().sidebar;
     let stories = Stories {
-        lead: theme.current_signature() == Some(Signature::Lead),
+        lead: signature == Some(Signature::Lead),
         // "Latest from each author": each author's newest item, newest
         // first. By `created`, not list order: the list puts sticky items
         // first.
-        latest: (theme.current_signature() == Some(Signature::Lead)
-            && theme.current_settings().sidebar == Some(Sidebar::Right))
-        .then(|| latest_of_each_author(&promoted)),
+        latest: (signature == Some(Signature::Lead) && sidebar == Some(Sidebar::Right))
+            .then(|| latest_of_each_author(&promoted)),
+        discussed: signature == Some(Signature::MostDiscussed)
+            && sidebar.is_some_and(|s| s != Sidebar::None),
+        comments,
     };
     let Some(lead) = lead else {
-        let (drawn, authors) =
-            draw_promoted(state, viewer, promoted, language, &[], &stories).await;
-        return (drawn, None, authors);
+        let (drawn, aside) = draw_promoted(state, viewer, promoted, language, &[], &stories).await;
+        return (drawn, None, aside);
     };
 
     // The lead leaves the list, and its file rides the list's own lookup.
@@ -529,7 +544,7 @@ async fn render_promoted_listing(
     // that case alone costs the second lookup.
     let all = promoted.clone();
     promoted.remove(0);
-    let (mut drawn, authors) =
+    let (mut drawn, aside) =
         draw_promoted(state, viewer, promoted, language, &[lead], &stories).await;
     let photo = drawn.files.remove(&lead).filter(|file| {
         file["mime"]
@@ -537,19 +552,23 @@ async fn render_promoted_listing(
             .is_some_and(|m| m.starts_with("image/"))
     });
     if photo.is_none() {
-        let (drawn, authors) = draw_promoted(state, viewer, all, language, &[], &stories).await;
-        return (drawn, None, authors);
+        let (drawn, aside) = draw_promoted(state, viewer, all, language, &[], &stories).await;
+        return (drawn, None, aside);
     }
-    (drawn, photo, authors)
+    (drawn, photo, aside)
 }
 
-/// What a theme with the `lead` signature asks of the front page's list.
+/// What a theme's signature asks of the front page's list.
 struct Stories {
     /// The first rows are drawn above the list.
     lead: bool,
     /// The items "Latest from each author" names, in order, when the
     /// sidebar is on.
     latest: Option<Vec<Uuid>>,
+    /// "Most discussed this week" opens the sidebar.
+    discussed: bool,
+    /// Each item's stored comment count.
+    comments: HashMap<Uuid, i64>,
 }
 
 /// Each author's newest item of `items`, newest first.
@@ -570,8 +589,8 @@ fn latest_of_each_author(items: &[crate::models::Item]) -> Vec<Uuid> {
 
 /// The promoted `items` drawn as the front page's list, with the files of
 /// `also` resolved in the same lookup and returned in `files`; the HTML is
-/// empty when there are no items. With `stories.latest`, also the author
-/// sidebar's list, from the same rows.
+/// empty when there are no items. With `stories.latest` or
+/// `stories.discussed`, also the sidebar's list, from the same rows.
 async fn draw_promoted(
     state: &AppState,
     viewer: &UserContext,
@@ -610,12 +629,16 @@ async fn draw_promoted(
             title: item.title,
             fields: item.fields,
             files: std::collections::HashMap::new(),
+            comments: stories.comments.get(&item.id).copied(),
         })
         .collect();
-    let authors = stories
-        .latest
-        .as_deref()
-        .map(|latest| latest_by_author(&rows, latest));
+    let aside = match &stories.latest {
+        Some(latest) => Some(latest_by_author(&rows, latest)),
+        None => stories
+            .discussed
+            .then(|| most_discussed(&rows, chrono::Utc::now().timestamp()))
+            .flatten(),
+    };
     let has_rows = !rows.is_empty();
     let mut drawn = crate::display::post_list::render(
         state,
@@ -632,7 +655,15 @@ async fn draw_promoted(
     } else {
         String::new()
     };
-    (drawn, authors)
+    (drawn, aside)
+}
+
+/// A row's address: its alias, else `/item/<id>`.
+fn href(row: &crate::display::listing::Row) -> Option<String> {
+    row.meta
+        .url
+        .clone()
+        .or_else(|| Some(format!("/item/{}", row.id?)))
 }
 
 /// "Latest from each author": the rows `latest` names, in its order,
@@ -643,10 +674,7 @@ fn latest_by_author(rows: &[crate::display::listing::Row], latest: &[Uuid]) -> S
         .filter_map(|id| rows.iter().find(|row| row.id == Some(*id)))
         .filter_map(|row| {
             let author = row.meta.author.as_ref()?;
-            let href = match (&row.meta.url, row.id) {
-                (Some(url), _) => url.clone(),
-                (None, id) => format!("/item/{}", id?),
-            };
+            let href = href(row)?;
             Some(format!(
                 "<li><span class=\"author-latest__name\">{}</span> <a href=\"{}\">{}</a></li>",
                 crate::i18n::data_html(&author.name),
@@ -660,6 +688,41 @@ fn latest_by_author(rows: &[crate::display::listing::Row], latest: &[Uuid]) -> S
          <h2 id=\"author-latest\">{}</h2><ul>{items}</ul></section>",
         crate::i18n::html("Latest from each author", &[])
     )
+}
+
+/// The most comments a post has among `rows` written in the seven days
+/// before `now`, most first, newest first among equals: at most five, none
+/// without comments, linked with their count. `None` when there is none.
+fn most_discussed(rows: &[crate::display::listing::Row], now: i64) -> Option<String> {
+    const WEEK: i64 = 7 * 24 * 3600;
+    let mut discussed: Vec<(i64, i64, &crate::display::listing::Row)> = rows
+        .iter()
+        .filter_map(|row| {
+            let created = row.meta.created.filter(|c| *c > now - WEEK)?;
+            Some((row.comments.filter(|n| *n > 0)?, created, row))
+        })
+        .collect();
+    discussed.sort_by_key(|&(count, created, _)| std::cmp::Reverse((count, created)));
+    let items: String = discussed
+        .iter()
+        .take(5)
+        .filter_map(|(count, _, row)| {
+            let href = href(row)?;
+            Some(format!(
+                "<li><a href=\"{}\">{}</a> <span class=\"most-discussed__count\">{}</span></li>",
+                tera::escape_html(&href),
+                crate::i18n::data_html(&row.title),
+                crate::i18n::html_count("{count} comment", "{count} comments", *count)
+            ))
+        })
+        .collect();
+    (!items.is_empty()).then(|| {
+        format!(
+            "<section class=\"most-discussed\" aria-labelledby=\"most-discussed\">\
+             <h2 id=\"most-discussed\">{}</h2><ol>{items}</ol></section>",
+            crate::i18n::html("Most discussed this week", &[])
+        )
+    })
 }
 
 /// `html` drawn first in the page's region `name`, before its tiles.

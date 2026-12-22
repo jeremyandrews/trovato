@@ -5,7 +5,8 @@
 //! The words are `assets/demo/themes.toml`; the photos sit beside it, with
 //! where each came from in `SOURCES.md`. Every account, file, post and comment
 //! id, and each site's tenant id, is derived from its name in that file and
-//! every date is written there, so the same file always writes the same rows.
+//! every date is written there, so the same file always writes the same rows,
+//! but for a `recent` site's dates, moved whole days to the current week.
 //! The sites are made by `create_site_with_id`, the path `trovato site create`
 //! takes, with those ids.
 //!
@@ -84,6 +85,10 @@ struct Site {
     slogan: Option<String>,
     /// The site's `venue` variable (`theme::venue`), as written.
     venue: Option<toml::Value>,
+    /// Its posts move by whole days so the newest is from yesterday: a
+    /// news site's "this week" is the current one.
+    #[serde(default)]
+    recent: bool,
     post: Vec<Post>,
     /// Config menus, each link's parent named by its path.
     #[serde(default)]
@@ -198,6 +203,20 @@ fn timestamp(date: &str) -> Result<i64> {
             .and_utc()
             .timestamp(),
     )
+}
+
+/// The seconds, whole days, that move the newest of `posts` to the day
+/// before `today`.
+fn recent_shift(posts: &[Post], today: chrono::NaiveDate) -> Result<i64> {
+    let newest = posts
+        .iter()
+        .map(|p| p.date.as_str())
+        .max()
+        .unwrap_or_default();
+    let day = chrono::DateTime::from_timestamp(timestamp(newest)?, 0)
+        .context("a post date out of range")?
+        .date_naive();
+    Ok((today - day - chrono::Duration::days(1)).num_seconds())
 }
 
 /// The fields of `demo_post`.
@@ -503,6 +522,11 @@ pub async fn seed(
             write_index(pool, site, tenant, label).await?;
         }
 
+        let shift = if site.recent {
+            recent_shift(&site.post, chrono::Utc::now().date_naive())?
+        } else {
+            0
+        };
         for post in &site.post {
             let key = format!("{}:{}", site.machine_name, post.title);
             let mut fields = serde_json::json!({
@@ -555,7 +579,7 @@ pub async fn seed(
                 bail!("{key}: {}", refused.join("; "));
             }
             let item = id(&format!("item:{key}"));
-            let created = timestamp(&post.date)?;
+            let created = timestamp(&post.date)? + shift;
             let author = crate::services::tenant_service::site_account_id(
                 tenant,
                 id(&format!("user:{}", post.author)),
@@ -865,6 +889,46 @@ mod tests {
             })
         };
         Some((string(key), string("base")))
+    }
+
+    /// A recent site's newest post lands on the day before the run, at its
+    /// own time of day, and every post keeps its distance from it.
+    #[test]
+    fn a_recent_site_moves_its_newest_post_to_yesterday() {
+        let posts: Vec<Post> = ["2025-11-24 09:00", "2025-11-17 08:30"]
+            .iter()
+            .map(|date| Post {
+                title: String::new(),
+                author: String::new(),
+                date: (*date).to_string(),
+                language: english(),
+                body: String::new(),
+                image: None,
+                place: None,
+                conditions: None,
+                position: None,
+                category: None,
+                sticky: false,
+                promote: true,
+                price: None,
+                alias: None,
+                format: filtered_html(),
+                blocks: None,
+                it: None,
+                comment: Vec::new(),
+            })
+            .collect();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let shift = recent_shift(&posts, today).unwrap();
+        let moved = |date: &str| timestamp(date).unwrap() + shift;
+        assert_eq!(
+            moved("2025-11-24 09:00"),
+            timestamp("2026-12-20 09:00").unwrap()
+        );
+        assert_eq!(
+            moved("2025-11-17 08:30"),
+            timestamp("2026-12-13 08:30").unwrap()
+        );
     }
 
     /// Every theme under `themes/` names the demo site its signature is

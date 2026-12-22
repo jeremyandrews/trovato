@@ -163,6 +163,7 @@ impl FilteredHtmlFilter {
         "pre",
         "code",
         "table",
+        "caption",
         "thead",
         "tbody",
         "tr",

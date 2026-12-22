@@ -280,6 +280,84 @@ fn trim_entity_text(text: &str, left: usize, unit: Unit) -> (String, bool) {
     }
 }
 
+/// `html` (markup already through its text format) with each outermost
+/// table inside a box that scrolls it, never the page: focusable, so a
+/// keyboard can scroll it, and a region named by the table's caption, or
+/// "Table" for a table without one. Text with no table comes back as it
+/// was.
+pub fn scroll_tables(html: String) -> String {
+    if opens_at(&html).is_none() {
+        return html;
+    }
+    let mut out = String::with_capacity(html.len() + 128);
+    let mut rest = html.as_str();
+    while let Some(start) = opens_at(rest) {
+        let end = start + table_len(&rest[start..]);
+        let table = &rest[start..end];
+        let name = own_caption(table)
+            .map(crate::content::page_meta::plain_text)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| crate::i18n::text("Table", &[]));
+        out.push_str(&rest[..start]);
+        out.push_str("<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"");
+        out.push_str(&crate::routes::helpers::html_escape(&name));
+        out.push_str("\">");
+        out.push_str(table);
+        out.push_str("</div>");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `html` starts with a `<table` tag: the name followed by a space
+/// or `>`, so `<tbody` and `<tablex` are not one.
+fn is_open(html: &str) -> bool {
+    html.starts_with("<table") && matches!(html.as_bytes().get(6), Some(b' ' | b'>'))
+}
+
+/// Where the first `<table` tag in `html` starts.
+fn opens_at(html: &str) -> Option<usize> {
+    html.match_indices("<table")
+        .map(|(at, _)| at)
+        .find(|&at| is_open(&html[at..]))
+}
+
+/// The length of the table `html` starts with, through the `</table>` that
+/// closes it (nested tables counted), or all of `html` when none does. One
+/// pass over the tags: nesting never makes it look again at text it passed.
+fn table_len(html: &str) -> usize {
+    const CLOSE: &str = "</table>";
+    let mut depth = 0usize;
+    let mut at = 0;
+    while let Some(found) = html[at..].find('<') {
+        let tag = &html[at + found..];
+        if tag.starts_with(CLOSE) {
+            at += found + CLOSE.len();
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            depth += usize::from(is_open(tag));
+            at += found + 1;
+        }
+    }
+    html.len()
+}
+
+/// The inner markup of the caption `table` (starting with its own `<table`)
+/// holds before any table nested in it: a nested table's caption is not its.
+fn own_caption(table: &str) -> Option<&str> {
+    let body = &table[1..];
+    let end = opens_at(body).unwrap_or(body.len());
+    let at = body[..end].find("<caption")?;
+    let inner = &body[at..end];
+    let open = inner.find('>')? + 1;
+    let close = inner.find("</caption>")?;
+    inner.get(open..close)
+}
+
 /// The decimal and thousands separators of a locale.
 pub fn separators(locale: &str) -> (char, char) {
     match locale.split('-').next().unwrap_or(locale) {
@@ -746,5 +824,54 @@ mod tests {
             relative(d, 1_000_000 + 3_600 * 5, "days"),
             (0, "days", false)
         );
+    }
+
+    /// Each outermost table gets one box, named by its own caption; a
+    /// nested table rides inside its parent's box, an unclosed table runs to
+    /// the end, and text with no table is returned untouched.
+    #[test]
+    fn only_outermost_tables_get_a_box_named_by_their_own_caption() {
+        let boxed = |name: &str, table: &str| {
+            format!(
+                "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"{name}\">{table}</div>"
+            )
+        };
+        let inner = "<table><caption>Inner</caption><tbody><tr><td>x</td></tr></tbody></table>";
+        let nested = format!("<table><tbody><tr><td>{inner}</td></tr></tbody></table>");
+        let captioned = "<table class=\"t\"><caption>Tides <em>&amp; winds</em></caption></table>";
+        let cases: Vec<(String, String)> = vec![
+            (
+                "<p>No table, <tbody> or <tablex>.</p>".into(),
+                "<p>No table, <tbody> or <tablex>.</p>".into(),
+            ),
+            (captioned.into(), boxed("Tides &amp; winds", captioned)),
+            (nested.clone(), boxed("Table", &nested)),
+            (
+                format!("<p>a</p>{inner}<p>b</p>{nested}"),
+                format!(
+                    "<p>a</p>{}<p>b</p>{}",
+                    boxed("Inner", inner),
+                    boxed("Table", &nested)
+                ),
+            ),
+            (
+                "<table><tr><td>open".into(),
+                boxed("Table", "<table><tr><td>open"),
+            ),
+            (
+                "<table><caption>Naïve café</caption></table>".into(),
+                boxed("Naïve café", "<table><caption>Naïve café</caption></table>"),
+            ),
+        ];
+        for (html, want) in cases {
+            assert_eq!(scroll_tables(html.clone()), want, "{html}");
+        }
+        // Deep nesting is one box around the whole of it.
+        let deep = format!(
+            "{}{}",
+            "<table><tr><td>".repeat(500),
+            "</td></tr></table>".repeat(500)
+        );
+        assert_eq!(scroll_tables(deep.clone()), boxed("Table", &deep));
     }
 }

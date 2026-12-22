@@ -2304,6 +2304,7 @@ fn a_summary_only_feed_draws_only_the_summary() {
             }),
             meta: trovato_kernel::display::plan::ItemMeta::default(),
             files: std::collections::HashMap::new(),
+            comments: None,
         };
         let viewer = trovato_kernel::tap::UserContext::anonymous();
         let stages = [trovato_kernel::models::stage::LIVE_STAGE_ID];
