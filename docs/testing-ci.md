@@ -728,7 +728,13 @@ ended without it) is not an error: the wait prints a notice, the gate prints
 `note: the prebuilt manifest has no ...  so the gate builds ...` and builds
 those binaries itself with `cargo test --no-run`, as it built every one of
 them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
-re-run after the artifacts expired still works. The proof that it catches
+re-run after the artifacts expired still works. Such a build starts from Build
+tests' `Swatinem/rust-cache` entry when `main` has one (only a Build tests run
+on a hosted runner saves it), which the gate restores and never saves.
+rust-cache hashes every `CARGO` and `RUST` variable into its key, so
+flake-gate.yml must set exactly those Build tests has, `RUST_TOOLCHAIN`
+included; `ci-check-cache-env` (`crates/ci-tools`) fails when they differ.
+The proof that it catches
 each cause is
 [b575n-gate-proof.md](design/ci-flakes-2026-12/b575n-gate-proof.md).
 

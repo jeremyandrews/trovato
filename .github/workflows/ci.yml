@@ -74,6 +74,12 @@ env:
   # `channel` (see the bump-protocol comment there). dtolnay/rust-toolchain
   # requires an explicit toolchain and does NOT read rust-toolchain.toml, so CI
   # pins the version here; centralizing it in one env var keeps every job in sync.
+  # rust-cache hashes it into every key, so flake-gate.yml repeats it to restore
+  # Build tests' cache. A bump changes every workflow's copy, not only this one:
+  # ci-check-cache-env (crates/ci-tools, run by scripts/ci-scripts-test.sh)
+  # names each that is not that channel. That is written here because
+  # rust-cache hashes rust-toolchain.toml whole, comments included, so a note
+  # there would make every cache cold.
   RUST_TOOLCHAIN: "1.97.0"
   # Incremental artifacts are pure bloat in CI (no edit-rebuild loop) and add to
   # the target/ size that exhausts the runner disk during linking — see the Test
