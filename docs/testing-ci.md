@@ -87,6 +87,45 @@ outcome of the plugin build. In the Test job, from the unpacking on, each
 step runs on the outcome of the one before it in its chain, not on the
 default `success()`, so the budget steps still run after a failing guard.
 
+### Site manifest changes
+
+A deploy or a rollback commits new image digests to `deploy/aws/sites/<site>/`,
+and no Rust code or image is built from that directory. So `ci.yml` and
+`docker-publish.yml` exclude `deploy/aws/sites/` as they do Markdown, and
+`.github/workflows/site-manifests.yml` runs on it instead:
+
+- **Infrastructure**: `scripts/ci-infra-check.sh`, through the reusable
+  workflow `infrastructure.yml`, which `ci.yml` calls on every full run too, so
+  the tools' versions and checksums are in one place. Among its checks, the
+  committed manifests hold no `${NAME}` placeholder and pass kubeconform in
+  strict mode, as the ones rendered from the fixture do.
+- **Provenance comments**: `scripts/provenance-check.sh`, which reads every
+  tracked file.
+
+Three other guards read that directory and need a macOS runner or a Rust build:
+the bash 3.2 check, `ci-check-no-new-python` and `site_word_guard_test`. The
+infrastructure checks refuse what each would find there: any file but `.yaml`
+and `.yaml.template`, a first line starting `#!`, and the word "blog" outside
+`trovato.blog` and `trovato_blog`. A new test or guard that reads
+`deploy/aws/sites/` has to run in `site-manifests.yml` too.
+
+| The pull request changes | "CI is green" means |
+| --- | --- |
+| Only `deploy/aws/sites/`, with or without Markdown | Site manifests (both jobs), Attribution and the Flake gate pass. There is no `CI` run to wait for. |
+| `deploy/aws/sites/` and anything else | The above, and the whole `CI` run. The infrastructure checks run in both. |
+| Nothing under `deploy/aws/sites/` | As before: the `CI` run, Attribution and the Flake gate. |
+
+A Markdown file that `ci.yml` lists by name (a test reads it) counts as
+"anything else". The Flake gate and Attribution are the required checks and
+have no path filter. The gate selects no test for such a change, so it does
+not wait for a `CI` run. Site manifests is not a required check, because it does
+not report on other pull requests: look at it before merging.
+
+Only `deploy/aws/sites/` is excluded; the rest of `deploy/` runs the whole
+`CI`. `ci-check-site-manifests` (`crates/ci-tools`, run by
+`scripts/ci-scripts-test.sh`) fails when a filter of `ci.yml` drops or widens
+the exclusion, or when `site-manifests.yml` stops covering the directory.
+
 ### Compile once
 
 Until B219 every Test shard compiled: shard 1 the library unit tests, shard
