@@ -2863,3 +2863,69 @@ fn flake_daily_an_item_past_the_budget_does_not_cut_a_slice_per_item() {
     assert_eq!(p.days, 40, "{}", String::from_utf8_lossy(&out));
     assert!(p.slice_seconds.iter().all(|s| *s <= 20_000.0 + 1e-6));
 }
+
+#[test]
+fn test_a_fixture_a_helper_module_names_selects_only_the_targets_using_that_module() {
+    let r = Repo::new();
+    // Committed: a helper module that names a fixture directory, a target
+    // that uses it through its path, and one that only shares a word with it.
+    r.write(
+        "crates/kernel-test-common/src/perf.rs",
+        "fn expectations_path() -> &'static str {
+    \"crates/kernel/tests/fixtures/performance_counts/\"
+}
+
+pub fn check() -> &'static str {
+    expectations_path()
+}
+
+pub fn unrelated() -> u32 {
+    3
+}
+",
+    );
+    r.write(
+        "crates/kernel/tests/perf_test.rs",
+        "#[test]\nfn counts() {\n    let _ = common::perf::check();\n}\n",
+    );
+    r.write(
+        "crates/kernel/tests/zeta_test.rs",
+        "#[test]\nfn z() {\n    let check = 1;\n    assert_eq!(check, 1);\n}\n",
+    );
+    sh(&r.root, &["git", "add", "-A"]);
+    sh(
+        &r.root,
+        &[
+            "git",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "perf module",
+        ],
+    );
+    r.write(
+        "crates/kernel/tests/fixtures/performance_counts/page_5.toml",
+        "statements = 1\n",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "perf_test", "*")]));
+    // A change to the module itself still reaches by name, as before.
+    r.edit(
+        "crates/kernel-test-common/src/perf.rs",
+        "    3\n",
+        "    3 + 0\n",
+    );
+    assert!(!r.picks().contains(&k("it", KERNEL, "zeta_test", "*")));
+    r.edit(
+        "crates/kernel-test-common/src/perf.rs",
+        "    expectations_path()\n",
+        "    expectations_path().trim()\n",
+    );
+    assert!(r.picks().contains(&k("it", KERNEL, "zeta_test", "*")));
+}

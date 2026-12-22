@@ -33,6 +33,11 @@
 //! * A changed fixture that is not Rust (a data file under a `tests/`
 //!   directory, anything in a test plugin, plugins/test_*) selects every test
 //!   of each file that names the file, a directory it is in, or the plugin.
+//!   A shared helper that names one counts as changed, except a helper module
+//!   of its own below the crate root (`perf.rs`, reached as `common::perf`):
+//!   there the names are followed inside that module only, and select the
+//!   files that use one through the module's path, so a common word in it
+//!   (`check`) does not reach every test.
 //! * Lines that are only whitespace or comments select nothing; a line of a
 //!   string literal is code. Production code outside test modules selects
 //!   nothing: the gate is about tests. Doc tests, the Playwright specs under
