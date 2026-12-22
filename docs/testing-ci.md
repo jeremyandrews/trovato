@@ -12,10 +12,10 @@ and a sixth holds them to their time budgets (B219, "Compile once" below):
 
 **Build tests** builds the WASM plugins (`scripts/ci-build-plugins.sh`) and
 every integration test target once, in one cargo invocation
-(`PREBUILD=<manifest> BUNDLE_PARTS=$(nproc) ./scripts/ci-test-shard.sh`): the
-kernel's ~400 targets as one bundle a core, the targets of the other packages
-as their own binaries, and the binary the tests start (`trovato`).
-It packs them, the manifest that names them and the plugins
+(`PREBUILD=<manifest> BUNDLE_PARTS=4 ./scripts/ci-test-shard.sh`): the
+kernel's ~400 targets as one bundle a core, four at most, the targets of the
+other packages as their own binaries, and the binary the tests start
+(`trovato`). It packs them, the manifest that names them and the plugins
 into one artifact, `prebuilt-tests`.
 
 **Test**, six shards (four until B619a). Each shard is one runner with its
@@ -137,7 +137,7 @@ fixture four times. Now:
 - **One build of the integration targets.** `PREBUILD` gives
   `scripts/ci-test-shard.sh` every target, not one shard's, and it builds
   the kernel's bundleable ones as `ci_shard_bundle_all_1` to `_N`
-  (`BUNDLE_PARTS`, the runner's `nproc`, round robin in name order), the
+  (`BUNDLE_PARTS`, the smaller of the runner's `nproc` and 4, round robin in name order), the
   others as their own binaries, in one cargo invocation, and writes the manifest:
 
   ```text
@@ -147,13 +147,13 @@ fixture four times. Now:
   bin <executable>                             a binary the tests start (CARGO_BIN_EXE_<name>)
   ```
 
-  One bundle a core, not one: rustc checks a crate on one core, so one
+  One bundle a core up to four, not one: rustc checks a crate on one core, so one
   bundle of every target held one core for minutes while the runner's
   others idled. Measured locally, one bundle took 156 s of wall time for
   206 s of CPU and 9.7 GB at its peak; four took 48 s for 226 s and 3.3 GB.
-  The number follows the runner's cores (4 on GitHub's runners, 8 on the
-  self hosted one), not the shard count, so the build does not depend on
-  how the tests are shared out.
+  The number is 4 on GitHub's runners and on the self hosted one (why not
+  its 8: "Build tests on the self hosted runner", below), whatever the shard
+  count, so the build does not depend on how the tests are shared out.
 - **Shards that only run.** `PREBUILT` runs the shard's targets from the
   binaries the manifest names: the same partition, each kernel target in a
   process of its own from the bundle that holds it with its `--exact` test
@@ -255,7 +255,49 @@ which is the workspace on a hosted runner). Checkout, the disk reclaim and
 its wait, `dtolnay/rust-toolchain` and both cache steps run only on hosted
 runners: there is no sudo there, the slot is the toolchain and the cache,
 and a self hosted build must never save the rust-cache key the hosted jobs
-restore. `BUNDLE_PARTS` is `nproc` everywhere: 4 hosted, 8 there.
+restore.
+
+**Four bundles there, not eight.** `BUNDLE_PARTS` is the smaller of `nproc`
+and 4 everywhere. Each bundle links its own copy of the kernel, and the
+self hosted runner uploads at 3 to 5 MB/s, so the artifact's size is minutes
+of the job. Measured on one slot on 2026-12-22, each build after a one line
+edit in the kernel library:
+
+| Bundles | Integration build | Pack | Upload | Artifact |
+|---|---|---|---|---|
+| 8 | 651 s | 16 s | 302 s | 1.24 GB |
+| 4 | 679 s, 702 s | 10 s, 10 s | 167 s, 160 s | 0.73 GB |
+
+**Incremental compilation stays off there** (`CARGO_INCREMENTAL: 0`, as in
+every job). It was measured, because `target/` outlives the job. Every build
+below recompiled the kernel, on the same slot; the last column is what the
+slot had built just before, which matters only to an incremental build:
+
+| Bundles | Incremental | Integration build | CPU | Artifact | After |
+|---|---|---|---|---|---|
+| 8 | off | 651 s | 1816 s | 1.24 GB | anything |
+| 8 | on | 109 s | 288 s | 1.24 GB | the same commit, one line edited |
+| 4 | off | 645 to 702 s (4 builds) | 1525 to 1754 s | 0.73 to 0.74 GB | anything |
+| 4 | on | 84 s | 188 s | 0.74 GB | the same commit, one line edited |
+| 4 | on | 283 s | 743 s | 0.74 GB | an earlier push to the same pull request |
+| 4 | on | 763 s | 1783 s | 0.74 GB | a commit about 12 pull requests older |
+| 4 | on | 594 s, then 758 to 829 s (5 builds) | 1408 s, then 1511 to 1738 s | 0.74 GB | another branch |
+
+The six builds in the last row, and the one after an earlier push, replay
+the commits one slot really built that day, in their order. (Between the
+first of them and the build before it, a build with incremental compilation
+off was started and cancelled.) Other jobs shared the machine during most of
+them, so compare their CPU time, not their wall time. The artifact is the
+same size either way.
+
+So the gain is large when a slot builds the same branch twice running. After
+a different branch or a distant commit there was none on average: 1646 CPU
+seconds over those seven builds, 1629 over the four without it. And that is
+the usual case: the slots are shared, and on
+2026-12-22 only 2 of 42 kernel builds followed a build of the same branch in
+their slot. The incremental data also added 13 GiB to `target/`, which the
+slot script deletes whole over 40 GiB. It would be worth another look if a
+slot were ever tied to a branch.
 
 **Rollback.** Set `TROVATO_SELF_HOSTED` to anything but `on`, or delete
 it, and every run goes back to `ubuntu-latest` at once; reverting the pull

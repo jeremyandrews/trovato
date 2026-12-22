@@ -517,19 +517,28 @@ jobs:
       # binary.
       #
       # BUNDLE_PARTS: the kernel's targets as one bundle for each of the
-      # runner's cores (`nproc`: 4 on GitHub's runners, 8 on the self hosted
-      # one) rather than one bundle. rustc checks a crate on one core, so one
-      # bundle of ~400 targets kept one core busy for minutes while the
-      # others idled (locally, 156 s of wall time for 206 s of CPU, and 9.7 GB
-      # at its peak). A shard does not care which part holds a target: the
-      # manifest says.
+      # runner's cores (`nproc`), four at most, rather than one bundle. rustc
+      # checks a crate on one core, so one bundle of ~400 targets kept one
+      # core busy for minutes while the others idled (locally, 156 s of wall
+      # time for 206 s of CPU, and 9.7 GB at its peak). A shard does not care
+      # which part holds a target: the manifest says.
+      #
+      # Four at most because of the artifact's size and the self hosted
+      # runner's upload speed: each bundle links its own copy of the kernel,
+      # so a bundle for each of that runner's 8 threads made the artifact
+      # 1.24 GB, not 0.73 GB, and it uploads at 3 to 5 MB/s. The build itself
+      # takes half a minute longer, the upload over two minutes less
+      # (docs/testing-ci.md, "Build tests on the self hosted runner"). GitHub's runners have 4 cores, so nothing
+      # changes there.
       - name: Build the integration tests
         working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         env:
           PREBUILD: target/ci-prebuilt/manifest.txt
         run: |
           BUNDLE_PARTS=$(nproc)
+          if [ "$BUNDLE_PARTS" -gt 4 ]; then BUNDLE_PARTS=4; fi
           export BUNDLE_PARTS
+          echo "BUNDLE_PARTS=$BUNDLE_PARTS"
           mkdir -p target/ci-prebuilt
           ./scripts/ci-test-shard.sh
 
