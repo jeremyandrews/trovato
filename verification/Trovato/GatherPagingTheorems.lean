@@ -541,16 +541,60 @@ theorem no_skip_no_repeat_prefix (db : Db) (cfg : Config) (size K : Nat)
   exact ((hpre.sublist.trans List.filter_sublist).map _).nodup hnd
 
 
-/-- **Reconstruction soundness.** The item rebuilt from the guaranteed
-columns gives the same facts, and so the same decision, as the full item. -/
-theorem reconstruction_sound (env : Env) (operation : String) (item : Item) :
-    (decide_item_access (accessFacts env operation (Item.rebuild item.columns))).allowed =
-      (decide_item_access (accessFacts env operation item)).allowed := by
+/-- The rebuilt item and the full item give the same access facts, for a
+gather whose projections leave every access column the item's own. -/
+theorem reconstruction_facts (env : Env) (operation : String) (item : Item)
+    (fields : List Projection) (stand : AccessColumns)
+    (hown : ∀ col ∈ ACCESS_COLUMNS, ownColumn fields col = true) :
+    accessFacts env operation (Item.rebuild (item.projectedColumns fields stand)) =
+      accessFacts env operation item := by
+  have hid := hown "id" (by simp [ACCESS_COLUMNS])
+  have hty := hown "type" (by simp [ACCESS_COLUMNS])
+  have hst := hown "status" (by simp [ACCESS_COLUMNS])
+  have hau := hown "author_id" (by simp [ACCESS_COLUMNS])
+  have hsg := hown "stage_id" (by simp [ACCESS_COLUMNS])
+  simp only [Item.projectedColumns, hid, hty, hst, hau, hsg, ite_true]
   rfl
 
-/-- The rebuilt item and the full item give the same access facts. -/
-theorem reconstruction_facts (env : Env) (operation : String) (item : Item) :
-    accessFacts env operation (Item.rebuild item.columns) = accessFacts env operation item := rfl
+/-- **Reconstruction soundness.** For a gather whose projections leave every
+access column the item's own, the item rebuilt from the row is decided as
+the full item is. -/
+theorem reconstruction_sound (env : Env) (operation : String) (item : Item)
+    (fields : List Projection) (stand : AccessColumns)
+    (hown : ∀ col ∈ ACCESS_COLUMNS, ownColumn fields col = true) :
+    (decide_item_access
+        (accessFacts env operation (Item.rebuild (item.projectedColumns fields stand)))).allowed =
+      (decide_item_access (accessFacts env operation item)).allowed := by
+  rw [reconstruction_facts env operation item fields stand hown]
+
+/-- A gather that projects nothing but the base table's columns under their
+own names (`SELECT item.*` among them) leaves every access column its own. -/
+theorem ownColumn_of_plain (fields : List Projection)
+    (h : ∀ f ∈ fields, f.label = none ∧ f.table_alias = none ∧ ∀ c, f.field_name ≠ "fields." ++ c)
+    (col : String) : ownColumn fields col = true := by
+  simp only [ownColumn, List.all_eq_true]
+  intro f hf
+  obtain ⟨hl, ht, hp⟩ := h f hf
+  have hpre : (f.field_name == "fields." ++ col) = false := beq_eq_false_iff_ne.mpr (hp col)
+  by_cases hn : f.field_name = col
+  · simp [Projection.isBase, hn, ht]
+  · simp [Projection.shadows, Projection.isBase, hl, hpre, hn]
+
+/-- **Reconstruction past a shadowed column.** Where a projection takes the
+name of an access column and is not that base column, the rebuilt item reads
+that projection's value (`stand`), not the item's: the access pass then decides
+on the stand in. -/
+theorem reconstruction_shadowed (item : Item) (fields : List Projection) (stand : AccessColumns) :
+    (ownColumn fields "id" = false → (Item.rebuild (item.projectedColumns fields stand)).id = stand.id) ∧
+    (ownColumn fields "type" = false →
+      (Item.rebuild (item.projectedColumns fields stand)).item_type = stand.item_type) ∧
+    (ownColumn fields "status" = false →
+      (Item.rebuild (item.projectedColumns fields stand)).status = stand.status) ∧
+    (ownColumn fields "author_id" = false →
+      (Item.rebuild (item.projectedColumns fields stand)).author_id = stand.author_id) ∧
+    (ownColumn fields "stage_id" = false →
+      (Item.rebuild (item.projectedColumns fields stand)).stage_id = stand.stage_id) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;> simp [Item.rebuild, Item.projectedColumns, h]
 
 
 /-- The database over `rows` with the order `ORDER BY key, id`, when the ids

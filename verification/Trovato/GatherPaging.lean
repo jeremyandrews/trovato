@@ -222,10 +222,51 @@ structure AccessColumns where
   stage_id : String
   access_fields : List (String × String)
 
-/-- The columns `add_access_columns` guarantees a gather row carries. -/
-def Item.columns (item : Item) : AccessColumns :=
-  { id := item.id, item_type := item.item_type, status := item.status, kind := item.kind
-    author_id := item.author_id, stage_id := item.stage_id, access_fields := item.access_fields }
+/-- A projected field of the gather (`QueryField`), as `add_access_columns`
+reads it: the name projected, its label and the joined table it is read from
+(the base table when `none`). -/
+structure Projection where
+  field_name : String
+  label : Option String
+  table_alias : Option String
+
+/-- `ACCESS_COLUMNS` (`gather/access.rs`): the base columns the access pass
+reads under their own names. -/
+def ACCESS_COLUMNS : List String := ["id", "type", "status", "author_id", "stage_id"]
+
+/-- `add_access_columns`' test for a column a projection already supplies, so
+the base column is not added: the projection's name, its label, or its
+`fields.` path (`strip_prefix("fields.")`) is the column's name. -/
+def Projection.shadows (f : Projection) (col : String) : Bool :=
+  f.field_name == col || f.label == some col || f.field_name == "fields." ++ col
+
+/-- The projection is the base column `col` itself. A plain column is selected
+under its own name whatever its label (`add_select_fields`), so only the name
+and the table count. -/
+def Projection.isBase (f : Projection) (col : String) : Bool :=
+  f.field_name == col && f.table_alias == none
+
+/-- The row's column `col` is the item's own: every projection that takes the
+name is the base column itself, or none takes it and `add_access_columns`
+adds the base column. -/
+def ownColumn (fields : List Projection) (col : String) : Bool :=
+  fields.all fun f => !f.shadows col || f.isBase col
+
+/-- The access columns of a gather row that projects `fields`. Each of
+`ACCESS_COLUMNS` (`id`, `type`, `status`, `author_id`, `stage_id`) is the
+item's own where `ownColumn` holds; otherwise it is whatever the projection
+that took its name holds, as `access_item_from_row` parses it (`stand`). The
+kind and the declared access fields are read under reserved names
+(`_access_kind`, `_access_fields`) and are always the item's own. -/
+def Item.projectedColumns (item : Item) (fields : List Projection) (stand : AccessColumns) :
+    AccessColumns :=
+  { id := if ownColumn fields "id" then item.id else stand.id
+    item_type := if ownColumn fields "type" then item.item_type else stand.item_type
+    status := if ownColumn fields "status" then item.status else stand.status
+    kind := item.kind
+    author_id := if ownColumn fields "author_id" then item.author_id else stand.author_id
+    stage_id := if ownColumn fields "stage_id" then item.stage_id else stand.stage_id
+    access_fields := item.access_fields }
 
 /-- `access_item_from_row`: an item from the columns, the rest defaulted. -/
 def Item.rebuild (c : AccessColumns) : Item :=
