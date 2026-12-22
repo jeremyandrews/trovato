@@ -1,0 +1,1 @@
+Theme accessibility CI finishes in minutes instead of being cut off at its limit: each theme runs in two parts from one kernel build, and `trovato theme set` takes several hosts, separated by commas, in one start.
