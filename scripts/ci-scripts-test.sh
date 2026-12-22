@@ -2846,6 +2846,27 @@ TERM_AT=
 says "wait --or-build: saying what it last saw" "the wait reached the step's timeout; the last listing read none and Unit tests was not finished"
 has "wait --or-build: found=0" "$WAIT_DIR/output" "found=0"
 
+# A cancelled CI run ends the gate's wait at once, never as a pass and never
+# as the cue to build (B575ar): exit 3.
+UNITS_CANCELLED='{"jobs":[{"name":"Build tests","conclusion":"success"},{"name":"Unit tests","conclusion":"cancelled"}]}'
+exits_3() { local rc=0; "$@" || rc=$?; [ "$rc" = 3 ]; }
+
+wait_scenario run-cancelled-no-jobs
+echo '{"jobs":[]}' > "$WAIT_DIR/jobs"
+echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
+expect "wait: --sha with the CI run cancelled before it had jobs exits 3" 0 exits_3 wait_prebuilt --sha abc123 pull_request
+says "wait: and says the run was cancelled" "::error::CI run 77 was cancelled"
+if [ "$(calls artifacts)" = 3 ]; then pass "wait: at the first check of the run"; else fail "wait: at the first check of the run ($(calls artifacts) artifact polls)"; fi
+
+wait_scenario or-build-run-cancelled
+echo "$UNITS_CANCELLED" > "$WAIT_DIR/jobs"
+echo '{"run_attempt":1}' > "$WAIT_DIR/run.1"
+echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
+expect "wait --or-build: the CI run cancelled during the wait exits 3, not the cue to build" 0 exits_3 or_build
+says "wait --or-build: and says the run was cancelled" "::error::CI run 7 was cancelled"
+if grep -q found= "$WAIT_DIR/output"; then fail "wait --or-build: and writes no found="; else pass "wait --or-build: and writes no found="; fi
+if [ "$(calls artifacts)" -le 6 ]; then pass "wait --or-build: within six polls"; else fail "wait --or-build: within six polls ($(calls artifacts))"; fi
+
 wait_scenario latest-attempt
 echo "$READY" > "$WAIT_DIR/artifacts.4"
 expect "wait: an empty ATTEMPT asks for the run's latest" 0 wait_prebuilt 7 ""

@@ -735,7 +735,9 @@ ended without it) is not an error: the wait prints a notice, the gate prints
 `note: the prebuilt manifest has no ...  so the gate builds ...` and builds
 those binaries itself with `cargo test --no-run`, as it built every one of
 them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
-re-run after the artifacts expired still works. Such a build starts from Build
+re-run after the artifacts expired still works. When the CI run
+was cancelled, the gate ends with an error instead of building (B575ar); the
+daily run still builds. Such a build starts from Build
 tests' `Swatinem/rust-cache` entry when `main` has one (only a Build tests run
 on a hosted runner saves it), which the gate restores and never saves.
 rust-cache hashes every `CARGO` and `RUST` variable into its key, so

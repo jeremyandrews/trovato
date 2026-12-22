@@ -35,6 +35,11 @@
 # from the list), or in --sha mode when no CI run of the commit appears in 10
 # minutes. Writes `run_id=<id>` to $GITHUB_OUTPUT. Needs gh, GH_TOKEN and
 # GITHUB_REPOSITORY.
+#
+# Exits 3, --or-build too, when another workflow's run (ATTEMPT empty) was
+# cancelled and the artifact is not there: nothing more will come of that run,
+# so the gate ends rather than hold its runner (B575ar). A run cancelled
+# before its jobs were created lists no jobs, so the run itself is asked.
 set -euo pipefail
 
 repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}
@@ -57,8 +62,14 @@ esac
 out() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
 }
+# The run's conclusion was `cancelled`: exit 3.
+run_cancelled() {
+  echo "::error::CI run $run was cancelled, so its $artifact artifact will not come; re-run this job once a CI run of this commit has finished"
+  exit 3
+}
 # --or-build: the gate builds these binaries itself; say why, and stop.
 build_instead() {
+  if [ "$(gh api "$api" --jq '.conclusion // ""' || true)" = cancelled ]; then run_cancelled; fi
   echo "::notice::no $artifact from run $run ($1), so the flake gate builds those test binaries itself"
   out found=0
   exit 0
@@ -152,7 +163,11 @@ while :; do
   fi
   n=$((n + 1))
   if [ $((n % 3)) = 0 ] && [ -z "$c" ]; then
-    a=${attempt:-$(gh api "$api" --jq '.run_attempt' || true)}
+    a=$attempt
+    if [ -z "$a" ]; then
+      a=$(gh api "$api" --jq 'if .conclusion == "cancelled" then "cancelled" else .run_attempt end' || true)
+      if [ "$a" = cancelled ]; then run_cancelled; fi
+    fi
     if [ -n "$a" ]; then
       c=$(gh api "$api/attempts/$a/jobs?per_page=100" --jq "$job_jq") ||
         { c=""; echo "the job list of run $run did not answer; asking again"; }
