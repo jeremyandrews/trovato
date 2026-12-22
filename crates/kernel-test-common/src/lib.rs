@@ -944,8 +944,7 @@ impl TestApp {
 
     /// Create a test user directly in the database.
     pub async fn create_test_user(&self, username: &str, password: &str, email: &str) {
-        let admin = false;
-        self.create_test_user_inner(username, password, email, admin)
+        self.create_test_user_inner(username, password, email, false)
             .await;
     }
 
