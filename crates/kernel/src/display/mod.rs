@@ -36,6 +36,7 @@
 //! the tree's `html` and the sanitised `plugin_output`.
 
 pub mod behaviour;
+pub mod brief;
 pub mod columns;
 pub mod draw;
 pub mod format;

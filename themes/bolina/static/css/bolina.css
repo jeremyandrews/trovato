@@ -296,6 +296,12 @@ a {
     margin: 0;
 }
 
+/* The link around the photo holds a block, so it is one: an inline link
+   draws its focus ring around empty line boxes, which show nothing. */
+.latest-entry__photo a {
+    display: block;
+}
+
 .latest-entry__photo img {
     display: block;
     inline-size: 100%;

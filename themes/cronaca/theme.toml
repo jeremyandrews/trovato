@@ -1,0 +1,143 @@
+name = "Cronaca"
+description = "Technical news: a dense index of recent articles beside the most discussed of the week, Public Sans with JetBrains Mono for code, light and dark."
+for = "Technical news sites"
+screenshot = "screenshot.png"
+screenshot_dark = "screenshot-dark.png"
+font_code = "jetbrains-mono"
+font_budget_kb = 195
+font_budget_reason = "Public Sans roman and italic with JetBrains Mono for code (163 KB), or Atkinson Hyperlegible Next as an owner may choose (195 KB)"
+# The front page's sidebar opens with the week's most discussed posts.
+signature = "most_discussed"
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "kernel"
+
+[options]
+fonts = ["public-sans", "atkinson-hyperlegible-next", "system-sans", "system-serif"]
+header_style = ["bar", "plain"]
+post_list = ["dense", "titles", "cards"]
+sidebar = ["right", "left", "none"]
+
+[defaults]
+palette = "terminale"
+font_heading = "public-sans"
+font_body = "public-sans"
+header_style = "bar"
+post_list = "dense"
+sidebar = "right"
+line_length = "medium"
+density = "compact"
+
+[[palettes]]
+id = "terminale"
+name = "Terminale"
+
+[palettes.light]
+page = "oklch(0.985 0 0)"
+surface = "oklch(0.965 0 0)"
+surface-quote = "oklch(0.95 0 0)"
+surface-code = "oklch(0.95 0 0)"
+surface-header = "oklch(0.925 0 0)"
+text = "oklch(0.22 0.01 260)"
+text-muted = "oklch(0.5 0.007 260)"
+text-faint = "oklch(0.5 0.007 260)"
+border = "oklch(0.66 0 0)"
+accent = "oklch(0.5 0.15 340)"
+ok = "oklch(0.35 0.11 145)"
+warn = "oklch(0.5 0.1 75)"
+error = "oklch(0.527 0.16 25)"
+diff-add = "oklch(0.975 0.04 145)"
+diff-del = "oklch(0.885 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.2 0.01 260)"
+surface = "oklch(0.23 0.01 260)"
+surface-quote = "oklch(0.25 0.01 260)"
+surface-code = "oklch(0.25 0.01 260)"
+surface-header = "oklch(0.26 0.01 260)"
+text = "oklch(0.92 0.005 260)"
+text-muted = "oklch(0.66 0.003 260)"
+text-faint = "oklch(0.66 0.003 260)"
+border = "oklch(0.5 0.01 260)"
+accent = "oklch(0.8 0.1 340)"
+ok = "oklch(0.754 0.12 145)"
+warn = "oklch(0.651 0.12 75)"
+error = "oklch(0.665 0.16 25)"
+diff-add = "oklch(0.23 0.04 145)"
+diff-del = "oklch(0.35 0.06 25)"
+
+[[palettes]]
+id = "carta"
+name = "Carta"
+
+[palettes.light]
+page = "oklch(0.965 0.012 90)"
+surface = "oklch(0.945 0.012 90)"
+surface-quote = "oklch(0.93 0.012 90)"
+surface-code = "oklch(0.93 0.012 90)"
+surface-header = "oklch(0.905 0.012 90)"
+text = "oklch(0.24 0.015 80)"
+text-muted = "oklch(0.482 0.011 80)"
+text-faint = "oklch(0.482 0.011 80)"
+border = "oklch(0.66 0.012 90)"
+accent = "oklch(0.47 0.13 25)"
+ok = "oklch(0.329 0.103 145)"
+warn = "oklch(0.496 0.104 75)"
+error = "oklch(0.511 0.16 25)"
+diff-add = "oklch(0.955 0.04 145)"
+diff-del = "oklch(0.865 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.21 0.012 80)"
+surface = "oklch(0.24 0.012 80)"
+surface-quote = "oklch(0.26 0.012 80)"
+surface-code = "oklch(0.26 0.012 80)"
+surface-header = "oklch(0.27 0.012 80)"
+text = "oklch(0.92 0.012 90)"
+text-muted = "oklch(0.665 0.008 90)"
+text-faint = "oklch(0.665 0.008 90)"
+border = "oklch(0.5 0.012 80)"
+accent = "oklch(0.78 0.1 30)"
+ok = "oklch(0.764 0.12 145)"
+warn = "oklch(0.661 0.12 75)"
+error = "oklch(0.675 0.16 25)"
+diff-add = "oklch(0.24 0.04 145)"
+diff-del = "oklch(0.36 0.06 25)"
+
+[[palettes]]
+id = "fosforo"
+name = "Fosforo"
+
+[palettes.light]
+page = "oklch(0.98 0.01 150)"
+surface = "oklch(0.96 0.01 150)"
+surface-quote = "oklch(0.945 0.01 150)"
+surface-code = "oklch(0.945 0.01 150)"
+surface-header = "oklch(0.92 0.01 150)"
+text = "oklch(0.23 0.02 160)"
+text-muted = "oklch(0.495 0.014 160)"
+text-faint = "oklch(0.495 0.014 160)"
+border = "oklch(0.66 0.01 150)"
+accent = "oklch(0.45 0.11 155)"
+ok = "oklch(0.35 0.11 145)"
+warn = "oklch(0.5 0.1 75)"
+error = "oklch(0.527 0.16 25)"
+diff-add = "oklch(0.97 0.04 145)"
+diff-del = "oklch(0.88 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.19 0.02 160)"
+surface = "oklch(0.22 0.02 160)"
+surface-quote = "oklch(0.24 0.02 160)"
+surface-code = "oklch(0.24 0.02 160)"
+surface-header = "oklch(0.25 0.02 160)"
+text = "oklch(0.91 0.04 150)"
+text-muted = "oklch(0.66 0.028 150)"
+text-faint = "oklch(0.66 0.028 150)"
+border = "oklch(0.5 0.02 160)"
+accent = "oklch(0.82 0.14 150)"
+ok = "oklch(0.754 0.12 145)"
+warn = "oklch(0.651 0.12 75)"
+error = "oklch(0.665 0.16 25)"
+diff-add = "oklch(0.22 0.04 145)"
+diff-del = "oklch(0.34 0.06 25)"
+

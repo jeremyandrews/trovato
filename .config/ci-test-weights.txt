@@ -300,6 +300,7 @@ trovato-kernel::menu_tree_test 9.7
 trovato-kernel::message_slot_test 7.0
 trovato-kernel::metrics_access_test 3.1 0.6
 trovato-kernel::moderation_workflows_test 8.8
+trovato-kernel::most_discussed_test 6.0
 trovato-kernel::nav_landmarks_test 4.6
 trovato-kernel::network_sites_admin_test 9.6
 trovato-kernel::not_found_log_test 4.1
