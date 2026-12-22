@@ -18,25 +18,35 @@ namespace Trovato.GatherPagingJson
 open Lean (Json FromJson ToJson fromJson? toJson)
 open Trovato.GatherPaging Trovato.FieldFilter
 
-/-- Decode a row: its id, sort key and access facts. -/
-def rowFromJson (j : Json) : Except String GatherPaging.Row := do
+/-- Decode a row: its id, sort key and access facts. The facts are an object,
+or the index of an entry of the case's `facts_table`, which holds each
+distinct facts value once. -/
+def rowFromJson (table : Array Trovato.Access.AccessFacts) (j : Json) :
+    Except String GatherPaging.Row := do
   let id : Nat ← fromJson? (← j.getObjVal? "id")
   let key : Int ← fromJson? (← j.getObjVal? "key")
-  let facts : Trovato.Access.AccessFacts ← fromJson? (← j.getObjVal? "facts")
+  let factsJ ← j.getObjVal? "facts"
+  let facts : Trovato.Access.AccessFacts ← match factsJ.getNat? with
+    | .ok i => match table[i]? with
+      | some f => pure f
+      | none => throw s!"facts index {i} is past the facts table"
+    | .error _ => fromJson? factsJ
   return { id, key, facts }
 
 /-- Answer one paging case. -/
 def pagingAnswer (j : Json) : Except String Json := do
+  let tableJ := (j.getObjValD "facts_table").getArr?.toOption.getD #[]
+  let table ← tableJ.mapM fun f => (fromJson? f : Except String Trovato.Access.AccessFacts)
   let rowsJ ← (← j.getObjVal? "rows").getArr?
-  let rows ← rowsJ.toList.mapM rowFromJson
+  let rows ← rowsJ.toList.mapM (rowFromJson table)
   let nat (f : String) : Except String Nat := do fromJson? (← j.getObjVal? f)
   let page ← nat "page"
   let size ← nat "size"
   let cfg : Config :=
     { fetch_factor := ← nat "fetch_factor", max_scan := ← nat "max_scan"
       max_backfill_rounds := ← nat "max_rounds" }
-  if hs : size = 0 then throw "size must be positive" else
-  if hp : page = 0 then throw "page must be positive" else
+  if size = 0 then throw "size must be positive" else
+  if page = 0 then throw "page must be positive" else
   if hn : (rows.map (·.id)).Nodup then
     let db := Db.ofRows rows hn
     let p := plan db cfg page size

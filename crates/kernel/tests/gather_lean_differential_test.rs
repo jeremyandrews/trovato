@@ -112,7 +112,10 @@ fn config() -> Config {
 /// How the viewer sees the rows: the facts of one row, given whether it is
 /// to be visible. A visible row is a published item an anonymous viewer with
 /// `access content` reads, or any item an administrator reads; a hidden row
-/// is an unpublished item the same anonymous viewer does not.
+/// is one the same anonymous viewer may not read: an unpublished item (an even
+/// id) or a published item of a kind other than content (an odd id). The
+/// facts name no item (the nil id): nothing in them reads it, and rows with
+/// the same facts share one entry of the case's facts table.
 fn row_facts(id: u64, visible: bool, admin: bool) -> AccessFacts {
     AccessFacts {
         operation: "view".to_string(),
@@ -125,11 +128,11 @@ fn row_facts(id: u64, visible: bool, admin: bool) -> AccessFacts {
             site_roles: vec![],
         },
         item: ItemFacts {
-            id: Uuid::from_u128(u128::from(id)),
+            id: Uuid::nil(),
             item_type: "page".to_string(),
             author_id: Uuid::nil(),
-            published: visible,
-            kind: 0,
+            published: visible || id % 2 == 1,
+            kind: if visible || id % 2 == 0 { 0 } else { 2 },
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -148,11 +151,25 @@ struct PagingCase {
 }
 
 impl PagingCase {
+    /// The case as one oracle line. Each distinct facts value is written once,
+    /// in `facts_table`, and a row names its entry by index, so a case of
+    /// hundreds of rows stays a short line.
     fn to_json(&self) -> Value {
+        let mut table: Vec<&AccessFacts> = Vec::new();
+        let rows: Vec<Value> = self
+            .rows
+            .iter()
+            .map(|(id, key, facts)| {
+                let index = table.iter().position(|f| *f == facts).unwrap_or_else(|| {
+                    table.push(facts);
+                    table.len() - 1
+                });
+                json!({"id": id, "key": key, "facts": index})
+            })
+            .collect();
         json!({
-            "rows": self.rows.iter().map(|(id, key, facts)| {
-                json!({"id": id, "key": key, "facts": facts})
-            }).collect::<Vec<_>>(),
+            "facts_table": table,
+            "rows": rows,
             "page": self.page,
             "size": self.size,
             "fetch_factor": self.cfg.fetch_factor,
