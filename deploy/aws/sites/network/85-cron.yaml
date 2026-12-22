@@ -1,3 +1,4 @@
+# Throwaway: proves which checks a site manifest change runs.
 # The kernel's cron, for a hosted site only (render-site.sh renders this file
 # only when the site has `hosted`): once a minute, one run at a time, a POST to
 # the site's own Service with the network's Host header, as the hosted
