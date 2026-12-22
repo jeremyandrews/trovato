@@ -89,10 +89,11 @@ default `success()`, so the budget steps still run after a failing guard.
 
 ### What a new push cancels
 
-A new push to a pull request cancels that pull request's older CI run, by the
-`concurrency` block of `ci.yml` (B575ar). Runs on `main`, the nightly run and
-runs started by hand are never cancelled by another run and never wait for one:
-each has a group of its own.
+When a push to a pull request starts a CI run, that run cancels the pull
+request's older one, by the `concurrency` block of `ci.yml` (B575ar); a push
+the path filters skip starts none and cancels none. Runs on `main`, the nightly
+run and runs started by hand are never cancelled by another run and never wait
+for one: each has a group of its own.
 
 ### Site manifest changes
 
@@ -778,8 +779,8 @@ ended without it) is not an error: the wait prints a notice, the gate prints
 those binaries itself with `cargo test --no-run`, as it built every one of
 them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
 re-run after the artifacts expired still works. When the CI run
-was cancelled, the gate ends with an error instead of building (B575ar); the
-daily run still builds. Such a build starts from Build
+was cancelled, the gate ends with an error, whatever that run had uploaded
+(B575ar); the daily run builds instead. Such a build starts from Build
 tests' `Swatinem/rust-cache` entry when `main` has one (only a Build tests run
 on a hosted runner saves it), which the gate restores and never saves.
 rust-cache hashes every `CARGO` and `RUST` variable into its key, so

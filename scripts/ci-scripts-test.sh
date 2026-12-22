@@ -703,8 +703,9 @@ expect "shards: two count lines in Test and none in Coverage fail" 1 shard_parit
 # ── ci.yml's concurrency (B575ar) ────────────────────────────────────────────
 # A pull request's new push cancels its older CI run; every other event's run
 # has a group of its own, so it is never cancelled and never waits. No other
-# workflow's group may share the prefix, and a workflow ci.yml calls may have
-# no `concurrency` at all: it could cancel, or wait for, its caller.
+# workflow may name the prefix, in any case (GitHub compares groups without
+# it), and a workflow ci.yml calls may have no `concurrency` at all: a group
+# shared between runs would make runs on `main` wait for, or drop, each other.
 ci_concurrency() { # <workflows directory>
   local ok=0 want got f
   want="concurrency:
@@ -715,7 +716,7 @@ ci_concurrency() { # <workflows directory>
   if grep -nE '^ +concurrency:' "$1/ci.yml"; then echo "a job of ci.yml has a concurrency block"; ok=1; fi
   for f in "$1"/*.yml "$1"/*.yaml; do
     [ -e "$f" ] && [ "$f" != "$1/ci.yml" ] || continue
-    if grep -HnE "^ *(group|concurrency): *[\"']?ci-run-" "$f"; then echo "a group shares ci.yml's prefix"; ok=1; fi
+    if grep -iHnE '^[^#]*ci-run-' "$f"; then echo "a group shares ci.yml's prefix"; ok=1; fi
   done
   for f in $(sed -n 's|^    uses: \./\.github/workflows/||p' "$1/ci.yml"); do
     if grep -HnE '^ *concurrency:' "$1/$f"; then echo "ci.yml calls $f, which has a concurrency block"; ok=1; fi
@@ -735,6 +736,8 @@ ci_concurrency_edit "a group shared by ref fails" ci.yml 's/|| github.run_id }}/
 ci_concurrency_edit "cancelling every event fails" ci.yml 's/^  cancel-in-progress: .*/  cancel-in-progress: true/'
 ci_concurrency_edit "no block fails" ci.yml '/^concurrency:/d'
 ci_concurrency_edit "another workflow with the prefix fails" flake-gate.yml 's/^  group: flake-gate-/  group: ci-run-/'
+ci_concurrency_edit "the prefix in capitals fails" flake-gate.yml 's/^  group: flake-gate-/  group: CI-RUN-/'
+ci_concurrency_edit "the prefix in an inline mapping fails" refresh-weights.yml 's/^concurrency: .*/concurrency: { group: ci-run-752 }/'
 ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/concurrency: lean\
 &/'
 
@@ -2866,6 +2869,46 @@ expect "wait --or-build: the CI run cancelled during the wait exits 3, not the c
 says "wait --or-build: and says the run was cancelled" "::error::CI run 7 was cancelled"
 if grep -q found= "$WAIT_DIR/output"; then fail "wait --or-build: and writes no found="; else pass "wait --or-build: and writes no found="; fi
 if [ "$(calls artifacts)" -le 6 ]; then pass "wait --or-build: within six polls"; else fail "wait --or-build: within six polls ($(calls artifacts))"; fi
+
+CANCELLED_RUN='{"run_attempt":1,"conclusion":"cancelled"}'
+within() { # within <n> <name>: at most n artifact polls
+  if [ "$(calls artifacts)" -le "$1" ]; then pass "$2"; else fail "$2 ($(calls artifacts) artifact polls)"; fi
+}
+
+wait_scenario run-cancelled-after-build
+echo "$SUCCEEDED" > "$WAIT_DIR/jobs"
+echo '{"run_attempt":1}' > "$WAIT_DIR/run.1"
+echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+expect "wait: the CI run cancelled after Build tests succeeded, no artifact listed, exits 3" 0 exits_3 wait_prebuilt --sha abc123 pull_request
+within 6 "wait: three polls after Build tests' success was seen"
+
+for listing in COUNTED FAIL; do
+  wait_scenario "or-build-run-cancelled-$listing"
+  echo "$UNITS_CANCELLED" > "$WAIT_DIR/jobs"
+  if [ "$listing" = COUNTED ]; then echo "$COUNTED"; else echo FAIL; fi > "$WAIT_DIR/artifacts"
+  echo '{"run_attempt":1}' > "$WAIT_DIR/run.1"
+  echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+  expect "wait --or-build: the CI run cancelled with the listing stuck ($listing) exits 3" 0 exits_3 or_build
+  within 6 "wait --or-build: within six polls ($listing)"
+done
+
+wait_scenario run-cancelled-ready
+echo "$READY" > "$WAIT_DIR/artifacts"
+echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+expect "wait: a cancelled CI run whose artifact is ready exits 3" 0 exits_3 wait_prebuilt --sha abc123 pull_request
+if grep -q run_id= "$WAIT_DIR/output"; then fail "wait: and hands over no run id"; else pass "wait: and hands over no run id"; fi
+
+wait_scenario or-build-run-cancelled-ready
+echo "$UNITS_READY" > "$WAIT_DIR/artifacts"
+echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+expect "wait --or-build: a cancelled CI run whose artifact is ready exits 3" 0 exits_3 or_build
+
+wait_scenario or-build-run-unanswered
+echo "$UNITS_PAST" > "$WAIT_DIR/artifacts"
+echo FAIL > "$WAIT_DIR/run.1"
+echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+expect "wait --or-build: a failed call about the run is asked again before the gate builds" 0 exits_3 or_build
+if grep -q found= "$WAIT_DIR/output"; then fail "wait --or-build: and writes no found="; else pass "wait --or-build: and writes no found="; fi
 
 wait_scenario latest-attempt
 echo "$READY" > "$WAIT_DIR/artifacts.4"

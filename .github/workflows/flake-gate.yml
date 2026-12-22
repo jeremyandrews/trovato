@@ -360,7 +360,7 @@ jobs:
       # turn a slow run into a rebuild. The job's 360 minutes catch a hang.
       #
       # A cancelled CI run is different: the gate ends (the next step) rather
-      # than hold its runner to build what that run would have.
+      # than hold its runner.
       - name: Fetch the other prebuilt tests the selection needs
         id: fetch
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.wait.outcome == 'success' && steps.select.outputs.prebuilt != '' }}
