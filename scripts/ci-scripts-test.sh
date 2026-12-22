@@ -12,7 +12,8 @@
 # (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
 # (scripts/ci-check-self-hosted-triggers.sh), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
-# (crates/ci-tools, run as its binary), the Coverage shard script
+# and the Flake gate's cache key check (crates/ci-tools, run as their
+# binaries), the Coverage shard script
 # (scripts/ci-coverage-shard.sh) and its watchdog (scripts/ci-watchdog.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
@@ -2349,6 +2350,34 @@ expect "registries: a comment passes" 0 reg '        # image: postgres:16 was he
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
 
+# ── ci-check-cache-env (B575an) ─────────────────────────────────────────────
+# The Flake gate's rust-cache step sees the CARGO and RUST variables Build
+# tests' does, or its key is one nothing saves. Each case edits a copy of the
+# real workflows with sed; one that changed nothing fails.
+
+cache_env() { # cache_env <file> <sed expression>
+  rm -rf "$WORK/cache-env"
+  mkdir -p "$WORK/cache-env/.github"
+  cp -R "$ROOT/.github/workflows" "$WORK/cache-env/.github/workflows"
+  cp "$ROOT/rust-toolchain.toml" "$WORK/cache-env/"
+  sed "$2" "$ROOT/$1" > "$WORK/cache-env/$1"
+  if cmp -s "$ROOT/$1" "$WORK/cache-env/$1"; then echo "the edit changed nothing"; return 0; fi
+  "$CI_CHECK_CACHE_ENV" "$WORK/cache-env"
+}
+gate_yml=.github/workflows/flake-gate.yml
+expect "cache env: the repository passes" 0 "$CI_CHECK_CACHE_ENV"
+expect "cache env: the gate without RUST_TOOLCHAIN fails" 1 cache_env "$gate_yml" '/^  RUST_TOOLCHAIN:/d'
+if grep -q "variable RUST_TOOLCHAIN is not set for the Flake gate" "$WORK/out"; then
+  pass "cache env: the failure names the variable"
+else
+  fail "cache env: the failure names the variable"; sed 's/^/     /' "$WORK/out"
+fi
+expect "cache env: the gate with another toolchain fails" 1 cache_env "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/'
+expect "cache env: a variable only Build tests' workflow has fails" 1 cache_env .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
+  CARGO_NET_RETRY: 5/'
+expect "cache env: a channel the workflows do not repeat fails" 1 cache_env rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/'
+expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
+
 # ── ci-tools-bin.sh (B575ad) ────────────────────────────────────────────────
 # A failed build, or one that names no binary, leaves no CI_CHECK_ path
 # behind, even one the caller inherited from another build or checkout, so a
@@ -2361,13 +2390,13 @@ chmod +x "$WORK/fakecargo-fail/cargo" "$WORK/fakecargo-nobin/cargo"
 # helper_left_nothing <fake cargo dir>: with every path inherited, the build
 # must fail and leave none set.
 helper_left_nothing() {
-  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_GATE_ISSUES=/usr/bin/true FLAKE_LINT=/usr/bin/true CI_CHECK_PENDING_LIST=/usr/bin/true PATH="$1:$PATH" \
+  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_GATE_ISSUES=/usr/bin/true FLAKE_LINT=/usr/bin/true CI_CHECK_PENDING_LIST=/usr/bin/true CI_CHECK_CACHE_ENV=/usr/bin/true PATH="$1:$PATH" \
     bash -c '. "$0/scripts/ci-tools-bin.sh"; if ci_tools_build; then exit 1; fi
-      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_GATE_ISSUES:-}${FLAKE_LINT:-}${CI_CHECK_PENDING_LIST:-}" ]' "$ROOT"
+      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_GATE_ISSUES:-}${FLAKE_LINT:-}${CI_CHECK_PENDING_LIST:-}${CI_CHECK_CACHE_ENV:-}" ]' "$ROOT"
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
-expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_CACHE_ENV"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 

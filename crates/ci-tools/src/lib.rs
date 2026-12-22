@@ -18,12 +18,15 @@
 //!   ([`flake_gate::issues`]).
 //! * `flake-lint`: no test skips where CI would report it green
 //!   ([`flake_lint`]).
+//! * `ci-check-cache-env`: the Flake gate's rust-cache step computes the key
+//!   Build tests saves, and every workflow pins one toolchain ([`cache_env`]).
 //! * `ci-check-pending-list`: the tools coverage pending list never gains a
 //!   line ([`pending_list`]).
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
 
+pub mod cache_env;
 pub mod flake_gate;
 pub mod flake_lint;
 pub mod image_registries;
