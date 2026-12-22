@@ -708,6 +708,12 @@ fn the_requester_downloads_once_and_nobody_else_at_all() {
 fn rows_are_checked_for_item_and_field_access_as_the_requester() {
     run_test(async {
         let app = field_app();
+        // `person` is the one type the reference plugin governs, so it is
+        // shared: hold it against another process of this binary, whose copy
+        // of this test would otherwise remove the type (when it made it) in
+        // the middle of this one's items. Taken before the restoration is
+        // registered, so it is released after it.
+        common::hold_across_processes(&app.db, "item_type:person").await;
         app.restore_content_type_on_exit("person").await;
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -1098,14 +1104,31 @@ fn install_query_listener() {
 /// the 25,000 row tests slow was their seed, not the lock ([`seed_rows`]).
 ///
 /// [`SERIAL`] makes the turn exclusive inside this process, and an advisory
-/// lock, released as the body ends (its cleanup is the last registered, so the
-/// first to run), makes it exclusive against another process of this binary on
+/// lock, released as the body's cleanups begin (before any of the test's
+/// own, which were registered earlier), makes it exclusive against another process of this binary on
 /// the same database (the flake gate's two copies): without it, the other
 /// process's drain could claim and finish this test's export in the moment
 /// between its creation and the test's next step.
+///
+/// The turn also outlasts the drains its export requests started: the export
+/// route spawns one that nobody joins, and seeing the export ready does not
+/// mean that drain has made its last claim. Released while it still ran, it
+/// could claim the next turn's job. Its task holds a clone of the app's cron
+/// service, so the turn's last cleanup before the release waits until the
+/// clones are back to their count when the turn began (no drain of this file
+/// running then, since every earlier turn waited out its own).
 async fn serial(app: &TestApp) -> tokio::sync::MutexGuard<'static, ()> {
     let guard = SERIAL.lock().await;
     common::hold_across_processes(&app.db, "gather_batch_test export turn").await;
+    let cron = Arc::clone(app.state.cron());
+    let idle = Arc::strong_count(&cron);
+    defer_cleanup(move || async move {
+        // Only to catch a hung drain: a drain stops once the queue is empty.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while Arc::strong_count(&cron) > idle && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
     guard
 }
 
@@ -1275,7 +1298,18 @@ fn the_accounts_a_test_makes_are_removed_when_it_ends() {
         let item_type = format!("gbx_acct_{}", suffix());
         make_type(app, &item_type).await;
         let (user, _cookies, _ip) = requester(app, "gbxacct").await;
-        seed_items(app, &item_type, 5, user, None).await;
+        // Written directly, not by `seed_items`, whose own cleanup would
+        // remove them first: here only the account's cleanup removes them.
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
+             SELECT gen_random_uuid(), $1, 'Row ' || n, $2, 1, 1700000000 + n, 1700000000 + n, \
+                    '{}'::jsonb, 'en' FROM generate_series(1, 5) n",
+        )
+        .bind(&item_type)
+        .bind(user)
+        .execute(&app.db)
+        .await
+        .expect("the account's items");
         *record.lock().unwrap() = Some((user, item_type));
     });
     let (user, item_type) = made.lock().unwrap().take().expect("the first part ran");
