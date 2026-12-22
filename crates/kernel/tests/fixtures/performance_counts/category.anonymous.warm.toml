@@ -16,13 +16,13 @@ sql = "commit"
 count = 1
 sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where category_id = $? and slug = $?"
 
-["category.anonymous.warm".statements."select:select:6c742479"]
+["category.anonymous.warm".statements."select:select:48589de9"]
 count = 1
-sql = 'select k.created, k.item_id, row_to_json(t) from (select created, item_id from item_tag_index where tenant_id = $? and tag_id = $? and (created, item_id) < ($?) order by created desc, item_id desc limit $?) k left join lateral (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? and (item.id = k.item_id)) t on true order by k.created desc, k.item_id desc'
+sql = 'select k.created, k.item_id, row_to_json(t) from (select created, item_id from item_tag_index where tenant_id = $? and tag_id = $? and (created, item_id) < ($?) order by created desc, item_id desc limit $?) k left join lateral (select "item".*, "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? and (item.id = k.item_id)) t on true order by k.created desc, k.item_id desc'
 
-["category.anonymous.warm".statements."select:select:6f638508"]
+["category.anonymous.warm".statements."select:select:ac99c3d0"]
 count = 1
-sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days, i.comment_mode from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days, i.comment_mode, i.kind from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1

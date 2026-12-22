@@ -650,6 +650,7 @@ fn deciding_access_for_off_live_references_costs_the_same_for_two_and_ten() {
                     item_group_id: Uuid::now_v7(),
                     retention_days: None,
                     comment_mode: None,
+                    kind: 0,
                 })
                 .collect()
         };

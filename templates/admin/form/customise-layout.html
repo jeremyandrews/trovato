@@ -1,0 +1,12 @@
+{#- The customise screen's layout options (routes::admin_customise): the sticky bar, which the stock page template draws (templates/page.html). `sticky_bar_shown` says the box was on the form, so an unticked box posts off. -#}
+<section class="admin-card" aria-labelledby="group-layout">
+    <h3 id="group-layout">{{ t(s="Layout") }}</h3>
+    <input type="hidden" name="sticky_bar_shown" value="1">
+    <div class="form-item form-item--checkbox">
+        <div class="form-checkbox-wrapper">
+            <input type="checkbox" id="customise-sticky-bar" name="sticky_bar" value="on" class="form-checkbox" aria-describedby="customise-sticky-bar-help"{% if layout.sticky_bar %} checked{% endif %}>
+            <label for="customise-sticky-bar" class="form-item__label">{{ t(s="Sticky bar") }}</label>
+        </div>
+        <p class="form-item__description" id="customise-sticky-bar-help">{{ t(s="Once the header scrolls out of view, a slim bar keeps the menu and Back to top in reach.") }}</p>
+    </div>
+</section>

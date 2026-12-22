@@ -10,7 +10,7 @@
     {% for heading in section.headings %}
     <h{{ heading.level }} class="spread__group-heading">{{ heading.label }}</h{{ heading.level }}>
     {% endfor %}
-    <table class="table gather-table {{ display.classes | join(sep=" ") }}">
+    <table class="table gather-table {{ display.classes | join(sep=" ") }}"{% if section.headings | length > 0 and section.headings | last | get(key="label") %} data-lightbox-group="{{ section.headings | last | get(key="label") }}"{% endif %}>| join(sep=" ") }}">
         <caption{% if not display.settings.caption_visible %} class="visually-hidden"{% endif %}>{% if display.settings.caption %}{{ display.settings.caption }}{% elif display.title %}{{ display.title.label }}{% else %}{{ query.label }}{% endif %}{% for heading in section.headings %}: {{ heading.label }}{% endfor %}</caption>
         <thead>
             <tr>

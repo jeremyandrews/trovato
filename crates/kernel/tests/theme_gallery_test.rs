@@ -1135,3 +1135,63 @@ fn a_revoked_session_cannot_go_on_previewing() {
         assert_eq!(status, StatusCode::FORBIDDEN);
     });
 }
+
+/// B547: the Layout box turns the sticky bar on and off with no code. The
+/// box is on the form (`sticky_bar_shown`), so an unticked box posts off;
+/// on, the stored settings say so and every page of the site draws the bar
+/// (Menu, the `sticky_bar` region, Back to top) and its module; off is
+/// stored as off (so it holds over a theme that defaults the bar on) and
+/// no page draws it.
+#[test]
+fn the_layout_box_turns_the_sticky_bar_on_and_off() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "sticky").await;
+        let page = format!("{CUSTOMISE}?theme=harbour");
+        let (_, html) = get(app, &b, &page).await;
+        assert!(html.contains("name=\"sticky_bar_shown\""), "{html}");
+        assert!(!html.contains("id=\"customise-sticky-bar\" name=\"sticky_bar\" value=\"on\" class=\"form-checkbox\" aria-describedby=\"customise-sticky-bar-help\" checked"));
+
+        let (status, _, body) = press(
+            app,
+            &b,
+            &page,
+            CUSTOMISE,
+            "theme=harbour&op=save_use&palette=burrasca&accent=&scheme=light&sticky_bar_shown=1&sticky_bar=on",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let saved = stored(app, b.tenant, "theme_settings.harbour")
+            .await
+            .unwrap();
+        assert_eq!(saved["values"]["sticky_bar"], json!(true), "{saved}");
+        let (_, front) = get(app, &b, "/").await;
+        assert!(front.contains("data-sticky-bar hidden"), "{front}");
+        assert!(front.contains("class=\"sticky-bar__button sticky-bar__menu\" aria-expanded=\"false\" aria-controls=\"sticky-bar-menu\""));
+        assert!(front.contains("/static/js/sticky-bar.js"));
+        let (_, html) = get(app, &b, &page).await;
+        assert!(
+            html.contains("aria-describedby=\"customise-sticky-bar-help\" checked"),
+            "the box shows it on"
+        );
+
+        let (status, _, body) = press(
+            app,
+            &b,
+            &page,
+            CUSTOMISE,
+            "theme=harbour&op=save&palette=burrasca&accent=&scheme=light&sticky_bar_shown=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let saved = stored(app, b.tenant, "theme_settings.harbour")
+            .await
+            .unwrap();
+        // Off is stored, so it holds over a theme that defaults it on.
+        assert_eq!(saved["values"]["sticky_bar"], json!(false), "{saved}");
+        let (_, front) = get(app, &b, "/").await;
+        assert!(!front.contains("data-sticky-bar"), "{front}");
+        assert!(!front.contains("sticky-bar.js"));
+    });
+}

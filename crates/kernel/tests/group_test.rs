@@ -569,7 +569,7 @@ fn a_site_with_no_group_types_runs_the_same_gather_sql() {
     assert_eq!(after, before);
     assert_eq!(
         after,
-        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
          '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'conference' \
          ORDER BY \"item\".\"id\" ASC LIMIT 10 OFFSET 0"
     );

@@ -1,8 +1,8 @@
-{#- `image` look (docs/design/display.md, sections 2 and 5): the image through its image set (the original file without the image styles plugin, or the named image style), linked as asked, with its alt text and caption. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{#- `image` look (docs/design/display.md, sections 2 and 5): the image through its image set (the original file without the image styles plugin, or the named image style), linked as asked, with its alt text and caption. A lightbox link carries what static/js/behaviours/lightbox.js reads: its sequence (`self` or `page`), whether the dialog shows the group label, the caption, and the translated labels. Context: `display.values` (prepared by the plan), `display.settings`. -#}
 {%- for value in display.values -%}
 {%- set image = value -%}{%- set img_class = "" -%}{%- set img_eager = false -%}{%- set img_hidden_alt = false -%}
 <figure class="look-image">
-{%- if value.href -%}<a href="{{ value.href }}"{% if value.lightbox %} data-behaviour="lightbox"{% endif %}>{%- endif -%}
+{%- if value.href -%}<a href="{{ value.href }}"{% if value.lightbox %} data-behaviour="lightbox" data-sequence="{{ display.settings.sequence | default(value="self") }}" data-group-label="{{ display.settings.group_label | default(value="none") }}"{% if value.caption %} data-caption="{{ value.caption }}"{% endif %} data-label-dialog="{{ t(s="Image {index} of {total}", index="{index}", total="{total}") }}" data-label-position="{{ t(s="{index} of {total}", index="{index}", total="{total}") }}" data-label-close="{{ t(s="Close") }}" data-label-previous="{{ t(s="Previous image") }}" data-label-next="{{ t(s="Next image") }}"{% endif %}>{%- endif -%}
 {% include "looks/_picture.html" %}
 {%- if value.href -%}</a>{%- endif -%}
 {%- if value.caption -%}<figcaption>{{ value.caption }}</figcaption>{%- endif -%}
