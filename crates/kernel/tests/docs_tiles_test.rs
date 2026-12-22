@@ -764,3 +764,51 @@ fn a_link_with_a_language_prefix_marks_only_that_language() {
         );
     });
 }
+
+/// A card of the `docs` menu says the page's opening in the reader's
+/// language: the translation's where there is one, the page's own otherwise.
+#[test]
+fn a_docs_card_opens_with_the_translation() {
+    run_test(async {
+        let app = app();
+        let translated = page(app, "Guide", "<p>English opening.</p>").await;
+        let own = page(app, "Notes", "<p>Only English.</p>").await;
+        for page in [&translated, &own] {
+            link(app, "docs", &page.alias, &page.title, None, 0, false).await;
+        }
+        sqlx::query(
+            "INSERT INTO item_translation (item_id, language, title, fields) \
+             VALUES ($1, 'it', 'Guida', $2)",
+        )
+        .bind(translated.id)
+        .bind(serde_json::json!({
+            "field_body": { "value": "<p>Inizio italiano.</p>", "format": "full_html" },
+        }))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        trovato_kernel::menu::navigation::invalidate_config_menus();
+
+        let viewer = UserContext::anonymous();
+        for (language, openings) in [
+            ("en", ["English opening.", "Only English."]),
+            ("it", ["Inizio italiano.", "Only English."]),
+        ] {
+            let menus =
+                trovato_kernel::menu::navigation::site_menus(&app.state, &viewer, language, "/")
+                    .await;
+            let cards = trovato_kernel::menu::docs::cards(
+                &app.state,
+                &viewer,
+                language,
+                &menus.menus_by_name["docs"],
+            )
+            .await;
+            for (page, opening) in [&translated, &own].into_iter().zip(openings) {
+                let card = cards.iter().find(|c| c.href.ends_with(&page.alias));
+                let card = card.unwrap_or_else(|| panic!("a card for {}", page.alias));
+                assert_eq!(card.summary.as_deref(), Some(opening), "{language}");
+            }
+        }
+    });
+}

@@ -5,6 +5,9 @@
 //! with the sidebar on, the sidebar names each author's latest story. A
 //! site on stock draws none of it.
 //!
+//! And of one with the `project` signature (Manuale): the site's `docs` menu
+//! is its documentation grid.
+//!
 //! Requires Postgres + Redis; runs in CI.
 
 mod common;
@@ -14,8 +17,8 @@ use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::{CreateItem, CreateMenuLink, MenuLink};
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
 use trovato_kernel::theme::{choice, registry};
@@ -102,6 +105,8 @@ async fn site(app: &'static TestApp, theme: &str, settings: serde_json::Value) -
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
+            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM tile WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
         ] {
             let _ = sqlx::query(sql).bind(tenant).execute(&db).await;
@@ -128,33 +133,16 @@ async fn site(app: &'static TestApp, theme: &str, settings: serde_json::Value) -
 
 /// A promoted story on `tenant`'s site, `age` hours old.
 async fn story(app: &TestApp, tenant: Uuid, by: Uuid, title: &str, age: i64, sticky: bool) {
-    let scope = Scope {
+    let id = item(
+        app,
         tenant,
-        network_host: false,
-    };
-    let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
-    let id = tenant_scope::scope(scope, async {
-        app.state
-            .items()
-            .create(
-                CreateItem {
-                    item_type: ITEM_TYPE.to_string(),
-                    title: title.to_string(),
-                    author_id: by,
-                    status: Some(1),
-                    promote: Some(1),
-                    sticky: Some(i16::from(sticky)),
-                    fields: Some(json!({})),
-                    stage_id: Some(LIVE_STAGE_ID),
-                    language: Some("en".to_string()),
-                    log: None,
-                },
-                &admin,
-            )
-            .await
-            .expect("create story")
-            .id
-    })
+        CreateItem {
+            author_id: by,
+            promote: Some(1),
+            sticky: Some(i16::from(sticky)),
+            ..page(title, json!({}))
+        },
+    )
     .await;
     // One created time per story, so the order never rests on a tie.
     sqlx::query("UPDATE item SET created = created - $1 WHERE id = $2")
@@ -165,8 +153,45 @@ async fn story(app: &TestApp, tenant: Uuid, by: Uuid, title: &str, age: i64, sti
         .unwrap();
 }
 
+/// A published page, on no list.
+fn page(title: &str, fields: serde_json::Value) -> CreateItem {
+    CreateItem {
+        item_type: ITEM_TYPE.to_string(),
+        title: title.to_string(),
+        author_id: Uuid::nil(),
+        status: Some(1),
+        promote: Some(0),
+        sticky: Some(0),
+        fields: Some(fields),
+        stage_id: Some(LIVE_STAGE_ID),
+        language: Some("en".to_string()),
+        log: None,
+    }
+}
+
+/// `new` created on `tenant`'s site.
+async fn item(app: &TestApp, tenant: Uuid, new: CreateItem) -> Uuid {
+    let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+    tenant_scope::scope(scope_of(tenant), async {
+        let created = app.state.items().create(new, &admin).await;
+        created.expect("create item").id
+    })
+    .await
+}
+
+fn scope_of(tenant: Uuid) -> Scope {
+    Scope {
+        tenant,
+        network_host: false,
+    }
+}
+
 async fn front(app: &TestApp, host: &str) -> String {
-    let request = Request::get("/")
+    get(app, host, "/").await
+}
+
+async fn get(app: &TestApp, host: &str, path: &str) -> String {
+    let request = Request::get(path)
         .header(header::HOST, host)
         .body(Body::empty())
         .unwrap();
@@ -316,6 +341,73 @@ fn the_lead_keeps_its_shape_under_every_list() {
             let summaries = block.matches("class=\"lens lens--summary ").count();
             assert_eq!(summaries, 3, "{post_list}: lead");
             assert_eq!(list.matches(list_lens).count(), 2, "{post_list}: list");
+        }
+    });
+}
+
+/// A fresh site switched to Manuale and given four links in its `docs` menu,
+/// nothing else: its front page lists the top level ones, each with the first
+/// paragraph of a page the reader may view, over its news; and its docs
+/// pages have the tree, the contents and the pager.
+#[test]
+fn a_docs_menu_alone_gives_a_manuale_site_its_grid_and_docs_layout() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let (host, tenant) = site(app, "manuale", json!({})).await;
+        let by = author(app, &format!("bg46c-by-{}", suffix()), Some(tenant)).await;
+        story(app, tenant, by, "Canapo 0.6", 1, false).await;
+
+        let body = |first: &str| {
+            json!({ "field_body": { "format": "filtered_html", "value": format!(
+                "<h2>One</h2><p>{first}</p><p>More.</p><h2>Two</h2><h2>Three</h2>"
+            ) } })
+        };
+        let install = page("Installing", body("One <em>binary</em>."));
+        let draft = CreateItem {
+            status: Some(0),
+            ..page("Draft", body("Not yet public."))
+        };
+        let step = page("A first step", body("Nested."));
+        let mut parent = None;
+        let mut paths = Vec::new();
+        for (weight, new) in [install, draft, step].into_iter().enumerate() {
+            let title = new.title.clone();
+            let path = format!("/item/{}", item(app, tenant, new).await);
+            let link = CreateMenuLink {
+                menu_name: Some("docs".to_string()),
+                path: path.clone(),
+                title,
+                parent_id: parent.filter(|_| weight == 2),
+                weight: Some(weight as i32),
+                hidden: None,
+                plugin: None,
+                stage_id: Some(LIVE_STAGE_ID),
+            };
+            let link = tenant_scope::scope(scope_of(tenant), MenuLink::create(&app.db, link))
+                .await
+                .expect("create link");
+            parent = parent.or(Some(link.id));
+            paths.push(path);
+        }
+
+        let html = front(app, &host).await.replace("&#x2F;", "/");
+        let docs = between(&html, "class=\"project__docs\"", "</section>");
+        assert!(docs.contains(&format!("href=\"{}\"", paths[0])), "{html}");
+        assert_eq!(order(docs, &["Installing", "Draft"]).len(), 2, "{docs}");
+        assert!(!docs.contains("A first step"), "top level only: {docs}");
+        assert!(docs.contains(">One binary.</p>"), "{docs}");
+        assert!(!docs.contains("Not yet public"), "{docs}");
+        let news = between(&html, "class=\"project__news\"", "</section>");
+        assert!(news.contains("<h3 class=\"lens__title\">"), "{news}");
+
+        let html = get(app, &host, &paths[0]).await;
+        for class in ["docs-tree", "page-contents", "docs-pager"] {
+            assert_eq!(
+                html.matches(&format!("<nav class=\"{class}\"")).count(),
+                1,
+                "{class}: {html}"
+            );
         }
     });
 }
