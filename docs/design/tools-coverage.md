@@ -158,10 +158,10 @@ writes, `admin_customise::customise_submit` and `use_theme`, and
    only admin handlers on the invoker were the items domain's (the other
    tools, such as `search_query`, `content_type_list`, the category and stage
    tools, were not written for one admin form's write), this file presented
-   the move as "one prompt each" per domain, and nothing said how small a single tool is. The
-   run that made #662 (B93b) answered its reviewer that "moving them onto the
-   tool invoker is a separate domain job" (its run report; the pull request
-   carries no review comments). Fixed: [Adding an admin write](#adding-an-admin-write),
+   the move as "one prompt each" per domain, and nothing said how small a
+   single tool is. The run that made #662 (B93b) answered its reviewer that
+   "moving them onto the tool invoker is a separate domain job" (its run
+   report; the pull request carries no review comments). Fixed: [Adding an admin write](#adding-an-admin-write),
    with `field_access_set` converted as the example.
 4. **Precedent did the deciding.** Each raise left a comment beside the
    constant, and the comment log became the template: "beside the redirect
