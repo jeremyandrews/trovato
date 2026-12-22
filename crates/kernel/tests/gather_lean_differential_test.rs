@@ -197,7 +197,8 @@ impl PagingCase {
 
 fn paging_case() -> impl Strategy<Value = PagingCase> {
     // How many rows: none, a few, around a small scan cap, well past it.
-    let count = prop_oneof![1 => Just(0usize), 4 => 1usize..=30, 4 => 20usize..=90, 1 => 90usize..=220];
+    let count =
+        prop_oneof![1 => Just(0usize), 4 => 1usize..=30, 4 => 20usize..=90, 1 => 90usize..=220];
     // Sort keys: all tied, heavy ties, a few ties, none.
     let key_range = prop_oneof![Just(0i64), Just(2), Just(5), Just(1000)];
     // The share of rows the viewer sees: mostly denied, mixed, mostly allowed,
@@ -224,8 +225,8 @@ fn paging_case() -> impl Strategy<Value = PagingCase> {
             |(n, key_range, rate, admin, seed, page, size, (factor, max_scan, rounds))| {
                 // A distinct id for each row, handed over in a random order.
                 // A subsequence, not a set of draws, so no draw is rejected.
-                let ids = prop::sample::subsequence((1u64..=400).collect::<Vec<_>>(), n)
-                    .prop_shuffle();
+                let ids =
+                    prop::sample::subsequence((1u64..=400).collect::<Vec<_>>(), n).prop_shuffle();
                 let flags = prop::collection::vec(0u32..100, n..=n);
                 let keys = prop::collection::vec(0..=key_range, n..=n);
                 (
@@ -263,7 +264,10 @@ fn paging_case() -> impl Strategy<Value = PagingCase> {
 
 /// What the Lean answer says, as the Rust's types.
 fn lean_page(answer: &Value) -> (SpecPage, Vec<u64>, bool) {
-    assert!(answer.get("error").is_none(), "the oracle refused: {answer}");
+    assert!(
+        answer.get("error").is_none(),
+        "the oracle refused: {answer}"
+    );
     let ids = |key: &str| -> Vec<u64> {
         answer[key]
             .as_array()
@@ -585,7 +589,9 @@ fn check_fields(oracle: &mut Oracle, case: &FieldsCase) -> Result<(), String> {
         ));
     }
     if let Some(what) = leaked(case, &rust) {
-        return Err(format!("a restricted field escaped: {what}\n  case: {line}"));
+        return Err(format!(
+            "a restricted field escaped: {what}\n  case: {line}"
+        ));
     }
     Ok(())
 }
@@ -659,61 +665,68 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
         any::<u128>(),
         any::<i16>(),
         any::<u128>(),
-        prop::option::of(prop::collection::btree_map("[a-z]{1,3}", any::<u8>(), 0..=3)),
+        prop::option::of(prop::collection::btree_map(
+            "[a-z]{1,3}",
+            any::<u8>(),
+            0..=3,
+        )),
         ".{0,12}",
         any::<i64>(),
         any::<i16>(),
     );
     TestRunner::new(config())
-        .run(&item, |(id, ty, author, status, stage, access, title, stamp, kind)| {
-            let access: Value = access.map_or(Value::Null, |m| {
-                m.into_iter().map(|(k, v)| (k, json!(v))).collect()
-            });
-            let full = Item {
-                id: Uuid::from_u128(id),
-                current_revision_id: Some(Uuid::from_u128(id ^ 1)),
-                item_type: ty.to_string(),
-                title,
-                author_id: Uuid::from_u128(author),
-                status,
-                created: stamp,
-                changed: stamp,
-                promote: 1,
-                sticky: 1,
-                fields: json!({"secret": "x", "body": "y"}),
-                stage_id: Uuid::from_u128(stage),
-                language: "fr".to_string(),
-                item_group_id: Uuid::from_u128(id ^ 2),
-                retention_days: Some(7),
-                comment_mode: None,
-                kind,
-            };
-            // The row `row_to_json` makes from the access columns.
-            let row = json!({
-                "id": full.id,
-                "type": full.item_type,
-                "status": full.status,
-                "author_id": full.author_id,
-                "stage_id": full.stage_id,
-                "_access_kind": full.kind,
-                "_access_fields": access,
-            });
-            let rebuilt = rebuilt_item(&row).expect("the columns rebuild an item");
-            prop_assert_eq!(rebuilt.id, full.id);
-            prop_assert_eq!(&rebuilt.item_type, &full.item_type);
-            prop_assert_eq!(rebuilt.author_id, full.author_id);
-            prop_assert_eq!(rebuilt.status, full.status);
-            prop_assert_eq!(rebuilt.is_published(), full.is_published());
-            prop_assert_eq!(rebuilt.stage_id, full.stage_id);
-            prop_assert_eq!(rebuilt.kind, full.kind);
-            prop_assert_eq!(ItemFacts::of(&rebuilt), ItemFacts::of(&full));
-            let want = if access.is_object() {
-                access
-            } else {
-                Value::Null
-            };
-            prop_assert_eq!(rebuilt.fields, want);
-            Ok(())
-        })
+        .run(
+            &item,
+            |(id, ty, author, status, stage, access, title, stamp, kind)| {
+                let access: Value = access.map_or(Value::Null, |m| {
+                    m.into_iter().map(|(k, v)| (k, json!(v))).collect()
+                });
+                let full = Item {
+                    id: Uuid::from_u128(id),
+                    current_revision_id: Some(Uuid::from_u128(id ^ 1)),
+                    item_type: ty.to_string(),
+                    title,
+                    author_id: Uuid::from_u128(author),
+                    status,
+                    created: stamp,
+                    changed: stamp,
+                    promote: 1,
+                    sticky: 1,
+                    fields: json!({"secret": "x", "body": "y"}),
+                    stage_id: Uuid::from_u128(stage),
+                    language: "fr".to_string(),
+                    item_group_id: Uuid::from_u128(id ^ 2),
+                    retention_days: Some(7),
+                    comment_mode: None,
+                    kind,
+                };
+                // The row `row_to_json` makes from the access columns.
+                let row = json!({
+                    "id": full.id,
+                    "type": full.item_type,
+                    "status": full.status,
+                    "author_id": full.author_id,
+                    "stage_id": full.stage_id,
+                    "_access_kind": full.kind,
+                    "_access_fields": access,
+                });
+                let rebuilt = rebuilt_item(&row).expect("the columns rebuild an item");
+                prop_assert_eq!(rebuilt.id, full.id);
+                prop_assert_eq!(&rebuilt.item_type, &full.item_type);
+                prop_assert_eq!(rebuilt.author_id, full.author_id);
+                prop_assert_eq!(rebuilt.status, full.status);
+                prop_assert_eq!(rebuilt.is_published(), full.is_published());
+                prop_assert_eq!(rebuilt.stage_id, full.stage_id);
+                prop_assert_eq!(rebuilt.kind, full.kind);
+                prop_assert_eq!(ItemFacts::of(&rebuilt), ItemFacts::of(&full));
+                let want = if access.is_object() {
+                    access
+                } else {
+                    Value::Null
+                };
+                prop_assert_eq!(rebuilt.fields, want);
+                Ok(())
+            },
+        )
         .expect("the rebuilt item reads as the full one");
 }
