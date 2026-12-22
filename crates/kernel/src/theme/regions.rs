@@ -84,6 +84,10 @@ pub const STANDARD: &[(&str, &str, Landmark)] = &[
     ("footer_top", "Footer top", Landmark::Contentinfo),
     ("footer", "Footer", Landmark::Contentinfo),
     ("footer_bottom", "Footer bottom", Landmark::Contentinfo),
+    // Inside the sticky bar the stock page draws when the theme setting
+    // `sticky_bar` is on (templates/page.html), between Menu and Back to
+    // top: a section menu, a page title.
+    ("sticky_bar", "Sticky bar", Landmark::None),
 ];
 
 /// The standard regions.
@@ -185,14 +189,14 @@ mod tests {
     }
 
     #[test]
-    fn standard_has_twelve_unique_valid_names() {
+    fn standard_has_thirteen_unique_valid_names() {
         let set = standard();
-        assert_eq!(set.len(), 12);
+        assert_eq!(set.len(), 13);
         let mut names: Vec<_> = set.iter().map(|r| r.name.as_str()).collect();
         assert!(names.iter().all(|n| is_region_name(n)));
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 13);
     }
 
     #[test]
@@ -222,7 +226,7 @@ mod tests {
             },
         ];
         let all = combine(&standard(), &own).unwrap();
-        assert_eq!(all.len(), 13);
+        assert_eq!(all.len(), 14);
         assert_eq!(all.last().unwrap().name, "promo");
         assert_eq!(
             all.iter().find(|r| r.name == "hero").unwrap().label,

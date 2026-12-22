@@ -23,6 +23,11 @@
 //! 5. A step that decides does not read the facts of the steps after it:
 //!    changing the plugins' answers never changes a decision taken before
 //!    step 5.
+//! 6. An item of any kind but content is denied at the Kind step to every
+//!    viewer but the administrator, whatever they hold: no role grant for
+//!    content (`view any content`, `edit any content`, `{op} any {type}`),
+//!    no plugin, no group and no stage reaches it. Properties 1 to 5 are
+//!    about content, the kind `item()` draws.
 //!
 //! Written before any fix to the SQL predicates, and not edited by the steps
 //! that make them agree.
@@ -106,6 +111,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             item_type: t.to_string(),
             author_id,
             published,
+            kind: 0,
         })
 }
 
@@ -438,6 +444,44 @@ proptest! {
         {
             prop_assert_eq!(d, e);
         }
+    }
+
+    /// 6. Every kind but content is denied at the Kind step, unless the
+    ///    administrator asks. The background principal is no exception.
+    #[test]
+    fn every_kind_but_content_is_denied_at_the_kind_step(
+        mut f in facts(),
+        kind in prop_oneof![1_i16..=4, 5_i16..=i16::MAX, i16::MIN..=-1],
+        every_grant in any::<bool>(),
+    ) {
+        f.item.kind = kind;
+        f.viewer.admin = false;
+        if every_grant {
+            // Every grant that opens content, for every operation.
+            for op in ["view", "update", "edit", "delete", "create"] {
+                for p in [
+                    format!("{op} any content"),
+                    format!("{op} any {}", f.item.item_type),
+                    format!("{op} {} content", f.item.item_type),
+                    format!("{op} own content"),
+                    format!("{op} own {}", f.item.item_type),
+                ] {
+                    f.viewer.permissions.push(p);
+                }
+            }
+            f.viewer.permissions.push("access content".to_string());
+            f.viewer.permissions.push("view own unpublished content".to_string());
+            f.viewer.permissions.push("bypass group access".to_string());
+            f.plugins.push(PluginVerdict::GrantUnpublished);
+        }
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+        prop_assert_eq!(d.step, AccessStep::KindDeny);
+        // The administrator is still allowed, by the bypass.
+        f.viewer.admin = true;
+        let d = decide_item_access(&f);
+        prop_assert!(d.allowed);
+        prop_assert_eq!(d.step, AccessStep::Bypass);
     }
 
     /// The rule is total and deterministic: the same facts, the same answer.

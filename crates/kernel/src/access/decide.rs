@@ -15,6 +15,12 @@
 //! 1. [`step_bypass`]: the site administrator is allowed everything. The
 //!    kernel's background principal, the `system` service account, is not: it
 //!    is decided by the steps below like anyone else, from its role's grants.
+//!    Then [`step_kind`]: an item of any kind but content (a comment, a
+//!    category tag, a form submission, a profile) is decided by its kind's
+//!    rule alone, and no step below ever sees it. No kind has a rule yet, so
+//!    every one is denied; each kind's own part replaces the deny with its
+//!    rule. The role grants that open content (`view any content`, `edit any
+//!    content`, `{op} any {type}`) never reach another kind.
 //! 2. [`step_stage`]: an item whose stage cannot be found is denied, and an
 //!    item on an Internal stage is denied to the anonymous visitor.
 //! 3. [`step_groups`]: an item a group type governs for the operation is
@@ -36,9 +42,9 @@
 //!
 //! A step reads only the facts it names, so a fact an earlier step makes
 //! irrelevant need not be gathered: `check_access` reads the stage only
-//! past step 1, the group standing only past step 2, and asks the plugins
-//! only past step 4, and only when a plugin answers `tap_item_access` at
-//! all.
+//! past step 1 and the Kind step, the group standing only past step 2,
+//! and asks the plugins only past step 4, and only when a plugin answers
+//! `tap_item_access` at all: never about an item of a kind but content.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -117,6 +123,12 @@ pub struct ItemFacts {
     pub author_id: Uuid,
     /// `status = 1`.
     pub published: bool,
+    /// Its kind's code, as `item.kind` stores it: a row of the `item_kind`
+    /// registry, copied onto the item by the database. Content is
+    /// [`crate::content::kind::CONTENT_CODE`]; a fact file written before
+    /// items had kinds leaves it out, and it reads as content.
+    #[serde(default)]
+    pub kind: i16,
 }
 
 /// A stage's visibility.
@@ -294,6 +306,9 @@ pub enum PluginVerdict {
 pub enum AccessStep {
     /// Step 1: the administrator.
     Bypass,
+    /// The Kind step, right after step 1: an item of a kind other than
+    /// content, which no kind's rule allows yet.
+    KindDeny,
     /// Step 2: the stage could not be found.
     StageMissing,
     /// Step 2: an Internal stage, and the viewer is anonymous.
@@ -366,6 +381,7 @@ pub enum GroupDecision {
 /// Whether `viewer` may perform `facts.operation` on `facts.item`.
 pub fn decide_item_access(facts: &AccessFacts) -> AccessDecision {
     step_bypass(facts)
+        .or_else(|| step_kind(facts))
         .or_else(|| step_stage(facts))
         .or_else(|| step_groups(facts))
         .or_else(|| step_published(facts))
@@ -380,6 +396,18 @@ pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
         .viewer
         .admin
         .then_some(AccessDecision::allow(AccessStep::Bypass))
+}
+
+/// The Kind step, right after step 1: an item of any kind but content is
+/// decided by its kind's rule alone, and the steps below (stage, groups, the
+/// published fast path, `tap_item_access`, roles) never see it. No kind but
+/// content has a rule yet, so each is denied, to every viewer the bypass does
+/// not admit, the background principal included. Content is known by its code
+/// alone ([`crate::content::kind::CONTENT_CODE`]); every other row of the
+/// `item_kind` registry, and any code it does not hold, is denied alike.
+pub fn step_kind(facts: &AccessFacts) -> Option<AccessDecision> {
+    (facts.item.kind != crate::content::kind::CONTENT_CODE)
+        .then_some(AccessDecision::deny(AccessStep::KindDeny))
 }
 
 /// Step 2: a stage that cannot be found must not make an item public, and
@@ -1023,6 +1051,7 @@ impl ItemFacts {
             item_type: item.item_type.clone(),
             author_id: item.author_id,
             published: item.is_published(),
+            kind: item.kind,
         }
     }
 }
@@ -1087,6 +1116,7 @@ mod tests {
                 item_type: "page".to_string(),
                 author_id: Uuid::from_u128(9),
                 published,
+                kind: 0,
             },
             stage,
             groups: GroupAccessFacts::none(),

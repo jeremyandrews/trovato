@@ -21,6 +21,10 @@ def BYPASS_GROUP_ACCESS : String := "bypass group access"
 def ACCESS_CONTENT : String := "access content"
 /-- `VIEW_OWN_UNPUBLISHED`. -/
 def VIEW_OWN_UNPUBLISHED : String := "view own unpublished content"
+/-- `CONTENT_CODE` (`crates/kernel/src/content/kind.rs`): the code of the
+content kind. Every other kind, a row of the `item_kind` registry or a code
+it does not hold, is decided by the Kind step. -/
+def CONTENT_CODE : Int := 0
 /-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
 def ANONYMOUS_ROLE : String := "anonymous"
 /-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
@@ -47,12 +51,14 @@ item: the anonymous visitor and the `system` account never are. -/
 def viewer_is_author (viewer : ViewerFacts) (author : String) : Bool :=
   viewer.authenticated && !viewer.background && viewer.id == author
 
-/-- `ItemFacts`. -/
+/-- `ItemFacts`. `kind` is the item's kind code (`item.kind`, an `i16` in
+Rust); serde reads a missing one as content, and so does the decoder. -/
 structure ItemFacts where
   id : String
   item_type : String
   author_id : String
   published : Bool
+  kind : Int := CONTENT_CODE
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -137,6 +143,7 @@ structure AccessFacts where
 /-- `AccessStep`: the step that decided. -/
 inductive AccessStep where
   | Bypass
+  | KindDeny
   | StageMissing
   | InternalStageAnonymous
   | GroupUnreadable
@@ -381,6 +388,12 @@ def ROLE_GRANTS : List RoleGrant :=
 def step_bypass (facts : AccessFacts) : Option AccessDecision :=
   if facts.viewer.admin then some (allow .Bypass) else none
 
+/-- `step_kind`: the Kind step, right after step 1. An item of any kind but
+content is decided by its kind's rule alone; no kind has a rule yet, so
+each is denied, and no later step sees it. -/
+def step_kind (facts : AccessFacts) : Option AccessDecision :=
+  if facts.item.kind != CONTENT_CODE then some (deny .KindDeny) else none
+
 /-- `step_stage`: step 2. -/
 def step_stage (facts : AccessFacts) : Option AccessDecision :=
   match facts.stage with
@@ -445,7 +458,7 @@ def step_roles (facts : AccessFacts) : AccessDecision :=
 
 /-- `decide_item_access`: the first step that decides is the answer. -/
 def decide_item_access (facts : AccessFacts) : AccessDecision :=
-  (step_bypass facts <|> step_stage facts <|> step_groups facts
+  (step_bypass facts <|> step_kind facts <|> step_stage facts <|> step_groups facts
     <|> step_published facts <|> step_plugins facts).getD (step_roles facts)
 
 /-- `decide`: the rule, under the name the theorems' prose uses. -/

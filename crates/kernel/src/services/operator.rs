@@ -29,6 +29,12 @@ pub fn set_acting_as(name: String) {
     let _ = ACTING_AS.set(name);
 }
 
+/// Whether `--as` named an account (not yet resolved: the name may name no
+/// account).
+pub fn is_acting_as_named() -> bool {
+    ACTING_AS.get().is_some()
+}
+
 /// Who a command acts as, resolved once: the account a `--as` name named, or
 /// the `system` service account of whichever site the command acts on.
 #[derive(Debug, Clone)]
