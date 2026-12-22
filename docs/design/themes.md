@@ -4385,14 +4385,14 @@ Compiler revision 5 refreshes cached site sheets.
 
 ## Part (o), first code part: what this run built
 
-Every blog's look is now one site theme. Migration
+Every site's look is now one site theme. Migration
 `20261231003900_site_theme.sql` adds the two tables of "The site theme (part
 (o))", expand only: `site_theme_revision` (a trigger refuses every update) and
 `site_theme_live`, the pointer. Both are site tables in the BG57 inventory,
 exported by `tenant_id`, and deleting a site deletes them.
 `crates/kernel/src/theme/site_theme.rs` is the store.
 
-- **A revision** holds one file, `theme.toml`: `base` (the theme the blog
+- **A revision** holds one file, `theme.toml`: `base` (the theme the site
   chose; left out when it follows the network default), `[defaults]` (the
   stored `values` for that theme) and one `[kept.<machine name>]` table per
   other theme it has settings for. What TOML cannot hold (a null, a whole
@@ -4405,8 +4405,8 @@ exported by `tenant_id`, and deleting a site deletes them.
   and the network appearance save (`registry::save_active`) records a
   revision in the transaction that writes the row, numbered one past the
   newest one under a lock per site, and moves the pointer. The first save of a
-  blog with nothing stored creates its site theme.
-- **The theme map** takes each blog's look from its live revision: one query
+  site with nothing stored creates its site theme.
+- **The theme map** takes each site's look from its live revision: one query
   at each rebuild, never at a request. Pages, the sheet hash and
   `/_theme/{sha256}.css` are compiled and served exactly as part (c) does, so
   a revision's sheet is cached under its own hash and a return to an earlier
@@ -4414,12 +4414,12 @@ exported by `tenant_id`, and deleting a site deletes them.
   base, so the regions, the tile form's choices and every tile placement are
   as before.
 - **Existing settings and older servers.** The rows in `site_config` stay in
-  step. At each map rebuild, the first one at start included, a blog whose
+  step. At each map rebuild, the first one at start included, a site whose
   rows differ from its live revision gets a new one built from the rows: the
-  first, for a blog that had settings before this release, is noted "Created
+  first, for a site that had settings before this release, is noted "Created
   from existing settings"; any later one ("Imported from settings saved
   elsewhere") is a save by a server on the previous release or a
-  configuration import. A blog with no settings gets nothing until its first
+  configuration import. A site with no settings gets nothing until its first
   save. This compares the rows with the revision rather than a `legacy_rev`
   beside the pointer, because `theme_default` and a configuration import
   never bump `settings_rev`; so `site_theme_live` has no `settings_rev` or
@@ -4435,12 +4435,12 @@ and swap on the pointer come with (o2).
 
 Cost, still to measure at 10,000 sites with the pointer move: each rebuild
 reads and parses every live `theme.toml`, and the first start after the
-upgrade records each blog with settings in a transaction of its own while
+upgrade records each site with settings in a transaction of its own while
 the map waits for it.
 
 Tests: `crates/kernel/tests/site_theme_test.rs` (first save, second save,
 immutability, the migration with unchanged compiled sheets, an older
-server's save, another blog's revision by id, regions) and the unit tests in
+server's save, another site's revision by id, regions) and the unit tests in
 `site_theme.rs` (the `theme.toml` round trip, what TOML cannot hold). The contact sheet
-`docs/images/bg90b/unchanged.png` shows a demo blog's front page, light and
+`docs/images/bg90b/unchanged.png` shows a demo site's front page, light and
 dark at 1440 and 390, before and after the migration.
