@@ -27,6 +27,11 @@ use crate::models::User;
 use crate::services::image_set::{self, ImageSet};
 use crate::services::image_style::{self, Format, ImageEffect, ImageStyle};
 use crate::state::AppState;
+use crate::tools::ToolError;
+use crate::tools::image_style_ops::{
+    EffectInput, IMAGE_SET_CREATE, IMAGE_SET_DELETE, IMAGE_SET_UPDATE, IMAGE_STYLE_CREATE,
+    IMAGE_STYLE_DELETE, IMAGE_STYLE_UPDATE, ImageSetSaveInput, ImageStyleSaveInput, NameInput,
+};
 
 use super::admin_form;
 use super::helpers::{
@@ -664,11 +669,61 @@ async fn load_style(state: &AppState, name: &str) -> Result<ImageStyle, Response
     }
 }
 
-/// Whether `e` is the unique name refusing a second style or set of a name.
-fn is_duplicate_name(e: &sqlx::Error) -> bool {
-    e.as_database_error()
-        .and_then(|d| d.code())
-        .is_some_and(|c| c == "23505")
+/// Call `tool` with `input` as `user`, from the form.
+async fn run_tool(
+    state: &AppState,
+    user: &User,
+    tool: &str,
+    input: impl Serialize,
+) -> Result<serde_json::Value, ToolError> {
+    let input = serde_json::to_value(input).map_err(ToolError::internal)?;
+    super::web_tool::run(state, user.id, tool, input).await
+}
+
+/// The style form's chain as the tool's input.
+fn style_input(name: &str, label: &str, effects: &[ImageEffect]) -> ImageStyleSaveInput {
+    ImageStyleSaveInput {
+        name: name.to_string(),
+        label: label.to_string(),
+        effects: effects
+            .iter()
+            .map(|e| EffectInput {
+                effect_type: e.effect_type.clone(),
+                width: e.width,
+                height: e.height,
+                output_format: e.output_format.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// The set form's set as the tool's input.
+fn set_input(set: &ImageSet) -> ImageSetSaveInput {
+    ImageSetSaveInput {
+        name: set.name.clone(),
+        label: set.label.clone(),
+        widths: set.widths.clone(),
+        formats: set.formats.clone(),
+        fallback_width: set.fallback_width,
+        ratio: set.ratio.clone(),
+        fit: set.fit.clone(),
+    }
+}
+
+/// What a save the tool refused becomes: the form's own errors (`Ok`), to
+/// draw the form again with, or the page a refusal or failure is (`Err`).
+fn tool_refusal(error: ToolError, failed: &str) -> Result<Vec<ValidationError>, Box<Response>> {
+    match error {
+        ToolError::Conflict { message, .. } => Ok(vec![ValidationError::field("name", message)]),
+        ToolError::InvalidInput { message, .. } => Ok(vec![ValidationError::form(message)]),
+        error @ (ToolError::Internal | ToolError::RateLimited { .. }) => {
+            Err(Box::new(super::web_tool::failure(&error, failed)))
+        }
+        error => Err(Box::new(super::web_tool::refusal(
+            &error,
+            "You cannot change the image styles.",
+        ))),
+    }
 }
 
 /// POST /admin/config/image-styles/add
@@ -691,35 +746,16 @@ async fn add_style_submit(
             }
             Err(Err(response)) => return response,
         };
-    let now = chrono::Utc::now().timestamp();
-    let done = sqlx::query(
-        "INSERT INTO image_style (id, name, label, effects, created, changed) \
-         VALUES ($1, $2, $3, $4, $5, $5)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(&values.name)
-    .bind(&values.label)
-    .bind(serde_json::to_value(&effects).unwrap_or_default())
-    .bind(now)
-    .execute(state.db())
-    .await;
-    match done {
+    let input = style_input(&values.name, &values.label, &effects);
+    match run_tool(&state, &user, IMAGE_STYLE_CREATE, input).await {
         Ok(_) => {
-            image_style::changed(state.db(), Vec::new()).await;
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to(BASE).into_response()
         }
-        Err(e) if is_duplicate_name(&e) => {
-            let errors = vec![ValidationError::field(
-                "name",
-                "A style of that machine name already exists.",
-            )];
-            render_style_form(&state, &session, &user, None, &values, &errors).await
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to create image style");
-            render_server_error("Failed to create the image style.")
-        }
+        Err(error) => match tool_refusal(error, "Failed to create the image style.") {
+            Ok(errors) => render_style_form(&state, &session, &user, None, &values, &errors).await,
+            Err(response) => *response,
+        },
     }
 }
 
@@ -792,27 +828,19 @@ async fn edit_style_submit(
             }
             Err(Err(response)) => return response,
         };
-    // `changed` only moves forward, so two saves in one second still differ.
-    let done = sqlx::query(
-        "UPDATE image_style SET label = $2, effects = $3, \
-         changed = GREATEST($4, changed + 1) WHERE name = $1",
-    )
-    .bind(&style.name)
-    .bind(&values.label)
-    .bind(serde_json::to_value(&effects).unwrap_or_default())
-    .bind(chrono::Utc::now().timestamp())
-    .execute(state.db())
-    .await;
-    match done {
+    let input = style_input(&style.name, &values.label, &effects);
+    match run_tool(&state, &user, IMAGE_STYLE_UPDATE, input).await {
         Ok(_) => {
-            image_style::changed(state.db(), Vec::new()).await;
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to(BASE).into_response()
         }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to update image style");
-            render_server_error("Failed to save the image style.")
-        }
+        Err(error) => match tool_refusal(error, "Failed to save the image style.") {
+            Ok(errors) => {
+                render_style_form(&state, &session, &user, Some(&style.name), &values, &errors)
+                    .await
+            }
+            Err(response) => *response,
+        },
     }
 }
 
@@ -902,22 +930,15 @@ async fn delete_style_submit(
             Err(Ok(errors)) => return admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
-    match sqlx::query("DELETE FROM image_style WHERE name = $1")
-        .bind(&name)
-        .execute(state.db())
-        .await
-    {
-        Ok(done) if done.rows_affected() > 0 => {
-            // Its derivatives no longer resolve: the sweep removes them.
-            image_style::changed(state.db(), Vec::new()).await;
+    match run_tool(&state, &user, IMAGE_STYLE_DELETE, NameInput { name }).await {
+        Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to(BASE).into_response()
         }
-        Ok(_) => render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to delete image style");
-            render_server_error("Failed to delete the image style.")
-        }
+        Err(error) => match tool_refusal(error, "Failed to delete the image style.") {
+            Ok(errors) => admin_form::refused(&errors),
+            Err(response) => *response,
+        },
     }
 }
 
@@ -1252,39 +1273,15 @@ async fn add_set_submit(
             }
             Err(Err(response)) => return response,
         };
-    let now = chrono::Utc::now().timestamp();
-    let done = sqlx::query(
-        "INSERT INTO image_set (id, name, label, widths, formats, fallback_width, ratio, fit, created, changed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(&set.name)
-    .bind(&set.label)
-    .bind(serde_json::json!(set.widths))
-    .bind(serde_json::json!(set.formats))
-    .bind(set.fallback_width)
-    .bind(&set.ratio)
-    .bind(&set.fit)
-    .bind(now)
-    .execute(state.db())
-    .await;
-    match done {
+    match run_tool(&state, &user, IMAGE_SET_CREATE, set_input(&set)).await {
         Ok(_) => {
-            image_style::changed(state.db(), vec![format!("image_set:{}", set.name)]).await;
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to(BASE).into_response()
         }
-        Err(e) if is_duplicate_name(&e) => {
-            let errors = vec![ValidationError::field(
-                "name",
-                "A set of that machine name already exists.",
-            )];
-            render_set_form(&state, &session, &user, None, &values, &errors).await
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to create image set");
-            render_server_error("Failed to create the image set.")
-        }
+        Err(error) => match tool_refusal(error, "Failed to create the image set.") {
+            Ok(errors) => render_set_form(&state, &session, &user, None, &values, &errors).await,
+            Err(response) => *response,
+        },
     }
 }
 
@@ -1339,30 +1336,17 @@ async fn edit_set_submit(
         }
         Err(Err(response)) => return response,
     };
-    let done = sqlx::query(
-        "UPDATE image_set SET label = $2, widths = $3, formats = $4, fallback_width = $5, \
-         ratio = $6, fit = $7, changed = GREATEST($8, changed + 1) WHERE name = $1",
-    )
-    .bind(&stored.name)
-    .bind(&set.label)
-    .bind(serde_json::json!(set.widths))
-    .bind(serde_json::json!(set.formats))
-    .bind(set.fallback_width)
-    .bind(&set.ratio)
-    .bind(&set.fit)
-    .bind(chrono::Utc::now().timestamp())
-    .execute(state.db())
-    .await;
-    match done {
+    match run_tool(&state, &user, IMAGE_SET_UPDATE, set_input(&set)).await {
         Ok(_) => {
-            image_style::changed(state.db(), vec![format!("image_set:{}", stored.name)]).await;
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to(BASE).into_response()
         }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to update image set");
-            render_server_error("Failed to save the image set.")
-        }
+        Err(error) => match tool_refusal(error, "Failed to save the image set.") {
+            Ok(errors) => {
+                render_set_form(&state, &session, &user, Some(&stored), &values, &errors).await
+            }
+            Err(response) => *response,
+        },
     }
 }
 
@@ -1410,22 +1394,15 @@ async fn delete_set_submit(
             Err(Ok(errors)) => return admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
-    match sqlx::query("DELETE FROM image_set WHERE name = $1")
-        .bind(&name)
-        .execute(state.db())
-        .await
-    {
-        Ok(done) if done.rows_affected() > 0 => {
-            // A look naming it draws `content` from now on.
-            image_style::changed(state.db(), vec![format!("image_set:{name}")]).await;
+    match run_tool(&state, &user, IMAGE_SET_DELETE, NameInput { name }).await {
+        Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to(BASE).into_response()
         }
-        Ok(_) => render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to delete image set");
-            render_server_error("Failed to delete the image set.")
-        }
+        Err(error) => match tool_refusal(error, "Failed to delete the image set.") {
+            Ok(errors) => admin_form::refused(&errors),
+            Err(response) => *response,
+        },
     }
 }
 
