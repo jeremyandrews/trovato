@@ -269,16 +269,35 @@ edit in the kernel library:
 | 4 | 679 s, 702 s | 10 s, 10 s | 167 s, 160 s | 0.73 GB |
 
 **Incremental compilation stays off there** (`CARGO_INCREMENTAL: 0`, as in
-every job). It was measured, because `target/` outlives the job. When a slot
-builds the same branch twice running it is a large gain: 84 s for a one line
-edit, 283 s for a real push to a pull request, against 645 to 702 s. But the
-slots are shared, and on 2026-12-22 only 2 of 42 kernel builds followed a
-build of the same branch in their slot. After another branch nearly everything is
-compiled again and the incremental data is written as well: in a replay of
-one slot's real order of commits, those five builds used 1511 to 1738 CPU
-seconds against 1525 and 1562 without it. It also added 13 GiB to
-`target/`, which the slot script deletes whole over 40 GiB. It would be
-worth another look if a slot were ever tied to a branch.
+every job). It was measured, because `target/` outlives the job. Every build
+below recompiled the kernel, on the same slot; the last column is what the
+slot had built just before, which matters only to an incremental build:
+
+| Bundles | Incremental | Integration build | CPU | Artifact | After |
+|---|---|---|---|---|---|
+| 8 | off | 651 s | 1816 s | 1.24 GB | anything |
+| 8 | on | 109 s | 288 s | 1.24 GB | the same commit, one line edited |
+| 4 | off | 645 to 702 s (4 builds) | 1525 to 1754 s | 0.73 to 0.74 GB | anything |
+| 4 | on | 84 s | 188 s | 0.74 GB | the same commit, one line edited |
+| 4 | on | 283 s | 743 s | 0.74 GB | an earlier push to the same pull request |
+| 4 | on | 763 s | 1783 s | 0.74 GB | a commit about 12 pull requests older |
+| 4 | on | 594 s, then 758 to 829 s (5 builds) | 1408 s, then 1511 to 1738 s | 0.74 GB | another branch |
+
+The six builds in the last row, and the one after an earlier push, replay
+the commits one slot really built that day, in their order. (Between the
+first of them and the build before it, a build with incremental compilation
+off was started and cancelled.) Other jobs shared the machine during most of
+them, so compare their CPU time, not their wall time. The artifact is the
+same size either way.
+
+So the gain is large when a slot builds the same branch twice running. After
+a different branch or a distant commit there was none on average: 1646 CPU
+seconds over those seven builds, 1629 over the four without it. And that is
+the usual case: the slots are shared, and on
+2026-12-22 only 2 of 42 kernel builds followed a build of the same branch in
+their slot. The incremental data also added 13 GiB to `target/`, which the
+slot script deletes whole over 40 GiB. It would be worth another look if a
+slot were ever tied to a branch.
 
 **Rollback.** Set `TROVATO_SELF_HOSTED` to anything but `on`, or delete
 it, and every run goes back to `ubuntu-latest` at once; reverting the pull
