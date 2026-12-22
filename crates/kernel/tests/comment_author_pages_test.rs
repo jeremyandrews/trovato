@@ -465,3 +465,119 @@ fn an_author_deletes_their_own_comment_after_confirming() {
         assert!(body_of(app, kept).await.is_some());
     });
 }
+
+/// The content type of a response, empty when it has none.
+fn content_type_of(response: &axum::response::Response) -> String {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// A browser GET (`Accept: text/html`): its status, content type and body,
+/// the body with `uri` (raw, URL encoded and HTML escaped) written as
+/// `{path}`, so the not found pages of two paths compare equal when they
+/// differ only in the path they were asked for.
+async fn page_at(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String, String) {
+    let response = app
+        .request_with_cookies(
+            Request::get(uri)
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    let kind = content_type_of(&response);
+    let body = text_of(response)
+        .await
+        .replace(&*urlencoding::encode(uri), "{path}")
+        .replace(uri, "{path}")
+        .replace(&uri.replace('/', "&#x2F;"), "{path}");
+    (status, kind, body)
+}
+
+/// BG36: an old link whose id is not a UUID (an imported site's
+/// `/comment/reply/<nid>` or `/comment/reply/<nid>/<cid>` for a node or
+/// comment that is gone) gets the site's HTML not found page, the page an
+/// unknown UUID gets, and not a `400` with a JSON body. Signed in or out,
+/// and under a language prefix.
+#[test]
+fn a_reply_link_with_an_id_that_is_not_a_uuid_is_not_found() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = content_type(app).await;
+        let item_id = item(app, &item_type).await;
+        let (poster, me) = member(app, &["post comments"]).await;
+        let parent = comment(app, item_id, me, "A comment to reply to").await;
+
+        let paths = [
+            "/comment/reply/99".to_string(),
+            "/comment/reply/not-a-uuid".to_string(),
+            format!("/comment/reply/{item_id}/58"),
+            format!("/comment/reply/99/{parent}"),
+        ];
+
+        for prefix in ["", "/it"] {
+            // Signed in: the page an unknown UUID gets.
+            let unknown = format!("{prefix}/comment/reply/{}", Uuid::now_v7());
+            let (status, kind, expected) = page_at(app, &poster, &unknown).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}: {expected}");
+            assert!(kind.starts_with("text/html"), "{unknown}: {kind}");
+            for path in &paths {
+                let path = format!("{prefix}{path}");
+                let (status, kind, body) = page_at(app, &poster, &path).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}, signed in: {body}");
+                assert!(kind.starts_with("text/html"), "{path}, signed in: {kind}");
+                assert_eq!(body, expected, "{path}, signed in: the not found page");
+                // A caller that does not ask for HTML gets the not found
+                // answer too, not the 400 of an unparsable path.
+                let (status, _, _) = get(app, &poster, &path).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}, no Accept");
+            }
+
+            // Signed out there is nothing to sign in for: the not found page
+            // (the one an unknown comment's address gives a visitor), not a
+            // redirect to the login form.
+            let unknown = format!("{prefix}/comment/{}", Uuid::now_v7());
+            let (status, kind, expected) = page_at(app, "", &unknown).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}: {expected}");
+            assert!(kind.starts_with("text/html"), "{unknown}: {kind}");
+            for path in &paths {
+                let path = format!("{prefix}{path}");
+                let (status, kind, body) = page_at(app, "", &path).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}, signed out: {body}");
+                assert!(kind.starts_with("text/html"), "{path}, signed out: {kind}");
+                assert_eq!(body, expected, "{path}, signed out: the not found page");
+            }
+        }
+    });
+}
+
+/// BG36: an API route keeps its JSON `400` for an id that is not a UUID;
+/// only the page routes answer not found.
+#[test]
+fn an_api_route_keeps_its_json_400_for_an_id_that_is_not_a_uuid() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_comments").await;
+        let (poster, _) = member(app, &["post comments"]).await;
+        let response = app
+            .request_with_cookies(
+                Request::get("/api/v1/comment/99")
+                    .body(Body::empty())
+                    .unwrap(),
+                &poster,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let kind = content_type_of(&response);
+        assert!(kind.starts_with("application/json"), "{kind}");
+        let body: serde_json::Value =
+            serde_json::from_str(&text_of(response).await).expect("a JSON body");
+        assert!(body.is_object(), "{body}");
+    });
+}
