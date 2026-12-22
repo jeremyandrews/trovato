@@ -202,6 +202,9 @@ const PROTECTED_TABLES: &[&str] = &[
     "scheduled_timer",
     "security_audit_log",
     "site_config",
+    // What a site serves under `/static/` (BG85h): a row names any object of
+    // the file store, whoever's it is.
+    "site_static_file",
     "tenant_domain",
     "user_roles",
     "user_mail_preference",

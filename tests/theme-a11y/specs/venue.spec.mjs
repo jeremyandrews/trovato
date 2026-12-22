@@ -5,7 +5,7 @@
 // view without scrolling, the map links are there, nothing runs past the
 // screen's edge, the phone's quick actions bar never covers the footer, and,
 // with scripts on, axe finds nothing in either scheme (the Italian page is checked only here,
-// which keeps the shard inside the job's time).
+// which keeps the job short).
 import { expect } from '@playwright/test';
 import { axeViolations, keepsTextSpacing } from './checks.mjs';
 import { demoSite, lineage, open, palettes, shoot, test, url, useSettings, viewed } from './demo.mjs';
@@ -132,6 +132,7 @@ for (const [language, path] of languages) {
 // runs neither gather.
 if (languages.length) {
   test('venue tiles stay on the front page', async ({ page }) => {
+    await useSettings({ palette: palettes[0] });
     await open(page, url(venue, '/book'), 'h1');
     for (const tile of ['.tile--venue_prices', '.tile--venue_gallery']) {
       await expect(page.locator(tile), `${tile} on /book`).toHaveCount(0);
