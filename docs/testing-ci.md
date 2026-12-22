@@ -87,6 +87,13 @@ outcome of the plugin build. In the Test job, from the unpacking on, each
 step runs on the outcome of the one before it in its chain, not on the
 default `success()`, so the budget steps still run after a failing guard.
 
+### What a new push cancels
+
+A new push to a pull request cancels that pull request's older CI run, by the
+`concurrency` block of `ci.yml` (B575ar). Runs on `main`, the nightly run and
+runs started by hand are never cancelled by another run and never wait for one:
+each has a group of its own.
+
 ### Site manifest changes
 
 A deploy or a rollback commits new image digests to `deploy/aws/sites/<site>/`,

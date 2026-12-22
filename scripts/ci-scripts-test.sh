@@ -700,6 +700,44 @@ awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
 expect "shards: two count lines in Test and none in Coverage fail" 1 shard_parity "$WORK/shards-twice.yml"
 
 
+# ── ci.yml's concurrency (B575ar) ────────────────────────────────────────────
+# A pull request's new push cancels its older CI run; every other event's run
+# has a group of its own, so it is never cancelled and never waits. No other
+# workflow's group may share the prefix, and a workflow ci.yml calls may have
+# no `concurrency` at all: it could cancel, or wait for, its caller.
+ci_concurrency() { # <workflows directory>
+  local ok=0 want got f
+  want="concurrency:
+  group: ci-run-\${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: \${{ github.event_name == 'pull_request' }}"
+  got=$(awk '/^concurrency:/ { on = 1; print; next } /^[^ ]/ { on = 0 } on && NF && !/^ *#/' "$1/ci.yml")
+  if [ "$got" != "$want" ]; then echo "ci.yml's concurrency block is not the expected one: $got"; ok=1; fi
+  if grep -nE '^ +concurrency:' "$1/ci.yml"; then echo "a job of ci.yml has a concurrency block"; ok=1; fi
+  for f in "$1"/*.yml "$1"/*.yaml; do
+    [ -e "$f" ] && [ "$f" != "$1/ci.yml" ] || continue
+    if grep -HnE "^ *(group|concurrency): *[\"']?ci-run-" "$f"; then echo "a group shares ci.yml's prefix"; ok=1; fi
+  done
+  for f in $(sed -n 's|^    uses: \./\.github/workflows/||p' "$1/ci.yml"); do
+    if grep -HnE '^ *concurrency:' "$1/$f"; then echo "ci.yml calls $f, which has a concurrency block"; ok=1; fi
+  done
+  return "$ok"
+}
+# ci_concurrency_edit <name> <file> <sed expression>: the edited copy fails.
+ci_concurrency_edit() {
+  rm -rf "$WORK/cc"
+  cp -R "$ROOT/.github/workflows" "$WORK/cc"
+  sed "$3" "$ROOT/.github/workflows/$2" > "$WORK/cc/$2"
+  if cmp -s "$ROOT/.github/workflows/$2" "$WORK/cc/$2"; then fail "concurrency: $1: the edit changed nothing"; return; fi
+  expect "concurrency: $1" 1 ci_concurrency "$WORK/cc"
+}
+expect "concurrency: the workflows as committed pass" 0 ci_concurrency "$ROOT/.github/workflows"
+ci_concurrency_edit "a group shared by ref fails" ci.yml 's/|| github.run_id }}/|| github.ref }}/'
+ci_concurrency_edit "cancelling every event fails" ci.yml 's/^  cancel-in-progress: .*/  cancel-in-progress: true/'
+ci_concurrency_edit "no block fails" ci.yml '/^concurrency:/d'
+ci_concurrency_edit "another workflow with the prefix fails" flake-gate.yml 's/^  group: flake-gate-/  group: ci-run-/'
+ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/concurrency: lean\
+&/'
+
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
 
 parity() { "$ROOT/scripts/ci-check-plugin-build-parity.sh" "$1"; }
