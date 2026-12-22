@@ -1,0 +1,4 @@
+# The slogan the site's installer is given (trovato-site, docs/DEPLOY.md,
+# step 5), stored by the standalone site when it is installed.
+key: site_slogan
+value: A content management system written in Rust.

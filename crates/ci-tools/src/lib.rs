@@ -22,6 +22,8 @@
 //!   Build tests saves, and every workflow pins one toolchain ([`cache_env`]).
 //! * `ci-check-pending-list`: the tools coverage pending list never gains a
 //!   line ([`pending_list`]).
+//! * `ci-check-site-manifests`: `ci.yml` skips `deploy/aws/sites/` alone, and
+//!   `site-manifests.yml` covers it ([`site_manifests`]).
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
@@ -34,6 +36,7 @@ pub mod no_new_python;
 pub mod paths;
 pub mod pending_list;
 pub mod pystr;
+pub mod site_manifests;
 
 /// A GitHub Actions error annotation for `message`, escaped as the runner
 /// reads workflow command data (`%`, carriage return and newline), so a file

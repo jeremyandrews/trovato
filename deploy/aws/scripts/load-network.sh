@@ -16,9 +16,9 @@
 #    sets one is printed at the end. The network's own administrator is made
 #    by `trovato install` (README, A hosted network), not by this script.
 #
-# Safe to run again. A plugin the image does not carry is reported at the
-# end, not built: PLUGINS_DIR on AWS is what the image holds, and
-# build-network-image.sh is what puts the catalogue (trovato_site) in it.
+# Safe to run again. trovato.rs is a stock site: every plugin it runs is in
+# the kernel image, and the rest is config. A plugin the image does not carry
+# is reported at the end.
 # Needs kubectl and a site that add-site.sh has deployed.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -66,8 +66,9 @@ tar -C "$CONFIG" -cf - . | "${exec_prefix[@]}" tar -C "$stage" -xf -
 }
 
 echo "== trovato.rs"
-# setup.sh exits 1 for what the image lacks (a listed plugin) and also for an
-# early stop (a wrong checkout, another owner): its last line says which.
+# setup.sh exits 1 for what it could not load (a plugin the image lacks, a
+# config file refused) and also for an early stop (a wrong checkout, another
+# owner): its last line says which.
 status=0
 TROVATO_EXEC="$child_prefix" TROVATO_BIN="$BIN" \
     bash "${SETUP_SCRIPT:-$REPO/deploy/hosted/sites/trovato-rs/setup.sh}" "$checkout" "$owner" \
@@ -82,7 +83,7 @@ if [[ "$status" -ne 0 ]]; then
     exit "$status"
 fi
 echo "load-network.sh: done."
-echo "The site's owner '$owner' is a new account of the site, with no password. Set one (typed here, not shown), then restart the servers to load a newly installed plugin:"
+echo "The site's owner '$owner' is a new account of the site, with no password. Set one (typed here, not shown), then restart the servers, so they load the plugins and config that changed:"
 # shellcheck disable=SC2016 # the single quotes keep $PW literal: the owner runs this text
 printf '  read -rs -p "Password: " PW; echo; printf "%%s\n" "$PW" | kubectl --context %s -n %s exec -i deploy/trovato -- %s user reset-password %s --site trovato-rs; unset PW\n' "$KUBE_CONTEXT" "$site" "$BIN" "$owner"
 echo "  kubectl --context $KUBE_CONTEXT -n $site rollout restart deployment/trovato"

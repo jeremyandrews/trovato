@@ -12,8 +12,8 @@
 # (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
 # (scripts/ci-check-self-hosted-triggers.sh), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
-# and the Flake gate's cache key check (crates/ci-tools, run as their
-# binaries), the Coverage shard script
+# (crates/ci-tools, run as its binary), the site manifests trigger
+# check and the Flake gate's cache key check (likewise), the Coverage shard script
 # (scripts/ci-coverage-shard.sh) and its watchdog (scripts/ci-watchdog.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
@@ -2378,6 +2378,42 @@ expect "cache env: a variable only Build tests' workflow has fails" 1 cache_env 
 expect "cache env: a channel the workflows do not repeat fails" 1 cache_env rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/'
 expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
 
+# ── ci-check-site-manifests ──────────────────────────────────────────────────
+# ci.yml skips deploy/aws/sites/ and nothing else but Markdown, and
+# site-manifests.yml covers it, so no change falls between the two. The cases
+# edit copies of the committed workflows; the crate's unit tests have more.
+
+WF="$ROOT/.github/workflows"
+site_wf() { "$CI_CHECK_SITE_MANIFESTS" "$WORK/site-ci.yml" "$WORK/site-new.yml"; }
+# site_edit <ci|new> <nth> <pattern> <replacement>: fresh copies, with the nth
+# line that is exactly <pattern> replaced (by nothing when empty).
+site_edit() {
+  cp "$WF/ci.yml" "$WORK/site-ci.yml"
+  cp "$WF/site-manifests.yml" "$WORK/site-new.yml"
+  awk -v nth="$2" -v from="$3" -v to="$4" '
+    $0 == from && ++n == nth { hit = 1; if (to != "") print to; next } { print }
+    END { exit !hit }' "$WORK/site-$1.yml" > "$WORK/site-edited.yml" || { fail "site manifests: no line $2 of '$3' to edit"; return; }
+  mv "$WORK/site-edited.yml" "$WORK/site-$1.yml"
+}
+expect "site manifests: the workflows as committed pass" 0 "$CI_CHECK_SITE_MANIFESTS"
+nth=0
+for on in push pull_request; do
+  nth=$((nth + 1))
+  site_edit ci "$nth" "      - '!deploy/aws/sites/**'" ""
+  expect "site manifests: ci.yml's $on filter without the exclusion fails" 1 site_wf
+  has "site manifests: and says which filter lost it" "$WORK/out" "::error::ci.yml, $on: the filter lost '!deploy/aws/sites/**'"
+  site_edit ci "$nth" "      - '!deploy/aws/sites/**'" "      - '!deploy/aws/**'"
+  expect "site manifests: a wider exclusion in ci.yml's $on filter fails" 1 site_wf
+  site_edit ci "$nth" "      - '!**/*.md'" "      - '!**/*.md'\\n      - '!deploy/hosted/**'"
+  expect "site manifests: another exclusion in ci.yml's $on filter fails" 1 site_wf
+  site_edit new "$nth" "      - 'deploy/aws/sites/**'" "      - 'deploy/aws/sites/network/**'"
+  expect "site manifests: a narrower $on filter in site-manifests.yml fails" 1 site_wf
+  site_edit new 1 "  $on:" "  merge_group:"
+  expect "site manifests: site-manifests.yml without $on fails" 1 site_wf
+done
+site_edit new 1 "    uses: ./.github/workflows/infrastructure.yml" "    uses: ./.github/workflows/lean.yml"
+expect "site manifests: site-manifests.yml without the infrastructure checks fails" 1 site_wf
+
 # ── ci-tools-bin.sh (B575ad) ────────────────────────────────────────────────
 # A failed build, or one that names no binary, leaves no CI_CHECK_ path
 # behind, even one the caller inherited from another build or checkout, so a
@@ -2390,13 +2426,13 @@ chmod +x "$WORK/fakecargo-fail/cargo" "$WORK/fakecargo-nobin/cargo"
 # helper_left_nothing <fake cargo dir>: with every path inherited, the build
 # must fail and leave none set.
 helper_left_nothing() {
-  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_GATE_ISSUES=/usr/bin/true FLAKE_LINT=/usr/bin/true CI_CHECK_PENDING_LIST=/usr/bin/true CI_CHECK_CACHE_ENV=/usr/bin/true PATH="$1:$PATH" \
+  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_GATE_ISSUES=/usr/bin/true FLAKE_LINT=/usr/bin/true CI_CHECK_PENDING_LIST=/usr/bin/true CI_CHECK_SITE_MANIFESTS=/usr/bin/true CI_CHECK_CACHE_ENV=/usr/bin/true PATH="$1:$PATH" \
     bash -c '. "$0/scripts/ci-tools-bin.sh"; if ci_tools_build; then exit 1; fi
-      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_GATE_ISSUES:-}${FLAKE_LINT:-}${CI_CHECK_PENDING_LIST:-}${CI_CHECK_CACHE_ENV:-}" ]' "$ROOT"
+      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_GATE_ISSUES:-}${FLAKE_LINT:-}${CI_CHECK_PENDING_LIST:-}${CI_CHECK_SITE_MANIFESTS:-}${CI_CHECK_CACHE_ENV:-}" ]' "$ROOT"
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
-expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_CACHE_ENV"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
