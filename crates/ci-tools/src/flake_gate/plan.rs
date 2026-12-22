@@ -516,10 +516,13 @@ pub fn date_of(day: u64) -> String {
 ///
 /// A slice is a run of consecutive items in a fixed order (unit label, then
 /// test name), each item a whole unit when its target runs whole beside its
-/// selected tests (its neighbours run every run anyway), else one test; the
-/// cuts fall where the items' cumulative estimate crosses each `1 / days` of
-/// the total, so slices are about equal and a test added to the suite moves
-/// only the cut next to it. Over `days` consecutive days every test runs
+/// selected tests (its neighbours run every run anyway), else one test.
+/// `days` is the fewest such slices that each fit `budget` (filled in order,
+/// a new slice when the next item would pass it), at least `min_days`; the
+/// slices are then made as even as that count allows (the least cap that
+/// still needs no more slices, the costliest halved up to `days`), so the
+/// count grows only when the suite no longer fits, not with where cuts
+/// happen to fall. Over `days` consecutive days every test runs
 /// [`RUNS`] times once; the day number (days since 1970-01-01, UTC) is the
 /// seed that picks the slice and is printed, so any day's slice repeats.
 pub fn plan_daily(
@@ -609,41 +612,89 @@ fn make_daily(
     let costs_each: Vec<f64> = items.iter().map(|i| cost_of(i)).collect();
     let all: Vec<Test> = items.iter().flatten().cloned().collect();
     let estimate = cost_of(&all);
-    let total: f64 = costs_each.iter().sum();
-    let most = items.len().max(1);
-    // An item larger than a day's budget fits no slice whatever the count:
-    // a slice may hold that much (and says so) rather than the count
-    // growing to one item a slice.
-    let cap = costs_each.iter().copied().fold(budget, f64::max);
-    let mut days = min_days
-        .max(1)
-        .max((estimate / budget.max(1.0)).ceil() as usize)
-        .min(most);
-    loop {
-        let per = (total / days as f64).max(f64::MIN_POSITIVE);
-        let mut slices: Vec<Vec<Test>> = vec![Vec::new(); days];
-        let mut cum = 0.0;
-        for (item, c) in items.iter().zip(&costs_each) {
-            let at = (((cum + c / 2.0) / per) as usize).min(days - 1);
-            slices[at].extend(item.iter().cloned());
-            cum += c;
-        }
-        let seconds: Vec<f64> = slices.iter().map(|s| cost_of(s)).collect();
-        if seconds.iter().all(|s| *s <= cap + 1e-6) || days >= most {
-            let slice = (day % days as u64) as usize;
-            let today = slices[slice].clone();
-            let plan = DailyPlan {
-                estimate,
-                days,
-                slice,
-                slice_seconds: seconds,
-                tests: today
-                    .iter()
-                    .map(|t| (units[t.0].label.clone(), t.1.clone()))
-                    .collect(),
+    // The items in order, a new slice whenever the next would take this one
+    // past `cap`: the fewest slices of at most `cap` there can be (an item
+    // past it alone in its own). A whole-unit item is the only one of its
+    // unit, so what it adds is its own cost; a one-test item adds what its
+    // runs add to the tests of its unit already in the slice.
+    let fill = |cap: f64| -> Vec<Vec<usize>> {
+        let mut parts: Vec<Vec<usize>> = Vec::new();
+        let mut part: Vec<usize> = Vec::new();
+        let mut tally = Tally::new(units, costs);
+        for (i, item) in items.iter().enumerate() {
+            let add = match item.as_slice() {
+                [t] => tally.added_cost(t, RUNS),
+                _ => costs_each[i],
             };
-            return (plan, today);
+            if !part.is_empty() && tally.total + add > cap + 1e-6 {
+                parts.push(std::mem::take(&mut part));
+                tally = Tally::new(units, costs);
+            }
+            for t in item {
+                tally.set(t, RUNS);
+            }
+            part.push(i);
         }
-        days += 1;
+        if !part.is_empty() {
+            parts.push(part);
+        }
+        parts
+    };
+    let most = items.len().max(1);
+    let days = fill(budget).len().max(min_days).max(1).min(most);
+    // As even as `days` slices allow: the least cap that `fill` keeps to
+    // `days` slices (bisected; a cap of every item's cost together is one
+    // slice), then the costliest slices halved until there are `days`.
+    let (mut lo, mut hi) = (0.0_f64, costs_each.iter().sum::<f64>().max(budget));
+    for _ in 0..64 {
+        let mid = (lo + hi) / 2.0;
+        if fill(mid).len() <= days {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
     }
+    let mut parts = fill(hi);
+    let part_cost = |p: &[usize]| {
+        let tests: Vec<Test> = p.iter().flat_map(|&i| items[i].iter().cloned()).collect();
+        cost_of(&tests)
+    };
+    while parts.len() < days {
+        let Some(at) = (0..parts.len())
+            .filter(|&k| parts[k].len() > 1)
+            .max_by(|&a, &b| part_cost(&parts[a]).total_cmp(&part_cost(&parts[b])))
+        else {
+            break;
+        };
+        let half = parts[at].iter().map(|&i| costs_each[i]).sum::<f64>() / 2.0;
+        let mut cum = 0.0;
+        let cut = parts[at]
+            .iter()
+            .position(|&i| {
+                cum += costs_each[i];
+                cum >= half
+            })
+            .map_or(1, |k| (k + 1).min(parts[at].len() - 1));
+        let tail = parts[at].split_off(cut);
+        parts.insert(at + 1, tail);
+    }
+    let days = parts.len().max(1);
+    let slices: Vec<Vec<Test>> = parts
+        .iter()
+        .map(|p| p.iter().flat_map(|&i| items[i].iter().cloned()).collect())
+        .collect();
+    let seconds: Vec<f64> = slices.iter().map(|s| cost_of(s)).collect();
+    let slice = (day % days as u64) as usize;
+    let today = slices.get(slice).cloned().unwrap_or_default();
+    let plan = DailyPlan {
+        estimate,
+        days,
+        slice,
+        slice_seconds: seconds,
+        tests: today
+            .iter()
+            .map(|t| (units[t.0].label.clone(), t.1.clone()))
+            .collect(),
+    };
+    (plan, today)
 }

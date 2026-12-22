@@ -2836,8 +2836,8 @@ fn flake_daily_one_budget_plans_the_run_and_repeats_it() {
 #[test]
 fn flake_daily_an_item_past_the_budget_does_not_cut_a_slice_per_item() {
     // A hundred targets of 200 s at 20 runs, and one of 20,000 s: no count of
-    // slices fits that one in 1,000 s, so the count is what the total needs
-    // (40), not one slice per item (101).
+    // slices fits that one in 1,000 s, so it has a slice of its own and the
+    // rest five a slice (21), not one slice per item (101).
     let mut units: Vec<Unit> = (0..100)
         .map(|i| {
             plan_unit(
@@ -2860,8 +2860,43 @@ fn flake_daily_an_item_past_the_budget_does_not_cut_a_slice_per_item() {
     ));
     let mut out = Vec::new();
     let p = plan_daily(&mut units, 0, 7, 1000.0, &Costs::default(), &mut out).unwrap();
-    assert_eq!(p.days, 40, "{}", String::from_utf8_lossy(&out));
-    assert!(p.slice_seconds.iter().all(|s| *s <= 20_000.0 + 1e-6));
+    let out = String::from_utf8_lossy(&out);
+    assert_eq!(p.days, 21, "{out}");
+    assert!((p.slice_seconds[0] - 20_000.0).abs() < 1e-6, "{out}");
+    assert!(
+        p.slice_seconds[1..].iter().all(|s| *s <= 1000.0 + 1e-6),
+        "{out}"
+    );
+}
+
+#[test]
+fn flake_daily_seven_days_hold_a_suite_that_fits_them() {
+    // Whole targets of these seconds at 20 runs, 4,800 s in all, a day of
+    // 1,000 s: cutting at each seventh of the total put 1,100 s in a slice
+    // and took eight days; seven slices in order fit (400 + 600, 500, 700,
+    // 500, 900 + 100, 300 + 100, 700).
+    let seconds = [400, 600, 500, 700, 500, 900, 100, 300, 100, 700];
+    let mut units: Vec<Unit> = seconds
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            plan_unit(
+                &format!("pkg u{i:02}_test"),
+                &["t"],
+                &[],
+                &["n"],
+                Some(f64::from(*s) / 20.0),
+                2,
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    let p = plan_daily(&mut units, 0, 7, 1000.0, &Costs::default(), &mut out).unwrap();
+    let out = String::from_utf8_lossy(&out);
+    assert_eq!(p.days, 7, "{out}");
+    assert!((p.estimate - 4800.0).abs() < 1e-6, "{out}");
+    assert!(p.slice_seconds.iter().all(|s| *s <= 1000.0 + 1e-6), "{out}");
+    assert!(!out.contains("no longer fits"), "{out}");
 }
 
 #[test]

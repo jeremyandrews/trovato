@@ -769,8 +769,9 @@ seven slices (`DAILY_DAYS`) of at most four hours of estimated test time
 each (`DAILY_BUDGET`, the same estimate as a pull request's budget). If a
 slice would pass four hours there are more slices, with a warning. The
 slices follow a fixed order (target, then test; a target that runs whole
-beside its tests stays in one slice), cut where the running estimate crosses
-each seventh, so adding a test moves only the cut next to it. The day
+beside its tests stays in one slice): the fewest contiguous slices that each
+fit four hours, at least seven, made as even as that count allows, so a
+slice passes four hours only when the suite as a whole no longer fits. The day
 number (days since 1970-01-01, UTC) picks the slice (day mod slices) and
 seeds the shuffles, and the log prints the date, that seed, each slice's
 estimate, how many days a full pass takes and today's tests. Every test of
