@@ -11,7 +11,9 @@
 //!   those of [`BUILD_TESTS`]'s. A step sees its workflow's `env`, its job's,
 //!   what an earlier step's `run` text writes to `$GITHUB_ENV`, and its own;
 //! * every `RUST_TOOLCHAIN` in a workflow is the `channel` of
-//!   `rust-toolchain.toml`, the one source of the version.
+//!   `rust-toolchain.toml`, the one source of the version, and both jobs set
+//!   it and install their toolchain from it (the installed versions enter the
+//!   key too).
 //!
 //! What it cannot see: a variable an action or a script called by a step
 //! writes, and the runner image's own. Both jobs run the same actions before
@@ -19,8 +21,9 @@
 //!
 //! Values are compared as the workflow writes them, so an expression matches
 //! only the same expression. No YAML crate is in the workspace, so this reads
-//! the block style the workflows use and returns an error, never a pass, on
-//! an `env` written any other way.
+//! the block style the workflows use, and an `echo "NAME=value" >>
+//! "$GITHUB_ENV"` on a line of its own, and returns an error, never a pass, on
+//! an environment written any other way.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -50,15 +53,15 @@ pub const GATE: (&str, &str) = (".github/workflows/flake-gate.yml", "flake-gate"
 /// The `if` of a step that never runs on the hosted runner the cache is for.
 const SELF_HOSTED: &str = "runner.environment == 'self-hosted'";
 
-/// A `NAME=value` of a name rust-cache hashes, in a `run` script.
+/// The one way a step before the cache may write the job's environment.
 #[allow(clippy::expect_used)] // Infallible: a constant pattern, compiled by the tests.
-static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r#"(?:^|[\s"'])((?:{})[A-Za-z0-9_]*)=([^\s"']*)"#,
-        PREFIXES.join("|")
-    ))
-    .expect("the assignment pattern compiles")
+static EXPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^echo "([A-Za-z_][A-Za-z0-9_]*)=([^"\\]*)" >> "?\$\{?GITHUB_ENV\}?"?$"#)
+        .expect("the export pattern compiles")
 });
+
+/// The `toolchain` input both jobs give dtolnay/rust-toolchain.
+const PINNED: &str = "${{ env.RUST_TOOLCHAIN }}";
 
 /// One entry of a block mapping: its value on the key's line, and the lines
 /// below it that belong to it.
@@ -129,17 +132,30 @@ fn entry<'a, 'b>(entries: &'b [Entry<'a>], key: &str) -> Option<&'b Entry<'a>> {
     entries.iter().find(|e| e.key == key)
 }
 
-/// A plain or quoted scalar without its quotes or trailing comment.
-fn scalar(text: &str) -> &str {
+/// The value of a one line scalar, without its quotes or trailing comment.
+/// An escape, text after the closing quote, or a plain number YAML would
+/// print differently is an error, so no two values are read as one.
+fn scalar(text: &str) -> Result<&str, String> {
+    let bad = || format!("a value this check cannot read: {text}");
     for quote in ['"', '\''] {
-        if let Some((value, _)) = text.strip_prefix(quote).and_then(|r| r.split_once(quote)) {
-            return value;
+        if let Some(rest) = text.strip_prefix(quote) {
+            let (value, after) = rest.split_once(quote).ok_or_else(bad)?;
+            let ends = after.trim().is_empty() || after.trim_start_matches(' ').starts_with('#');
+            // `'a''b'` and `"a"#b` go on after the quote.
+            if !ends || after.starts_with('#') || (quote == '"' && value.contains('\\')) {
+                return Err(bad());
+            }
+            return Ok(value);
         }
     }
     if text.starts_with('#') {
-        return "";
+        return Ok("");
     }
-    text.split_once(" #").map_or(text, |(v, _)| v).trim_end()
+    let value = text.split_once(" #").map_or(text, |(v, _)| v).trim_end();
+    if value.parse::<f64>().is_ok_and(|n| n.to_string() != value) {
+        return Err(bad());
+    }
+    Ok(value)
 }
 
 /// The variables of an `env` entry, if there is one.
@@ -148,7 +164,7 @@ fn env_of(entries: &[Entry<'_>], place: &str) -> Result<BTreeMap<String, String>
     let Some(env) = entry(entries, "env") else {
         return Ok(out);
     };
-    if !scalar(env.inline).is_empty() {
+    if !scalar(env.inline)?.is_empty() {
         return Err(format!("{place}: `env` is not a block mapping"));
     }
     for e in mapping(&env.body).map_err(|m| format!("{place}: env: {m}"))? {
@@ -156,7 +172,8 @@ fn env_of(entries: &[Entry<'_>], place: &str) -> Result<BTreeMap<String, String>
         if nested || e.key == "<<" || e.inline.starts_with(['|', '>', '{', '[', '&', '*']) {
             return Err(format!("{place}: env {} is not a one line value", e.key));
         }
-        out.insert(e.key.to_string(), scalar(e.inline).to_string());
+        let value = scalar(e.inline).map_err(|m| format!("{place}: env {}: {m}", e.key))?;
+        out.insert(e.key.to_string(), value.to_string());
     }
     Ok(out)
 }
@@ -169,14 +186,16 @@ pub struct KeyParts {
     pub env: BTreeMap<String, String>,
     /// The inputs of [`KEY_INPUTS`] the step sets.
     pub inputs: BTreeMap<String, String>,
+    /// The `toolchain` input of the job's dtolnay/rust-toolchain step.
+    pub toolchain: Option<String>,
 }
 
 /// The key parts of the one rust-cache step of `job` in the workflow `text`.
 ///
 /// # Errors
 ///
-/// When the job or its one rust-cache step is missing, or an `env` is not
-/// written in block style.
+/// When the job or its one rust-cache step is missing, or the environment is
+/// written in a form this does not read.
 pub fn key_parts(text: &str, job: &str) -> Result<KeyParts, String> {
     let lines: Vec<String> = text.lines().map(str::to_string).collect();
     let workflow = mapping(&lines)?;
@@ -189,10 +208,19 @@ pub fn key_parts(text: &str, job: &str) -> Result<KeyParts, String> {
     let mut env = env_of(&workflow, "the workflow")?;
     env.extend(env_of(&entries, job)?);
     let mut found = None;
+    let mut toolchain = None;
     for step in items(&steps.body) {
         let step = mapping(&step)?;
-        let value = |key: &str| entry(&step, key).map_or("", |e| scalar(e.inline));
-        if value("uses").starts_with("Swatinem/rust-cache@") {
+        let value = |key: &str| entry(&step, key).map_or(Ok(""), |e| scalar(e.inline));
+        let uses = value("uses")?;
+        if uses.starts_with("dtolnay/rust-toolchain@")
+            && found.is_none()
+            && let Some(with) = entry(&step, "with")
+            && let Some(e) = entry(&mapping(&with.body)?, "toolchain")
+        {
+            toolchain = Some(scalar(e.inline)?.to_string());
+        }
+        if uses.starts_with("Swatinem/rust-cache@") {
             if found.is_some() {
                 return Err(format!("job {job} has more than one rust-cache step"));
             }
@@ -205,27 +233,29 @@ pub fn key_parts(text: &str, job: &str) -> Result<KeyParts, String> {
                     if KEY_INPUTS.contains(&e.key) {
                         let below = e.body.iter().filter(|l| !is_filler(l));
                         let below: Vec<&str> = below.map(|l| l.trim()).collect();
-                        let value = format!("{} {}", scalar(e.inline), below.join(" "));
+                        let value = format!("{} {}", scalar(e.inline)?, below.join(" "));
                         inputs.insert(e.key.to_string(), value.trim().to_string());
                     }
                 }
             }
-            found = Some(KeyParts { env: seen, inputs });
+            found = Some(KeyParts {
+                env: seen,
+                inputs,
+                toolchain: toolchain.clone(),
+            });
         }
-        if found.is_some() || value("if") == SELF_HOSTED {
+        if found.is_some() || entry(&step, "if").is_some_and(|e| e.inline == SELF_HOSTED) {
             continue;
         }
         let Some(run) = entry(&step, "run") else {
             continue;
         };
-        let script: Vec<&str> = std::iter::once(run.inline)
-            .chain(run.body.iter().map(String::as_str))
-            .filter(|l| !is_filler(l))
-            .collect();
-        if script.iter().any(|l| l.contains("GITHUB_ENV")) {
-            for found in script.iter().flat_map(|l| ASSIGNMENT.captures_iter(l)) {
-                env.insert(found[1].to_string(), found[2].to_string());
-            }
+        let script = std::iter::once(run.inline).chain(run.body.iter().map(String::as_str));
+        for line in script.filter(|l| !is_filler(l) && l.contains("GITHUB_ENV")) {
+            let export = EXPORT.captures(line.trim()).ok_or_else(|| {
+                format!("job {job} writes $GITHUB_ENV before its rust-cache step in a form this check cannot read: {}", line.trim())
+            })?;
+            env.insert(export[1].to_string(), export[2].to_string());
         }
     }
     found.ok_or_else(|| format!("job {job} has no rust-cache step"))
@@ -261,16 +291,30 @@ pub fn differences(build: &KeyParts, gate: &KeyParts) -> Vec<String> {
     out
 }
 
+/// A job that does not set `RUST_TOOLCHAIN`, or installs another toolchain.
+fn pin_findings((name, job): (&str, &str), parts: &KeyParts) -> Vec<String> {
+    let mut out = Vec::new();
+    if !parts.env.contains_key("RUST_TOOLCHAIN") {
+        out.push(format!("{name}: job {job} does not see RUST_TOOLCHAIN"));
+    }
+    if parts.toolchain.as_deref() != Some(PINNED) {
+        out.push(format!(
+            "{name}: job {job} installs the toolchain `{}`, not `{PINNED}`",
+            parts.toolchain.as_deref().unwrap_or("")
+        ));
+    }
+    out
+}
+
 /// Each `RUST_TOOLCHAIN:` of a workflow that is not `channel`.
 fn toolchain_findings(name: &str, text: &str, channel: &str) -> Vec<String> {
     text.lines()
         .enumerate()
-        .filter_map(|(i, line)| Some((i, line.trim().strip_prefix("RUST_TOOLCHAIN:")?)))
-        .map(|(i, value)| (i, scalar(value.trim())))
-        .filter(|(_, value)| *value != channel)
+        .filter_map(|(i, line)| Some((i, line.trim().strip_prefix("RUST_TOOLCHAIN:")?.trim())))
+        .filter(|(_, value)| scalar(value).as_deref() != Ok(channel))
         .map(|(i, value)| {
             format!(
-                "{name}:{}: RUST_TOOLCHAIN is `{value}`, and rust-toolchain.toml's channel is `{channel}`",
+                "{name}:{}: RUST_TOOLCHAIN is {value}, and rust-toolchain.toml's channel is `{channel}`",
                 i + 1
             )
         })
@@ -289,7 +333,10 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let parts = |(name, job): (&str, &str)| {
         read(name).and_then(|t| key_parts(&t, job).map_err(|e| format!("{name}: {e}")))
     };
-    let mut out = differences(&parts(BUILD_TESTS)?, &parts(GATE)?);
+    let (build, gate) = (parts(BUILD_TESTS)?, parts(GATE)?);
+    let mut out = differences(&build, &gate);
+    out.extend(pin_findings(BUILD_TESTS, &build));
+    out.extend(pin_findings(GATE, &gate));
 
     let toolchain: toml::Table = read("rust-toolchain.toml")?
         .parse()
@@ -335,6 +382,9 @@ jobs:
       - name: Self hosted
         if: runner.environment == 'self-hosted'
         run: echo "CARGO_TARGET_DIR=x" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         if: always()
         with:
@@ -386,12 +436,23 @@ jobs:
         }
     }
 
+    /// The workflow with a `run` step of these lines before the cache step.
+    fn with_run(lines: &[&str]) -> String {
+        let step = format!("      - run: |\n          {}\n", lines.join("\n          "));
+        let cache = "      - uses: Swatinem";
+        WORKFLOW.replacen(cache, &format!("{step}{cache}"), 1)
+    }
+
     #[test]
     fn a_step_before_the_cache_that_writes_the_environment_counts() {
-        let step = "      - run: |\n          # RUST_NOT=1\n          {\n            echo \"RUST_X=2\"\n          } >> \"$GITHUB_ENV\"\n      - uses: Swatinem";
-        let text = WORKFLOW.replacen("      - uses: Swatinem", step, 1);
-        let p = parts(&text);
-        assert_eq!(p.env["RUST_X"], "2");
+        let p = parts(&with_run(&[
+            "# echo \"RUST_NOT=1\" >> \"$GITHUB_ENV\"",
+            "RUST_LOG=local",
+            "echo \"OTHER=1\" >> \"$GITHUB_ENV\"",
+            "echo \"RUSTFLAGS=-C opt-level=1\" >> \"$GITHUB_ENV\"",
+        ]));
+        assert_eq!(p.env["RUST_LOG"], "warn");
+        assert_eq!(p.env["RUSTFLAGS"], "-C opt-level=1");
         assert!(!p.env.contains_key("RUST_NOT"));
         assert!(!p.env.contains_key("RUST_LATER"));
         // The cache step's own environment, too.
@@ -401,6 +462,56 @@ jobs:
             1,
         );
         assert_eq!(parts(&text).env["RUST_Y"], "3");
+    }
+
+    #[test]
+    fn an_export_in_any_other_form_is_an_error() {
+        for lines in [
+            &["{", "  echo \"RUST_X=2\"", "} >> \"$GITHUB_ENV\""][..],
+            &["cat vars >> \"$GITHUB_ENV\""],
+            &["echo \"RUST_X=1\" >> \"$GITHUB_ENV\" && true"],
+        ] {
+            assert!(key_parts(&with_run(lines), "job").is_err(), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_scalar_is_read_whole_or_not_at_all() {
+        for (text, value) in [
+            ("warn # why", "warn"),
+            ("\"1.97.0\" # why", "1.97.0"),
+            ("'-C a'", "-C a"),
+            ("-C a#b", "-C a#b"),
+            ("0", "0"),
+        ] {
+            assert_eq!(scalar(text), Ok(value));
+        }
+        for text in [
+            "'a''b'",
+            "'a''c'",
+            r#""a\"b""#,
+            r#""a\n""#,
+            "\"a",
+            "\"a\" b",
+            "1.10",
+        ] {
+            assert!(scalar(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_job_without_the_pin_or_installing_another_toolchain_is_a_finding() {
+        let of = |text: &str| pin_findings(("w.yml", "job"), &parts(text));
+        assert_eq!(of(WORKFLOW), Vec::<String>::new());
+        for (from, to) in [
+            ("  RUST_TOOLCHAIN: \"1.97.0\"\n", ""),
+            ("${{ env.RUST_TOOLCHAIN }}", "1.96.0"),
+            ("dtolnay/rust-toolchain@master", "actions/checkout@v5"),
+        ] {
+            let text = WORKFLOW.replacen(from, to, 1);
+            assert_ne!(text, WORKFLOW);
+            assert_eq!(of(&text).len(), 1, "{to}");
+        }
     }
 
     #[test]

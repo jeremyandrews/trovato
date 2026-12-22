@@ -2353,29 +2353,37 @@ expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name
 # ── ci-check-cache-env (B575an) ─────────────────────────────────────────────
 # The Flake gate's rust-cache step sees the CARGO and RUST variables Build
 # tests' does, or its key is one nothing saves. Each case edits a copy of the
-# real workflows with sed; one that changed nothing fails.
+# real workflows with sed; one that changed nothing fails, and so does one that
+# fails for any reason but the finding it is for.
 
-cache_env() { # cache_env <file> <sed expression>
+# cache_env <name> <file> <sed expression> <finding>
+cache_env() {
+  local got=0
   rm -rf "$WORK/cache-env"
   mkdir -p "$WORK/cache-env/.github"
   cp -R "$ROOT/.github/workflows" "$WORK/cache-env/.github/workflows"
   cp "$ROOT/rust-toolchain.toml" "$WORK/cache-env/"
-  sed "$2" "$ROOT/$1" > "$WORK/cache-env/$1"
-  if cmp -s "$ROOT/$1" "$WORK/cache-env/$1"; then echo "the edit changed nothing"; return 0; fi
-  "$CI_CHECK_CACHE_ENV" "$WORK/cache-env"
+  sed "$3" "$ROOT/$2" > "$WORK/cache-env/$2"
+  if cmp -s "$ROOT/$2" "$WORK/cache-env/$2"; then fail "cache env: $1: the edit changed nothing"; return; fi
+  "$CI_CHECK_CACHE_ENV" "$WORK/cache-env" > "$WORK/out" 2>&1 || got=$?
+  if [ "$got" = 1 ] && grep -qF -- "$4" "$WORK/out"; then
+    pass "cache env: $1"
+  else
+    fail "cache env: $1 (exit $got, wanted 1 and: $4)"; sed 's/^/     /' "$WORK/out"
+  fi
 }
 gate_yml=.github/workflows/flake-gate.yml
 expect "cache env: the repository passes" 0 "$CI_CHECK_CACHE_ENV"
-expect "cache env: the gate without RUST_TOOLCHAIN fails" 1 cache_env "$gate_yml" '/^  RUST_TOOLCHAIN:/d'
-if grep -q "variable RUST_TOOLCHAIN is not set for the Flake gate" "$WORK/out"; then
-  pass "cache env: the failure names the variable"
-else
-  fail "cache env: the failure names the variable"; sed 's/^/     /' "$WORK/out"
-fi
-expect "cache env: the gate with another toolchain fails" 1 cache_env "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/'
-expect "cache env: a variable only Build tests' workflow has fails" 1 cache_env .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
-  CARGO_NET_RETRY: 5/'
-expect "cache env: a channel the workflows do not repeat fails" 1 cache_env rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/'
+cache_env "the gate without RUST_TOOLCHAIN fails" "$gate_yml" '/^  RUST_TOOLCHAIN:/d' \
+  "variable RUST_TOOLCHAIN is not set for the Flake gate"
+cache_env "the gate with another toolchain fails" "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/' \
+  "variable RUST_TOOLCHAIN is \`1.0.0\` for the Flake gate"
+cache_env "the gate installing another toolchain fails" "$gate_yml" 's/^\( *toolchain:\) .*/\1 1.0.0/' \
+  "job flake-gate installs the toolchain \`1.0.0\`"
+cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
+  CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for the Flake gate"
+cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
+  "rust-toolchain.toml's channel is \`1.0.0\`"
 expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
 
 # ── ci-check-site-manifests ──────────────────────────────────────────────────
