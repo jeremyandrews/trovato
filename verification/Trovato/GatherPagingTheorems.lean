@@ -350,8 +350,10 @@ theorem plan_rows (db : Db) (cfg : Config) (page size : Nat) (hR : 1 ≤ cfg.max
     rw [h.1, drop_filter_of_visibleAt _ _ s hv]
 
 
-/-- Where a page is complete: the scan reaches the last of the candidates, or
-the scan holds every visible row through the page's last. Past it the page is
+/-- Where a page is complete: there are fewer candidates than `max_scan`, so the
+scan reads them all and knows it (a scan that fills its cap cannot tell its
+last candidate from one more), or the scan holds every visible row through
+the page's last. Past it the page is
 cut short by the scan cap (`max_scan`), and says so. -/
 def InRegion (db : Db) (cfg : Config) (page size : Nat) : Prop :=
   db.rows.length < cfg.max_scan ∨
@@ -417,7 +419,7 @@ theorem plan_lower_bound (db : Db) (cfg : Config) (page size : Nat) :
     simp only [hv, hlen] <;> simp <;> omega
 
 /-- **Paging equivalence.** Where the scan reaches the page (the candidates
-end within one scan, or the scan holds every visible row through the page's
+are fewer than `max_scan`, or the scan holds every visible row through the page's
 last), page N of the plan is exactly `((rows.filter visible).drop ((N-1) *
 size)).take size` of the rows in `ORDER BY key, id` order, and the page is not
 flagged as capped. -/
@@ -443,7 +445,7 @@ theorem paging_equivalence (db : Db) (cfg : Config) (page size : Nat)
     · rfl
     · exact absurd hin (this.mp hc)
 
-/-- **Past the scan cap.** Where the scan stops short of the page (more than
+/-- **Past the scan cap.** Where the scan stops short of the page (at least
 `max_scan` candidates, fewer visible rows in the first `max_scan` than the
 page's last needs), the plan returns the page's first rows the scan decided,
 in order, flags the page as capped and its total as a lower bound; it never

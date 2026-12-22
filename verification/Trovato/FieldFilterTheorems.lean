@@ -129,4 +129,60 @@ theorem key_no_restricted_field (may : String → Bool) (row : Row)
     rw [hk]; exact List.contains_iff_mem.mpr this
   simp_all
 
+/-- Every explicit `fields.x` projection of a gather is in the map the filter
+reads, under its key and with its top level field. -/
+theorem mem_field_projection_map (fields : List QueryField) (f : QueryField) (hf : f ∈ fields)
+    (hp : f.field_name.startsWith "fields." = true) :
+    (f.result_key, topField (f.field_name.drop "fields.".length).toString) ∈
+      field_projection_map fields := by
+  simp only [field_projection_map, List.mem_filterMap]
+  exact ⟨f, hf, by simp [hp]⟩
+
+/-- Every projection of the whole `fields` column is in the keys the filter
+reads. -/
+theorem mem_whole_fields_projection_keys (fields : List QueryField) (f : QueryField)
+    (hf : f ∈ fields) (hw : f.field_name = "fields") :
+    f.result_key ∈ whole_fields_projection_keys fields := by
+  simp only [whole_fields_projection_keys, List.mem_map, List.mem_filter]
+  exact ⟨f, ⟨hf, by simp [hw]⟩, rfl⟩
+
+theorem isEmpty_of_mem (fields : List QueryField) (f : QueryField) (hf : f ∈ fields) :
+    fields.isEmpty = false := by
+  cases fields with
+  | nil => simp at hf
+  | cons _ _ => rfl
+
+/-- **No restricted field escapes through a gather's explicit key.** For every
+`fields.x` projection a gather lists, nested paths and labels included, the
+filtered row has no column under its key when the viewer may not read the top
+level field it names. -/
+theorem gather_key_no_restricted_field (may : String → Bool) (row : Row)
+    (fields : List QueryField) (f : QueryField) (hf : f ∈ fields)
+    (hp : f.field_name.startsWith "fields." = true)
+    (hd : may (topField (f.field_name.drop "fields.".length).toString) = false) :
+    ∀ e ∈ filter_gather_row may true fields row, e.1 ≠ f.result_key := by
+  unfold filter_gather_row
+  rw [isEmpty_of_mem fields f hf]
+  exact key_no_restricted_field may row _ _ _ _ _ (mem_field_projection_map fields f hf hp) hd
+
+/-- **No restricted field escapes through a gather's whole `fields`
+projection.** For every projection of the whole `fields` column a gather
+lists, labelled or not, its object in the filtered row holds only fields the
+viewer may read. -/
+theorem gather_whole_no_restricted_field (may : String → Bool) (row : Row)
+    (fields : List QueryField) (f : QueryField) (hf : f ∈ fields) (hw : f.field_name = "fields") :
+    ∀ e ∈ filter_gather_row may true fields row, e.1 = f.result_key →
+      ∀ es, e.2 = Cell.obj es → ∀ p ∈ es, may p.1 = true := by
+  unfold filter_gather_row
+  rw [isEmpty_of_mem fields f hf]
+  exact whole_no_restricted_field may row _ _ _ _
+    (mem_whole_fields_projection_keys fields f hf hw)
+
+/-- **No restricted field escapes through `SELECT item.*`.** A gather that
+lists no fields leaves only fields the viewer may read in a row's `fields`. -/
+theorem gather_star_no_restricted_field (may : String → Bool) (row : Row) :
+    ∀ e ∈ filter_gather_row may true [] row, e.1 = "fields" →
+      ∀ es, e.2 = Cell.obj es → ∀ p ∈ es, may p.1 = true :=
+  star_no_restricted_field may row _ _ _
+
 end Trovato.FieldFilter

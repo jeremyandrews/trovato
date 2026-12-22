@@ -42,7 +42,8 @@ use trovato_kernel::access::{
 };
 use trovato_kernel::gather::GatherAccessConfig;
 use trovato_kernel::gather::lean_spec::{
-    SpecPage, SpecRow, filter_gather_row, plan_bare_page, rank_order, rebuilt_item,
+    SpecPage, SpecRow, filter_gather_row, plan_bare_page, plugin_access_fields, rank_order,
+    rebuilt_item,
 };
 use trovato_kernel::gather::types::QueryField;
 use uuid::Uuid;
@@ -216,13 +217,12 @@ fn paging_case() -> impl Strategy<Value = PagingCase> {
         key_range,
         rate,
         any::<bool>(),
-        any::<u64>(),
         1u32..=9,
         1u32..=7,
         (1u32..=3, 1u32..=45, 1u32..=6),
     )
         .prop_flat_map(
-            |(n, key_range, rate, admin, seed, page, size, (factor, max_scan, rounds))| {
+            |(n, key_range, rate, admin, page, size, (factor, max_scan, rounds))| {
                 // A distinct id for each row, handed over in a random order.
                 // A subsequence, not a set of draws, so no draw is rejected.
                 let ids =
@@ -233,12 +233,12 @@ fn paging_case() -> impl Strategy<Value = PagingCase> {
                     ids,
                     flags,
                     keys,
-                    Just((admin, seed, rate, page, size, factor, max_scan, rounds)),
+                    Just((admin, rate, page, size, factor, max_scan, rounds)),
                 )
             },
         )
         .prop_map(
-            |(ids, flags, keys, (admin, _seed, rate, page, size, factor, max_scan, rounds))| {
+            |(ids, flags, keys, (admin, rate, page, size, factor, max_scan, rounds))| {
                 let rows = ids
                     .iter()
                     .zip(flags)
@@ -291,11 +291,10 @@ fn lean_page(answer: &Value) -> (SpecPage, Vec<u64>, bool) {
 /// Check one case against the oracle: the plan agrees with the model, the
 /// model's page is filter then paginate where the theorem says, and the
 /// Rust's own reference agrees.
-fn check_paging(oracle: &mut Oracle, case: &PagingCase) -> Result<(), String> {
+fn check_paging(oracle: &mut Oracle, case: &PagingCase, ranked: &[SpecRow]) -> Result<(), String> {
     let line = case.to_json();
     let (lean, expected, in_region) = lean_page(&oracle.ask(&line));
-    let ranked = case.ranked();
-    let rust = plan_bare_page(&ranked, case.page, case.size, case.cfg);
+    let rust = plan_bare_page(ranked, case.page, case.size, case.cfg);
     let fail = |what: &str| {
         Err(format!(
             "{what}\n  Rust: {rust:?}\n  Lean: {lean:?}\n  expected page: {expected:?}\n  case: {line}"
@@ -347,7 +346,7 @@ fn the_rust_paging_plan_and_the_lean_model_agree() {
         let ties = ranked.windows(2).any(|w| w[0].key == w[1].key);
         s[2] += u64::from(ties);
         drop(s);
-        check_paging(&mut oracle.borrow_mut(), &case).map_err(TestCaseError::fail)
+        check_paging(&mut oracle.borrow_mut(), &case, &ranked).map_err(TestCaseError::fail)
     });
     if let Err(e) = result {
         panic!("{e}");
@@ -381,7 +380,8 @@ fn b399s_recorded_counterexample_agrees_with_the_model() {
             size: 1,
             cfg: GatherAccessConfig::default(),
         };
-        check_paging(&mut oracle, &case).unwrap_or_else(|e| panic!("page {page}: {e}"));
+        check_paging(&mut oracle, &case, &case.ranked())
+            .unwrap_or_else(|e| panic!("page {page}: {e}"));
     }
     // Every other row visible, 2,000 rows: page 51 of 10 holds visible rows
     // 500 to 509 (the test B399 kept for a repeated page).
@@ -395,7 +395,8 @@ fn b399s_recorded_counterexample_agrees_with_the_model() {
             size: 10,
             cfg: GatherAccessConfig::default(),
         };
-        check_paging(&mut oracle, &case).unwrap_or_else(|e| panic!("page {page}: {e}"));
+        check_paging(&mut oracle, &case, &case.ranked())
+            .unwrap_or_else(|e| panic!("page {page}: {e}"));
     }
 }
 
@@ -415,7 +416,8 @@ fn a_page_cut_short_by_the_scan_agrees_with_the_model() {
             size: 2,
             cfg: GatherAccessConfig::default(),
         };
-        check_paging(&mut oracle, &case).unwrap_or_else(|e| panic!("page {page}: {e}"));
+        check_paging(&mut oracle, &case, &case.ranked())
+            .unwrap_or_else(|e| panic!("page {page}: {e}"));
     }
 }
 
@@ -621,7 +623,7 @@ fn the_field_filter_agrees_on_each_shape() {
     let star = json!({"id": "i", "type": "page", "fields": nested});
     let whole = json!({"fields": nested, "id": "i", "type": "page", "status": 1,
         "author_id": "x", "stage_id": "y"});
-    let explicit = json!({"a": 1, "b": 2, "title": "t", "id": "i", "type": "page",
+    let explicit = json!({"a": 1, "b.sub": 2, "title": "t", "id": "i", "type": "page",
         "status": 1, "author_id": "x", "stage_id": "y"});
     let shapes = [
         (vec![], star.clone(), true),
@@ -652,24 +654,39 @@ fn the_field_filter_agrees_on_each_shape() {
 // Reconstruction
 // ---------------------------------------------------------------------------
 
-/// The item `access_item_from_row` rebuilds from the columns
-/// `add_access_columns` guarantees gives the same item facts as the full
-/// item, and carries the same declared access fields: the Rust side of the
-/// model's `reconstruction_sound`.
+/// The field names a case's items carry and its plugins may declare.
+const ACCESS_FIELD_NAMES: [&str; 4] = ["secret", "body", "audience", "venue"];
+
+/// The item `access_item_from_row` rebuilds from the access columns of a
+/// gather row is the full item to the access check: the same item facts, and
+/// every plugin is sent the same declared fields with the same values. The
+/// row's `_access_fields` is built from the full item's fields as
+/// `declared_fields_sql` selects them (the declared names for the item's type
+/// the item has; null when it has none). The Rust side of the model's
+/// `reconstruction_sound`.
 #[test]
 fn a_rebuilt_item_has_the_full_items_access_facts() {
+    use std::collections::BTreeMap;
     use trovato_kernel::models::Item;
+    use trovato_kernel::plugin::AccessDecl;
+    let types = vec!["page", "article", "club"];
+    let names = || prop::sample::subsequence(ACCESS_FIELD_NAMES.to_vec(), 0..=4);
+    // Up to three plugins, each declaring fields for up to two types.
+    let plugin = prop::collection::btree_map(prop::sample::select(types.clone()), names(), 0..=2);
     let item = (
-        any::<u128>(),
-        prop::sample::select(vec!["page", "article", "club"]),
-        any::<u128>(),
-        any::<i16>(),
-        any::<u128>(),
-        prop::option::of(prop::collection::btree_map(
-            "[a-z]{1,3}",
+        (
+            any::<u128>(),
+            prop::sample::select(types),
+            any::<u128>(),
+            any::<i16>(),
+            any::<u128>(),
+        ),
+        prop::collection::btree_map(
+            prop::sample::select(ACCESS_FIELD_NAMES.to_vec()),
             any::<u8>(),
-            0..=3,
-        )),
+            0..=4,
+        ),
+        prop::collection::vec(plugin, 0..=3),
         ".{0,12}",
         any::<i64>(),
         any::<i16>(),
@@ -677,10 +694,18 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
     TestRunner::new(config())
         .run(
             &item,
-            |(id, ty, author, status, stage, access, title, stamp, kind)| {
-                let access: Value = access.map_or(Value::Null, |m| {
-                    m.into_iter().map(|(k, v)| (k, json!(v))).collect()
-                });
+            |((id, ty, author, status, stage), fields, plugins, title, stamp, kind)| {
+                let decls: Vec<AccessDecl> = plugins
+                    .into_iter()
+                    .map(|p| AccessDecl {
+                        fields: p
+                            .into_iter()
+                            .map(|(t, n)| {
+                                (t.to_string(), n.into_iter().map(str::to_string).collect())
+                            })
+                            .collect(),
+                    })
+                    .collect();
                 let full = Item {
                     id: Uuid::from_u128(id),
                     current_revision_id: Some(Uuid::from_u128(id ^ 1)),
@@ -692,13 +717,28 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
                     changed: stamp,
                     promote: 1,
                     sticky: 1,
-                    fields: json!({"secret": "x", "body": "y"}),
+                    fields: fields
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), json!(v)))
+                        .collect(),
                     stage_id: Uuid::from_u128(stage),
                     language: "fr".to_string(),
                     item_group_id: Uuid::from_u128(id ^ 2),
                     retention_days: Some(7),
                     comment_mode: None,
                     kind,
+                };
+                // `_access_fields`: the full item's fields every plugin
+                // declared for its type, as `declared_fields_sql` selects them.
+                let declared: BTreeMap<String, Value> = decls
+                    .iter()
+                    .flat_map(|d| d.fields_for(ty).iter())
+                    .filter_map(|n| full.fields.get(n).map(|v| (n.clone(), v.clone())))
+                    .collect();
+                let access = if declared.is_empty() {
+                    Value::Null
+                } else {
+                    declared.into_iter().collect()
                 };
                 // The row `row_to_json` makes from the access columns.
                 let row = json!({
@@ -719,12 +759,13 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
                 prop_assert_eq!(rebuilt.stage_id, full.stage_id);
                 prop_assert_eq!(rebuilt.kind, full.kind);
                 prop_assert_eq!(ItemFacts::of(&rebuilt), ItemFacts::of(&full));
-                let want = if access.is_object() {
-                    access
-                } else {
-                    Value::Null
-                };
-                prop_assert_eq!(rebuilt.fields, want);
+                for decl in &decls {
+                    prop_assert_eq!(
+                        plugin_access_fields(decl, &rebuilt),
+                        plugin_access_fields(decl, &full),
+                        "a plugin is sent other fields about the rebuilt item"
+                    );
+                }
                 Ok(())
             },
         )

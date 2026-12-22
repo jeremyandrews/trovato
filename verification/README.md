@@ -288,9 +288,13 @@ Item gather's order on the unique id), so each query may be a different
 answer and the proofs show they are one list.
 
 The same file models how `access_item_from_row` rebuilds an item from the
-columns `add_access_columns` guarantees (`id`, `type`, `status`, `author_id`,
-`stage_id`, `_access_kind` and `_access_fields`) and the facts
-`gather_access_facts` reads from an item.
+access columns of a gather row (`id`, `type`, `status`, `author_id`,
+`stage_id`, `_access_kind` and `_access_fields`), the facts
+`gather_access_facts` reads from an item, and `add_access_columns`' rule for
+those columns: a base column is added only when no projection already takes
+its name (by name, label or `fields.` path), so a projection that takes the
+name of an access column without being that base column stands in for it
+(`Projection.shadows`, `ownColumn`).
 
 `Trovato/FieldFilter.lean` mirrors the field projections and the field filter:
 `QueryField::result_key`, `field_projection_map` (an explicit `fields.x` key,
@@ -314,7 +318,7 @@ zero, page number, scan cap and fetch factor, with at least one backfill round
 positive value, and with none no window would ever be read):
 
 1. **Paging equivalence** (`paging_equivalence`). Where the scan reaches the
-   page (the candidates end within one scan, or the scan holds every visible
+   page (there are fewer candidates than `max_scan`, or the scan holds every visible
    row through the page's last), page N of the plan is exactly
    `((rows.filter visible).drop ((N-1) * size)).take size` of the rows in
    `ORDER BY key, id` order, and the page is not flagged as capped.
@@ -332,13 +336,30 @@ positive value, and with none no window would ever be read):
    row twice; where page K is in the region (`no_skip_no_repeat`) they are
    exactly the first `K * size` of them.
 4. **Reconstruction soundness** (`reconstruction_sound`, `reconstruction_facts`).
-   The item rebuilt from the guaranteed columns gives the same access facts,
-   so the same decision, as the full item.
-5. **No restricted field escapes.** Through a `SELECT item.*` row's nested
-   `fields` (`star_no_restricted_field`), through every projection of the
-   whole `fields` column (`whole_no_restricted_field`) and through every
-   explicit `fields.x` key (`key_no_restricted_field`), no field the viewer
-   may not read is left in a filtered row.
+   For a gather whose projections leave every access column the item's own
+   (`ownColumn`: no projection takes the name of `id`, `type`, `status`,
+   `author_id` or `stage_id` unless it is that base column; every gather that
+   lists only plain base columns, `SELECT item.*` among them, by
+   `ownColumn_of_plain`), the item rebuilt from the row gives the same access
+   facts, so the same decision, as the full item. Past that
+   (`reconstruction_shadowed`): where a projection takes such a name, say
+   `fields.owner` labelled `author_id`, the rebuilt item carries that
+   projection's value in the column's place and the access pass decides on it.
+   This is the documented limit of the access check of an ordinary gather;
+   export refuses such a gather (`GatherService::prepare_export`), the page path does
+   not yet.
+5. **No restricted field escapes.** For every gather's own field list
+   (`filter_gather_row` over `QueryField`s): through a `SELECT item.*` row's
+   nested `fields` (`gather_star_no_restricted_field`), through every
+   projection of the whole `fields` column the gather lists, labelled or not
+   (`gather_whole_no_restricted_field`), and through the key of every explicit
+   `fields.x` projection it lists, nested paths and labels included
+   (`gather_key_no_restricted_field`), no field the viewer may not read is
+   left in a filtered row. They rest on `star_no_restricted_field`,
+   `whole_no_restricted_field` and `key_no_restricted_field` over the filter's
+   inputs, and on `mem_field_projection_map` and
+   `mem_whole_fields_projection_keys`: every projection the gather lists is
+   in the map the filter reads.
 
 The other theorems in the files are lemmas. `ord_eq` is the one to read: two
 answers sorted by the key and the unique id are the same list, so the count
@@ -357,9 +378,14 @@ writes the filtered row.
 with heavy sort key ties, mostly denied and mostly allowed viewers and more
 rows than the scan cap, hands them over shuffled, and runs B399's planner
 (`plan_page`, through `gather::lean_spec`) and the real field filter on each,
-comparing every answer with the oracle's. It replays B399's recorded
-counterexample (1,001 visible rows, one a page) and its cut short page, and
-checks `access_item_from_row` against the full item on generated items.
+comparing every answer with the oracle's. The Rust arm puts the rows in the
+order of the `ORDER BY` the query builder writes for an Item gather
+(`lean_spec::rank_order` reads it from the built SQL), so a builder that
+stopped ending the order on the id would leave tied rows in the shuffled order
+and fail the test. It replays B399's recorded counterexample (1,001 visible
+rows, one a page) and its cut short page, and checks `access_item_from_row`
+against the full item on generated items: the same item facts, and every
+plugin sent the same declared fields with the same values.
 
 ## Building and running locally
 

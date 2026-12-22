@@ -8,9 +8,11 @@
 //! used by the server, and none of it decides anything: each function only
 //! calls the code the service calls.
 
+use super::GatherQueryBuilder;
 use super::access::{self, GatherAccessConfig};
 use super::paging::{Candidate, PageRequest, plan_page};
-use super::types::QueryField;
+use super::types::{QueryDefinition, QueryField, QuerySort, SortDirection};
+use crate::models::stage::LIVE_STAGE_ID;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -39,11 +41,79 @@ pub struct SpecPage {
     pub total_is_lower_bound: bool,
 }
 
-/// Put `rows` in the order every Item gather's SQL returns them in: the sort
-/// key, then the item id (`add_sorts` ends every Item gather's `ORDER BY` on
-/// the id, so tied rows have one order).
+/// One term of an `ORDER BY`: the column and whether it is descending.
+type OrderTerm = (String, bool);
+
+/// The `ORDER BY` terms the query builder writes for an Item gather sorted
+/// ascending on one column (`created`, standing for a case's sort key), read
+/// from the SQL it builds. `add_sorts` decides whether the order ends on the
+/// item id, and in which direction; this only reads what it wrote.
+///
+/// # Panics
+///
+/// When the built SQL has no `ORDER BY`, or a term is not `<column>
+/// <direction>`: the builder's output changed shape and the adapter must
+/// follow it.
+fn item_gather_order() -> &'static [OrderTerm] {
+    static ORDER: std::sync::OnceLock<Vec<OrderTerm>> = std::sync::OnceLock::new();
+    ORDER.get_or_init(|| {
+        let definition = QueryDefinition {
+            base_table: "item".to_string(),
+            sorts: vec![QuerySort {
+                field: "created".to_string(),
+                direction: SortDirection::Asc,
+                nulls: None,
+                table_alias: None,
+            }],
+            ..QueryDefinition::default()
+        };
+        let sql = GatherQueryBuilder::new(definition, LIVE_STAGE_ID).build_window(0, 1);
+        let (_, order_by) = sql
+            .rsplit_once(" ORDER BY ")
+            .unwrap_or_else(|| panic!("no ORDER BY in {sql}"));
+        let order_by = order_by.split(" LIMIT ").next().unwrap_or(order_by);
+        order_by
+            .split(", ")
+            .map(|term| {
+                let (column, direction) = term
+                    .rsplit_once(' ')
+                    .unwrap_or_else(|| panic!("an ORDER BY term without a direction: {sql}"));
+                (column.to_string(), direction == "DESC")
+            })
+            .collect()
+    })
+}
+
+/// Put `rows` in the order an Item gather's SQL returns them in, by the
+/// `ORDER BY` the query builder writes: the sort key, then whatever terms
+/// `add_sorts` appends (the item id, so that tied rows have one order). Rows
+/// the terms leave tied keep the order they came in, as the database may
+/// return them in any order.
+///
+/// # Panics
+///
+/// When the order does not start on the sort key, or names a column other
+/// than the key and the item id.
 pub fn rank_order(rows: &mut [SpecRow]) {
-    rows.sort_by(|a, b| a.key.cmp(&b.key).then(a.id.cmp(&b.id)));
+    let order = item_gather_order();
+    assert_eq!(
+        order.first(),
+        Some(&("\"item\".\"created\"".to_string(), false)),
+        "the order starts on the sort key"
+    );
+    rows.sort_by(|a, b| {
+        order[1..]
+            .iter()
+            .fold(a.key.cmp(&b.key), |acc, (column, desc)| {
+                assert_eq!(column, "\"item\".\"id\"", "an order term other than the id");
+                let by_id = if *desc {
+                    b.id.cmp(&a.id)
+                } else {
+                    a.id.cmp(&b.id)
+                };
+                acc.then(by_id)
+            })
+    });
 }
 
 /// Page `page` of `per_page` rows over `ordered` candidates, asked for by
@@ -110,4 +180,13 @@ pub fn filter_gather_row(
 /// The item `access_item_from_row` rebuilds from a projected gather row.
 pub fn rebuilt_item(row: &serde_json::Value) -> Option<crate::models::Item> {
     access::access_item_from_row(row)
+}
+
+/// The item fields a plugin whose manifest declares `access` is sent with an
+/// access question about `item`, as `ItemService` builds its access input.
+pub fn plugin_access_fields(
+    access: &crate::plugin::AccessDecl,
+    item: &crate::models::Item,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    crate::content::item_service::declared_input_fields(access, &item.item_type, &item.fields)
 }

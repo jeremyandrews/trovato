@@ -261,10 +261,16 @@ with a lower bound `total` (`paging_equivalence`, `paging_past_cap`); no row
 the decision denies is returned (`no_denied_row_escapes`); pages 1 to K laid
 end to end are a prefix of the visible rows with no row twice
 (`no_skip_no_repeat_prefix`); and the item rebuilt from the access columns is
-decided as the full item is (`reconstruction_sound`).
-`verification/Trovato/FieldFilterTheorems.lean` proves that no field the viewer
-may not read survives the field filter, through `item.*`, a whole `fields`
-projection or any explicit `fields.x` key. `crates/kernel/tests/gather_lean_differential_test.rs`
+decided as the full item is (`reconstruction_sound`), for a gather none of
+whose projections takes the name of an access column (`id`, `type`, `status`,
+`author_id`, `stage_id`) without being that base column. Where one does,
+`add_access_columns` leaves the base column out and the access pass decides on
+the projection's value instead (`reconstruction_shadowed`); export refuses such
+a gather, the page path does not yet, and this is the one known limit of the
+proof. `verification/Trovato/FieldFilterTheorems.lean` proves, for every
+gather's own field list, that no field the viewer may not read survives the
+field filter, through `item.*`, a whole `fields` projection or any explicit
+`fields.x` key. `crates/kernel/tests/gather_lean_differential_test.rs`
 holds the Rust planner and field filter to the models. A `page_at` anchored
 page is held to the guarantee by the property test above, not by the proof.
 See [verification/README.md](../../verification/README.md#gather-paging-and-the-field-filter-b400b).

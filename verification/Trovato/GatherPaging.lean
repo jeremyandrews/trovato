@@ -165,7 +165,7 @@ def filterThenPaginate (rows : List Row) (page size : Nat) : List Row :=
   ((rows.filter Row.visible).drop ((page - 1) * size)).take size
 
 
-/-! ## Rebuilding the item from the columns `add_access_columns` guarantees
+/-! ## Rebuilding the item from the access columns of a gather row
 
 `access_item_from_row` (`gather/access.rs`) rebuilds an `Item` from a
 projected row: the columns `ACCESS_COLUMNS` (`id`, `type`, `status`,
