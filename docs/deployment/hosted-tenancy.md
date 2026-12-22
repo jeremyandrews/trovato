@@ -360,14 +360,15 @@ anything for a single site install.
 
 ## Hosting a site on the network
 
-A site that runs today as its own install, with a plugin of its own in its own
-repository, moves onto a hosted network as one site. `deploy/hosted/` holds
-what that takes; trovato.rs (`jeremyandrews/trovato-site`) is the worked
+A site that runs today as its own install, from its own repository, moves onto a
+hosted network as one site. `deploy/hosted/` holds what that takes; trovato.rs (`jeremyandrews/trovato-site`) is the worked
 example, and `deploy/hosted/studio/` the reference install it was proven on.
 
 **The external catalogue.** The kernel image ships only the plugins in this
-repository. A site's own plugin is listed in `deploy/hosted/catalogue.toml`:
-its name, git URL, full commit SHA and cargo package.
+repository. A site's own plugin, when it has one, is listed in
+`deploy/hosted/catalogue.toml` (empty now: trovato.rs is a stock site, all
+config and in tree plugins): its name, git URL, full commit SHA and cargo
+package.
 `deploy/hosted/build-catalogue.sh <out_dir>` clones each entry at its SHA,
 builds it with that repository's own `rust-toolchain.toml`, and writes
 `<out_dir>/<name>/` with the manifest, the module and any `migrations/`, the
@@ -375,10 +376,10 @@ shape the image gives its own plugins. The install appends `<out_dir>` to
 `PLUGINS_DIR` (`deploy/hosted/hosted.env.example`).
 
 - To add a plugin, add a `[[plugin]]` table and run the script.
-- To move a pin, change `rev` to the new full SHA, run the script, run the
-  site's `setup.sh` with a checkout at that SHA, then restart. A plugin the
-  install has never loaded is installed and made `operator_assigned` by
-  `setup.sh`, before the restart that loads it.
+- To move a pin, change `rev` to the new full SHA, run the script, then restart.
+  Before the restart that first loads a new plugin, install it and make it
+  `operator_assigned` (`trovato plugin install`, `trovato plugin policy`), so it
+  never runs on another site.
 - The script refuses, naming the plugin, a SHA that is not 40 hex characters,
   an `api_version` the kernel would not load (another major, or a newer
   minor), and a manifest without `default_enabled = false`: serve installs a
@@ -389,36 +390,35 @@ shape the image gives its own plugins. The install appends `<out_dir>` to
   failed build leaves the previous one in place.
 
 **The order of commands.** `deploy/hosted/sites/trovato-rs/setup.sh
-<site checkout> <owner>` runs them, and a rerun changes no site, domain or
-plugin state:
+<site checkout> <owner>` runs them, and a rerun changes nothing:
 
 ```sh
 trovato site create trovato-rs --owner operator --domain trovato.rs
 trovato site domain add trovato-rs www.trovato.rs
-trovato plugin install trovato_site                 # only while not installed
-trovato plugin policy trovato_site operator_assigned
-trovato plugin enable trovato_site                  # only while disabled
-trovato site plugin disable default trovato_site
-trovato site plugin enable trovato-rs trovato_site
-trovato site plugin enable trovato-rs trovato_comments   # each site_choice plugin
+trovato site domain primary trovato-rs trovato.rs
+trovato plugin policy trovato_contact operator_assigned  # each plugin the network does not run
+trovato plugin enable trovato_contact
+trovato site plugin enable trovato-rs trovato_contact    # each plugin the site uses
+trovato site role add trovato-rs anonymous --permission "access site-wide contact form"
 trovato config import <stage>/network               # the site's languages
 trovato config import <stage>/site --site trovato-rs
 trovato config import <stage>/site/docs --site trovato-rs
 ```
 
-then one restart, so the server loads the new plugin, and one cron tick. The
-plugin is made `operator_assigned` before that restart, so it never runs on
-another site as `required` (if storing the policy fails, it is disabled
-again), and it is switched off on `default`, the main site. A site the
-plugin was assigned to earlier keeps it: no command lists those yet. The
-script refuses a checkout that is not at the pinned SHA, or whose config has
-changed, and a site of the same name that the owner given does not own.
-Keeping the plugin off the main site at all needs a kernel with BG52b
-(#597). A plugin the site needs that is disabled on the
-whole install is reported, not enabled: that is the operator's choice for
-every site. Config files that rewrite a definition the network owns (an item
-type or gather of the same machine name) are left out, since a site import
-refuses the whole directory over them; the site inherits the network's.
+then one restart, so the server loads the newly enabled plugins and the
+imported gathers and menus. A plugin the site needs that the network does not
+run is made `operator_assigned` before it is enabled, so it runs on that site
+alone; one the network runs keeps its policy. If storing the policy fails, the
+plugin is disabled again. The script refuses a checkout that is not at the SHA
+it pins (`PINNED_REV`), or whose config has changed, and a site of the same
+name that the owner given does not own.
+
+Config files that rewrite a definition the network owns cannot be loaded, since
+a site import refuses the whole directory over them. An item type of the
+network's name is left out, and the site inherits the network's; a gather is
+loaded under a name of the site's own. What a standalone site gets from its
+installer or a plugin's migration, and so has no config file for (its name and
+slogan, an alias), is in `config/` beside the script.
 `deploy/hosted/sites/trovato-rs/STATUS.md` lists, row by row, what the site
 still does differently from the standalone site, so each kernel release can be
 checked against it.
