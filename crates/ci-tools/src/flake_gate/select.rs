@@ -390,6 +390,9 @@ pub fn unit_module_path(pkg: &Package, path: &str) -> String {
     parts.join("::")
 }
 
+/// The start of the reason of a test the change adds or changes itself.
+pub const TEST_CHANGED: &str = "test changed ";
+
 /// One selected unit: a test function, or a whole target or module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pick {
@@ -437,6 +440,14 @@ impl Pick {
             names,
             prefix: prefix.into(),
         }
+    }
+
+    /// Whether the change adds or changes this test itself (a reason of
+    /// [`TEST_CHANGED`]), not a test selected only because a helper or
+    /// fixture it uses changed, even when that selection names it: the time
+    /// budget runs these first and at least once.
+    pub fn is_direct(&self) -> bool {
+        self.test != "*" && self.reason.starts_with(TEST_CHANGED)
     }
 
     /// `(kind, package, target, test)`.
@@ -648,7 +659,17 @@ struct Selector<'a> {
 
 impl Selector<'_> {
     fn add(&mut self, p: Pick) {
-        self.picks.entry(p.ident()).or_insert(p);
+        // A test the change edits stays one, whichever reason came first.
+        match self.picks.entry(p.ident()) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(p);
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                if p.is_direct() && !o.get().is_direct() {
+                    o.insert(p);
+                }
+            }
+        }
     }
 
     /// A target file's code with its strings kept, read and lexed once.
@@ -850,7 +871,7 @@ fn select_changes(
                     &pkg.name,
                     &target,
                     &t.name,
-                    format!("test changed ({path}:{})", low(h)),
+                    format!("{TEST_CHANGED}({path}:{})", low(h)),
                     t.ignored,
                     path,
                     vec![],
@@ -888,7 +909,7 @@ fn select_changes(
                             &t.pkg.name,
                             &t.name,
                             &it.name,
-                            format!("test changed ({path}:{})", low(h)),
+                            format!("{TEST_CHANGED}({path}:{})", low(h)),
                             it.ignored,
                             path,
                             vec![],
@@ -936,7 +957,7 @@ fn select_changes(
                 &pkg.name,
                 &modpath,
                 &t.name,
-                format!("test changed ({path}:{})", low(h)),
+                format!("{TEST_CHANGED}({path}:{})", low(h)),
                 t.ignored,
                 path,
                 vec![],

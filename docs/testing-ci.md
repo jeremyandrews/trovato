@@ -640,11 +640,11 @@ them. It prints the selection, then runs it:
   `flake-gate-logs` artifact). `FLAKE_GATE_SEED=<base seed>` before the
   printed whole gate command repeats the orders.
 - Over 40 selected tests, a printed seeded sample of 40 runs 20 times and the
-  rest 5. No selected test runs fewer than 5 times; a test the selection names
-  but the binary does not list fails the gate. An `#[ignore]` test, which CI
-  never runs, is named and not run. A few new tests take about a minute in
-  CI; a change that reaches every test (the fixture's `run_test` plumbing)
-  runs the whole suite five times, which takes hours.
+  rest 5. A test the selection names but the binary does not list fails the
+  gate. An `#[ignore]` test, which CI never runs, is named and not run. A few
+  new tests take about a minute in CI; a change that reaches every test (the
+  fixture's `run_test` plumbing) runs the whole suite five times, which takes
+  hours, and so runs whole only without a time budget (below).
 
 There is no label, variable or list that excuses a test: a test that cannot
 pass 20 runs of 20 is not ready to merge. A failure beside the selection is
@@ -680,18 +680,139 @@ ended without it) is not an error: the wait prints a notice, the gate prints
 `note: the prebuilt manifest has no ...  so the gate builds ...` and builds
 those binaries itself with `cargo test --no-run`, as it built every one of
 them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
-re-run after the artifacts expired still works. Locally, `./scripts/pre-commit-check.sh --full` runs it last; it builds
-what it selected and needs Postgres and Redis (`DATABASE_URL`, `REDIS_URL`)
-when it selected an integration test. `--select-only` prints the selection
-alone. The proof that it catches each cause is
+re-run after the artifacts expired still works. The proof that it catches
+each cause is
 [b575n-gate-proof.md](design/ci-flakes-2026-12/b575n-gate-proof.md).
 
-To check the gate's state on `main` by hand, dispatch the full selection:
-`gh workflow run flake-gate.yml --ref main -f select=all`. It ignores the
-diff and selects what a change to every line of the shared fixture would
-(`./scripts/flake-gate.sh --all` locally), with the same sample of 40, run
-counts and seeds, from the prebuilt binaries of `main`'s push CI run of that
-commit; it takes hours. A pull request's gate ignores the switch.
+#### On your own machine: only to reproduce a failure
+
+CI's Flake gate runs on the pull request; run it locally only to reproduce a
+failure CI reported, for that test alone. Outside CI (no `GITHUB_ACTIONS` or
+`CI` set to `true`) `./scripts/flake-gate.sh` refuses a run that names no
+test, and prints the one supported use (B575am: agents ran the whole
+selection on their own machines every round, on top of CI's gate, about 51
+minutes a time):
+
+```sh
+./scripts/flake-gate.sh --test <target> <test>
+```
+
+`<target>` is the integration target the failure names (the second word of
+`<package> <target>`), or the package of a unit test; `<test>` is the test's
+name as the failure prints it (a module path picks one where the function's
+name alone would pick several). It runs that test, ignoring the diff, at the
+full 20 runs in two lanes beside the rest of its target as CI's gate did, and
+builds what it needs; an integration test needs Postgres and Redis
+(`DATABASE_URL`, `REDIS_URL`). A failure CI's gate reports prints this
+command for each failing test. `--select-only` prints what CI's gate selects
+for the change, which is what `./scripts/pre-commit-check.sh --full` runs.
+
+#### The time budget of a pull request
+
+On a pull request the gate is never the job CI waits on last. Before its
+runs it estimates the selection's test time from
+`.config/ci-test-weights.txt`: a target's seconds are its two CI passes,
+which is what one run of the gate's two lanes does; a process pair that runs
+some of a target's tests is charged its start in full (`START_SECONDS`,
+1.2 s) and three times their share of the rest of the weight, at most all
+of it (`PARALLEL_SHARE`: a target's weight is its time with four tests at
+once, and a test run alone has none to overlap with; both fitted on
+B575am's own runs), plus `@per_target`; a
+target the file does not list, and a unit test binary, is charged
+`@default` (10 s). The budget is what the slowest Test shard of the same CI
+run is planned to take: the most of the `planned load, shard N` lines that
+`scripts/ci-test-shard.sh` prints for that run's shard count (the partition
+every shard computes from the same weights; the per shard budget in
+`.config/ci-budgets.txt` is a ceiling a fifth or more above it, and would
+let the gate run past the shards), less the time since the run's tests were ready
+(when Build tests' artifact was made, which is when the shards start too, so
+a gate that started late does not get the shards' time again). When the budget cannot be derived, the
+fallback `BUDGET_FALLBACK` in `crates/ci-tools/src/flake_gate/mod.rs`
+(600 s) applies and the gate says why; `FLAKE_GATE_BUDGET=<seconds>`
+overrides either.
+
+With a budget the gate waits for the prebuilt binaries the tests the pull
+request adds or changes need, and for the unit tests whenever any selected
+test is one (the Unit tests job ends before Build tests does). A target
+selected only through a changed helper whose binary comes from a slower job
+(`cluster_test`, from Cluster, about 27 minutes; the Pagefind harness) would
+spend the whole budget waiting, so it is left to the daily run and the gate
+says so.
+
+"Adds or changes" means the test's own lines changed. A test named only
+because a helper it calls changed is selected through a helper, as a whole
+target selected through a fixture is. In each run the targets holding a
+test the pull request changes run first, so a failure elsewhere, which ends
+the gate, cannot keep them from running.
+
+A selection whose estimate fits runs as above. One that does not is planned
+in this order, never past the budget:
+
+1. every test the pull request adds or changes, 20 times if all fit, else as
+   many runs as fit, and at least once (if even one run of them is over the
+   budget they run once anyway, with a warning: a changed test always runs);
+2. of the tests selected only through a changed helper or fixture, in an
+   order drawn from the base seed, up to 40 that fit at 20 runs;
+3. the rest of them, in the same order, each that still fits at 5 runs.
+
+Anything left does not run on the pull request. The daily run (below) runs
+it when its slice comes round, if it is in the full selection: every test
+reached through the shared fixture, and the shared crates' own unit tests.
+A unit test selected only through a test helper of its own crate is not,
+and a pull request's budget may leave it out. The gate prints the base seed, the estimate at the rules above, the
+budget and how it was derived, and each group's tests, so
+`FLAKE_GATE_SEED=<seed> FLAKE_GATE_BUDGET=<budget> ./scripts/flake-gate.sh
+--time-budget` repeats the plan. The budget chooses what runs; it is not a
+timeout, and the job's `timeout-minutes` only catches a hang.
+
+#### The daily run, and checking `main` by hand
+
+Every day at 00:37 UTC (the hour with the fewest CI runs) the workflow runs a
+slice of the full selection on `main` (`select=daily`, `flake-gate --daily`),
+from the prebuilt binaries of `main`'s push CI run of its head. When there
+are none to take (`main` unchanged for more than the artifact's day, or a
+Markdown-only head with no CI run), it builds them first, as Build tests
+does, about 15 minutes. The full
+selection is what a change to every line of the shared fixture would select
+(`--all`). At 20 runs it is about 25 hours of tests (run 50774764288: 65 to
+75 minutes a run), more than a hosted job's six, so the gate cuts it into
+seven slices (`DAILY_DAYS`) of at most four hours of estimated test time
+each (`DAILY_BUDGET`, the same estimate as a pull request's budget). If a
+slice would pass four hours there are more slices, with a warning. The
+slices follow a fixed order (target, then test; a target that runs whole
+beside its tests stays in one slice): the fewest contiguous slices that each
+fit four hours, at least seven, made as even as that count allows, so a
+slice passes four hours only when the suite as a whole no longer fits. The day
+number (days since 1970-01-01, UTC) picks the slice (day mod slices) and
+seeds the shuffles, and the log prints the date, that seed, each slice's
+estimate, how many days a full pass takes and today's tests. Every test of
+the slice runs 20 times, so while the suite stays as it is every test of
+the full selection runs 20 times once in seven days. The slices are cut
+again from each day's suite and weights, not tracked from day to day, so a
+test the suite's changes move across a cut can be missed once, or run
+twice, in a pass, and a selection past seven times four hours takes more
+days (the warning says how many). A slice that one target alone takes
+past four hours holds just that much, and says so. To repeat a day:
+`gh workflow run flake-gate.yml --ref main -f select=daily -f
+day=YYYY-MM-DD`.
+
+When it fails, its *Flake issues* job (the only job of the workflow that may
+write issues) opens an issue labelled `flake` for each failing test, naming
+the test, its target, the lane, the seed, the command that reproduces it and
+the run. If an open `flake` issue is already about that test of that target
+(by its title, or the `test:` and `target:` lines of its body), it comments
+there instead. It reads only the gate's own lines: what a failing process
+printed, copied into the log after a head that counts its lines, is skipped. A run that fails before any test does gets one issue saying so. It
+never pushes or changes code, and a run that passes opens and closes
+nothing. Close the issue with the fix.
+
+By hand, `gh workflow run flake-gate.yml --ref main -f select=all` runs the
+whole full selection with no budget (a sample of 40 at 20 runs, the rest at
+5), which takes longer than the job's six hours and is for its first runs. A
+dispatched run has no time budget unless `-f budget=auto` (as a pull request)
+or `-f budget=<seconds>` sets one (with `select=daily`, it replaces the four
+hours), and opens issues only with `-f
+issues=true`. A pull request's gate ignores these inputs.
 
 ## The budgets
 
