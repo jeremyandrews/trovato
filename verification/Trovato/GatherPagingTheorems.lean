@@ -357,6 +357,7 @@ def InRegion (db : Db) (cfg : Config) (page size : Nat) : Prop :=
   db.rows.length < cfg.max_scan ∨
     page * size ≤ ((((orderRows db.rows).take cfg.max_scan)).filter Row.visible).length
 
+/-- A page is flagged as capped exactly when it lies outside the region. -/
 theorem plan_capped (db : Db) (cfg : Config) (page size : Nat)
     (hR : 1 ≤ cfg.max_backfill_rounds) (hs : 0 < size) (hp : 0 < page) :
     (plan db cfg page size).capped = true ↔ ¬ InRegion db cfg page size := by
@@ -547,6 +548,7 @@ theorem reconstruction_sound (env : Env) (operation : String) (item : Item) :
       (decide_item_access (accessFacts env operation item)).allowed := by
   rfl
 
+/-- The rebuilt item and the full item give the same access facts. -/
 theorem reconstruction_facts (env : Env) (operation : String) (item : Item) :
     accessFacts env operation (Item.rebuild item.columns) = accessFacts env operation item := rfl
 
