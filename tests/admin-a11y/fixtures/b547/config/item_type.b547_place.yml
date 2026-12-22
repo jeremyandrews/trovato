@@ -1,0 +1,23 @@
+type: b547_place
+label: Place
+description: A place near the holiday house, with its coordinates (the B547 open in maps fixtures).
+has_title: true
+title_label: Name
+plugin: core
+settings:
+  fields:
+  - cardinality: 1
+    field_name: field_lat
+    field_type: Float
+    label: Latitude
+    required: false
+  - cardinality: 1
+    field_name: field_lon
+    field_type: Float
+    label: Longitude
+    required: false
+  - cardinality: 1
+    field_name: field_pin
+    field_type: Integer
+    label: Pin
+    required: false

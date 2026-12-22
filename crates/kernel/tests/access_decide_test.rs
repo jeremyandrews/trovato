@@ -2,7 +2,8 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 22 cases (two added by B411),
+//! `tests/fixtures/access_cases.json` holds 34 cases (two added by B411, five
+//! by the Kind step),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -42,7 +43,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 29, "the fixture holds 29 cases");
+    assert_eq!(cases.len(), 34, "the fixture holds 34 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -76,6 +77,7 @@ fn the_cases_reach_every_step_but_none() {
         .collect();
     for step in [
         AccessStep::Bypass,
+        AccessStep::KindDeny,
         AccessStep::StageMissing,
         AccessStep::InternalStageAnonymous,
         AccessStep::GroupAllow,
@@ -198,6 +200,7 @@ fn every_variant_round_trips_through_json() {
                 item_type: "page".to_string(),
                 author_id: Uuid::from_u128(7),
                 published: false,
+                kind: 0,
             },
             stage,
             groups,
@@ -225,4 +228,42 @@ fn a_fact_left_out_does_not_parse() {
     let mut facts = raw[0]["facts"].clone();
     facts.as_object_mut().unwrap().remove("stage");
     assert!(serde_json::from_value::<AccessFacts>(facts).is_err());
+}
+
+/// A fact file written before items had kinds still parses: an item without
+/// `kind` is content (code 0), and is decided as it was.
+#[test]
+fn an_item_without_a_kind_is_content() {
+    let (raw, cases) = cases();
+    let mut facts = raw[0]["facts"].clone();
+    facts["item"].as_object_mut().unwrap().remove("kind");
+    let parsed: AccessFacts = serde_json::from_value(facts).expect("parses without kind");
+    assert_eq!(parsed.item.kind, 0);
+    assert_eq!(parsed, cases[0].facts);
+}
+
+/// Every non-content kind is denied at the Kind step, whatever the viewer
+/// holds, unless the administrator asks; content is decided as before.
+#[test]
+fn the_kind_step_closes_every_kind_but_content() {
+    let (_, cases) = cases();
+    for case in &cases {
+        for kind in [1_i16, 2, 3, 4, 5, 42] {
+            let mut facts = case.facts.clone();
+            facts.item.kind = kind;
+            let got = decide_item_access(&facts);
+            let expected = if facts.viewer.admin {
+                AccessDecision {
+                    allowed: true,
+                    step: AccessStep::Bypass,
+                }
+            } else {
+                AccessDecision {
+                    allowed: false,
+                    step: AccessStep::KindDeny,
+                }
+            };
+            assert_eq!(got, expected, "{} as kind {kind}", case.name);
+        }
+    }
 }

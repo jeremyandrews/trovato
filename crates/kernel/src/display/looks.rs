@@ -241,6 +241,7 @@ pub const KERNEL_LOOK_FILES: &[(&str, &str)] = kernel_looks![
     "media_player",
     "number",
     "number_compact",
+    "open_in_maps",
     "page_builder",
     "percent",
     "plugin_kind",

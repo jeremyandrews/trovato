@@ -46,6 +46,7 @@ pub mod listing;
 pub mod load;
 pub mod log;
 pub mod looks;
+pub mod maps;
 pub mod plan;
 pub mod plugin_output;
 pub mod post_list;

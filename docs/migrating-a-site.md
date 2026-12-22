@@ -116,7 +116,7 @@ title, fields and `changed`; the import adds one revision dated that
 
 Every record is checked before it is written: the content type exists, the
 author exists, the title is there, each field is a shape its type reads, a
-text format is one the site has, required fields are filled, dates are in order. One bad
+text format is one the site has (with `--as`, one that user may use), required fields are filled, dates are in order. One bad
 record fails the whole file, with its line number, and nothing is kept:
 
 ```

@@ -33,3 +33,20 @@ pub fn install_crypto_provider() {
     // Err means a provider is already installed, which is what a second call wants.
     let _ = provider().install_default();
 }
+
+/// The unit test binary's [`install_crypto_provider`], before `main`.
+///
+/// `main` installs the provider for the server and `TestApp` for the
+/// integration tests, but nothing did for the unit tests: a test that built an
+/// HTTP client passed only when another test in the same process had installed
+/// one first, and panicked "No provider set" alone or in another order (the
+/// flake gate's shuffled runs).
+// SAFETY: runs before `main`, where only what needs no runtime set up by
+// `main` is sound. Building the provider allocates a few vectors and
+// `install_default` stores it in a process wide `OnceLock`; neither uses
+// threads, thread locals, I/O or anything else `main` initialises.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn install_for_unit_tests() {
+    install_crypto_provider();
+}
