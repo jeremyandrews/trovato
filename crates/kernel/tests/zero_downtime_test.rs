@@ -2518,25 +2518,6 @@ fn plugin_with_migration(dir: &TempDir, sql: &str) {
     std::fs::write(plugin.join("migrations/001_alter.sql"), sql).unwrap();
 }
 
-/// Output with its terminal colour codes removed.
-fn plain(output: &[u8]) -> String {
-    let text = String::from_utf8_lossy(output);
-    let mut out = String::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            for c in chars.by_ref() {
-                if c == 'm' {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// A database with the kernel schema and a table `thing`, a long transaction
 /// reading it, and a `trovato migrate` child whose plugin migration alters it.
 async fn migrate_behind_a_reader(
@@ -2625,7 +2606,8 @@ async fn a_migration_behind_a_long_read_retries_and_stalls_no_reader() {
         .await
         .expect("the migration finishes once the read ends")
         .unwrap();
-    let log = plain(&out.stdout) + &plain(&out.stderr);
+    let log =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     for attempt in ["attempt=1", "attempt=2"] {
         assert!(
@@ -2664,7 +2646,8 @@ async fn a_migration_out_of_attempts_fails_and_leaves_the_table_usable() {
         .await
         .expect("two attempts end well inside a minute")
         .unwrap();
-    let log = plain(&out.stdout) + &plain(&out.stderr);
+    let log =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{log}");
     assert!(
         log.contains("thing") && log.contains("SELECT count(*) FROM thing"),
