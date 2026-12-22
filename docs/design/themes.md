@@ -4617,7 +4617,7 @@ Compiler revision 5 refreshes cached site sheets.
 ## Part (o), first code part: what this run built
 
 Every site's look is now one site theme. Migration
-`20261231020300_site_theme.sql` adds the two tables of "The site theme (part
+`20261231022815_site_theme.sql` adds the two tables of "The site theme (part
 (o))", expand only: `site_theme_revision` (a trigger refuses every update) and
 `site_theme_live`, the pointer. Both are site tables in the BG57 inventory,
 exported by `tenant_id`, and deleting a site deletes them.
