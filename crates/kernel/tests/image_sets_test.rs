@@ -528,6 +528,11 @@ async fn account(app: &'static TestApp, permissions: &[&str]) -> (Uuid, String) 
         for file in files {
             let _ = app.state.files().delete(file).await;
         }
+        // The admin's saves are tools: their audit rows go with the account.
+        let _ = sqlx::query("DELETE FROM tool_invocation WHERE user_id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await;
         let _ = sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(id)
             .execute(&app.db)
@@ -1226,5 +1231,90 @@ fn the_first_image_shown_is_eager_past_a_row_without_one() {
                 );
             }
         }
+    });
+}
+
+/// The style add screen and the `image_style_create` tool, given the same
+/// style, store the same row; the tool refuses what the screen refuses.
+#[test]
+fn the_tool_and_the_screen_store_the_same_style() {
+    run_test(async {
+        let app = ready();
+        let (admin, cookies) = account(app, ADMIN).await;
+        let by_screen = unique("b478h_pscreen");
+        let by_tool = unique("b478h_ptool");
+        for name in [by_screen.clone(), by_tool.clone()] {
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM image_style WHERE name = $1")
+                    .bind(&name)
+                    .execute(&app.db)
+                    .await;
+                let _ = image_style::reload(&app.db).await;
+            });
+        }
+
+        let page = text(get_as(app, "/admin/config/image-styles/add", &cookies).await).await;
+        let body = submission(
+            &page,
+            "image_style_form",
+            &[
+                ("name", &by_screen),
+                ("label", "Parity"),
+                ("effect_1_type", "scale"),
+                ("effect_1_width", "120"),
+                ("effect_2_type", "desaturate"),
+                ("output_format", "webp"),
+                ("op", "Create style"),
+            ],
+        );
+        let resp = post_as(app, "/admin/config/image-styles/add", body, &cookies).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        let token = common::tool_token(app, admin).await;
+        let (status, out) = common::call_tool(
+            app,
+            &token,
+            "image_style_create",
+            serde_json::json!({
+                "name": by_tool,
+                "label": "Parity",
+                "effects": [
+                    { "type": "scale", "width": 120 },
+                    { "type": "desaturate", "output_format": "webp" },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+
+        let screen = image_style::stored_style(&by_screen).expect("the screen's style");
+        let tool = image_style::stored_style(&by_tool).expect("the tool's style");
+        assert_eq!(screen.label, tool.label);
+        assert_eq!(
+            screen.parsed_effects().unwrap(),
+            tool.parsed_effects().unwrap()
+        );
+
+        // A crop without its height is refused by both.
+        let (status, out) = common::call_tool(
+            app,
+            &token,
+            "image_style_update",
+            serde_json::json!({
+                "name": by_tool,
+                "label": "Parity",
+                "effects": [{ "type": "crop", "width": 10 }],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+        assert_eq!(
+            image_style::stored_style(&by_tool)
+                .unwrap()
+                .parsed_effects()
+                .unwrap(),
+            screen.parsed_effects().unwrap(),
+            "a refused update changes nothing"
+        );
     });
 }

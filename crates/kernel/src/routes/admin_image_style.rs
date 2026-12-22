@@ -6,7 +6,8 @@
 //! [`super::gated_plugin_routes`]. Every screen takes `administer image
 //! styles`. Every form is built and checked by the form pipeline
 //! (`routes::admin_form`), which verifies its CSRF token before anything is
-//! written. A save reloads the styles on every server
+//! written. Each write is a tool (`tools::image_style_ops`), called through
+//! `routes::web_tool::run`; a save reloads the styles on every server
 //! ([`crate::services::image_style::changed`]), so the next derivative
 //! address names the new version and a page cached with the old one is
 //! redirected to it.
