@@ -2251,6 +2251,93 @@ mod interrupted_password_prompt {
 }
 
 // =============================================================================
+// trovato theme
+// =============================================================================
+
+/// `trovato theme set` sets each host of a comma separated list in turn, and
+/// stops at the first one it refuses: that one is named, the sites before it
+/// stay set and those after it are untouched.
+#[tokio::test]
+async fn theme_set_takes_several_hosts_and_stops_at_a_refused_one() {
+    let db = migrated("cli_theme_hosts").await;
+    let mut sites = Vec::new();
+    for name in ["one", "two", "three"] {
+        let site = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(name)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tenant_domain (hostname, tenant_id) VALUES ($1, $2)")
+            .bind(format!("{name}.cli-theme.test"))
+            .bind(site)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sites.push(site);
+    }
+    let theme_of = |site: Uuid| {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT value FROM site_config WHERE tenant_id = $1 AND key = 'theme_default'",
+        )
+        .bind(site)
+        .fetch_optional(db.pool())
+    };
+    let work = TempDir::new("cli-theme");
+    let settings = work.0.join("settings.json");
+    std::fs::write(&settings, r#"{"density":"airy"}"#).unwrap();
+    let settings = settings.display().to_string();
+    let set = |args: Vec<&'static str>| {
+        let url = db.url();
+        let settings = settings.clone();
+        async move {
+            let themes = repo_root().join("themes").display().to_string();
+            let env = [("THEMES_DIR", themes.as_str())];
+            let mut all = vec!["theme", "set", "--settings", &settings];
+            all.extend(args);
+            run_with_env(&url, &all, "", &env).await
+        }
+    };
+
+    let ran = set(vec!["one.cli-theme.test,two.cli-theme.test", "foglio"]).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let foglio = Some(serde_json::json!("foglio"));
+    assert_eq!(theme_of(sites[0]).await.unwrap(), foglio);
+    assert_eq!(theme_of(sites[1]).await.unwrap(), foglio);
+    assert_eq!(theme_of(sites[2]).await.unwrap(), None);
+    for (host, site) in ["one", "two"].iter().zip(&sites) {
+        let sheet: serde_json::Value = sqlx::query_scalar(
+            "SELECT value FROM site_config WHERE tenant_id = $1 AND key = 'theme_css.foglio'",
+        )
+        .bind(site)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        let said = format!(
+            "The site at {host}.cli-theme.test now uses foglio.\n  stylesheet /_theme/{}.css, \
+             body class \"theme-",
+            sheet["sha256"].as_str().unwrap()
+        );
+        assert!(ran.stdout.contains(&said), "{said}\n{}", ran.all());
+    }
+
+    let ran = set(vec![
+        "one.cli-theme.test,nowhere.invalid,three.cli-theme.test",
+        "bolina",
+    ])
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stderr.contains("nowhere.invalid"), "{}", ran.all());
+    assert_eq!(
+        theme_of(sites[0]).await.unwrap(),
+        Some(serde_json::json!("bolina"))
+    );
+    assert_eq!(theme_of(sites[1]).await.unwrap(), foglio);
+    assert_eq!(theme_of(sites[2]).await.unwrap(), None);
+}
+
+// =============================================================================
 // trovato mail (B341)
 // =============================================================================
 

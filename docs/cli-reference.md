@@ -450,7 +450,7 @@ restart.
 ## `trovato theme set`
 
 ```
-trovato theme set <host> <theme> [--settings <file.json>]
+trovato theme set <host>[,<host>...] <theme> [--settings <file.json>]
 ```
 
 Puts the site that answers at `<host>` on `<theme>`, as a network
@@ -463,7 +463,11 @@ save's own message, stores nothing and exits 1; an unknown host is refused
 too. The settings and the theme are two saves, settings first: should the
 second fail after the first (the theme withdrawn in that instant, a lost
 connection), the site keeps its theme and the settings wait, stored for the
-theme, as an owner's saved settings for a theme not chosen do. It ends with the clear of `themes` that `trovato cache clear` does, so
+theme, as an owner's saved settings for a theme not chosen do. Several hosts,
+separated by commas, are set in turn by one start of the command, which stops
+at the first one refused and names it; the sites before it stay set. Under each
+site it prints the stylesheet and the `<body>` classes its pages now have, to
+check a page against. It ends with the clear of `themes` that `trovato cache clear` does, so
 running servers serve the new sheet without a restart. The theme
 accessibility job (`tests/theme-a11y/`) switches palettes with it.
 
