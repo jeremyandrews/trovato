@@ -1074,8 +1074,7 @@ fn an_ordinary_item_runs_no_group_statement() {
                 .with_subscriber(subscriber)
                 .await
                 .expect("create");
-            let seen = seen.lock().unwrap().clone();
-            seen
+            seen.lock().unwrap().clone()
         };
         create(&ordinary).await;
         let plain = create(&ordinary).await;
