@@ -16,6 +16,8 @@ pub mod field_sql;
 mod gather_service;
 mod handlers;
 pub mod joinable;
+#[doc(hidden)]
+pub mod lean_spec;
 mod paging;
 mod query_builder;
 pub mod ranked;
