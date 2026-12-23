@@ -1,0 +1,5 @@
+{#- The lead photo of a story drawn as a stack: its `field_image`, above the
+    title. Another layout keeps the photo in its own region. -#}
+{%- if display.lens.layout == "stack" %}{% for region in display.lens.regions %}{% for part in region.items %}{% if part.kind == "field" and part.field.field == "field_image" %}
+<div class="story__photo">{{ part.field.html | safe }}</div>{# SAFE: the image look's output, drawn and escaped by the display plan #}
+{%- endif %}{% endfor %}{% endfor %}{% endif %}

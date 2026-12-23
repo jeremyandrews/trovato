@@ -3,7 +3,8 @@
 //! (docs/design/themes.md, "Cronaca: technical news"): this site's posts of
 //! the last seven days with published comments, at most five, most
 //! discussed first, in the sidebar whichever side it sits; none with the
-//! sidebar off. The stored count it ranks by is published comments only.
+//! sidebar off. The stored count it ranks by is published comments only, and
+//! a story in a list links to its thread only where its page shows it.
 //!
 //! Requires Postgres + Redis; runs in CI.
 
@@ -56,6 +57,15 @@ fn suffix() -> String {
 /// A routed site on Cronaca with `settings`, and an author on it; they and
 /// every row put on the site go when the test ends.
 async fn site(app: &'static TestApp, settings: serde_json::Value) -> (String, Uuid, Uuid) {
+    themed_site(app, "cronaca", settings).await
+}
+
+/// [`site`] on `theme`.
+async fn themed_site(
+    app: &'static TestApp,
+    theme: &str,
+    settings: serde_json::Value,
+) -> (String, Uuid, Uuid) {
     let label = format!("bg27ga-{}", suffix());
     app.create_test_user(&label, "test-password-123", &format!("{label}@example.com"))
         .await;
@@ -101,7 +111,7 @@ async fn site(app: &'static TestApp, settings: serde_json::Value) -> (String, Uu
         assert!(std::time::Instant::now() < deadline, "{host} never routed");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    choice::set_for_host(&app.db, app.state.theme(), &host, "cronaca", Some(settings))
+    choice::set_for_host(&app.db, app.state.theme(), &host, theme, Some(settings))
         .await
         .expect("theme set");
     registry::load_active(&app.db, app.state.theme()).await;
@@ -110,6 +120,18 @@ async fn site(app: &'static TestApp, settings: serde_json::Value) -> (String, Uu
 
 /// A promoted post on `tenant`'s site, `age` hours old.
 async fn post(app: &TestApp, tenant: Uuid, by: Uuid, title: &str, age: i64) -> Uuid {
+    post_of(app, tenant, by, ITEM_TYPE, title, age).await
+}
+
+/// [`post`] of `item_type`.
+async fn post_of(
+    app: &TestApp,
+    tenant: Uuid,
+    by: Uuid,
+    item_type: &str,
+    title: &str,
+    age: i64,
+) -> Uuid {
     let scope = Scope {
         tenant,
         network_host: false,
@@ -120,7 +142,7 @@ async fn post(app: &TestApp, tenant: Uuid, by: Uuid, title: &str, age: i64) -> U
             .items()
             .create(
                 CreateItem {
-                    item_type: ITEM_TYPE.to_string(),
+                    item_type: item_type.to_string(),
                     title: title.to_string(),
                     author_id: by,
                     status: Some(1),
@@ -173,7 +195,11 @@ async fn stored_count(app: &TestApp, item: Uuid) -> i32 {
 }
 
 async fn front(app: &TestApp, host: &str) -> String {
-    let request = Request::get("/")
+    get(app, host, "/").await
+}
+
+async fn get(app: &TestApp, host: &str, path: &str) -> String {
+    let request = Request::get(path)
         .header(header::HOST, host)
         .body(Body::empty())
         .unwrap();
@@ -260,6 +286,70 @@ fn the_aside_lists_this_sites_five_most_discussed_posts_of_the_week() {
                 assert!(aside.contains("Most discussed this week"));
                 assert!(aside.contains("9 comments"), "{aside}");
             }
+        }
+    });
+}
+
+/// Pietra ends a story in the list with a link to its thread. A story whose
+/// thread its page does not show, by its own setting or its type's, has no
+/// link, whatever comments it holds; one that opens what its type hides has.
+#[test]
+fn a_story_links_to_its_comments_only_where_its_page_shows_them() {
+    run_test(async {
+        let app = app();
+        common::hold_across_processes(&app.db, "theme_test:site_config_theme_keys").await;
+        app.ensure_plugin_enabled("trovato_comments").await;
+        let m = suffix();
+        let hidden_type = format!("bg27ha_hidden_{m}");
+        app.cleanup_content_type_on_exit(&hidden_type);
+        app.state
+            .content_types()
+            .replace(
+                &hidden_type,
+                "Hidden comments",
+                None,
+                json!({ "fields": [], "comment_mode": "hidden" }),
+            )
+            .await
+            .expect("create the type");
+        let (host, tenant, by) = themed_site(app, "pietra", json!({})).await;
+        // (item type, the item's own setting, its page shows the thread)
+        let cases = [
+            (ITEM_TYPE, None, true),
+            (ITEM_TYPE, Some("closed"), true),
+            (ITEM_TYPE, Some("hidden"), false),
+            (hidden_type.as_str(), None, false),
+            (hidden_type.as_str(), Some("open"), true),
+        ];
+        let mut posts = Vec::new();
+        for (n, (item_type, own, shown)) in cases.into_iter().enumerate() {
+            let id = post_of(app, tenant, by, item_type, &format!("Story {n} {m}"), 1).await;
+            comment(app, tenant, id, by, 1, 3).await;
+            sqlx::query("UPDATE item SET comment_mode = $1 WHERE id = $2")
+                .bind(own)
+                .bind(id)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.items().invalidate(id);
+            posts.push((id, item_type, own, shown));
+        }
+        // Tera writes the slashes of an address as `&#x2F;`.
+        let list = front(app, &host).await.replace("&#x2F;", "/");
+        for (id, item_type, own, shown) in posts {
+            let what = format!("{item_type}, own setting {own:?}");
+            assert!(list.contains(&format!("/item/{id}\"")), "listed: {what}");
+            assert_eq!(
+                list.contains(&format!("/item/{id}#comments\"")),
+                shown,
+                "the list's link: {what}"
+            );
+            let page = get(app, &host, &format!("/item/{id}")).await;
+            assert_eq!(
+                page.contains("id=\"comments\""),
+                shown,
+                "the thread it links to: {what}"
+            );
         }
     });
 }

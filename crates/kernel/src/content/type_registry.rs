@@ -16,6 +16,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::content::comment_settings::{CommentMode, CommentSettings};
 use crate::content::rules::{self, TypeRules};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::{CreateItemType, ItemType};
@@ -105,11 +106,13 @@ struct ContentTypeRegistryInner {
 
 /// A cached content type: its definition, and its rules across fields with
 /// its title constraints, read from the same row (field anchored rules
-/// lifted, [`crate::content::rules::TypeRules::from_settings`]).
+/// lifted, [`crate::content::rules::TypeRules::from_settings`]), and whether
+/// its items' comments are open, closed or hidden.
 #[derive(Clone)]
 struct CachedType {
     def: ContentTypeDefinition,
     rules: Arc<TypeRules>,
+    comments: CommentMode,
 }
 
 /// One edit of a field from the admin field form, applied in one write by
@@ -781,6 +784,16 @@ impl ContentTypeRegistry {
             .unwrap_or_default()
     }
 
+    /// Whether the comments of `type_name`'s items are open, closed or
+    /// hidden, from the cache alone and without counting a lookup: a listing
+    /// asks for each row it draws. Open for a type not cached, as for a type
+    /// that says nothing.
+    pub fn cached_comment_mode(&self, type_name: &str) -> CommentMode {
+        self.cached_type(type_name)
+            .map(|c| c.comments)
+            .unwrap_or_default()
+    }
+
     /// The fields of a type whose `operation` is limited, read from the loaded
     /// definition without counting a cache lookup: the field access decision
     /// asks on every read, and a page must not gain a lookup for it (B531).
@@ -878,7 +891,11 @@ impl ContentTypeRegistry {
             &def.fields,
             row.title_label.as_deref(),
         ));
-        let def = CachedType { def, rules };
+        let def = CachedType {
+            def,
+            rules,
+            comments: CommentSettings::of(Some(&row.settings)).mode,
+        };
         match owner {
             Some(site) => self
                 .inner
