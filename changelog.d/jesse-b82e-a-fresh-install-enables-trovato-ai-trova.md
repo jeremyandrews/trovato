@@ -5,9 +5,10 @@ first time a site discovers it, so an existing site keeps every plugin's status
 as it is. Each of the four is harmless with nothing configured: the AI plugin
 changes nothing without an AI provider, the captcha checks nothing without a
 Turnstile key (and still draws no widget), and the first cron run builds the
-Pagefind search index with no manual step. OAuth2 ships off until it is
-finished, and while it is off its `/oauth/*` routes answer 404. Name a plugin in
-`DISABLED_PLUGINS` before the first start to keep it off.
+Pagefind search index with no manual step. OAuth2 ships off, and while it is
+off its `/oauth/*` routes answer 404; turn it on with
+`trovato plugin enable trovato_oauth2` to let MCP clients connect by address.
+Name a plugin in `DISABLED_PLUGINS` before the first start to keep it off.
 
 `trovato_spam` could not classify a comment at all. It asked for the
 `moderation` AI operation, which the kernel refuses before it looks for a

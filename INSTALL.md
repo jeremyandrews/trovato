@@ -494,7 +494,7 @@ Off for a new site:
 | `trovato_groups` | Group pages, memberships and group types |
 | `trovato_mail_postmark` | Sends the site's mail through Postmark |
 | `trovato_message_twilio` | Sends the site's text messages through Twilio |
-| `trovato_oauth2` | OAuth2 authorization server (requires `JWT_SECRET`); off until it is finished, and its routes answer 404 while it is off |
+| `trovato_oauth2` | OAuth 2.1 authorization server that lets MCP clients connect with only the site's address (requires `JWT_SECRET`); its routes answer 404 while it is off |
 | `trovato_oidc_login` | Log in with an external identity provider |
 | `trovato_semantic` | Semantic search through item embeddings |
 | `trovato_series` | Series navigation with previous/next links |

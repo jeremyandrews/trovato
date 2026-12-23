@@ -46,7 +46,7 @@ and `trovato plugin disable <name>`.
 | `trovato_groups` | Group pages and memberships | [Groups](../groups.md) |
 | `trovato_mail_postmark` | Sends the site's mail through Postmark | [Postmark mail](mail-postmark.md) |
 | `trovato_message_twilio` | Sends the site's text messages through Twilio | [Twilio messages](message-twilio.md) |
-| `trovato_oauth2` | An OAuth2 authorization server, off until it is finished | [OAuth2](oauth2.md) |
+| `trovato_oauth2` | An OAuth 2.1 authorization server, so MCP clients can connect with only the site's address | [OAuth2](oauth2.md) |
 | `trovato_oidc_login` | Sign in with an external identity provider | [External login](../external-login.md) |
 | `trovato_semantic` | Semantic search through item embeddings | [Semantic search](semantic.md) |
 | `trovato_series` | Previous and next links through a series of blog posts | [Series](series.md) |
