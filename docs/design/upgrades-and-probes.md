@@ -102,16 +102,25 @@ trovato migrate --dry-run    # list what would be applied; change nothing
   limits how long a migration's DDL can sit in the lock queue on a busy table.
   Without it, an `ALTER TABLE` waiting behind a long read blocks every later
   read of that table, which takes the site down. The default is one second, so
-  that is the longest any query waits behind a migration. On timeout the
+  that is the longest any query queues behind a migration waiting for its
+  lock. It bounds the wait, not the hold: once a statement has its lock, the
+  table waits for the rest of its transaction (a plugin's pending files share
+  one), so the work done under an exclusive lock must be short, and a backfill
+  is a batched job rather than part of the migration. On timeout the
   statement's transaction rolls back and it is tried again in a fresh one, up
-  to `--lock-attempts` (20) tries, after a random wait (full jitter) below a
-  ceiling that starts at `--retry-backoff-ms` (100 ms), doubles each try and is
-  capped at 5 s. The retry covers kernel and plugin migrations, from
-  `trovato migrate` and from the migrations a server runs at start. A file
-  that is out of attempts fails the run, naming the table and the last query of
-  the oldest transaction holding one, if Postgres shows it; nothing of that
-  file is recorded, and the Job's `backoffLimit` is the last backstop. A
-  `-- no-transaction` kernel migration runs with the timeout cleared, and
+  to `--lock-attempts` (20) tries in all for each kernel file or plugin, after
+  a random wait (full jitter) below a ceiling that starts at
+  `--retry-backoff-ms` (100 ms), doubles each try and is capped at 5 s. The
+  retry covers kernel and plugin migrations, from `trovato migrate` and from
+  the migrations a server runs at start. A file that is out of attempts fails
+  the run, naming the table it waited for and the backend holding it, as
+  `pg_blocking_pids` showed them from a second connection during the wait (the
+  lock timeout error names neither). That connection looks four times per lock
+  timeout, at least once a second, and not at all when there is no timeout. The
+  holder's query is cut at its first literal value, which can be a secret, and
+  when the connection cannot be made the error is the timeout alone. Nothing of
+  that file is recorded, and the Job's `backoffLimit` is the last backstop.
+  A `-- no-transaction` kernel migration runs with the timeout cleared, and
   only that file: each pending kernel migration runs on its own.
 - **Which plugins.** The same set `serve` would run: plugins enabled in
   `plugin_status`, plus discovered plugins not yet in `plugin_status` that
