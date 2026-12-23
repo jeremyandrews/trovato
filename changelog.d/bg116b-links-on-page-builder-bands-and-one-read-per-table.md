@@ -1,0 +1,1 @@
+A link in a page builder text block, content feature or video transcript is readable on a section's dark and brand backgrounds: it takes the section's text colour and is underlined. `trovato config import --skip-unchanged` and `--site` read a plugin's table once however many of its rows the set has.

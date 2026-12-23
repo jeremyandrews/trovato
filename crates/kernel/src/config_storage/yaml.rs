@@ -1444,9 +1444,14 @@ async fn narrow_to_site(
             let mut admitted = Vec::new();
             for pe in kept {
                 let id = pe.entity.id();
+                let stored = if held.network.contains(&id) {
+                    storage.load(entity_type, &id).await?
+                } else {
+                    None
+                };
                 if held.other_site.contains(&id)
                     || (held.network.contains(&id)
-                        && !same_as_stored(storage, pool, entity_type, &pe).await?)
+                        && !same_as_stored(pool, stored.as_ref(), &pe).await?)
                 {
                     failures.push(refuse(
                         &pe,
@@ -1553,9 +1558,23 @@ async fn drop_unchanged(
     result: &mut ConfigOpResult,
 ) -> Result<()> {
     for (entity_type, entities) in parsed.iter_mut() {
+        // Loading one row of a plugin's table reads the whole table, so a set
+        // of many rows reads it once here instead of once for each.
+        let plugin_table = storage
+            .plugins()
+            .is_some_and(|p| p.owner(entity_type).is_some());
+        let mut table: Option<HashMap<String, ConfigEntity>> = None;
+        if plugin_table && !entities.is_empty() {
+            let rows = storage.list(entity_type, None).await?;
+            table = Some(rows.into_iter().map(|row| (row.id(), row)).collect());
+        }
         let mut kept = Vec::new();
         for pe in std::mem::take(entities) {
-            if same_as_stored(storage, pool, entity_type, &pe).await? {
+            let stored = match &mut table {
+                Some(rows) => rows.remove(&pe.entity.id()),
+                None => storage.load(entity_type, &pe.entity.id()).await?,
+            };
+            if same_as_stored(pool, stored.as_ref(), &pe).await? {
                 result.unchanged += 1;
             } else {
                 kept.push(pe);
@@ -1566,22 +1585,21 @@ async fn drop_unchanged(
     Ok(())
 }
 
-/// Whether `pe` is stored, as the current scope sees it, exactly as its file
-/// says. Compared as an export writes them, which leaves out what the store
-/// keeps for itself (a gather's timestamps).
+/// Whether `stored`, what the current scope sees under the id of `pe`, is
+/// exactly as its file says. Compared as an export writes them, which leaves
+/// out what the store keeps for itself (a gather's timestamps).
 async fn same_as_stored(
-    storage: &dyn ConfigStorage,
     pool: &PgPool,
-    entity_type: &str,
+    stored: Option<&ConfigEntity>,
     pe: &ParsedEntity,
 ) -> Result<bool> {
-    let Some(stored) = storage.load(entity_type, &pe.entity.id()).await? else {
+    let Some(stored) = stored else {
         return Ok(false);
     };
-    let written = entity_yaml(&stored);
+    let written = entity_yaml(stored);
     Ok(written.is_some()
         && written == entity_yaml(&pe.entity)
-        && same_bytes(&stored, &pe.entity)
+        && same_bytes(stored, &pe.entity)
         && same_parents(pool, pe).await?)
 }
 
@@ -3756,6 +3774,8 @@ mod tests {
     use std::ops::Deref;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use crate::config_storage::{ConfigFilter, PluginConfigSet};
+
     /// A remapped id is replaced wherever a string holds it, and one used as
     /// an object key is refused.
     #[test]
@@ -4820,5 +4840,101 @@ parents:
         });
         let names: Vec<String> = ordered.iter().map(|pe| pe.entity.id()).collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    /// A storage of one plugin table, counting each time it is read whole:
+    /// what a load of one row costs as much as a list does.
+    struct OneTable {
+        plugins: PluginConfigSet,
+        rows: Vec<PluginRow>,
+        reads: AtomicU64,
+    }
+
+    impl OneTable {
+        fn read(&self) -> Vec<ConfigEntity> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.rows
+                .iter()
+                .cloned()
+                .map(ConfigEntity::PluginRow)
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ConfigStorage for OneTable {
+        async fn load(&self, _: &str, id: &str) -> Result<Option<ConfigEntity>> {
+            Ok(self.read().into_iter().find(|row| row.id() == id))
+        }
+        async fn list(&self, _: &str, _: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
+            Ok(self.read())
+        }
+        async fn save(&self, _: &ConfigEntity) -> Result<()> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: &str, _: &str) -> Result<bool> {
+            unimplemented!()
+        }
+        fn plugins(&self) -> Option<&PluginConfigSet> {
+            Some(&self.plugins)
+        }
+    }
+
+    /// Leaving out the rows of a plugin's table that are stored already reads
+    /// the table once, however many rows the set has, and keeps the changed
+    /// and the new ones.
+    #[tokio::test]
+    async fn unchanged_plugin_rows_are_found_in_one_read_of_their_table() {
+        let row = |id: usize, target: &str| PluginRow {
+            table: "redirect".to_string(),
+            id: id.to_string(),
+            row: serde_json::Map::from_iter([
+                ("id".to_string(), json!(id.to_string())),
+                ("target".to_string(), json!(target)),
+            ]),
+        };
+        let info = crate::plugin::PluginInfo::parse_str(
+            "name = \"redirects\"\ndescription = \"t\"\nversion = \"0.1.0\"\n\
+             [config]\ntables = [\"redirect\"]\n",
+            Path::new("t.toml"),
+        )
+        .expect("the manifest parses");
+        let storage = OneTable {
+            plugins: PluginConfigSet::from_discovered(HashMap::from([(
+                info.name.clone(),
+                (info, std::path::PathBuf::from("/nowhere")),
+            )])),
+            rows: (0..50).map(|id| row(id, "/stored")).collect(),
+            reads: AtomicU64::new(0),
+        };
+        let set = (0..49)
+            .map(|id| row(id, "/stored"))
+            .chain([row(49, "/changed"), row(50, "/new")])
+            .map(|row| ParsedEntity {
+                filename: format!("redirect.{}.yml", row.id),
+                entity: ConfigEntity::PluginRow(row),
+                tag_parents: Vec::new(),
+                role_permissions: None,
+            })
+            .collect();
+        let mut parsed = BTreeMap::from([("redirect".to_string(), set)]);
+        let mut result = ConfigOpResult::default();
+        // Never connected to: only a tag's parents are read through it.
+        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").expect("lazy pool");
+
+        drop_unchanged(&storage, &pool, &mut parsed, &mut result)
+            .await
+            .expect("compare the set");
+
+        let kept: Vec<String> = parsed["redirect"].iter().map(|pe| pe.entity.id()).collect();
+        assert_eq!(
+            (result.unchanged, kept),
+            (49, vec!["49".into(), "50".into()])
+        );
+        assert_eq!(
+            storage.reads.load(Ordering::SeqCst),
+            1,
+            "one read of the table"
+        );
     }
 }

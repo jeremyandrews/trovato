@@ -185,6 +185,18 @@ details[open] > .pb-accordion__title::before { transform: rotate(45deg); }
 .pb-bg--light:is(.pb-hero, .pb-cta, .pb-section) :is(h2, h3, h4, h5, h6, p, li),
 .pb-bg--dark:is(.pb-hero, .pb-cta, .pb-section) :is(h2, h3, h4, h5, h6, p, li),
 .pb-bg--brand:is(.pb-hero, .pb-cta, .pb-section) :is(h2, h3, h4, h5, h6, p, li) { color: inherit; }
+/* So does a link standing on a dark or brand band, where the accent is too
+   close to the band, or the band itself. A box with a pale background of its
+   own inside the band keeps the accent. Underlined, its colour being the
+   text's. */
+.pb-bg--dark, .pb-bg--brand { --pb-band-link: currentColor; }
+.pb-bg--light, .pb-summary { --pb-band-link: initial; }
+/* A theme mutes a caption; the transcript link is all this one holds. */
+:is(.pb-bg--dark, .pb-bg--brand) .pb-youtube__transcript { color: inherit; }
+:is(.pb-bg--dark, .pb-bg--brand) :is(.pb-text-block a, .pb-feature__link, .pb-youtube__transcript a) {
+  color: var(--pb-band-link, var(--pb-accent, #2563eb));
+  text-decoration: underline;
+}
 
 /* ==========================================================================
    A component that could not be drawn, as an editor sees it
