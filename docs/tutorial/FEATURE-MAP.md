@@ -332,7 +332,7 @@ it.
 | `ai-api` host interface and `ai_background` capability | developer | `crates/kernel/src/host/ai.rs` | yes: ritrovo_translate.info.toml (ai_background) | not taught: plugin authors' reference, in plugin-development.md |
 | `use ai` and `use ai assistant` permissions | admin | `crates/kernel/src/models/role.rs` | maybe: role.*.yml | P9.4; P10 |
 | trovato_ai field rules, form assist, content intelligence | admin | `plugins/trovato_ai/trovato_ai.info.toml` | yes: demo/config/variable.plugin.trovato_ai.field_rules.yml | P9.4 |
-| AI spam moderation of comments | admin | `plugins/trovato_spam/trovato_spam.info.toml` | no | not taught: trovato_spam stays off in Ritrovo |
+| AI spam moderation of comments | admin | `plugins/trovato_spam/trovato_spam.info.toml` | no | not taught: on for a new site from 0.107 and inert with no AI provider; Ritrovo can turn it off with `trovato plugin disable trovato_spam` |
 | AI provider Test button (URL-encoded post, the provider's answer shown) | admin | `static/js/ai-admin.js` | no | P9.2 |
 
 ## Plugins and SDK
@@ -495,12 +495,12 @@ it.
 
 | Feature | Kind | Code | Ritrovo uses it | Taught |
 | :- | :- | :- | :- | :- |
-| trovato_ai: AI field rules, form assist, content intelligence (default off) | admin | `plugins/trovato_ai/trovato_ai.info.toml` | yes: enabled in demo-bootstrap.sh:90 | P9.4 |
+| trovato_ai: AI field rules, form assist, content intelligence (on for a new site from 0.107) | admin | `plugins/trovato_ai/trovato_ai.info.toml` | yes: enabled in demo-bootstrap.sh:90 | P9.4 |
 | trovato_audit_log: audit logging for content, auth and permissions (its menu path is now served by the kernel) | admin | `plugins/trovato_audit_log/trovato_audit_log.info.toml` | no | P4.6 |
 | trovato_block_editor: Editor.js for Blocks fields (default off) | user | `plugins/trovato_block_editor/trovato_block_editor.info.toml` | no (Blocks fields used, plugin not enabled) | P5.3 |
 | trovato_blog: blog type with tags, listing, author and tag feeds | user | `plugins/trovato_blog/trovato_blog.info.toml` | no | not taught here: building-your-first-site.md owns the blog |
 | trovato_book: ordered page trees with prev, next and up (default off) | admin/user | `plugins/trovato_book/trovato_book.info.toml` | no | not taught: Ritrovo has no books |
-| trovato_captcha: Cloudflare Turnstile (default off) | admin | `plugins/trovato_captcha/trovato_captcha.info.toml` | no | P5.4 |
+| trovato_captcha: Cloudflare Turnstile (on for a new site from 0.107; inert until a Turnstile key is set; Ritrovo can turn it off with `trovato plugin disable trovato_captcha`) | admin | `plugins/trovato_captcha/trovato_captcha.info.toml` | no | P5.4 |
 | trovato_categories: vocabulary and term management | admin | `plugins/trovato_categories/trovato_categories.info.toml` | yes (kernel categories) | P2.6 |
 | trovato_comments: threaded comments with moderation | user/admin | `plugins/trovato_comments/trovato_comments.info.toml` | yes: demo-bootstrap.sh:234 (its seeded permissions) | P6.6 |
 | trovato_config_translation: config entity translation overlay | admin | `plugins/trovato_config_translation/trovato_config_translation.info.toml` | no | not taught: Ritrovo translates no config entities |
@@ -511,16 +511,16 @@ it.
 | trovato_image_styles: image derivatives with effects | admin | `plugins/trovato_image_styles/trovato_image_styles.info.toml` | no | P3.6 |
 | trovato_locale: interface strings with .po import | admin | `plugins/trovato_locale/trovato_locale.info.toml` | yes: demo/config/locale/it.po | P7.6 |
 | trovato_media: media entity over file_managed | admin | `plugins/trovato_media/trovato_media.info.toml` | no | not taught: Ritrovo uses file fields, not media entities |
-| trovato_oauth2: OAuth2 server with JWT (missing migration fixed in 0.105) | developer | `plugins/trovato_oauth2/trovato_oauth2.info.toml` | no | not taught: Ritrovo issues no OAuth2 tokens; P8.1 sets its `JWT_SECRET` |
+| trovato_oauth2: OAuth2 server with JWT (missing migration fixed in 0.105; off for a new site from 0.107) | developer | `plugins/trovato_oauth2/trovato_oauth2.info.toml` | no | not taught: Ritrovo issues no OAuth2 tokens; P8.1 sets its `JWT_SECRET` |
 | trovato_page_builder: Puck page composition (default on) | user | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
 | trovato_record_ref: reference lightweight-record type (default off) | developer | `plugins/trovato_record_ref/trovato_record_ref.info.toml` | no | not taught: reference plugin for record types |
 | trovato_recovery_ref: reference tap_account_recovery (default off) | developer | `plugins/trovato_recovery_ref/trovato_recovery_ref.info.toml` | no | not taught: reference plugin for account recovery |
 | trovato_redirects: redirects with alias-change tracking | admin | `plugins/trovato_redirects/trovato_redirects.info.toml` | no | P8.6 |
 | trovato_scheduled_publishing: future publish and unpublish | admin | `plugins/trovato_scheduled_publishing/trovato_scheduled_publishing.info.toml` | no | P4.5 |
-| trovato_search: Pagefind client search (default off) | user | `plugins/trovato_search/trovato_search.info.toml` | yes: enabled in demo-bootstrap.sh:90 | P2.5; P9.1 |
+| trovato_search: Pagefind client search (on for a new site from 0.107) | user | `plugins/trovato_search/trovato_search.info.toml` | yes: enabled in demo-bootstrap.sh:90 | P2.5; P9.1 |
 | trovato_seo: meta tags, Open Graph, sitemap, JSON-LD | user | `plugins/trovato_seo/trovato_seo.info.toml` | no | P8.1 |
 | trovato_series: blog series prev and next (default off) | user | `plugins/trovato_series/trovato_series.info.toml` | no | not taught: Ritrovo has no blog series |
-| trovato_spam: AI comment moderation (default off) | admin | `plugins/trovato_spam/trovato_spam.info.toml` | no | not taught: trovato_spam stays off in Ritrovo |
+| trovato_spam: AI comment moderation (on for a new site from 0.107; with no AI provider it leaves comments as they are) | admin | `plugins/trovato_spam/trovato_spam.info.toml` | no | not taught: Ritrovo does not use it, and can turn it off with `trovato plugin disable trovato_spam` |
 | trovato_webhooks: webhooks with HMAC-SHA256 signatures | developer | `plugins/trovato_webhooks/trovato_webhooks.info.toml` | no | not taught: Ritrovo sends no webhooks |
 | goose: load testing types (test runs, scenarios, sites); not taught, load-test plugin | internal | `plugins/goose/goose.info.toml` | no | not taught: load-testing plugin |
 

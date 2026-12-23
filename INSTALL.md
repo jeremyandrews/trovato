@@ -422,24 +422,22 @@ the `plugins/` directory and do not need to be built separately.
 ## 4. Plugin Selection
 
 Trovato discovers plugins automatically from the `plugins/` directory at
-startup. Every plugin found on disk is auto-installed and enabled on first
-run.
+startup. The first time it finds a plugin, it installs it, and enables it when
+the plugin's manifest (`plugins/<name>/<name>.info.toml`) says
+`default_enabled = true` (a manifest without the line counts as `true`) and
+the plugin is not named in `DISABLED_PLUGINS`. Every other plugin is installed
+disabled. Later starts never change a plugin's status, so a new default in a
+release reaches new installs only.
 
-**To exclude a plugin**, move its directory out of `plugins/` before the
-first run:
-
-```bash
-mkdir -p plugins-disabled
-mv plugins/some_plugin plugins-disabled/
-```
-
-**To re-enable a disabled plugin**, move it back and restart:
+**To keep a plugin off on first run**, name it in `DISABLED_PLUGINS`, comma
+separated, before the first start:
 
 ```bash
-mv plugins-disabled/some_plugin plugins/
+DISABLED_PLUGINS=trovato_captcha,trovato_spam
 ```
 
-You can also manage plugins after installation via the CLI:
+Once a site is installed, `DISABLED_PLUGINS` changes nothing; manage plugins
+at **Plugins** (`/admin/plugins`) or with the CLI:
 
 ```bash
 # List all plugins and their status
@@ -452,7 +450,62 @@ cargo run --release -- plugin disable some_plugin
 cargo run --release -- plugin enable some_plugin
 ```
 
+What each plugin does, and what it does before anything is configured, is in
+[docs/plugins/](docs/plugins/README.md).
+
 ### Included Plugins
+
+On for a new site:
+
+| Plugin | Description |
+|--------|-------------|
+| `trovato_ai` | AI assist on edit forms and AI field rules; does nothing until an AI provider is configured |
+| `trovato_audit_log` | Administrative audit trail |
+| `trovato_blog` | Blog content type with tags |
+| `trovato_captcha` | Cloudflare Turnstile token check on form submissions; inert until a secret key is set, and no widget is drawn yet |
+| `trovato_categories` | Hierarchical categories and tags |
+| `trovato_comments` | Threaded comments on content |
+| `trovato_config_translation` | Translatable configuration |
+| `trovato_content_locking` | Pessimistic content editing locks |
+| `trovato_content_translation` | Translatable content fields |
+| `trovato_image_styles` | Server-side image derivative generation |
+| `trovato_locale` | Interface translation |
+| `trovato_media` | Media library and file management |
+| `trovato_page_builder` | Visual page composition |
+| `trovato_redirects` | URL redirect management |
+| `trovato_scheduled_publishing` | Publish/unpublish content on a schedule |
+| `trovato_search` | Pagefind browser search index, built at the first cron run |
+| `trovato_seo` | Structured data (JSON-LD) on item pages |
+| `trovato_spam` | AI comment moderation; with no AI provider, comments keep their normal status |
+| `trovato_webhooks` | Outgoing webhook notifications |
+
+Off for a new site:
+
+| Plugin | Description |
+|--------|-------------|
+| `goose` | Load testing: content types for test runs and their results |
+| `trovato_block_editor` | Editor.js block editing for block fields |
+| `trovato_book` | Ordered page trees with previous/next/up navigation |
+| `trovato_cdn_purge_cloudflare` | Edge cache purge through Cloudflare's API |
+| `trovato_cdn_purge_http` | Edge cache purge through a plain HTTP request |
+| `trovato_contact` | A contact form for visitors |
+| `trovato_doc_ingest` | Converts uploaded documents into a Markdown field ([guide](docs/doc-ingest.md)) |
+| `trovato_geo_nominatim` | Geocoding through OpenStreetMap's Nominatim |
+| `trovato_groups` | Group pages, memberships and group types |
+| `trovato_mail_postmark` | Sends the site's mail through Postmark |
+| `trovato_message_twilio` | Sends the site's text messages through Twilio |
+| `trovato_oauth2` | OAuth2 authorization server (requires `JWT_SECRET`); off until it is finished, and its routes answer 404 while it is off |
+| `trovato_oidc_login` | Log in with an external identity provider |
+| `trovato_semantic` | Semantic search through item embeddings |
+| `trovato_series` | Series navigation with previous/next links |
+
+The `test_*` plugins and the reference plugins (`trovato_field_access_ref`,
+`trovato_field_kind_ref`, `trovato_record_ref`, `trovato_recovery_ref`) are off
+too; they exist for the test suite and for plugin authors.
+
+Argus, the news-intelligence plugin (RSS and Atom ingest, relevance scoring,
+story clustering), is not in this tree: it builds and installs from its own
+repository, `jeremyandrews/argus`, as an overlay on a released kernel.
 
 ## Update checks
 
@@ -483,37 +536,6 @@ is a fingerprinting detail with no upside for them.
 On by default, which is a deliberate choice rather than an oversight: a site with no
 way to learn that a security fix exists is a site that does not get it. The data flow is small
 enough to write down in full, which is what the paragraph above is.
-
-| Plugin | Description |
-|--------|-------------|
-| `trovato_blog` | Blog content type with tags |
-| `trovato_categories` | Hierarchical taxonomy with tags |
-| `trovato_comments` | Threaded comments on content |
-| `trovato_media` | Media library and file management |
-| `trovato_redirects` | URL redirect management |
-| `trovato_audit_log` | Administrative audit trail |
-| `trovato_scheduled_publishing` | Publish/unpublish content on a schedule |
-| `trovato_content_locking` | Pessimistic content editing locks |
-| `trovato_webhooks` | Outgoing webhook notifications |
-| `trovato_doc_ingest` | Converts uploaded documents into a Markdown field ([guide](docs/doc-ingest.md)) |
-| `trovato_image_styles` | Server-side image derivative generation |
-| `trovato_oauth2` | OAuth2 authorization server (requires `JWT_SECRET`) |
-| `trovato_locale` | Interface translation |
-| `trovato_content_translation` | Translatable content fields |
-| `trovato_config_translation` | Translatable configuration |
-| `trovato_book` | Ordered page trees with previous/next/up navigation |
-
-### Specialized Plugins (separate install)
-
-The `plugins-disabled/` directory may contain plugins that require
-additional infrastructure (e.g., external APIs or dedicated databases).
-These are not loaded by default:
-
-- `goose` &mdash; Load testing integration
-
-Argus, the news-intelligence plugin (RSS and Atom ingest, relevance scoring,
-story clustering), is not in this tree: it builds and installs from its own
-repository, `jeremyandrews/argus`, as an overlay on a released kernel.
 
 ## 5. Start the Server
 

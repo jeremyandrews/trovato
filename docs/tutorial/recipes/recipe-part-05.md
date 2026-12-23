@@ -162,9 +162,15 @@ saving "Appdevcon" anyway: The call for papers closes on 2027-12-31, after the c
 
 ### 4.4 CAPTCHA
 
-`[UI]` No action. Leave `trovato_captcha` off for this site.
+`[UI]` No action. `trovato_captcha` is on for a new site from kernel 0.107 and
+does nothing until a Turnstile key is set; this site sets none. To turn it off:
 
-**Verify:** Nothing to check; the part says not to turn it on.
+```bash
+docker exec ritrovo-kernel ./trovato plugin disable trovato_captcha
+```
+
+**Verify:** The submission form shows no CAPTCHA, whether the plugin is on or
+off.
 
 ---
 
