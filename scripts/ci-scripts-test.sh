@@ -6,7 +6,8 @@
 # shard, drift and suite budgets), and the plugin build parity guard
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
-# scripts/ci-check-pinned-images.sh), and the compose host port check
+# scripts/ci-check-pinned-images.sh), the image build's dependency recipe check
+# (scripts/ci-check-docker-recipe.sh), and the compose host port check
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
@@ -875,6 +876,17 @@ expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
 expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+
+# ── ci-check-docker-recipe.sh (B219b) ────────────────────────────────────────
+
+# The repository's Dockerfile, and the planner stage it had before, whose
+# recipe listed the test targets: a new test file rebuilt every dependency.
+recipe_with() { printf 'FROM chef AS planner\nCOPY . .\nRUN %s\n\nFROM chef AS cook\n' "$1" > "$WORK/Dockerfile"; "$ROOT/scripts/ci-check-docker-recipe.sh" "$WORK/Dockerfile"; }
+expect "recipe: a new test file leaves the Dockerfile's dependency layer cached" 0 "$ROOT/scripts/ci-check-docker-recipe.sh"
+expect "recipe: a planner that keeps the test targets fails" 1 recipe_with 'cargo chef prepare --recipe-path recipe.json'
+if grep -q 'adding crates/kernel/tests/zz_recipe_check_test.rs changes the recipe' "$WORK/out"; then pass "recipe: and the test file is named"; else fail "recipe: and the test file is named"; sed 's/^/     /' "$WORK/out"; fi
+expect "recipe: a recipe that never changes fails" 1 recipe_with 'true cargo chef prepare; echo x > recipe.json'
+expect "recipe: a Dockerfile with no planner stage fails" 1 "$ROOT/scripts/ci-check-docker-recipe.sh" /dev/null
 
 # ── deploy/aws/scripts/rotate-smtp-key.sh (BG16b) ───────────────────────────
 # Run against stand-ins for aws and kubectl that keep the SMTP user's keys
