@@ -121,6 +121,7 @@ pub struct SiteRule {
     sql: String,
     content: String,
     reads_author: bool,
+    content_reads_author: bool,
 }
 
 impl SiteRule {
@@ -141,6 +142,14 @@ impl SiteRule {
     /// must bind the viewer's id there.
     pub fn reads_author(&self) -> bool {
         self.reads_author
+    }
+
+    /// Whether [`Self::content_sql`] reads the author placeholder: the
+    /// content rule admits some of the viewer's own unpublished items. Search,
+    /// whose rows are content alone, reads this, not [`Self::reads_author`],
+    /// which the media part sets for every signed in viewer.
+    pub fn content_reads_author(&self) -> bool {
+        self.content_reads_author
     }
 
     /// Whether the content part is "published" and nothing else: what a
@@ -206,6 +215,7 @@ pub fn site_rule_sql(
         sql,
         content,
         reads_author: content_reads_author || media_reads_author,
+        content_reads_author,
     }
 }
 

@@ -354,10 +354,11 @@ impl SearchVisibility {
         {
             // A governed row is decided by the group rule alone and an
             // ungoverned one by the site rule alone, as the item check
-            // decides them.
+            // decides them. Its content part: no searched row is media (the
+            // media kind is not searchable).
             let rule = match &self.group {
-                Some(group) => group.deciding_governed_rows(rule.as_sql()),
-                None => format!("({})", rule.as_sql()),
+                Some(group) => group.deciding_governed_rows(rule.content_sql()),
+                None => format!("({})", rule.content_sql()),
             };
             return format!(
                 "search_vector @@ to_tsquery('english', $1) \
@@ -391,7 +392,9 @@ impl SearchVisibility {
     /// [`Self::predicate`] decides them. For a listing of something items
     /// vouch for (the media library, B437) rather than of the items
     /// themselves. The site rule's author placeholder is whatever the
-    /// caller asked [`crate::content::ItemService`] to build it with.
+    /// caller asked [`crate::content::ItemService`] to build it with. The
+    /// content part of the site rule: the items that vouch are content (a
+    /// file served through its media item is later work).
     pub(crate) fn item_rule_sql(&self) -> String {
         if self.admin_bypass {
             return "TRUE".to_string();
@@ -399,7 +402,7 @@ impl SearchVisibility {
         let site = self
             .site_rule
             .as_ref()
-            .map_or(crate::access::sql::PUBLISHED_ONLY, |r| r.as_sql());
+            .map_or(crate::access::sql::PUBLISHED_ONLY, |r| r.content_sql());
         match &self.group {
             Some(group) => group.deciding_governed_rows(site),
             None => format!("({site})"),

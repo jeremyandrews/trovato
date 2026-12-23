@@ -3776,7 +3776,9 @@ impl ItemService {
 
         let facts = crate::access::ViewerFacts::of(viewer);
         let site_rule = crate::access::sql::site_rule_sql(&facts, "view", &internal, author_param);
-        let own_unpublished_author = site_rule.reads_author().then_some(viewer.id);
+        // Search's rows are content alone (the media kind is not searchable),
+        // so only the content rule's own author read counts here.
+        let own_unpublished_author = site_rule.content_reads_author().then_some(viewer.id);
 
         // Group rules (B298b) inside both statements, so a grouped item the
         // viewer may not see is neither shown nor counted, and one a group
