@@ -133,6 +133,13 @@ and could corrupt the GC heap). Trovato compiles plugins with Cranelift, never
 Winch, so the second was not reachable here. The minimum Rust version stays
 1.97.0, so a site that builds from source needs no new toolchain.
 
+## The HTML sanitizer is ammonia 4.2.7 (RUSTSEC-2026-0716)
+
+**Who this affects:** a site with a text format of its own whose allowed tags
+include both `math` and `set`, with `href` allowed on `set`: such a format let a
+`javascript:` link through, and upgrading stops it. No format Trovato ships
+allows either tag, and nobody has to do anything beyond the upgrade.
+
 ## Tag pages page by cursor; run `trovato aggregates rebuild` once
 
 **Who this affects:** every site with tag pages (a gather that lists the
