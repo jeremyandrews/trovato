@@ -2,7 +2,7 @@ name = "trovato_spam"
 description = "AI comment moderation: classify a new comment and publish, hold, or mark it as spam"
 version = "0.107.0"
 api_version = "0.107"
-default_enabled = false
+default_enabled = true
 dependencies = ["trovato_comments"]
 
 [taps]
