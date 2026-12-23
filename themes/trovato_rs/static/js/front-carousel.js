@@ -16,8 +16,8 @@
     : { prev: "Previous image", next: "Next image", go: (n) => `Go to image ${n}`, of: "of", controls: "Move through the images" };
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-  for (const root of document.querySelectorAll("[data-carousel]")) {
-    const track = root.querySelector("[data-carousel-track]");
+  for (const root of document.querySelectorAll(".carousel")) {
+    const track = root.querySelector(".carousel__track");
     if (!track) continue;
     const slides = [...track.children].filter((el) => el.tagName === "FIGURE");
     if (slides.length < 2) continue;

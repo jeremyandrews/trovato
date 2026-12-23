@@ -27,6 +27,8 @@
 {% endif %}
 {% endblock %}
 
+{% block head %}<link rel="preload" as="font" type="font/woff2" crossorigin href="/static/themes/trovato_rs/fonts/public-sans/semibold.woff2">{% endblock %}
+
 {% block header %}
 {% set it = active_language | default(value="en") == "it" %}
 {% set prefix = language_prefix | default(value="") %}
@@ -94,7 +96,8 @@
     {% include "elements/region.html" %}
 </div>
 {% endif %}
-{% if "theme-sticky-bar" in theme_body_classes() %}
+{% set classes = theme_body_classes() %}
+{% if "theme-sticky-bar" in classes %}
 <div class="sticky-bar" id="sticky-bar" data-sticky-bar hidden>
     <div class="sticky-bar__inner container">
         <button type="button" class="sticky-bar__button sticky-bar__menu" aria-expanded="false" aria-controls="sticky-bar-menu">Menu</button>

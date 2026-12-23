@@ -43,6 +43,10 @@
         </svg>
     </div>
 </div>
+{#- The text format keeps the classes and drops the `<section>` elements round
+    the cards and round the gallery, so this one grid places both. -#}
+<div class="front-proof">
 {% if item.fields.proof.value is defined %}{{ item.fields.proof.value | text_format(format=item.fields.proof.format) }}{% endif %}
+</div>
 {#- Buttons, dots and a counter for the gallery; without it the strip scrolls. -#}
 <script src="{{ theme_asset(path='js/front-carousel.js') }}" defer></script>

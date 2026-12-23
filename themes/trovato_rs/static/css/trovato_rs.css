@@ -5,6 +5,17 @@
    here once for light and once for dark, and `light-dark()` follows the
    scheme the reader sees, their own choice included. */
 
+/* The kernel's Public Sans has no bold, and a browser's own reads lighter than
+   the text round it. This is the same release's SemiBold (fonts/public-sans/
+   SOURCE.md); page.html preloads it, so it is there for the first paint. */
+@font-face {
+    font-family: "Public Sans";
+    font-style: normal;
+    font-weight: 600 900;
+    font-display: optional;
+    src: url(../fonts/public-sans/semibold.woff2) format("woff2");
+}
+
 :root {
     --tr-clay: light-dark(#B14B2E, #E08963);
     --tr-on-clay: light-dark(#FFFFFF, #221B16);
@@ -233,8 +244,9 @@ button.form-submit,
     order: 2;
 }
 
-.tr-search input,
-.docs-index__filter input {
+.header .tr-search input,
+.search-form .form-text,
+.main .docs-index__filter input {
     flex: 1 1 auto;
     inline-size: 100%;
     min-inline-size: 0;
@@ -366,11 +378,21 @@ button.form-submit,
     font-size: 1.75rem;
 }
 
-.front-features {
+/* The cards, then the gallery's heading and strip across every column. */
+.front-proof {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 14.5rem), 1fr));
     gap: 1rem;
     margin-block: 3rem;
+}
+
+.front-proof > :not(.feature-card) {
+    grid-column: 1 / -1;
+    min-inline-size: 0;
+}
+
+.front-proof > h2:not(.feature-card__title) {
+    margin-block: 2.5rem 0;
 }
 
 .feature-card {
@@ -428,12 +450,10 @@ button.form-submit,
 /* ═══ The gallery: a strip that scrolls sideways in its own box, one slide to
    a view. The script adds the buttons, the dots and the counter, and only
    then is the scrollbar hidden. ═══ */
-.front-gallery,
 .front-listing {
     margin-block: 3.5rem;
 }
 
-.front-gallery > h2,
 .front-listing > h2 {
     margin-block: 0 1rem;
 }
@@ -682,16 +702,42 @@ button.form-submit,
     flex-wrap: wrap;
     gap: 0.25rem 0.75em;
     clear: both;
-    max-inline-size: var(--measure);
     margin-block: 2.5rem 0;
     padding-block-start: 1rem;
-    font-size: var(--ma-small);
     border-block-start: var(--ma-hairline);
 }
 
-.item__content img {
-    max-inline-size: 100%;
+.item__footer > * {
+    font-size: var(--ma-small);
+}
+
+.item__footer,
+.item__content > .field,
+.comments,
+.contact-form,
+.search-page {
+    max-inline-size: var(--measure);
+}
+
+.item--page .item__content > .field,
+.item--docs .item__content {
+    max-inline-size: none;
+}
+
+.item .item__content img,
+.item .item__content > .field > img {
+    max-inline-size: min(100%, var(--measure));
     block-size: auto;
+}
+
+.item__content > .field > img {
+    display: block;
+    margin-block-end: 0.5rem;
+}
+
+.item__content .table-scroll {
+    max-inline-size: 100%;
+    overflow-x: auto;
 }
 
 .item__content figure img {
@@ -711,6 +757,22 @@ button.form-submit,
     object-fit: cover;
     object-position: top;
     border: var(--ma-hairline);
+}
+
+.item--page > .item__title {
+    margin-block-end: 1.25rem;
+}
+
+/* Under an item: a line, not two boxes. */
+.main :is(.comments__empty, .comments__login-prompt) {
+    margin: 0 0 0.5rem;
+    padding: 0;
+    font-style: normal;
+    text-align: start;
+    color: var(--text-muted);
+    background: none;
+    border: 0;
+    box-shadow: none;
 }
 
 .page-banner {
@@ -985,6 +1047,109 @@ button.form-submit,
     .docs-index__step:nth-child(5)::before {
         display: none;
     }
+}
+
+/* ═══ Search ═══ */
+.main :is(.form-text, .form-textarea, .search-filter-sort select) {
+    padding: 0.4375rem 0.75rem;
+    font: inherit;
+    line-height: 1.5;
+    color: var(--text);
+    background-color: var(--page);
+    border: 0.0625rem solid var(--tr-control);
+    border-radius: var(--radius);
+}
+
+.search-form.form > .form-item {
+    display: flex;
+}
+
+.search-filter-sort {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+}
+
+.search-page h1 {
+    margin-block: 0 1rem;
+}
+
+.search-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.25rem;
+    align-items: center;
+    margin-block: 1rem;
+    font-size: var(--ma-small);
+}
+
+.search-filter-types {
+    display: flex;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.25rem;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.search-filter-types legend {
+    float: inline-start;
+    padding: 0;
+    font-weight: 600;
+}
+
+.search-filter-type {
+    display: flex;
+    gap: 0.375rem;
+    align-items: center;
+    min-block-size: 1.5rem;
+}
+
+.search-summary {
+    margin-block: 1.5rem 0.75rem;
+    color: var(--text-muted);
+}
+
+.search-results {
+    display: grid;
+    gap: 0.75rem;
+}
+
+.search-results .lens {
+    padding: 1rem 1.25rem;
+    border: var(--ma-hairline);
+    border-radius: var(--radius-lg);
+}
+
+.search-results .lens__title a {
+    color: var(--accent);
+    text-decoration-line: none;
+}
+
+.search-results .lens__title a:hover {
+    text-decoration-line: underline;
+}
+
+.search-page mark {
+    padding-inline: 0.125rem;
+    color: var(--text);
+    background: var(--tr-peach);
+    border-radius: 0.1875rem;
+}
+
+.search-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+    align-items: baseline;
+    margin-block-start: 1.5rem;
+}
+
+.search-explainer {
+    margin-block-start: 3.5rem;
+    padding-block-start: 0.5rem;
+    border-block-start: var(--ma-hairline);
 }
 
 /* ═══ Footer ═══ */

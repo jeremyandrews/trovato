@@ -1,0 +1,136 @@
+{#- The search page: the stock one with its words in the page's language, a
+    label for each kind of content, and what happens when you search. -#}
+{% extends "page.html" %}
+
+{% block title %}{% if active_language | default(value="en") == "it" %}Cerca{% else %}Search{% endif %}{% if query %}: {{ query }}{% endif %}{% endblock %}
+
+{% block head %}
+{{ super() }}
+<meta name="robots" content="noindex">
+{% if engine == "pagefind" %}
+<noscript><meta http-equiv="refresh" content="0; url={{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}&amp;engine=server"></noscript>
+{% endif %}
+{% endblock %}
+
+{% block page_body %}
+<div class="search-page">
+    {% set it = active_language | default(value="en") == "it" %}
+    <h1>{% if it %}Cerca{% else %}Search{% endif %}</h1>
+
+    {# One engine per request (B284). In Pagefind mode the page is the Scolta
+       container and the server ran no search; with JavaScript off a noscript
+       refresh (head) or this link sends the visitor to the server's results.
+       In server mode the results below are the page and Pagefind is not
+       loaded. The results are written once: there is no copy in a noscript. #}
+    {% if engine == "pagefind" %}
+    <div id="scolta-search"></div>
+    <noscript><p><a href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}&amp;engine=server">{% if it %}Mostra i risultati senza JavaScript{% else %}Show results without JavaScript{% endif %}</a></p></noscript>
+    {% endif %}
+
+    {% if engine != "pagefind" %}
+    <div id="search-fallback" class="search-fallback"{% if query_too_long %} data-query-too-long{% endif %}>
+        <form class="search-form form" action="{{ language_prefix | default(value="") }}/search" method="get" role="search" aria-label="{% if it %}Cerca nel sito{% else %}Search this site{% endif %}">
+            <div class="form-item"><input type="search" class="form-text" id="q" name="q" value="{{ query }}" aria-label="{% if it %}Parole da cercare{% else %}Words to search for{% endif %}"></div>
+            <div class="form-actions"><button type="submit" class="form-submit button button--primary">{% if it %}Cerca{% else %}Search{% endif %}</button></div>
+        </form>
+
+        {% if query_too_long %}
+            <p class="search-too-short messages error" role="alert">{% if it %}La ricerca è troppo lunga: il massimo è {{ max_query_length }} byte.{% else %}Your search is too long. Searches can be at most {{ max_query_length }} bytes.{% endif %}</p>
+        {% endif %}
+
+        {% if query %}
+        {# B257: the filter and the sort, a plain GET form back to /search. The
+           query rides along as a hidden field, so with JavaScript off a visitor
+           narrows a search without retyping it. #}
+        <form class="search-filters" method="get" action="{{ language_prefix | default(value="") }}/search">
+            <input type="hidden" name="q" value="{{ query }}">
+            {% if limit_param %}<input type="hidden" name="limit" value="{{ limit_param }}">{% endif %}
+            {% if type_options | length > 0 %}
+            <fieldset class="search-filter-types">
+                <legend>{% if it %}Mostra solo{% else %}Show only{% endif %}</legend>
+                {% for option in type_options %}
+                <div class="search-filter-type">
+                    <input type="checkbox" id="search-type-{{ option.name }}" name="type" value="{{ option.name }}"{% if option.checked %} checked{% endif %}>
+                    <label for="search-type-{{ option.name }}">{% if option.name == "page" %}{% if it %}Pagine{% else %}Pages{% endif %}{% elif option.name == "docs" %}{% if it %}Documentazione{% else %}Documentation{% endif %}{% elif option.name == "news" %}{% if it %}Notizie{% else %}News{% endif %}{% elif option.name == "blog" %}Blog{% else %}{{ option.label }}{% endif %}</label>
+                </div>
+                {% endfor %}
+            </fieldset>
+            {% endif %}
+            <div class="search-filter-sort">
+                <label for="search-sort">{% if it %}Ordina per{% else %}Sort by{% endif %}</label>
+                <select id="search-sort" name="sort">
+                    {% for option in sort_options %}
+                    <option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{% if it and option.value == "relevance" %}Pertinenza{% elif it and option.value == "newest" %}Più recenti{% elif it and option.value == "oldest" %}Meno recenti{% elif it and option.value == "title" %}Titolo{% else %}{{ option.label }}{% endif %}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <button type="submit" class="button">{% if it %}Applica{% else %}Apply{% endif %}</button>
+            {% if filters_active %}<a class="search-filter-reset" href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}">{% if it %}Togli i filtri{% else %}Clear filters{% endif %}</a>{% endif %}
+        </form>
+        {% endif %}
+
+        {% if query %}
+            {% if not no_terms %}
+            <p class="search-summary" aria-live="polite">{% if it %}{{ total }} risultat{% if total == 1 %}o{% else %}i{% endif %} per “{{ query }}”{% else %}{{ total }} result{% if total != 1 %}s{% endif %} for “{{ query }}”{% endif %}</p>
+            {% endif %}
+
+            {% if no_terms %}
+                <p class="search-too-short messages error" role="alert">{% if it %}Ogni parola della ricerca era troppo breve, troppo comune o solo punteggiatura. Usa almeno una parola più specifica.{% else %}Every word of your search was too short, too common or punctuation. Use at least one more specific word.{% endif %}</p>
+            {% elif results | length > 0 %}
+                <div class="search-results">
+                    {% for result in results %}
+                    {# SAFE: `result.html` is the result drawn by the kernel through the
+                       `search_result` lens (crate::display::listing): its title and type
+                       escaped by their looks, its excerpt the snippet
+                       crate::search::snippet::render built (tags stripped, text escaped
+                       exactly once, only its own markers turned into <mark>). #}
+                    {{ result.html | safe }}
+                    {% endfor %}
+                </div>
+
+                {% if total_pages > 1 %}
+                <nav class="search-pagination" aria-label="{% if it %}Risultati della ricerca{% else %}Search results{% endif %}">
+                    {% if has_prev %}
+                        <a href="{{ language_prefix | default(value="") }}/search?{{ pager_query }}&amp;page={{ prev_page }}">&laquo; {% if it %}Precedenti{% else %}Previous{% endif %}</a>
+                    {% endif %}
+                    <span class="page-info">{% if it %}Pagina {{ page }} di {{ total_pages }}{% else %}Page {{ page }} of {{ total_pages }}{% endif %}</span>
+                    {% if has_next %}
+                        <a href="{{ language_prefix | default(value="") }}/search?{{ pager_query }}&amp;page={{ next_page }}">{% if it %}Successivi{% else %}Next{% endif %} &raquo;</a>
+                    {% endif %}
+                </nav>
+                {% endif %}
+            {% else %}
+                <p class="no-results">{% if it %}Nessun risultato. Prova con meno parole, o con altre.{% else %}Nothing matched. Try fewer words, or different ones.{% endif %}</p>
+            {% endif %}
+        {% endif %}
+    </div>
+
+    <section class="search-explainer">
+        {% if it %}
+        <h2>Che cosa succede quando cerchi</h2>
+        <p>Il modulo invia la ricerca a questo server, che la esegue in PostgreSQL e risponde con una pagina di risultati.</p>
+        <p>Per la ricerca questo sito non usa l’intelligenza artificiale né servizi esterni: ciò che scrivi resta su questo server. Se un giorno verrà aggiunto un fornitore di IA, questa pagina lo dirà e ne farà il nome.</p>
+        {% else %}
+        <h2>What happens when you search</h2>
+        <p>The form sends your search to this server, which runs it in PostgreSQL and returns a page of results.</p>
+        <p>This site uses no AI and no outside service for search, so what you type stays on this server. If an AI provider is added, this page will say so and name it.</p>
+        {% endif %}
+    </section>
+    {% endif %}
+</div>
+
+{% if engine == "pagefind" %}
+<link rel="stylesheet" href="/static/css/scolta.css?v={{ asset_version() }}">
+
+{# Scolta configuration, rendered from the search settings model
+   (crates/kernel/src/search/settings.rs; edited at /admin/config/search).
+   A data block, not subject to CSP: type="application/json" does not execute.
+   Every `<` is written `\u003c` (the same JSON string) so no value can close
+   the tag or open a comment inside it. #}
+<script id="scolta-config" type="application/json">
+{{ scolta_config | json_encode() | replace(from="<", to="\u003c") | safe }}
+</script>
+<script src="/static/js/scolta.js?v={{ asset_version() }}"></script>
+<script src="/static/js/search-init.js?v={{ asset_version() }}"></script>
+{% endif %}
+{% endblock %}

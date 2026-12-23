@@ -1,6 +1,7 @@
 {#- A documentation page of trovato.rs. Its navigation fields are not printed
     as values: the section and the links to the source go under the title, and
-    the order of the pages is the `docs` menu's, drawn by the docs tiles. -#}
+    the order of the pages is the `docs` menu's, drawn by the docs tiles.
+    A wide table scrolls in its own box, never the page. -#}
 {% set it = active_language | default(value="en") == "it" %}
 {% set f = item.fields %}
 <article class="item item--docs">
@@ -14,7 +15,7 @@
         </p>
     </header>
     <div class="item__content docs__body"{% if it %} lang="en"{% endif %}>
-        {% if f.html.value is defined %}{{ f.html.value | text_format(format=f.html.format) }}{% endif %}
+        {% if f.html.value is defined %}{% set wrapped = '<div class="table-scroll" tabindex="0" role="group" aria-label="Table"><table>' %}{{ f.html.value | text_format(format=f.html.format) | replace(from="<table>", to=wrapped) | replace(from="</table>", to="</table></div>") | safe }} {# SAFE: text_format is the kernel's filtered output; the two replacements are this template's own markup #}{% endif %}
         {{ plugin_output | safe }} {# SAFE: plugin_output is cleaned by display::plugin_output::sanitize (Policy::Display) #}
     </div>
 </article>

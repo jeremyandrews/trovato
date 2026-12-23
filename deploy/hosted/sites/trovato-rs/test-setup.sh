@@ -220,7 +220,7 @@ else
 fi
 # The docs menu, as path, title, parent and weight, by weight.
 docs_menu() {
-    for f in $(grep -lx 'menu_name: docs' "$staged"/menu_link.*.yml); do
+    grep -lx "menu_name: docs" "$staged"/menu_link.*.yml | while read -r f; do
         awk '{ v = $0; sub(/^[a-z_]*: /, "", v) } /^path/ { p = v } /^title/ { t = v } /^parent_id/ { r = v } /^weight/ { w = v } /^id/ { i = v } END { print w "|" (r == "null" ? 0 : 1) "|" i "|" p "|" t "|" r }' "$f"
     done | sort -t'|' -k1,1n -k2,2n | cut -d'|' -f3-
 }
