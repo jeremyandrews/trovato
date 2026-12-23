@@ -12,7 +12,7 @@
 //!    ([`crate::services::api_token::resolve`]), on every request. Without a
 //!    valid credential the answer is 401 with a `WWW-Authenticate: Bearer` that
 //!    says where the site's authorization is described
-//!    ([`super::oauth::challenge`]). The resolved [`TokenHolder`] rides in the request's extensions to
+//!    (`routes::oauth::challenge`). The resolved [`TokenHolder`] rides in the request's extensions to
 //!    the handler, which acts as that user with that token's grant.
 //! 4. Hands the request to rmcp's service, which owns the protocol and the
 //!    sessions (kept in Redis, [`crate::mcp::session_store`]).
