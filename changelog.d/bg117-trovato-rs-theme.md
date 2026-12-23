@@ -1,0 +1,1 @@
+trovato.rs has its own theme on a hosted network: `themes/trovato_rs`, a child of Manuale with the site's palette, wordmark, front page and listings, in English and Italian, which `deploy/hosted/sites/trovato-rs/setup.sh` offers to that site alone with the new `trovato theme offer <theme> <site>`.

@@ -1,0 +1,12 @@
+{#- /news: an h1, what the page is, and a card for each item. -#}
+{% set it = active_language | default(value="en") == "it" %}
+<div class="listing">
+    <h1>{% if it %}Notizie{% else %}{{ query.label }}{% endif %}</h1>
+    {% if query.description %}<p class="listing__description">{% if it %}Release, traguardi e altri cambiamenti di Trovato.{% else %}{{ query.description }}{% endif %}</p>{% endif %}
+    {% if rows | length == 0 %}
+    <p class="listing__empty">{% if it %}Ancora nessuna notizia.{% else %}{{ query.display.empty_text | default(value="Nothing here yet.") }}{% endif %}</p>
+    {% else %}
+    {% set summary_of = "body" %}{% include "elements/teasers.html" %}
+    {% endif %}
+    {% if pager %}{% include "gather/pager.html" %}{% endif %}
+</div>

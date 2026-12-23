@@ -1,0 +1,69 @@
+{# What this theme says in two languages. The kernel's own words go through
+   `t()`; these are the site's, which no catalogue holds, and Italian pages
+   print them from here by the page's `active_language`. #}
+
+{# The label of a menu link, a breadcrumb or a page in Italian. A link to an
+   item is already the kernel's translated title; a listing, a plugin page and
+   a docs section have one language in config, so they are named here. #}
+{% macro italian(title) -%}
+{%- if title == "Why" -%}Perché
+{%- elif title == "Learn" -%}Impara
+{%- elif title == "News" -%}Notizie
+{%- elif title == "Archive" -%}Archivio
+{%- elif title == "Search" -%}Cerca
+{%- elif title == "Contact" -%}Contatti
+{%- elif title == "Start here" -%}Per iniziare
+{%- elif title == "The tutorial" -%}Il tutorial
+{%- elif title == "Writing plugins" -%}Scrivere plugin
+{%- elif title == "How it works" -%}Come funziona
+{%- elif title == "The project" -%}Il progetto
+{%- else -%}{{ title }}
+{%- endif -%}
+{%- endmacro italian %}
+
+{% macro label(title, it) -%}
+{%- if it -%}{{ self::italian(title=title) }}{%- else -%}{{ title }}{%- endif -%}
+{%- endmacro label %}
+
+{# A menu as nested lists. `active` is the kernel's. #}
+{% macro links(links, it) %}
+{%- for link in links %}
+<li><a href="{{ link.path }}" class="tr-nav__link"{% if link.active %} aria-current="page"{% endif %}>{{ self::label(title=link.title, it=it) }}</a>
+{%- if link.children %}<ul class="tr-nav__children">{{ self::links(links=link.children, it=it) }}</ul>{% endif -%}
+</li>
+{%- endfor %}
+{% endmacro links %}
+
+{# The docs tree, as macros/menu.html draws it, with the sections named in the
+   page's language. The pages themselves are in English only, and say so on an
+   Italian page. A section has no page of its own, and its summary already says its name, so the list starts with
+   the pages. #}
+{% macro docs_items(links, it) %}
+{%- for link in links %}
+<li class="docs-tree__item{% if link.current %} docs-tree__item--current{% endif %}">
+{%- if link.children %}
+<details class="docs-tree__group"{% if link.open %} open{% endif %}>
+<summary class="docs-tree__summary">{{ self::label(title=link.title, it=it) }}</summary>
+<ul class="docs-tree__children">
+{%- if "#" not in link.href %}
+<li class="docs-tree__item"><a href="{{ link.href }}"{% if it %} lang="en"{% endif %} class="docs-tree__link"{% if link.current %} aria-current="page"{% endif %}>{{ self::label(title=link.title, it=it) }}</a></li>
+{%- endif %}
+{{- self::docs_items(links=link.children, it=it) }}
+</ul>
+</details>
+{%- else %}
+<a href="{{ link.href }}"{% if it %} lang="en"{% endif %} class="docs-tree__link"{% if link.current %} aria-current="page"{% endif %}>{{ link.title }}</a>
+{%- endif %}
+</li>
+{%- endfor %}
+{% endmacro docs_items %}
+
+{# The mark and the wordmark, drawn in the palette's colours, so one drawing
+   serves light, dark and a reader's own choice of the two. #}
+{% macro mark() -%}
+<path d="M104 54V140Q104 190 156 190M64 96H142" fill="none" stroke="currentColor" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/><circle cx="155" cy="143" r="19" class="tr-dot"/>
+{%- endmacro mark %}
+
+{% macro word() -%}
+<path d="M36 60V156Q36 200 78 200M10 98H72M102 104V200M102 152Q102 104 144 104M174 152a48 48 0 1 0 96 0a48 48 0 1 0-96 0M292 104L330 198L368 104M390 154a46 46 0 1 0 92 0a46 46 0 1 0-92 0M484 104V200M520 60V156Q520 200 562 200M494 98H556M586 152a48 48 0 1 0 96 0a48 48 0 1 0-96 0" fill="none" stroke="currentColor" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+{%- endmacro word %}

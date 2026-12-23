@@ -1,0 +1,11 @@
+{#- Manuale's docs tree, with its words and its sections in the page's language. -#}
+{% import "macros/site.html" as site_words %}
+{% set it = active_language | default(value="en") == "it" %}
+{% if it %}{% set name = "Documentazione" %}{% else %}{% set name = t(s="Documentation") %}{% endif %}
+<nav class="docs-tree" aria-label="{{ name }}">
+<p class="docs-fold__label" aria-hidden="true">{{ name }}</p>
+<details class="docs-fold">
+<summary class="docs-fold__summary">{{ name }}</summary>
+<ul class="docs-tree__list">{{ site_words::docs_items(links=tree, it=it) }}</ul>
+</details>
+</nav>

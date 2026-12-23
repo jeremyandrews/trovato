@@ -1,0 +1,102 @@
+{#- /learn: the documentation in five sections. The rows arrive in reading
+    order, so a section starts where `section_key` changes; the tutorial is a
+    numbered path. Every word but the interface's comes from the items' fields.
+    The filter's box ships hidden and learn-filter.js shows it. -#}
+{% set it = active_language | default(value="en") == "it" %}
+<div class="listing listing--docs docs-index" data-docs-index>
+    <h1>{% if it %}Impara{% else %}{{ query.label }}{% endif %}</h1>
+
+    {% if query.description and query.display.header %}
+    <p class="listing__description">{% if it %}{{ query.display.header }}{% else %}{{ query.description }}{% endif %}</p>
+    {% elif query.description %}
+    <p class="listing__description" lang="en">{{ query.description }}</p>
+    {% endif %}
+
+    {% if rows | length == 0 %}
+    <p class="listing__empty">{{ query.display.empty_text | default(value="Nothing here yet.") }}</p>
+    {% else %}
+    {% include "elements/docs-icons.html" %}
+
+    <div class="docs-index__bar">
+        <nav class="docs-index__jump" aria-labelledby="docs-jump-label">
+            <span id="docs-jump-label" class="visually-hidden">{% if it %}Sezioni{% else %}Sections{% endif %}</span>
+            <ul>
+            {% set_global current_key = "" %}
+            {% for row in rows %}
+            {% set key = row.fields.section_key | default(value="docs") %}
+            {% if key != current_key %}
+            {% set_global current_key = key %}
+            {% set count = rows | filter(attribute="fields.section_key", value=key) | length %}
+                <li class="docs-tint--{{ key }}" data-docs-jump="{{ key }}">
+                    <a href="#{{ key }}">
+                        <svg class="docs-icon" aria-hidden="true" focusable="false"><use href="#docs-icon-{{ key }}"></use></svg>
+                        {% if it %}{{ row.fields.section_title_it | default(value=row.fields.section | default(value="Documentazione")) }}{% else %}{{ row.fields.section | default(value="Documentation") }}{% endif %}
+                        <span class="docs-index__count">{{ count }}<span class="visually-hidden"> {% if it %}{% if count == 1 %}pagina{% else %}pagine{% endif %}{% else %}{% if count == 1 %}page{% else %}pages{% endif %}{% endif %}</span></span>
+                    </a>
+                </li>
+            {% endif %}
+            {% endfor %}
+            </ul>
+        </nav>
+
+        <div class="docs-index__filter" data-docs-filter hidden>
+            <label for="docs-filter">{% if it %}Filtra le pagine{% else %}Filter pages{% endif %}</label>
+            <input id="docs-filter" type="search" autocomplete="off" spellcheck="false"
+                   data-placeholder-en="Title or topic, like plugin" data-placeholder-it="Titolo o argomento, come plugin">
+        </div>
+    </div>
+
+    <p class="docs-index__status visually-hidden" role="status" data-docs-status></p>
+    <p class="docs-index__none" data-docs-none hidden>{% if it %}Nessuna pagina corrisponde. Prova una parola più corta, o svuota la casella per vedere tutte le pagine.{% else %}No page matches that. Try a shorter word, or clear the box to see every page.{% endif %}</p>
+
+    {% set_global current_key = "" %}
+    {% for row in rows %}
+    {% set key = row.fields.section_key | default(value="docs") %}
+    {% if key != current_key %}
+    {% if not loop.first %}{% if current_key == "tutorial" %}</ol>{% else %}</ul>{% endif %}
+    </section>{% endif %}
+    {% set_global current_key = key %}
+    <section class="docs-index__section docs-index__section--{{ key }} docs-tint--{{ key }}" data-docs-section="{{ key }}">
+        <h2 id="{{ key }}" class="docs-index__heading">
+            <svg class="docs-icon" aria-hidden="true" focusable="false"><use href="#docs-icon-{{ key }}"></use></svg>
+            {% if it %}{{ row.fields.section_title_it | default(value=row.fields.section | default(value="Documentazione")) }}{% else %}{{ row.fields.section | default(value="Documentation") }}{% endif %}
+        </h2>
+        {% if row.fields.section_blurb %}
+        <p class="docs-index__blurb">{% if it %}{{ row.fields.section_blurb_it | default(value=row.fields.section_blurb) }}{% else %}{{ row.fields.section_blurb }}{% endif %}</p>
+        {% endif %}
+        {% if key == "tutorial" %}<ol class="docs-index__path">{% else %}<ul class="docs-index__items">{% endif %}
+    {% endif %}
+        {% set href = row.url | default(value="/item/" ~ row.id) %}
+        {% set minutes = row.fields.reading_minutes | default(value=1) %}
+        {% if key == "tutorial" and row.fields.step %}
+            <li class="docs-index__item docs-index__step" data-docs-card data-step="{{ row.fields.step }}">
+                <span class="docs-index__number" aria-hidden="true">{{ row.fields.step }}</span>
+                <div class="docs-index__body">
+                    <a href="{{ href }}" lang="en"><span data-docs-title><span class="visually-hidden">Part {{ row.fields.step }}: </span>{{ row.fields.step_title }}</span></a>
+        {% else %}
+            <li class="docs-index__item" data-docs-card>
+                <div class="docs-index__body">
+                    <a href="{{ href }}" lang="en"><span data-docs-title>{{ row.title }}</span></a>
+        {% endif %}
+                    {# A written summary carries an Italian one beside it (tools/src/summary.rs, `written`); every other summary is the English document's own opening. #}
+                    {% if row.fields.summary and row.fields.summary_it %}<p class="docs-index__summary" data-docs-summary>{% if it %}{{ row.fields.summary_it }}{% else %}{{ row.fields.summary }}{% endif %}</p>
+                    {% elif row.fields.summary %}<p class="docs-index__summary" lang="en" data-docs-summary>{{ row.fields.summary }}</p>{% endif %}
+                    <p class="docs-index__meta">{% if it %}{{ minutes }} min di lettura{% else %}{{ minutes }} min read{% endif %}</p>
+                </div>
+            </li>
+    {% if loop.last %}{% if current_key == "tutorial" %}</ol>{% else %}</ul>{% endif %}
+    </section>{% endif %}
+    {% endfor %}
+    {% endif %}
+
+    <p class="listing__more">
+        {% if it %}Ogni pagina qui è copiata dalla documentazione nel
+        <a href="https://github.com/jeremyandrews/trovato">repository di Trovato</a>,
+        dove viene mantenuta, e <a href="/llms.txt">llms.txt</a> elenca il file
+        Markdown dietro ogni pagina.{% else %}Every page here is copied from the documentation in
+        <a href="https://github.com/jeremyandrews/trovato">Trovato&#8217;s repository</a>,
+        which is where it is maintained, and <a href="/llms.txt">llms.txt</a> lists
+        the Markdown file behind each page.{% endif %}
+    </p>
+</div>
+<script src="{{ theme_asset(path='js/learn-filter.js') }}" defer></script>
