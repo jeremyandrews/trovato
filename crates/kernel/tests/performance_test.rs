@@ -2362,8 +2362,8 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
                 ("data-behaviour=\"map\"", rows),
                 ("class=\"map__place\"", rows),
                 ("data-behaviour=\"open_in_maps\"", rows),
-                ("src=\"/static/js/behaviours/map.js\"", 1),
-                ("href=\"/static/vendor/leaflet/leaflet.css\"", 1),
+                ("src=\"/static/js/behaviours/map.js?v=", 1),
+                ("href=\"/static/vendor/leaflet/leaflet.css?v=", 1),
                 ("data-trovato-map-tiles", 1),
             ] {
                 assert_eq!(

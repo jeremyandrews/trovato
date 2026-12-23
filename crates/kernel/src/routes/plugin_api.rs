@@ -2136,6 +2136,7 @@ async fn themed_response(
     let named = crate::display::behaviour::named_in(&parsed.body);
     if !named.is_empty() {
         crate::routes::helpers::merge_page_assets(
+            state.theme(),
             &mut context,
             &[],
             &crate::display::behaviour::scripts(&named),

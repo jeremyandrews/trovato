@@ -108,6 +108,10 @@ impl Behaviour {
 /// Leaflet's stylesheet, served from the site (`static/vendor/leaflet/`).
 pub const MAP_STYLESHEET: &str = "/static/vendor/leaflet/leaflet.css";
 
+/// Leaflet's script, which the map module loads itself, from the address
+/// the kernel writes with its version on a page with a map.
+pub const MAP_LEAFLET: &str = "/static/vendor/leaflet/leaflet.js";
+
 /// `used` with what each behaviour brings with it.
 fn with_brought(used: &BTreeSet<Behaviour>) -> BTreeSet<Behaviour> {
     let mut all = used.clone();

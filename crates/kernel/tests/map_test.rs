@@ -227,10 +227,10 @@ async fn body(response: Response) -> String {
 fn assert_map_page(policy: &str, html: &str, what: &str) {
     assert!(policy.contains(IMG_SRC_MAP), "{what}: {policy}");
     for needle in [
-        "<script type=\"module\" src=\"/static/js/behaviours/map.js\"></script>",
-        "<script type=\"module\" src=\"/static/js/behaviours/open-in-maps.js\"></script>",
-        "<link rel=\"stylesheet\" href=\"/static/vendor/leaflet/leaflet.css\">",
-        "data-trovato-map-tiles",
+        "<script type=\"module\" src=\"/static/js/behaviours/map.js?v=",
+        "<script type=\"module\" src=\"/static/js/behaviours/open-in-maps.js?v=",
+        "<link rel=\"stylesheet\" href=\"/static/vendor/leaflet/leaflet.css?v=",
+        "data-trovato-map-tiles data-leaflet=\"/static/vendor/leaflet/leaflet.js?v=",
         "data-behaviour=\"map\"",
     ] {
         assert!(html.contains(needle), "{what}: {needle} missing");

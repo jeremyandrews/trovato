@@ -164,5 +164,5 @@
 </template>
 {#- The tile server the map behaviour draws on (docs/design/display.md, "Maps"): written only on a page with a map, by the kernel from the operator's settings (routes::helpers::merge_page_assets inserts `map_tiles`), never from a page's own markup. static/js/behaviours/map.js reads the last one on the page. -#}
 {%- if map_tiles is defined and map_tiles %}
-<template data-trovato-map-tiles data-url="{{ map_tiles.url }}" data-attribution="{{ map_tiles.attribution }}"{% if map_tiles.attribution_url %} data-attribution-url="{{ map_tiles.attribution_url }}"{% endif %}></template>
+<template data-trovato-map-tiles data-leaflet="{{ map_tiles.leaflet }}" data-url="{{ map_tiles.url }}" data-attribution="{{ map_tiles.attribution }}"{% if map_tiles.attribution_url %} data-attribution-url="{{ map_tiles.attribution_url }}"{% endif %}></template>
 {%- endif %}
