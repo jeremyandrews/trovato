@@ -79,11 +79,30 @@ export HOST_RULES
 
 out="$SITES_DIR/$site"
 mkdir -p "$out"
+# The site's mail route (README, Mail): its entry in the committed file
+# deploy/aws/mail-transport.json, as SLOT_MAIL_TRANSPORT takes it. No entry:
+# SES over SMTP. A site gets its entry only once the plugin is enabled there,
+# because a server refuses to start on a plugin that is not.
+MAIL_ROUTES="${MAIL_ROUTES:-$AWS_DIR/mail-transport.json}"
+MAIL_TRANSPORT="$(jq -r --arg s "$site" '.[$s] // ""' "$MAIL_ROUTES")" || die "could not read $MAIL_ROUTES"
+[[ -z "$MAIL_TRANSPORT" || "$MAIL_TRANSPORT" =~ ^(builtin|plugin:[a-z0-9_]+)(,(builtin|plugin:[a-z0-9_]+))*$ ]] ||
+    die "$site in $MAIL_ROUTES must be a chain of providers, such as plugin:trovato_mail_postmark"
 rm -f "$out/85-cron.yaml"
 for template in "$AWS_DIR"/kubernetes/site/[0-9]*.yaml; do
     # The cron is a hosted site's alone.
     [[ "$(basename "$template")" == 85-cron.yaml && "$HOSTED" != yes ]] && continue
     render "$template" >"$out/$(basename "$template")"
+    if [[ "$(basename "$template")" == 30-config.yaml && -n "$MAIL_TRANSPORT" ]]; then
+        # The SES settings stay only when the built in transport is in the chain.
+        keep=no
+        [[ ",$MAIL_TRANSPORT," == *,builtin,* ]] && keep=yes
+        awk -v mail="$MAIL_TRANSPORT" -v keep="$keep" '
+            /^  SMTP_HOST: / { print "  SLOT_MAIL_TRANSPORT: \"" mail "\"" }
+            /^  SMTP_(HOST|PORT|ENCRYPTION): / && keep != "yes" { next }
+            { print }' "$out/30-config.yaml" >"$out/30-config.yaml.new"
+        mv "$out/30-config.yaml.new" "$out/30-config.yaml"
+        grep -q '^  SLOT_MAIL_TRANSPORT: ' "$out/30-config.yaml" || die "the template has no SMTP_HOST line to put the mail route at"
+    fi
     if [[ "$(basename "$template")" == 30-config.yaml && "$HOSTED" == yes ]]; then
         printf '  TENANT_RESOLUTION_METHOD: "host"\n  NETWORK_HOST: "%s"\n  BASE_DOMAIN: "%s"\n' "$NETWORK_HOST" "$BASE_DOMAIN" >>"$out/30-config.yaml"
     fi
