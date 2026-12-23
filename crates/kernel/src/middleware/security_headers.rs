@@ -243,6 +243,10 @@ pub(crate) async fn scope_map_page<F>(fut: F) -> Response
 where
     F: std::future::Future<Output = Response>,
 {
+    // Boxed: every request passes here, and the nested front page probe runs
+    // the stack twice, so the wrapped response future stays off the stack
+    // (`page_cache_lookup` boxes its own for the same reason).
+    let fut = Box::pin(fut);
     let (mut response, map) = MAP_PAGE
         .scope(std::sync::atomic::AtomicBool::new(false), async {
             let response = fut.await;
