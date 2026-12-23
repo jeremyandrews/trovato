@@ -17,6 +17,7 @@ pub mod registry;
 mod render;
 pub mod settings;
 pub mod sheet;
+pub mod site_theme;
 pub mod tokens;
 pub mod venue;
 mod viewer;
