@@ -51,6 +51,12 @@ pub struct RowImage {
     /// Its text alternative; never empty, since the image is a link's only
     /// content.
     pub alt: String,
+    /// The thumbnail through the `thumbnail` image set, read with the cell's
+    /// `sizes`, while the image styles plugin serves derivatives; `None`
+    /// draws `src`, the original.
+    pub picture: Option<crate::services::image_set::Picture>,
+    /// The page's first image: eager and fetched first.
+    pub eager: bool,
 }
 
 /// One row, planned and drawn before the spread is planned.
@@ -537,6 +543,27 @@ pub fn row_heading_level(levels: &[GroupingLevel], context: u8) -> u8 {
     levels.iter().fold(context, |parent, level| {
         resolve_heading_level(u64::from(level.heading_level), parent)
     })
+}
+
+/// The `sizes` of an image in one cell of `spread` with the stored
+/// `settings`: its `cell_width` at each breakpoint the settings resolve to
+/// (`docs/design/display.md`, section 5). What the rows' images are read
+/// with, decided before they are drawn.
+pub fn image_sizes(
+    spread: &super::spread::Spread,
+    settings: &Value,
+    tokens: &crate::theme::tokens::ThemeTokens,
+    gather: &str,
+) -> String {
+    let ctx = ValidationContext::new(tokens);
+    let owner = format!("gather_display:{gather}");
+    let settings = spread.schema().read(settings, &ctx, &owner);
+    let cells: Vec<(String, String)> = spread
+        .cell_widths(&cell_settings(spread.name(), &settings), tokens)
+        .into_iter()
+        .map(|(bp, w)| (bp.as_str().to_string(), w))
+        .collect();
+    crate::services::image_set::sizes(&cells, tokens)
 }
 
 /// Plan one gather page's spread.

@@ -33,7 +33,9 @@ use crate::models::User;
 use crate::services::{oauth, oauth_client};
 use crate::state::AppState;
 use crate::tools::ToolError;
-use crate::tools::oauth_ops::{ADMINISTER, CLIENT_REVOKE, CONSENT_REVOKE, REGISTRATION_SET};
+use crate::tools::oauth_ops::{
+    ADMINISTER, OAUTH_CLIENT_REVOKE, OAUTH_CONSENT_REVOKE, OAUTH_REGISTRATION_SET,
+};
 
 /// The clients page.
 const BASE: &str = "/admin/config/oauth";
@@ -184,7 +186,14 @@ async fn set_registration(
         Err(response) => return response,
     };
     let open = posted.contains("open");
-    match web_tool::run(&state, user.id, REGISTRATION_SET, json!({ "open": open })).await {
+    match web_tool::run(
+        &state,
+        user.id,
+        OAUTH_REGISTRATION_SET,
+        json!({ "open": open }),
+    )
+    .await
+    {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let said = if open {
@@ -283,7 +292,7 @@ async fn revoke_submit(
         Ok(checked) => checked,
         Err(response) => return response,
     };
-    match web_tool::run(&state, user.id, CLIENT_REVOKE, json!({ "id": id })).await {
+    match web_tool::run(&state, user.id, OAUTH_CLIENT_REVOKE, json!({ "id": id })).await {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             flash::set(&session, flash::Level::Status, "The app was revoked.").await;
@@ -379,7 +388,7 @@ async fn disconnect(
     let Some(id) = posted.get("id").and_then(|id| Uuid::parse_str(id).ok()) else {
         return render_not_found();
     };
-    match web_tool::run(&state, user.id, CONSENT_REVOKE, json!({ "id": id })).await {
+    match web_tool::run(&state, user.id, OAUTH_CONSENT_REVOKE, json!({ "id": id })).await {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             flash::set(&session, flash::Level::Status, "The app was disconnected.").await;

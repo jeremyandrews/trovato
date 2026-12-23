@@ -40,7 +40,6 @@ const LIVE_STAGE: &str = "0193a5a0-0000-7000-8000-000000000001";
 const KNOWN_UNROUTED: &[&str] = &[
     "/admin/config/translate",
     "/admin/config/content-locking",
-    "/admin/config/image-styles",
     "/admin/config/locale",
     "/admin/config/locale/import",
     "/admin/config/seo",

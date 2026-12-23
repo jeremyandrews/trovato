@@ -20,11 +20,11 @@ use super::registry::{Registry, RegistryError};
 use crate::services::{oauth, oauth_client};
 
 /// The name of the client revocation.
-pub const CLIENT_REVOKE: &str = "oauth_client_revoke";
+pub const OAUTH_CLIENT_REVOKE: &str = "oauth_client_revoke";
 /// The name of the registration setting's save.
-pub const REGISTRATION_SET: &str = "oauth_registration_set";
+pub const OAUTH_REGISTRATION_SET: &str = "oauth_registration_set";
 /// The name of the consent revocation.
-pub const CONSENT_REVOKE: &str = "oauth_consent_revoke";
+pub const OAUTH_CONSENT_REVOKE: &str = "oauth_consent_revoke";
 
 /// The permission the OAuth clients page and its tools take.
 pub const ADMINISTER: &str = "administer oauth clients";
@@ -65,7 +65,7 @@ fn no_client() -> ToolError {
 
 fn client_revoke() -> Tool {
     Tool::new(
-        CLIENT_REVOKE,
+        OAUTH_CLIENT_REVOKE,
         "Revoke an OAuth client",
         "Shut out an OAuth client that registered itself or is known by its metadata document. \
          Every consent given to it ends, every token under them stops working at once, and it can \
@@ -115,7 +115,7 @@ struct RegistrationSetting {
 
 fn registration_set() -> Tool {
     Tool::new(
-        REGISTRATION_SET,
+        OAUTH_REGISTRATION_SET,
         "Let OAuth clients register themselves, or not",
         "Set whether an OAuth client this site does not know may introduce itself: register at \
          /oauth/register, or be read from its metadata document. Turning it off leaves the clients \
@@ -162,7 +162,7 @@ fn no_consent() -> ToolError {
 
 fn consent_revoke() -> Tool {
     Tool::new(
-        CONSENT_REVOKE,
+        OAUTH_CONSENT_REVOKE,
         "Disconnect an app",
         "Take back a consent the caller gave an OAuth client. Its tokens stop working at once; it \
          must ask again to be let in.",

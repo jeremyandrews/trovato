@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 129 tables: 90 site, 21 both, 18 operator (site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 130 tables: 91 site, 21 both, 18 operator (site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -188,6 +188,7 @@ so 29 are open.
 | `group_relationship` | site | `tenant_id` | `tenant_id` | - | part 7 |
 | `group_stats` | site | group | via group | - | derived counts |
 | `group_type` | both | `tenant_id`; NULL network | `tenant_id` | V13 | network types read live |
+| `image_set` | site | none | `tenant_id` | V26 | plugin `trovato_image_styles` (B478h) |
 | `image_style` | site | none | `tenant_id` | V26 | plugin `trovato_image_styles` |
 | `import_job` | site | `tenant_id` | not exported | - | job history; transient |
 | `inbound_endpoint` | operator | none | - | - | provider event endpoints, B484a |
@@ -294,7 +295,7 @@ row an operator can change once parts S4 to S11 land.
 | Uploaded files | `UPLOADS_DIR` (local) or `S3_BUCKET`/`S3_PREFIX`; `file/service.rs` `new_storage_uri` | site | `local://{site id, simple}/YYYY/MM/{uuid}_{name}` for an upload on a site; the main site's files have no prefix | V20 |
 | Files an import places | `import/file.rs` `import_file` | site | `local://{record.path}`: the record chooses the path, no site prefix enforced (KernelTrap's `kt/...`) | V20, V23 |
 | Files a config import places | `config_storage/direct.rs` `save_file` | site | path generated under the prefix, but the export does not carry the URI, so a reimport gets new paths | V20 |
-| Image style derivatives | `services/image_style.rs` `derivative_uri` | site (rebuilt) | `local://styles/<style>/<path>`: the style directory comes before the site prefix | V21 |
+| Image style derivatives | `services/image_style.rs` `derivative_uri` | site (rebuilt) | `local://styles/<style>.<version>/<path>`: the style directory comes before the site prefix | V21 |
 | Unmanaged files | `routes/file.rs` `serve_uploaded_file`, `config.rs` `serve_unmanaged_files` | operator | a stored path with no `file_managed` row is served on every host when `SERVE_UNMANAGED_FILES` is on | V22 |
 | Base themes | `THEMES_DIR`, `theme/registry.rs` | operator | installed theme code, chosen per site (`theme/choice.rs` `ThemeMap`) | - |
 | A site's own static files | `site_static_file`, `file/site_static.rs` | site | `local://{site id, simple}/site-static/{uuid}`, imported by the operator, served under `/static/` on the site's hosts after `STATIC_DIR` (BG85h) | - |

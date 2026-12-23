@@ -165,11 +165,13 @@ pub enum CacheKind {
     /// Plugin site policies and which sites enabled which plugins
     /// (`plugin::site_plugins`, hosted tenancy part 10).
     SitePlugins,
+    /// Image styles and image sets (`services::image_style`, B478h).
+    ImageStyles,
 }
 
 impl CacheKind {
     /// Every kind, for a writer that may have touched any of them.
-    pub const ALL: [CacheKind; 19] = [
+    pub const ALL: [CacheKind; 20] = [
         CacheKind::Permissions,
         CacheKind::Users,
         CacheKind::Items,
@@ -189,6 +191,7 @@ impl CacheKind {
         CacheKind::Lenses,
         CacheKind::VoteKinds,
         CacheKind::SitePlugins,
+        CacheKind::ImageStyles,
     ];
 
     /// The field name in the Redis hash.
@@ -213,6 +216,7 @@ impl CacheKind {
             CacheKind::Lenses => "lenses",
             CacheKind::VoteKinds => "vote_kinds",
             CacheKind::SitePlugins => "site_plugins",
+            CacheKind::ImageStyles => "image_styles",
         }
     }
 
@@ -245,6 +249,7 @@ impl CacheKind {
             "lens_config" => CacheKind::Lenses,
             "vote_kind" => CacheKind::VoteKinds,
             "plugin_site_policy" | "plugin_tenant" => CacheKind::SitePlugins,
+            "image_style" | "image_set" => CacheKind::ImageStyles,
             _ => return None,
         })
     }

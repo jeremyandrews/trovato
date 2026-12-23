@@ -783,3 +783,54 @@ fn losing_the_version_hash_makes_every_stored_page_miss() {
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
     });
 }
+
+/// Two servers of one kernel version on one Redis, one of them upgraded to
+/// another stylesheet: each serves its own pages, so the upgraded one never
+/// sends a stored page that links the older file.
+#[test]
+fn a_server_with_other_static_files_does_not_serve_the_stored_page() {
+    run_test(async {
+        TEST_SERIAL.hold().await;
+        MAINTENANCE.hold_shared().await;
+        let sheet_of = |html: &str| {
+            html.split('"')
+                .find(|part| part.starts_with("/static/css/base.css?v="))
+                .expect("the page links base.css")
+                .to_string()
+        };
+        let old = app_with_page_cache(300).await;
+        let id = create_item(&old, "Before and after").await;
+        let path = unique(&item_path(id));
+
+        let overlay = tempfile::tempdir().expect("overlay");
+        std::fs::create_dir_all(overlay.path().join("css")).expect("css");
+        std::fs::write(overlay.path().join("css/base.css"), "body{color:#111}").expect("base.css");
+        let upgraded = build_app(|c| {
+            c.database_max_connections = 4;
+            c.runtime.page_cache.ttl_secs = 300;
+            c.runtime.edge_cache.max_age = 60;
+            c.runtime.edge_cache.s_maxage = 600;
+            c.runtime.static_dirs.push(overlay.path().to_path_buf());
+        })
+        .await;
+        ensure_item_type(&upgraded).await;
+
+        let stored = get(&old, &path).await;
+        assert_eq!(marker(&stored).as_deref(), Some("miss"));
+        let before = sheet_of(&body_string(stored).await);
+        assert_eq!(marker(&get(&old, &path).await).as_deref(), Some("hit"));
+
+        let first = get(&upgraded, &path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(marker(&first).as_deref(), Some("miss"));
+        let after = sheet_of(&body_string(first).await);
+        assert_ne!(after, before, "the upgraded server links its own file");
+
+        // Both keep serving their own, whichever stored last.
+        for (app, sheet) in [(&old, &before), (&upgraded, &after)] {
+            let hit = get(app, &path).await;
+            assert_eq!(marker(&hit).as_deref(), Some("hit"));
+            assert_eq!(&sheet_of(&body_string(hit).await), sheet);
+        }
+    });
+}

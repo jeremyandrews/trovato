@@ -847,6 +847,8 @@ fn search_result_meta(
     let support = plan::Support::default();
     let context = plan::Context {
         now: chrono::Utc::now().timestamp(),
+        image_sizes: None,
+        eager_first_image: false,
         ..plan::Context::default()
     };
     let tree = plan::plan_display(&plan::DisplayInput {

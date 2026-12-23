@@ -87,6 +87,10 @@ pub struct Page<'a> {
     /// the page (a tile's machine name, a page builder reference); none for
     /// the gather's own page. It makes the rows' element id unique.
     pub instance: Option<String>,
+    /// Whether this is the page's first spread (a gather's own page): its
+    /// first row's first image is drawn eager and fetched first. A tile or a
+    /// page builder reference is not.
+    pub eager_first_image: bool,
 }
 
 /// A spread drawn, with what its page attaches.
@@ -155,6 +159,8 @@ fn context(state: &AppState, page: &Page<'_>, heading_level: u8) -> Context {
         stage: page.stage_ids.first().copied(),
         heading_level,
         now: chrono::Utc::now().timestamp(),
+        image_sizes: None,
+        eager_first_image: false,
     }
 }
 
@@ -174,6 +180,7 @@ async fn lens_rows(
     first: Option<&(u32, String)>,
     theme_shape: bool,
     row_level: u8,
+    image_sizes: &str,
     behaviours: &mut BTreeSet<Behaviour>,
     shape_out: &mut ThemeShape,
 ) -> Option<Vec<PlannedRow>> {
@@ -214,6 +221,7 @@ async fn lens_rows(
         None => (Vec::new(), rows),
     };
     let mut planned = Vec::new();
+    let mut eager_pending = page.eager_first_image;
     for (rows, lens) in [
         (
             lead,
@@ -228,7 +236,12 @@ async fn lens_rows(
         options.heading_level = level;
         options.image = image;
         options.categories = Some(&categories);
+        options.image_sizes = Some(image_sizes);
+        // The page's first image is the first a batch draws: lead rows that
+        // draw none leave it to the rows after them.
+        options.eager_first_image = eager_pending;
         let drawn = listing::render(state, page.viewer, rows, options).await;
+        eager_pending &= !drawn.rows.iter().any(|row| row.tree.eager_image);
         behaviours.extend(drawn.behaviours.iter().copied());
         planned.extend(drawn.rows.into_iter().map(|row| PlannedRow {
             id: row.id,
@@ -274,6 +287,7 @@ fn field_rows(
     page: &Page<'_>,
     fields: &[RowField],
     heading_level: u8,
+    image_sizes: &str,
     behaviours: &mut BTreeSet<Behaviour>,
 ) -> Vec<PlannedRow> {
     let item_fields = page
@@ -327,7 +341,13 @@ fn field_rows(
         generated: false,
         version: 0,
     };
-    let ctx = context(state, page, heading_level);
+    let mut ctx = context(state, page, heading_level);
+    // The rows' images are read with the cell's width, as a lens row's are.
+    ctx.image_sizes = Some(image_sizes.to_string());
+    let first_ctx = Context {
+        eager_first_image: page.eager_first_image,
+        ..ctx.clone()
+    };
     let mut support = Support {
         image_styles: state.image_styles().is_some(),
         field_kinds: state.field_kinds().clone(),
@@ -352,6 +372,7 @@ fn field_rows(
         }
     }
     let theme = state.theme();
+    let mut eager_pending = page.eager_first_image;
     page.result
         .items
         .iter()
@@ -392,10 +413,12 @@ fn field_rows(
                 visibility: &visibility,
                 locale: page.language,
                 support: &support,
-                context: &ctx,
+                // The page's first image is the first a row draws.
+                context: if eager_pending { &first_ctx } else { &ctx },
                 path: TraversalPath::starting_at(item.id),
             };
             let mut tree = super::plan_display(&input);
+            eager_pending &= !tree.eager_image;
             super::draw::draw(&mut tree, theme);
             behaviours.extend(tree.behaviours.iter().copied());
             let drawn: Vec<&super::tree::FieldNode> = tree.lens.fields().collect();
@@ -517,6 +540,13 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         row_level = spread_plan::row_title_level(&named.settings, row_level);
     }
     let mut shape: ThemeShape = (None, Vec::new());
+    // The `sizes` every row's images are read with, from the cell width.
+    let image_sizes = spread_plan::image_sizes(
+        effective.spread,
+        &effective.settings,
+        &tokens_theme,
+        &page.query.query_id,
+    );
 
     let (mut rows, fields_used) = match &effective.row {
         RowPlan::Lens {
@@ -530,6 +560,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             first.as_ref(),
             *theme_shape,
             row_level,
+            &image_sizes,
             &mut behaviours,
             &mut shape,
         )
@@ -539,7 +570,14 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             None => {
                 let fields = field_list(&spread::gather_fields(page.query), page.result);
                 (
-                    field_rows(state, &page, &fields, row_level, &mut behaviours),
+                    field_rows(
+                        state,
+                        &page,
+                        &fields,
+                        row_level,
+                        &image_sizes,
+                        &mut behaviours,
+                    ),
                     Some(fields),
                 )
             }
@@ -547,7 +585,14 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         RowPlan::Fields(fields) => {
             let fields = field_list(fields, page.result);
             (
-                field_rows(state, &page, &fields, row_level, &mut behaviours),
+                field_rows(
+                    state,
+                    &page,
+                    &fields,
+                    row_level,
+                    &image_sizes,
+                    &mut behaviours,
+                ),
                 Some(fields),
             )
         }
@@ -561,7 +606,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             .collect();
     }
     if let Some(named) = &named {
-        name_rows(state, &page, named, &mut rows);
+        name_rows(state, &page, named, &image_sizes, &mut rows);
     }
 
     let escape_text = |s: &str| s.to_string();
@@ -727,7 +772,13 @@ pub fn plain_text(value: &Value) -> Option<String> {
 /// Give each row its label and, for a gallery, its image, read from the
 /// gather's own row: its fields already cut by the field access pass, its
 /// files already resolved by the gather (`files`), so nothing is loaded.
-fn name_rows(state: &AppState, page: &Page<'_>, named: &Named, rows: &mut [PlannedRow]) {
+fn name_rows(
+    state: &AppState,
+    page: &Page<'_>,
+    named: &Named,
+    image_sizes: &str,
+    rows: &mut [PlannedRow],
+) {
     let chosen = |key: &str| {
         named
             .settings
@@ -738,6 +789,13 @@ fn name_rows(state: &AppState, page: &Page<'_>, named: &Named, rows: &mut [Plann
     };
     let label_field = chosen(named.label_field);
     let image_field = chosen("image_field");
+    // The thumbnails' set, while derivatives are served.
+    let thumbnails = state
+        .image_styles()
+        .map(|_| crate::services::image_set::resolve(Some("thumbnail")));
+    // The page's first image is the first a row shows: its thumbnail, or
+    // the first its lens drew for a row without one.
+    let mut eager_pending = page.eager_first_image;
     // The image field of each item type, found once per type.
     let mut type_image: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
@@ -767,7 +825,22 @@ fn name_rows(state: &AppState, page: &Page<'_>, named: &Named, rows: &mut [Plann
                 })
                 .clone(),
         };
-        row.image = field.and_then(|f| row_image(raw, &f, row.label.as_deref()));
+        row.image = field.and_then(|f| {
+            row_image(
+                raw,
+                &f,
+                row.label.as_deref(),
+                thumbnails.as_ref().map(|set| (set, image_sizes)),
+            )
+        });
+        match &mut row.image {
+            Some(image) => {
+                image.eager = eager_pending;
+                eager_pending = false;
+            }
+            None if row.html.contains("loading=\"eager\"") => eager_pending = false,
+            None => {}
+        }
     }
 }
 
@@ -775,7 +848,12 @@ fn name_rows(state: &AppState, page: &Page<'_>, named: &Named, rows: &mut [Plann
 /// resolved for it (only those the viewer may be served). Its text
 /// alternative is the file's, else `label`: the thumbnail is a link's only
 /// content and needs a name.
-fn row_image(raw: &Value, field: &str, label: Option<&str>) -> Option<spread_plan::RowImage> {
+fn row_image(
+    raw: &Value,
+    field: &str,
+    label: Option<&str>,
+    thumbnail: Option<(&crate::services::image_set::ImageSet, &str)>,
+) -> Option<spread_plan::RowImage> {
     let name = field.strip_prefix("fields.").unwrap_or(field);
     // The field itself must have survived the field access pass.
     let allowed = raw
@@ -805,10 +883,17 @@ fn row_image(raw: &Value, field: &str, label: Option<&str>) -> Option<spread_pla
         .or(label)
         .unwrap_or(name)
         .to_string();
+    let picture = thumbnail.and_then(|(set, sizes)| {
+        crate::services::image_set::PictureFile::of_entry(file)
+            .filter(|f| crate::routes::file::is_original_upload_path(f.path))
+            .map(|f| crate::services::image_set::picture(set, &f, sizes))
+    });
     Some(spread_plan::RowImage {
         href: url.clone(),
         src: url,
         alt,
+        picture,
+        eager: false,
     })
 }
 
@@ -971,19 +1056,21 @@ mod tests {
                 "field_secret": [{ "id": "s", "url": "/files/s.jpg", "mime": "image/jpeg" }],
             },
         });
-        let image = row_image(&row, "field_image", Some("Harbour")).unwrap();
+        let image = row_image(&row, "field_image", Some("Harbour"), None).unwrap();
         assert_eq!(image.href, "/files/b.jpg");
         assert_eq!(
             image.alt, "Harbour",
             "blank alt text: the label names the link"
         );
         assert_eq!(
-            row_image(&row, "fields.field_image", None).unwrap().alt,
+            row_image(&row, "fields.field_image", None, None)
+                .unwrap()
+                .alt,
             "field_image"
         );
         // A field the field access pass took out of the row shows nothing,
         // whatever files arrived beside it.
-        assert!(row_image(&row, "field_secret", None).is_none());
-        assert!(row_image(&row, "field_doc", None).is_none());
+        assert!(row_image(&row, "field_secret", None, None).is_none());
+        assert!(row_image(&row, "field_doc", None, None).is_none());
     }
 }

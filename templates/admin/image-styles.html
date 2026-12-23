@@ -1,0 +1,86 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{% block page_title %}{{ t(s="Image styles") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="An image style makes one version of an image: a size, a crop, a format. An image set is a list of widths and formats a page offers a browser, which picks the smallest that fills the space.") }}</p>{% endblock page_intro %}
+{% block page_actions %}{{ list::add_link(url="/admin/config/image-styles/add", label=t(s="Add style")) }} {{ list::add_link(url="/admin/config/image-styles/sets/add", label=t(s="Add image set")) }}{% endblock page_actions %}
+
+{% block content %}
+<section class="admin-section" aria-labelledby="styles-heading">
+<h2 id="styles-heading">{{ t(s="Styles") }}</h2>
+{% if styles %}
+<div class="table-scroll" role="region" aria-labelledby="styles-caption" tabindex="0">
+    <table class="table">
+        <caption id="styles-caption">{{ t(s="Image styles, {count} in all", count=styles | length) }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Style") }}</th>
+                <th scope="col">{{ t(s="Machine name") }}</th>
+                <th scope="col">{{ t(s="Effects") }}</th>
+                <th scope="col">{{ t(s="Format") }}</th>
+                <th scope="col">{{ t(s="Version") }}</th>
+                <th scope="col">{{ t(s="Operations") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for style in styles %}
+            <tr>
+                <th scope="row" id="row-style-{{ style.name }}">{{ style.label }}</th>
+                <td><code>{{ style.name }}</code></td>
+                <td>{% for effect in style.effects %}{{ effect }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+                <td>{% if style.format %}{{ style.format }}{% else %}{{ t(s="The original's") }}{% endif %}</td>
+                <td><code>{{ style.version }}</code></td>
+                <td class="operations">
+                    {{ list::row_action(href="/admin/config/image-styles/" ~ style.name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-style-" ~ style.name, row_id="row-style-" ~ style.name) }}
+                    {{ list::delete_link(href="/admin/config/image-styles/" ~ style.name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-style-" ~ style.name, row_id="row-style-" ~ style.name) }}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+{{ list::empty(message=t(s="No image styles yet."), add_url="/admin/config/image-styles/add", add_label=t(s="Add a style")) }}
+{% endif %}
+</section>
+
+<section class="admin-section" aria-labelledby="sets-heading">
+<h2 id="sets-heading">{{ t(s="Image sets") }}</h2>
+{% if sets %}
+<div class="table-scroll" role="region" aria-labelledby="sets-caption" tabindex="0">
+    <table class="table">
+        <caption id="sets-caption">{{ t(s="Image sets, {count} in all", count=sets | length) }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Set") }}</th>
+                <th scope="col">{{ t(s="Machine name") }}</th>
+                <th scope="col">{{ t(s="Widths") }}</th>
+                <th scope="col">{{ t(s="Formats") }}</th>
+                <th scope="col">{{ t(s="Ratio") }}</th>
+                <th scope="col">{{ t(s="Fit") }}</th>
+                <th scope="col">{{ t(s="Operations") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for set in sets %}
+            <tr>
+                <th scope="row" id="row-set-{{ set.name }}">{{ set.label }}</th>
+                <td><code>{{ set.name }}</code></td>
+                <td>{{ set.widths }}</td>
+                <td>{{ set.formats }}</td>
+                <td>{% if set.ratio == "original" %}{{ t(s="The original's") }}{% else %}{{ set.ratio }}{% endif %}</td>
+                <td>{% if set.fit == "crop" %}{{ t(s="Crop") }}{% else %}{{ t(s="Scale") }}{% endif %}</td>
+                <td class="operations">
+                    {{ list::row_action(href="/admin/config/image-styles/sets/" ~ set.name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-set-" ~ set.name, row_id="row-set-" ~ set.name) }}
+                    {{ list::delete_link(href="/admin/config/image-styles/sets/" ~ set.name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-set-" ~ set.name, row_id="row-set-" ~ set.name) }}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+{{ list::empty(message=t(s="No image sets yet."), add_url="/admin/config/image-styles/sets/add", add_label=t(s="Add an image set")) }}
+{% endif %}
+</section>
+{% endblock content %}

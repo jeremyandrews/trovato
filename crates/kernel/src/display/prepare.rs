@@ -143,11 +143,42 @@ pub(crate) fn sibling<'a>(
     input.item.fields.get(name)
 }
 
+/// The `sizes` of an `image_gallery` thumbnail: its grid's cells are
+/// `minmax(8rem, 1fr)` (`static/css/base.css`, `.look-gallery`), so one is
+/// rarely wider than 12rem.
+const GALLERY_THUMBNAIL_SIZES: &str = "12rem";
+
+/// The image set a lens draws its images with when the look names none:
+/// `card` in a card, `hero` in a hero, `thumbnail` in the short lenses,
+/// `content` everywhere else (`docs/design/display.md`, sections 3 and 5).
+pub(crate) fn lens_image_set(lens: &str) -> &'static str {
+    match lens {
+        super::lens::CARD => "card",
+        super::lens::HERO => "hero",
+        super::lens::COMPACT | super::lens::SEARCH_RESULT => "thumbnail",
+        _ => crate::services::image_set::CONTENT,
+    }
+}
+
 /// The image files of `values` the viewer may be served, each
-/// `{url, alt, file, mime, href, lightbox}`.
-fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Value>) -> Vec<Value> {
+/// `{url, src, picture, width, height, alt, file, mime, href, lightbox,
+/// eager, high_priority}`: `picture` the image set's `<picture>` when the
+/// image styles plugin serves derivatives, `src` what a single `<img>`
+/// draws, `width` and `height` its size.
+fn images(
+    input: &DisplayInput<'_>,
+    values: &[Value],
+    settings: &Map<String, Value>,
+    sizes: &str,
+) -> Vec<Value> {
     let link = text_setting(settings, "link", "nothing");
     let item_href = item_url(input.item);
+    // Every image of a hero is the page's first and largest; any other is
+    // fetched lazily unless its look asks otherwise, or the plan marks it
+    // the page's first ([`super::plan::plan_display`]).
+    let hero = input.lens.lens == super::lens::HERO;
+    let eager = hero || text_setting(settings, "loading", "lazy") == "eager";
+    let high_priority = hero || bool_setting(settings, "high_priority", false);
     values
         .iter()
         .flat_map(|v| crate::content::file_refs::file_field_values(Some(v)))
@@ -180,23 +211,60 @@ fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Val
                         input.item.title.clone()
                     }
                 });
-            // The style's derivative only when there is something to serve
-            // it; otherwise the original file (`docs/design/display.md`,
-            // "Without the image styles plugin").
+            // The image set's picture, or the named style's derivative,
+            // only when there is something to serve them; otherwise the
+            // original file alone (`docs/design/display.md`, "Without the
+            // image styles plugin").
             let style = text_setting(settings, "image_style", "");
-            let src = if input.support.image_styles && !style.is_empty() {
-                crate::services::image_style::style_url_for_entry(file, Some(style))
-            } else {
-                url.to_string()
+            let set_name = text_setting(settings, "image_set", "");
+            let serving = input.support.image_styles;
+            let picture = (serving && (style.is_empty() || !set_name.is_empty()))
+                .then(|| crate::services::image_set::PictureFile::of_entry(file))
+                .flatten()
+                .map(|f| {
+                    let set = crate::services::image_set::resolve(Some(if set_name.is_empty() {
+                        lens_image_set(&input.lens.lens)
+                    } else {
+                        set_name
+                    }));
+                    let drawn = crate::services::image_set::picture(&set, &f, sizes);
+                    (set.name, drawn)
+                });
+            let (set_name, picture) = match picture {
+                Some((name, p)) => (name, Some(p)),
+                None => (String::new(), None),
+            };
+            let src = match &picture {
+                Some(p) => p.src.clone(),
+                None if serving && !style.is_empty() => {
+                    crate::services::image_style::style_url_for_entry(file, Some(style))
+                }
+                None => url.to_string(),
+            };
+            let (width, height) = match &picture {
+                Some(p) => (p.width.map(Value::from), p.height.map(Value::from)),
+                // A named style's derivative has the style's size, which only its
+                // effects know: no size rather than the original's wrong one.
+                None if serving && !style.is_empty() => (None, None),
+                None => (
+                    file.get("width").cloned().filter(|v| !v.is_null()),
+                    file.get("height").cloned().filter(|v| !v.is_null()),
+                ),
             };
             json!({
                 "url": url,
                 "src": src,
+                "picture": picture,
+                "set": set_name,
+                "width": width,
+                "height": height,
                 "alt": alt,
                 "file": file,
                 "mime": file.get("mime").cloned().unwrap_or(Value::Null),
                 "href": href,
                 "lightbox": link == "lightbox",
+                "eager": eager,
+                "high_priority": high_priority,
             })
         })
         .collect()
@@ -466,7 +534,7 @@ pub fn prepare(
         }
         "image" | "image_background" | "image_url" => {
             let caption = sibling(input, settings, "caption_field").and_then(stored_text);
-            images(input, values, settings)
+            images(input, values, settings, &input.context.image_sizes())
                 .into_iter()
                 .map(|mut image| {
                     if let Some(caption) = &caption {
@@ -479,7 +547,14 @@ pub fn prepare(
         "image_carousel" | "image_gallery" => {
             let mut gallery_settings = settings.clone();
             gallery_settings.insert("link".into(), Value::String("lightbox".into()));
-            let images = images(input, values, &gallery_settings);
+            // A gallery's thumbnails are a grid of small cells (`.look-gallery`,
+            // at least 8rem); a carousel's slides fill the field.
+            let sizes = if look == "image_gallery" {
+                GALLERY_THUMBNAIL_SIZES.to_string()
+            } else {
+                input.context.image_sizes()
+            };
+            let images = images(input, values, &gallery_settings, &sizes);
             if images.is_empty() { Vec::new() } else { vec![json!({ "images": images })] }
         }
         "open_in_maps" => super::maps::prepare(input, settings, values),

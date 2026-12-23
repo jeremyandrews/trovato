@@ -252,7 +252,17 @@ for (const width of WIDTHS) {
       const link = roomLink(page, 'Kitchen', 2);
       await link.scrollIntoViewIfNeeded();
       await expect.poll(() => link.evaluate((a) => a.querySelector('img').complete && a.querySelector('img').naturalWidth > 0)).toBe(true);
-      const thumbWidth = await link.evaluate((a) => a.querySelector('img').naturalWidth);
+      // The thumbnail is drawn from a srcset, so its naturalWidth is scaled
+      // by the density the browser picked; the file's own width is read
+      // from the source it loaded.
+      const thumb = await link.evaluate(async (a) => {
+        const src = a.querySelector('img').currentSrc;
+        const probe = new Image();
+        probe.src = src;
+        await probe.decode();
+        return { src, width: probe.naturalWidth };
+      });
+      const thumbWidth = thumb.width;
       expect(thumbWidth).not.toBe(2000);
       const full = await link.evaluate((a) => {
         a.href = `${a.getAttribute('href')}?full=1`;
@@ -274,6 +284,7 @@ for (const width of WIDTHS) {
         box: img.getBoundingClientRect().toJSON(),
       }));
       expect(first.src).not.toBe(full);
+      expect(first.src).toBe(thumb.src);
       expect(first.loaded).toBe(true);
       expect(first.natural).toBe(thumbWidth);
       // The box is the stage: as large as the dialog allows, not the

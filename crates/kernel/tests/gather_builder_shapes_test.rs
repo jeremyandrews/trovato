@@ -300,7 +300,7 @@ fn b83c_the_query_editor_is_a_pipeline_form_and_refuses_a_post_without_its_build
             assert!(form.contains(needle), "{needle}: {form}");
         }
         assert!(page.contains(r#"<script id="gather-i18n" type="application/json">"#));
-        assert!(page.contains(r#"<script src="/static/js/gather-builder.js">"#));
+        assert!(page.contains(r#"<script src="/static/js/gather-builder.js?v="#));
 
         let token = common::input_value_in(form, "_token").expect("a token");
         let body = format!(

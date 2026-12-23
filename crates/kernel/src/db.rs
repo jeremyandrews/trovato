@@ -41,6 +41,7 @@ pub async fn create_pool(config: &Config) -> Result<PgPool> {
 /// schema a newer release migrated.
 pub async fn run_migrations(pool: &PgPool) -> Result<()> {
     let mut lock = crate::migrate::MigrationLock::acquire(pool).await?;
+    lock.set_policy(crate::migrate::Policy::default()).await?;
     crate::migrate::run_kernel(&mut lock, &MIGRATOR)
         .await
         .context("failed to run database migrations")?;

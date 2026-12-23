@@ -446,6 +446,13 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "image_set",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: Some("V26"),
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "image_style",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1246,6 +1253,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "group_membership_role",
     "group_stats",
     "group_type",
+    "image_set",
     "image_style",
     "import_job",
     "inbound_event",
@@ -1696,9 +1704,11 @@ mod tests {
         // an operator table beside `item_type`; `item_aggregate` and
         // `item_tag_index` (BG11 part 7) are site tables; the inbound tables
         // (B484a) are two both and one operator; `gather_export_job` (BG11
-        // part 15) is a both table, and so is `site_static_file` (BG85h); the
-        // three OAuth tables beside `oauth_client` (B419g) are site tables.
-        assert_eq!(count(TableKind::Site), 90);
+        // part 15) is a both table, and so is `site_static_file` (BG85h);
+        // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
+        // beside `image_style`, and so are the three OAuth tables beside
+        // `oauth_client` (B419g).
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 18);
         assert_eq!(count(TableKind::Fixture), 10);

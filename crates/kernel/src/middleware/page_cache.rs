@@ -136,6 +136,10 @@ async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl
     else {
         return next.run(request).await;
     };
+    // A page links the stylesheets and scripts of the build that rendered it,
+    // so servers with other files, after an upgrade or during one, keep their
+    // pages apart.
+    let key = format!("{key}:{}", state.theme().all_assets_version());
     let head = *request.method() == Method::HEAD;
     let path = STORE_GATE_ACTIVE
         .load(Ordering::Relaxed)

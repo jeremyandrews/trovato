@@ -20,6 +20,13 @@ use crate::state::AppState;
 /// Public cache lifetime for a derivative anyone may fetch (one year).
 const PUBLIC_MAX_AGE: u32 = 31_536_000;
 
+/// Public cache lifetime for an unversioned derivative address (one day): it
+/// follows its style's current version, so it must not be held for a year.
+const LEGACY_MAX_AGE: u32 = 86_400;
+
+/// Public cache lifetime for the redirect from an old version (five minutes).
+const REDIRECT_MAX_AGE: u32 = 300;
+
 /// Create the image style routes.
 pub fn router() -> Router<AppState> {
     Router::new().route("/files/styles/{style_name}/{*path}", get(serve_derivative))
@@ -63,16 +70,27 @@ pub(crate) fn is_style_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// GET /files/styles/{style_name}/{path} — serve or generate image derivative.
+/// GET /files/styles/{segment}/{path}: serve or generate an image derivative.
 ///
-/// `path` names the original upload (its storage URI after `local://`). Access
-/// is decided against that original on every request, before the disk cache is
-/// read, so a derivative is servable exactly when its original is.
+/// `segment` is a style's name and the version of its effects,
+/// `<style>.<version>` (`services::image_style::split_segment`), or, for the
+/// addresses made before versions, the name alone. `path` names the original
+/// upload (its storage URI after `local://`). Access is decided against that
+/// original on every request, before anything is read, so a derivative is
+/// servable exactly when its original is.
+///
+/// A version that is not the style's current one answers with a redirect to
+/// the current address, so a page cached with an old address still shows the
+/// image, and never its old bytes. The derivative is stored under its
+/// versioned name, so an edited style never serves a file made before the
+/// edit; the `image_style_sweep` cron task removes the old ones. Its
+/// `Content-Type` is the format it is written in, which the style names or,
+/// when it names none, the original's (`output_format`).
 async fn serve_derivative(
     State(state): State<AppState>,
     session: Session,
     headers: HeaderMap,
-    Path((style_name, file_path)): Path<(String, String)>,
+    Path((segment, file_path)): Path<(String, String)>,
 ) -> Response {
     // Invalid paths are 404 like a denied file, so a malformed spelling reveals
     // nothing the plain file route would not.
@@ -81,12 +99,12 @@ async fn serve_derivative(
     // real derivative while the access check ran on a path with no file. The
     // original is held to the `/files/` route's own rules, so it can never be
     // another derivative (`styles/...`) or one of Trovato's working files.
-    if !validate_image_path(&file_path)
-        || !crate::routes::file::is_original_upload_path(&file_path)
-        || !is_style_name(&style_name)
-    {
+    let parsed = crate::services::image_style::split_segment(&segment);
+    let Some((style_name, asked_version)) = parsed.filter(|_| {
+        validate_image_path(&file_path) && crate::routes::file::is_original_upload_path(&file_path)
+    }) else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
 
     let Some(image_service) = state.image_styles() else {
         return crate::error::AppError::with_status(
@@ -135,20 +153,65 @@ async fn serve_derivative(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    let cache_control =
-        served_file_cache_control(&state, &original_uri, &viewer, PUBLIC_MAX_AGE).await;
+
+    // The style, from memory: a stored style, a width and format of an image
+    // set, or a synthesised width (`w400`, `w400_avif`).
+    let Some(style) = crate::services::image_style::resolve(style_name) else {
+        // A set's width it no longer lists, asked for at a version: the
+        // address an old page holds, sent to the nearest width the set makes.
+        if asked_version.is_some()
+            && let Some(url) = crate::services::image_set::nearest_url(style_name, &file_path)
+        {
+            return redirect(&state, &original_uri, &viewer, &url).await;
+        }
+        return crate::error::AppError::with_status(StatusCode::NOT_FOUND, "Image style not found")
+            .into_response();
+    };
+    if let Some(asked) = asked_version
+        && asked != style.version
+    {
+        let current = crate::services::image_style::segment(style_name, &style.version);
+        return redirect(
+            &state,
+            &original_uri,
+            &viewer,
+            &format!(
+                "/files/styles/{current}/{}",
+                crate::services::image_style::encode_path(&file_path)
+            ),
+        )
+        .await;
+    }
+
+    let format = crate::services::image_style::output_format(&style.effects, &file_path);
+    // A versioned address never changes what it serves, so it is cached for
+    // a year; an unversioned one (the addresses before versions, still
+    // served for a release) follows the style's current version, so it is
+    // cached for a day.
+    let max_age = if asked_version.is_some() {
+        PUBLIC_MAX_AGE
+    } else {
+        LEGACY_MAX_AGE
+    };
+    let mut cache_control =
+        served_file_cache_control(&state, &original_uri, &viewer, max_age).await;
+    if asked_version.is_some() && cache_control.starts_with("public") {
+        cache_control.push_str(", immutable");
+    }
     let range = requested_range(&headers);
     let response_headers = || {
         vec![
-            (header::CONTENT_TYPE, guess_content_type(&file_path)),
+            (header::CONTENT_TYPE, format.mime().to_string()),
             (header::CACHE_CONTROL, cache_control.clone()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         ]
     };
 
     // A derivative made before, by any server, is in the file store beside
-    // the originals (`styles/<style>/<path>`), so every server finds it.
-    let derivative_uri = crate::services::image_style::derivative_uri(&style_name, &file_path);
+    // the originals (`styles/<style>.<version>/<path>`), so every server finds
+    // it; one made with other effects is under another version, never read.
+    let versioned = crate::services::image_style::segment(style_name, &style.version);
+    let derivative_uri = crate::services::image_style::derivative_uri(&versioned, &file_path);
     match state
         .files()
         .storage()
@@ -174,31 +237,6 @@ async fn serve_derivative(
         }
     }
 
-    // Load style from DB — or synthesize a width-based auto-style (w400, w800, etc.)
-    let style = match image_service.load_style(&style_name).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            // Auto-generate width styles: w{N} scales to width N preserving aspect ratio
-            if let Some(auto) = synthesize_width_style(&style_name) {
-                auto
-            } else {
-                return crate::error::AppError::with_status(
-                    StatusCode::NOT_FOUND,
-                    "Image style not found",
-                )
-                .into_response();
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to load image style");
-            return crate::error::AppError::with_status(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to load style",
-            )
-            .into_response();
-        }
-    };
-
     // Load original file from FileStorage
     let original = state.files().load_file_data(&original_uri).await;
     let original = match original {
@@ -220,6 +258,15 @@ async fn serve_derivative(
         }
     };
 
+    // A managed image stored before its dimensions were recorded gets them
+    // now, so its pictures are drawn with a width and height from then on.
+    if managed {
+        state
+            .files()
+            .record_missing_dimensions(&original_uri, &original)
+            .await;
+    }
+
     // Acquire processing permit to limit concurrent CPU-intensive operations
     let Ok(_permit) = image_service.acquire_processing_permit().await else {
         return crate::error::AppError::with_status(
@@ -232,7 +279,9 @@ async fn serve_derivative(
     // Process through style effects on a blocking thread to avoid starving
     // the Tokio runtime with CPU-intensive image decoding/encoding.
     let svc = image_service.clone();
-    let result = tokio::task::spawn_blocking(move || svc.process_image(&original, &style)).await;
+    let effects = style.effects.clone();
+    let result =
+        tokio::task::spawn_blocking(move || svc.process(&original, &effects, format)).await;
 
     let derivative = match result {
         Ok(Ok(data)) => {
@@ -280,38 +329,26 @@ async fn serve_derivative(
     }
 }
 
-/// Synthesize a width-based image style from a `w{N}` style name.
-///
-/// Returns `None` if the name doesn't match the `w{N}` pattern or the width
-/// is out of range (1..=4096).
-fn synthesize_width_style(style_name: &str) -> Option<crate::services::image_style::ImageStyle> {
-    let width_str = style_name.strip_prefix('w')?;
-    let width: u32 = width_str.parse().ok()?;
-    if width == 0 || width > 4096 {
-        return None;
-    }
-
-    Some(crate::services::image_style::ImageStyle {
-        id: uuid::Uuid::nil(),
-        name: style_name.to_string(),
-        label: format!("Width {width}"),
-        effects: serde_json::json!([{"type": "scale", "width": width}]),
-        created: 0,
-        changed: 0,
-    })
-}
-
-/// Guess content type from file extension.
-fn guess_content_type(path: &str) -> String {
-    match path.rsplit('.').next() {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("avif") => "image/avif",
-        _ => "application/octet-stream",
-    }
-    .to_string()
+/// A redirect to `url`, the current address of a derivative asked for at an
+/// old one. Sent only after the access check passed, so it says nothing the
+/// derivative itself would not; cached as briefly as the address may move
+/// again.
+async fn redirect(
+    state: &AppState,
+    original_uri: &str,
+    viewer: &crate::tap::UserContext,
+    url: &str,
+) -> Response {
+    let cache_control =
+        served_file_cache_control(state, original_uri, viewer, REDIRECT_MAX_AGE).await;
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, url.to_string()),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -339,14 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn content_type_guessing() {
-        assert_eq!(guess_content_type("photo.jpg"), "image/jpeg");
-        assert_eq!(guess_content_type("photo.png"), "image/png");
-        assert_eq!(guess_content_type("photo.webp"), "image/webp");
-        assert_eq!(guess_content_type("file.txt"), "application/octet-stream");
-    }
-
-    #[test]
     fn path_validation_rejects_traversal() {
         assert!(!validate_image_path(""));
         assert!(!validate_image_path("../etc/passwd"));
@@ -367,33 +396,5 @@ mod tests {
         assert!(validate_image_path("my-image_001.png"));
         // Filenames with dots are fine (component-based check allows this)
         assert!(validate_image_path("file..name.jpg"));
-    }
-
-    #[test]
-    fn synthesize_width_style_valid() {
-        let style = synthesize_width_style("w800").unwrap();
-        assert_eq!(style.name, "w800");
-        let effects: Vec<serde_json::Value> = serde_json::from_value(style.effects).unwrap();
-        assert_eq!(effects.len(), 1);
-        assert_eq!(effects[0]["type"], "scale");
-        assert_eq!(effects[0]["width"], 800);
-    }
-
-    #[test]
-    fn synthesize_width_style_rejects_invalid() {
-        assert!(synthesize_width_style("thumbnail").is_none());
-        assert!(synthesize_width_style("w0").is_none());
-        assert!(synthesize_width_style("w9999").is_none());
-        assert!(synthesize_width_style("wabc").is_none());
-    }
-
-    #[test]
-    fn content_type_avif() {
-        assert_eq!(guess_content_type("photo.avif"), "image/avif");
-    }
-
-    #[test]
-    fn content_type_webp() {
-        assert_eq!(guess_content_type("photo.webp"), "image/webp");
     }
 }

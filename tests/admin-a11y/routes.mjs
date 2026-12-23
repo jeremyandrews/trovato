@@ -12,8 +12,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const doc = fs.readFileSync(path.join(here, '../../docs/admin/inventory.md'), 'utf8');
 const kernel = doc.split('<!-- kernel routes -->')[1].split('<!-- end kernel routes -->')[0];
 
-/** Not pages: an image and JSON endpoints. */
-const NOT_PAGES = new Set(['/admin/appearance/{theme}/screenshot', '/admin/appearance/customise/accent', '/admin/stage/current', '/admin/embed/status', '/admin/search/suggest']);
+/** Not pages: images and JSON endpoints. */
+const NOT_PAGES = new Set(['/admin/appearance/{theme}/screenshot', '/admin/config/image-styles/preview', '/admin/appearance/customise/accent', '/admin/stage/current', '/admin/embed/status', '/admin/search/suggest']);
 
 export const routes = kernel
   .split('\n')
@@ -76,6 +76,10 @@ export const SEEDED_PLUGINS = new Set(
 
 /** Routes whose instances are linked from another page than their parent path. */
 const LISTED_ON = {
+  // An image set's pages are linked from the image styles list, beside the
+  // styles (B478h).
+  '/admin/config/image-styles/sets/{name}/edit': '/admin/config/image-styles',
+  '/admin/config/image-styles/sets/{name}/delete': '/admin/config/image-styles',
   '/admin/structure/tags/{id}/edit': '/admin/structure/categories/{id}/tags',
   '/admin/structure/tags/{id}/delete': '/admin/structure/categories/{id}/tags',
   // A stage's compare, discard and publish result pages are linked from its

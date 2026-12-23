@@ -1687,6 +1687,15 @@ pre .tok-comment { color: var(--code-comment); }
     height: auto;
 }
 
+/* The link around an image is the image's box. As an inline block (a theme
+   gives `.lens a` one for its target size) it would shrink to its content,
+   and an image sized as a share of its box would then measure nothing: a
+   lazy one is never in view, so it never loads and never grows. */
+.lens .look-image > a,
+.look-image > a {
+    display: block;
+}
+
 .look-image figcaption {
     font-size: 0.85rem;
     color: var(--gray-600);

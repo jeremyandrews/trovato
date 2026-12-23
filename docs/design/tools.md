@@ -262,6 +262,12 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `search_query` | read | `search content` (and `access content`) |
 | `content_type_list` | read | `access content` |
 | `field_access_set` | write | `administer site` (a non administrator may give only the access they hold; a role may not change a field it may not see) |
+| `image_style_create` | write | `administer image styles` (the `trovato_image_styles` plugin on) |
+| `image_style_update` | write | `administer image styles` |
+| `image_style_delete` | destructive | `administer image styles` |
+| `image_set_create` | write | `administer image styles` |
+| `image_set_update` | write | `administer image styles` |
+| `image_set_delete` | destructive | `administer image styles` |
 | `category_list` | read | `access content` |
 | `category_list_tags` | read | `access content` |
 | `gather_run` | read | `access content` (and the query's own permission) |

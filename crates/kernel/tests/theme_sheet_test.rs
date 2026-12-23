@@ -31,6 +31,7 @@ const BASE_DOMAIN: &str = "theme-sheet-test.invalid";
 const DOMAIN_CHECK_SECRET: &str = "theme-sheet-test-domain-check-secret-0123456789";
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+const ONE_DAY: &str = "public, max-age=86400";
 const PRIVATE: &str = "private, max-age=300";
 
 /// The network only theme keys a test here may write; the default tenant's
@@ -470,9 +471,55 @@ fn a_child_theme_links_its_chain_then_the_sites_sheet() {
     });
 }
 
+/// BG30q: a theme's own sheet is kept a day only under its own content hash;
+/// a stock file reached through the theme, under the install's version. The
+/// install's version does not vouch for a theme's file, which can change
+/// without it.
+#[test]
+fn a_theme_sheet_is_kept_a_day_only_under_its_own_version() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let page = get(app, NETWORK_HOST, "/user/login", None).await;
+        let at =
+            page.body.find("/static/css/base.css?v=").unwrap() + "/static/css/base.css?v=".len();
+        let install = &page.body[at..at + page.body[at..].find('"').unwrap()];
+        let mast = std::fs::read(
+            common::project_root()
+                .join("crates/kernel/tests/fixtures/bg27c_themes/mast/static/css/mast.css"),
+        )
+        .unwrap();
+        let own = &hex::encode(sha2::Sha256::digest(&mast))[..16];
+        for (address, expected) in [
+            (format!("/static/themes/mast/css/mast.css?v={own}"), ONE_DAY),
+            ("/static/themes/mast/css/mast.css".to_string(), "no-cache"),
+            (
+                "/static/themes/mast/css/mast.css?v=0000000000000000".to_string(),
+                "no-cache",
+            ),
+            (
+                format!("/static/themes/mast/css/mast.css?v={install}"),
+                "no-cache",
+            ),
+            (
+                format!("/static/themes/mast/css/base.css?v={install}"),
+                ONE_DAY,
+            ),
+        ] {
+            let sheet = get(app, NETWORK_HOST, &address, None).await;
+            assert_eq!(sheet.status, StatusCode::OK, "{address}");
+            assert_eq!(
+                sheet.header(header::CACHE_CONTROL),
+                Some(expected),
+                "{address}"
+            );
+        }
+    });
+}
+
 /// `theme_asset(path=…)` versions a theme's own file by its content hash,
 /// computed at start; a file the theme does not have falls back to the
-/// kernel version; a path that would need escaping is refused.
+/// install's version; a path that would need escaping is refused.
 #[test]
 fn theme_asset_versions_a_theme_file_by_its_content() {
     run_test(async {
@@ -523,10 +570,11 @@ fn theme_asset_versions_a_theme_file_by_its_content() {
             missing,
             format!(
                 "/static/themes/keel/css/base.css?v={}",
-                trovato_kernel::update_status::running_version()
+                render("{{ asset_version() }}").await.unwrap()
             ),
-            "a stock file the theme falls back to: the kernel version"
+            "a stock file the theme falls back to: the install's version"
         );
+        assert!(!missing.contains(trovato_kernel::update_status::running_version()));
         for bad in [
             "{{ theme_asset(path='../x.css') }}",
             "{{ theme_asset(path='img/mark..old.txt') }}",

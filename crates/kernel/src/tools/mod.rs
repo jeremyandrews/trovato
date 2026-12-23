@@ -11,6 +11,7 @@ mod builtin;
 pub mod content_type_ops;
 mod definition;
 mod error;
+pub mod image_style_ops;
 mod invoke;
 mod item_ops;
 pub mod oauth_ops;

@@ -301,7 +301,11 @@ still passes the rate limit, the installation check and maintenance mode.
 
 **The key.** The SHA 256 of the tenant, the scheme (as the trusted proxy gate
 resolves it, so `X-Forwarded-Proto` counts only from `TRUSTED_PROXIES`), the
-lowercased host, the path and the raw query string. Two hosts, `http` and
+lowercased host, the path and the raw query string, and after it the version
+of the stylesheets and scripts the server holds
+([themes.md](../design/themes.md), "Asset versioning"), so an upgraded server
+does not serve a page stored by the build before it, which links the older
+files. Two hosts, `http` and
 `https`, and two query strings are four entries.
 
 **Invalidation.** Not by tag sets: one Redis hash maps each tag to a version,
@@ -352,7 +356,16 @@ the `ETag` gets a `304` with no body.
 | --- | --- |
 | Pagefind's content addressed files (`index/*.pf_index`, `fragment/*.pf_fragment`, `filter/*.pf_filter`, `pagefind.<hash>.pf_meta`) | `public, max-age=86400, immutable` |
 | Pagefind's fixed name files (`pagefind.js`, `wasm.<lang>.pagefind`, `pagefind-entry.json`, the UI files) | `no-cache`: revalidated on every use, now a `304` rather than a full download |
-| Every other static file | `public, max-age=86400` |
+| A stylesheet or script asked for with its current version (`?v=…`, as every kernel page links it) | `public, max-age=86400` |
+| A stylesheet or script with no version, or another than the server holds | `no-cache`: revalidated on every use, a `304` when nothing changed |
+| Every other static file (images, fonts) | `public, max-age=86400` |
+
+The version is a hash of the files' content
+([themes.md](../design/themes.md), "Asset versioning"), so the first page
+after an upgrade links the new files by new addresses. A cache in front must
+keep the query string in its key. When it also keeps pages
+(`EDGE_CACHE_S_MAXAGE` over 0), purge everything once every server is
+upgraded: a page it stored before links the older files until its time ends.
 
 The lifetime stays one day so removed content does not outlive it in caches.
 

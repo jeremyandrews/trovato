@@ -277,7 +277,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/delete` | `admin_user::delete_user` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/edit` | `admin_user::edit_user_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/users/{user_id}/sessions/{device_id}/revoke` | `sessions::admin_revoke_session` | pending |
-| users, roles, permissions, tokens, OAuth clients | POST | `/user/connected-apps` | `oauth_pages::disconnect` | (invoker) |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/connected-apps` | `oauth_pages::disconnect` | `oauth_consent_revoke` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/data-export` | `user_data_export::request` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/delete/confirm` | `user_delete::delete_confirm_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/delete/passkey/finish` | `user_delete::passkey_finish` | pending |
@@ -318,8 +318,14 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/customise` | `admin_customise::customise_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/preview` | `admin_customise::preview` | allowlisted: theme preview: keeps unsaved settings in the session alone, changes no site data |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/use` | `admin_customise::use_theme` | pending |
-| stage, workflow, configuration, appearance | POST | `/admin/config/oauth/registration` | `oauth_pages::set_registration` | (invoker) |
-| stage, workflow, configuration, appearance | POST | `/admin/config/oauth/{id}/revoke` | `oauth_pages::revoke_submit` | (invoker) |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/add` | `admin_image_style::add_style_submit` | `image_style_create` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/sets/add` | `admin_image_style::add_set_submit` | `image_set_create` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/sets/{name}/delete` | `admin_image_style::delete_set_submit` | `image_set_delete` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/sets/{name}/edit` | `admin_image_style::edit_set_submit` | `image_set_update` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/{name}/delete` | `admin_image_style::delete_style_submit` | `image_style_delete` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/{name}/edit` | `admin_image_style::edit_style_submit` | `image_style_update` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/oauth/registration` | `oauth_pages::set_registration` | `oauth_registration_set` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/oauth/{id}/revoke` | `oauth_pages::revoke_submit` | `oauth_client_revoke` |
 | stage, workflow, configuration, appearance | POST | `/admin/config/performance` | `admin_performance::handle_post` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/off` | `admin_site_plugins::turn_off` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/on` | `admin_site_plugins::turn_on` | pending |
