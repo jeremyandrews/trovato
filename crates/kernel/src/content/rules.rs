@@ -353,12 +353,13 @@ pub fn names(rule: &TypeRule) -> Vec<&str> {
     }
 }
 
-/// The names `rule` reads as a value of its own: every name but a
-/// condition's, which alone may be [`STATUS`].
-fn value_names(rule: &TypeRule) -> Vec<&str> {
+/// Whether `rule` reads [`STATUS`] as a value of its own, which only a
+/// condition may.
+fn status_as_value(rule: &TypeRule) -> bool {
     match rule {
-        TypeRule::RequiredWhen(r) => vec![r.field.as_str()],
-        other => names(other),
+        TypeRule::AtLeastOne(names) => names.iter().any(|n| n == STATUS),
+        TypeRule::Compare(c) => c.left == STATUS || c.right == STATUS,
+        TypeRule::RequiredWhen(r) => r.field == STATUS,
     }
 }
 
@@ -433,13 +434,13 @@ fn rule_problems(
     known: &HashSet<&str>,
 ) -> Vec<String> {
     let mut problems: Vec<String> = Vec::new();
+    let mut unknown: HashSet<&str> = HashSet::new();
     for name in names(rule) {
-        let problem = format!("'{name}' is not a field of this type");
-        if name != STATUS && !known.contains(name) && !problems.contains(&problem) {
-            problems.push(problem);
+        if name != STATUS && !known.contains(name) && unknown.insert(name) {
+            problems.push(format!("'{name}' is not a field of this type"));
         }
     }
-    if value_names(rule).contains(&STATUS) {
+    if status_as_value(rule) {
         problems.push(format!("'{STATUS}' may only be named in a condition"));
     }
     match rule {
@@ -599,7 +600,18 @@ pub fn check(
     if rules.is_empty() {
         return Vec::new();
     }
-    let changed = |name: &str| stored.is_none_or(|s| s.get(name) != input.get(name));
+    // Compared where they are held, so a lookup builds no value.
+    let changed = |name: &str| {
+        stored.is_none_or(|s| {
+            if name == STATUS {
+                s.status != input.status
+            } else if name == TITLE {
+                s.title != input.title
+            } else {
+                s.fields.get(name) != input.fields.get(name)
+            }
+        })
+    };
     let label = |name: &str| -> String {
         if name == TITLE {
             rules.title_label.clone()
@@ -624,7 +636,7 @@ pub fn check(
             warn!(rule = ?rule, "a rule names a field the type does not have; skipping it");
             continue;
         }
-        let unusable = value_names(rule).contains(&STATUS)
+        let unusable = status_as_value(rule)
             || matches!(rule, TypeRule::RequiredWhen(r) if r.when.all().is_empty());
         if unusable {
             warn!(rule = ?rule, "a rule the kernel cannot judge (status outside a condition, or no condition); skipping it");
@@ -676,7 +688,9 @@ pub fn check(
             }
             TypeRule::RequiredWhen(r) => {
                 let conditions = r.when.all();
-                if conditions.iter().all(|c| condition_holds(c, input))
+                if conditions
+                    .iter()
+                    .all(|c| condition_holds(c, input, definitions))
                     && is_empty(input.get(&r.field).as_deref())
                 {
                     let phrases: Vec<String> = conditions
@@ -724,9 +738,27 @@ fn condition_phrase(
     }
 }
 
-fn condition_holds(when: &RuleCondition, input: Values<'_>) -> bool {
+fn condition_holds(
+    when: &RuleCondition,
+    input: Values<'_>,
+    definitions: &[FieldDefinition],
+) -> bool {
     let value = input.get(&when.field);
+    let boolean = definitions
+        .iter()
+        .any(|d| d.field_name == when.field && matches!(d.field_type, FieldType::Boolean));
     match &when.equals {
+        // A Boolean reads as the form reads it: every value the field
+        // accepts as unchecked (`false`, `0`, `"false"`, `"off"`, absent) is
+        // `""`, every checked one `"1"`.
+        Some(equals) if boolean => {
+            let text = if crate::content::field_value::form_checked(first(value.as_deref())) {
+                "1"
+            } else {
+                ""
+            };
+            text == equals.trim()
+        }
         Some(equals) => condition_text(value.as_deref()) == equals.trim(),
         None => when.not_empty && !is_empty(value.as_deref()),
     }
@@ -1184,6 +1216,47 @@ mod tests {
         );
         assert_eq!(judged(&one, None, json!({ "seats": 2 })).len(), 1);
         assert!(judged(&one, None, json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_condition_on_a_boolean_reads_every_value_the_field_accepts() {
+        let rules = listed();
+        for unchecked in [
+            json!(false),
+            json!(0),
+            json!("0"),
+            json!("false"),
+            json!("off"),
+            json!(""),
+            json!({ "value": "false" }),
+            Value::Null,
+        ] {
+            assert_eq!(
+                judged(&rules, Some(1), json!({ "online": unchecked })).len(),
+                1,
+                "{unchecked} reads as not checked"
+            );
+        }
+        for checked in [
+            json!(true),
+            json!(1),
+            json!("1"),
+            json!("true"),
+            json!("on"),
+            json!({ "value": true }),
+        ] {
+            assert!(
+                judged(&rules, Some(1), json!({ "online": checked })).is_empty(),
+                "{checked} reads as checked"
+            );
+        }
+        let when_checked = rules_of(json!({ "rules": [{ "required_when": { "field": "body",
+            "when": { "field": "online", "equals": "1" } } }] }));
+        assert_eq!(
+            judged(&when_checked, None, json!({ "online": "true" })).len(),
+            1
+        );
+        assert!(judged(&when_checked, None, json!({ "online": "off" })).is_empty());
     }
 
     #[test]
