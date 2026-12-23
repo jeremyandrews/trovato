@@ -31,9 +31,11 @@ use trovato_kernel::gather::{
     DisplayFormat, FilterOperator, FilterValue, JoinType, PagerConfig, PagerStyle, QueryContext,
     QueryDefinition, QueryDisplay, QueryFilter, QueryRelationship, RelationshipMode,
 };
-use trovato_kernel::models::Item;
+use trovato_kernel::menu::docs::{CardLink, cards};
+use trovato_kernel::menu::navigation::invalidate_config_menus;
 use trovato_kernel::models::item::UpdateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::{CreateMenuLink, Item, MenuLink};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -1016,5 +1018,74 @@ fn a_declaring_plugin_that_cannot_be_asked_refuses() {
             !may(huge, "view", &editor).await,
             "a plugin that never saw the item cannot be overruled by a role"
         );
+    });
+}
+
+/// A docs card is decided on the page as stored, as the page itself is: a
+/// translation that says otherwise in a field the plugin reads opens nothing.
+#[test]
+fn a_translation_does_not_open_a_docs_card_a_plugin_refuses() {
+    run_test(async {
+        let app = app();
+        common::ensure_translation_table(app);
+        app.ensure_plugin_enabled("trovato_content_translation")
+            .await;
+        let made = track(app);
+        let author = plain_user(&made).await;
+        let mut paths = Vec::new();
+        for audience in ["draft_only", "everyone"] {
+            let fields = |audience: &str, body: &str| serde_json::json!({ "field_audience": audience, "field_body": body });
+            let id = item_with(
+                &made,
+                FIELDS_TYPE,
+                audience,
+                author,
+                true,
+                fields(audience, "English."),
+            )
+            .await;
+            sqlx::query(
+                "INSERT INTO item_translation (item_id, language, title, fields) \
+                 VALUES ($1, 'it', 'Guida', $2)",
+            )
+            .bind(id)
+            .bind(fields("everyone", "Italiano."))
+            .execute(&app.db)
+            .await
+            .unwrap();
+            let link = MenuLink::create(
+                &app.db,
+                CreateMenuLink {
+                    menu_name: Some("docs".to_string()),
+                    path: format!("/item/{id}"),
+                    title: audience.to_string(),
+                    parent_id: None,
+                    weight: None,
+                    hidden: None,
+                    plugin: None,
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            )
+            .await
+            .unwrap();
+            let db = app.db.clone();
+            common::defer_cleanup(move || async move {
+                MenuLink::delete(&db, link.id).await.ok();
+                invalidate_config_menus();
+            });
+            paths.push(format!("/it/item/{id}"));
+        }
+        invalidate_config_menus();
+
+        // Without `access content`, whose fast path asks no plugin about a
+        // published item.
+        let viewer = UserContext::authenticated(author, vec!["view any content".to_string()]);
+        let links: Vec<CardLink<'_>> = paths
+            .iter()
+            .map(|path| CardLink { title: "", path })
+            .collect();
+        let cards = cards(&app.state, &viewer, "it", &links).await;
+        let openings: Vec<_> = cards.iter().map(|c| c.summary.as_deref()).collect();
+        assert_eq!(openings, [None, Some("Italiano.")]);
     });
 }

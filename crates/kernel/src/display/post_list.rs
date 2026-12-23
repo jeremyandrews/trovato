@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::lens;
 use super::listing::Row;
-use crate::theme::settings::{FeaturedImages, PostList};
+use crate::theme::settings::{FeaturedImages, PostList, Signature};
 
 /// The most category sections a `sections` list draws.
 pub const SECTION_LIMIT: usize = 4;
@@ -81,8 +81,7 @@ pub struct Group {
 /// brief.
 fn briefed(state: &crate::state::AppState, shape: Shape) -> bool {
     shape.post_list == Some(PostList::Dense)
-        && state.theme().current_signature()
-            == Some(crate::theme::settings::Signature::MostDiscussed)
+        && state.theme().current_signature() == Some(Signature::MostDiscussed)
 }
 
 /// The groups of `rows` under `shape`. `category_of` names each row's first
@@ -272,9 +271,11 @@ pub const LEAD_STORIES: usize = 3;
 /// field access filter) as the active theme's `post_list` asks: through its
 /// lens, with or without the list image, grouped. One more query, for the
 /// category labels, only for `sections`, and for `log` when a
-/// post has no place. With `lead`, the first [`LEAD_STORIES`] rows are drawn above the
+/// post has no place. `signature` is the front page's, `None` for any other
+/// list. With `lead`, the first [`LEAD_STORIES`] rows are drawn above the
 /// list instead of in it, so none appears twice, and through the summary
-/// lens whatever the list's, in the same batch. `also_files` are resolved
+/// lens whatever the list's, in the same batch. With `project` the list
+/// stands under the page's "News" heading. `also_files` are resolved
 /// in the rows' file lookup and returned in [`Drawn::files`].
 pub async fn render(
     state: &crate::state::AppState,
@@ -283,14 +284,14 @@ pub async fn render(
     language: &str,
     stage_ids: &[Uuid],
     also_files: &[Uuid],
-    lead: bool,
+    signature: Option<Signature>,
 ) -> Drawn {
     if rows.is_empty() && also_files.is_empty() {
         return Drawn::default();
     }
     let settings = state.theme().current_settings();
     let shape = Shape::of(settings.post_list, settings.featured_images);
-    let held = if lead {
+    let held = if signature == Some(Signature::Lead) {
         rows.len().min(LEAD_STORIES)
     } else {
         0
@@ -300,7 +301,11 @@ pub async fn render(
     let newest = newest(&rows);
     let mut options = super::listing::Options::new(shape.lens(), language, stage_ids);
     // Under a heading of its own each post's title is one level further down.
-    options.heading_level = if labelled || held > 0 { 2 } else { 1 };
+    options.heading_level = if labelled || held > 0 || signature == Some(Signature::Project) {
+        2
+    } else {
+        1
+    };
     options.image = Some(shape.image);
     options.categories = Some(&categories);
     options.also_files = also_files;
@@ -407,6 +412,7 @@ mod tests {
             },
             files: HashMap::new(),
             comments: None,
+            comment_mode: None,
         }
     }
 

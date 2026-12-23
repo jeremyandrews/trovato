@@ -1076,18 +1076,20 @@ impl ThemeEngine {
             })
             .collect();
 
-        // A syntax error is named with its file and Tera's message (B138).
-        check_templates_parse(&files)?;
-
         let mut tera = Tera::default();
-        tera.add_template_files(files).map_err(|e| {
+        if let Err(e) = tera.add_template_files(files.clone()) {
+            // A syntax error is named with its file and Tera's message
+            // (B138). The files are parsed one by one only when loading
+            // fails: every theme loads the stock templates again, and a
+            // second parse of each would double a start's template work.
+            check_templates_parse(&files)?;
             // Every file parsed, so this is how they fit together: an
             // `extends` or macro import naming a template that is not loaded.
-            anyhow::anyhow!(
+            anyhow::bail!(
                 "templates on the search path do not load together: {}",
                 tera_error_text(&e)
-            )
-        })?;
+            );
+        }
 
         // Register custom filters
         Self::register_filters(&mut tera, locale);

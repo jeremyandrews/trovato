@@ -1,0 +1,140 @@
+name = "Pietra"
+description = "A family journal: each story whole on the front page with its lead photo and a byline that shows whose voice it is, comments as a conversation on soft cards, Fraunces headings over Source Serif 4, light and dark."
+for = "Home and family journals"
+screenshot = "screenshot.png"
+screenshot_dark = "screenshot-dark.png"
+font_budget_kb = 190
+font_budget_reason = "Fraunces headings over Source Serif 4 roman and italic, 166 KB; 190 lets an owner set Atkinson Hyperlegible Next headings over Source Serif 4 (186 KB)"
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "family"
+
+[options]
+fonts = ["fraunces", "source-serif-4", "atkinson-hyperlegible-next", "system-serif", "system-sans"]
+header_style = ["centered", "photo"]
+post_list = ["full", "cards", "titles"]
+featured_images = ["on", "off"]
+
+[defaults]
+palette = "travertino"
+font_heading = "fraunces"
+font_body = "source-serif-4"
+header_style = "centered"
+post_list = "full"
+featured_images = "on"
+line_length = "medium"
+density = "airy"
+
+
+[[palettes]]
+id = "travertino"
+name = "Travertino"
+
+[palettes.light]
+page = "oklch(0.975 0.01 85)"
+surface = "oklch(0.955 0.014 80)"
+surface-quote = "oklch(0.94 0.01 85)"
+surface-code = "oklch(0.94 0.01 85)"
+surface-header = "oklch(0.955 0.014 80)"
+text = "oklch(0.29 0.02 60)"
+text-muted = "oklch(0.492 0.017 65)"
+text-faint = "oklch(0.492 0.017 65)"
+border = "oklch(0.65 0.01 85)"
+accent = "oklch(0.5 0.12 40)"
+ok = "oklch(0.34 0.105 145)"
+warn = "oklch(0.505 0.106 75)"
+error = "oklch(0.52 0.16 25)"
+diff-add = "oklch(0.955 0.04 145)"
+diff-del = "oklch(0.865 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.22 0.015 60)"
+surface = "oklch(0.25 0.015 60)"
+surface-quote = "oklch(0.27 0.015 60)"
+surface-code = "oklch(0.27 0.015 60)"
+surface-header = "oklch(0.25 0.015 60)"
+text = "oklch(0.93 0.012 85)"
+text-muted = "oklch(0.673 0.013 74)"
+text-faint = "oklch(0.673 0.013 74)"
+border = "oklch(0.51 0.015 60)"
+accent = "oklch(0.78 0.1 45)"
+ok = "oklch(0.78 0.12 145)"
+warn = "oklch(0.673 0.12 75)"
+error = "oklch(0.687 0.16 25)"
+diff-add = "oklch(0.25 0.04 145)"
+diff-del = "oklch(0.37 0.06 25)"
+
+[[palettes]]
+id = "cotto"
+name = "Cotto"
+
+[palettes.light]
+page = "oklch(0.97 0.016 60)"
+surface = "oklch(0.95 0.016 60)"
+surface-quote = "oklch(0.935 0.016 60)"
+surface-code = "oklch(0.935 0.016 60)"
+surface-header = "oklch(0.95 0.016 60)"
+text = "oklch(0.3 0.03 40)"
+text-muted = "oklch(0.489 0.026 44)"
+text-faint = "oklch(0.489 0.026 44)"
+border = "oklch(0.647 0.016 60)"
+accent = "oklch(0.47 0.13 32)"
+ok = "oklch(0.33 0.103 145)"
+warn = "oklch(0.501 0.105 75)"
+error = "oklch(0.516 0.16 25)"
+diff-add = "oklch(0.95 0.04 145)"
+diff-del = "oklch(0.86 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.21 0.02 40)"
+surface = "oklch(0.24 0.02 40)"
+surface-quote = "oklch(0.26 0.02 40)"
+surface-code = "oklch(0.26 0.02 40)"
+surface-header = "oklch(0.24 0.02 40)"
+text = "oklch(0.93 0.014 60)"
+text-muted = "oklch(0.666 0.016 51)"
+text-faint = "oklch(0.666 0.016 51)"
+border = "oklch(0.505 0.02 40)"
+accent = "oklch(0.79 0.1 40)"
+ok = "oklch(0.78 0.12 145)"
+warn = "oklch(0.664 0.12 75)"
+error = "oklch(0.678 0.16 25)"
+diff-add = "oklch(0.24 0.04 145)"
+diff-del = "oklch(0.36 0.06 25)"
+
+[[palettes]]
+id = "oliveto"
+name = "Oliveto"
+
+[palettes.light]
+page = "oklch(0.975 0.008 110)"
+surface = "oklch(0.955 0.008 110)"
+surface-quote = "oklch(0.94 0.008 110)"
+surface-code = "oklch(0.94 0.008 110)"
+surface-header = "oklch(0.955 0.008 110)"
+text = "oklch(0.28 0.025 120)"
+text-muted = "oklch(0.49 0.02 119)"
+text-faint = "oklch(0.49 0.02 119)"
+border = "oklch(0.65 0.008 110)"
+accent = "oklch(0.46 0.09 130)"
+ok = "oklch(0.34 0.105 145)"
+warn = "oklch(0.506 0.106 75)"
+error = "oklch(0.52 0.16 25)"
+diff-add = "oklch(0.955 0.04 145)"
+diff-del = "oklch(0.865 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.21 0.015 120)"
+surface = "oklch(0.24 0.015 120)"
+surface-quote = "oklch(0.26 0.015 120)"
+surface-code = "oklch(0.26 0.015 120)"
+surface-header = "oklch(0.24 0.015 120)"
+text = "oklch(0.93 0.01 100)"
+text-muted = "oklch(0.666 0.012 109)"
+text-faint = "oklch(0.666 0.012 109)"
+border = "oklch(0.504 0.015 120)"
+accent = "oklch(0.8 0.09 125)"
+ok = "oklch(0.78 0.12 145)"
+warn = "oklch(0.666 0.12 75)"
+error = "oklch(0.68 0.16 25)"
+diff-add = "oklch(0.24 0.04 145)"
+diff-del = "oklch(0.36 0.06 25)"

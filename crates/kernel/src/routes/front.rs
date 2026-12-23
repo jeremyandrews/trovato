@@ -30,11 +30,13 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use serde::Deserialize;
 use tower::ServiceExt;
 use tower_sessions::Session;
 
 use uuid::Uuid;
 
+use crate::menu::docs::CardLink;
 use crate::middleware::language::{ResolvedLanguage, text_direction_for_language};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{SiteConfig, UrlAlias};
@@ -102,6 +104,13 @@ pub(crate) async fn render_front_page(
     inject_site_context(state, session, &mut context, "/").await;
     if let Some(aside) = aside {
         prepend_to_region(&mut context, "sidebar", &aside);
+    }
+    if state.theme().current_signature() == Some(Signature::Project)
+        && let Some(docs) = context.get("menus_by_name").and_then(|m| m.get("docs"))
+        && let Ok(links) = Vec::<CardLink<'_>>::deserialize(docs)
+    {
+        let cards = crate::menu::docs::cards(state, &viewer, &active_language, &links).await;
+        context.insert("docs_cards", &cards);
     }
 
     match state.theme().render_page(
@@ -496,17 +505,15 @@ async fn render_promoted_listing(
         .list_promoted(limit * 3, 0)
         .await
         .unwrap_or_default();
-    // Only a theme that shows comment counts (`most_discussed`: its aside
-    // and its dense rows) keeps them.
+    // Each candidate's stored count of published comments, loaded with it:
+    // a row template reads it as `item.comment_count` (Pietra's "Comments
+    // (n)" link), and a `most_discussed` theme's aside and dense rows show
+    // it. A comment purges its item's tag, so a cached page follows it.
     let signature = state.theme().current_signature();
-    let comments: HashMap<Uuid, i64> = if signature == Some(Signature::MostDiscussed) {
-        candidates
-            .iter()
-            .map(|p| (p.item.id, i64::from(p.comment_count)))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let comments: HashMap<Uuid, i64> = candidates
+        .iter()
+        .map(|p| (p.item.id, i64::from(p.comment_count)))
+        .collect();
     let candidates = candidates.into_iter().map(|p| p.item).collect();
     let mut promoted = state
         .items()
@@ -523,7 +530,7 @@ async fn render_promoted_listing(
     }
     let sidebar = state.theme().current_settings().sidebar;
     let stories = Stories {
-        lead: signature == Some(Signature::Lead),
+        signature,
         // "Latest from each author": each author's newest item, newest
         // first. By `created`, not list order: the list puts sticky items
         // first.
@@ -560,8 +567,8 @@ async fn render_promoted_listing(
 
 /// What a theme's signature asks of the front page's list.
 struct Stories {
-    /// The first rows are drawn above the list.
-    lead: bool,
+    /// The theme's signature.
+    signature: Option<Signature>,
     /// The items "Latest from each author" names, in order, when the
     /// sidebar is on.
     latest: Option<Vec<Uuid>>,
@@ -630,6 +637,7 @@ async fn draw_promoted(
             fields: item.fields,
             files: std::collections::HashMap::new(),
             comments: stories.comments.get(&item.id).copied(),
+            comment_mode: item.comment_mode,
         })
         .collect();
     let aside = match &stories.latest {
@@ -647,7 +655,7 @@ async fn draw_promoted(
         language,
         &[LIVE_STAGE_ID],
         also,
-        stories.lead,
+        stories.signature,
     )
     .await;
     drawn.html = if has_rows {

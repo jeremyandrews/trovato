@@ -27,6 +27,7 @@ use super::plan::{
 };
 use super::tree::DisplayTree;
 use super::{draw, load, plan, store};
+use crate::content::comment_settings::{CommentMode, effective_mode};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -50,14 +51,17 @@ pub struct Row {
     pub files: HashMap<Uuid, Value>,
     /// Its stored comment count, when the list loaded it.
     pub comments: Option<i64>,
+    /// Its own comment setting (`item.comment_mode`), when it overrides its
+    /// type's.
+    pub comment_mode: Option<String>,
 }
 
 impl Row {
     /// A row from a gather's result row: `id`, `type` (else `item_type`),
     /// `title`, `fields` (already cut by the gather's field access pass),
-    /// `url`, `created`, `changed`, `author`, `files` and `comment_count`, as the gather
-    /// service resolved them. A row whose gather projected fields one by one
-    /// has its `field_*` keys as its fields.
+    /// `url`, `created`, `changed`, `author`, `files`, `comment_count` and
+    /// `comment_mode`, as the gather service resolved them. A row whose gather
+    /// projected fields one by one has its `field_*` keys as its fields.
     pub fn from_gather(row: &Value, item_type: Option<&str>) -> Option<Self> {
         let id = match row.get("id")? {
             Value::String(s) => Uuid::parse_str(s).ok(),
@@ -121,6 +125,10 @@ impl Row {
             },
             files,
             comments: row.get("comment_count").and_then(Value::as_i64),
+            comment_mode: row
+                .get("comment_mode")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         })
     }
 }
@@ -303,7 +311,11 @@ const CATEGORY_LOOKS: &[&str] = &[
 /// type registered without its fields), that body as a long text field, and
 /// likewise a summary as a text field, so a teaser never loses the text a
 /// row holds.
-fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<FieldDefinition> {
+pub(crate) fn definitions_for(
+    state: &AppState,
+    item_type: &str,
+    rows: &[&Value],
+) -> Vec<FieldDefinition> {
     let mut definitions = state
         .content_types()
         .get(item_type)
@@ -312,7 +324,7 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
     if lens::body_field(&definitions).is_none()
         && let Some(name) = lens::BODY_FIELD_NAMES
             .iter()
-            .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
+            .find(|name| rows.iter().any(|fields| fields.get(**name).is_some()))
     {
         definitions.push(FieldDefinition::new(name, FieldType::TextLong).label("Body"));
     }
@@ -321,7 +333,7 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
     if lens::summary_field(&definitions).is_none()
         && let Some(name) = lens::SUMMARY_FIELD_NAMES
             .iter()
-            .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
+            .find(|name| rows.iter().any(|fields| fields.get(**name).is_some()))
     {
         definitions.push(
             FieldDefinition::new(name, FieldType::Text { max_length: None }).label("Summary"),
@@ -378,7 +390,11 @@ pub async fn render(
         .map(|r| r.item_type.clone())
         .collect::<BTreeSet<_>>()
     {
-        let of_type: Vec<&Row> = rows.iter().filter(|r| r.item_type == item_type).collect();
+        let of_type: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r.item_type == item_type)
+            .map(|r| &r.fields)
+            .collect();
         let definitions = definitions_for(state, &item_type, &of_type);
         let mut resolved = with_image_rule(
             store::resolve(&item_type, options.lens, &definitions),
@@ -512,6 +528,7 @@ pub async fn render(
     };
     let theme = state.theme();
     let tera = theme.tera();
+    let comments_enabled = state.comments_if_enabled().is_some();
     let mut listing = Listing {
         files: options
             .also_files
@@ -529,6 +546,15 @@ pub async fn render(
             _ => resolved,
         };
         let comments = row.comments;
+        // A row links to its thread by this count, so it has one only where
+        // the item's page shows the thread (`routes::comment::render_thread`).
+        let in_thread = comments.filter(|_| {
+            comments_enabled
+                && effective_mode(
+                    row.comment_mode.as_deref(),
+                    state.content_types().cached_comment_mode(&row.item_type),
+                ) != CommentMode::Hidden
+        });
         let mut meta = row.meta;
         if meta.type_label.is_none() {
             meta.type_label = type_label.clone();
@@ -571,7 +597,7 @@ pub async fn render(
         }
         listing.behaviours.extend(tree.behaviours.iter().copied());
         let html = if options.templates {
-            render_row(tera, &tree, &item, &log, brief.as_ref())
+            render_row(tera, &tree, &item, in_thread, &log, brief.as_ref())
         } else {
             String::new()
         };
@@ -614,6 +640,7 @@ pub(super) fn render_row(
     tera: &tera::Tera,
     tree: &DisplayTree,
     item: &ItemData,
+    comments: Option<i64>,
     log: &super::log::Log,
     brief: Option<&super::brief::Brief>,
 ) -> String {
@@ -634,8 +661,14 @@ pub(super) fn render_row(
             "type": item.item_type,
             "title": item.title,
             "url": tree.lens.url,
+            "created": item.meta.created,
+            // The stored count of published comments, when the list loaded
+            // it and the item's page shows its thread: already on the row,
+            // so a link to the thread costs nothing.
+            "comment_count": comments,
         }),
     );
+    context.insert("author", &item.meta.author);
     context.insert("log", log);
     if let Some(brief) = brief {
         context.insert("brief", brief);

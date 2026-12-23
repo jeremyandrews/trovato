@@ -35,6 +35,8 @@
         {% set level = comment.depth + 3 %}{% if level > 6 %}{% set level = 6 %}{% endif %}
         <li class="comments__item">
         <article class="comment comment--depth-{{ comment.depth }}{% if comment.depth > 6 %} comment--deep{% endif %}" id="comment-{{ comment.id }}">
+            {#- A theme that draws an avatar beside each comment puts it here. #}
+            {%- include "elements/comment-avatar.html" ignore missing %}
             <h{{ level }} class="comment__heading">
                 <span class="comment__author">{% if comment.author_url %}<a href="{{ comment.author_url }}">{{ author }}</a>{% else %}{{ author }}{% endif %}</span>
                 <time class="comment__date" datetime="{{ comment.created }}">{{ comment.created | format_date(time=true) }}</time>
@@ -47,6 +49,8 @@
             {% elif comment.depth >= 4 and comment.in_reply_to_earlier_page %}
             <p class="comment__in-reply-to">{{ t(s="In reply to a comment on an earlier page") }}</p>
             {% endif %}
+            {#- A theme that says whom a reply above depth 4 answers puts it here. #}
+            {%- include "elements/comment-in-reply-to.html" ignore missing %}
             {% if comment.tombstone %}
             <p class="comment__body">{{ t(s="Comment deleted") }}</p>
             {% elif comment.body_html %}

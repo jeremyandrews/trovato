@@ -1,0 +1,7 @@
+{#- The sidebars after the body: see elements/sidebar-before.html. -#}
+{% if regions is defined and regions.sidebar is defined and regions.sidebar is not containing('class="tile tile--docs_tree ') %}
+{% set region_name = "sidebar" %}{% set region_class = "page-layout__sidebar" %}
+{% include "elements/region.html" %}
+{% endif %}
+{% set region_name = "sidebar_second" %}{% set region_class = "page-layout__sidebar" %}
+{% include "elements/region.html" %}

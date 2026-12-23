@@ -12,6 +12,7 @@
     "most-discussed.spec.mjs": 144,
     "owner-screens.spec.mjs": 1092,
     "performance.spec.mjs": 2570,
+    "project.spec.mjs": 800,
     "reduced-motion.spec.mjs": 159,
     "reflow.spec.mjs": 155,
     "structure.spec.mjs": 205,

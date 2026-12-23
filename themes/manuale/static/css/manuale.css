@@ -1,0 +1,932 @@
+/* Manuale: a project's manual. The front page opens on the project's name
+   over its documentation, numbered like chapters; a docs page keeps the
+   navigation tree and the page's contents beside the text. Colours are the
+   palette's, from the site's sheet; sizes are rem or em; layout uses logical
+   properties, so right to left pages mirror it. */
+
+:root {
+    --ma-gap: calc(1.5rem * var(--space-scale));
+    --ma-hairline: 0.0625rem solid var(--border);
+    --ma-small: 0.875rem;
+    --ma-side: 15rem;
+    --ma-header: 4rem;
+    /* How far a sticky column stays below the window's top. */
+    --ma-top: 1rem;
+    --shadow-xs: none;
+    --shadow-sm: none;
+    --shadow: none;
+    --shadow-lg: none;
+    --shadow-table: none;
+    --shadow-glow: none;
+    --radius: 0.375rem;
+    --radius-lg: 0.5rem;
+    --radius-xl: 0.5rem;
+    --radius-2xl: 0.5rem;
+    --gradient-hero: none;
+}
+
+body {
+    font-family: var(--font-body);
+    font-size: calc(1.0625rem * var(--text-scale));
+    line-height: var(--leading);
+    color: var(--text);
+    background: var(--page);
+    overflow-wrap: break-word;
+}
+
+h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-heading);
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+    color: var(--text);
+}
+
+h1 { font-size: clamp(1.875rem, 1.5rem + 1.5vw, 2.5rem); }
+h2 { font-size: 1.5rem; }
+h3 { font-size: 1.1875rem; }
+h4, h5, h6 { font-size: 1.0625rem; }
+
+a {
+    color: var(--accent);
+    text-decoration-line: underline;
+    text-decoration-thickness: from-font;
+    text-underline-offset: 0.15em;
+}
+
+.container {
+    max-inline-size: 82rem;
+    padding-inline: 1.25rem;
+}
+
+/* ═══ Header: the name, then the navigation and the language switcher at the
+   inline end, wrapping where they do not fit. ═══ */
+.header {
+    background: var(--page);
+    border-block-end: var(--ma-hairline);
+}
+
+.theme-header--plain .header {
+    border-block-end-color: transparent;
+}
+
+.site-header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.25rem;
+    align-items: center;
+    max-inline-size: 82rem;
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+}
+
+.site-header > .container {
+    flex: 1 1 18rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.5rem;
+    align-items: center;
+    justify-content: space-between;
+    min-inline-size: 0;
+    max-inline-size: none;
+    margin: 0;
+    padding: 0.625rem 0;
+}
+
+.site-header > .region--header {
+    flex: 0 1 auto;
+    max-inline-size: 100%;
+    margin: 0;
+    padding: 0.625rem 0;
+}
+
+.site-branding {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.75rem;
+    align-items: baseline;
+}
+
+.site-branding,
+.site-branding > * {
+    min-inline-size: 0;
+}
+
+.site-branding__name {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    max-inline-size: 100%;
+    font-family: var(--font-heading);
+    font-weight: 800;
+    font-size: 1.25rem;
+    line-height: 1.3;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    text-decoration: none;
+}
+
+.site-branding__slogan {
+    color: var(--text-muted);
+    font-size: var(--ma-small);
+}
+
+.site-nav,
+.site-nav ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.site-nav__link {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    padding: 0;
+    font: inherit;
+    font-size: 0.9375rem;
+    color: var(--text);
+    text-decoration-line: none;
+    background: none;
+    border: 0;
+}
+
+.site-nav__link:hover {
+    text-decoration-line: underline;
+}
+
+.site-nav__link[aria-current="page"] {
+    font-weight: 700;
+    text-decoration-line: underline;
+    text-decoration-thickness: 0.125rem;
+    text-decoration-color: var(--accent);
+    text-underline-offset: 0.35em;
+}
+
+.site-nav__toggle {
+    min-block-size: 1.5rem;
+    padding: 0.125rem 0.75rem;
+    font: inherit;
+    color: var(--text);
+    background: none;
+    border: 0.0625rem solid var(--control-border);
+    border-radius: var(--radius);
+}
+
+/* The switcher is a `nav` named by its label, so the tile's own title would
+   say it twice. */
+.region--header .tile--language_switcher .tile__title {
+    display: none;
+}
+
+.tile-language-switcher__list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.region .tile .tile-language-switcher__list a {
+    display: block;
+    min-inline-size: 2rem;
+    padding: 0.0625rem 0.4375rem;
+    font-size: var(--ma-small);
+    line-height: 1.5rem;
+    text-align: center;
+    color: var(--text);
+    text-decoration-line: none;
+    border-radius: var(--radius);
+}
+
+.region .tile .tile-language-switcher__list a:hover {
+    text-decoration-line: underline;
+}
+
+.region .tile .tile-language-switcher__list a[aria-current] {
+    padding: 0 0.375rem;
+    font-weight: 700;
+    border: 0.0625rem solid var(--control-border);
+}
+
+/* `compact` stays in view from 64rem, where it is one row of a fixed height
+   whose navigation scrolls rather than wraps, and the page's anchors land
+   below it. A header an owner gave more than the switcher is as tall as
+   what it holds, so it scrolls away. */
+@media (min-width: 64rem) {
+    :root:has(.theme-header--compact):not(:has(.site-navigation, .region--header .tile:not(.tile--language_switcher))) {
+        --ma-top: calc(var(--ma-header) + 1rem);
+        scroll-padding-block-start: calc(var(--ma-header) + 0.5rem);
+
+        & .header {
+            position: sticky;
+            inset-block-start: 0;
+            z-index: 10;
+        }
+
+        & .site-header,
+        & .site-header > .container {
+            flex-wrap: nowrap;
+            block-size: var(--ma-header);
+        }
+
+        /* One line: the slogan gives way first, then the navigation, and
+           the name keeps the least width. */
+        & .site-branding {
+            flex: 0 1000 auto;
+            flex-wrap: nowrap;
+            min-inline-size: 12rem;
+        }
+
+        & :is(.site-branding__name, .site-branding__slogan) {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        & .site-branding__name {
+            display: block;
+        }
+
+        & .site-branding__slogan {
+            flex-shrink: 1000;
+        }
+
+        & .site-nav {
+            flex-wrap: nowrap;
+            overflow-x: auto;
+            /* Room for a focus ring inside the box that scrolls. */
+            padding: 0.5rem;
+            white-space: nowrap;
+        }
+
+        & .site-nav ul {
+            flex-wrap: nowrap;
+        }
+
+        & .site-nav__item {
+            display: flex;
+            gap: 1.25rem;
+        }
+    }
+}
+
+/* ═══ The front page: the project's name behind a spine in the accent, its
+   documentation as numbered chapters, then the news. ═══ */
+.project {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: calc(2 * var(--ma-gap));
+    padding-block: var(--ma-gap);
+}
+
+.project__intro {
+    padding-block: 0.25rem;
+    padding-inline-start: clamp(1rem, 0.5rem + 2vw, 2rem);
+    border-inline-start: 0.5rem solid var(--accent);
+}
+
+.project__name {
+    margin: 0;
+    font-size: clamp(2.5rem, 1.75rem + 4vw, 4.75rem);
+    font-weight: 800;
+    line-height: 1.05;
+    letter-spacing: -0.035em;
+}
+
+.project__slogan {
+    max-inline-size: 36rem;
+    margin-block: 0.75rem 0;
+    font-size: clamp(1.125rem, 1rem + 0.6vw, 1.5rem);
+    line-height: 1.4;
+    color: var(--text-muted);
+}
+
+.project__start {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-block-start: 1.5rem;
+}
+
+.project__button {
+    max-inline-size: 100%;
+    padding: 0.625rem 1.25rem;
+    font-weight: 700;
+    line-height: 1.4;
+    color: var(--accent);
+    text-decoration-line: none;
+    border: 0.125rem solid var(--accent);
+    border-radius: var(--radius);
+}
+
+.project__button:first-child {
+    color: var(--on-primary);
+    background: var(--accent);
+}
+
+.project__button:hover {
+    text-decoration-line: underline;
+}
+
+/* A label sits on a rule, a chapter's number in the code face. */
+.project__label {
+    margin-block: 0 var(--ma-gap);
+    padding-block-end: 0.5rem;
+    border-block-end: 0.125rem solid var(--text);
+}
+
+.project__cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+    gap: 1rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    counter-reset: chapter;
+}
+
+.project__card {
+    padding: 1rem 1.25rem 1.25rem;
+    background: var(--surface);
+    border: var(--ma-hairline);
+    border-radius: var(--radius-lg);
+    counter-increment: chapter;
+}
+
+.project__card::before {
+    content: counter(chapter, decimal-leading-zero) / "";
+    font-family: var(--font-code);
+    font-size: var(--ma-small);
+    color: var(--accent);
+}
+
+.project__card-title {
+    margin-block: 0.25rem 0;
+}
+
+.project__card-title a,
+.post-list .lens__title a,
+.post-list .field--look-text_linked a {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    max-inline-size: 100%;
+    color: var(--text);
+    text-decoration-line: none;
+}
+
+:is(.project__card-title, .post-list .lens__title, .post-list .field--look-text_linked) a:is(:hover, :focus-visible) {
+    color: var(--accent);
+    text-decoration-line: underline;
+}
+
+.project__card-summary {
+    margin-block: 0.375rem 0;
+    font-size: 0.9375rem;
+    line-height: 1.5;
+    color: var(--text-muted);
+}
+
+.front-listing {
+    margin: 0;
+}
+
+/* ═══ Lists of posts ═══ */
+.post-list--cards {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+    gap: 1rem;
+}
+
+.post-list--cards .lens--card {
+    background: var(--surface);
+    border: var(--ma-hairline);
+    border-radius: var(--radius-lg);
+    padding-block: 1rem 1.25rem;
+    font-size: 0.9375rem;
+    line-height: 1.5;
+}
+
+/* An image the card opens with meets its edges. */
+.post-list--cards .lens--card > .field--look-image:first-child {
+    margin-block-start: -1rem;
+}
+
+.post-list--cards .lens__title {
+    font-size: 1.1875rem;
+}
+
+.theme-images--off .post-list .field--look-image {
+    display: none;
+}
+
+.lens--card :is(.field--look-date, .field--look-author) {
+    color: var(--text-muted);
+    font-size: var(--ma-small);
+}
+
+.post-list--dense .lens--compact {
+    padding-block: 0.625rem;
+    border-block-end: var(--ma-hairline);
+}
+
+.post-list .lens--compact .field--look-text_linked a {
+    font-weight: 700;
+}
+
+/* ═══ Page layout: one column on a phone; from 48rem the sidebar beside the
+   text, before it (`left`) or after it (`right`); from 75rem the second
+   sidebar at the inline end, until then after the text. With `none` the
+   sidebar keeps its place in the one column. An empty region has no markup,
+   so no column. ═══ */
+.page-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--ma-gap) 2.5rem;
+    align-items: start;
+    padding-block: var(--ma-gap);
+}
+
+.page-layout__sidebar {
+    inline-size: auto;
+    min-inline-size: 0;
+    font-size: 0.9375rem;
+}
+
+@media (min-width: 48rem) {
+    body:not(.theme-sidebar--none) .page-layout:has(> .region--sidebar) {
+        grid-template-columns: var(--ma-side) minmax(0, 1fr);
+
+        & > .region--sidebar {
+            grid-area: 1 / 1 / span 2;
+        }
+
+        & > :not(.region--sidebar) {
+            grid-column: 2;
+        }
+    }
+
+    body.theme-sidebar--right .page-layout:has(> .region--sidebar) {
+        grid-template-columns: minmax(0, 1fr) var(--ma-side);
+
+        & > .region--sidebar {
+            grid-column: 2;
+        }
+
+        & > :not(.region--sidebar) {
+            grid-column: 1;
+        }
+    }
+}
+
+@media (min-width: 75rem) {
+    .page-layout:has(> .region--sidebar_second) {
+        grid-template-columns: minmax(0, 1fr) var(--ma-side);
+
+        & > .region--sidebar_second {
+            grid-area: 1 / 2 / span 2;
+        }
+    }
+
+    body:not(.theme-sidebar--none) .page-layout:has(> .region--sidebar):has(> .region--sidebar_second) {
+        grid-template-columns: var(--ma-side) minmax(0, 1fr) var(--ma-side);
+
+        & > .region--sidebar_second {
+            grid-area: 1 / 3 / span 2;
+        }
+    }
+
+    body.theme-sidebar--right .page-layout:has(> .region--sidebar):has(> .region--sidebar_second) {
+        grid-template-columns: minmax(0, 1fr) var(--ma-side) var(--ma-side);
+    }
+}
+
+/* ═══ The docs tiles. The tree and the contents are each one disclosure,
+   closed until the reader opens it; where its region stands beside the text
+   the sheet unfolds it under a plain label. A browser without
+   `::details-content` keeps the disclosure. ═══ */
+.docs-fold__label {
+    display: none;
+    margin: 0 0 0.5rem;
+    padding-block-end: 0.375rem;
+    font-weight: 700;
+    border-block-end: 0.125rem solid var(--text);
+}
+
+.docs-fold {
+    padding-inline: 1rem;
+    background: var(--surface);
+    border: var(--ma-hairline);
+    border-radius: var(--radius);
+}
+
+.docs-fold[open] {
+    padding-block-end: 0.75rem;
+}
+
+.docs-fold__summary {
+    margin-inline: -1rem;
+    padding: 0.625rem 1rem;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+@supports selector(::details-content) {
+    @media (min-width: 48rem) {
+        body:not(.theme-sidebar--none) .region--sidebar .docs-fold {
+            padding: 0;
+            background: none;
+            border: 0;
+
+            & > .docs-fold__summary {
+                display: none;
+            }
+
+            &::details-content {
+                content-visibility: visible;
+            }
+        }
+
+        body:not(.theme-sidebar--none) .region--sidebar .docs-fold__label {
+            display: block;
+        }
+    }
+
+    @media (min-width: 75rem) {
+        .region--sidebar_second .docs-fold {
+            padding: 0;
+            background: none;
+            border: 0;
+
+            & > .docs-fold__summary {
+                display: none;
+            }
+
+            &::details-content {
+                content-visibility: visible;
+            }
+        }
+
+        .region--sidebar_second .docs-fold__label {
+            display: block;
+        }
+    }
+}
+
+/* Only the current page has the rule: a transparent one would show on every
+   link under forced colours. */
+.region .tile :is(.docs-tree__link, .page-contents__item a) {
+    padding-block: 0.25rem;
+    padding-inline: 0.6875rem 0.5rem;
+    line-height: 1.4;
+    color: var(--text);
+    text-decoration-line: none;
+    border: 0;
+}
+
+.region .tile :is(.docs-tree__link, .page-contents__item a):hover {
+    color: var(--accent);
+    text-decoration-line: underline;
+}
+
+.region .tile .docs-tree__link[aria-current="page"] {
+    color: var(--accent);
+    background: var(--surface);
+    padding-inline-start: 0.5rem;
+    border-inline-start: 0.1875rem solid var(--accent);
+}
+
+.docs-tree__summary {
+    padding: 0.25rem 0.5rem;
+    line-height: 1.4;
+}
+
+.docs-tree__children {
+    margin-inline-start: 0.75rem;
+    padding-inline-start: 0.25rem;
+    border-inline-start: var(--ma-hairline);
+}
+
+.page-contents__item--h3 {
+    padding-inline-start: 0.75rem;
+}
+
+.docs-pager {
+    gap: 1rem;
+}
+
+.region .tile .docs-pager__link {
+    padding: 0.75rem 1rem;
+    line-height: 1.4;
+    text-decoration-line: none;
+    border: var(--ma-hairline);
+    border-radius: var(--radius);
+}
+
+.region .tile .docs-pager__link:hover {
+    text-decoration-line: underline;
+}
+
+.docs-pager__label {
+    color: var(--text-muted);
+}
+
+.docs-pager__title {
+    font-weight: 700;
+}
+
+/* A docs column longer than the window scrolls on its own, with room for a
+   focus ring inside the box that scrolls. */
+@media (min-width: 48rem) {
+    body:not(.theme-sidebar--none) .page-layout > .region--sidebar:has(.docs-tree) {
+        position: sticky;
+        inset-block-start: var(--ma-top);
+        max-block-size: calc(100vh - var(--ma-top) - 1rem);
+        overflow-y: auto;
+        margin: -0.5rem;
+        padding: 0.5rem;
+    }
+}
+
+@media (min-width: 75rem) {
+    .page-layout > .region--sidebar_second:has(.page-contents) {
+        position: sticky;
+        inset-block-start: var(--ma-top);
+        max-block-size: calc(100vh - var(--ma-top) - 1rem);
+        overflow-y: auto;
+        margin: -0.5rem;
+        padding: 0.5rem;
+    }
+}
+
+/* ═══ Regions: tiles as plain blocks, a sidebar's under a rule. ═══ */
+.region .tile,
+.region-band .tile,
+.site-footer .tile,
+.breadcrumb .tile {
+    padding: 0;
+    color: var(--text);
+    background: none;
+    border: 0;
+    box-shadow: none;
+    text-align: start;
+}
+
+.region .tile a,
+.region .tile a:hover {
+    color: var(--accent);
+}
+
+.region .tile + .tile {
+    margin-block-start: var(--ma-gap);
+}
+
+.region .tile__title {
+    margin-block: 0 0.5rem;
+    font-size: 1rem;
+}
+
+.page-layout__sidebar .tile__title {
+    padding-block-end: 0.375rem;
+    border-block-end: 0.125rem solid var(--text);
+}
+
+.region-band--top_bar {
+    padding-block: 0.375rem;
+    color: var(--text);
+    background: var(--surface);
+    border-block-end: var(--ma-hairline);
+    font-size: var(--ma-small);
+}
+
+.region-band--hero {
+    padding-block: calc(1.5 * var(--ma-gap));
+    color: var(--text);
+    background: var(--surface);
+    border-block-end: var(--ma-hairline);
+}
+
+.region--navigation {
+    padding: 0.5rem 1.25rem;
+    font-size: 0.9375rem;
+}
+
+.region--breadcrumb,
+.breadcrumb {
+    margin-block: 0 0.75rem;
+    color: var(--text-muted);
+    font-size: var(--ma-small);
+}
+
+.region--content_top {
+    margin-block-end: var(--ma-gap);
+    padding: 1rem 1.25rem;
+    background: var(--surface);
+    border-radius: var(--radius);
+}
+
+.region--content_bottom {
+    margin-block-start: calc(2 * var(--ma-gap));
+    padding-block-start: var(--ma-gap);
+    border-block-start: var(--ma-hairline);
+}
+
+.footer {
+    margin-block-start: calc(2 * var(--ma-gap));
+    padding-block: var(--ma-gap);
+    color: var(--text-muted);
+    background: var(--surface);
+    border-block-start: var(--ma-hairline);
+    font-size: 0.9375rem;
+}
+
+.footer > * {
+    max-inline-size: 82rem;
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+}
+
+.region--footer_top {
+    margin-block-end: var(--ma-gap);
+    padding-block-end: var(--ma-gap);
+    border-block-end: var(--ma-hairline);
+}
+
+.region--footer {
+    margin-block-end: var(--ma-gap);
+}
+
+.region--footer_bottom {
+    margin-block-start: var(--ma-gap);
+    padding-block-start: 0.75rem;
+    border-block-start: var(--ma-hairline);
+    font-size: var(--ma-small);
+}
+
+.scheme-choice {
+    margin-block-start: var(--ma-gap);
+    border: 0;
+}
+
+.scheme-choice legend {
+    padding: 0;
+    font-weight: 600;
+}
+
+/* An inline box is only as tall as its face's metrics; a target on a line of
+   its own is held at 24px. */
+.scheme-choice label,
+.comments__login-prompt a {
+    display: inline-flex;
+    gap: 0.25rem;
+    align-items: center;
+    min-block-size: 1.5rem;
+}
+
+.scheme-choice label {
+    margin-inline-end: 1rem;
+}
+
+/* ═══ A page or a post ═══ */
+.item__title {
+    margin-block: 0 0.5rem;
+    font-size: clamp(1.875rem, 1.5rem + 1.5vw, 2.5rem);
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+}
+
+.item__meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.75em;
+    margin-block-end: var(--ma-gap);
+    color: var(--text-muted);
+    font-size: var(--ma-small);
+}
+
+.item__type {
+    display: none;
+}
+
+.item__content {
+    line-height: var(--leading);
+}
+
+/* Text keeps its measure; code may break out of it to 80 columns, and a
+   table takes the column. */
+.item__content > :not(.field),
+.item__content > .field > :not(.table-scroll, pre) {
+    max-inline-size: var(--measure);
+}
+
+.item__content :is(p, ul, ol, blockquote, pre, figure, .table-scroll) {
+    margin-block: 0 1em;
+}
+
+.item__content :is(h2, h3, h4) {
+    margin-block: 1.75em 0.5em;
+}
+
+/* The kernel stores no size for a file, so the image's box is drawn before
+   it arrives and the text under it never moves. */
+.field--look-image a,
+.field--look-image img {
+    display: block;
+}
+
+.field--look-image img {
+    inline-size: 100%;
+    block-size: auto;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    border-radius: var(--radius);
+}
+
+figure {
+    margin-inline: 0;
+}
+
+figcaption {
+    margin-block-start: 0.5rem;
+    color: var(--text-muted);
+    font-size: var(--ma-small);
+}
+
+blockquote {
+    margin-inline: 0;
+    padding: 0.5rem 1rem;
+    background: var(--surface-quote);
+    border-inline-start: 0.25rem solid var(--border);
+}
+
+code, kbd, samp, pre {
+    font-family: var(--font-code);
+    font-size: 0.875em;
+}
+
+/* Code reads left to right, whatever the page's language does. */
+pre, code {
+    direction: ltr;
+    unicode-bidi: isolate;
+}
+
+:not(pre) > code {
+    padding: 0.1em 0.3em;
+    background: var(--surface-code);
+    border-radius: 0.1875rem;
+}
+
+pre code {
+    font-size: inherit;
+}
+
+/* A long line wraps: the kernel's code block takes no focus, and one that
+   scrolled would be out of a keyboard's reach. */
+pre {
+    text-align: left;
+    max-inline-size: min(100%, calc(80ch + 2rem));
+    padding: 0.875rem 1rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    tab-size: 4;
+    background: var(--surface-code);
+    border: var(--ma-hairline);
+    border-radius: var(--radius);
+    line-height: 1.55;
+}
+
+.table-scroll {
+    border: var(--ma-hairline);
+    border-radius: var(--radius);
+}
+
+.table-scroll table {
+    inline-size: 100%;
+    margin: 0;
+    border-collapse: collapse;
+    font-size: 0.9375rem;
+}
+
+caption {
+    padding: 0.5rem 0.75rem;
+    color: var(--text-muted);
+    font-size: var(--ma-small);
+    text-align: start;
+}
+
+th, td {
+    padding: 0.5em 0.75em;
+    text-align: start;
+    border-block-start: var(--ma-hairline);
+}
+
+th {
+    background: var(--surface);
+}
+
+/* ═══ Forms: forms.css, linked after this sheet, draws a submit label
+   white, which a dark palette's light accent cannot carry. ═══ */
+button.form-submit {
+    color: var(--on-primary);
+}

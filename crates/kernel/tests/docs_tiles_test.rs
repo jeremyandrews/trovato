@@ -4,8 +4,9 @@
 //! placed in; and the anchors every item page's second and third level
 //! headings get.
 //!
-//! Every test makes its own menu, under a name no other test uses, its own
-//! pages and its own tiles, and removes them. A docs tile draws nothing on a
+//! Every test makes its own menu, under a name no other test uses (the docs
+//! cards read `docs`, so theirs adds links to that one), its own pages and its
+//! own tiles, and removes them. A docs tile draws nothing on a
 //! page its menu does not link to, so the tiles never show on another test's
 //! pages.
 //!
@@ -16,9 +17,19 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
+use trovato_kernel::content::field_limits::FieldLimits;
+use trovato_kernel::group::{GroupContentType, GroupType, GroupVisibility};
+use trovato_kernel::menu::docs::{CardLink, DocsCard, cards};
+use trovato_kernel::menu::navigation::{invalidate_config_menus, site_menus};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
-use trovato_kernel::models::{CreateItem, CreateMenuLink, CreateUrlAlias, MenuLink, UrlAlias};
+use trovato_kernel::models::{
+    CreateItem, CreateMenuLink, CreateUrlAlias, ItemType, MenuLink, UrlAlias,
+};
 use trovato_kernel::tap::UserContext;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
@@ -62,7 +73,7 @@ fn admin() -> UserContext {
 }
 
 async fn ensure_item_type(app: &TestApp) {
-    let fields = vec![FieldDefinition::new("field_body", FieldType::TextLong).label("Body")];
+    let fields = vec![body_field()];
     let settings = serde_json::json!({ "fields": fields });
     let mut tx = app.db.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -97,12 +108,16 @@ struct Page {
 }
 
 async fn page(app: &TestApp, title: &str, body: &str) -> Page {
+    page_of(app, ITEM_TYPE, title, body).await
+}
+
+async fn page_of(app: &TestApp, item_type: &str, title: &str, body: &str) -> Page {
     let id = app
         .state
         .items()
         .create(
             CreateItem {
-                item_type: ITEM_TYPE.to_string(),
+                item_type: item_type.to_string(),
                 title: title.to_string(),
                 author_id: Uuid::nil(),
                 status: Some(1),
@@ -763,4 +778,258 @@ fn a_link_with_a_language_prefix_marks_only_that_language() {
             "{italian}"
         );
     });
+}
+
+/// The docs cards `viewer` gets on the front page in `language`.
+async fn docs_cards(app: &TestApp, viewer: &UserContext, language: &str) -> Vec<DocsCard> {
+    let menus = site_menus(&app.state, viewer, language, "/").await;
+    let links: Vec<CardLink<'_>> = menus.menus_by_name["docs"]
+        .iter()
+        .map(|link| CardLink {
+            title: &link.title,
+            path: &link.path,
+        })
+        .collect();
+    cards(&app.state, viewer, language, &links).await
+}
+
+/// The opening on the card titled `title`.
+fn opening<'a>(cards: &'a [DocsCard], title: &str) -> Option<&'a str> {
+    let card = cards.iter().find(|c| c.title == title);
+    let card = card.unwrap_or_else(|| panic!("a card titled {title}: {cards:?}"));
+    card.summary.as_deref()
+}
+
+async fn translate(app: &TestApp, id: Uuid, title: &str, fields: serde_json::Value) {
+    sqlx::query(
+        "INSERT INTO item_translation (item_id, language, title, fields) VALUES ($1, 'it', $2, $3)",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(fields)
+    .execute(&app.db)
+    .await
+    .unwrap();
+}
+
+fn html(text: &str) -> serde_json::Value {
+    serde_json::json!({ "value": text, "format": "full_html" })
+}
+
+fn reader() -> UserContext {
+    UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()])
+}
+
+/// A card of the `docs` menu says the page's opening in the reader's
+/// language, as the page itself reads there: the translation's where there is
+/// one, even at an address that names the language, the body's where the
+/// translation empties the summary, the page's own otherwise, and none where
+/// the reader may not see the field.
+#[test]
+fn a_docs_card_opens_with_the_translation() {
+    run_test(async {
+        let app = app();
+        let summary = FieldDefinition::new("field_summary", FieldType::TextLong).label("Summary");
+        let summarised = own_type(app, vec![summary, body_field()], &[]).await;
+        let limited = own_type(app, vec![body_field()], &["field_body"]).await;
+        let italian = "<p>Inizio italiano.</p>";
+
+        let mut rows = Vec::new();
+        for (name, item_type, translated, prefixed, en, it) in [
+            (
+                "Guide",
+                ITEM_TYPE,
+                true,
+                false,
+                Some("English."),
+                Some("Inizio italiano."),
+            ),
+            (
+                "Address",
+                ITEM_TYPE,
+                true,
+                true,
+                None,
+                Some("Inizio italiano."),
+            ),
+            (
+                "Notes",
+                ITEM_TYPE,
+                false,
+                false,
+                Some("English."),
+                Some("English."),
+            ),
+            (
+                "Emptied",
+                &summarised,
+                true,
+                false,
+                Some("In short."),
+                Some("Inizio italiano."),
+            ),
+            ("Plans", &limited, true, false, None, None),
+        ] {
+            let title = format!("{name} {}", Uuid::now_v7().simple());
+            let page = page_of(app, item_type, &title, "<p>English.</p>").await;
+            if item_type == summarised {
+                sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                    .bind(page.id)
+                    .bind(serde_json::json!({ "field_summary": html("<p>In short.</p>") }))
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+                app.state.items().invalidate(page.id);
+            }
+            if translated {
+                let fields =
+                    serde_json::json!({ "field_summary": html(""), "field_body": html(italian) });
+                translate(app, page.id, &title, fields).await;
+            }
+            let path = if prefixed {
+                format!("/it/item/{}", page.id)
+            } else {
+                page.alias
+            };
+            link(app, "docs", &path, &title, None, 0, false).await;
+            rows.push((title, prefixed, en, it));
+        }
+        invalidate_config_menus();
+
+        let (en, it) = (
+            docs_cards(app, &reader(), "en").await,
+            docs_cards(app, &reader(), "it").await,
+        );
+        for (title, prefixed, in_english, in_italian) in &rows {
+            assert_eq!(opening(&it, title), *in_italian, "{title}, it");
+            if !prefixed {
+                assert_eq!(opening(&en, title), *in_english, "{title}, en");
+            }
+        }
+    });
+}
+
+/// Once warm, the cards of a page that may be in a group, of one that does
+/// not exist and of an ordinary one run no statement.
+#[test]
+fn warm_docs_cards_run_no_statement() {
+    run_test(async {
+        let app = app();
+        let grouped = own_type(app, vec![body_field()], &[]).await;
+        let mut group = GroupType::new(&format!("{grouped}_g"), "Docs", GroupVisibility::Private);
+        group.content_types = vec![GroupContentType {
+            item_type: grouped.clone(),
+            cardinality: 1,
+        }];
+        let (state, db, name) = (
+            app.state.clone(),
+            app.db.clone(),
+            group.machine_name.clone(),
+        );
+        defer_cleanup(move || async move {
+            state.groups().delete_type(&name).await.ok();
+            ItemType::delete(&db, &name).await.ok();
+        });
+        app.state
+            .groups()
+            .save_type(&group)
+            .await
+            .expect("group type");
+
+        let suffix = Uuid::now_v7().simple().to_string();
+        let (plain, held, gone) = (
+            format!("Plain {suffix}"),
+            format!("Held {suffix}"),
+            format!("Gone {suffix}"),
+        );
+        let open = page(app, &plain, "<p>Open.</p>").await;
+        let in_group = page_of(app, &grouped, &held, "<p>Held.</p>").await;
+        link(app, "docs", &open.alias, &plain, None, 0, false).await;
+        link(app, "docs", &in_group.alias, &held, None, 0, false).await;
+        link(
+            app,
+            "docs",
+            &format!("/item/{}", Uuid::now_v7()),
+            &gone,
+            None,
+            0,
+            false,
+        )
+        .await;
+        invalidate_config_menus();
+
+        let viewer = reader();
+        // Another test's write clears the caches, so the cheapest of a few
+        // draws is the warm one.
+        let mut fewest = usize::MAX;
+        for _ in 0..40 {
+            let (cards, statements) = statements_of(docs_cards(app, &viewer, "en")).await;
+            assert_eq!(opening(&cards, &plain), Some("Open."));
+            assert_eq!(opening(&cards, &held), None, "its title alone");
+            assert_eq!(opening(&cards, &gone), None);
+            fewest = fewest.min(statements);
+            if fewest == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(fewest, 0);
+    });
+}
+
+/// `run`'s own result, and the number of statements it issued.
+async fn statements_of<F: std::future::Future<Output = T>, T>(run: F) -> (T, usize) {
+    common::scoped_subscribers_see_every_callsite();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Statements(seen.clone()));
+    let result = run.with_subscriber(subscriber).await;
+    (result, seen.load(Ordering::Relaxed))
+}
+
+struct Statements(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn body_field() -> FieldDefinition {
+    FieldDefinition::new("field_body", FieldType::TextLong).label("Body")
+}
+
+/// A content type of the test's own with `fields`, of which only a role no
+/// viewer here holds may see `limited`.
+async fn own_type(app: &TestApp, fields: Vec<FieldDefinition>, limited: &[&str]) -> String {
+    let name = format!("docs_own_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let (db, owned) = (app.db.clone(), name.clone());
+    defer_cleanup(move || async move {
+        ItemType::delete(&db, &owned).await.ok();
+    });
+    let types = app.state.content_types();
+    types
+        .create(&name, "Own", None, serde_json::json!({ "fields": fields }))
+        .await
+        .expect("create type");
+    let limits: Vec<_> = limited
+        .iter()
+        .map(|field| {
+            (
+                field.to_string(),
+                FieldLimits {
+                    view: true,
+                    edit: false,
+                },
+            )
+        })
+        .collect();
+    if !limits.is_empty() {
+        types
+            .set_field_limits(&name, &limits)
+            .await
+            .expect("limit the fields");
+    }
+    name
 }

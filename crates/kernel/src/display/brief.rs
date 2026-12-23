@@ -4,12 +4,44 @@
 //! theme with the `most_discussed` signature (Cronaca) gets it as `brief`
 //! on each dense row (`post_list::briefed`); no other theme pays for it.
 
+use serde_json::Value;
+use trovato_sdk::types::FieldDefinition;
+
 use super::plan::ItemData;
 use crate::content::FilterPipeline;
+use crate::content::page_meta::plain_text;
 
 /// The longest summary a brief carries, in characters; the theme shows one
 /// line of it.
 const SUMMARY_LENGTH: usize = 200;
+
+/// What `text` reads of the summary field, else of the body; `None` when it
+/// reads neither.
+pub fn summary(
+    definitions: &[FieldDefinition],
+    text: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    [
+        super::lens::summary_field(definitions),
+        super::lens::body_field(definitions),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|field| text(&field.field_name))
+}
+
+/// The text `part` takes from the HTML of a stored text's first `most` bytes,
+/// cut to `SUMMARY_LENGTH`; `None` for an empty one and for a value of
+/// another kind.
+pub fn field_text(value: &Value, most: usize, part: fn(&str) -> String) -> Option<String> {
+    let value = *crate::content::field_value::form_values(Some(value)).first()?;
+    let (text, format) = super::plan::stored_text(value)?;
+    let text = &text[..text.floor_char_boundary(most)];
+    let text = part(&FilterPipeline::for_format(format).process(text));
+    (!text.is_empty()).then(|| {
+        super::format::trim_text(&text, SUMMARY_LENGTH, super::format::Unit::Characters, "…").0
+    })
+}
 
 /// A dense row's brief, each part `None` when the post has none. It has no
 /// category: its label would cost the page a term query.
@@ -26,24 +58,9 @@ pub struct Brief {
 impl Brief {
     /// The brief of `item`, which has `comments` comments.
     pub fn of(item: &ItemData, comments: Option<i64>) -> Self {
-        let text_of = |field: Option<&trovato_sdk::types::FieldDefinition>| {
-            let value = item.fields.get(&field?.field_name)?;
-            let value = *crate::content::field_value::form_values(Some(value)).first()?;
-            let (text, format) = super::plan::stored_text(value)?;
-            let html = FilterPipeline::for_format(format).process(text);
-            Some(crate::content::page_meta::plain_text(&html)).filter(|t| !t.is_empty())
-        };
-        let summary = text_of(super::lens::summary_field(&item.definitions))
-            .or_else(|| text_of(super::lens::body_field(&item.definitions)));
         Self {
-            summary: summary.map(|text| {
-                super::format::trim_text(
-                    &text,
-                    SUMMARY_LENGTH,
-                    super::format::Unit::Characters,
-                    "…",
-                )
-                .0
+            summary: summary(&item.definitions, |name| {
+                field_text(item.fields.get(name)?, usize::MAX, plain_text)
             }),
             author: item.meta.author.as_ref().map(|a| a.name.clone()),
             comments,
@@ -55,7 +72,7 @@ impl Brief {
 mod tests {
     use super::*;
     use serde_json::json;
-    use trovato_sdk::types::{FieldDefinition, FieldType};
+    use trovato_sdk::types::FieldType;
 
     /// The summary is read as the planner reads stored text: an object with
     /// no format is plain text, a bare string too, and the body stands in

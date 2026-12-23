@@ -1,0 +1,10 @@
+{#- The kernel's docs tree inside a disclosure: closed above the body on a
+    phone, unfolded by the sheet where the tree has a column. -#}
+{% import "macros/menu.html" as menu %}
+<nav class="docs-tree" aria-label="{{ t(s='Documentation') }}">
+<p class="docs-fold__label" aria-hidden="true">{{ t(s='Documentation') }}</p>
+<details class="docs-fold">
+<summary class="docs-fold__summary">{{ t(s='Documentation') }}</summary>
+<ul class="docs-tree__list">{{ menu::docs_items(links=tree) }}</ul>
+</details>
+</nav>

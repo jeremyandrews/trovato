@@ -1,0 +1,173 @@
+name = "Manuale"
+description = "A project's manual: a front page with the project's name, two buttons and its documentation, docs pages beside their navigation tree, Public Sans with JetBrains Mono for code, light and dark."
+for = "Open source projects and documentation"
+screenshot = "screenshot.png"
+screenshot_dark = "screenshot-dark.png"
+font_code = "jetbrains-mono"
+font_budget_kb = 195
+font_budget_reason = "a web code face for a code first theme (163 KB with Public Sans, 195 KB with Atkinson Hyperlegible Next as an owner may choose)"
+# The front page lists the site's `docs` menu, each page with its opening line.
+signature = "project"
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "progetto"
+
+[options]
+fonts = ["public-sans", "atkinson-hyperlegible-next", "system-sans", "system-serif"]
+header_style = ["compact", "plain"]
+post_list = ["cards", "dense", "titles"]
+sidebar = ["left", "right", "none"]
+featured_images = ["on", "off"]
+
+[defaults]
+palette = "lavagna"
+font_heading = "public-sans"
+font_body = "public-sans"
+header_style = "compact"
+post_list = "cards"
+featured_images = "off"
+sidebar = "left"
+line_length = "medium"
+density = "regular"
+
+# The site's `docs` menu, wherever a page it links to is read.
+[[tiles]]
+machine_name = "docs_tree"
+label = "Documentation"
+region = "sidebar"
+tile_type = "menu"
+config = { menu_name = "docs", display = "docs_tree" }
+
+[[tiles]]
+machine_name = "docs_contents"
+label = "On this page"
+region = "sidebar_second"
+tile_type = "menu"
+config = { menu_name = "docs", display = "page_contents" }
+
+[[tiles]]
+machine_name = "docs_pager"
+label = "Previous and next page"
+region = "content_bottom"
+tile_type = "menu"
+config = { menu_name = "docs", display = "docs_pager" }
+
+# Shown on a site in more than one language.
+[[tiles]]
+machine_name = "language_switcher"
+label = "Languages"
+region = "header"
+tile_type = "language_switcher"
+
+[[palettes]]
+id = "lavagna"
+name = "Lavagna"
+
+[palettes.light]
+page = "oklch(0.985 0.004 240)"
+surface = "oklch(0.965 0.004 240)"
+surface-quote = "oklch(0.95 0.004 240)"
+surface-code = "oklch(0.95 0.004 240)"
+surface-header = "oklch(0.965 0.004 240)"
+text = "oklch(0.23 0.02 250)"
+text-muted = "oklch(0.5 0.013 250)"
+text-faint = "oklch(0.5 0.013 250)"
+border = "oklch(0.655 0.004 240)"
+accent = "oklch(0.48 0.08 200)"
+ok = "oklch(0.35 0.11 145)"
+warn = "oklch(0.5 0.1 75)"
+error = "oklch(0.527 0.16 25)"
+diff-add = "oklch(0.975 0.04 145)"
+diff-del = "oklch(0.885 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.2 0.015 250)"
+surface = "oklch(0.23 0.015 250)"
+surface-quote = "oklch(0.25 0.015 250)"
+surface-code = "oklch(0.25 0.015 250)"
+surface-header = "oklch(0.23 0.015 250)"
+text = "oklch(0.93 0.008 240)"
+text-muted = "oklch(0.66 0.013 240)"
+text-faint = "oklch(0.66 0.013 240)"
+border = "oklch(0.5 0.015 250)"
+accent = "oklch(0.8 0.09 195)"
+ok = "oklch(0.754 0.12 145)"
+warn = "oklch(0.651 0.12 75)"
+error = "oklch(0.665 0.16 25)"
+diff-add = "oklch(0.23 0.04 145)"
+diff-del = "oklch(0.35 0.06 25)"
+
+[[palettes]]
+id = "quaderno"
+name = "Quaderno"
+
+[palettes.light]
+page = "oklch(0.98 0.008 95)"
+surface = "oklch(0.96 0.008 95)"
+surface-quote = "oklch(0.945 0.008 95)"
+surface-code = "oklch(0.945 0.008 95)"
+surface-header = "oklch(0.96 0.008 95)"
+text = "oklch(0.25 0.02 265)"
+text-muted = "oklch(0.497 0.015 265)"
+text-faint = "oklch(0.497 0.015 265)"
+border = "oklch(0.65 0.008 95)"
+accent = "oklch(0.47 0.12 300)"
+ok = "oklch(0.35 0.11 145)"
+warn = "oklch(0.5 0.1 75)"
+error = "oklch(0.527 0.16 25)"
+diff-add = "oklch(0.97 0.04 145)"
+diff-del = "oklch(0.88 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.2 0.015 265)"
+surface = "oklch(0.23 0.015 265)"
+surface-quote = "oklch(0.25 0.015 265)"
+surface-code = "oklch(0.25 0.015 265)"
+surface-header = "oklch(0.23 0.015 265)"
+text = "oklch(0.93 0.01 95)"
+text-muted = "oklch(0.66 0.014 95)"
+text-faint = "oklch(0.66 0.014 95)"
+border = "oklch(0.5 0.015 265)"
+accent = "oklch(0.8 0.09 300)"
+ok = "oklch(0.754 0.12 145)"
+warn = "oklch(0.651 0.12 75)"
+error = "oklch(0.665 0.16 25)"
+diff-add = "oklch(0.23 0.04 145)"
+diff-del = "oklch(0.35 0.06 25)"
+
+[[palettes]]
+id = "officina"
+name = "Officina"
+
+[palettes.light]
+page = "oklch(0.975 0.006 70)"
+surface = "oklch(0.955 0.006 70)"
+surface-quote = "oklch(0.94 0.006 70)"
+surface-code = "oklch(0.94 0.006 70)"
+surface-header = "oklch(0.955 0.006 70)"
+text = "oklch(0.24 0.012 60)"
+text-muted = "oklch(0.494 0.01 60)"
+text-faint = "oklch(0.494 0.01 60)"
+border = "oklch(0.645 0.006 70)"
+accent = "oklch(0.5 0.115 60)"
+ok = "oklch(0.338 0.104 145)"
+warn = "oklch(0.498 0.1 75)"
+error = "oklch(0.52 0.16 25)"
+diff-add = "oklch(0.965 0.04 145)"
+diff-del = "oklch(0.875 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.2 0.01 60)"
+surface = "oklch(0.23 0.01 60)"
+surface-quote = "oklch(0.25 0.01 60)"
+surface-code = "oklch(0.25 0.01 60)"
+surface-header = "oklch(0.23 0.01 60)"
+text = "oklch(0.93 0.008 70)"
+text-muted = "oklch(0.66 0.01 70)"
+text-faint = "oklch(0.66 0.01 70)"
+border = "oklch(0.5 0.01 60)"
+accent = "oklch(0.8 0.11 75)"
+ok = "oklch(0.754 0.12 145)"
+warn = "oklch(0.651 0.12 75)"
+error = "oklch(0.665 0.16 25)"
+diff-add = "oklch(0.23 0.04 145)"
+diff-del = "oklch(0.35 0.06 25)"

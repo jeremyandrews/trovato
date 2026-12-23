@@ -653,6 +653,7 @@ async fn search_page(
                 },
                 files: HashMap::new(),
                 comments: None,
+                comment_mode: None,
             }
         })
         .collect();

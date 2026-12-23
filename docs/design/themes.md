@@ -2326,7 +2326,9 @@ hierarchy.*
 ### Manuale: a project's manual
 
 *For open source project and documentation sites: a project front page, docs
-read in order, code first, news.* A manuale is a handbook.
+read in order, code first, news.* A manuale is a handbook. Three facts
+below changed when it was built (the block's `tabindex`, the news pager and
+where "On this page" sits on a phone): see "Part (m), last third".
 
 - **Type:** headings and body Public Sans, code **JetBrains Mono**
   (`font_code = "jetbrains-mono"` in Manuale's `theme.toml`), density
@@ -4053,6 +4055,164 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   with the signed out session's own cookie. `theme_sheet_test` no longer expects
   `/_theme/preview.css` to be 404.
 
+## Part (h), first half: what this run built
+
+**Facts rechecked on `origin/main` at `f72830d7` (2026-12-21).** As the
+sections above describe them, with these differences from the task. Bolina
+(part (h), second half) landed first, and the `Theme accessibility` job now
+finds its shards from `themes/*/theme.toml`, so Pietra's shard needed no
+workflow edit. BG101's regions are on `main` and BG100's menus are not, so
+Pietra styles the twelve standard regions and leaves menus as they are. A
+list row's template had no author or date, so the `full` list drew no
+byline at all; the kernel keeps no picture of an account (the demo's
+`users.data.avatar` is a file id no page reads); and the front page's rows
+carried no comment count until Cronaca (BG27ga) made `item.comment_count`
+count published comments and loaded it with the list.
+
+- **Bylines for every theme's rows.** `listing::render_row` gives a row
+  template `author` (the name and, for a viewer who may see profiles, the
+  page), `item.created` and `item.comment_count` (published comments, when
+  the list loaded the count), all already on the row: the front page loads
+  its authors in one lookup for the whole list, so no statement is added.
+  A theme that does not read them draws exactly what it drew.
+- **A comment avatar hook.** The kernel's `elements/comments.html`
+  includes `elements/comment-avatar.html` with `ignore missing` at the
+  start of each comment; the kernel ships none, and the include trims its
+  whitespace, so stock and every other theme render byte for byte as
+  before.
+- **Whom a shallower reply answers.** The thread's context now gives every
+  reply its parent's author (`in_reply_to`, or `in_reply_to_earlier_page`)
+  from depth 1, not only from depth 4, read from the comments already on
+  the page with no lookup. The kernel's template still prints it from
+  depth 4, and after it includes `elements/comment-in-reply-to.html` with
+  `ignore missing`, trimmed as the avatar hook is, for a theme that says it
+  sooner.
+- **One parse fewer for each theme's templates.** Every theme loads the
+  stock templates again under its own, and `build_tera` parsed each file
+  once to name a file that does not parse (B138) and again to load it (a
+  display template a third time, for its lint). It now loads first and
+  parses file by file only when loading fails, with the same errors;
+  building the shipped themes' engines took 1.2 s instead of 2.6 s in a
+  debug build. A fifth theme had made each `trovato theme set` in the
+  Theme accessibility job about 4 s slower on CI, 62 times a shard, and
+  pushed Bolina's shard to its 30 minute limit; with the change the
+  command uses 1.6 s of debug CPU with five themes, against 2.6 s with
+  four before.
+- **Pietra,** `themes/pietra/`: `theme.toml`, `static/css/pietra.css` and
+  nine template files. `macros/pietra.html` holds the avatar (the writer's
+  initials, first and last word, on `--surface-quote` in a 2.5rem circle,
+  hidden from assistive technology, which reads the name beside it) and the
+  byline (avatar, the name in the body face's semibold, linked when the
+  viewer may see profiles, the date in muted text with a `datetime`).
+  `lens/full--in-list.html` is a story in the `full` list and
+  `lens/full.html` the story on its page (`lens/full--blog.html` includes
+  it, since the kernel's own `full--blog.html` would otherwise win for a
+  `blog` post), sharing `lens/_photo.html` and `lens/_body.html`: for a
+  `stack` lens the `field_image` field drawn first as the lead photo, then
+  the title, the byline and every other part of the lens; any other layout
+  is drawn by the kernel's `lens/_regions.html`, its photo in its own
+  region. A story without `field_image` has no photo slot, and an image in
+  its body stays where the author put it, so no image shows twice. The post
+  page keeps the kernel's read count and log cell hook. A list story with
+  published comments ends with "Comments (n)", the thread heading's own
+  words, linking to `#comments` on its page; a story with none has no link,
+  since the row does not know whether its type takes comments. Nor has a
+  story whose thread is not shown (comments hidden by the item or its type,
+  or the comments plugin off): the kernel gives such a row no
+  `item.comment_count`, read from the cached type with no statement added.
+  `elements/comment-avatar.html` puts the avatar beside each comment,
+  `elements/comment-in-reply-to.html` says whom a reply at depths 1 to 3
+  answers, and `comment-page.html` is the kernel's comment pages with the reply page's
+  heading "Reply to <name>" and the form in a `section` labelled by it.
+- **The front page** keeps the kernel's `full` list: sticky stories
+  first, then the newest, each whole, up to the listing's limit and with no
+  further pages, as the promoted list is under every theme. The
+  `centered` header names the site, so the front page's own `h1` is kept for
+  assistive technology but not shown. `photo` draws as `centered` until part
+  (j) uploads a header image.
+- **The lead photo** keeps its own ratio and is never cropped: it is fitted
+  (`object-fit: contain`) inside a box the width of the text and 3:2, at
+  most 70vh tall. The kernel stores no image size, so a box the photo's own
+  shape could not be drawn before the file arrives, and the job's layout
+  shift limit (0.01) would fail; a landscape photograph fills the box.
+  The words under it (title, byline, body) are at the site's measure
+  (`line_length`), centred in the column the photo spans.
+  `featured_images` off hides the photo in lists only; the story's page
+  keeps it, as the setting's contract says. No class names the content
+  type: the kernel's lenses add `--<type>` suffixes, Pietra's do not.
+- **Comments as a conversation.** Each comment is a grid: the avatar at
+  the inline start, the name, date and words beside it. Above 30rem a
+  comment to depth 2 is a `--surface` card holding its replies, indented
+  by the avatar's width and set off by a hairline, so a reply sits inside
+  the card it answers; a depth 3 comment is a card of its own inside its
+  parent's, and every deeper reply a sibling card under it at the same
+  indent with the kernel's "In reply to <name>" above its body, which
+  Pietra shows at every width. At 30rem and below no card holds another:
+  each comment is its own card, indented 1rem a level up to depth 3, and a
+  reply at depths 1 to 3 says "In reply to <name>" above its body too
+  (hidden above 30rem, where the card it sits in says it). A reply whose
+  parent is on an earlier page of the thread has no such card, so its "In
+  reply to a comment on an earlier page" shows at every width. A comment's
+  links wrap, so all three stay inside the narrowest nested card. This is the
+  kernel's nested list with CSS (`:has()` on the depth classes), so a
+  screen reader still hears each reply's level.
+- **No sidebar option.** Tiles placed in `sidebar` or `sidebar_second`
+  come after the story as soft cards, the first region then the second; a
+  page with none has nothing there. Every other region is a card or a quiet
+  centred band on the palette's surfaces, in both modes.
+- **`figure.pair`**, two photographs side by side above 40rem and one over
+  the other below, each 3:2, the caption under both.
+- **Fonts.** Fraunces headings (roman, 29 KB) over Source Serif 4 roman and
+  italic (77 and 60 KB): 166 KB. `font_budget_kb = 190`, so an owner may
+  also set Atkinson Hyperlegible Next headings over Source Serif 4 (186 KB),
+  which the token sweep checks. Fraunces ships one weight, so the comment
+  heading, which holds the date, is in the body face.
+- **Palettes.** Travertino, Cotto and Oliveto carry the design's key values
+  (Travertino's own light surface included) and every other token derived
+  by the rules under "The seven themes"; `--warn` and `--error` at the
+  lightness giving 5:1 on `--surface-code`, `--warn` at chroma 0.106 in the
+  light sets (0.105 in Cotto) and 0.12 in the dark, `--error` at 0.16.
+  Moved, because a part (d) rule refused the value:
+
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Travertino, Cotto, Oliveto light | `text-muted`, `text-faint` | L 0.502, 0.499, 0.500 | L 0.492, 0.489, 0.490 | 4.45, 4.47, 4.45:1 on the secondary button fill |
+  | Travertino, Cotto, Oliveto dark | `text-muted`, `text-faint` | L 0.668, 0.661, 0.661 | L 0.673, 0.666, 0.666 | 4.46, 4.48, 4.47:1 on the same fill |
+  | every light set | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.34 0.105 145)` | as Bolina: under 0.08 from `error` in protanopia |
+  | Cotto light | `ok` | `oklch(0.34 0.105 145)` | `oklch(0.33 0.103 145)` | still 0.079 from `error` in protanopia; chroma to the gamut |
+  | every dark set | `ok` | about `oklch(0.645 0.12 145)` | `oklch(0.78 0.12 145)` | as Bolina: under 0.08 from `error` in deuteranopia |
+  | every light set | `diff-add`, `diff-del` | 0.03 apart | 0.09 apart | as Foglio: 0.03 apart leaves `diff-del` out of gamut |
+  | every dark set | `diff-add`, `diff-del` | 0.03 apart | 0.12 apart | as Foglio: 0.012 apart in protanopia |
+
+- **The job.** The `pietra` shard runs every check of the job on the
+  family journal (front page, search, login, register) and the shared
+  thread and code pages, in the three palettes, light and dark, at 390 and
+  1440; the structural sweep covers `post_list`, `header_style` and
+  `featured_images`. `conversation.spec.mjs`, in the `pietra` shard only,
+  checks the six deep thread: a reply to depth 3 inside its parent's card
+  at 1440, every card a sibling at 390, no card past the screen's edge at
+  either width, "In reply to" shown from depth 4 at both and from depth 1
+  at 390, and the owner's three links inside each card at 481; then the
+  story page's words at the narrow and wide measures, and its lead photo kept with `featured_images` off while the front page's are
+  hidden.
+- **Tests.** `theme/pietra_tests.rs` (Pietra loads with its options,
+  palettes and font budget; the byline draws the avatar, the writer and the
+  date in every story template; a story without `field_image` has no lead
+  photo and no image twice; each comment carries its writer's initials; the
+  reply page holds its form in the section "Reply to <name>" names; a reply
+  at depths 1 to 3 says whom it answers; a list story with comments links
+  to them and one without does not; a story page shows its read count; no
+  class names the content type), which builds Pietra's templates once a process and keeps its
+  helpers' names its own so the flake gate selects only the theme tests,
+  and `display/catalogue_tests.rs` (a row template reads `author`,
+  `item.created` and `item.comment_count`).
+- **Not built here:** the header image (part (j)); a picture for an
+  account (the demo's `users.data.avatar` is a file id, and drawing it
+  would need its file looked up on every page that shows the writer); a name on the inline reply form,
+  which the kernel's `comment-reply.js` labels with the comment's id for
+  every theme; Pietra's styling of the six standard menus, which BG100
+  adds to every theme when it lands.
+
 ## Part (h), second half: what this run built
 
 **Facts rechecked on `origin/main` at `98e7c2e3` (2026-12-19).** As the
@@ -4582,6 +4742,118 @@ a menu of that name.
   heading ids, the Italian page), `tests/theme_default_tiles_test.rs`, a
   `docs` row in `tenant_isolation_test.rs`'s menus and tiles test, and unit
   tests in `content/headings.rs` and `menu/docs.rs`.
+
+## Part (m), last third: what this run built
+
+**Facts rechecked on `origin/main` at `4983b88b8` (2026-12-23).** BG46a,
+BG46b and BG101 are on `main`, BG100 (menus as configuration) is not, so
+menus are left as they are. Three facts differ from the design above. The
+kernel gives a code block no `tabindex` and no label, so a block that
+scrolled would be out of a keyboard's reach: Manuale wraps long lines, as
+Cronaca and Foglio do. The front page's list has no pager. And below 75rem
+"On this page" follows the body, where its region stands in the document,
+rather than opening it.
+
+- **Templates,** each because the markup differs: `page--front.html` (the
+  landing); `elements/tile--docs_tree.html` and
+  `elements/tile--page_contents.html` (the kernel's lists, each in a closed
+  `<details>`); `elements/sidebar-before.html` and `elements/sidebars.html`
+  (below); `elements/wordmark.html` (stock's link in a `<div>`, so that the
+  slogan beside it is not running text around a link). The rest of the header
+  is stock's: the language switcher is a tile in the `header` region, which
+  the sheet sets at the inline end.
+- **Two pieces of stock's `page.html` are partials now,** so a theme can
+  replace one without copying the page, and stock's output is the same
+  bytes: `elements/wordmark.html` (the site's name) and
+  `elements/sidebars.html` (the two sidebars after the main column). A
+  theme that has `elements/sidebar-before.html` draws it before the main
+  column. Manuale draws the `sidebar` region there when it holds the docs
+  tree, whatever the `sidebar` setting, so the reading and focus order is
+  the order on a phone; a sidebar of anything else follows the content.
+- **One markup, folded or in a column.** The tree and the contents are
+  closed disclosures in the page. Where their region is a column (the tree
+  from 48rem with `sidebar` `left` or `right`, the contents from 75rem) the
+  sheet shows a plain label for the `summary` and makes
+  `::details-content` visible, so nothing depends on a script or is in the
+  page twice. A browser without `::details-content` keeps the disclosure in
+  the column.
+- **The signature `project`** gives the front page `docs_cards`: the top
+  level links of the viewer's `docs` menu, each with the first paragraph of
+  its page's summary, else of its body, as plain text cut at 200 characters
+  (`menu::docs::cards`), read from the first 8 KiB of the text. The pages
+  come from the item cache. View access is decided on the page as stored, as
+  its own address decides it, and field access on what the translation gives.
+  What each link leads to and the translated openings are read once per fill
+  of the menu cache, kept in it and counted in its weight, so a warm front
+  page runs no statement for the cards. Deciding on a page that may be in a
+  group, or that is off Live, takes a statement each time, so its card has its
+  title alone, as has a link to anything else or to a page the viewer may not
+  read. Posts are drawn one heading level down, under "News". No other theme's
+  front page does any of this.
+- **The header** `compact` stays in view from 64rem only while it holds one
+  row: the name, the slogan (which gives way first), the navigation (which
+  scrolls) and the language switcher. Any other tile in the `header` region,
+  or one in `navigation`, makes it as tall as its content, so it scrolls
+  away. `scroll-padding-block-start` on the root clears it.
+- **Tiles.** `[[tiles]]` places the docs tree, the contents, the pager and
+  the language switcher the first time a site uses the theme. As with every
+  placed tile they stay with the site: on another theme the docs tiles go on
+  showing on docs pages, and the switcher in its header, until the owner
+  removes them.
+- **Fonts.** Public Sans over JetBrains Mono is 163 KB. The budget is 195,
+  as Cronaca's: every theme offers Atkinson Hyperlegible Next, which comes to
+  195 KB beside the code face.
+- **Palettes** carry the design's key values, the rest derived by the rules
+  under "The seven themes". Moved, because a part (d) rule refused the value:
+
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Lavagna light | `accent` | `oklch(0.48 0.10 200)` (the design's) | `oklch(0.48 0.08 200)` | outside sRGB; chroma reduced to the gamut |
+  | Officina light | `accent` | `oklch(0.50 0.12 60)` (the design's) | `oklch(0.5 0.115 60)` | outside sRGB; the same |
+  | Lavagna, Quaderno, Officina light | `text-muted`, `text-faint` | L 0.508, 0.505, 0.502 | L 0.5, 0.497, 0.494 | 4.38, 4.40, 4.39:1 on the secondary button fill |
+  | every dark set | `text-muted`, `text-faint` | L 0.653 | L 0.66 | 4.48:1 on the same fill |
+  | Lavagna, Quaderno light | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.35 0.11 145)` | under 0.08 from `error` in protanopia |
+  | Officina light | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.338 0.104 145)` | 4.47:1 on its own fill |
+  | every dark set | `ok` | about `oklch(0.645 0.12 145)` | `oklch(0.754 0.12 145)` | under 0.08 from `error` in deuteranopia |
+  | every light set | `diff-add`, `diff-del` | 0.03 apart | 0.09 apart | 0.03 apart leaves `diff-del` out of gamut |
+  | every dark set | `diff-add`, `diff-del` | 0.03 apart | 0.12 apart | 0.012 apart in protanopia |
+
+  Each was checked by putting the rule's value back alone: discovery refuses
+  every one.
+- **A project's own site as a child.**
+  `crates/kernel/tests/fixtures/bg46c_themes/manuale_child` is the worked
+  example, not shipped: a `theme.toml` with `base = "manuale"`, one palette
+  beside Manuale's three, `extra_only = true` so that only a site whose
+  `themes_extra` names it is offered it, and `elements/wordmark.html` as its
+  one template. It has Manuale's options, sheet, landing and docs layout. A
+  child is given none of its base's tiles, so it repeats the `[[tiles]]`. To
+  make a project's site one: copy that directory into a directory of
+  `THEMES_DIR`, rename it, change the palette and the wordmark, add its name
+  to the site's `themes_extra` and choose it there.
+- **The job** finds Manuale by itself. The project site gains a "News" link
+  to its front page, so its menu marks where the reader is, and, for a theme
+  with the `project` signature, a slogan: Bolina, Cronaca and Rivista set a
+  slogan in the line of the site's name, which the check for links in running
+  text refuses. `project.spec.mjs` runs for a theme
+  with the `project` signature: axe, focus, reflow and text spacing on the
+  front page and the reference page at every value of every structural option,
+  in English and Italian, light and dark, at 320, 390 and 1440, with scripts
+  on and off (axe itself needs them on); the columns; an anchor below the
+  header; and the disclosures from the keyboard with scripts off.
+- **Tests:** `theme/manuale_tests.rs` (options, fonts and tiles; each
+  landing block without its source; the docs page's order and labels; the
+  child), `lead_stories_test.rs` (a site with a `docs` menu alone gets the
+  grid and the docs layout), `docs_tiles_test.rs` (a card's opening by
+  language, translation and access; warm cards run no statement),
+  `plugin_access_input_test.rs` (a translation opens no page a plugin
+  refuses).
+
+Contact sheets: [Manuale](../images/bg46c/manuale.png),
+[its regions](../images/bg46c/manuale-regions.png), the seven base themes and stock in
+[light](../images/bg46c/seven-light.png) and
+[dark](../images/bg46c/seven-dark.png), and
+[the placed tiles](../images/bg46c/docs-tiles.png) on a new site and after
+the owner moved one, removed one, changed theme and came back.
 
 ## Stock palette aware: what this run built
 
