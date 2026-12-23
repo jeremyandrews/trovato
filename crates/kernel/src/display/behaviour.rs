@@ -7,7 +7,14 @@
 //! markup a behaviour enhances carries `data-behaviour="<name>"` and works
 //! without the script: a lightbox link opens the file, a carousel is a
 //! scrolling list, tabs and accordions are headed sections, a trimmed text's
-//! full version is one link away, a place's maps menu is a `details`.
+//! full version is one link away, a place's maps menu is a `details`, a
+//! map is the list of its places with their maps menus.
+//!
+//! A page a plugin draws gets the same modules: [`named_in`] reads the
+//! behaviours its markup names (`routes::plugin_api`, `themed_response`).
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,11 +38,16 @@ pub enum Behaviour {
     /// A place's "open in maps" disclosure gains arrow keys and closes on
     /// Escape and on a click outside it.
     OpenInMaps,
+    /// A list of places becomes a movable, zoomable map with a marker for
+    /// each (`static/js/behaviours/map.js`, over Leaflet in
+    /// `static/vendor/leaflet/`). Its popups hold the `open_in_maps` menu,
+    /// so it brings that behaviour with it.
+    Map,
 }
 
 impl Behaviour {
     /// Every behaviour, in a fixed order.
-    pub const ALL: [Behaviour; 7] = [
+    pub const ALL: [Behaviour; 8] = [
         Behaviour::Lightbox,
         Behaviour::Tabs,
         Behaviour::Accordion,
@@ -43,6 +55,7 @@ impl Behaviour {
         Behaviour::LoadMore,
         Behaviour::ShowMore,
         Behaviour::OpenInMaps,
+        Behaviour::Map,
     ];
 
     /// The behaviour's name, as `data-behaviour` and a look file spell it.
@@ -55,6 +68,31 @@ impl Behaviour {
             Behaviour::LoadMore => "load_more",
             Behaviour::ShowMore => "show_more",
             Behaviour::OpenInMaps => "open_in_maps",
+            Behaviour::Map => "map",
+        }
+    }
+
+    /// The behaviour a `data-behaviour` value names, if any.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.as_str() == name)
+    }
+
+    /// The behaviours this one brings with it: a map's popups hold the
+    /// `open_in_maps` menu.
+    fn brings(self) -> &'static [Behaviour] {
+        match self {
+            Behaviour::Map => &[Behaviour::OpenInMaps],
+            _ => &[],
+        }
+    }
+
+    /// The stylesheets the behaviour needs beside the site's own, attached
+    /// only on a page that uses it: Leaflet's for a map. The rules for the
+    /// markup itself, with or without script, are in `static/css/base.css`.
+    pub fn stylesheets(self) -> &'static [&'static str] {
+        match self {
+            Behaviour::Map => &[MAP_STYLESHEET],
+            _ => &[],
         }
     }
 
@@ -67,13 +105,67 @@ impl Behaviour {
     }
 }
 
-/// The module addresses of `used`, each once, in a fixed order: what a
-/// page's head attaches.
-pub fn scripts(used: &std::collections::BTreeSet<Behaviour>) -> Vec<String> {
+/// Leaflet's stylesheet, served from the site (`static/vendor/leaflet/`).
+pub const MAP_STYLESHEET: &str = "/static/vendor/leaflet/leaflet.css";
+
+/// `used` with what each behaviour brings with it.
+fn with_brought(used: &BTreeSet<Behaviour>) -> BTreeSet<Behaviour> {
+    let mut all = used.clone();
+    for behaviour in used {
+        all.extend(behaviour.brings().iter().copied());
+    }
+    all
+}
+
+/// The module addresses of `used`, and of what they bring, each once, in a
+/// fixed order: what a page attaches.
+pub fn scripts(used: &BTreeSet<Behaviour>) -> Vec<String> {
+    let all = with_brought(used);
     Behaviour::ALL
         .iter()
-        .filter(|b| used.contains(b))
+        .filter(|b| all.contains(b))
         .map(|b| b.script())
+        .collect()
+}
+
+/// The stylesheets of `used`, each once, in a fixed order.
+pub fn stylesheets(used: &BTreeSet<Behaviour>) -> Vec<String> {
+    let all = with_brought(used);
+    let mut sheets: Vec<String> = Vec::new();
+    for behaviour in Behaviour::ALL.iter().filter(|b| all.contains(b)) {
+        for sheet in behaviour.stylesheets() {
+            if !sheets.iter().any(|s| s == sheet) {
+                sheets.push((*sheet).to_string());
+            }
+        }
+    }
+    sheets
+}
+
+/// The behaviour whose module is at `address`, if one is.
+pub fn of_script(address: &str) -> Option<Behaviour> {
+    Behaviour::ALL.into_iter().find(|b| b.script() == address)
+}
+
+/// An element's `data-behaviour` attribute, quoted either way or bare.
+static DATA_BEHAVIOUR: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)<[a-z][a-z0-9-]*\s(?:[^>]*?\s)?data-behaviour\s*=\s*(?:"([a-z_]+)"|'([a-z_]+)'|([a-z_]+)[\s/>])"#,
+    )
+    .ok()
+});
+
+/// The kernel behaviours `html` names in a `data-behaviour` attribute of
+/// an element: what a page a plugin draws needs attached. A name outside the
+/// closed set is ignored, as text that only looks like an attribute is.
+pub fn named_in(html: &str) -> BTreeSet<Behaviour> {
+    let Some(pattern) = DATA_BEHAVIOUR.as_ref() else {
+        return BTreeSet::new();
+    };
+    pattern
+        .captures_iter(html)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+        .filter_map(|m| Behaviour::named(&m.as_str().to_ascii_lowercase()))
         .collect()
 }
 
@@ -98,9 +190,51 @@ mod tests {
         }
     }
 
+    /// A map brings the maps menu its popups hold, and Leaflet's
+    /// stylesheet; nothing else does.
+    #[test]
+    fn a_map_brings_the_maps_menu_and_its_stylesheet() {
+        let map: BTreeSet<_> = [Behaviour::Map].into_iter().collect();
+        assert_eq!(
+            scripts(&map),
+            [
+                "/static/js/behaviours/open-in-maps.js",
+                "/static/js/behaviours/map.js"
+            ]
+        );
+        assert_eq!(stylesheets(&map), ["/static/vendor/leaflet/leaflet.css"]);
+        let others: BTreeSet<_> = Behaviour::ALL
+            .into_iter()
+            .filter(|b| *b != Behaviour::Map)
+            .collect();
+        assert!(stylesheets(&others).is_empty());
+        assert!(!scripts(&others).contains(&Behaviour::Map.script()));
+        assert_eq!(
+            of_script("/static/js/behaviours/map.js"),
+            Some(Behaviour::Map)
+        );
+        assert_eq!(of_script("/static/js/site-nav.js"), None);
+    }
+
+    /// Every way an element can name a behaviour is read; a name outside the
+    /// closed set and text that only mentions one are not.
+    #[test]
+    fn the_behaviours_markup_names_are_read() {
+        let html = r#"<div class="map" data-behaviour="map" role="region"><details
+            data-behaviour='open_in_maps'></details><span data-behaviour=tabs>x</span>
+            <p data-behaviour="confetti">no</p><p>data-behaviour="lightbox" is text</p></div>"#;
+        let found: Vec<_> = named_in(html).into_iter().collect();
+        assert_eq!(
+            found,
+            [Behaviour::Tabs, Behaviour::OpenInMaps, Behaviour::Map]
+        );
+        assert!(named_in("<p>No behaviour here.</p>").is_empty());
+        assert!(named_in("<div data-behaviours=\"map\"></div>").is_empty());
+    }
+
     #[test]
     fn scripts_are_listed_once_in_a_fixed_order() {
-        let used: std::collections::BTreeSet<_> = [Behaviour::ShowMore, Behaviour::Lightbox]
+        let used: BTreeSet<_> = [Behaviour::ShowMore, Behaviour::Lightbox]
             .into_iter()
             .collect();
         assert_eq!(
