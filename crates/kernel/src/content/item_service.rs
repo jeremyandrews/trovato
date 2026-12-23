@@ -3952,6 +3952,64 @@ impl ItemService {
         }
     }
 
+    /// The media rule's fact "used by an item the viewer may view"
+    /// ([`crate::access::ItemFacts::used_by_viewable`], BG15 part 4): whether
+    /// a content item of the media item's own blog, whose own row's values
+    /// use it (an `item_reference` row on the source's stage), is one `user`
+    /// may view, by the item check. Read in pages of sources and stopping at
+    /// the first visible one. A source that cannot be read, or whose check
+    /// fails, counts as not visible.
+    async fn media_used_by_viewable(&self, media: &Item, user: &UserContext) -> bool {
+        const PAGE: i64 = 100;
+        let mut after = Uuid::nil();
+        loop {
+            let sources: Vec<Uuid> = match sqlx::query_scalar(
+                "SELECT DISTINCT r.source_id FROM item_reference r \
+                 JOIN item t ON t.id = r.target_id \
+                 JOIN item s ON s.id = r.source_id AND s.stage_id = r.stage_id \
+                 WHERE r.target_id = $1 AND r.tenant_id = t.tenant_id \
+                   AND s.tenant_id = t.tenant_id AND s.kind = 0 AND r.source_id > $2 \
+                 ORDER BY r.source_id LIMIT $3",
+            )
+            .bind(media.id)
+            .bind(after)
+            .bind(PAGE)
+            .fetch_all(&self.inner.pool)
+            .await
+            {
+                Ok(ids) => ids,
+                Err(e) => {
+                    warn!(item_id = %media.id, error = %e, "media usage could not be read; denying");
+                    return false;
+                }
+            };
+            for id in &sources {
+                let source = match Item::find_by_id(&self.inner.pool, *id).await {
+                    Ok(Some(source)) => source,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        warn!(item_id = %id, error = %e, "a media item's source could not be read");
+                        continue;
+                    }
+                };
+                // A source is content, so this check never comes back here.
+                match Box::pin(self.check_access(&source, "view", user)).await {
+                    Ok(true) => return true,
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!(item_id = %id, error = %e, "a media item's source could not be checked");
+                    }
+                }
+            }
+            match sources.last() {
+                Some(last) if i64::try_from(sources.len()).is_ok_and(|n| n == PAGE) => {
+                    after = *last;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// [`Self::check_access`] with the group facts of the batch `item` came
     /// in already fetched by [`Self::group_prefetch`].
     pub(crate) async fn check_access_prefetched(
@@ -4052,7 +4110,15 @@ impl ItemService {
 
         // The Kind step reads the item's kind alone: an item of any kind but
         // content is decided there, and nothing below is read for it (no
-        // plugin is asked about it).
+        // plugin is asked about it). The media rule reads one fact more, and
+        // only when its other branches deny a view: whether an item the
+        // viewer may view uses the media item (BG15 part 4).
+        if item.kind == crate::content::kind::MEDIA_CODE
+            && operation == "view"
+            && !crate::access::media::step_media(&facts).allowed
+        {
+            facts.item.used_by_viewable = self.media_used_by_viewable(item, user).await;
+        }
         if decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
@@ -4310,6 +4376,7 @@ impl ItemService {
                     author_id: row.author_id,
                     published: row.status == 1,
                     kind: row.kind,
+                    used_by_viewable: false,
                 },
                 stage,
                 groups: GroupAccessFacts::none(),

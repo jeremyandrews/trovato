@@ -7,10 +7,13 @@
 //! - [`sql`]: the site rule's steps as SQL over the `item` row, for the
 //!   listings that pre select visible items, built from the same table of
 //!   role grants ([`decide::ROLE_GRANTS`]) step 6 reads.
+//! - [`media`]: the media rule (BG15 part 4), which decides a media item in
+//!   place of the Kind step's deny, and "the media the viewer may use".
 //!
 //! See the access section of `docs/design/Design-Content-Model.md`.
 
 pub mod decide;
+pub mod media;
 pub mod sql;
 
 pub use decide::{
