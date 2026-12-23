@@ -1,7 +1,8 @@
 {#
-  A `language_switcher` tile: one link per language the site has enabled, to
-  this same page in that language (its alias there when one exists, else that
-  language's front page). Override it for one tile with
+  A `language_switcher` tile: one link per language its config chooses
+  (`languages`; every one when it names none), to this same page in that
+  language (its alias there when one exists, else that language's front page).
+  Override it for one tile with
   `elements/tile--language_switcher--{machine_name}.html`.
 
   Given: `tile` (the tile row) and `links`, each `{ language, path, current }`.

@@ -7,4 +7,6 @@
 {%- set attrs = b::attrs(element=element) -%}
 {%- if errors is defined %}{% set errs = errors %}{% else %}{% set errs = [] %}{% endif -%}
 {%- if element.default_value is defined %}{% set dv = element.default_value %}{% else %}{% set dv = "" %}{% endif -%}
+{%- if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML: prefix/suffix are kernel-controlled strings #}
 {{ f::checkbox(name=name, label=label, checked=dv, hint=hint, disabled=element.disabled, errors=errs, attrs=attrs) }}
+{%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML: prefix/suffix are kernel-controlled strings #}

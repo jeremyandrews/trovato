@@ -12,11 +12,12 @@ use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
-use crate::models::User;
+use crate::middleware::language::NO_LANGUAGE;
 use crate::models::tile::{
     CreateTile, GATHER_TILE_DEFAULT_ITEMS, Tile, UpdateTile, gather_tile_items,
-    gather_tile_route_args, parse_gather_tile_items,
+    gather_tile_route_args, parse_gather_tile_items, switcher_languages,
 };
+use crate::models::{Language, User};
 use crate::state::AppState;
 
 use super::admin_form;
@@ -70,6 +71,9 @@ pub struct TileFormData {
     pub search_label: String,
     /// A `search_form` tile's placeholder text. Blank for "Search…".
     pub search_placeholder: String,
+    /// The languages ticked for a `language_switcher` tile, by code; none for
+    /// every language.
+    pub languages: Vec<String>,
     /// The tile's weight in its region, as typed.
     pub weight: String,
     /// Whether the tile is active.
@@ -171,6 +175,9 @@ const AUDIENCE_ERROR: &str =
 /// Why an `item_types` value was refused, worded for whoever set it.
 const ITEM_TYPES_ERROR: &str = "Content types must be a comma-separated list of machine names (lowercase letters, numbers, and underscores).";
 
+/// Why the languages ticked were refused, worded for whoever ticked them.
+const LANGUAGES_ERROR: &str = "Choose languages from the ones offered.";
+
 /// The content-type machine names typed into the form's `item_types` field:
 /// comma-separated, blank entries dropped. Blank input is the empty list —
 /// "every page" (B186, [`crate::models::tile::Tile::is_visible`]'s
@@ -190,6 +197,34 @@ fn parse_item_types(typed: &str) -> Result<Vec<String>, &'static str> {
                 .ok_or(ITEM_TYPES_ERROR)
         })
         .collect()
+}
+
+/// The languages a `language_switcher` tile can choose, by name: the
+/// network's, in its order, without "no language", then each of `chosen` the
+/// network lacks, marked, so saving a tile that names one keeps it.
+async fn language_choices(state: &AppState, chosen: &[String]) -> Vec<(String, String)> {
+    let named = Language::list_all(state.db()).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to read the languages' names");
+        Vec::new()
+    });
+    let mut options: Vec<(String, String)> = state
+        .known_languages()
+        .iter()
+        .filter(|code| *code != NO_LANGUAGE)
+        .map(|code| {
+            let label = named
+                .iter()
+                .find(|language| language.id == *code)
+                .map_or(code, |language| &language.label);
+            (code.clone(), label.clone())
+        })
+        .collect();
+    for code in chosen {
+        if !options.iter().any(|(offered, _)| offered == code) {
+            options.push((code.clone(), format!("{code} (not a language here)")));
+        }
+    }
+    options
 }
 
 impl TileFormData {
@@ -233,6 +268,7 @@ impl TileFormData {
             route_args: gather_tile_route_args(&tile.config),
             search_label: config("label", ""),
             search_placeholder: config("placeholder", ""),
+            languages: switcher_languages(&tile.config).unwrap_or_default(),
             weight: tile.weight.to_string(),
             status: tile.status == 1,
             audience: tile
@@ -273,6 +309,11 @@ impl TileFormData {
             route_args: posted.get("route_args").is_some(),
             search_label: value("search_label"),
             search_placeholder: value("search_placeholder"),
+            languages: posted
+                .checkbox_values("languages")
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
             weight: value("weight"),
             status: posted.get("status").is_some(),
             audience: value("audience"),
@@ -295,8 +336,8 @@ impl TileFormData {
 
     /// Build the type-specific config JSON from form data.
     ///
-    /// Fails with a message for the form's user when a value is out of range.
-    fn build_config(&self) -> Result<serde_json::Value, &'static str> {
+    /// Fails with an error on the field whose value is out of range.
+    fn build_config(&self) -> Result<serde_json::Value, ValidationError> {
         let or = |value: &str, default: &str| {
             if value.is_empty() {
                 default.to_string()
@@ -315,7 +356,10 @@ impl TileFormData {
                 // it always had.
                 if !self.menu_display.is_empty() {
                     if !crate::services::tile::DOCS_DISPLAYS.contains(&self.menu_display.as_str()) {
-                        return Err("Choose one of the displays offered.");
+                        return Err(ValidationError::field(
+                            "menu_display",
+                            "Choose one of the displays offered.",
+                        ));
                     }
                     config["display"] = serde_json::Value::String(self.menu_display.clone());
                 }
@@ -324,7 +368,8 @@ impl TileFormData {
             "gather_query" => {
                 let mut config = serde_json::json!({
                     "query_id": self.query_id,
-                    "items": parse_gather_tile_items(&self.items)?,
+                    "items": parse_gather_tile_items(&self.items)
+                        .map_err(|message| ValidationError::field("items", message))?,
                 });
                 // Written only when set, so a tile saved without it keeps the
                 // config it always had.
@@ -337,6 +382,15 @@ impl TileFormData {
                 "label": self.search_label,
                 "placeholder": self.search_placeholder,
             }),
+            // Written even when none is ticked: every language is a choice
+            // too, which a config that sets a site's languages for its owner
+            // (trovato.rs's setup.sh) then leaves alone.
+            "language_switcher" => {
+                let config = serde_json::json!({ "languages": self.languages });
+                switcher_languages(&config)
+                    .map_err(|_| ValidationError::field("languages", LANGUAGES_ERROR))?;
+                config
+            }
             _ => serde_json::json!({}),
         })
     }
@@ -426,6 +480,7 @@ async fn tile_form(
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &action).await;
     let region_options = region_choices(state, &values.region);
+    let language_options = language_choices(state, &values.languages).await;
     let mut machine_name = FormElement::textfield()
         .title("Machine name")
         .description("Lowercase letters, numbers, and underscores only")
@@ -578,15 +633,17 @@ async fn tile_form(
             .weight(13),
         )
         .element(
-            "language_switcher_note",
-            description_group(
-                "language_switcher",
-                &text.html(
-                    "One link per enabled language, to this same page in that language. Hidden automatically on a site with only one language.",
-                    &[],
-                ),
-            )
-            .weight(14),
+            "languages",
+            FormElement::checkboxes(language_options)
+                .title("Languages")
+                .description(
+                    "One link for each language ticked, to this same page in that language. None ticked means every language. The language being read is always shown, and the tile is hidden when only one is left.",
+                )
+                .default_value(serde_json::json!(values.languages))
+                .data_options()
+                .prefix(group_start("language_switcher"))
+                .suffix(GROUP_END)
+                .weight(14),
         )
         .element(
             "user_login_note",
@@ -787,10 +844,7 @@ fn read_tile(
             "Invalid machine name. Use only lowercase letters, numbers, and underscores.",
         ));
     }
-    let config = form
-        .build_config()
-        .map_err(|message| errors.push(ValidationError::field("items", message)))
-        .ok();
+    let config = form.build_config().map_err(|error| errors.push(error)).ok();
     let visibility = form
         .merge_visibility(existing)
         .map_err(|error| errors.push(error))
