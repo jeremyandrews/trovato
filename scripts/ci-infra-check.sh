@@ -20,6 +20,10 @@
 #   8. deploy/hosted: shellcheck, the external plugin catalogue build against
 #      fixture plugins, and each site's setup against a stand in CLI.
 #
+# Every download (tofu init, tflint --init, docker pull) is tried three times
+# in all through scripts/ci-retry.sh, and every tofu init shares one provider
+# cache; no check is ever tried again (B575at).
+#
 #   ./scripts/ci-infra-check.sh
 set -euo pipefail
 
@@ -31,6 +35,15 @@ TFLINT_IMAGE="ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c49894
 TRIVY_IMAGE="ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+# shellcheck source=scripts/ci-retry.sh
+source "$ROOT/scripts/ci-retry.sh"
+# One provider cache for every tofu init here and in the scripts below: with
+# the committed lock file, a provider already in it is linked from it, not
+# fetched again. Removed with $WORK; a cache of your own is used as it is.
+# Those links are why each directory below keeps its .terraform in $WORK
+# too (TF_DATA_DIR): left in the checkout, it would point at nothing.
+export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$WORK/plugin-cache}"
+mkdir -p "$TF_PLUGIN_CACHE_DIR"
 
 step() { echo; echo "== $*"; }
 
@@ -67,21 +80,34 @@ fi
 # are skipped by kind, by name, so a core kind with a mistyped apiVersion
 # still fails instead of being skipped.
 SKIP_KINDS=ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams
-"$KUBECONFORM" -strict -summary -skip "$SKIP_KINDS" "${committed[@]}"
+# kubeconform fetches each schema with its own retry (three attempts in all);
+# the cache keeps a schema fetched here from being fetched again below.
+SCHEMA_CACHE="$WORK/kubeconform-cache"
+mkdir -p "$SCHEMA_CACHE"
+"$KUBECONFORM" -strict -summary -cache "$SCHEMA_CACHE" -skip "$SKIP_KINDS" "${committed[@]}"
+
+step "the download retry (scripts/ci-retry.sh) against fake commands"
+if [ -z "${CI_RETRY_TEST_NESTED:-}" ]; then bash "$ROOT/scripts/ci-retry-test.sh"; fi
 
 step "tofu fmt -check"
 "$TOFU" -chdir="$AWS" fmt -check -recursive -diff
 
 for dir in bootstrap envs/management envs/log-archive envs/eu-south-1-prod envs/scratch; do
     step "tofu validate $dir"
-    "$TOFU" -chdir="$AWS/$dir" init -backend=false -input=false -lockfile=readonly >/dev/null
+    export TF_DATA_DIR="$WORK/tofu-data/$dir"
+    retry "tofu init $dir" "$TOFU" -chdir="$AWS/$dir" init -backend=false -input=false -lockfile=readonly >/dev/null
     "$TOFU" -chdir="$AWS/$dir" validate
 done
+unset TF_DATA_DIR
 
 step "tflint"
+# The image is pulled, and the ruleset downloaded, with the retry; the checks
+# themselves run once.
+retry "docker pull tflint" docker pull -q "$TFLINT_IMAGE" >/dev/null
 cat >"$WORK/tflint.sh" <<'SH'
 set -e
-tflint --init --config /data/.tflint.hcl >/dev/null
+. /retry.sh
+retry "tflint --init" tflint --init --config /data/.tflint.hcl >/dev/null
 status=0
 for d in bootstrap envs/* modules/*; do
     echo "-- $d"
@@ -90,9 +116,11 @@ done
 exit $status
 SH
 docker run --rm -e GITHUB_TOKEN="${GITHUB_TOKEN:-}" -v "$AWS":/data -v "$WORK/tflint.sh":/run.sh:ro \
+    -v "$ROOT/scripts/ci-retry.sh":/retry.sh:ro -e RETRY_PAUSE="${RETRY_PAUSE:-2}" \
     -w /data --entrypoint /bin/sh "$TFLINT_IMAGE" /run.sh
 
 step "trivy config (zero findings)"
+retry "docker pull trivy" docker pull -q "$TRIVY_IMAGE" >/dev/null
 docker run --rm -v "$AWS":/src:ro -w /src "$TRIVY_IMAGE" config --ignorefile .trivyignore.yaml \
     --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' --skip-dirs '**/testdata/golden' .
 
@@ -118,7 +146,7 @@ done
 if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml; then
     echo "a placeholder was left unfilled"; exit 1
 fi
-"$KUBECONFORM" -strict -summary -skip "$SKIP_KINDS" \
+"$KUBECONFORM" -strict -summary -cache "$SCHEMA_CACHE" -skip "$SKIP_KINDS" \
     "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
 
 step "render-site.sh: a plain site byte for byte, a hosted site, wildcard and multi zone hosts"
