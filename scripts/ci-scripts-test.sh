@@ -10,10 +10,11 @@
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
-# (scripts/ci-check-self-hosted-triggers.sh), the image contents check
+# (scripts/ci-check-self-hosted-triggers.sh) and its actor check (crates/ci-tools,
+# run as its binary), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
 # (crates/ci-tools, run as its binary), the site manifests trigger
-# check (likewise), the Coverage shard script
+# check and the Flake gate's cache key check (likewise), the Coverage shard script
 # (scripts/ci-coverage-shard.sh) and its watchdog (scripts/ci-watchdog.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
@@ -698,6 +699,47 @@ awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
   /^      TOTAL_SHARDS: \$\{\{ strategy.job-total \}\}$/ && !c { print; print; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-twice.yml"
 expect "shards: two count lines in Test and none in Coverage fail" 1 shard_parity "$WORK/shards-twice.yml"
 
+
+# ── ci.yml's concurrency (B575ar) ────────────────────────────────────────────
+# A pull request's new push cancels its older CI run; every other event's run
+# has a group of its own, so it is never cancelled and never waits. No other
+# workflow may name the prefix, in any case (GitHub compares groups without
+# it), and a workflow ci.yml calls may have no `concurrency` at all: a group
+# shared between runs would make runs on `main` wait for, or drop, each other.
+ci_concurrency() { # <workflows directory>
+  local ok=0 want got f
+  want="concurrency:
+  group: ci-run-\${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: \${{ github.event_name == 'pull_request' }}"
+  got=$(awk '/^concurrency:/ { on = 1; print; next } /^[^ ]/ { on = 0 } on && NF && !/^ *#/' "$1/ci.yml")
+  if [ "$got" != "$want" ]; then echo "ci.yml's concurrency block is not the expected one: $got"; ok=1; fi
+  if grep -nE '^ +concurrency:' "$1/ci.yml"; then echo "a job of ci.yml has a concurrency block"; ok=1; fi
+  for f in "$1"/*.yml "$1"/*.yaml; do
+    [ -e "$f" ] && [ "$f" != "$1/ci.yml" ] || continue
+    if grep -iHnE '^[^#]*ci-run-' "$f"; then echo "a group shares ci.yml's prefix"; ok=1; fi
+  done
+  for f in $(sed -n 's|^    uses: \./\.github/workflows/||p' "$1/ci.yml"); do
+    if grep -HnE '^ *concurrency:' "$1/$f"; then echo "ci.yml calls $f, which has a concurrency block"; ok=1; fi
+  done
+  return "$ok"
+}
+# ci_concurrency_edit <name> <file> <sed expression>: the edited copy fails.
+ci_concurrency_edit() {
+  rm -rf "$WORK/cc"
+  cp -R "$ROOT/.github/workflows" "$WORK/cc"
+  sed "$3" "$ROOT/.github/workflows/$2" > "$WORK/cc/$2"
+  if cmp -s "$ROOT/.github/workflows/$2" "$WORK/cc/$2"; then fail "concurrency: $1: the edit changed nothing"; return; fi
+  expect "concurrency: $1" 1 ci_concurrency "$WORK/cc"
+}
+expect "concurrency: the workflows as committed pass" 0 ci_concurrency "$ROOT/.github/workflows"
+ci_concurrency_edit "a group shared by ref fails" ci.yml 's/|| github.run_id }}/|| github.ref }}/'
+ci_concurrency_edit "cancelling every event fails" ci.yml 's/^  cancel-in-progress: .*/  cancel-in-progress: true/'
+ci_concurrency_edit "no block fails" ci.yml '/^concurrency:/d'
+ci_concurrency_edit "another workflow with the prefix fails" flake-gate.yml 's/^  group: flake-gate-/  group: ci-run-/'
+ci_concurrency_edit "the prefix in capitals fails" flake-gate.yml 's/^  group: flake-gate-/  group: CI-RUN-/'
+ci_concurrency_edit "the prefix in an inline mapping fails" refresh-weights.yml 's/^concurrency: .*/concurrency: { group: ci-run-752 }/'
+ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/concurrency: lean\
+&/'
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
 
@@ -2350,6 +2392,42 @@ expect "registries: a comment passes" 0 reg '        # image: postgres:16 was he
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
 
+# ── ci-check-cache-env (B575an) ─────────────────────────────────────────────
+# The Flake gate's rust-cache step sees the CARGO and RUST variables Build
+# tests' does, or its key is one nothing saves. Each case edits a copy of the
+# real workflows with sed; one that changed nothing fails, and so does one that
+# fails for any reason but the finding it is for.
+
+# cache_env <name> <file> <sed expression> <finding>
+cache_env() {
+  local got=0
+  rm -rf "$WORK/cache-env"
+  mkdir -p "$WORK/cache-env/.github"
+  cp -R "$ROOT/.github/workflows" "$WORK/cache-env/.github/workflows"
+  cp "$ROOT/rust-toolchain.toml" "$WORK/cache-env/"
+  sed "$3" "$ROOT/$2" > "$WORK/cache-env/$2"
+  if cmp -s "$ROOT/$2" "$WORK/cache-env/$2"; then fail "cache env: $1: the edit changed nothing"; return; fi
+  "$CI_CHECK_CACHE_ENV" "$WORK/cache-env" > "$WORK/out" 2>&1 || got=$?
+  if [ "$got" = 1 ] && grep -qF -- "$4" "$WORK/out"; then
+    pass "cache env: $1"
+  else
+    fail "cache env: $1 (exit $got, wanted 1 and: $4)"; sed 's/^/     /' "$WORK/out"
+  fi
+}
+gate_yml=.github/workflows/flake-gate.yml
+expect "cache env: the repository passes" 0 "$CI_CHECK_CACHE_ENV"
+cache_env "the gate without RUST_TOOLCHAIN fails" "$gate_yml" '/^  RUST_TOOLCHAIN:/d' \
+  "variable RUST_TOOLCHAIN is not set for the Flake gate"
+cache_env "the gate with another toolchain fails" "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/' \
+  "variable RUST_TOOLCHAIN is \`1.0.0\` for the Flake gate"
+cache_env "the gate installing another toolchain fails" "$gate_yml" 's/^\( *toolchain:\) .*/\1 1.0.0/' \
+  "job flake-gate installs the toolchain \`1.0.0\`"
+cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
+  CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for the Flake gate"
+cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
+  "rust-toolchain.toml's channel is \`1.0.0\`"
+expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
+
 # ── ci-check-site-manifests ──────────────────────────────────────────────────
 # ci.yml skips deploy/aws/sites/ and nothing else but Markdown, and
 # site-manifests.yml covers it, so no change falls between the two. The cases
@@ -2386,6 +2464,76 @@ done
 site_edit new 1 "    uses: ./.github/workflows/infrastructure.yml" "    uses: ./.github/workflows/lean.yml"
 expect "site manifests: site-manifests.yml without the infrastructure checks fails" 1 site_wf
 
+# ── ci-check-self-hosted-actor (S25j) ───────────────────────────────────────
+# The runner's job started hook refuses any actor but jeremyandrews, so every
+# runs-on route to ks-amd64 must require that actor: Build tests' push clause
+# did not, and the pin bump bot's merges to main went there and failed. The
+# cases run on ci.yml as committed and on Build tests' expression as it stood
+# before the fix; the crate's unit tests have the expression's other shapes.
+
+sha_bin() { "$CI_CHECK_SELF_HOSTED_ACTOR" "$@"; }
+sha() { # sha <workflow text> [file name]: the check run on a directory holding it
+  rm -rf "$WORK/sha" && mkdir "$WORK/sha" && printf '%s\n' "$1" > "$WORK/sha/${2:-w.yml}"
+  sha_bin "$WORK/sha"
+}
+expect "self hosted actor: the repository's workflows pass" 0 sha_bin
+# Build tests' runs-on as it stood before S25j: its push clause lacked the actor.
+expect "self hosted actor: Build tests' unfixed push clause fails" 1 sha "jobs:
+  build-tests:
+    runs-on: >-
+      \${{ (github.repository == 'jeremyandrews/trovato'
+           && (   (vars.TROVATO_SELF_HOSTED == 'on'
+                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                       || (github.event_name == 'workflow_dispatch' && github.actor == 'jeremyandrews')
+                       || (github.event_name == 'pull_request'
+                           && github.event.pull_request.head.repo.full_name == github.repository
+                           && github.actor == 'jeremyandrews')))
+               || (github.event_name == 'workflow_dispatch'
+                   && github.actor == 'jeremyandrews'
+                   && inputs.build_tests_runner == 'ks-amd64')))
+          && 'ks-amd64' || 'ubuntu-latest' }}"
+cp "$WORK/out" "$WORK/sha.out"
+expect "self hosted actor: and the failure names the push clause" 0 grep -qF "w.yml:3: runs-on routes to ks-amd64 when github.repository == 'jeremyandrews/trovato' && vars.TROVATO_SELF_HOSTED == 'on' && github.event_name == 'push' && github.ref == 'refs/heads/main' without requiring github.actor == 'jeremyandrews'" "$WORK/sha.out"
+expect "self hosted actor: ci.yml as committed passes" 0 sha_bin "$ROOT/.github/workflows/ci.yml"
+expect "self hosted actor: a plain runs-on ks-amd64 fails" 1 sha 'on: push
+jobs:
+  b:
+    runs-on: ks-amd64'
+expect "self hosted actor: a label list fails" 1 sha 'jobs: {b: {runs-on: [self-hosted, ks-amd64]}}'
+expect "self hosted actor: a route without the actor fails" 1 sha "jobs:
+  b:
+    runs-on: \${{ github.event_name == 'push' && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: the actor on one clause of two fails" 1 sha "jobs:
+  b:
+    runs-on: >-
+      \${{ ((github.event_name == 'push' && github.actor == 'jeremyandrews')
+            || github.event_name == 'schedule')
+           && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: a negated actor test fails" 1 sha "jobs:
+  b:
+    runs-on: \${{ github.actor != 'jeremyandrews' && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: an unreadable expression fails" 1 sha "jobs:
+  b:
+    runs-on: \${{ (github.actor == 'jeremyandrews' && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: a .yaml file is checked too" 1 sha 'jobs: {b: {runs-on: ks-amd64}}' w.yaml
+expect "self hosted actor: a route requiring the actor passes" 0 sha "jobs:
+  b:
+    runs-on: >-
+      \${{ (github.event_name == 'push' || github.event_name == 'pull_request')
+           && github.actor == 'jeremyandrews'
+           && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted actor: ks-amd64 in a comment or an input passes" 0 sha 'on:
+  workflow_dispatch:
+    inputs:
+      r: {type: choice, options: [hosted, ks-amd64]}
+jobs:
+  b:
+    # never ks-amd64
+    runs-on: ubuntu-latest  # nor ks-amd64'
+expect "self hosted actor: a missing directory fails" 1 sha_bin "$WORK/no-such-directory"
+rm -rf "$WORK/sha-empty" && mkdir "$WORK/sha-empty"
+expect "self hosted actor: a directory with no workflow fails" 1 sha_bin "$WORK/sha-empty"
+
 # ── ci-tools-bin.sh (B575ad) ────────────────────────────────────────────────
 # A failed build, or one that names no binary, leaves no CI_CHECK_ path
 # behind, even one the caller inherited from another build or checkout, so a
@@ -2398,13 +2546,13 @@ chmod +x "$WORK/fakecargo-fail/cargo" "$WORK/fakecargo-nobin/cargo"
 # helper_left_nothing <fake cargo dir>: with every path inherited, the build
 # must fail and leave none set.
 helper_left_nothing() {
-  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_GATE_ISSUES=/usr/bin/true FLAKE_LINT=/usr/bin/true CI_CHECK_PENDING_LIST=/usr/bin/true CI_CHECK_SITE_MANIFESTS=/usr/bin/true PATH="$1:$PATH" \
+  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_GATE_ISSUES=/usr/bin/true FLAKE_LINT=/usr/bin/true CI_CHECK_PENDING_LIST=/usr/bin/true CI_CHECK_SITE_MANIFESTS=/usr/bin/true CI_CHECK_CACHE_ENV=/usr/bin/true PATH="$1:$PATH" \
     bash -c '. "$0/scripts/ci-tools-bin.sh"; if ci_tools_build; then exit 1; fi
-      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_GATE_ISSUES:-}${FLAKE_LINT:-}${CI_CHECK_PENDING_LIST:-}${CI_CHECK_SITE_MANIFESTS:-}" ]' "$ROOT"
+      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_GATE_ISSUES:-}${FLAKE_LINT:-}${CI_CHECK_PENDING_LIST:-}${CI_CHECK_SITE_MANIFESTS:-}${CI_CHECK_CACHE_ENV:-}" ]' "$ROOT"
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
-expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV" -a -x "$CI_CHECK_SELF_HOSTED_ACTOR"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
@@ -2700,6 +2848,67 @@ expect "wait --or-build: the step's timeout is the gate's cue to build, not an e
 TERM_AT=
 says "wait --or-build: saying what it last saw" "the wait reached the step's timeout; the last listing read none and Unit tests was not finished"
 has "wait --or-build: found=0" "$WAIT_DIR/output" "found=0"
+
+# A cancelled CI run ends the gate's wait at once, never as a pass and never
+# as the cue to build (B575ar): exit 3.
+UNITS_CANCELLED='{"jobs":[{"name":"Build tests","conclusion":"success"},{"name":"Unit tests","conclusion":"cancelled"}]}'
+exits_3() { local rc=0; "$@" || rc=$?; [ "$rc" = 3 ]; }
+
+wait_scenario run-cancelled-no-jobs
+echo '{"jobs":[]}' > "$WAIT_DIR/jobs"
+echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
+expect "wait: --sha with the CI run cancelled before it had jobs exits 3" 0 exits_3 wait_prebuilt --sha abc123 pull_request
+says "wait: and says the run was cancelled" "::error::CI run 77 was cancelled"
+if [ "$(calls artifacts)" = 3 ]; then pass "wait: at the first check of the run"; else fail "wait: at the first check of the run ($(calls artifacts) artifact polls)"; fi
+
+wait_scenario or-build-run-cancelled
+echo "$UNITS_CANCELLED" > "$WAIT_DIR/jobs"
+echo '{"run_attempt":1}' > "$WAIT_DIR/run.1"
+echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
+expect "wait --or-build: the CI run cancelled during the wait exits 3, not the cue to build" 0 exits_3 or_build
+says "wait --or-build: and says the run was cancelled" "::error::CI run 7 was cancelled"
+if grep -q found= "$WAIT_DIR/output"; then fail "wait --or-build: and writes no found="; else pass "wait --or-build: and writes no found="; fi
+if [ "$(calls artifacts)" -le 6 ]; then pass "wait --or-build: within six polls"; else fail "wait --or-build: within six polls ($(calls artifacts))"; fi
+
+CANCELLED_RUN='{"run_attempt":1,"conclusion":"cancelled"}'
+within() { # within <n> <name>: at most n artifact polls
+  if [ "$(calls artifacts)" -le "$1" ]; then pass "$2"; else fail "$2 ($(calls artifacts) artifact polls)"; fi
+}
+
+wait_scenario run-cancelled-after-build
+echo "$SUCCEEDED" > "$WAIT_DIR/jobs"
+echo '{"run_attempt":1}' > "$WAIT_DIR/run.1"
+echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+expect "wait: the CI run cancelled after Build tests succeeded, no artifact listed, exits 3" 0 exits_3 wait_prebuilt --sha abc123 pull_request
+within 6 "wait: three polls after Build tests' success was seen"
+
+for listing in COUNTED FAIL; do
+  wait_scenario "or-build-run-cancelled-$listing"
+  echo "$UNITS_CANCELLED" > "$WAIT_DIR/jobs"
+  if [ "$listing" = COUNTED ]; then echo "$COUNTED"; else echo FAIL; fi > "$WAIT_DIR/artifacts"
+  echo '{"run_attempt":1}' > "$WAIT_DIR/run.1"
+  echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+  expect "wait --or-build: the CI run cancelled with the listing stuck ($listing) exits 3" 0 exits_3 or_build
+  within 6 "wait --or-build: within six polls ($listing)"
+done
+
+wait_scenario run-cancelled-ready
+echo "$READY" > "$WAIT_DIR/artifacts"
+echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+expect "wait: a cancelled CI run whose artifact is ready exits 3" 0 exits_3 wait_prebuilt --sha abc123 pull_request
+if grep -q run_id= "$WAIT_DIR/output"; then fail "wait: and hands over no run id"; else pass "wait: and hands over no run id"; fi
+
+wait_scenario or-build-run-cancelled-ready
+echo "$UNITS_READY" > "$WAIT_DIR/artifacts"
+echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+expect "wait --or-build: a cancelled CI run whose artifact is ready exits 3" 0 exits_3 or_build
+
+wait_scenario or-build-run-unanswered
+echo "$UNITS_PAST" > "$WAIT_DIR/artifacts"
+echo FAIL > "$WAIT_DIR/run.1"
+echo "$CANCELLED_RUN" > "$WAIT_DIR/run"
+expect "wait --or-build: a failed call about the run is asked again before the gate builds" 0 exits_3 or_build
+if grep -q found= "$WAIT_DIR/output"; then fail "wait --or-build: and writes no found="; else pass "wait --or-build: and writes no found="; fi
 
 wait_scenario latest-attempt
 echo "$READY" > "$WAIT_DIR/artifacts.4"

@@ -912,12 +912,41 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "site_static_file",
+        kind: TableKind::Both,
+        export: ExportKey::OwnTenantIdAndPrefix,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "site_text_format",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V8"),
         lists: Lists {
             site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
+        name: "site_theme_live",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            kernel_written: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
+        name: "site_theme_revision",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            kernel_written: true,
             ..Lists::NONE
         },
     },
@@ -1176,6 +1205,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "audit_log",
     "site_item_type",
     "site_text_format",
+    "site_theme_revision",
+    "site_theme_live",
     "book_page",
     "category",
     "category_tag",
@@ -1248,6 +1279,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "search_page_terms",
     "search_query_daily",
     "site_config",
+    "site_static_file",
     "stage_config",
     "stage_deletion",
     "stage_item_revision",
@@ -1648,10 +1680,11 @@ mod tests {
         // an operator table beside `item_type`; `item_aggregate` and
         // `item_tag_index` (BG11 part 7) are site tables; the inbound tables
         // (B484a) are two both and one operator; `gather_export_job` (BG11
-        // part 15) is a both table; `image_set` (plugin `trovato_image_styles`,
-        // B478h) is a site table beside `image_style`.
-        assert_eq!(count(TableKind::Site), 86);
-        assert_eq!(count(TableKind::Both), 20);
+        // part 15) is a both table, and so is `site_static_file` (BG85h);
+        // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
+        // beside `image_style`.
+        assert_eq!(count(TableKind::Site), 88);
+        assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 18);
         assert_eq!(count(TableKind::Fixture), 10);
     }

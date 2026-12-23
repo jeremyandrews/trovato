@@ -130,6 +130,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The toolchain rust-toolchain.toml pins, repeated as in ci.yml: rust-cache
+  # hashes this variable into its key (see its step). ci-check-cache-env
+  # (crates/ci-tools) fails when it differs from either.
+  RUST_TOOLCHAIN: "1.97.0"
   # As in ci.yml, so a unit test built here shares Build tests' cache.
   CARGO_INCREMENTAL: 0
 
@@ -190,16 +194,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # The toolchain rust-toolchain.toml pins, the one ci.yml's
-      # RUST_TOOLCHAIN repeats (dtolnay/rust-toolchain reads neither). Every
-      # step needs it: the lint, the selection and the gate are Rust
-      # (crates/ci-tools).
-      - name: The pinned toolchain
-        id: toolchain
-        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      # Every step needs the toolchain: the lint, the selection and the gate are
+      # Rust (crates/ci-tools).
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-wasip1
 
       # A skip with no requirement switch, which CI would report green (a
@@ -240,6 +239,14 @@ jobs:
         run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       # Build tests' cache, restored and never saved, for a test the gate
       # builds here because its artifact is missing.
+      #
+      # rust-cache hashes every variable whose name starts with CARGO, RUST, CC,
+      # CFLAGS, CXX or CMAKE into its key, by name and value, so this step must
+      # see exactly those the Build tests step in ci.yml sees: one more, one
+      # fewer or one that differs asks for a key nothing saves, and the step
+      # reports only "No cache found". The gate lacked RUST_TOOLCHAIN from the
+      # start, so every build it ran was cold (B575an). ci-check-cache-env
+      # (crates/ci-tools, run by scripts/ci-scripts-test.sh) compares the two.
       - uses: Swatinem/rust-cache@v2
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         with:
@@ -351,7 +358,11 @@ jobs:
       # its limit; a step limit would count the time that job spent queued
       # for a runner (a backed-up queue held the Cluster job 28 minutes) and
       # turn a slow run into a rebuild. The job's 360 minutes catch a hang.
+      #
+      # A cancelled CI run is different: the gate ends (the next step) rather
+      # than hold its runner.
       - name: Fetch the other prebuilt tests the selection needs
+        id: fetch
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.wait.outcome == 'success' && steps.select.outputs.prebuilt != '' }}
         continue-on-error: true
         env:
@@ -363,7 +374,11 @@ jobs:
           while read -r artifact job; do
             [ -n "$artifact" ] || continue
             found="$RUNNER_TEMP/$artifact.found"
-            GITHUB_OUTPUT=$found ./scripts/ci-wait-prebuilt.sh --artifact "$artifact" --job "$job" --or-build "$RUN" ""
+            GITHUB_OUTPUT=$found ./scripts/ci-wait-prebuilt.sh --artifact "$artifact" --job "$job" --or-build "$RUN" "" || {
+              rc=$?
+              if [ "$rc" = 3 ]; then echo "ci_cancelled=1" >> "$GITHUB_OUTPUT"; fi
+              exit "$rc"
+            }
             grep -qx found=1 "$found" || continue
             if ! gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "$artifact" -D "$RUNNER_TEMP/$artifact"; then
               echo "::notice::the download of $artifact from run $RUN failed, so the flake gate builds those test binaries itself"
@@ -386,7 +401,13 @@ jobs:
           TIME_BUDGET: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.budget != '') }}
           BUDGET_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.budget || '' }}
           FLAKE_GATE_DAY: ${{ github.event_name == 'workflow_dispatch' && inputs.day || '' }}
+          # Not on the daily run, which builds what no CI run can give it.
+          CI_CANCELLED: ${{ steps.select.outputs.select != 'daily' && steps.fetch.outputs.ci_cancelled || '' }}
         run: |
+          if [ "$CI_CANCELLED" = 1 ]; then
+            echo "::error::the CI run this gate takes its tests from was cancelled, so the gate did not run"
+            exit 1
+          fi
           start=$(date +%s)
           set -o pipefail
           how=(--base "$BASE")
@@ -438,12 +459,9 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v5
-      - name: The pinned toolchain
-        id: toolchain
-        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       # None when the gate stopped before its tests: that run gets an issue
       # of its own, which says so.
       - uses: actions/download-artifact@v4
