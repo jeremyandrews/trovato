@@ -792,6 +792,36 @@ impl FieldDefinition {
         self
     }
 
+    /// Anchor a `required_when` rule whose `when` is a list on this field:
+    /// `field` is required while every condition of `when` holds. A
+    /// condition may read `"status"`, the item's status, compared as the form
+    /// posts it (`"1"` published, `"0"` not).
+    ///
+    /// Stored in `settings.rules` as
+    /// `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}`,
+    /// which the kernel reads. [`RequiredWhenRule`] holds one condition, so
+    /// a [`Rule`] cannot carry the list: it is stored as written here, and a
+    /// [`Rule`] read back from it does not parse.
+    ///
+    /// Added by BG15cb in 0.107.0.
+    pub fn required_when_all(mut self, field: &str, when: &[RuleCondition]) -> Self {
+        if !self.settings.is_object() {
+            self.settings = serde_json::Value::Object(Default::default());
+        }
+        if let Some(settings) = self.settings.as_object_mut() {
+            let rule = serde_json::json!({
+                "required_when": { "field": field, "when": when }
+            });
+            match settings.get_mut("rules") {
+                Some(serde_json::Value::Array(rules)) => rules.push(rule),
+                _ => {
+                    settings.insert("rules".into(), serde_json::Value::Array(vec![rule]));
+                }
+            }
+        }
+        self
+    }
+
     /// The choices a `List` field offers, stored as `settings.allowed_values`:
     /// an ordered array of `{"key": "...", "label": "..."}`, in the order
     /// given.
@@ -3991,6 +4021,29 @@ mod tests {
         assert!(
             field.visible_when_condition().is_some(),
             "other settings stay"
+        );
+    }
+
+    #[test]
+    fn required_when_all_anchors_a_list_of_conditions() {
+        let field = FieldDefinition::new("alt", FieldType::Text { max_length: None })
+            .rule(Rule::AtLeastOne(vec!["alt".into(), "title".into()]))
+            .required_when_all(
+                "alt",
+                &[
+                    RuleCondition::equals("decorative", ""),
+                    RuleCondition::equals("status", "1"),
+                ],
+            );
+        assert_eq!(
+            field.settings["rules"],
+            serde_json::json!([
+                { "at_least_one": ["alt", "title"] },
+                { "required_when": { "field": "alt", "when": [
+                    { "field": "decorative", "equals": "" },
+                    { "field": "status", "equals": "1" }
+                ] } }
+            ])
         );
     }
 

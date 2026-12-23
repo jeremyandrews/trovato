@@ -478,7 +478,11 @@ fn an_image_and_a_document_get_their_metadata_and_own_their_files() {
             .await
             .expect("replace the stored bytes");
         let unreadable = fixture
-            .create("image", json!({ "file": broken.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": broken.to_string(), "alt": "Unreadable" }),
+                None,
+            )
             .await
             .expect("an unreadable image still saves");
         assert!(unreadable.fields.get("width").is_none_or(Value::is_null));
@@ -746,7 +750,11 @@ fn a_media_item_is_refused_in_a_stage() {
             .upload("bg15ca-staged.png", "image/png", &png(4, 4))
             .await;
         let refused = fixture
-            .create("image", json!({ "file": file.to_string() }), Some(stage))
+            .create(
+                "image",
+                json!({ "file": file.to_string(), "alt": "Staged" }),
+                Some(stage),
+            )
             .await;
         let error = refused.expect_err("a media item is not made in a stage");
         assert!(
@@ -758,7 +766,7 @@ fn a_media_item_is_refused_in_a_stage() {
         let live = fixture
             .create(
                 "image",
-                json!({ "file": file.to_string() }),
+                json!({ "file": file.to_string(), "alt": "On Live" }),
                 Some(LIVE_STAGE_ID),
             )
             .await
@@ -899,11 +907,19 @@ fn a_media_item_refuses_another_media_items_file_and_a_file_its_source_does_not_
             .upload("bg15ca-taken.png", "image/png", &png(6, 6))
             .await;
         let first = fixture
-            .create("image", json!({ "file": file.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": file.to_string(), "alt": "Described" }),
+                None,
+            )
             .await
             .expect("create the first image");
         let refused = fixture
-            .create("image", json!({ "file": file.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": file.to_string(), "alt": "Described" }),
+                None,
+            )
             .await
             .expect_err("a second media item cannot take the file");
         assert!(
@@ -918,7 +934,11 @@ fn a_media_item_refuses_another_media_items_file_and_a_file_its_source_does_not_
             .upload("bg15ca-not-an-image.txt", "text/plain", b"plain words")
             .await;
         let refused = fixture
-            .create("image", json!({ "file": text.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": text.to_string(), "alt": "Words" }),
+                None,
+            )
             .await
             .expect_err("a text file is not an image");
         assert!(format!("{refused:#}").contains("text/plain"), "{refused:#}");
@@ -940,6 +960,7 @@ fn every_writer_computes_a_media_items_metadata_and_checks_its_source() {
         fixture.own_item(id);
         let mut fields = wrong.clone();
         fields["file"] = json!(file.to_string());
+        fields["alt"] = json!("Described");
         let line = format!("{}\n", import_line(id, "image", &fields));
         trovato_kernel::import::import(&app.state, line.as_bytes(), false)
             .await
@@ -971,6 +992,7 @@ fn every_writer_computes_a_media_items_metadata_and_checks_its_source() {
         fixture.own_item(id);
         let mut fields = wrong;
         fields["file"] = json!(file.to_string());
+        fields["alt"] = json!("Described");
         app.config_storage()
             .save(&config_item(id, "image", "bg15ca config image", &fields))
             .await
@@ -1020,7 +1042,7 @@ fn a_config_import_saves_media_items_before_the_items_that_use_their_files() {
             dir.path().join(format!("item.{media}.yml")),
             format!(
                 "id: {media}\ntype: image\ntitle: bg15ca owner\nstatus: 1\n\
-                 fields:\n  file: '{file}'\n"
+                 fields:\n  file: '{file}'\n  alt: Described\n"
             ),
         )
         .unwrap();
@@ -1154,7 +1176,11 @@ fn a_files_deletion_takes_only_the_untouched_media_item_made_for_it() {
             .upload("bg15ca-kept.png", "image/png", &png(4, 4))
             .await;
         let published = fixture
-            .create("image", json!({ "file": file.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": file.to_string(), "alt": "Described" }),
+                None,
+            )
             .await
             .expect("create the image");
         assert!(app.state.files().delete(file).await.unwrap());

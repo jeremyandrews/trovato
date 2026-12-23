@@ -215,10 +215,11 @@ fn media_sql(seed: u64, users: u64, words: &str) -> String {
            FROM rows \
          ), files AS ( \
            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
-                                     created, changed, media_id) \
+                                     created, changed, media_id, width, height) \
            SELECT file, author, 'media-' || n || '.' || ext, \
                   'local://generated/media/' || n || '.' || ext, mime, filesize, 1, created, \
-                  created, id \
+                  created, id, CASE WHEN type = 'image' THEN width END, \
+                  CASE WHEN type = 'image' THEN height END \
            FROM rows WHERE type <> 'remote_video' \
          ) \
          INSERT INTO file_reference (file_id, item_id) \
