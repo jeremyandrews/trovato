@@ -24,7 +24,7 @@ use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
-use super::helpers::html_escape;
+use super::helpers::{PageId, html_escape};
 
 /// The revision list's one revert form. Each row's Revert button joins it
 /// through its `form` attribute and posts to its own revision's address with
@@ -557,7 +557,7 @@ async fn view_item(
     Extension(lang): Extension<ResolvedLanguage>,
     requested: Option<Extension<crate::middleware::RequestedPath>>,
     session: Session,
-    Path(id): Path<Uuid>,
+    PageId(id): PageId<Uuid>,
     Query(query): Query<ViewItemQuery>,
 ) -> Result<Html<String>, AppError> {
     let user = get_user_context(&session, &state).await;
@@ -1949,7 +1949,7 @@ async fn refuse_unless_may_edit(
 async fn edit_item_form(
     State(state): State<AppState>,
     session: Session,
-    Path(id): Path<Uuid>,
+    PageId(id): PageId<Uuid>,
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
     // In a stage the form edits the stage's version of the item (B441).
@@ -2288,7 +2288,7 @@ async fn render_item_delete_page(
 async fn delete_item_page(
     State(state): State<AppState>,
     session: Session,
-    Path(id): Path<Uuid>,
+    PageId(id): PageId<Uuid>,
 ) -> Response {
     match item_for_delete(&state, &session, id).await {
         Ok((viewer, item)) => render_item_delete_page(&state, &session, &viewer, &item, &[]).await,
@@ -2532,7 +2532,7 @@ fn revision_summary(
 async fn list_revisions(
     State(state): State<AppState>,
     session: Session,
-    Path(id): Path<Uuid>,
+    PageId(id): PageId<Uuid>,
 ) -> Response {
     let ItemRevisions { item, revisions } =
         match revisions_for_session(&state, &session, id, RevisionSelection::All).await {
@@ -2622,7 +2622,7 @@ async fn list_revisions(
 async fn preview_revision(
     State(state): State<AppState>,
     session: Session,
-    Path((id, rev_id)): Path<(Uuid, Uuid)>,
+    PageId((id, rev_id)): PageId<(Uuid, Uuid)>,
 ) -> Response {
     let ItemRevisions { item, revisions } = match revisions_for_session(
         &state,
@@ -2706,7 +2706,7 @@ async fn preview_revision(
 async fn latest_version(
     State(state): State<AppState>,
     session: Session,
-    Path(id): Path<Uuid>,
+    PageId(id): PageId<Uuid>,
 ) -> Result<Response, AppError> {
     let viewer = get_user_context(&session, &state).await;
     let items = state.items();
@@ -2835,7 +2835,7 @@ struct CompareQuery {
 async fn compare_revisions(
     State(state): State<AppState>,
     session: Session,
-    Path(id): Path<Uuid>,
+    PageId(id): PageId<Uuid>,
     Query(query): Query<CompareQuery>,
 ) -> Response {
     let ItemRevisions { item, revisions } = match revisions_for_session(
@@ -3001,7 +3001,7 @@ async fn revision_delete_gate(
 async fn confirm_delete_revision(
     State(state): State<AppState>,
     session: Session,
-    Path((id, rev_id)): Path<(Uuid, Uuid)>,
+    PageId((id, rev_id)): PageId<(Uuid, Uuid)>,
 ) -> Response {
     let (ItemRevisions { item, revisions }, user) =
         match revision_delete_gate(&state, &session, id, rev_id).await {

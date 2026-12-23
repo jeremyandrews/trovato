@@ -1120,6 +1120,46 @@ pub fn render_not_found() -> Response {
     )
 }
 
+/// The path parameters of an HTML page route, parsed as [`axum::extract::Path`]
+/// parses them, with a segment that does not parse answered as a page that
+/// does not exist.
+///
+/// For the `GET` page routes a visitor follows links to, such as
+/// `/comment/reply/{item_id}`: an old link whose id is not a UUID (an imported
+/// site's `/comment/reply/<nid>` for a node that is gone) gets the
+/// [`render_not_found`] page, the one an unknown UUID gets, where `Path`
+/// would answer `400`. API routes, and the form posts an item route shares
+/// with JSON clients, keep `Path` and its `400`: a caller that built a
+/// malformed request is told so.
+///
+/// Only a rejection `Path` answers `400` (a segment that fails to parse) is
+/// not found; a rejection it answers `500`, a route whose captures do not
+/// match the extractor, is answered as `Path` answers it, so a wiring mistake
+/// is not hidden behind a missing page.
+#[derive(Debug, Clone, Copy)]
+pub struct PageId<T>(pub T);
+
+impl<T, S> axum::extract::FromRequestParts<S> for PageId<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match axum::extract::Path::<T>::from_request_parts(parts, state).await {
+            Ok(axum::extract::Path(value)) => Ok(Self(value)),
+            Err(rejection) if rejection.status() == StatusCode::BAD_REQUEST => {
+                Err(render_not_found())
+            }
+            Err(rejection) => Err(rejection.into_response()),
+        }
+    }
+}
+
 /// Build local task tab data from the menu registry, merged with hardcoded tabs.
 ///
 /// Looks up plugin-registered local tasks for the given `parent_path` and
@@ -2679,5 +2719,53 @@ mod tests {
         // And it is observable, which is the whole point — an empty permission
         // set is otherwise indistinguishable from a working permission model.
         assert_eq!(metrics.permission_load_failures.get(), 1);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod page_id_tests {
+    use super::PageId;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use uuid::Uuid;
+
+    async fn status_of(router: axum::Router, path: &str) -> StatusCode {
+        tower::ServiceExt::oneshot(router, Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// A segment that does not parse is a page that does not exist; one
+    /// that parses reaches the handler.
+    #[tokio::test]
+    async fn a_segment_that_does_not_parse_is_not_found() {
+        let router = axum::Router::new().route(
+            "/page/{id}",
+            get(|PageId(_): PageId<Uuid>| async { "found" }),
+        );
+        assert_eq!(
+            status_of(router.clone(), "/page/99").await,
+            StatusCode::NOT_FOUND
+        );
+        let valid = format!("/page/{}", Uuid::nil());
+        assert_eq!(status_of(router, &valid).await, StatusCode::OK);
+    }
+
+    /// A route whose captures do not match the extractor keeps `Path`'s
+    /// `500`, so the mistake is not answered as a missing page.
+    #[tokio::test]
+    async fn a_route_without_the_captures_keeps_its_server_error() {
+        let router = axum::Router::new().route(
+            "/page/{id}",
+            get(|PageId(_): PageId<(Uuid, Uuid)>| async { "found" }),
+        );
+        let valid = format!("/page/{}", Uuid::nil());
+        assert_eq!(
+            status_of(router, &valid).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

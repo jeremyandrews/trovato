@@ -1633,6 +1633,17 @@ async fn cancel_submit(
     }
 }
 
+/// GET /user/{id}/cancel: [`cancel_form`] at the older address, a page
+/// outside `/admin`, where an id that is not a UUID (an old Drupal
+/// `/user/<uid>/cancel` link) is a page that does not exist.
+async fn cancel_form_page(
+    state: State<AppState>,
+    session: Session,
+    super::helpers::PageId(user_id): super::helpers::PageId<uuid::Uuid>,
+) -> Response {
+    cancel_form(state, session, Path(user_id)).await
+}
+
 /// Cancel `target` by `method`, through the user, item and comment services
 /// so every write keeps its taps, audit rows and side effects. Every session
 /// of the account ends whichever method is used.
@@ -2834,7 +2845,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] =
     &[super::account::AccountRoute {
         path: "/user/{id}/cancel",
         param: super::account::Param::Uuid,
-        methods: || get(cancel_form).post(cancel_submit),
+        methods: || get(cancel_form_page).post(cancel_submit),
     }];
 
 /// Build the router for admin user, role, and permission routes.

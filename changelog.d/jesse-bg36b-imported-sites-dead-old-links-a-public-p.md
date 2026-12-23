@@ -1,0 +1,1 @@
+An old link whose id is not a UUID, such as an imported site's `/comment/reply/99` for a node that is gone, now gets the site's not found page on the comment, item and `/user/{id}/cancel` pages, where it got a `400`.
