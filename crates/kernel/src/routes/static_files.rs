@@ -135,7 +135,7 @@ fn http_date(time: std::time::SystemTime) -> Option<String> {
 /// and a request it answers asks the database nothing.
 ///
 /// A stylesheet or script is kept for a day only when the address carries the
-/// version the server holds now ([`is_current_version`]): the install's or
+/// version the server holds now ([`asked_version`]): the install's or
 /// the file's own. Without one, or with another (a page drawn by a newer or
 /// older server during a rolling deploy), the browser checks its `ETag` on
 /// each use.
@@ -222,8 +222,13 @@ async fn serve_static(
             .static_dirs
             .iter()
             .any(|dir| file_path.starts_with(dir));
-        let install = is_install_file.then(|| state.theme().asset_version());
-        if !is_current_version(query.as_deref(), install.as_deref(), &etag) {
+        // The install's version stands for a file of the install only: a
+        // theme's or a plugin's can change without it.
+        let current = asked_version(query.as_deref()).is_some_and(|asked| {
+            asked == crate::theme::asset_version::short(etag.trim_matches('"'))
+                || (is_install_file && state.theme().is_asset_version(asked))
+        });
+        if !current {
             cache_control = "no-cache";
         }
     }
@@ -376,16 +381,9 @@ impl Validators {
     }
 }
 
-/// Whether the request's `v` is the version this server holds of the file
-/// whose tag is `etag`: the install's version, for a file of the install
-/// (`install` is `None` for a theme's or a plugin's, which can change without
-/// it), or the file's own content hash, as `theme_asset()` writes it.
-fn is_current_version(query: Option<&str>, install: Option<&str>, etag: &str) -> bool {
-    let Some(asked) = query.and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("v=")))
-    else {
-        return false;
-    };
-    Some(asked) == install || asked == crate::theme::asset_version::short(etag.trim_matches('"'))
+/// The version a request asks for (`?v=…`), as pages write it.
+fn asked_version(query: Option<&str>) -> Option<&str> {
+    query?.split('&').find_map(|pair| pair.strip_prefix("v="))
 }
 
 /// The part of a `/static/` path inside the Pagefind index, if it is one.
@@ -522,16 +520,14 @@ pub fn content_hashes(dirs: &[PathBuf]) -> std::collections::HashMap<String, Str
     content_hashes_except(dirs, &[])
 }
 
-/// [`content_hashes`], leaving out every file inside a directory of `skip`,
-/// however either path spells it.
+/// [`content_hashes`], leaving out the search indexes `indexes`, however
+/// either path spells them, and the directories beside them that an index is
+/// built in before it is published.
 pub fn content_hashes_except(
     dirs: &[PathBuf],
-    skip: &[PathBuf],
+    indexes: &[PathBuf],
 ) -> std::collections::HashMap<String, String> {
-    let skip: Vec<PathBuf> = skip
-        .iter()
-        .filter_map(|dir| std::fs::canonicalize(dir).ok())
-        .collect();
+    let skip: Vec<SkippedIndex> = indexes.iter().map(|dir| SkippedIndex::of(dir)).collect();
     let mut hashes = std::collections::HashMap::new();
     for dir in dirs {
         // A missing directory yields nothing rather than an error, so an
@@ -544,6 +540,61 @@ pub fn content_hashes_except(
         }
     }
     hashes
+}
+
+/// A search index a scan leaves out.
+struct SkippedIndex {
+    /// Where it is, symbolic links followed; `None` while it does not exist.
+    target: Option<PathBuf>,
+    /// The directory that holds it, which exists before a first index does.
+    parent: Option<PathBuf>,
+    /// What a directory its next version is built in starts with
+    /// ([`trovato_search_index::publish::staging_dir_for`]).
+    staging: String,
+}
+
+impl SkippedIndex {
+    fn of(index: &std::path::Path) -> Self {
+        let parent = match index.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => std::path::Path::new("."),
+        };
+        Self {
+            target: std::fs::canonicalize(index).ok(),
+            parent: std::fs::canonicalize(parent).ok(),
+            staging: trovato_search_index::publish::staging_prefix(index),
+        }
+    }
+
+    /// Whether `dir`, a canonical path, is the index or one being built.
+    fn holds(&self, dir: &std::path::Path) -> bool {
+        self.target.as_deref() == Some(dir)
+            || (dir
+                .parent()
+                .is_some_and(|p| self.parent.as_deref() == Some(p))
+                && dir
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&self.staging)))
+    }
+}
+
+/// The SHA-256 of a file's content, read in pieces so that a large file is
+/// never held whole in memory.
+fn hash_of_file(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut piece = vec![0_u8; 64 * 1024];
+    loop {
+        match file.read(&mut piece) {
+            Ok(0) => return Ok(hex::encode(hash.finalize())),
+            Ok(n) => hash.update(&piece[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Build an asset manifest mapping original paths to content-hashed paths.
@@ -581,13 +632,13 @@ pub fn build_asset_manifest(dirs: &[PathBuf]) -> std::collections::HashMap<Strin
 fn scan_dir_recursive(
     base: &std::path::Path,
     path: &std::path::Path,
-    skip: &[PathBuf],
+    skip: &[SkippedIndex],
     hashes: &mut std::collections::HashMap<String, String>,
 ) {
-    use sha2::{Digest, Sha256};
-
     if path.is_dir() {
-        if !skip.is_empty() && std::fs::canonicalize(path).is_ok_and(|dir| skip.contains(&dir)) {
+        if !skip.is_empty()
+            && std::fs::canonicalize(path).is_ok_and(|dir| skip.iter().any(|s| s.holds(&dir)))
+        {
             return;
         }
         if let Ok(entries) = std::fs::read_dir(path) {
@@ -598,10 +649,10 @@ fn scan_dir_recursive(
         return;
     }
 
-    let Ok(content) = std::fs::read(path) else {
+    let Ok(relative) = path.strip_prefix(base) else {
         return;
     };
-    let Ok(relative) = path.strip_prefix(base) else {
+    let Ok(hash) = hash_of_file(path) else {
         return;
     };
     let relative = relative
@@ -609,7 +660,7 @@ fn scan_dir_recursive(
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/");
-    hashes.insert(relative, hex::encode(Sha256::digest(&content)));
+    hashes.insert(relative, hash);
 }
 
 /// Register the `asset_url` Tera function using the manifest.

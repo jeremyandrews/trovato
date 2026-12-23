@@ -524,4 +524,52 @@ test.describe('tabs', () => {
     await expect(buttons.nth(2)).toBeFocused();
     await context.close();
   });
+
+  test('below the breakpoint, beside an accordion, no two panels share an id', async ({ browser }, info) => {
+    const context = await browser.newContext({
+      baseURL: info.project.use.baseURL,
+      storageState: '.auth/admin.json',
+      viewport: { width: 390, height: 844 },
+    });
+    const page = await context.newPage();
+    // The page as it is with an accordion spread above its tabs: the
+    // accordion linked with a version, as a page links it, while `tabs.js`
+    // imports it with none.
+    const item = (n) =>
+      `<section class="spread-accordion__item"><h3 class="spread-accordion__heading">Beside ${n}</h3>` +
+      `<div class="spread-accordion__panel"><p>Text ${n}</p></div></section>`;
+    await page.route('**/gather/stories_tabs', async (route) => {
+      const response = await route.fetch();
+      const html = await response.text();
+      const [script] = html.match(/<script type="module" src="[^"]*tabs\.js\?v=[^"]*"><\/script>/);
+      const both = html
+        .replace(script, `${script.replace('tabs.js', 'accordion.js')}${script}`)
+        .replace(
+          /<main[^>]*>/,
+          (main) => `${main}<div data-behaviour="accordion" data-spread="accordion" data-open="one" data-first-open="true">${item(1)}${item(2)}</div>`,
+        );
+      await route.fulfill({ response, body: both });
+    });
+    const modules = [];
+    page.on('request', (request) => {
+      if (request.url().includes('/behaviours/accordion.js')) modules.push(request.url());
+    });
+    await page.goto('/gather/stories_tabs', { waitUntil: 'networkidle' });
+    expect(modules, 'the page holds the accordion twice').toHaveLength(2);
+    const buttons = page.locator('.spread-accordion__toggle');
+    await expect(buttons).toHaveCount(8);
+    const ids = await page.evaluate(() => [...document.querySelectorAll('[id]')].map((e) => e.id));
+    expect(ids.filter((id, i) => ids.indexOf(id) !== i)).toEqual([]);
+    // Each button opens its own panel, and only its own accordion's closes.
+    const tab = page.locator('.spread--tabs .spread-accordion__toggle');
+    await expect(tab.first()).toHaveAttribute('aria-expanded', 'true');
+    await buttons.nth(1).click();
+    await expect(page.getByText('Text 2')).toBeVisible();
+    await expect(page.getByText('Text 1')).toBeHidden();
+    await expect(page.locator('.spread--tabs .spread-tabs__panel').first()).toBeVisible();
+    await tab.nth(1).click();
+    await expect(page.locator('.spread--tabs .spread-tabs__panel').nth(1)).toBeVisible();
+    await expect(page.getByText('Text 2')).toBeVisible();
+    await context.close();
+  });
 });

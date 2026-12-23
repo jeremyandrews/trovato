@@ -28,22 +28,34 @@ pub struct AssetVersions {
     /// Each theme and plugin file's own version, by its address
     /// (`/static/themes/<name>/…`, `/static/plugins/<name>/…`).
     own: HashMap<String, String>,
+    /// One version of every address together, kept with them because the page
+    /// cache asks for it on each request ([`Self::all`]).
+    all: String,
 }
 
 impl Default for AssetVersions {
     /// An engine that serves no static files (a unit test's): the kernel's
     /// version stands in.
     fn default() -> Self {
-        Self {
-            install: crate::update_status::running_version().to_string(),
-            own: HashMap::new(),
-        }
+        Self::of(crate::update_status::running_version().to_string())
     }
 }
 
 impl AssetVersions {
-    /// The versions of the static files in `static_dirs`, leaving out what is
-    /// inside `skip` (the search index, which changes while the server runs).
+    /// These versions of an install, with no theme's or plugin's file yet.
+    fn of(install: String) -> Self {
+        let mut versions = Self {
+            install,
+            own: HashMap::new(),
+            all: String::new(),
+        };
+        versions.set_all();
+        versions
+    }
+
+    /// The versions of the static files in `static_dirs`, leaving out the
+    /// search indexes `skip`, which change while the server runs, and those
+    /// being built beside them.
     ///
     /// The same files give the same version on every server: each path with
     /// its content hash, in path order, a later directory's file replacing an
@@ -60,10 +72,34 @@ impl AssetVersions {
             hash.update(content.as_bytes());
             hash.update(b"\n");
         }
-        Self {
-            install: short(&hex::encode(hash.finalize())).to_string(),
-            own: HashMap::new(),
+        Self::of(short(&hex::encode(hash.finalize())).to_string())
+    }
+
+    /// Take `other`'s install version and its files, keeping the files here
+    /// that `other` does not name: an engine adds its themes' files itself.
+    pub(super) fn merge(&mut self, other: Self) {
+        self.install = other.install;
+        self.own.extend(other.own);
+        self.set_all();
+    }
+
+    /// One version of every address together: two servers that write the same
+    /// addresses have the same, and any file's change gives another. A page
+    /// stored for every server to send is kept under it.
+    pub(super) fn all(&self) -> &str {
+        &self.all
+    }
+
+    fn set_all(&mut self) {
+        let mut hash = Sha256::new();
+        hash.update(self.install.as_bytes());
+        for (address, version) in self.own.iter().collect::<BTreeMap<_, _>>() {
+            hash.update([0]);
+            hash.update(address.as_bytes());
+            hash.update([0]);
+            hash.update(version.as_bytes());
         }
+        self.all = short(&hex::encode(hash.finalize())).to_string();
     }
 
     /// Add the files served under `base` (`/static/plugins/<name>`), each
@@ -74,6 +110,7 @@ impl AssetVersions {
                 .iter()
                 .map(|(path, hash)| (format!("{base}/{path}"), short(hash).to_string())),
         );
+        self.set_all();
     }
 
     /// The install's version.
@@ -149,6 +186,19 @@ mod tests {
             "another spelling of the same directory"
         );
 
+        // So is one being built beside it, before a first index is published
+        // too: a server that starts during a build has the same version.
+        let staging = trovato_search_index::publish::staging_dir_for(&index, "0123");
+        std::fs::create_dir_all(staging.join("fragment")).unwrap();
+        std::fs::write(staging.join("pagefind.js"), "half built").unwrap();
+        std::fs::write(staging.join("fragment/en_1.pf_fragment"), "x").unwrap();
+        let skip = std::slice::from_ref(&index);
+        assert_eq!(first, version(&[two.path().into()], skip), "a build");
+        std::fs::remove_dir_all(&index).unwrap();
+        assert_eq!(first, version(&[two.path().into()], skip), "a first build");
+        std::fs::remove_dir_all(&staging).unwrap();
+        write(two.path(), &[("pagefind/pagefind.js", "index")]);
+
         // An overlay counts by the file that is served.
         let over = tempfile::tempdir().unwrap();
         write(over.path(), &[("css/a.css", "a")]);
@@ -163,11 +213,25 @@ mod tests {
     }
 
     #[test]
-    fn an_address_carries_the_version_of_the_file_it_names() {
-        let mut versions = AssetVersions {
-            install: "install".to_string(),
-            own: HashMap::new(),
+    fn the_version_of_all_changes_with_any_file() {
+        let versions = |install: &str, files: &[(&str, &str)]| {
+            let mut versions = AssetVersions::of(install.to_string());
+            for (path, hash) in files {
+                let hashes = HashMap::from([(path.to_string(), hash.to_string())]);
+                versions.add_own("/static/themes/x", &hashes);
+            }
+            versions.all().to_string()
         };
+        let one = versions("i", &[("css/x.css", "1"), ("js/x.js", "2")]);
+        assert_eq!(one, versions("i", &[("js/x.js", "2"), ("css/x.css", "1")]));
+        assert_ne!(one, versions("j", &[("css/x.css", "1"), ("js/x.js", "2")]));
+        assert_ne!(one, versions("i", &[("css/x.css", "3"), ("js/x.js", "2")]));
+        assert_ne!(one, versions("i", &[("css/x.css", "1")]));
+    }
+
+    #[test]
+    fn an_address_carries_the_version_of_the_file_it_names() {
+        let mut versions = AssetVersions::of("install".to_string());
         let hashes = HashMap::from([("css/x.css".to_string(), "0123456789abcdef99".to_string())]);
         versions.add_own("/static/themes/x", &hashes);
         versions.add_own("/static/plugins/x", &hashes);

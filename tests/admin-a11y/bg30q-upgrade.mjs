@@ -93,8 +93,9 @@ async function visit(context, shot) {
   return seen;
 }
 
-/** The bar on for the site, through the customise screen. */
-async function barOn() {
+/** Set the site's sticky bar on or off through the customise screen, and
+ * return how it was. */
+async function setBar(on) {
   const browser = await chromium.launch();
   const page = await browser.newPage();
   await page.goto(`${BASE}/user/login`);
@@ -102,16 +103,19 @@ async function barOn() {
   await page.fill('#password', process.env.ADMIN_A11Y_PASSWORD || 'b199-local-admin-pass');
   await Promise.all([page.waitForURL((u) => !u.pathname.startsWith('/user/login')), page.click('form [type=submit]')]);
   await page.goto(`${BASE}/admin/appearance/customise?theme=stock`);
-  await page.locator('#customise-sticky-bar').setChecked(true);
+  const was = await page.locator('#customise-sticky-bar').isChecked();
+  await page.locator('#customise-sticky-bar').setChecked(on);
   await Promise.all([
     page.waitForURL(/said=saved/),
     page.locator('form.customise button[name="op"]').first().click(),
   ]);
   await browser.close();
+  return was;
 }
 
 const failures = [];
 let server;
+let barWas;
 try {
   fs.cpSync(path.join(ROOT, 'static'), STATIC, {
     recursive: true,
@@ -122,7 +126,7 @@ try {
   for (const [name, engine] of [['webkit', webkit], ['chromium', chromium]]) {
     fs.writeFileSync(sheet, withoutTheBar(current));
     server = await start();
-    if (name === 'webkit') await barOn();
+    barWas ??= await setBar(true);
     const context = await engine.launchPersistentContext(path.join(scratch, name), {
       viewport: { width: 390, height: 844 },
     });
@@ -143,6 +147,15 @@ try {
   }
 } finally {
   if (server) await stop(server);
+  // The site as it was, whether the check passed or failed.
+  if (barWas === false) {
+    server = await start();
+    try {
+      await setBar(false);
+    } finally {
+      await stop(server);
+    }
+  }
   fs.rmSync(scratch, { recursive: true, force: true });
 }
 for (const failure of failures) console.error(`FAILED ${failure}`);

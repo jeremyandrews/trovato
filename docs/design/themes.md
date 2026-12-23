@@ -126,8 +126,8 @@ statement was written (2026-11-23) are marked **changed**.
    - **What it is.** For the install's own files, `asset_version()`: the
      first 16 hex characters of a hash over the path and content of every file
      in `STATIC_DIR`, an overlay's file counted in place of the one it
-     replaces, the search index (`pagefind/`) left out because it changes
-     while the server runs. For a theme's or a plugin's file, the first 16 hex
+     replaces, the search index (`pagefind/`, and one being built beside it)
+     left out because it changes while the server runs. For a theme's or a plugin's file, the first 16 hex
      characters of that file's own hash (`theme_asset()` for a theme's).
    - **When it changes.** The install's when any of those files changes,
      whether or not the kernel's version number did; a theme's or plugin's
@@ -139,15 +139,28 @@ statement was written (2026-11-23) are marked **changed**.
      browser keep a stylesheet or script for a day (`public, max-age=86400`)
      only when the address carries the version the server holds now. With no
      version, or another server's (a rolling deploy), it is sent
-     `no-cache`: never out of date, but the browser asks about it on every
-     page and gets a 304. A theme's file takes only its own hash, not
+     `no-cache`: the browser asks about it on every page, and gets a 304
+     while the file is unchanged and a 200 with the new one once it is not.
+     A theme's file takes only its own hash, not
      `asset_version()`, which does not change when the theme does: link it
      with `theme_asset()`.
    - **Modules.** An `import` inside a module has no version, so it is
-     checked each time. A module that pages link must not also be imported
-     by another: the two addresses are two modules to the browser, and it
-     runs twice. Shared code goes in a module of its own, as
-     `behaviours/disclose.js` does for `accordion.js` and `tabs.js`.
+     checked each time. A module that a page links and another module imports
+     has two addresses, so the browser holds it twice and runs it twice:
+     `accordion.js`, which `tabs.js` imports, marks what it has enhanced, and
+     `tabs.js` names its own panels, so no two share an id. During a rolling
+     deploy an `import` can reach a server of the other build, and a module
+     that asks for a file or a name the other lacks does not run: what one
+     module imports from another must be in the release before too.
+   - **What it does not cover.** A server that writes a new address may sit
+     beside one still running the older files, which answers it with the older
+     bytes; since BG30q it does so with `no-cache`, so the next page load
+     asks again, but a server from before BG30q lets the browser keep them a
+     day. An address with no version that a browser stored from such a server
+     is not asked about until that day is over. A page already in a CDN links
+     the files of the build that rendered it until the CDN drops it; the
+     kernel's own page cache keeps each build's pages apart
+     (`docs/deployment/cdn.md`).
    - Images and fonts keep their day with or without a version.
 
    `build_asset_manifest` and `register_asset_url_function` in

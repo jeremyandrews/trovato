@@ -1394,16 +1394,29 @@ impl AppState {
         // page rendered untemplated and the cause was one warning line. A
         // deployment theme that does not parse is refused instead, in
         // `with_themes`, and the site keeps the stock theme.
-        let mut asset_versions = crate::theme::asset_version::AssetVersions::of_install(
-            &config.runtime.static_dirs,
-            &crate::routes::static_files::index_dirs(&config.runtime),
-        );
-        for (plugin, dir) in &plugin_static_dirs {
-            asset_versions.add_own(
-                &format!("/static/plugins/{plugin}"),
-                &crate::routes::static_files::content_hashes(std::slice::from_ref(dir)),
-            );
-        }
+        //
+        // The static files are read off the async threads: a large
+        // `STATIC_DIR` must not hold up the probes answering meanwhile.
+        let asset_versions = {
+            let static_dirs = config.runtime.static_dirs.clone();
+            let index_dirs = crate::routes::static_files::index_dirs(&config.runtime);
+            let plugin_dirs = plugin_static_dirs.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut versions = crate::theme::asset_version::AssetVersions::of_install(
+                    &static_dirs,
+                    &index_dirs,
+                );
+                for (plugin, dir) in &plugin_dirs {
+                    versions.add_own(
+                        &format!("/static/plugins/{plugin}"),
+                        &crate::routes::static_files::content_hashes(std::slice::from_ref(dir)),
+                    );
+                }
+                versions
+            })
+            .await
+            .context("failed to version the static files")?
+        };
         let theme = ThemeEngine::new(&template_dirs, locale.clone(), metrics.clone())
             .inspect_err(|e| {
                 tracing::error!(

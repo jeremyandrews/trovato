@@ -1804,17 +1804,23 @@ impl ThemeEngine {
     }
 
     /// The engine writing `versions` on the static addresses of its pages,
-    /// and those of its own themes' files beside them. The kernel's version
-    /// number stands in until it is given them.
+    /// and those of its own themes' files beside them, whichever it was given
+    /// first. The kernel's version number stands in until it is given them.
     pub fn with_asset_versions(self, versions: AssetVersions) -> Self {
-        *self.versions.write() = versions;
+        self.versions.write().merge(versions);
         self
     }
 
-    /// What `asset_version()` returns: the version of the install's own
-    /// static files.
-    pub fn asset_version(&self) -> String {
-        self.versions.read().install().to_string()
+    /// Whether `version` is what `asset_version()` returns: the version of
+    /// the install's own static files.
+    pub fn is_asset_version(&self, version: &str) -> bool {
+        self.versions.read().install() == version
+    }
+
+    /// One version of every static address this engine writes
+    /// ([`AssetVersions::all`]).
+    pub fn all_assets_version(&self) -> String {
+        self.versions.read().all().to_string()
     }
 
     /// `address` (`/static/…`) with the version of the file it names
@@ -3663,6 +3669,42 @@ mod tests {
 
         std::fs::remove_dir_all(&kernel).ok();
         std::fs::remove_dir_all(&app).ok();
+    }
+
+    /// A theme's file keeps its own version whether the engine is given its
+    /// themes or the install's versions first.
+    #[test]
+    fn a_themes_files_keep_their_versions_in_either_order() {
+        let stock = tempfile::tempdir().unwrap();
+        let themes_root = tempfile::tempdir().unwrap();
+        write_template(stock.path(), "base.html", "STOCK");
+        let dir = themes_root.path().join("dressed");
+        write_template(&dir, "templates/base.html", "DRESSED");
+        write_template(&dir, "static/css/dressed.css", "a{}");
+        let info = || super::super::registry::ThemeInfo {
+            machine_name: "dressed".into(),
+            name: "Dressed".into(),
+            dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let stock = [stock.path().to_path_buf()];
+        let engine = || ThemeEngine::new(&stock, None, Default::default()).unwrap();
+        let versions = || AssetVersions::of_install(&stock, &[]);
+
+        let sheet = "/static/themes/dressed/css/dressed.css";
+        let first =
+            engine()
+                .with_asset_versions(versions())
+                .with_themes(vec![info()], &stock, None);
+        let last = engine()
+            .with_themes(vec![info()], &stock, None)
+            .with_asset_versions(versions());
+        for engine in [&first, &last] {
+            assert!(engine.is_asset_version(versions().install()));
+            assert!(!engine.asset_address(sheet).ends_with(versions().install()));
+        }
+        assert_eq!(first.asset_address(sheet), last.asset_address(sheet));
+        assert_eq!(first.all_assets_version(), last.all_assets_version());
     }
 
     /// A deployment theme whose template does not parse is refused: it is

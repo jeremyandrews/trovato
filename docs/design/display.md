@@ -955,8 +955,7 @@ differences:
   and an `image_carousel` look share one script, and the closed set of
   section 2 stays closed. The four modules in `static/js/behaviours/`
   enhance both their look or lens group markup and the spread's; `tabs.js`
-  and `accordion.js` import the disclosure button they share from
-  `disclose.js`, which is no behaviour (BG30q). `module` stays
+  imports its narrow screen accordion from `accordion.js`. `module` stays
   for plugin spreads (B478i).
 - **What the plan adds.** `SpreadTree::widget` carries what a template
   reads beyond its settings: the name for screen readers (the `label`

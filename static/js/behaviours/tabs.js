@@ -18,7 +18,7 @@
 // selected tab is in the tab order. Left and Right (Up and Down when
 // vertical) move between tabs, wrapping, reversed on right to left pages;
 // Home and End go to the first and last.
-import { disclose, undisclose } from "./disclose.js";
+import { disclose, undisclose } from "./accordion.js";
 
 let next = 0;
 
@@ -172,6 +172,12 @@ for (const box of document.querySelectorAll('[data-behaviour="tabs"][data-spread
       const labelled = sections.length <= 6;
       sections.forEach((section) => {
         section.hidden = false;
+      });
+      // Ids of this module's own: a page that also attaches the accordion
+      // links it with a version and this import has none, so the browser
+      // holds two accordion modules, each counting its panels from 0.
+      panels.forEach((panel) => {
+        if (panel && !panel.id) panel.id = `display-tab-${next++}-section`;
       });
       controls = headings.map((heading, index) =>
         heading && panels[index] ? disclose(heading, panels[index], index === shown, labelled) : null,
