@@ -1,0 +1,1 @@
+The stock image ships the Postmark mail transport, `trovato_mail_postmark`, disabled by default. It was left out of the plugins the `Dockerfile` builds, so an install running the image could not choose it with `SLOT_MAIL_TRANSPORT`, although `docs/deployment/mail-slot.md` said how. The image contents check in CI now fails if it goes missing.
