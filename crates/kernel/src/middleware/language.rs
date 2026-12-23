@@ -259,6 +259,10 @@ impl LanguageNegotiator for AcceptLanguageNegotiator {
     }
 }
 
+/// The code for "no language" (ISO 639-3): what content in none carries, and
+/// never a language to switch to.
+pub const NO_LANGUAGE: &str = "und";
+
 /// The site key that serves the default language under its own prefix too
 /// (`/en/...`), and makes every link the site writes carry it (B161).
 pub const PREFIX_DEFAULT_KEY: &str = "language_prefix_default";

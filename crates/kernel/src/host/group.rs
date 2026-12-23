@@ -266,7 +266,18 @@ pub async fn add_relationship(
                     .join_policy;
                 return match policy {
                     JoinPolicy::Open => {
-                        groups.join(id, user).await.map_err(|e| code_of(&e))?;
+                        match groups.join(id, user).await {
+                            Ok(()) => {}
+                            // The creator is a member from the start (BG128),
+                            // so a plugin that joins them to the group it just
+                            // created for them finds its work done.
+                            Err(e)
+                                if matches!(
+                                    e.downcast_ref::<GroupError>(),
+                                    Some(GroupError::AlreadyMember)
+                                ) => {}
+                            Err(e) => return Err(code_of(&e)),
+                        }
                         out("join")
                     }
                     JoinPolicy::Request => {

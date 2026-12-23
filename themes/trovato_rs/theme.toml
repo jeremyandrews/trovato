@@ -34,12 +34,14 @@ region = "content_bottom"
 tile_type = "menu"
 config = { menu_name = "docs", display = "docs_pager" }
 
-# Shown on a site in more than one language.
+# The site's two languages, of the network's many. A site given this tile before
+# it named them gets them from deploy/hosted/sites/trovato-rs/setup.sh.
 [[tiles]]
 machine_name = "language_switcher"
 label = "Languages"
 region = "header"
 tile_type = "language_switcher"
+config = { languages = ["en", "it"] }
 
 # The site's colours: cream and ink, with clay for links and buttons.
 [[palettes]]

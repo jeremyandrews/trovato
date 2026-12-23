@@ -1,0 +1,3 @@
+Whoever creates a group is now its first active member with the group type's creator roles, whichever way they create it: the item form, the API and its tools, a plugin's `save-item` or a clone.
+
+Only `GroupService::create_group` wrote that membership, and nothing but tests called it. Real creates end in `ItemService::create_inner`, which wrote no membership and no counts, so a creator could not manage their group or see their own private one. `create_inner` now applies the same rule in the item's own transaction. A type with `creator_membership` off, a background task and an import add no member, as before. A plugin that joins the creator to an open group it just made for them gets `join` as the answer, not a conflict. Groups that already exist are not changed.
