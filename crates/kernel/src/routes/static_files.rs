@@ -5,7 +5,7 @@
 use axum::{
     Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::{HeaderMap, HeaderValue, Response, StatusCode, header},
     routing::get,
 };
@@ -133,15 +133,23 @@ fn http_date(time: std::time::SystemTime) -> Option<String> {
 /// A path no directory has is looked up in the request's site's own files
 /// ([`crate::file::site_static`]), so the install's file wins a path both have
 /// and a request it answers asks the database nothing.
+///
+/// A stylesheet or script is kept for a day only when the address carries the
+/// version the server holds now ([`is_current_version`]): the install's or
+/// the file's own. Without one, or with another (a page drawn by a newer or
+/// older server during a rolling deploy), the browser checks its `ETag` on
+/// each use.
 async fn serve_static(
     State(state): State<AppState>,
     Path(path): Path<String>,
+    RawQuery(query): RawQuery,
     request_headers: HeaderMap,
 ) -> Response<Body> {
     let path = path.trim_start_matches('/');
 
     let runtime = state.runtime();
     let mut cache_control = "public, max-age=86400"; // 1 day cache
+    let in_the_index = pagefind_path(path).is_some();
     let found = if let Some(rest) = pagefind_path(path) {
         // In `host` tenancy mode there is no static index (hosted tenancy
         // part 6): one built before the switch would hold every site's
@@ -207,9 +215,22 @@ async fn serve_static(
         return not_found();
     }
 
+    let content_type = mime_from_path(&file_path);
+    let etag = etag_of(&content);
+    if !in_the_index && matches!(content_type, "text/css" | "application/javascript") {
+        let is_install_file = runtime
+            .static_dirs
+            .iter()
+            .any(|dir| file_path.starts_with(dir));
+        let install = is_install_file.then(|| state.theme().asset_version());
+        if !is_current_version(query.as_deref(), install.as_deref(), &etag) {
+            cache_control = "no-cache";
+        }
+    }
+
     let validators = Validators::new(
-        mime_from_path(&file_path),
-        etag_of(&content),
+        content_type,
+        etag,
         content.len(),
         modified.and_then(http_date),
         &request_headers,
@@ -355,6 +376,18 @@ impl Validators {
     }
 }
 
+/// Whether the request's `v` is the version this server holds of the file
+/// whose tag is `etag`: the install's version, for a file of the install
+/// (`install` is `None` for a theme's or a plugin's, which can change without
+/// it), or the file's own content hash, as `theme_asset()` writes it.
+fn is_current_version(query: Option<&str>, install: Option<&str>, etag: &str) -> bool {
+    let Some(asked) = query.and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("v=")))
+    else {
+        return false;
+    };
+    Some(asked) == install || asked == crate::theme::asset_version::short(etag.trim_matches('"'))
+}
+
 /// The part of a `/static/` path inside the Pagefind index, if it is one.
 fn pagefind_path(path: &str) -> Option<&str> {
     path.strip_prefix("pagefind/")
@@ -379,7 +412,7 @@ fn plugin_path(path: &str) -> Option<(&str, &str)> {
 /// Every directory a static index may be in: `PAGEFIND_OUTPUT_DIR`, and the
 /// default spot (`pagefind/`) under each static root, where a bundle built
 /// before `PAGEFIND_OUTPUT_DIR` moved may still be.
-fn index_dirs(runtime: &crate::config::RuntimeConfig) -> Vec<PathBuf> {
+pub(crate) fn index_dirs(runtime: &crate::config::RuntimeConfig) -> Vec<PathBuf> {
     std::iter::once(runtime.pagefind_output_dir.clone())
         .chain(runtime.static_dirs.iter().map(|dir| dir.join("pagefind")))
         .collect()
@@ -486,6 +519,19 @@ fn not_found() -> Response<Body> {
 /// `theme_asset()` versions a theme's files with this (`?v=<hash>`, themes
 /// part (c)); [`build_asset_manifest`] names hashed copies with it.
 pub fn content_hashes(dirs: &[PathBuf]) -> std::collections::HashMap<String, String> {
+    content_hashes_except(dirs, &[])
+}
+
+/// [`content_hashes`], leaving out every file inside a directory of `skip`,
+/// however either path spells it.
+pub fn content_hashes_except(
+    dirs: &[PathBuf],
+    skip: &[PathBuf],
+) -> std::collections::HashMap<String, String> {
+    let skip: Vec<PathBuf> = skip
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .collect();
     let mut hashes = std::collections::HashMap::new();
     for dir in dirs {
         // A missing directory yields nothing rather than an error, so an
@@ -494,7 +540,7 @@ pub fn content_hashes(dirs: &[PathBuf]) -> std::collections::HashMap<String, Str
             continue;
         };
         for entry in entries.flatten() {
-            scan_dir_recursive(dir, &entry.path(), &mut hashes);
+            scan_dir_recursive(dir, &entry.path(), &skip, &mut hashes);
         }
     }
     hashes
@@ -535,14 +581,18 @@ pub fn build_asset_manifest(dirs: &[PathBuf]) -> std::collections::HashMap<Strin
 fn scan_dir_recursive(
     base: &std::path::Path,
     path: &std::path::Path,
+    skip: &[PathBuf],
     hashes: &mut std::collections::HashMap<String, String>,
 ) {
     use sha2::{Digest, Sha256};
 
     if path.is_dir() {
+        if !skip.is_empty() && std::fs::canonicalize(path).is_ok_and(|dir| skip.contains(&dir)) {
+            return;
+        }
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
-                scan_dir_recursive(base, &entry.path(), hashes);
+                scan_dir_recursive(base, &entry.path(), skip, hashes);
             }
         }
         return;

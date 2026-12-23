@@ -38,7 +38,7 @@
     <noscript>
         <p><strong>{{ t(s="The passkey option needs JavaScript, because a passkey ceremony does.") }}</strong>{% if has_password %} {{ t(s="The password form above does not.") }}{% endif %}</p>
     </noscript>
-    <script src="/static/js/account-delete.js" defer></script>
+    <script src="/static/js/account-delete.js?v={{ asset_version() }}" defer></script>
     {% endif %}
 </div>
 {% endblock %}

@@ -793,14 +793,15 @@ async fn view_item(
     context.insert("children", &children_html);
     // The planned display tree the `lens/full*` templates walk.
     context.insert("display", &display);
-    context.insert(
-        "display_behaviours",
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &page_stylesheets,
         &crate::display::behaviour::scripts(&display.behaviours),
     );
-    context.insert("page_stylesheets", &page_stylesheets);
     // What the page builder's gather references draw needs, after the
     // item's own behaviours.
-    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
+    super::helpers::merge_page_assets(state.theme(), &mut context, &[], &page_scripts);
     // The page's root values (declared defaults when it has no page builder
     // content), for the item and page templates and every tile on the page.
     context.insert(
@@ -2686,8 +2687,12 @@ async fn preview_revision(
     );
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("fields_html", &fields_html);
-    context.insert("page_stylesheets", &page_stylesheets);
-    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &page_stylesheets,
+        &page_scripts,
+    );
     if let Some(page_root) = &page_root {
         context.insert("page_root", page_root);
     }
@@ -2805,8 +2810,12 @@ async fn latest_version(
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("latest_state", &latest_state);
     context.insert("fields_html", &fields_html);
-    context.insert("page_stylesheets", &page_stylesheets);
-    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &page_stylesheets,
+        &page_scripts,
+    );
     if let Some(page_root) = &page_root {
         context.insert("page_root", page_root);
     }

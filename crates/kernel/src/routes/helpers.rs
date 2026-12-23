@@ -680,7 +680,7 @@ pub async fn inject_site_context_for(
     // The stylesheets and modules the tiles' spreads need, beside the
     // page's own.
     let (stylesheets, scripts) = tile_assets.take();
-    merge_page_assets(context, &stylesheets, &scripts);
+    merge_page_assets(state.theme(), context, &stylesheets, &scripts);
     context.insert("current_path", &path);
 
     // The status messages waiting for this session (`routes::flash`), shown
@@ -699,9 +699,14 @@ pub async fn inject_site_context_for(
 /// `page_stylesheets` (`<link rel="stylesheet">`) and `display_behaviours`
 /// (`<script type="module">`, same origin, as the Content Security Policy
 /// allows), each once and after what the page already holds. The one way a
-/// spread, a page builder component or a tile attaches an asset: only on a
-/// page that uses it.
-pub fn merge_page_assets(context: &mut tera::Context, stylesheets: &[String], scripts: &[String]) {
+/// look, a spread, a page builder component or a tile attaches an asset: only
+/// on a page that uses it, each address with its version.
+pub fn merge_page_assets(
+    theme: &crate::theme::ThemeEngine,
+    context: &mut tera::Context,
+    stylesheets: &[String],
+    scripts: &[String],
+) {
     for (key, add) in [
         ("page_stylesheets", stylesheets),
         ("display_behaviours", scripts),
@@ -714,8 +719,9 @@ pub fn merge_page_assets(context: &mut tera::Context, stylesheets: &[String], sc
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
         for item in add {
-            if !list.contains(item) {
-                list.push(item.clone());
+            let address = theme.asset_address(item);
+            if !list.contains(&address) {
+                list.push(address);
             }
         }
         context.insert(key, &list);
@@ -1073,7 +1079,11 @@ pub(crate) fn error_page(status: StatusCode, message: &str) -> Response {
         status,
         message: message.to_string(),
     };
-    let html = crate::middleware::error_page::fallback_page(&marker, ("/", "Go to the home page"));
+    let html = crate::middleware::error_page::fallback_page(
+        &marker,
+        ("/", "Go to the home page"),
+        crate::middleware::error_page::STYLESHEET,
+    );
     let mut response = (status, Html(html)).into_response();
     response.extensions_mut().insert(marker);
     response

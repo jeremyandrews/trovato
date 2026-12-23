@@ -798,7 +798,7 @@ async fn search_page(
     // Each snippet is already HTML, escaped exactly once by
     // `crate::search::snippet::render`; the template prints it `| safe`.
     context.insert("results", &result_views);
-    context.insert("display_behaviours", &display_behaviours);
+    super::helpers::merge_page_assets(state.theme(), &mut context, &[], &display_behaviours);
     let total = results.total;
     context.insert("total", &total);
     // A query with no word left to search for (`a`, `it's`, `&`): the page

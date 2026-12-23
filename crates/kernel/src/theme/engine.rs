@@ -14,6 +14,7 @@ use crate::form::Form;
 use crate::metrics::{CacheName, Metrics};
 use crate::services::locale::LocaleService;
 
+use super::asset_version::{AssetVersions, SharedVersions};
 use super::render::RenderTreeConsumer;
 
 /// The `text_format` Tera filter: `{{ value | text_format(format=fmt) }}`.
@@ -864,9 +865,10 @@ impl SiteSheets {
 fn site_stylesheets(
     map: &SharedMap,
     chains: &ChainTable,
+    versions: &SharedVersions,
     scope: Option<RenderScope>,
 ) -> SiteSheets {
-    let version = crate::update_status::running_version();
+    let versions = versions.read();
     let map = read_map(map);
     let theme = match scope {
         None => super::registry::STOCK.to_string(),
@@ -882,10 +884,7 @@ fn site_stylesheets(
         Some(chain) => (None, chain),
         // The stock theme, and the stock set drawing for a theme that is
         // not loaded ([`ThemeEngine::tera`]).
-        None => (
-            Some(format!("/static/css/theme.css?v={version}")),
-            Vec::new(),
-        ),
+        None => (Some(versions.address("/static/css/theme.css")), Vec::new()),
     };
     let (site, scheme, font_preload) = match scope.filter(|scope| !scope.admin) {
         None => (None, None, None),
@@ -903,7 +902,7 @@ fn site_stylesheets(
         }),
     };
     SiteSheets {
-        base: format!("/static/css/base.css?v={version}"),
+        base: versions.address("/static/css/base.css"),
         theme_css,
         chain,
         site,
@@ -921,15 +920,13 @@ fn theme_file_hashes(info: &super::registry::ThemeInfo) -> HashMap<String, Strin
 }
 
 /// The URL of a theme's static file, versioned by its content hash, or by
-/// the kernel version for a file the theme does not have (a stock static
-/// file it falls back to, which changes only with the kernel). The file's
-/// name never changes, so no versioned URL ever 404s.
-fn theme_asset_url(machine_name: &str, path: &str, hashes: &HashMap<String, String>) -> String {
-    let version = hashes
-        .get(path)
-        .map(|hash| hash[..16].to_string())
-        .unwrap_or_else(|| crate::update_status::running_version().to_string());
-    format!("/static/themes/{machine_name}/{path}?v={version}")
+/// the install's version for a file the theme does not have (a stock static
+/// file it falls back to). The file's name never changes, so no versioned URL
+/// ever 404s.
+fn theme_asset_url(machine_name: &str, path: &str, versions: &SharedVersions) -> String {
+    versions
+        .read()
+        .address(&format!("/static/themes/{machine_name}/{path}"))
 }
 
 /// The stylesheets `base.html` links for `info` after `base.css`: each
@@ -988,6 +985,10 @@ pub struct ThemeEngine {
     /// Each loaded theme's chain sheets, shared with each template set's
     /// `site_stylesheets()` and `canvas_stylesheets()` functions.
     chains: ChainTable,
+    /// The version each static address carries, shared with each template
+    /// set's `asset_version()`, `theme_asset()`, `site_stylesheets()` and
+    /// `canvas_stylesheets()` functions.
+    versions: SharedVersions,
     /// The compiled per site stylesheets served at `/_theme/{sha256}.css`
     /// (themes part (c)).
     sheets: super::sheet::SheetCache,
@@ -1109,14 +1110,17 @@ impl ThemeEngine {
         let mut tera = Self::build_tera(template_dirs, locale)?;
         let map = SharedMap::default();
         let chains = ChainTable::default();
+        let versions = SharedVersions::default();
         Self::register_site_stylesheet(&mut tera, map.clone());
-        Self::register_site_stylesheets(&mut tera, map.clone(), chains.clone());
+        Self::register_site_stylesheets(&mut tera, map.clone(), chains.clone(), versions.clone());
+        Self::register_asset_version(&mut tera, versions.clone());
         Ok(Self {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
             map,
             chains,
+            versions,
             sheets: Default::default(),
             repairs: Default::default(),
             defaults: Self::stock_defaults(),
@@ -1181,6 +1185,7 @@ impl ThemeEngine {
             refused: Vec::new(),
             map: SharedMap::default(),
             chains: ChainTable::default(),
+            versions: SharedVersions::default(),
             sheets: Default::default(),
             repairs: Default::default(),
             defaults: Self::stock_defaults(),
@@ -1244,20 +1249,36 @@ impl ThemeEngine {
     /// page builder canvas links, those a front end page of the current
     /// render's site links before its components' own, the standard
     /// components' sheet last, whatever page (an `/admin` form) renders it.
-    fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
+    fn register_site_stylesheets(
+        tera: &mut Tera,
+        map: SharedMap,
+        chains: ChainTable,
+        versions: SharedVersions,
+    ) {
         let (site_map, site_chains) = (map.clone(), chains.clone());
+        let site_versions = versions.clone();
         tera.register_function(
             "site_stylesheets",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                let sheets = site_stylesheets(&site_map, &site_chains, current_render_scope());
+                let sheets = site_stylesheets(
+                    &site_map,
+                    &site_chains,
+                    &site_versions,
+                    current_render_scope(),
+                );
                 serde_json::to_value(sheets).map_err(|e| tera::Error::msg(e.to_string()))
             },
         );
         tera.register_function(
             "canvas_stylesheets",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                let mut sheets = site_stylesheets(&map, &chains, current_site_scope()).into_list();
-                sheets.push(crate::content::page_builder::STANDARD_STYLESHEET.to_string());
+                let mut sheets =
+                    site_stylesheets(&map, &chains, &versions, current_site_scope()).into_list();
+                sheets.push(
+                    versions
+                        .read()
+                        .address(crate::content::page_builder::STANDARD_STYLESHEET),
+                );
                 Ok(tera::Value::Array(
                     sheets.into_iter().map(tera::Value::String).collect(),
                 ))
@@ -1270,7 +1291,11 @@ impl ThemeEngine {
     /// chain, and one of the theme's static files by URL, versioned by its
     /// content hash. On the stock set (`info` is `None`) the first is empty
     /// and the second refuses: the stock theme has no theme static files.
-    fn register_theme_assets(tera: &mut Tera, info: Option<&super::registry::ThemeInfo>) {
+    fn register_theme_assets(
+        tera: &mut Tera,
+        info: Option<&super::registry::ThemeInfo>,
+        versions: SharedVersions,
+    ) {
         let sheets: Vec<tera::Value> = info
             .map(chain_stylesheets)
             .unwrap_or_default()
@@ -1283,11 +1308,11 @@ impl ThemeEngine {
                 Ok(tera::Value::Array(sheets.clone()))
             },
         );
-        let theme = info.map(|info| (info.machine_name.clone(), theme_file_hashes(info)));
+        let theme = info.map(|info| info.machine_name.clone());
         tera.register_function(
             "theme_asset",
             move |args: &std::collections::HashMap<String, tera::Value>| {
-                let Some((machine_name, hashes)) = &theme else {
+                let Some(machine_name) = &theme else {
                     return Err(tera::Error::msg(
                         "theme_asset(): the stock theme has no theme static files",
                     ));
@@ -1302,8 +1327,27 @@ impl ThemeEngine {
                 Ok(tera::Value::String(theme_asset_url(
                     machine_name,
                     path,
-                    hashes,
+                    &versions,
                 )))
+            },
+        );
+    }
+
+    /// Register `asset_version()`: the string a template appends to the
+    /// address of a stylesheet or script the install serves (`?v=…`).
+    ///
+    /// A hash of the content of every static file the install serves, computed
+    /// once at start (`theme::asset_version`): it changes when any of them
+    /// does, whether or not the kernel's version number did, so a browser
+    /// that visited before an upgrade fetches the new files on its next page.
+    /// An address written without it still works, but the browser asks the
+    /// server about the file on every page (a 304 when nothing changed)
+    /// rather than keeping it for a day.
+    fn register_asset_version(tera: &mut Tera, versions: SharedVersions) {
+        tera.register_function(
+            "asset_version",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                Ok(tera::Value::String(versions.read().install().to_string()))
             },
         );
     }
@@ -1316,20 +1360,9 @@ impl ThemeEngine {
         // the stock look (`theme.css`) only for the stock theme
         // (docs/design/themes.md, "Stock CSS split").
         Self::register_theme_name(tera, super::registry::STOCK);
-        Self::register_theme_assets(tera, None);
-
-        // `asset_version()`: the string a template appends to a kernel
-        // stylesheet's URL (`?v=...`), so a release that changes the file is
-        // fetched afresh rather than served from a day-old cache. The kernel
-        // version, because a kernel stylesheet changes only with the kernel.
-        tera.register_function(
-            "asset_version",
-            |_: &std::collections::HashMap<String, tera::Value>| {
-                Ok(tera::Value::String(
-                    crate::update_status::running_version().to_string(),
-                ))
-            },
-        );
+        // The engine registers these two again with its own versions.
+        Self::register_theme_assets(tera, None, SharedVersions::default());
+        Self::register_asset_version(tera, SharedVersions::default());
 
         // Filter for text format processing: a struct, not a closure, so it
         // can report `is_safe() == true` (its output is sanitized by
@@ -1768,6 +1801,26 @@ impl ThemeEngine {
             .map(super::registry::ThemeInfo::chain_static_dirs)
     }
 
+    /// The engine writing `versions` on the static addresses of its pages,
+    /// and those of its own themes' files beside them. The kernel's version
+    /// number stands in until it is given them.
+    pub fn with_asset_versions(self, versions: AssetVersions) -> Self {
+        *self.versions.write() = versions;
+        self
+    }
+
+    /// What `asset_version()` returns: the version of the install's own
+    /// static files.
+    pub fn asset_version(&self) -> String {
+        self.versions.read().install().to_string()
+    }
+
+    /// `address` (`/static/…`) with the version of the file it names
+    /// ([`AssetVersions::address`]), for the addresses Rust writes.
+    pub fn asset_address(&self, address: &str) -> String {
+        self.versions.read().address(address)
+    }
+
     /// The default tenant's theme and the admin theme in use.
     pub fn active(&self) -> ActiveThemes {
         let map = self.map();
@@ -1919,12 +1972,18 @@ impl ThemeEngine {
             match Self::build_tera(&dirs, locale.clone()) {
                 Ok(mut tera) => {
                     Self::register_theme_name(&mut tera, &info.machine_name);
-                    Self::register_theme_assets(&mut tera, Some(&info));
+                    self.versions.write().add_own(
+                        &format!("/static/themes/{}", info.machine_name),
+                        &theme_file_hashes(&info),
+                    );
+                    Self::register_theme_assets(&mut tera, Some(&info), self.versions.clone());
+                    Self::register_asset_version(&mut tera, self.versions.clone());
                     Self::register_site_stylesheet(&mut tera, self.map.clone());
                     Self::register_site_stylesheets(
                         &mut tera,
                         self.map.clone(),
                         self.chains.clone(),
+                        self.versions.clone(),
                     );
                     match self.chains.write() {
                         Ok(mut table) => {
@@ -2172,7 +2231,11 @@ impl ThemeEngine {
         let mut context = tera::Context::new();
         context.insert("form", &Self::marked_form(form));
         context.insert("errors", errors);
-        context.insert("libraries", &crate::form::assets::libraries_for(form));
+        let libraries: Vec<serde_json::Value> = crate::form::assets::libraries_for(form)
+            .into_iter()
+            .map(|library| library.addressed(|address| self.asset_address(address)))
+            .collect();
+        context.insert("libraries", &libraries);
 
         // Build field→error lookup for per-element error rendering
         let field_errors: HashMap<&str, &str> = errors

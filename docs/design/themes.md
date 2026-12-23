@@ -119,11 +119,39 @@ statement was written (2026-11-23) are marked **changed**.
    `account-recover.js` also wrote an inline `style.cssText` on the buttons it
    creates. `mail_unsubscribe.html`, `password_reset_request.html`,
    `password_reset_set.html` and `view.html` already had none.
-9. **Asset versioning:** unchanged. `asset_version()` appends the kernel
-   version; `theme.css` and theme static files are unversioned.
-   `routes/static_files.rs` `build_asset_manifest` and
-   `register_asset_url_function` still have no callers outside tests. Static
-   files are served `public, max-age=86400`.
+9. **Asset versioning** (BG30q; until then `asset_version()` was the kernel's
+   version number, so two builds of one release linked different stylesheets
+   by one address). Every stylesheet and script address a kernel page writes
+   carries a version, `?v=…`:
+   - **What it is.** For the install's own files, `asset_version()`: the
+     first 16 hex characters of a hash over the path and content of every file
+     in `STATIC_DIR`, an overlay's file counted in place of the one it
+     replaces, the search index (`pagefind/`) left out because it changes
+     while the server runs. For a theme's or a plugin's file, the first 16 hex
+     characters of that file's own hash (`theme_asset()` for a theme's).
+   - **When it changes.** The install's when any of those files changes,
+     whether or not the kernel's version number did; a theme's or plugin's
+     when that file does. Both are computed once, when the server starts
+     (`theme/asset_version.rs`), so a file edited in place gets its new
+     address on the next restart. Servers running the same image write the
+     same versions.
+   - **What an address without one costs.** `routes/static_files.rs` lets a
+     browser keep a stylesheet or script for a day (`public, max-age=86400`)
+     only when the address carries the version the server holds now. With no
+     version, or another server's (a rolling deploy), it is sent
+     `no-cache`: never out of date, but the browser asks about it on every
+     page and gets a 304. A theme's file takes only its own hash, not
+     `asset_version()`, which does not change when the theme does: link it
+     with `theme_asset()`.
+   - **Modules.** An `import` inside a module has no version, so it is
+     checked each time. A module that pages link must not also be imported
+     by another: the two addresses are two modules to the browser, and it
+     runs twice. Shared code goes in a module of its own, as
+     `behaviours/disclose.js` does for `accordion.js` and `tabs.js`.
+   - Images and fonts keep their day with or without a version.
+
+   `build_asset_manifest` and `register_asset_url_function` in
+   `routes/static_files.rs` still have no callers outside tests.
 10. `file/service.rs` refuses SVG (`ALLOWED_MIME_TYPES` has no
     `image/svg+xml`, tested). Licence `MIT OR Apache-2.0` (`Cargo.toml`).
     `ci.yml` uses a `paths` filter (`'**'`, `'!**/*.md'` plus two Markdown
@@ -2692,7 +2720,8 @@ uses). Nothing had changed since part (b).
   serves, computed at start along the theme's chain with `content_hashes`
   (the hashing `build_asset_manifest` now shares, without its renamed file
   names), so no versioned URL ever 404s. A path the theme's chain does not
-  have (a stock file it falls back to) is versioned by the kernel version; a
+  have (a stock file it falls back to) is versioned by the install's version
+  (the kernel's version number before BG30q); a
   path with `..` anywhere, an empty or `.` segment, a leading `/` or a
   character outside letters, digits, `.`, `_`, `-` and `/` is a render
   error, so `theme_asset` takes only a path the static route serves. The stock template set has no theme

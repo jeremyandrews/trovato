@@ -2612,7 +2612,7 @@ fn admin_theme_stylesheets(state: &crate::state::AppState) -> Vec<String> {
     files.sort();
     files
         .into_iter()
-        .map(|f| format!("/static/themes/{}/css/{f}", theme.machine_name))
+        .map(|f| engine.asset_address(&format!("/static/themes/{}/css/{f}", theme.machine_name)))
         .collect()
 }
 

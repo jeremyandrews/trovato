@@ -1394,6 +1394,16 @@ impl AppState {
         // page rendered untemplated and the cause was one warning line. A
         // deployment theme that does not parse is refused instead, in
         // `with_themes`, and the site keeps the stock theme.
+        let mut asset_versions = crate::theme::asset_version::AssetVersions::of_install(
+            &config.runtime.static_dirs,
+            &crate::routes::static_files::index_dirs(&config.runtime),
+        );
+        for (plugin, dir) in &plugin_static_dirs {
+            asset_versions.add_own(
+                &format!("/static/plugins/{plugin}"),
+                &crate::routes::static_files::content_hashes(std::slice::from_ref(dir)),
+            );
+        }
         let theme = ThemeEngine::new(&template_dirs, locale.clone(), metrics.clone())
             .inspect_err(|e| {
                 tracing::error!(
@@ -1404,6 +1414,7 @@ impl AppState {
             .context("failed to load templates from the search path")?
             .with_components(page_builder_components.clone())
             .context("failed to load page builder components")?
+            .with_asset_versions(asset_versions)
             .with_themes(themes, &template_dirs, locale.clone())
             .with_refused(refused_themes);
         let theme = Arc::new(theme);

@@ -352,7 +352,14 @@ the `ETag` gets a `304` with no body.
 | --- | --- |
 | Pagefind's content addressed files (`index/*.pf_index`, `fragment/*.pf_fragment`, `filter/*.pf_filter`, `pagefind.<hash>.pf_meta`) | `public, max-age=86400, immutable` |
 | Pagefind's fixed name files (`pagefind.js`, `wasm.<lang>.pagefind`, `pagefind-entry.json`, the UI files) | `no-cache`: revalidated on every use, now a `304` rather than a full download |
-| Every other static file | `public, max-age=86400` |
+| A stylesheet or script asked for with its current version (`?v=…`, as every kernel page links it) | `public, max-age=86400` |
+| A stylesheet or script with no version, or another than the server holds | `no-cache`: revalidated on every use, a `304` when nothing changed |
+| Every other static file (images, fonts) | `public, max-age=86400` |
+
+The version is a hash of the files' content
+([themes.md](../design/themes.md), "Asset versioning"), so the first page
+after an upgrade links the new files by new addresses. A cache in front must
+keep the query string in its key.
 
 The lifetime stays one day so removed content does not outlive it in caches.
 

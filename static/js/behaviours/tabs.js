@@ -18,7 +18,7 @@
 // selected tab is in the tab order. Left and Right (Up and Down when
 // vertical) move between tabs, wrapping, reversed on right to left pages;
 // Home and End go to the first and last.
-import { disclose, undisclose } from "./accordion.js";
+import { disclose, undisclose } from "./disclose.js";
 
 let next = 0;
 
