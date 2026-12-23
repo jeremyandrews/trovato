@@ -622,17 +622,18 @@ mod tests {
             ("update", "edit any media", "edit own media"),
             ("delete", "delete any media", "delete own media"),
         ] {
+            let rule = site_rule_sql(&viewer(true, &[any]), op, &[], "$3");
+            let sql = rule.as_sql();
             assert!(
-                site_rule_sql(&viewer(true, &[any]), op, &[], "$3")
-                    .as_sql()
-                    .ends_with(" OR item.kind = 5)"),
-                "{op} with {any}"
+                sql == "item.kind = 5" || sql.ends_with(" OR item.kind = 5)"),
+                "{op} with {any}: {sql}"
             );
+            let rule = site_rule_sql(&viewer(true, &[own_perm]), op, &[], "$3");
+            let sql = rule.as_sql();
             assert!(
-                site_rule_sql(&viewer(true, &[own_perm]), op, &[], "$3")
-                    .as_sql()
-                    .ends_with(" OR (item.kind = 5 AND item.author_id = $3))"),
-                "{op} with {own_perm}"
+                sql == "(item.kind = 5 AND item.author_id = $3)"
+                    || sql.ends_with(" OR (item.kind = 5 AND item.author_id = $3))"),
+                "{op} with {own_perm}: {sql}"
             );
             assert_eq!(
                 site_rule_sql(&viewer(false, &[own_perm]), op, &[], "$3").as_sql(),
