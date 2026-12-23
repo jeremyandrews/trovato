@@ -338,7 +338,11 @@ mod tests {
         assert!(!merge.status.success(), "the merge must conflict");
         write(root, WEIGHTS, "a 11\nb 30\n");
         sh(root, PERSON, &["add", WEIGHTS]);
-        sh(root, PERSON, &["commit", "-q", "--no-edit"]);
+        sh(
+            root,
+            PERSON,
+            &["commit", "-q", "-m", "merge main, weights resolved by hand"],
+        );
         let (code, out) = printed(root, Some("feature"));
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("::warning::"), "{out}");
