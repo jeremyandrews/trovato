@@ -3867,6 +3867,74 @@ its linked title only. `filtered_html` dropped `<caption>`.
   `docs/images/bg27ga/foglio-vs-cronaca.png` (Foglio and Cronaca front pages side by
   side, light and dark).
 
+## Part (g), second half: what this run built
+
+Code, patches, quoted mail and long threads. As "Cronaca: technical news"
+describes them, with the choices below.
+
+- **One pass over sanitized HTML, every theme** (`content::readable`): the
+  last step of a text format's pipeline (`FilterPipeline::process`, so item
+  text, comments and a plugin's `filter-text` alike) and of
+  `content::render_blocks`. It runs after sanitizing because no format's
+  allowlist would keep what it adds, and it writes only fixed markup and a
+  language name (`theme::is_language_name`). Text with no `<pre` and no
+  `<blockquote` comes back as it was.
+  - A `<pre>` with a line over 20 columns takes `tabindex="0"`,
+    `role="region"` and an `aria-label`: "Patch", "Code: c" by its language,
+    or "Code". Tabs run to the next multiple of 8, an escaped character is
+    one column and a wide character two (`unicode-width`, already in the
+    tree).
+  - Each line of a `language-diff` or `language-patch` block is a
+    `<span class="diff-line">`, with `diff-line--added`, `--removed` or
+    `--hunk` by its first character, which stays in the text. The `---` and
+    `+++` lines that name the files are plain, as are the message before a
+    mailed patch's first hunk and its `-- ` signature; the line counts in a
+    hunk's header tell them from a change that reads the same. The line
+    break, a newline or a `<br>`, stays outside the span, so a copied patch
+    still applies. A patch whose own markup crosses a line break is left as
+    it was, and so is one past the 2,000 patch lines a text marks up: a blank
+    line costs its writer a byte and the page 31. `code_block` no longer passes a
+    patch through syntect, whose spans cross lines and had no colours of
+    their own.
+  - A `<blockquote>` is classed `quote-depth-1` to `quote-depth-6`, a deeper
+    one as the sixth, before any class of its own.
+- **Other themes** keep how they draw all three: the only change a reader
+  meets is that a block with a long line is a tab stop with a focus ring,
+  whether or not that theme wraps it, and that `base.css` draws code left
+  to right on a right to left page too, where a patch's marker had moved to
+  the other end of its line. A `<pre>` that holds no `<code>` and no patch
+  follows the page. The page builder's rich text does not
+  pass through a text format, and gets none of this.
+- **Cronaca's CSS.** Code, patches and quoted mail take
+  `min(100%, calc(80ch + 2rem))` in the code face. A block's inline padding
+  is 0.5rem, so a line of 80 columns fits beside a patch's marker. Only a
+  region stops wrapping, so a block no keyboard can reach never scrolls, and only on a
+  screen, so print wraps. A patch's tints run the width of its longest line. A quote's bar is 0.25rem
+  at the first depth and 0.125rem below it, with a `>` beside it on the
+  quote's first line (empty alternative text), so quotes that open together
+  read `> > >`.
+- **Threads.** Each reply list adds 0.75rem and a hairline, to depth 6, or 3
+  at 30rem and below, in place of the kernel's cards. CSS cannot put an
+  element around the replies, so the kernel's `elements/comments.html` gains
+  three optional includes, as it has for Pietra's avatar, and Cronaca fills
+  them rather than copy the whole template: `comment-re.html` (in the
+  heading: "re: " and the parent's author, or "re: a comment on an earlier
+  page"), and `comment-replies-start.html` and `comment-replies-end.html`
+  (`<details class="comment-thread" open>` with the summary "Thread by
+  <name>, n replies", around the reply list and not the comment). The count
+  is the replies on this page (`routes::comment::threads`, no query). A
+  thread that started on an earlier page has no disclosure on this one.
+- **The demo:** the kernel site's code heavy post gained context lines, an 80
+  column line in its patch, and a quote three levels deep.
+- **The job:** `code.spec.mjs`, for every theme: the regions are named,
+  focusable and scroll with the arrow keys, every patch line has the class
+  its marker calls for, and the quotes carry their depth; on Cronaca the patch
+  fits at 1440 and scrolls at 390, and each quote has its bar and `>`.
+  `threads.spec.mjs`, for Cronaca: the rules per depth, the line length and
+  "re:" across the 40 comments, and the disclosure from the keyboard with
+  scripts off.
+- **Screenshots:** `docs/images/bg27gb/cronaca.png`.
+
 ## Part (i), first half: what this run built
 
 **Facts rechecked on `origin/main` at `46c4a96c` (2026-12-19).** As the

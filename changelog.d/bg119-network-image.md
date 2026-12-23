@@ -1,0 +1,1 @@
+The AWS `network` site runs the kernel of `0fec50f6` with AgriturismoPuro's plugins and theme on top. It brings the Cronaca, Manuale and Pietra themes, files a site serves under its own `/static/`, and styles and scripts addressed by their content; KernelTrap is the first site there to use Cronaca.
