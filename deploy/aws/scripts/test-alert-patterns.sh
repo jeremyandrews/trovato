@@ -18,6 +18,11 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TOFU="${TOFU:-tofu}"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+# shellcheck source=../../../scripts/ci-retry.sh
+source "$ROOT/scripts/ci-retry.sh"
+# The provider cache scripts/ci-infra-check.sh shares, or one of this run's.
+export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$WORK/plugin-cache}"
+mkdir -p "$TF_PLUGIN_CACHE_DIR"
 ACCT=998249988223
 EMPTY="{}"
 FAILS=0
@@ -60,7 +65,7 @@ locals {
 TF
 # The provider is the one the environments commit, not whatever is newest.
 cp "$ROOT/deploy/aws/envs/management/.terraform.lock.hcl" "$WORK/root/"
-"$TOFU" -chdir="$WORK/root" init -backend=false -input=false -lockfile=readonly >/dev/null
+retry "tofu init (alert patterns)" "$TOFU" -chdir="$WORK/root" init -backend=false -input=false -lockfile=readonly >/dev/null
 "$TOFU" -chdir="$WORK/root" plan -input=false -out="$WORK/plan" >/dev/null
 "$TOFU" -chdir="$WORK/root" show -json "$WORK/plan" >"$WORK/plan.json"
 jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_rule")

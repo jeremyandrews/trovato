@@ -84,11 +84,15 @@ echo "== trovato.rs"
 # setup.sh exits 1 for what it could not load (a plugin the image lacks, a
 # config file refused) and also for an early stop (a wrong checkout, another
 # owner): its last line says which.
+# Its stderr is shown and kept through a pipeline, not a process
+# substitution: the shell waits for every command of a pipeline, so the tee
+# has written all of setup.err before it is read below (wait does not wait
+# for a process substitution in every bash). With pipefail, the pipeline's
+# status is setup's.
 status=0
-TROVATO_EXEC="$child_prefix" TROVATO_BIN="$BIN" \
-    bash "${SETUP_SCRIPT:-$REPO/deploy/hosted/sites/trovato-rs/setup.sh}" "$checkout" "$owner" \
-    2> >(tee "$PRIVATE_DIR/setup.err" >&2) || status=$?
-wait
+{ TROVATO_EXEC="$child_prefix" TROVATO_BIN="$BIN" \
+    bash "${SETUP_SCRIPT:-$REPO/deploy/hosted/sites/trovato-rs/setup.sh}" "$checkout" "$owner" 2>&1 1>&3 3>&- |
+    tee "$PRIVATE_DIR/setup.err" >&2 3>&-; } 3>&1 || status=$?
 if [[ "$status" -ne 0 ]]; then
     if grep -q '^setup.sh: done, except for' "$PRIVATE_DIR/setup.err"; then
         echo "load-network.sh: setup.sh finished all it could; the plugins and config it lists above are incomplete" >&2

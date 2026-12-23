@@ -56,7 +56,14 @@ echo "setup EXEC=[$TROVATO_EXEC] BIN=[$TROVATO_BIN] ARGS=[$*]" >>"$STATE/imports
 if [[ -n "${FAKE_SETUP_EARLY:-}" ]]; then echo "setup.sh: wrong checkout" >&2; exit 1; fi
 if [[ -n "${FAKE_SETUP_INCOMPLETE:-}" ]]; then echo "setup.sh: done, except for: trovato_search" >&2; exit 1; fi
 SH
-chmod +x "$WORK"/bin/kubectl "$WORK"/server/trovato "$WORK"/setup.sh
+# A slow tee, for the setup's stderr: setup.err must be complete before it is
+# read, however late the tee writing it gets to run.
+cat >"$WORK/bin/tee" <<SH
+#!/usr/bin/env bash
+[[ -z "\${FAKE_SLOW_TEE:-}" ]] || sleep 1
+exec "$(command -v tee)" "\$@"
+SH
+chmod +x "$WORK"/bin/kubectl "$WORK"/bin/tee "$WORK"/server/trovato "$WORK"/setup.sh
 export PATH="$WORK/bin:$PATH" SETUP_SCRIPT="$WORK/setup.sh"
 
 run() { bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1; }
@@ -104,12 +111,12 @@ ls "$WORK"/tmp.* >/dev/null 2>&1 && bad "a staging directory was left behind" ||
 
 # 5. A plugin the image lacks: setup finished all it could, the script says so
 # and fails; an early stop is not described as completion.
-if FAKE_SETUP_INCOMPLETE=1 run network --trovato-rs "$WORK/checkout" alice; then
+if FAKE_SLOW_TEE=1 FAKE_SETUP_INCOMPLETE=1 run network --trovato-rs "$WORK/checkout" alice; then
     bad "an incomplete setup must not look complete"
 elif grep -q 'trovato_search' "$WORK/log" && grep -q 'finished all it could' "$WORK/log"; then
     ok "a plugin the image lacks is listed, not built"
 else bad "an incomplete setup is reported"; fi
-if FAKE_SETUP_EARLY=1 run network --trovato-rs "$WORK/checkout" alice; then
+if FAKE_SLOW_TEE=1 FAKE_SETUP_EARLY=1 run network --trovato-rs "$WORK/checkout" alice; then
     bad "an early stop must fail"
 elif grep -q 'stopped early' "$WORK/log" && ! grep -q 'finished all it could' "$WORK/log"; then
     ok "an early stop of setup is reported as one"
