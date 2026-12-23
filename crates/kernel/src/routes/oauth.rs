@@ -498,7 +498,7 @@ async fn authorize(
             return send_code(&state, &user, &request, consent.id, scope).await;
         }
     }
-    show_consent(&state, &session, &user, &client, &request, &[]).await
+    show_consent(&state, &session, &user, &client, &request, None).await
 }
 
 fn failed(error: &anyhow::Error) -> Response {
@@ -549,21 +549,23 @@ fn scope_label(scope: Scope) -> &'static str {
 }
 
 /// The form: which of the scopes asked for to give, and yes or no.
-fn consent_form(offered: &[Scope]) -> Form {
+fn consent_form(offered: &[Scope], chosen: Option<Scope>) -> Form {
     let options = offered
         .iter()
         .map(|scope| (scope.as_str().to_string(), scope_label(*scope).to_string()))
         .collect();
     // Whatever was asked for, the narrowest is what a person gives by only
-    // pressing the button.
-    let narrowest = offered.first().map_or("", |scope| scope.as_str());
+    // pressing the button. After a mistake, what they chose stays chosen.
+    let selected = chosen
+        .or(offered.first().copied())
+        .map_or("", Scope::as_str);
     let mut form = Form::new(CONSENT_FORM_ID)
         .action("/oauth/authorize")
         .element(
             "scope",
             FormElement::radio(options)
                 .title("What may it do?")
-                .default_value(narrowest)
+                .default_value(selected)
                 .required()
                 .weight(0),
         );
@@ -592,19 +594,23 @@ async fn show_consent(
     user: &User,
     client: &Client,
     request: &AuthorizationRequest,
-    errors: &[ValidationError],
+    mistake: Option<(Option<Scope>, ValidationError)>,
 ) -> Response {
+    let (chosen, errors) = match mistake {
+        Some((chosen, error)) => (chosen, vec![error]),
+        None => (None, Vec::new()),
+    };
     let viewer = helpers::user_context_for(state, user).await;
     let saved = match serde_json::to_value(request) {
         Ok(value) => HashMap::from([(REQUEST_KEY.to_string(), value)]),
         Err(e) => return failed(&e.into()),
     };
-    let form = consent_form(&request.offered(client));
+    let form = consent_form(&request.offered(client), chosen);
     let form = match admin_form::build_with(state, session, &viewer, form, saved).await {
         Ok(form) => form,
         Err(response) => return response,
     };
-    let form = match state.theme().render_form_with_errors(&form, errors) {
+    let form = match state.theme().render_form_with_errors(&form, &errors) {
         Ok(html) => html,
         Err(e) => return failed(&e),
     };
@@ -704,11 +710,9 @@ async fn decide(
         Some(_) => None,
     };
     let (Some(scope), None) = (chosen, problem) else {
-        let errors: Vec<ValidationError> = problem
-            .map(|(field, message)| ValidationError::field(field, message))
-            .into_iter()
-            .collect();
-        return show_consent(&state, &session, &user, &client, &request, &errors).await;
+        let mistake =
+            problem.map(|(field, message)| (chosen, ValidationError::field(field, message)));
+        return show_consent(&state, &session, &user, &client, &request, mistake).await;
     };
     let consent = match oauth::give_consent(
         &state,
@@ -868,13 +872,13 @@ mod tests {
 
     #[test]
     fn full_is_offered_last_and_asks_twice() {
-        let form = consent_form(&SCOPES);
+        let form = consent_form(&SCOPES, None);
         assert_eq!(
             form.elements["scope"].default_value,
             Some(json!("content:read"))
         );
         assert!(form.elements.contains_key("confirm_full"));
-        let narrow = consent_form(&[Scope::ContentRead, Scope::ContentWrite]);
+        let narrow = consent_form(&[Scope::ContentRead, Scope::ContentWrite], None);
         assert!(!narrow.elements.contains_key("confirm_full"));
     }
 }

@@ -12,12 +12,12 @@
     {% if client_kind == "dynamic" %}
     <div class="notice notice--warn notice--spaced">
         {{ t(s="This app registered itself, so nobody at this site has checked its name.") }}
-        {{ t(s="Allow it only if you started this yourself, just now, and you know the address above.") }}
+        {{ t(s="Allow it only if you started this yourself, just now, and you know that address.") }}
     </div>
     {% elif client_kind == "metadata_document" %}
     <div class="notice notice--warn notice--spaced">
-        {{ t(s="Nobody at this site has checked this app. It describes itself at:") }} <strong>{{ client_id }}</strong>
-        {{ t(s="Allow it only if you started this yourself, just now, and you know the address above.") }}
+        <p>{{ t(s="Nobody at this site has checked this app. It describes itself at:") }} <strong>{{ client_id }}</strong></p>
+        <p>{{ t(s="Allow it only if you started this yourself, just now, and you know that address.") }}</p>
     </div>
     {% endif %}
     {% if loopback %}

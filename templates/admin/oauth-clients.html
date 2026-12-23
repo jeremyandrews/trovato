@@ -19,7 +19,6 @@
                 <th scope="col">{{ t(s="Sends people back to") }}</th>
                 <th scope="col">{{ t(s="How it is known") }}</th>
                 <th scope="col">{{ t(s="People") }}</th>
-                <th scope="col">{{ t(s="First seen") }}</th>
                 <th scope="col">{{ t(s="Last used") }}</th>
                 <th scope="col">{{ t(s="Operations") }}</th>
             </tr>
@@ -31,7 +30,6 @@
                 <td>{% for host in client.hosts %}<code>{{ host }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</td>
                 <td>{% if client.kind == "metadata_document" %}{{ t(s="Described at its own address") }}<br><code>{{ client.client_id }}</code>{% else %}{{ t(s="Registered itself") }}{% endif %}</td>
                 <td>{{ client.people }}</td>
-                <td>{{ admin_time(ts=client.created) }}</td>
                 <td>{{ admin_time(ts=client.last_used) }}</td>
                 <td class="operations">
                     {% if client.revoked %}{{ list::status(label=t(s="Revoked"), kind="problem") }}{% else %}{{ list::delete_link(href="/admin/config/oauth/" ~ client.id ~ "/revoke", text=t(s="Revoke", ctx="row action"), id="act-revoke-" ~ client.id, row_id="row-" ~ client.id) }}{% endif %}
