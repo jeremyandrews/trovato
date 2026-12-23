@@ -4729,8 +4729,10 @@ rather than opening it.
   landing); `elements/tile--docs_tree.html` and
   `elements/tile--page_contents.html` (the kernel's lists, each in a closed
   `<details>`); `elements/sidebar-before.html` and `elements/sidebars.html`
-  (below). The header is stock's: the language switcher is a tile in the
-  `header` region, which the sheet sets at the inline end.
+  (below); `elements/wordmark.html` (stock's link in a `<div>`, so that the
+  slogan beside it is not running text around a link). The rest of the header
+  is stock's: the language switcher is a tile in the `header` region, which
+  the sheet sets at the inline end.
 - **Two pieces of stock's `page.html` are partials now,** so a theme can
   replace one without copying the page, and stock's output is the same
   bytes: `elements/wordmark.html` (the site's name) and
@@ -4749,12 +4751,16 @@ rather than opening it.
 - **The signature `project`** gives the front page `docs_cards`: the top
   level links of the viewer's `docs` menu, each with the first paragraph of
   its page's summary, else of its body, as plain text cut at 200 characters
-  (`menu::docs::cards`). The pages come from the item cache through the view
-  access and field access checks, and a link to anything else, or to a page
-  the viewer may not read, has its title alone. The translated paragraphs
-  are read once per fill of the menu cache and kept in it, so a warm front
-  page runs no statement for them. Posts are drawn one heading level down,
-  under "News". No other theme's front page does any of this.
+  (`menu::docs::cards`), read from the first 8 KiB of the text. The pages
+  come from the item cache. View access is decided on the page as stored, as
+  its own address decides it, and field access on what the translation gives.
+  What each link leads to and the translated openings are read once per fill
+  of the menu cache, kept in it and counted in its weight, so a warm front
+  page runs no statement for the cards. Deciding on a page that may be in a
+  group, or that is off Live, takes a statement each time, so its card has its
+  title alone, as has a link to anything else or to a page the viewer may not
+  read. Posts are drawn one heading level down, under "News". No other theme's
+  front page does any of this.
 - **The header** `compact` stays in view from 64rem only while it holds one
   row: the name, the slogan (which gives way first), the navigation (which
   scrolls) and the language switcher. Any other tile in the `header` region,
@@ -4800,15 +4806,18 @@ rather than opening it.
   with the `project` signature, a slogan: Bolina, Cronaca and Rivista set a
   slogan in the line of the site's name, which the check for links in running
   text refuses. `project.spec.mjs` runs for a theme
-  with the `project` signature: axe, focus and reflow on the front page and
-  the reference page, in English and Italian, light and dark, at 320, 390 and
-  1440, at each `sidebar` value; the columns; an anchor below the header;
-  and the disclosures from the keyboard with scripts off.
+  with the `project` signature: axe, focus, reflow and text spacing on the
+  front page and the reference page at every value of every structural option,
+  in English and Italian, light and dark, at 320, 390 and 1440, with scripts
+  on and off (axe itself needs them on); the columns; an anchor below the
+  header; and the disclosures from the keyboard with scripts off.
 - **Tests:** `theme/manuale_tests.rs` (options, fonts and tiles; each
   landing block without its source; the docs page's order and labels; the
   child), `lead_stories_test.rs` (a site with a `docs` menu alone gets the
-  grid and the docs layout), `docs_tiles_test.rs` (a card opens in the
-  reader's language).
+  grid and the docs layout), `docs_tiles_test.rs` (a card's opening by
+  language, translation and access; warm cards run no statement),
+  `plugin_access_input_test.rs` (a translation opens no page a plugin
+  refuses).
 
 Contact sheets: [Manuale](../images/bg46c/manuale.png),
 [its regions](../images/bg46c/manuale-regions.png), the seven base themes in

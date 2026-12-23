@@ -15,12 +15,11 @@ use crate::content::page_meta::plain_text;
 /// line of it.
 const SUMMARY_LENGTH: usize = 200;
 
-/// The summary field of `fields`, else the body, as the text `part` takes from
-/// its HTML, cut to `SUMMARY_LENGTH`; `None` when both are empty.
+/// What `text` reads of the summary field, else of the body; `None` when it
+/// reads neither.
 pub fn summary(
     definitions: &[FieldDefinition],
-    fields: &Value,
-    part: fn(&str) -> String,
+    text: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
     [
         super::lens::summary_field(definitions),
@@ -28,15 +27,16 @@ pub fn summary(
     ]
     .into_iter()
     .flatten()
-    .find_map(|field| field_text(fields.get(&field.field_name)?, part))
+    .find_map(|field| text(&field.field_name))
 }
 
-/// The text `part` takes from a stored text's HTML, cut to
-/// `SUMMARY_LENGTH`; `None` for an empty one and for a value of another
-/// kind.
-pub fn field_text(value: &Value, part: fn(&str) -> String) -> Option<String> {
+/// The text `part` takes from the HTML of a stored text's first `most` bytes,
+/// cut to `SUMMARY_LENGTH`; `None` for an empty one and for a value of
+/// another kind.
+pub fn field_text(value: &Value, most: usize, part: fn(&str) -> String) -> Option<String> {
     let value = *crate::content::field_value::form_values(Some(value)).first()?;
     let (text, format) = super::plan::stored_text(value)?;
+    let text = &text[..text.floor_char_boundary(most)];
     let text = part(&FilterPipeline::for_format(format).process(text));
     (!text.is_empty()).then(|| {
         super::format::trim_text(&text, SUMMARY_LENGTH, super::format::Unit::Characters, "…").0
@@ -59,7 +59,9 @@ impl Brief {
     /// The brief of `item`, which has `comments` comments.
     pub fn of(item: &ItemData, comments: Option<i64>) -> Self {
         Self {
-            summary: summary(&item.definitions, &item.fields, plain_text),
+            summary: summary(&item.definitions, |name| {
+                field_text(item.fields.get(name)?, usize::MAX, plain_text)
+            }),
             author: item.meta.author.as_ref().map(|a| a.name.clone()),
             comments,
         }

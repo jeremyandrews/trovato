@@ -30,12 +30,13 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use serde::Deserialize;
 use tower::ServiceExt;
 use tower_sessions::Session;
 
 use uuid::Uuid;
 
-use crate::menu::navigation::MenuTreeLink;
+use crate::menu::docs::CardLink;
 use crate::middleware::language::{ResolvedLanguage, text_direction_for_language};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{SiteConfig, UrlAlias};
@@ -106,7 +107,7 @@ pub(crate) async fn render_front_page(
     }
     if state.theme().current_signature() == Some(Signature::Project)
         && let Some(docs) = context.get("menus_by_name").and_then(|m| m.get("docs"))
-        && let Ok(links) = serde_json::from_value::<Vec<MenuTreeLink>>(docs.clone())
+        && let Ok(links) = Vec::<CardLink<'_>>::deserialize(docs)
     {
         let cards = crate::menu::docs::cards(state, &viewer, &active_language, &links).await;
         context.insert("docs_cards", &cards);

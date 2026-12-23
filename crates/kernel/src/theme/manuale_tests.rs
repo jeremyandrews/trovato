@@ -137,12 +137,14 @@ fn the_landing_leaves_out_each_empty_block() {
 /// A docs page of `theme` as the tiles fill its regions.
 fn docs_page(theme: &str, settings: Value) -> String {
     let tile = |display: &str, context: Value| {
-        draw(
+        let body = draw(
             theme,
             settings.clone(),
             &format!("elements/tile--{display}.html"),
             context,
-        )
+        );
+        // The box the kernel puts around every tile.
+        format!("<div class=\"tile tile--{display} tile--docs\" id=\"tile-docs\">{body}</div>")
     };
     let page = json!({ "title": "Installing", "href": "/docs/installing", "current": true, "open": true, "children": [] });
     let regions = json!({
@@ -203,21 +205,37 @@ fn a_docs_page_holds_the_tree_the_contents_and_the_pager_once_each() {
     }
 }
 
-/// Only the docs tree comes before the body: other sidebar tiles follow it,
-/// as in every theme.
+/// Only a sidebar that holds the docs tree tile comes before the body,
+/// whatever markup a theme's own template gives the tree or another tile has.
 #[test]
-fn a_sidebar_without_the_tree_follows_the_content() {
-    let html = draw(
-        "manuale",
-        json!({}),
-        "page.html",
-        json!({
-            "content": "<article>The page</article>",
-            "regions": { "sidebar": "<p>A tile</p>" },
-        }),
-    );
-    assert_eq!(html.matches("<p>A tile</p>").count(), 1);
-    assert!(html.find("<article>") < html.find("<p>A tile</p>"));
+fn only_the_docs_tree_tile_puts_the_sidebar_before_the_content() {
+    for (tile, before) in [
+        (
+            r#"<div class="tile tile--docs_tree tile--a" id="tile-a"><nav class="docs-tree mine">"#,
+            true,
+        ),
+        (
+            r#"<div class="tile tile--custom_html tile--docs_tree" id="tile-docs_tree"><nav class="docs-tree">"#,
+            false,
+        ),
+    ] {
+        let sidebar = format!("{tile}A tile</nav></div>");
+        let html = draw(
+            "manuale",
+            json!({}),
+            "page.html",
+            json!({
+                "content": "<article>The page</article>",
+                "regions": { "sidebar": sidebar },
+            }),
+        );
+        assert_eq!(html.matches("A tile").count(), 1);
+        assert_eq!(
+            html.find("A tile") < html.find("<article>"),
+            before,
+            "{tile}"
+        );
+    }
 }
 
 #[test]

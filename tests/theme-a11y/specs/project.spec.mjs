@@ -1,8 +1,8 @@
 // A project's front page and docs pages, for a theme whose front page
 // signature is the project's (docs/design/themes.md, "Manuale"), in English
-// and Italian: every check at each sidebar value; the tree, the text and the
-// contents in columns where they fit and folded where they do not, working
-// with scripts off; and no anchor under the header that stays in view.
+// and Italian: every check at each value of each structural option, scripts on
+// and off; the tree, the text and the contents in columns where they fit and
+// folded where they do not; and no anchor under the header that stays in view.
 import { expect } from '@playwright/test';
 import { axeViolations, focusVisible, keepsTextSpacing, reflows } from './checks.mjs';
 import { open, palettes, signature, structural, test, url, useSettings, viewed } from './demo.mjs';
@@ -11,35 +11,49 @@ const docs = (language) => [url('progetto', `${language}/docs/reference`), 'h1.i
 const box = (page, selector) => page.locator(selector).first().boundingBox();
 
 if (signature === 'project') {
+  const options = Object.entries(structural).flatMap(([key, values]) => values.map((value) => [key, value]));
+  for (const [key, value] of options) {
+    for (const scripts of [true, false]) {
+      const option = `${key} ${value}, scripts ${scripts ? 'on' : 'off'}`;
+      test.describe(`project, ${option}`, () => {
+        test.use({ javaScriptEnabled: scripts });
+        test.beforeAll(async () => {
+          await useSettings({ palette: palettes[0], [key]: value });
+        });
+
+        for (const [language, prefix] of [['en', ''], ['it', '/it']]) {
+          for (const [name, address, shows] of [
+            ['front', url('progetto', prefix || '/'), '.project__docs'],
+            ['docs', ...docs(prefix)],
+          ]) {
+            for (const scheme of ['light', 'dark']) {
+              for (const width of [320, 390, 1440]) {
+                test(`${name}, ${language}, ${scheme}, ${width}`, async ({ page }) => {
+                  const view = { check: 'project', option: `${option}, ${language}`, scheme, width, page: name };
+                  viewed(view);
+                  await page.emulateMedia({ colorScheme: scheme });
+                  await page.setViewportSize({ width, height: width === 320 ? 256 : 900 });
+                  await open(page, address, shows);
+                  await expect(page.locator('html')).toHaveAttribute('lang', language);
+                  // axe injects a script, which a page with scripts off refuses.
+                  if (scripts) expect(await axeViolations(page, view)).toEqual([]);
+                  await focusVisible(page);
+                  await reflows(page);
+                  if (width === 320) await keepsTextSpacing(page);
+                });
+              }
+            }
+          }
+        }
+      });
+    }
+  }
+
   for (const sidebar of structural.sidebar) {
     test.describe(`project, sidebar ${sidebar}`, () => {
       test.beforeAll(async () => {
         await useSettings({ palette: palettes[0], sidebar });
       });
-
-      for (const [language, prefix] of [['en', ''], ['it', '/it']]) {
-        for (const [name, address, shows] of [
-          ['front', url('progetto', prefix || '/'), '.project__docs'],
-          ['docs', ...docs(prefix)],
-        ]) {
-          for (const scheme of ['light', 'dark']) {
-            for (const width of [320, 390, 1440]) {
-              test(`${name}, ${language}, ${scheme}, ${width}`, async ({ page }) => {
-                const view = { check: 'project', option: `sidebar ${sidebar}, ${language}`, scheme, width, page: name };
-                viewed(view);
-                await page.emulateMedia({ colorScheme: scheme });
-                await page.setViewportSize({ width, height: width === 320 ? 256 : 900 });
-                await open(page, address, shows);
-                await expect(page.locator('html')).toHaveAttribute('lang', language);
-                expect(await axeViolations(page, view)).toEqual([]);
-                await focusVisible(page);
-                await reflows(page);
-                if (width === 320) await keepsTextSpacing(page);
-              });
-            }
-          }
-        }
-      }
 
       test('the docs columns, 1440', async ({ page }) => {
         await page.setViewportSize({ width: 1440, height: 900 });
