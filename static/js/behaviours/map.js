@@ -2,7 +2,8 @@
 // `[data-behaviour="map"]`, becomes a movable, zoomable map with a marker
 // for each, drawn with Leaflet (static/vendor/leaflet/, loaded by this
 // module, only on a page with a map and only when a map comes near the
-// window).
+// window). Leaflet's address is the one the kernel writes, with its
+// version, beside the tile server.
 //
 // The markup is the contract the `map` look writes and a plugin's page may
 // write too: a region named for screen readers (`aria-label`) holding a list
@@ -31,7 +32,6 @@
 // - When tiles fail to load the map says so once; markers and links work.
 
 const MAP = '[data-behaviour="map"]';
-const LEAFLET = "/static/vendor/leaflet/leaflet.js";
 const MENU = 'details[data-behaviour="open_in_maps"]';
 
 const tr = (source) => (typeof window.trovatoText === "function" ? window.trovatoText(source) : source);
@@ -39,12 +39,16 @@ const tr = (source) => (typeof window.trovatoText === "function" ? window.trovat
 /** A word from the map's own attributes, else the translated table. */
 const word = (element, key, source) => element.dataset[key] || tr(source);
 
-/** The tile server the kernel wrote for this page, or null (maps off). */
+/**
+ * The tile server the kernel wrote for this page, with the address of
+ * Leaflet it serves, or null (maps off).
+ */
 function tileServer() {
   const all = document.querySelectorAll("template[data-trovato-map-tiles]");
   const found = all[all.length - 1];
-  if (!found || !found.dataset.url) return null;
+  if (!found || !found.dataset.url || !found.dataset.leaflet) return null;
   return {
+    leaflet: found.dataset.leaflet,
     url: found.dataset.url,
     attribution: found.dataset.attribution || "",
     link: found.dataset.attributionUrl || "",
@@ -53,12 +57,12 @@ function tileServer() {
 
 let loading = null;
 
-/** Leaflet, loaded once from the site. */
-function leaflet() {
+/** Leaflet, loaded once from the site, at the address the kernel wrote. */
+function leaflet(address) {
   if (window.L) return Promise.resolve(window.L);
   loading ??= new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = LEAFLET;
+    script.src = address;
     script.onload = () => (window.L ? resolve(window.L) : reject(new Error("Leaflet did not load")));
     script.onerror = () => reject(new Error("Leaflet did not load"));
     document.head.append(script);
@@ -138,7 +142,7 @@ async function draw(root) {
   if (!server || found.length === 0) return;
   let L;
   try {
-    L = await leaflet();
+    L = await leaflet(server.leaflet);
   } catch {
     return; // The list stays: names and links.
   }
