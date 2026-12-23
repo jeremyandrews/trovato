@@ -930,3 +930,220 @@ th {
 button.form-submit {
     color: var(--on-primary);
 }
+
+/* ═══ Page builder components: the palette's colours, light and dark, and
+   the front page's own hand: a headline behind the spine, everything on the
+   page's one start edge. page-builder.css is linked after this sheet, so a
+   rule that replaces one of its own names two classes. ═══ */
+:root {
+    --pb-accent: var(--accent);
+    --pb-accent-dark: var(--accent);
+    --pb-on-accent: var(--on-primary);
+    --pb-line: var(--border);
+    --pb-muted: var(--text-muted);
+    --pb-card: var(--surface);
+    --pb-tint: var(--surface);
+    --pb-tint-text: var(--text);
+    --pb-note: var(--surface);
+    --pb-warn: var(--warn);
+    --pb-ok: var(--ok);
+    /* A deep band of the accent's own hue, the same in both modes. */
+    --pb-deep: color-mix(in oklab, var(--accent) 34%, black);
+    --pb-on-deep: white;
+    --pb-hero: var(--pb-deep);
+}
+
+.pb-hero.pb-hero--minimal {
+    padding-block: 0.25rem;
+    padding-inline: clamp(1rem, 0.5rem + 2vw, 2rem) 0;
+    text-align: start;
+    border-inline-start: 0.5rem solid var(--accent);
+}
+
+.pb-hero--minimal .pb-hero__content {
+    max-inline-size: none;
+}
+
+.pb-hero--minimal .pb-hero__title {
+    margin: 0;
+    font-size: clamp(2.5rem, 1.75rem + 4vw, 4.75rem);
+    font-weight: 800;
+    line-height: 1.05;
+    letter-spacing: -0.035em;
+}
+
+.pb-hero--minimal .pb-hero__subtitle {
+    max-inline-size: 40rem;
+    margin-block: 0.75rem 0;
+    font-size: clamp(1.125rem, 1rem + 0.6vw, 1.5rem);
+    line-height: 1.4;
+    color: var(--text-muted);
+    opacity: 1;
+}
+
+.pb-hero .pb-hero__cta,
+.pb-cta .pb-cta__button {
+    max-inline-size: 100%;
+    padding: 0.625rem 1.25rem;
+    font-weight: 700;
+    line-height: 1.4;
+    border-radius: var(--radius);
+}
+
+.pb-hero--minimal .pb-hero__cta {
+    margin-block-start: 1.5rem;
+}
+
+:is(.pb-hero__cta, .pb-cta__button):hover {
+    text-decoration-line: underline;
+}
+
+/* A section's children share its edges, so they add none of their own. */
+.pb-section.pb-section--pad-default {
+    padding: calc(2 * var(--ma-gap)) 0;
+}
+
+.pb-section.pb-section--pad-large {
+    padding: calc(3 * var(--ma-gap)) 0;
+}
+
+.pb-section.pb-section--width-wide > * {
+    max-inline-size: none;
+}
+
+.pb-section > :is(.pb-text-block, .pb-cards) {
+    margin-block: 0;
+    padding-inline: 0;
+}
+
+.pb-section > * + :is(.pb-text-block, .pb-cards) {
+    margin-block-start: var(--ma-gap);
+}
+
+.pb-section > .pb-text-block > :first-child {
+    margin-block-start: 0;
+}
+
+.pb-section > .pb-text-block > :last-child {
+    margin-block-end: 0;
+}
+
+.pb-section > .pb-text-block > h2 {
+    font-size: clamp(1.625rem, 1.25rem + 1.25vw, 2.25rem);
+}
+
+.pb-card .pb-card__title {
+    font-size: 1.1875rem;
+    font-weight: 700;
+}
+
+.pb-card .pb-card__link {
+    font-weight: 700;
+    text-decoration-line: underline;
+}
+
+/* Feature cards: the picture is the card, its words under it. */
+.pb-cards--feature.pb-cards {
+    gap: calc(2 * var(--ma-gap)) 2rem;
+}
+
+.pb-cards--feature .pb-card.pb-card {
+    background: none;
+    border-radius: 0;
+    box-shadow: none;
+    overflow: visible;
+}
+
+.pb-cards--feature .pb-card__image {
+    display: block;
+    block-size: auto;
+    aspect-ratio: 16 / 10;
+    border: var(--ma-hairline);
+    border-radius: var(--radius-lg);
+}
+
+.pb-cards--feature .pb-card__body {
+    padding: 1rem 0 0;
+}
+
+.pb-cards--feature .pb-card__title {
+    font-size: 1.5rem;
+}
+
+.pb-cards--feature .pb-card__text {
+    max-inline-size: 36rem;
+    margin-block-end: 0.5rem;
+}
+
+/* Two columns with one card left over: it takes the row, its words beside
+   its picture. */
+@media (min-width: 48rem) {
+    .pb-cards--feature.pb-cards--cols-2 > .pb-card:last-child:nth-child(odd) {
+        display: grid;
+        grid-column: 1 / -1;
+        grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+        gap: 2rem;
+        align-items: center;
+    }
+}
+
+/* Compact cards: a label on a rule, as the documentation's headings are. */
+.pb-cards--compact .pb-card.pb-card {
+    background: none;
+    border: 0;
+    border-block-start: 0.125rem solid var(--text);
+    border-radius: 0;
+}
+
+.pb-cards--compact .pb-card.pb-card:hover {
+    box-shadow: none;
+}
+
+.pb-cards--compact .pb-card__body {
+    padding: 0.75rem 0 0;
+}
+
+.pb-cards--compact .pb-card__title {
+    font-size: 1.5rem;
+}
+
+.pb-cards--compact .pb-card__text {
+    margin: 0;
+}
+
+/* The full width call to action: a deep band, its button at the end. */
+.pb-cta.pb-cta--fullWidth {
+    display: grid;
+    gap: 0.25rem 2rem;
+    align-items: center;
+    padding: clamp(1.5rem, 1rem + 2.5vw, 3rem);
+    text-align: start;
+    border-radius: var(--radius-lg);
+}
+
+.pb-cta--fullWidth .pb-cta__heading {
+    margin: 0;
+    font-size: clamp(1.625rem, 1.25rem + 1.25vw, 2.25rem);
+}
+
+.pb-cta--fullWidth .pb-cta__body {
+    max-inline-size: 36rem;
+    margin: 0;
+    opacity: 1;
+}
+
+.pb-cta--fullWidth .pb-cta__button {
+    justify-self: start;
+    margin-block-start: 1rem;
+}
+
+@media (min-width: 48rem) {
+    .pb-cta.pb-cta--fullWidth {
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .pb-cta--fullWidth .pb-cta__button {
+        grid-area: 1 / 2 / span 2;
+        margin-block-start: 0;
+    }
+}

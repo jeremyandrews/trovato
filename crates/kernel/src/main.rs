@@ -729,6 +729,10 @@ enum ConfigAction {
         /// row lands on it, and a file only the network holds is skipped.
         #[arg(long)]
         site: Option<String>,
+        /// Leave out every entity already stored as its file says, counted
+        /// as `unchanged` (always so with --site).
+        #[arg(long)]
+        skip_unchanged: bool,
     },
 }
 
@@ -2670,10 +2674,19 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
                 print_config_summary("Exported", &dir, &result);
                 Ok(None)
             }
-            ConfigAction::Import { dir, dry_run, .. } => {
+            ConfigAction::Import {
+                dir,
+                dry_run,
+                skip_unchanged,
+                ..
+            } => {
                 let dir = std::path::PathBuf::from(dir);
-                let result =
-                    config_storage::yaml::import_config(&storage, &pool, &dir, dry_run).await?;
+                let result = if skip_unchanged {
+                    config_storage::yaml::import_changed_config(&storage, &pool, &dir, dry_run)
+                        .await?
+                } else {
+                    config_storage::yaml::import_config(&storage, &pool, &dir, dry_run).await?
+                };
                 let verb = if dry_run { "Would import" } else { "Imported" };
                 print_config_summary(verb, &dir, &result);
                 Ok((!dry_run).then_some(result))
@@ -4768,7 +4781,7 @@ fn print_config_summary(
     for (entity_type, count) in counts {
         println!("  {entity_type}: {count}");
     }
-    // Only an import into one site counts these, so a plain run prints as
+    // Only `--site` and `--skip-unchanged` count these, so a plain run prints as
     // it always has.
     for (label, count) in [("unchanged", result.unchanged), ("skipped", result.skipped)] {
         if count > 0 {
