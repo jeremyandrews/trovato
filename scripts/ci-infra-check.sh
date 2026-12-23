@@ -69,6 +69,9 @@ fi
 SKIP_KINDS=ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams
 "$KUBECONFORM" -strict -summary -skip "$SKIP_KINDS" "${committed[@]}"
 
+step "the download retry (scripts/ci-retry.sh) against fake commands"
+if [ -z "${CI_RETRY_TEST_NESTED:-}" ]; then bash "$ROOT/scripts/ci-retry-test.sh"; fi
+
 step "tofu fmt -check"
 "$TOFU" -chdir="$AWS" fmt -check -recursive -diff
 
