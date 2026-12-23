@@ -40,6 +40,8 @@ source "$ROOT/scripts/ci-retry.sh"
 # One provider cache for every tofu init here and in the scripts below: with
 # the committed lock file, a provider already in it is linked from it, not
 # fetched again. Removed with $WORK; a cache of your own is used as it is.
+# Those links are why each directory below keeps its .terraform in $WORK
+# too (TF_DATA_DIR): left in the checkout, it would point at nothing.
 export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$WORK/plugin-cache}"
 mkdir -p "$TF_PLUGIN_CACHE_DIR"
 
@@ -78,7 +80,11 @@ fi
 # are skipped by kind, by name, so a core kind with a mistyped apiVersion
 # still fails instead of being skipped.
 SKIP_KINDS=ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams
-"$KUBECONFORM" -strict -summary -skip "$SKIP_KINDS" "${committed[@]}"
+# kubeconform fetches each schema with its own retry (three attempts in all);
+# the cache keeps a schema fetched here from being fetched again below.
+SCHEMA_CACHE="$WORK/kubeconform-cache"
+mkdir -p "$SCHEMA_CACHE"
+"$KUBECONFORM" -strict -summary -cache "$SCHEMA_CACHE" -skip "$SKIP_KINDS" "${committed[@]}"
 
 step "the download retry (scripts/ci-retry.sh) against fake commands"
 if [ -z "${CI_RETRY_TEST_NESTED:-}" ]; then bash "$ROOT/scripts/ci-retry-test.sh"; fi
@@ -88,9 +94,11 @@ step "tofu fmt -check"
 
 for dir in bootstrap envs/management envs/log-archive envs/eu-south-1-prod envs/scratch; do
     step "tofu validate $dir"
+    export TF_DATA_DIR="$WORK/tofu-data/$dir"
     retry "tofu init $dir" "$TOFU" -chdir="$AWS/$dir" init -backend=false -input=false -lockfile=readonly >/dev/null
     "$TOFU" -chdir="$AWS/$dir" validate
 done
+unset TF_DATA_DIR
 
 step "tflint"
 # The image is pulled, and the ruleset downloaded, with the retry; the checks
@@ -138,7 +146,7 @@ done
 if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml; then
     echo "a placeholder was left unfilled"; exit 1
 fi
-"$KUBECONFORM" -strict -summary -skip "$SKIP_KINDS" \
+"$KUBECONFORM" -strict -summary -cache "$SCHEMA_CACHE" -skip "$SKIP_KINDS" \
     "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
 
 step "render-site.sh: a plain site byte for byte, a hosted site, wildcard and multi zone hosts"

@@ -82,13 +82,16 @@ same "under set -e: a persistent failure stops the caller with its exit code" 7 
 if grep -q "went on" "$WORK/sete.out"; then fail "under set -e: the caller went on after the failure"; fi
 
 # 2. scripts/ci-infra-check.sh with a fake tofu. Every call is logged as
-# "<subcommand> <directory> <plugin cache dir>"; the first init fails, and
+# "<subcommand> <directory> <plugin cache dir> <data dir>", the cache dir as
+# missing:<path> when no such directory exists; the first init fails, and
 # validate fails in the directory named by FAKE_VALIDATE_FAILS.
 cat >"$WORK/tofu" <<'SH'
 #!/usr/bin/env bash
 dir=.
 case "$1" in (-chdir=*) dir="${1#-chdir=}"; shift ;; esac
-echo "$1 ${dir##*/deploy/aws/} ${TF_PLUGIN_CACHE_DIR:-none}" >>"$FAKE_LOG"
+cache="${TF_PLUGIN_CACHE_DIR:-none}"
+[ "$cache" = none ] || [ -d "$cache" ] || cache="missing:$cache"
+echo "$1 ${dir##*/deploy/aws/} $cache ${TF_DATA_DIR:-none}" >>"$FAKE_LOG"
 case "$1" in
     (init)
         if [ ! -e "$FAKE_LOG.init-failed" ]; then
@@ -128,12 +131,24 @@ else
     fail "init fails once: the failed attempt is named, with tofu's error: $(cat "$WORK/last.out")"
 fi
 caches=$(grep '^init ' "$WORK/last.log" | cut -d' ' -f3 | sort -u)
-if [ "$(printf '%s\n' "$caches" | wc -l | tr -d ' ')" = 1 ] && [ "$caches" != none ]; then
+if [ "$(printf '%s\n' "$caches" | wc -l | tr -d ' ')" = 1 ] && [ "$caches" != none ] && [ "${caches#missing:}" = "$caches" ]; then
     pass "every init shares one provider cache"
     if [ -e "$caches" ]; then fail "the provider cache $caches is left behind"; else pass "the script removes the provider cache"; fi
 else
     fail "every init shares one provider cache: got [$caches]"
 fi
+# The providers each init links from that cache go to a .terraform of its
+# own in the script's temporary directory, which validate reads and the
+# script removes: one in the checkout would be left pointing at nothing.
+data_ok=1
+for dir in bootstrap envs/management envs/log-archive envs/eu-south-1-prod envs/scratch; do
+    data=$(grep -E "^(init|validate) $dir " "$WORK/last.log" | cut -d' ' -f4 | sort -u)
+    case "$data" in
+        (none|"$ROOT"/*|*$'\n'*) data_ok=0; fail "$dir: init and validate use one .terraform outside the checkout: got [$data]" ;;
+        (*) if [ -e "$data" ]; then data_ok=0; fail "$dir: its .terraform $data is left behind"; fi ;;
+    esac
+done
+[ "$data_ok" = 0 ] || pass "each directory's .terraform is outside the checkout, and removed"
 
 status=$(infra first bootstrap)
 same "validate fails: the script fails" 1 "$status"
