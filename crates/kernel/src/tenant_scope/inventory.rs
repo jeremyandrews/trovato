@@ -1696,8 +1696,9 @@ mod tests {
         // an operator table beside `item_type`; `item_aggregate` and
         // `item_tag_index` (BG11 part 7) are site tables; the inbound tables
         // (B484a) are two both and one operator; `gather_export_job` (BG11
-        // part 15) is a both table, and so is `site_static_file` (BG85h).
-        assert_eq!(count(TableKind::Site), 87);
+        // part 15) is a both table, and so is `site_static_file` (BG85h); the
+        // three OAuth tables beside `oauth_client` (B419g) are site tables.
+        assert_eq!(count(TableKind::Site), 90);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 18);
         assert_eq!(count(TableKind::Fixture), 10);

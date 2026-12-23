@@ -180,8 +180,20 @@ fn uncached(status: StatusCode, body: impl Serialize) -> Response {
         .into_response()
 }
 
-fn error_body(code: &str, description: &str) -> serde_json::Value {
-    json!({ "error": code, "error_description": description })
+/// The one JSON error body of the kernel's that is not an `AppError`: RFC 6749
+/// section 5.2 and RFC 7591 section 3.2.2 fix its fields, and clients act on
+/// `error`.
+#[derive(Serialize)]
+struct ProtocolError<'a> {
+    error: &'a str,
+    error_description: &'a str,
+}
+
+fn error_body<'a>(error: &'a str, error_description: &'a str) -> ProtocolError<'a> {
+    ProtocolError {
+        error,
+        error_description,
+    }
 }
 
 fn refused(error: &OAuthError) -> Response {
