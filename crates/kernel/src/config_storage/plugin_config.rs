@@ -225,6 +225,7 @@ impl PluginConfigSet {
             .map(|(name, entry)| (name.clone(), entry.clone()))
             .collect();
         let mut lock = crate::migrate::MigrationLock::acquire(pool).await?;
+        lock.set_policy(crate::migrate::Policy::default()).await?;
         crate::migrate::run_plugins(&mut lock, &to_migrate)
             .await
             .context("failed to run the migrations of the enabled plugins")?;

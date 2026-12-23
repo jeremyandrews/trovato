@@ -20,8 +20,9 @@ metadata:
     app.kubernetes.io/name: trovato
     app.kubernetes.io/component: migrate
 spec:
-  # A migration that could not get a table lock within --lock-timeout rolls
-  # back and exits nonzero; the Job tries again.
+  # `trovato migrate` waits at most one second for a table lock and tries a
+  # statement again, 20 times, before it rolls back and exits nonzero; then
+  # the Job tries again.
   backoffLimit: 3
   activeDeadlineSeconds: 900
   ttlSecondsAfterFinished: 86400
@@ -35,7 +36,7 @@ spec:
       containers:
         - name: migrate
           image: ghcr.io/jeremyandrews/trovato:0.107.0
-          command: ["./trovato", "migrate", "--lock-timeout", "10"]
+          command: ["./trovato", "migrate"]
           # DATABASE_URL (and DISABLED_PLUGINS, if used) must match the
           # Deployment's, so the Job migrates the plugins the servers will run.
           envFrom:

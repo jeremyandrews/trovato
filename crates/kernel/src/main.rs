@@ -256,9 +256,16 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
         /// Seconds a migration statement may wait for a table lock before it
-        /// fails (and the migration rolls back); 0 waits forever.
-        #[arg(long, default_value_t = 10)]
+        /// fails and is tried again; 0 waits forever.
+        #[arg(long, default_value_t = 1)]
         lock_timeout: u64,
+        /// Tries a migration gets when it keeps hitting the lock timeout.
+        #[arg(long, default_value_t = 20)]
+        lock_attempts: u32,
+        /// Milliseconds the wait between tries starts from; it doubles each
+        /// try, up to 5 seconds, and is drawn at random below that.
+        #[arg(long, default_value_t = 100)]
+        retry_backoff_ms: u64,
     },
     /// Write a deterministic generated site of the given size into
     /// DATABASE_URL, for performance tests and benchmarks (BG14), or with
@@ -1319,7 +1326,16 @@ async fn main() -> Result<()> {
             status,
             dry_run,
             lock_timeout,
-        }) => run_migrate_command(status, dry_run, lock_timeout).await,
+            lock_attempts,
+            retry_backoff_ms,
+        }) => {
+            let policy = migrate::Policy {
+                lock_timeout: std::time::Duration::from_secs(lock_timeout),
+                attempts: lock_attempts.max(1),
+                backoff: std::time::Duration::from_millis(retry_backoff_ms),
+            };
+            run_migrate_command(status, dry_run, policy).await
+        }
         Some(Commands::Generate {
             demo: Some(demo),
             admin_password,
@@ -1503,7 +1519,7 @@ async fn run_theme_command(action: ThemeAction) -> Result<()> {
 
 /// `trovato migrate`: the migration step of an upgrade, run before new
 /// servers start (`docs/design/upgrades-and-probes.md` §1).
-async fn run_migrate_command(status: bool, dry_run: bool, lock_timeout: u64) -> Result<()> {
+async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Policy) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
 
     if status || dry_run {
@@ -1524,8 +1540,7 @@ async fn run_migrate_command(status: bool, dry_run: bool, lock_timeout: u64) -> 
     }
 
     let mut lock = migrate::MigrationLock::connect(&config.database_url).await?;
-    lock.set_lock_timeout(std::time::Duration::from_secs(lock_timeout))
-        .await?;
+    lock.set_policy(policy).await?;
     let applied = migrate::run(
         &mut lock,
         db::migrator(),
