@@ -17,7 +17,14 @@ names for Chat, and sends no temperature, which current Anthropic models refuse
 with a 400. With no AI provider configured, a comment's classification job
 finishes on its first attempt and leaves the comment in the status the site
 gives new comments, so a site with the plugin on and no provider gets no dead
-letter queue full of comments; every other failure is still retried.
+letter queue full of comments; every other failure is still retried. A
+verdict now moves only the comment it was reached about: a comment edited
+after it was queued, or one a moderator approved while it waited, keeps the
+status a person gave it.
+
+The `ai-request` host function now answers `ERR_AI_REQUEST_FAILED`, which a
+plugin retries, when the kernel cannot read the AI settings, rather than
+`ERR_AI_NO_PROVIDER`, which a plugin may take as a reason to skip its work.
 
 Every user facing plugin has a page under `docs/plugins/`, with an index at
 `docs/plugins/README.md` saying what each does, whether a new site has it on,

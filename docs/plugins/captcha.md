@@ -27,8 +27,8 @@ that refuses a form when no token arrives, are planned.
 
 ## Configuring it
 
-**Plugins, CAPTCHA, Settings** (`/admin/plugins/trovato_captcha/settings`) has
-one setting:
+An administrator opens **Plugins, CAPTCHA, Settings**
+(`/admin/plugins/trovato_captcha/settings`), which has one setting:
 
 - **Turnstile secret key**: the secret from the Cloudflare Turnstile dashboard.
   It is stored as a secret: the screen never shows it back, and config export
@@ -39,8 +39,10 @@ so no `PLUGIN_HTTP_PRIVATE_ALLOW` entry is needed.
 
 ## Permissions
 
-- `administer captcha`: configure CAPTCHA settings. (The permission's
-  description also says it bypasses the CAPTCHA; nothing checks that yet.)
+- `administer captcha`: declared, and checked by nothing yet. Its description
+  says it configures CAPTCHA settings and bypasses the CAPTCHA, but the
+  settings screen is open to administrators only, and the token check runs
+  for everyone, holders of this permission included.
 
 ## With nothing configured
 

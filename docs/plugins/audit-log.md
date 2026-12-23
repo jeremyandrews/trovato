@@ -36,9 +36,9 @@ An account's rows are included in its data export.
 It works at once with nothing to set: every change listed above is recorded
 from the moment the plugin is on, and nothing is visible to anyone without
 `view audit log`. A change made while it is off is not recorded, and is not
-filled in later. A write that a plugin makes with its own SQL is never
-recorded. If writing a row fails, the error is logged and the change itself
-still goes ahead.
+filled in later. A change a plugin writes to a table directly, rather than
+through the kernel's own services, is never recorded. If writing a
+row fails, the error is logged and the change itself still goes ahead.
 
 ## More
 

@@ -19,8 +19,10 @@ part of the kernel and works whether this plugin is on or off.
 - The first cron run after the plugin is on builds the whole index, so a new
   site has search with no manual step.
 - After that, each cron run applies the changes made since the last one: an
-  item saved, published, unpublished or deleted is updated within one cron
-  interval.
+  item saved, published, unpublished or deleted is usually updated at the
+  next cron run. One run applies at most 10,000 changes; the rest wait for
+  the runs after it, unless so many are waiting that a full rebuild is
+  cheaper, in which case that run rebuilds the whole index instead.
 - The index holds only what an anonymous visitor may see, because anyone can
   download it.
 
