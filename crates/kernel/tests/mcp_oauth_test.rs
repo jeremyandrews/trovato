@@ -1375,7 +1375,11 @@ fn an_administrator_sees_a_self_registered_client_and_revokes_it() {
 
         let mut browser = Browser::new();
         let list = browser
-            .sign_in_at(site, &site.url("/admin/config/oauth"), &admin)
+            .sign_in_at(
+                site,
+                &site.url(&format!("/admin/config/oauth?q={}", client.id)),
+                &admin,
+            )
             .await;
         assert_eq!(list.status, StatusCode::OK, "{}", list.html);
         let row: Uuid =
@@ -1922,7 +1926,8 @@ fn an_administrator_can_find_every_client_that_introduced_itself() {
         .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
         .bind(&name)
         .bind(json!([HOSTED]))
-        .bind(chrono::Utc::now().timestamp())
+        // Ten days ago, so that none of them comes before another test's client.
+        .bind(chrono::Utc::now().timestamp() - 10 * 86_400)
         .execute(&site.app.db)
         .await
         .unwrap();
