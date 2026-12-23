@@ -27,7 +27,6 @@ use trovato_test_utils::ScratchDb;
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network-front.test";
-const PLUGINS: [&str; 3] = ["trovato_page_builder", "trovato_blog", "trovato_media"];
 
 /// `trovato <args>` on the scratch install, which must succeed: its stdout.
 async fn trovato(url: &str, uploads: &Path, args: &[&str]) -> String {
@@ -88,6 +87,35 @@ async fn load(url: &str, uploads: &Path) -> (String, String) {
         )
         .await,
     )
+}
+
+/// What the network's directory holds, read from its files so that a site
+/// added to or taken off the page changes no test: the number of static files,
+/// and the pictures and addresses on the page's cards.
+fn shipped() -> (usize, Vec<String>, Vec<String>) {
+    fn files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .expect("read the static files")
+            .map(|entry| entry.expect("a static file").path())
+            .map(|path| if path.is_dir() { files(&path) } else { 1 })
+            .sum()
+    }
+    let dir = common::project_root().join("deploy/network-site");
+    let page =
+        std::fs::read_to_string(dir.join("config/item.0193a5a0-0b44-7000-8000-000000000003.yml"))
+            .expect("read the page's file");
+    let values = |key: &str| -> Vec<String> {
+        page.lines()
+            .filter_map(|line| line.trim().strip_prefix(key))
+            .map(|value| value.trim().to_string())
+            .collect()
+    };
+    let (pictures, addresses) = (values("image_url:"), values("link_url:"));
+    assert!(
+        !pictures.is_empty() && pictures.len() == addresses.len(),
+        "each site has a picture and an address: {pictures:?} {addresses:?}"
+    );
+    (files(&dir.join("static")), pictures, addresses)
 }
 
 /// An anonymous `GET` of `path` on `host`: the status and the body.
@@ -202,13 +230,10 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
         ScratchDb::drop_stale("networkfront").await;
         let db = ScratchDb::create("networkfront").await;
         trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
-        for plugin in PLUGINS {
-            trovato_kernel::plugin::status::install_plugin(db.pool(), plugin, "1.0.0")
-                .await
-                .unwrap();
-        }
         let uploads = tempfile::tempdir().unwrap();
         let (url, dir) = (db.url(), uploads.path().to_path_buf());
+        // Starting the server is what installs and enables the plugins that are
+        // on by default, the page builder among them, as on a real install.
         let app = TestApp::with_config(|c| {
             c.database_url = url.clone();
             c.uploads_dir = dir;
@@ -229,9 +254,13 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
             "a plugin's own link in its menu: {plain_before}"
         );
 
+        let (shipped, cards, addresses) = shipped();
         let (config, files) = load(&url, uploads.path()).await;
         assert!(!config.contains("warning"), "{config}");
-        assert!(files.contains("2 stored, 0 unchanged"), "{files}");
+        assert!(
+            files.contains(&format!("{shipped} stored, 0 unchanged")),
+            "{files}"
+        );
 
         // The page, at `/` on the network's host.
         let (status, page) = get(&app, NETWORK_HOST, "/").await;
@@ -247,10 +276,7 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
             page.matches("href=\"mailto:hosting@trovato.site\"").count(),
             3
         );
-        for address in [
-            "https://agriturismopuro.trovato.site",
-            "https://trovato-rs.trovato.site",
-        ] {
+        for address in addresses {
             assert!(page.contains(&format!("href=\"{address}\"")), "{address}");
         }
         assert!(!page.contains("page-layout__sidebar"), "no sidebar");
@@ -282,15 +308,15 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
         );
         // Each picture on the page is served, on the network's address only.
         let pictures: Vec<&str> = page
-            .split("src=\"/static/sites/")
+            .split("src=\"")
             .skip(1)
             .map(|rest| rest.split('"').next().unwrap())
+            .filter(|path| path.starts_with("/static/sites/"))
             .collect();
-        assert_eq!(pictures.len(), 2, "{pictures:?}");
-        for picture in pictures {
-            let path = format!("/static/sites/{picture}");
-            assert_eq!(get(&app, NETWORK_HOST, &path).await.0, StatusCode::OK);
-            assert_eq!(get(&app, &host, &path).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(pictures, cards);
+        for path in pictures {
+            assert_eq!(get(&app, NETWORK_HOST, path).await.0, StatusCode::OK);
+            assert_eq!(get(&app, &host, path).await.0, StatusCode::NOT_FOUND);
         }
         assert_eq!(get(&app, NETWORK_HOST, "/hosting").await.0, StatusCode::OK);
 
@@ -313,7 +339,7 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
         let (config, files) = load(&url, uploads.path()).await;
         assert!(config.contains("Imported 0 config entities"), "{config}");
         assert!(
-            files.contains("0 stored, 2 unchanged, 0 removed"),
+            files.contains(&format!("0 stored, {shipped} unchanged, 0 removed")),
             "{files}"
         );
         assert_eq!(look_revisions(&app).await, looks);

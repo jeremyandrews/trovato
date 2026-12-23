@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # The release image carries what a site is told it carries (B412): the field
-# access reference plugin, its module and its manifest, under /app/plugins.
+# access reference plugin and the Postmark mail transport, each with its module
+# and its manifest, under /app/plugins.
 # Prints the image's size
 # first, so a change to what the image ships shows what it cost.
 #
@@ -31,14 +32,16 @@ echo "image $IMAGE: $bytes bytes ($((bytes / 1024 / 1024)) MiB)"
 CHECK='
 bad=0
 for f in /app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm \
-         /app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml; do
+         /app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml \
+         /app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm \
+         /app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml; do
   if [ -f "$f" ]; then echo "present: $f"; else echo "missing: $f"; bad=1; fi
 done
 exit $bad
 '
 if "$DOCKER" run --rm --entrypoint sh "$IMAGE" -c "$CHECK"; then
-  echo "image $IMAGE carries the field access reference plugin"
+  echo "image $IMAGE carries the field access reference and Postmark mail plugins"
 else
-  echo "::error::image $IMAGE lacks the field access reference plugin (see above)"
+  echo "::error::image $IMAGE lacks a plugin it must carry (see above)"
   exit 1
 fi

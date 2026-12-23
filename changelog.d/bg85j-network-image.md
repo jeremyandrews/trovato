@@ -1,0 +1,1 @@
+The AWS `network` site runs the kernel of `784c9f8c` with AgriturismoPuro's plugins and theme on top. Whoever creates a group now becomes its first member and manager there, and a language switcher shows only the languages its site chooses.

@@ -257,14 +257,14 @@ enum Commands {
         dry_run: bool,
         /// Seconds a migration statement may wait for a table lock before it
         /// fails and is tried again; 0 waits forever.
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = migrate::Policy::default().lock_timeout.as_secs())]
         lock_timeout: u64,
         /// Tries a migration gets when it keeps hitting the lock timeout.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = migrate::Policy::default().attempts)]
         lock_attempts: u32,
         /// Milliseconds the wait between tries starts from; it doubles each
         /// try, up to 5 seconds, and is drawn at random below that.
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = migrate::Policy::default().backoff.as_millis() as u64)]
         retry_backoff_ms: u64,
     },
     /// Write a deterministic generated site of the given size into
