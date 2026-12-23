@@ -266,7 +266,8 @@ done
 # included, is the owner's choice and stays.
 for file in $(grep '^tile\.' <<<"$held" || true); do
     "${EXEC[@]}" cat "$STAGE/held/$file" </dev/null >"$WORK/held-tile"
-    grep -qx 'machine_name: language_switcher' "$WORK/held-tile" && grep -qx 'tile_type: language_switcher' "$WORK/held-tile" || continue
+    grep -qx 'machine_name: language_switcher' "$WORK/held-tile" || continue
+    grep -qx 'tile_type: language_switcher' "$WORK/held-tile" || continue
     ! awk '/^[^ ]/ { config = /^config:/ } config && /^  languages:/ { found = 1 } END { exit !found }' "$WORK/held-tile" || continue
     awk '/^config:( \{\})?$/ { print "config:\n  languages:\n  - en\n  - it"; next } { print }' "$WORK/held-tile" >"$WORK/tiles/$file"
     grep -qx '  - it' "$WORK/tiles/$file" || { echo "setup.sh: $file has a config of an unknown shape" >&2; exit 1; }
