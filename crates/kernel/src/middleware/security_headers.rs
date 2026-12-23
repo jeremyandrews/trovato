@@ -147,7 +147,7 @@ impl SecurityHeaders {
 
     /// The same headers, a page with a map allowed to load images from
     /// `origin`, the tile server's (`display::map::MapTiles::origin`): only
-    /// `img-src` changes, in the policies a [`MapPolicy`] response gets.
+    /// `img-src` changes, in the policies a `MapPolicy` response gets.
     /// `None` (maps off) leaves them the plain policies.
     pub fn with_tile_origin(mut self, origin: Option<&str>) -> Self {
         let Some(origin) = origin else {
