@@ -89,6 +89,9 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         // `/tpa/form`, which does not ask: the two together are what proves
         // theming is opt-in rather than the new default.
         MenuRoute::route("GET", "/tpa/themed", "show_themed").title("A themed page"),
+        // A themed page holding the kernel's map markup (B627): the kernel
+        // attaches the map behaviour and lets this page load tiles.
+        MenuRoute::route("GET", "/tpa/map", "show_map").title("Places to visit"),
         // Status messages for the visitor (`ApiResponse::messages`, B85b):
         // a JSON answer whose messages show on the next page, and a themed
         // page that shows its own at once. Public, like the forms above.
@@ -151,6 +154,7 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
         "submit_pipeline_form" => submit_pipeline_form(&request),
         "show_tree" => show_tree(),
         "show_themed" => show_themed(),
+        "show_map" => show_map(&request),
         "send_message" => send_message(),
         "show_themed_message" => show_themed_message(),
         "show_admin_dashboard" => show_admin_dashboard(),
@@ -274,6 +278,60 @@ fn show_themed() -> ApiResponse {
         "A Themed Plugin Page",
         "<p id=\"plugin-content\">content from the plugin</p>",
     )
+}
+
+/// The places the map page draws: a name (one with markup and quotes in
+/// it), a latitude and a longitude.
+const PLACES: &[(&str, f64, f64)] = &[
+    ("Mercato & Duomo, San Gimignano", 43.4677, 11.0432),
+    ("Torre \"Grossa\" <b>viewpoint</b>", 43.4672, 11.0425),
+    ("Monteriggioni", 43.3896, 11.2235),
+    ("Volterra", 43.4022, 10.8609),
+];
+
+/// Escape text for HTML, as a plugin writing the map markup must.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// A themed page with a map of four places, each with its "open in maps"
+/// menu, written to the kernel's markup contract (B627,
+/// `docs/design/display.md`, "Maps"). It names no tile server: it cannot.
+/// With `?missing` the same page answers 404.
+fn show_map(request: &ApiRequest) -> ApiResponse {
+    let mut places = String::new();
+    for (n, (name, lat, lon)) in PLACES.iter().enumerate() {
+        let name = escape(name);
+        let number = n + 1;
+        places.push_str(&format!(
+            "<li class=\"map__place\" data-lat=\"{lat}\" data-lon=\"{lon}\" data-number=\"{number}\">\
+             <span class=\"map__name\">{name}</span>\
+             <details class=\"look-maps\" data-behaviour=\"open_in_maps\">\
+             <summary class=\"look-maps__button\"><span class=\"look-maps__label\">{name}</span></summary>\
+             <div class=\"look-maps__menu\"><ul class=\"look-maps__links\">\
+             <li><a class=\"look-maps__link look-maps__link--apple\" \
+             href=\"https://maps.apple.com/directions?destination={lat},{lon}&amp;mode=driving\" \
+             rel=\"noopener\">Apple Maps</a></li>\
+             <li><a class=\"look-maps__link look-maps__link--google\" \
+             href=\"https://www.google.com/maps/dir/?api=1&amp;destination={lat},{lon}&amp;travelmode=driving\" \
+             rel=\"noopener\">Google Maps</a></li>\
+             </ul></div></details></li>"
+        ));
+    }
+    let body = format!(
+        "<p id=\"plugin-content\">Four places near the house.</p>\
+         <div class=\"map map--large\" data-behaviour=\"map\" role=\"region\" \
+         aria-label=\"Map: places to visit\"><ol class=\"map__places\">{places}</ol></div>"
+    );
+    let mut response = ApiResponse::themed("Places to visit", &body);
+    if request.query.contains_key("missing") {
+        response.status = 404;
+    }
+    response
 }
 
 /// A JSON answer carrying two status messages, shown on the visitor's next

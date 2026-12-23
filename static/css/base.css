@@ -1979,6 +1979,127 @@ pre .tok-comment { color: var(--code-comment); }
 
 .look-maps__link:hover { background: var(--gray-100, #f3f4f6); text-decoration: underline; }
 
+/* A map (docs/design/display.md, "Maps"; static/js/behaviours/map.js over
+   Leaflet). Without script, or with maps switched off, the list of places:
+   each name with its "open in maps" menu. Drawn, the list is hidden and
+   the canvas takes the look's height; Leaflet's own rules come from its
+   stylesheet, attached only on a page with a map. */
+.map {
+    margin-block: 1rem;
+    max-inline-size: 100%;
+}
+
+.map__places {
+    display: grid;
+    gap: 0.5rem;
+    margin: 0;
+    padding-inline-start: 1.5rem;
+}
+
+ul.map__places { list-style: none; padding-inline-start: 0; }
+
+.map__place {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.75rem;
+}
+
+.map__name { font-weight: 600; }
+
+.map__canvas {
+    block-size: 22rem;
+    inline-size: 100%;
+    border: 1px solid var(--gray-300, #d1d5db);
+    border-radius: var(--radius-lg, 0.5rem);
+    background: var(--gray-100, #f3f4f6);
+}
+
+.map--small .map__canvas { block-size: 15rem; }
+.map--large .map__canvas { block-size: 32rem; }
+
+@media (max-width: 767px) {
+    .map__canvas { block-size: 18rem; }
+    .map--small .map__canvas { block-size: 12rem; }
+    .map--large .map__canvas { block-size: 26rem; }
+}
+
+.map__canvas:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+/* The attribution stays readable and inside the map at every width. */
+.map .leaflet-control-attribution {
+    max-inline-size: calc(100% - 1rem);
+    font-size: 0.75rem;
+    line-height: 1.4;
+    white-space: normal;
+    background: rgb(255 255 255 / 0.9);
+    color: #1f2937;
+}
+
+.map .leaflet-control-attribution a { color: #1e40af; }
+
+/* A marker: a 44 px button around a pin, its number on it when it has one. */
+.map__pin { background: none; border: 0; }
+
+.map__marker {
+    display: grid;
+    place-items: center;
+    inline-size: 36px;
+    block-size: 36px;
+    padding: 0;
+    border: 2px solid #fff;
+    border-radius: 50% 50% 50% 0;
+    background: var(--primary, #1d4ed8);
+    color: #fff;
+    box-shadow: 0 2px 6px rgb(0 0 0 / 0.35);
+    position: relative;
+    transform: rotate(-45deg);
+    cursor: pointer;
+}
+
+.map__marker::before {
+    content: "";
+    inline-size: 10px;
+    block-size: 10px;
+    border-radius: 50%;
+    background: #fff;
+}
+
+.map__marker--numbered::before { content: none; }
+
+.map__marker-number {
+    transform: rotate(45deg);
+    font-size: 0.875rem;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.map__marker::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+}
+
+.map__marker:focus-visible {
+    outline: 3px solid #111827;
+    outline-offset: 2px;
+}
+
+.map__marker[aria-expanded="true"] { background: #111827; }
+
+.map__popup .look-maps { display: block; }
+.map__popup .look-maps__menu { box-shadow: none; border: 0; padding: 0; }
+.map__popup-name { margin: 0; font-weight: 600; }
+
+.map__note {
+    margin-block: 0.5rem 0;
+    font-size: 0.875rem;
+    color: var(--gray-700, #374151);
+}
+
 .lens-tabs {
     display: flex;
     gap: 0.25rem;
