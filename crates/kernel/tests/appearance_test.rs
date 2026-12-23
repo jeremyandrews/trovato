@@ -122,6 +122,7 @@ fn restore_stock_on_exit(app: &'static TestApp) {
         for key in [DEFAULT_THEME_KEY, ADMIN_THEME_KEY] {
             let _ = SiteConfig::delete(&app.db, key).await;
         }
+        common::delete_default_site_theme(&app.db).await;
         app.state.theme().set_active(ActiveThemes::default());
         // A theme the test saved bumped the themes cache, and every server
         // reloads the active theme from the database when it sees the bump,

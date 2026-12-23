@@ -489,6 +489,8 @@ pub async fn save_active(
         // server reading between them.
         let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
         let mut tx = pool.begin().await?;
+        // Rows written without a revision go into history before this save.
+        super::site_theme::record(&mut tx, tenant, None).await?;
         crate::models::SiteConfig::set_in(
             &mut *tx,
             DEFAULT_THEME_KEY,
@@ -503,6 +505,8 @@ pub async fn save_active(
             tenant,
         )
         .await?;
+        let note = format!("Chose {}", active.default);
+        super::site_theme::record(&mut tx, tenant, Some(&note)).await?;
         tx.commit().await?;
         // Rebuild from what is stored, so the default tenant keeps the
         // settings it saved for the theme it now uses. If the read fails,
