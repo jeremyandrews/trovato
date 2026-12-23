@@ -63,8 +63,9 @@ run() { bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1; }
 
 # 1. The network's front page alone: its config, what is stored already left
 # alone, then its pictures.
-if run network && sed -n 1p "$STATE/imports" | grep -q '^import item\.0193a5a0.*variable.site_front_page.yml.*--skip-unchanged$' &&
-    sed -n 2p "$STATE/imports" | grep -q '^static default: \./sites/agriturismo-puro.webp ' &&
+if run network &&
+    [[ "$(sed -n 1p "$STATE/imports")" == "import item.0193a5a0"*variable.site_front_page.yml*--skip-unchanged ]] &&
+    [[ "$(sed -n 2p "$STATE/imports")" == "static default: ./sites/agriturismo-puro.webp "* ]] &&
     [[ "$(wc -l <"$STATE/imports" | tr -d ' ')" == 2 ]]; then
     ok "the network's config and pictures are imported, and nothing else without --trovato-rs"
 else bad "the network's front page import"; cat "$STATE/imports"; fi
