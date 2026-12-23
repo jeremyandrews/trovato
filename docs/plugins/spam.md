@@ -21,8 +21,9 @@ The plugin has no settings of its own. It needs two things the kernel provides:
   comment, and room for a one word answer. It sets no temperature, so it works
   with providers that refuse one. [Part 9](../tutorial/part-09-ai-and-search.md#step-2-ai-providers)
   of the tutorial walks through adding a provider and its key.
-- **The status new comments get.** Set **Content, Comments, Settings**
-  (`/admin/content/comments/settings`) to hold new comments for review if you
+- **The status new comments get.** Set **New comments** in **Comment settings**,
+  below the list at **Content, Comments** (`/admin/content/comments`), to
+  **Hold for review** if you
   want the classifier to decide what is published. With new comments published
   at once, the plugin can still take spam down after the fact.
 
