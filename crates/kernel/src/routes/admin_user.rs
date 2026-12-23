@@ -1325,11 +1325,23 @@ async fn delete_user_form(
     };
     let viewer = super::helpers::user_context_for(&state, &current_user).await;
     let mut context = tera::Context::new();
-    let Ok(counts) = crate::services::user_erasure::preview(state.db(), user_id).await else {
-        return render_server_error("Could not count the content affected by deletion.");
+    let counts = match crate::services::user_erasure::preview(state.db(), user_id).await {
+        Ok(counts) => counts,
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user_id, "failed to count the content affected by deletion");
+            return render_server_error("Could not count the content affected by deletion.");
+        }
     };
-    let Ok(release) = state.users().release_preview(user_id).await else {
-        return render_server_error("Could not count the content that could be released.");
+    // The account can be deleted after `deletable_user` loaded it, by another
+    // administrator acting on it at once: the page then answers as
+    // `deletable_user` does for an account that is not there.
+    let release = match state.users().release_preview(user_id).await {
+        Ok(Some(release)) => release,
+        Ok(None) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user_id, "failed to count the content that could be released");
+            return render_server_error("Could not count the content that could be released.");
+        }
     };
     context.insert("release", &release);
     context.insert("impact", &counts);

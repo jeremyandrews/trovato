@@ -270,7 +270,13 @@ fn opting_in_with_every_type_allowing_releases_it_all() {
     run_test(async {
         let app = shared_app().await;
         let f = fixture(app, Some(true)).await;
-        let preview = app.state.users().release_preview(f.user).await.unwrap();
+        let preview = app
+            .state
+            .users()
+            .release_preview(f.user)
+            .await
+            .unwrap()
+            .expect("the fixture account exists");
         assert_eq!((preview.items, preview.comments), (2, 2));
         assert!(preview.refusals.is_empty());
         sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
@@ -342,7 +348,13 @@ fn a_forbidding_type_deletes_its_items_and_the_rest_is_released() {
     run_test(async {
         let app = shared_app().await;
         let f = fixture(app, None).await;
-        let preview = app.state.users().release_preview(f.user).await.unwrap();
+        let preview = app
+            .state
+            .users()
+            .release_preview(f.user)
+            .await
+            .unwrap()
+            .expect("the fixture account exists");
         assert_eq!((preview.items, preview.comments), (1, 1));
         assert_eq!((preview.items_refused, preview.comments_refused), (1, 1));
         assert_eq!(
@@ -432,7 +444,13 @@ fn a_comment_on_someone_elses_item_is_released_or_deleted_by_its_type() {
             .unwrap();
             comments.push(id);
         }
-        let preview = app.state.users().release_preview(f.user).await.unwrap();
+        let preview = app
+            .state
+            .users()
+            .release_preview(f.user)
+            .await
+            .unwrap()
+            .expect("the fixture account exists");
         assert_eq!((preview.items, preview.comments), (1, 2));
         assert_eq!((preview.items_refused, preview.comments_refused), (1, 2));
         delete(app, &f, true).await;
@@ -448,5 +466,69 @@ fn a_comment_on_someone_elses_item_is_released_or_deleted_by_its_type() {
             other.user,
             "someone else's item keeps its author"
         );
+    });
+}
+
+/// An account made, signed in as nobody, and removed again: the id of an
+/// account that no longer exists, as a page reached through a stale link
+/// sees it once another administrator (or another test) has deleted it.
+async fn vanished_account(app: &TestApp) -> Uuid {
+    let name = common::username("b575au_gone");
+    app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
+        .await;
+    let (db, owned) = (app.db.clone(), name.clone());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(&owned)
+            .execute(&db)
+            .await;
+    });
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    id
+}
+
+#[test]
+fn the_preview_of_an_account_that_is_gone_says_so_and_is_not_an_error() {
+    run_test(async {
+        let app = shared_app().await;
+        let gone = vanished_account(app).await;
+        let preview = app.state.users().release_preview(gone).await;
+        assert!(
+            preview.is_ok(),
+            "a missing account is an answer, not a database error: {preview:?}"
+        );
+        assert!(
+            preview.unwrap().is_none(),
+            "a missing account has no release counts"
+        );
+    });
+}
+
+#[test]
+fn the_admin_delete_page_of_an_account_that_is_gone_is_not_found() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, cookies) = common::owned_login(app, "b575au_admin", true).await;
+        let gone = vanished_account(app).await;
+        let response = app
+            .request_with_cookies(
+                Request::get(format!("/admin/people/{gone}/delete"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     });
 }
