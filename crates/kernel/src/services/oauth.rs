@@ -27,6 +27,8 @@
 //! grant of the consented scope and never `apply`, so
 //! [`crate::auth_scope::effective_rights`] decides for both.
 
+use std::sync::LazyLock;
+
 use anyhow::{Context, Result};
 use chrono::DateTime;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -36,7 +38,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use super::api_token::TokenHolder;
-use super::oauth_client::{self, Client};
+use super::oauth_client::{self, Client, ScopeLimit};
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::auth_scope::{Scope, TokenGrant};
 use crate::redis_conn::BoundedRedis;
@@ -60,6 +62,22 @@ const USED_CODE_LIFETIME: u64 = 3600;
 
 /// What takes the place of a used code's family once the code is used again.
 const CODE_USED_TWICE: &str = "used twice";
+
+/// Take a code (`KEYS[1]`) and mark it used (`KEYS[2]`) by the family `ARGV[1]`
+/// for `ARGV[2]` seconds, in one step, so that no second use finds neither. A
+/// code already taken has its mark replaced by `ARGV[3]`, and only a mark that is
+/// there: an unknown code leaves nothing behind. Answers what the code stood for,
+/// or the mark there was.
+static TAKE_CODE: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r"local data = redis.call('GETDEL', KEYS[1])
+          if data then
+            redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
+            return {data, false}
+          end
+          return {false, redis.call('SET', KEYS[2], ARGV[3], 'XX', 'GET', 'KEEPTTL')}",
+    )
+});
 
 /// Every scope, narrowest first: what both metadata documents list.
 pub const SCOPES: [Scope; 3] = [Scope::ContentRead, Scope::ContentWrite, Scope::Full];
@@ -165,8 +183,8 @@ struct CodeData {
     client_id: String,
     user_id: Uuid,
     scope: Scope,
-    /// The redirect address the client named, if it named one.
-    redirect_uri: Option<String>,
+    /// The redirect address the code was sent to.
+    redirect_uri: String,
     code_challenge: String,
 }
 
@@ -234,9 +252,12 @@ impl OAuthService {
         client_id: &str,
         client_secret: &str,
     ) -> Result<Option<Client>> {
-        Ok(oauth_client::find(&self.pool, client_id)
-            .await?
-            .filter(|client| client.is_confidential() && client.proves(client_secret)))
+        match oauth_client::find(&self.pool, client_id).await? {
+            Some(client) if client.is_confidential() && client.proves(client_secret).await? => {
+                Ok(Some(client))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn sign(&self, claims: &Claims) -> Result<String> {
@@ -330,6 +351,8 @@ struct LiveRow {
     client_id: String,
     family_scope: String,
     consent_scope: String,
+    /// The scopes a configured client is limited to; none for any other client.
+    client_scopes: Option<serde_json::Value>,
     expires: i64,
 }
 
@@ -345,13 +368,14 @@ struct Live {
 async fn live(pool: &PgPool, family: Uuid) -> Result<Option<Live>> {
     let row: Option<LiveRow> = sqlx::query_as(
         "SELECT c.user_id, c.client_id, f.scope AS family_scope, c.scope AS consent_scope, \
-                f.expires \
+                o.scopes AS client_scopes, f.expires \
          FROM oauth_token_family f JOIN oauth_consent c ON c.id = f.consent_id \
+         LEFT JOIN oauth_client o ON o.client_id = c.client_id \
          WHERE f.id = $1 AND c.tenant_id = $2 AND f.expires > $3 \
-           AND (EXISTS (SELECT 1 FROM oauth_registered_client r \
+           AND (o.client_id IS NOT NULL \
+             OR EXISTS (SELECT 1 FROM oauth_registered_client r \
                         WHERE r.tenant_id = c.tenant_id AND r.client_id = c.client_id \
-                          AND r.revoked IS NULL) \
-             OR EXISTS (SELECT 1 FROM oauth_client o WHERE o.client_id = c.client_id))",
+                          AND r.revoked IS NULL))",
     )
     .bind(family)
     .bind(write_tenant())
@@ -360,9 +384,13 @@ async fn live(pool: &PgPool, family: Uuid) -> Result<Option<Live>> {
     .await
     .context("failed to read an OAuth sign in")?;
     Ok(row.and_then(|row| {
-        // The narrower of what this sign in got and what the person's consent
-        // says now. A scope that does not parse grants nothing.
-        let scope = Scope::parse(&row.family_scope)?.min(Scope::parse(&row.consent_scope)?);
+        // The narrowest of what this sign in got, what the person's consent says
+        // now and what the client may hold now. A scope that does not parse
+        // grants nothing.
+        let mut scope = Scope::parse(&row.family_scope)?.min(Scope::parse(&row.consent_scope)?);
+        if let Some(allowed) = row.client_scopes {
+            scope = ScopeLimit::stored(allowed).narrow(scope)?;
+        }
         Some(Live {
             user_id: row.user_id,
             client_id: row.client_id,
@@ -643,8 +671,8 @@ pub async fn sweep(pool: &PgPool) -> Result<u64> {
     Ok(families + oauth_client::sweep(pool, now).await?)
 }
 
-/// Make a code for `client_id` under `consent`, to be exchanged within a minute
-/// by whoever holds the verifier of `code_challenge`.
+/// Make a code for `client_id` under `consent`, sent to `redirect_uri` and to be
+/// exchanged within a minute by whoever holds the verifier of `code_challenge`.
 ///
 /// # Errors
 ///
@@ -655,7 +683,7 @@ pub async fn issue_code(
     user_id: Uuid,
     client_id: &str,
     scope: Scope,
-    redirect_uri: Option<&str>,
+    redirect_uri: &str,
     code_challenge: &str,
 ) -> Result<String> {
     // Version 4: 122 random bits. A version 7 id would give away its time.
@@ -666,7 +694,7 @@ pub async fn issue_code(
         client_id: client_id.to_string(),
         user_id,
         scope,
-        redirect_uri: redirect_uri.map(str::to_string),
+        redirect_uri: redirect_uri.to_string(),
         code_challenge: code_challenge.to_string(),
     };
     let mut conn = state
@@ -694,8 +722,10 @@ async fn calling_client(
 ) -> Result<Client, OAuthError> {
     let client = oauth_client::find(state.db(), client_id)
         .await?
-        .filter(|client| client.proves(client_secret))
         .ok_or(OAuthError::InvalidClient)?;
+    if !client.proves(client_secret).await? {
+        return Err(OAuthError::InvalidClient);
+    }
     if !client.supports_grant(grant) {
         return Err(OAuthError::UnauthorizedClient);
     }
@@ -751,6 +781,11 @@ pub async fn exchange_code(
             "code and code_verifier are required",
         ));
     }
+    if !is_verifier(ask.code_verifier) {
+        return Err(OAuthError::InvalidRequest(
+            "code_verifier must be 43 to 128 letters, digits, '-', '.', '_' or '~'",
+        ));
+    }
     let client = calling_client(
         state,
         ask.client_id,
@@ -767,23 +802,19 @@ pub async fn exchange_code(
         .bounded_connection()
         .await
         .context("failed to reach Redis")?;
-    let stored: Option<String> = redis::cmd("GETDEL")
-        .arg(format!("oauth:code:{code}"))
-        .query_async(&mut conn)
+    let family = Uuid::now_v7();
+    let (stored, used): (Option<String>, Option<String>) = TAKE_CODE
+        .key(format!("oauth:code:{code}"))
+        .key(format!("oauth:used:{code}"))
+        .arg(family.to_string())
+        .arg(USED_CODE_LIFETIME)
+        .arg(CODE_USED_TWICE)
+        .invoke_async(&mut conn)
         .await
         .context("failed to take an authorization code")?;
     let Some(stored) = stored else {
-        // Swapped, not only read: the first use may be about to store its
-        // family, and looks again once it has.
-        let used: Option<String> = redis::cmd("SET")
-            .arg(format!("oauth:used:{code}"))
-            .arg(CODE_USED_TWICE)
-            .arg("XX")
-            .arg("GET")
-            .arg("KEEPTTL")
-            .query_async(&mut conn)
-            .await
-            .context("failed to look for a used authorization code")?;
+        // The first use may not have stored its family yet: it looks at the
+        // mark again once it has.
         if let Some(family) = used.and_then(|f| f.parse::<Uuid>().ok()) {
             end_reused(state, family, "code").await?;
         }
@@ -792,13 +823,10 @@ pub async fn exchange_code(
     let data: CodeData = serde_json::from_str(&stored).context("failed to read a code's data")?;
     // OAuth 2.1 no longer has the client repeat its redirect address; one that
     // does must repeat the same.
-    let same_redirect = match (
-        ask.redirect_uri.filter(|u| !u.is_empty()),
-        &data.redirect_uri,
-    ) {
-        (Some(repeated), Some(asked)) => repeated == asked,
-        _ => true,
-    };
+    let same_redirect = ask
+        .redirect_uri
+        .filter(|u| !u.is_empty())
+        .is_none_or(|repeated| repeated == data.redirect_uri);
     if data.client_id != client.client_id
         || data.tenant_id != write_tenant()
         || !same_redirect
@@ -808,27 +836,27 @@ pub async fn exchange_code(
         return Err(OAuthError::InvalidGrant);
     }
 
-    let family = Uuid::now_v7();
-    // Remembered before the tokens exist, and looked at again after, so that a
-    // second use at the same moment is seen by one side or the other.
-    redis::cmd("SET")
-        .arg(format!("oauth:used:{code}"))
-        .arg(family.to_string())
-        .arg("EX")
-        .arg(USED_CODE_LIFETIME)
-        .query_async::<()>(&mut conn)
+    // The consent, or what the client may hold, may have narrowed or gone in the
+    // minute since the code was made.
+    let given: Option<String> = sqlx::query_scalar("SELECT scope FROM oauth_consent WHERE id = $1")
+        .bind(data.consent_id)
+        .fetch_optional(state.db())
         .await
-        .context("failed to remember a used authorization code")?;
+        .context("failed to read a code's consent")?;
+    let scope = given
+        .as_deref()
+        .and_then(Scope::parse)
+        .and_then(|given| client.narrow(given.min(data.scope)))
+        .ok_or(OAuthError::InvalidGrant)?;
     let refresh_id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
-    // The consent may have gone in the minute since the code was made.
     let made = sqlx::query(
         "INSERT INTO oauth_token_family (id, consent_id, scope, refresh_id, created, expires) \
          SELECT $1, c.id, $3, $4, $5, $6 FROM oauth_consent c WHERE c.id = $2",
     )
     .bind(family)
     .bind(data.consent_id)
-    .bind(data.scope.as_str())
+    .bind(scope.as_str())
     .bind(refresh_id)
     .bind(now)
     .bind(now + REFRESH_TOKEN_LIFETIME)
@@ -855,7 +883,7 @@ pub async fn exchange_code(
         refresh_id,
         data.user_id,
         &client.client_id,
-        data.scope,
+        scope,
         now,
     )?)
 }
@@ -891,15 +919,17 @@ pub async fn refresh(
     let next = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
     // One statement decides: of two uses at once, one finds the id it holds and
-    // the other does not.
+    // the other does not. The scope signed is the scope kept, so what is issued
+    // for less stays less if the person consents to more later.
     let rotated = sqlx::query(
-        "UPDATE oauth_token_family SET refresh_id = $3, expires = $4 \
+        "UPDATE oauth_token_family SET refresh_id = $3, expires = $4, scope = $5 \
          WHERE id = $1 AND refresh_id = $2",
     )
     .bind(claims.fid)
     .bind(claims.jti)
     .bind(next)
     .bind(now + REFRESH_TOKEN_LIFETIME)
+    .bind(live.scope.as_str())
     .execute(state.db())
     .await
     .context("failed to rotate a refresh token")?
@@ -942,10 +972,9 @@ pub async fn revoke(
     else {
         return Ok(());
     };
-    let proven = oauth_client::find(state.db(), client_id)
-        .await?
-        .is_none_or(|client| client.proves(client_secret));
-    if !proven {
+    if let Some(client) = oauth_client::find(state.db(), client_id).await?
+        && !client.proves(client_secret).await?
+    {
         return Err(OAuthError::InvalidClient);
     }
     sqlx::query("DELETE FROM oauth_token_family WHERE id = $1")
@@ -1008,6 +1037,15 @@ pub fn verify_pkce(code_challenge: &str, code_verifier: &str) -> bool {
     let computed = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(code_verifier.as_bytes()));
     computed.as_bytes().ct_eq(code_challenge.as_bytes()).into()
+}
+
+/// Whether `value` can be a verifier: 43 to 128 unreserved characters (RFC 7636
+/// section 4.1). A shorter one could be guessed from its challenge.
+fn is_verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
 /// Whether `value` can be an `S256` challenge: 32 bytes in base64url.

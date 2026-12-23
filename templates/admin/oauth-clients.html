@@ -9,7 +9,13 @@
     <p>{{ t(s="A person connects an app by giving it this address:") }} <code>{{ mcp_url }}</code></p>
     {{ registration_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
+{% if clients or list.filtered %}
+<div class="admin-card">
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+</div>
+{% endif %}
 {% if clients %}
+{{ list::count(list=list) }}
 <div class="table-scroll" role="region" aria-labelledby="oauth-clients-caption" tabindex="0">
     <table class="table">
         <caption id="oauth-clients-caption">{{ t(s="Apps that introduced themselves") }}</caption>
@@ -39,7 +45,10 @@
         </tbody>
     </table>
 </div>
-<p>{{ t(s="Nobody has checked these names: each app chose its own.") }}{% if clients | length >= limit %} {{ t(s="Only the {count} most recently used are listed.", count=limit) }}{% endif %}</p>
+<p>{{ t(s="Nobody has checked these names: each app chose its own.") }}</p>
+{{ list::pager(list=list, action=path, label=t(s="Pages of apps")) }}
+{% elif list.filtered %}
+{{ list::empty(message=t(s="No app matches this filter."), add_url=path, add_label=t(s="Clear filter")) }}
 {% else %}
 {{ list::empty(message=t(s="No app has introduced itself yet.")) }}
 {% endif %}

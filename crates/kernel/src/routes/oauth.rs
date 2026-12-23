@@ -34,8 +34,8 @@ use crate::content::submission::PostedForm;
 use crate::form::{Form, FormElement, ValidationError};
 use crate::middleware::ClientIp;
 use crate::models::User;
-use crate::services::oauth::{self, CodeExchange, OAuthError, OAuthService, SCOPES};
-use crate::services::oauth_client::{self, Client, ClientKind, RegistrationRequest};
+use crate::services::oauth::{self, CodeExchange, OAuthError, SCOPES};
+use crate::services::oauth_client::{self, Asking, Client, ClientKind, RegistrationRequest};
 use crate::state::AppState;
 
 /// Where the resource's metadata is, and where a client that derives the address
@@ -297,8 +297,6 @@ struct AuthorizationRequest {
     client_id: String,
     /// Where the answer goes.
     redirect_uri: String,
-    /// Whether the client named that address or left it to its registration.
-    redirect_named: bool,
     /// The widest scope asked for.
     requested: Scope,
     state: Option<String>,
@@ -409,7 +407,6 @@ fn checked(
     let request = AuthorizationRequest {
         client_id: client.client_id.clone(),
         redirect_uri: redirect_uri.to_string(),
-        redirect_named: get("redirect_uri").is_some(),
         // A client that names no scope the site has gets the narrowest.
         requested: get("scope")
             .and_then(oauth::widest_scope)
@@ -439,9 +436,15 @@ async fn authorize(
         Err(refusal) => return refusal,
     };
     let client_id = parameters.get("client_id").map_or("", String::as_str);
-    let client = match oauth_client::find_or_fetch(&state, client_id).await {
-        Ok(Some(client)) => client,
-        Ok(None) => {
+    let client = match oauth_client::find_or_fetch(&state, user.id, client_id).await {
+        Ok(Asking::Known(client)) => client,
+        Ok(Asking::TooMany) => {
+            return helpers::error_page(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many apps asked in the last hour. Try again later.",
+            );
+        }
+        Ok(Asking::Nobody) => {
             return helpers::render_error(
                 "This site does not know the app that sent you here, or no longer lets it in.",
             );
@@ -520,9 +523,7 @@ async fn send_code(
         user.id,
         &request.client_id,
         scope,
-        request
-            .redirect_named
-            .then_some(request.redirect_uri.as_str()),
+        &request.redirect_uri,
         &request.code_challenge,
     )
     .await;
@@ -627,7 +628,6 @@ async fn show_consent(
         "loopback",
         &oauth_client::redirect_is_loopback(&request.redirect_uri),
     );
-    context.insert("requested", &request.requested.as_str());
     context.insert("account_name", &user.name);
     helpers::inject_site_context_for(state, session, &viewer, &mut context, "/oauth/authorize")
         .await;
@@ -835,18 +835,18 @@ async fn revoke(
     let Some(oauth) = state.oauth() else {
         return not_running();
     };
-    match give_up(&state, oauth, &ask).await {
+    match oauth::revoke(
+        &state,
+        oauth,
+        &ask.token,
+        &ask.client_id,
+        &ask.client_secret,
+    )
+    .await
+    {
         Ok(()) => uncached(StatusCode::OK, json!({})),
         Err(e) => refused(&e),
     }
-}
-
-async fn give_up(
-    state: &AppState,
-    oauth: &OAuthService,
-    ask: &RevokeRequest,
-) -> Result<(), OAuthError> {
-    oauth::revoke(state, oauth, &ask.token, &ask.client_id, &ask.client_secret).await
 }
 
 #[cfg(test)]

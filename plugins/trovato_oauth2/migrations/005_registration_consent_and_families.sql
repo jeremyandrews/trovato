@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS oauth_registered_client (
     UNIQUE (tenant_id, client_id)
 );
 
+-- The administrator's list, newest use first, and the sweep of unused clients.
+CREATE INDEX IF NOT EXISTS idx_oauth_registered_client_used
+    ON oauth_registered_client (tenant_id, last_used DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_oauth_registered_client_unused
+    ON oauth_registered_client (last_used) WHERE revoked IS NULL;
+
 CREATE TABLE IF NOT EXISTS oauth_consent (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,

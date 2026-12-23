@@ -105,7 +105,8 @@ ChatGPT. Allow only what you started yourself, just now.
 - **You**: `/user/connected-apps` lists what you let in, with what each may do.
   **Disconnect** ends it at once.
 - **An administrator** with "administer oauth clients":
-  `/admin/config/oauth` lists every app that introduced itself. **Revoke** ends
+  `/admin/config/oauth` lists every app that introduced itself, the most
+  recently used first, and finds one by name, client id or address. **Revoke** ends
   every connection it has and it can never ask again under that id. Clear "Let
   apps register themselves" to keep new apps out; those already known stay.
 
@@ -129,7 +130,8 @@ above. Everything else follows from there.
 
 - **Clients.** A client registers itself at `/oauth/register`, or its client id
   is the `https` address of a document that describes it (a Client ID Metadata
-  Document), which the site fetches. Both are public clients: they hold no
+  Document), which the site fetches, up to 20 times an hour for each person.
+  Both are public clients: they hold no
   secret, so nothing they say about themselves is proven, and the pages say so.
 - **Redirect addresses** are `https`, or `http` on `localhost`, `127.0.0.1` or
   `[::1]`, and must be the registered address exactly. Only the port of a

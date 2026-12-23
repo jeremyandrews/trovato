@@ -52,6 +52,15 @@ const DOCUMENT_AGE_MAX: i64 = 86_400;
 /// How long a client that introduced itself and holds no consent is kept after
 /// its last use, in seconds (30 days).
 const UNUSED_CLIENT_AGE: i64 = 30 * 86_400;
+/// How many metadata documents one person may make the site fetch in an hour.
+const DOCUMENTS_PER_HOUR: u32 = 20;
+
+/// The grants there are, which every client that introduced itself may use.
+const GRANTS: [&str; 2] = ["authorization_code", "refresh_token"];
+
+/// How many client secrets are checked at once. Each check takes about 20 MB
+/// and a core for tens of milliseconds, and a client's id is no secret.
+static SECRET_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// How the site came to know a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -88,10 +97,43 @@ pub struct Client {
     pub redirect_uris: Vec<String>,
     /// The secret's hash; empty for a public client.
     secret_hash: String,
-    /// The grants it may use; empty means both.
+    /// The grants it may use.
     grant_types: Vec<String>,
-    /// The scope names a configured client is limited to; empty means all.
-    scopes: Vec<String>,
+    /// The scopes it may hold.
+    scopes: ScopeLimit,
+}
+
+/// The scopes an administrator limits a configured client to.
+#[derive(Debug, Clone)]
+pub(super) struct ScopeLimit(Option<Vec<String>>);
+
+impl ScopeLimit {
+    /// No limit.
+    const NONE: Self = Self(None);
+
+    /// The limit the `scopes` column holds: an empty list is no limit, and
+    /// anything but a list of names allows nothing.
+    pub(super) fn stored(value: serde_json::Value) -> Self {
+        match serde_json::from_value::<Vec<String>>(value) {
+            Ok(names) if names.is_empty() => Self::NONE,
+            Ok(names) => Self(Some(names)),
+            Err(_) => Self(Some(Vec::new())),
+        }
+    }
+
+    fn allows(&self, scope: Scope) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|name| name == scope.as_str()))
+    }
+
+    /// The widest allowed scope that is no wider than `scope`.
+    pub(super) fn narrow(&self, scope: Scope) -> Option<Scope> {
+        super::oauth::SCOPES
+            .into_iter()
+            .filter(|s| *s <= scope && self.allows(*s))
+            .max()
+    }
 }
 
 impl Client {
@@ -102,29 +144,51 @@ impl Client {
 
     /// Whether the client may use `grant`.
     pub fn supports_grant(&self, grant: &str) -> bool {
-        self.grant_types.is_empty() || self.grant_types.iter().any(|g| g == grant)
+        self.grant_types.iter().any(|g| g == grant)
     }
 
     /// Whether the client may ever hold `scope`.
     pub fn may_hold(&self, scope: Scope) -> bool {
-        self.scopes.is_empty() || self.scopes.iter().any(|s| s == scope.as_str())
+        self.scopes.allows(scope)
+    }
+
+    /// The widest scope the client may hold that is no wider than `scope`.
+    pub fn narrow(&self, scope: Scope) -> Option<Scope> {
+        self.scopes.narrow(scope)
     }
 
     /// Whether `secret` is the client's. A public client has none to check.
-    pub fn proves(&self, secret: &str) -> bool {
+    ///
+    /// The check runs off the async workers, a few at a time.
+    ///
+    /// # Errors
+    ///
+    /// When the check could not be run.
+    pub async fn proves(&self, secret: &str) -> Result<bool> {
         use argon2::PasswordVerifier;
         if !self.is_confidential() {
-            return true;
+            return Ok(true);
         }
-        argon2::PasswordHash::new(&self.secret_hash).is_ok_and(|hash| {
-            argon2::Argon2::default()
-                .verify_password(secret.as_bytes(), &hash)
-                .is_ok()
+        if secret.is_empty() {
+            return Ok(false);
+        }
+        let permit = SECRET_CHECKS.acquire().await?;
+        let (hash, secret) = (self.secret_hash.clone(), secret.to_string());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            argon2::PasswordHash::new(&hash).is_ok_and(|hash| {
+                argon2::Argon2::default()
+                    .verify_password(secret.as_bytes(), &hash)
+                    .is_ok()
+            })
         })
+        .await
+        .context("a client secret check did not finish")
     }
 
     /// The registered redirect address `asked` stands for: the one it matches,
-    /// or, when the client sent none, its only one.
+    /// or, when the client sent none, its only one. Never an address that is not
+    /// acceptable, which a configured client's row may hold.
     pub fn redirect_for(&self, asked: Option<&str>) -> Option<String> {
         match asked {
             Some(asked) => self
@@ -133,7 +197,7 @@ impl Client {
                 .any(|registered| redirect_matches(registered, asked))
                 .then(|| asked.to_string()),
             None => match self.redirect_uris.as_slice() {
-                [only] => Some(only.clone()),
+                [only] if redirect_acceptable(only) => Some(only.clone()),
                 _ => None,
             },
         }
@@ -329,8 +393,8 @@ fn introduced(
         kind,
         redirect_uris,
         secret_hash: String::new(),
-        grant_types: Vec::new(),
-        scopes: Vec::new(),
+        grant_types: GRANTS.map(str::to_string).to_vec(),
+        scopes: ScopeLimit::NONE,
     }
 }
 
@@ -387,7 +451,7 @@ impl RegisteredRow {
     }
 }
 
-/// The strings of a JSON array.
+/// The strings of a JSON array; none when it is not one.
 fn strings(value: serde_json::Value) -> Vec<String> {
     serde_json::from_value(value).unwrap_or_default()
 }
@@ -418,54 +482,79 @@ async fn configured(pool: &PgPool, client_id: &str) -> Result<Option<Client>> {
         redirect_uris: strings(row.redirect_uris),
         secret_hash: row.client_secret_hash,
         grant_types: strings(row.grant_types),
-        scopes: strings(row.scopes),
+        scopes: ScopeLimit::stored(row.scopes),
     }))
 }
 
-/// The client asking a signed in person for a code: [`find`], and for a client
-/// known by its metadata document the document itself, fetched when it is new or
-/// its time is up.
-///
-/// `None` when nobody by that id may ask: unknown, revoked, or a document that
-/// cannot be read or describes another client. Call it only for a person who is
-/// signed in, so that a stranger cannot make the site fetch addresses.
+/// Who asks a person for a code.
+#[derive(Debug)]
+pub enum Asking {
+    /// This client.
+    Known(Client),
+    /// Nobody who may ask: unknown, revoked, or a document that cannot be read
+    /// or describes another client.
+    Nobody,
+    /// Not looked up: the person had the site fetch too many documents.
+    TooMany,
+}
+
+impl From<Option<Client>> for Asking {
+    fn from(client: Option<Client>) -> Self {
+        client.map_or(Self::Nobody, Self::Known)
+    }
+}
+
+/// The client asking `user_id`, who is signed in, for a code: [`find`], and for a
+/// client known by its metadata document the document itself, fetched when it is
+/// new or its time is up. A fetch is something one person can cause only so
+/// often, and a stranger never.
 ///
 /// # Errors
 ///
 /// When a table cannot be read or written.
-pub async fn find_or_fetch(state: &AppState, client_id: &str) -> Result<Option<Client>> {
+pub async fn find_or_fetch(state: &AppState, user_id: Uuid, client_id: &str) -> Result<Asking> {
     let pool = state.db();
     if client_id.is_empty() || client_id.len() > MAX_URI_LENGTH {
-        return Ok(None);
+        return Ok(Asking::Nobody);
     }
     if let Some(client) = configured(pool, client_id).await? {
-        return Ok(Some(client));
+        return Ok(Asking::Known(client));
     }
     let known = registered(pool, client_id).await?;
     let now = chrono::Utc::now().timestamp();
     match &known {
-        Some(row) if row.revoked.is_some() => return Ok(None),
+        Some(row) if row.revoked.is_some() => return Ok(Asking::Nobody),
         Some(row) if row.fetch_after.is_none_or(|at| at > now) => {
-            return Ok(known.map(RegisteredRow::into_client));
+            return Ok(known.map(RegisteredRow::into_client).into());
         }
         // A site that takes no new clients still reads the document of one it
         // knows: that is how the client changes its addresses.
-        None if !registration_open(state).await => return Ok(None),
+        None if !registration_open(state).await => return Ok(Asking::Nobody),
         _ => {}
     }
     let Some(url) = document_url(client_id) else {
-        return Ok(None);
+        return Ok(Asking::Nobody);
     };
+    let who = format!("{}:{user_id}", write_tenant());
+    let hour = Duration::from_secs(3600);
+    if state
+        .rate_limiter()
+        .check_limit("oauth_document", &who, DOCUMENTS_PER_HOUR, hour)
+        .await
+        .is_err()
+    {
+        return Ok(Asking::TooMany);
+    }
     let (document, age) = match fetch_document(url).await {
         Ok(fetched) => fetched,
         Err(e) => {
             debug!(error = %e, "a client metadata document was not usable");
-            return Ok(None);
+            return Ok(Asking::Nobody);
         }
     };
     let Some((name, redirect_uris)) = document.accepted_for(client_id) else {
         debug!("a client metadata document does not describe its client");
-        return Ok(None);
+        return Ok(Asking::Nobody);
     };
     let revoked: Option<i64> = sqlx::query_scalar(
         "INSERT INTO oauth_registered_client \
@@ -487,14 +576,17 @@ pub async fn find_or_fetch(state: &AppState, client_id: &str) -> Result<Option<C
     .await
     .context("failed to store a client's metadata document")?;
     // Revoked by an administrator while the document was being fetched.
-    Ok(revoked.is_none().then(|| {
-        introduced(
-            client_id.to_string(),
-            name,
-            ClientKind::MetadataDocument,
-            redirect_uris,
-        )
-    }))
+    Ok(revoked
+        .is_none()
+        .then(|| {
+            introduced(
+                client_id.to_string(),
+                name,
+                ClientKind::MetadataDocument,
+                redirect_uris,
+            )
+        })
+        .into())
 }
 
 /// `client_id` as the address of a metadata document: `https`, with a path, and
@@ -639,29 +731,47 @@ pub struct ClientSummary {
     pub people: i64,
 }
 
-/// How many clients the admin list shows, newest use first.
-pub const LIST_LIMIT: i64 = 200;
-
 /// The clients that introduced themselves to this site, the most recently used
-/// first, at most [`LIST_LIMIT`].
+/// first: `limit` of them from `offset`, and how many there are. With `like`, an
+/// `ILIKE` pattern, only those whose name, client id or redirect address matches.
 ///
 /// # Errors
 ///
 /// When the tables cannot be read.
-pub async fn list(pool: &PgPool) -> Result<Vec<ClientSummary>> {
-    sqlx::query_as(
+pub async fn list(
+    pool: &PgPool,
+    like: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<ClientSummary>, i64)> {
+    let total = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM oauth_registered_client r WHERE r.tenant_id = $1 \
+           AND ($2::text IS NULL OR r.name ILIKE $2 OR r.client_id ILIKE $2 \
+                OR r.redirect_uris::text ILIKE $2)",
+    )
+    .bind(write_tenant())
+    .bind(like)
+    .fetch_one(pool)
+    .await
+    .context("failed to count the registered clients")?;
+    let clients = sqlx::query_as(
         "SELECT r.id, r.client_id, r.kind, r.name, r.redirect_uris, r.created, r.last_used, \
                 r.revoked, \
                 (SELECT COUNT(*) FROM oauth_consent c \
                  WHERE c.tenant_id = r.tenant_id AND c.client_id = r.client_id) AS people \
          FROM oauth_registered_client r WHERE r.tenant_id = $1 \
-         ORDER BY r.last_used DESC, r.id DESC LIMIT $2",
+           AND ($2::text IS NULL OR r.name ILIKE $2 OR r.client_id ILIKE $2 \
+                OR r.redirect_uris::text ILIKE $2) \
+         ORDER BY r.last_used DESC, r.id DESC LIMIT $3 OFFSET $4",
     )
     .bind(write_tenant())
-    .bind(LIST_LIMIT)
+    .bind(like)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(pool)
     .await
-    .context("failed to list the registered clients")
+    .context("failed to list the registered clients")?;
+    Ok((clients, total))
 }
 
 /// One client that introduced itself to this site.
@@ -703,9 +813,8 @@ pub struct ConfiguredSummary {
 /// When the table cannot be read.
 pub async fn list_configured(pool: &PgPool) -> Result<Vec<ConfiguredSummary>> {
     sqlx::query_as(
-        "SELECT client_id, name, redirect_uris FROM oauth_client ORDER BY name, client_id LIMIT $1",
+        "SELECT client_id, name, redirect_uris FROM oauth_client ORDER BY name, client_id",
     )
-    .bind(LIST_LIMIT)
     .fetch_all(pool)
     .await
     .context("failed to list the configured clients")
@@ -844,6 +953,31 @@ mod tests {
             ("http://a.example/cb", "http://a.example/cb"),
         ] {
             assert!(!redirect_matches(registered, asked), "{registered} {asked}");
+        }
+    }
+
+    #[test]
+    fn a_configured_scope_list_limits_and_a_broken_one_allows_nothing() {
+        let narrow = |value: serde_json::Value, scope| ScopeLimit::stored(value).narrow(scope);
+        assert_eq!(
+            narrow(serde_json::json!([]), Scope::Full),
+            Some(Scope::Full)
+        );
+        assert_eq!(
+            narrow(serde_json::json!(["content:read"]), Scope::Full),
+            Some(Scope::ContentRead)
+        );
+        assert_eq!(
+            narrow(serde_json::json!(["full"]), Scope::ContentWrite),
+            None
+        );
+        for broken in [
+            serde_json::json!({}),
+            serde_json::json!("full"),
+            serde_json::json!([1]),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(narrow(broken.clone(), Scope::Full), None, "{broken}");
         }
     }
 

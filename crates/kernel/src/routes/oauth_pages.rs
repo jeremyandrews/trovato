@@ -12,7 +12,9 @@
 //!
 //! Every change is a tool ([`crate::tools::oauth_ops`]).
 
-use axum::extract::{Path, State};
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -23,6 +25,7 @@ use tower_sessions::Session;
 use uuid::Uuid;
 
 use super::account::{AccountRoute, Param};
+use super::admin_list::{ListQuery, PER_PAGE};
 use super::helpers::{
     self, render_admin_template, render_not_found, render_server_error, require_permission,
 };
@@ -124,21 +127,46 @@ fn registration_form(open: bool) -> Form {
         .element("op", FormElement::submit("Save").weight(10))
 }
 
-/// GET /admin/config/oauth
-async fn list(State(state): State<AppState>, session: Session) -> Response {
+/// GET /admin/config/oauth: `q` (name, client id or address contains) and `page`
+/// for the clients that introduced themselves.
+async fn list(
+    State(state): State<AppState>,
+    session: Session,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let user = match require_permission(&state, &session, ADMINISTER).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let clients: Vec<ClientRow> = match oauth_client::list(state.db()).await {
-        Ok(clients) => clients
-            .into_iter()
-            .map(|client| ClientRow {
-                hosts: hosts(&client.redirect_uris),
-                client,
-            })
-            .collect(),
-        Err(e) => return failed("list the clients", &e),
+    let query = ListQuery::from_params(&params);
+    let like = query.like();
+    let (clients, total) =
+        match oauth_client::list(state.db(), like.as_deref(), PER_PAGE, query.offset()).await {
+            Ok(found) => found,
+            Err(e) => return failed("list the clients", &e),
+        };
+    let clients: Vec<ClientRow> = clients
+        .into_iter()
+        .map(|client| ClientRow {
+            hosts: hosts(&client.redirect_uris),
+            client,
+        })
+        .collect();
+    let list = query.view(total, clients.len(), None);
+    let filter = match super::admin_list::render_forms(
+        &state,
+        &session,
+        &user,
+        &list,
+        BASE,
+        "Find an app",
+        "Name, client id or address contains",
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
     };
     // Configured clients are the install's, not one hosted site's.
     let configured: Vec<ConfiguredRow> = if crate::tenant_scope::on_site_host() {
@@ -167,7 +195,8 @@ async fn list(State(state): State<AppState>, session: Session) -> Response {
     context.insert("mcp_url", &oauth::resource_of(&state.base_url()));
     context.insert("clients", &clients);
     context.insert("configured", &configured);
-    context.insert("limit", &oauth_client::LIST_LIMIT);
+    context.insert("list", &list);
+    filter.insert_into(&mut context);
     context.insert("registration_form", &form);
     context.insert("path", BASE);
     render_admin_template(&state, &viewer, "admin/oauth-clients.html", context).await

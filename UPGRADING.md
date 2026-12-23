@@ -33,8 +33,7 @@ the last point.
   `[::1]`. A configured client with any other is refused.
 - A refresh token works once. Its replacement is in the answer; using the old
   one again ends the sign in.
-- `/oauth/token` and `/oauth/revoke` read a form body
-  (`application/x-www-form-urlencoded`) and answer errors as
+- `/oauth/token` and `/oauth/revoke` answer errors as
   `{"error": "invalid_grant", "error_description": "..."}` (RFC 6749), not in the
   site's own error shape.
 - `/mcp` answers a missing or refused token with a longer `WWW-Authenticate`
