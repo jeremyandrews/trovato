@@ -16,10 +16,14 @@ Read once at start; a change needs a restart.
 | `MAP_TILE_ATTRIBUTION_URL` | `https://www.openstreetmap.org/copyright` with the default server, else none | Where the attribution links. |
 
 A tile address that is not `https`, lacks `{z}`, `{x}` or `{y}`, or holds
-another placeholder (such as `{s}`), a space, a quote or a `;` stops startup
-with a message naming `MAP_TILE_URL`, as other bad settings do. So does
-another server named without `MAP_TILE_ATTRIBUTION`, and an attribution link
-that is not an `http` or `https` address.
+another placeholder (such as `{s}`), a space, a quote, a `;` or a fragment
+(`#`) stops startup with a message naming `MAP_TILE_URL`, as other bad
+settings do. So does a host that is not one plain name (a wildcard, a
+placeholder, an account) or a placeholder in the port: every tile must come
+from the one origin a map page allows. So does another server named
+without `MAP_TILE_ATTRIBUTION`, and an attribution link that is not an
+`http` or `https` address. The message never repeats the address, which may
+hold a key for the tile service.
 
 ## What the setting changes
 
@@ -30,6 +34,9 @@ that is not an `http` or `https` address.
   and asks for tiles only when a map comes near the window.
 - With maps off, a page with a map shows its list of places, each with its
   "open in maps" links, and loads nothing for the map.
+- The page cache keeps pages written under other tile settings apart: after
+  a restart with another server, another attribution or maps off, no page
+  cached before is served.
 
 ## Using OpenStreetMap's own server
 

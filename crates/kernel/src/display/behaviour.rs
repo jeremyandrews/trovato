@@ -146,31 +146,74 @@ pub fn stylesheets(used: &BTreeSet<Behaviour>) -> Vec<String> {
     sheets
 }
 
-/// The behaviour whose module is at `address`, if one is.
-pub fn of_script(address: &str) -> Option<Behaviour> {
-    Behaviour::ALL.into_iter().find(|b| b.script() == address)
+/// The map module's address, without its version: what marks a page's
+/// modules as holding a map.
+pub static MAP_SCRIPT: LazyLock<String> = LazyLock::new(|| Behaviour::Map.script());
+
+/// Output nobody reads: [`named_in`] only looks at the markup.
+struct Discard;
+
+impl lol_html::OutputSink for Discard {
+    fn handle_chunk(&mut self, _: &[u8]) {}
 }
 
-/// An element's `data-behaviour` attribute, quoted either way or bare.
-static DATA_BEHAVIOUR: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-    regex::Regex::new(
-        r#"(?i)<[a-z][a-z0-9-]*\s(?:[^>]*?\s)?data-behaviour\s*=\s*(?:"([a-z_]+)"|'([a-z_]+)'|([a-z_]+)[\s/>])"#,
-    )
-    .ok()
-});
-
 /// The kernel behaviours `html` names in a `data-behaviour` attribute of
-/// an element: what a page a plugin draws needs attached. A name outside the
-/// closed set is ignored, as text that only looks like an attribute is.
+/// an element: what a page a plugin draws needs attached. The markup is read
+/// by an HTML tokenizer, as a browser reads it: a comment, the text of a
+/// `script`, the inert content of a `template`, or words inside another
+/// attribute's value name nothing, and a `>` inside a quoted attribute
+/// does not end the element. A name outside the closed set is ignored.
 pub fn named_in(html: &str) -> BTreeSet<Behaviour> {
-    let Some(pattern) = DATA_BEHAVIOUR.as_ref() else {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    // Most plugin pages name no behaviour: no tokenizer for them.
+    const ATTRIBUTE: &[u8] = b"data-behaviour";
+    if !html
+        .as_bytes()
+        .windows(ATTRIBUTE.len())
+        .any(|w| w.eq_ignore_ascii_case(ATTRIBUTE))
+    {
         return BTreeSet::new();
-    };
-    pattern
-        .captures_iter(html)
-        .filter_map(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
-        .filter_map(|m| Behaviour::named(&m.as_str().to_ascii_lowercase()))
-        .collect()
+    }
+    let found = Rc::new(RefCell::new(BTreeSet::new()));
+    let into = Rc::clone(&found);
+    // How many `template` elements the tokenizer is inside: their content is
+    // inert, never an element of the page.
+    let templates = Rc::new(std::cell::Cell::new(0usize));
+    let seen = Rc::clone(&templates);
+    let opened = Rc::clone(&templates);
+    let mut rewriter = lol_html::HtmlRewriter::new(
+        lol_html::Settings {
+            element_content_handlers: vec![
+                lol_html::element!("[data-behaviour]", move |el| {
+                    if seen.get() == 0
+                        && let Some(behaviour) = el
+                            .get_attribute("data-behaviour")
+                            .and_then(|name| Behaviour::named(&name.trim().to_ascii_lowercase()))
+                    {
+                        into.borrow_mut().insert(behaviour);
+                    }
+                    Ok(())
+                }),
+                lol_html::element!("template", move |el| {
+                    opened.set(opened.get() + 1);
+                    let closed = Rc::clone(&opened);
+                    // A template always has an end tag, written or implied.
+                    let _ = el.on_end_tag(move |_| {
+                        closed.set(closed.get().saturating_sub(1));
+                        Ok(())
+                    });
+                    Ok(())
+                }),
+            ],
+            ..lol_html::Settings::default()
+        },
+        Discard,
+    );
+    // A page the tokenizer cannot finish names what it found before.
+    let _ = rewriter.write(html.as_bytes());
+    let _ = rewriter.end();
+    found.take()
 }
 
 #[cfg(test)]
@@ -213,11 +256,7 @@ mod tests {
             .collect();
         assert!(stylesheets(&others).is_empty());
         assert!(!scripts(&others).contains(&Behaviour::Map.script()));
-        assert_eq!(
-            of_script("/static/js/behaviours/map.js"),
-            Some(Behaviour::Map)
-        );
-        assert_eq!(of_script("/static/js/site-nav.js"), None);
+        assert_eq!(*MAP_SCRIPT, "/static/js/behaviours/map.js");
     }
 
     /// Every way an element can name a behaviour is read; a name outside the
@@ -234,6 +273,34 @@ mod tests {
         );
         assert!(named_in("<p>No behaviour here.</p>").is_empty());
         assert!(named_in("<div data-behaviours=\"map\"></div>").is_empty());
+    }
+
+    /// Only an element the browser builds names a behaviour: a comment, a
+    /// script's text and another attribute's value hold none, and a `>` in
+    /// an earlier quoted attribute does not hide the one that follows.
+    #[test]
+    fn only_real_elements_name_a_behaviour() {
+        for decoy in [
+            r#"<!-- <div data-behaviour="map"></div> -->"#,
+            r#"<p title='<b data-behaviour="map">'>text</p>"#,
+            r#"<p title="x data-behaviour=map y">text</p>"#,
+            r#"<script type="text/plain"><div data-behaviour="map"></div></script>"#,
+            r#"<textarea><div data-behaviour="map"></div></textarea>"#,
+            r#"<template><div data-behaviour="map"></div></template>"#,
+        ] {
+            assert!(named_in(decoy).is_empty(), "{decoy}");
+        }
+        let hidden = r#"<div title="a > b" data-behaviour="map"></div>"#;
+        assert_eq!(
+            named_in(hidden).into_iter().collect::<Vec<_>>(),
+            [Behaviour::Map]
+        );
+        assert_eq!(
+            named_in(r#"<DIV DATA-BEHAVIOUR="MAP"></DIV>"#)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [Behaviour::Map]
+        );
     }
 
     #[test]

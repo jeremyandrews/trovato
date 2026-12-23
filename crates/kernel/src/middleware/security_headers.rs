@@ -149,7 +149,7 @@ impl SecurityHeaders {
     /// `origin`, the tile server's (`display::map::MapTiles::origin`): only
     /// `img-src` changes, in the policies a [`MapPolicy`] response gets.
     /// `None` (maps off) leaves them the plain policies.
-    pub(crate) fn with_tile_origin(mut self, origin: Option<&str>) -> Self {
+    pub fn with_tile_origin(mut self, origin: Option<&str>) -> Self {
         let Some(origin) = origin else {
             return self;
         };
@@ -786,31 +786,39 @@ mod tests {
     }
 
     /// Only the page cache, restoring a page stored with a map, and the
-    /// scope above make the extension.
+    /// scope above make the extension; only the one way a page attaches an
+    /// asset (`routes::helpers::merge_page_assets`) records a map page for
+    /// that scope. Comments are not calls.
     #[test]
     fn only_the_kernel_marks_a_map_page() {
-        fn callers(dir: &std::path::Path, found: &mut Vec<String>) {
+        fn callers(dir: &std::path::Path, call: &str, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    callers(&path, found);
+                    callers(&path, call, found);
                 } else if path.extension().is_some_and(|e| e == "rs")
                     && !path.ends_with("middleware/security_headers.rs")
                 {
                     let source = std::fs::read_to_string(&path).unwrap();
-                    for _ in source.matches("MapPolicy::tiles()") {
+                    let code = source
+                        .lines()
+                        .filter(|line| !line.trim_start().starts_with("//"))
+                        .flat_map(|line| line.matches(call));
+                    for _ in code {
                         found.push(path.display().to_string());
                     }
                 }
             }
         }
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut found = Vec::new();
-        callers(&src, &mut found);
-        assert_eq!(
-            found,
-            [src.join("middleware/page_cache.rs").display().to_string()]
-        );
+        for (call, only) in [
+            ("MapPolicy::tiles(", "middleware/page_cache.rs"),
+            ("record_map_page(", "routes/helpers.rs"),
+        ] {
+            let mut found = Vec::new();
+            callers(&src, call, &mut found);
+            assert_eq!(found, [src.join(only).display().to_string()], "{call}");
+        }
     }
 
     const OSM: &str = "https://tile.openstreetmap.org";

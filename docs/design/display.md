@@ -1261,13 +1261,21 @@ hides the list:
   and does not zoom (`scrollWheelZoom: false`).
 - The attribution is always shown, inside the map at every width.
 - A marker is a `button` named for its place (its number shown when it has
-  one). It opens a popup holding the place's menu, a copy of the list's,
-  open, with the same links. The popup's content is excluded from Leaflet's
+  one). It opens a popup holding the place's menu, a copy of the list's made
+  when the popup first opens, open, with the same links. With the menu open
+  the popup is measured again: no taller than the map (it scrolls inside
+  when it must) and moved into view. The popup's content is excluded from Leaflet's
   click and scroll handling (`L.DomEvent.disableClickPropagation` and
   `disableScrollPropagation`) and nothing calls `preventDefault` on a click
   in it, so its links navigate. Escape in the popup closes it and puts focus
   back on the marker; a popup opened from the keyboard takes focus.
-- With reduced motion asked for, zooming and panning do not animate.
+- With reduced motion asked for, nothing animates: zooms, pans (the
+  keyboard's and a popup's, which Leaflet would animate) and the glide after
+  a drag.
+- Maps in rows a pager appends in place (`load-more.js`,
+  `display:rows-added`) are watched as the page's first ones are; they draw
+  when the page attached the map module and the tile server, as the first
+  page of a gather drawing the look has.
 - When a tile fails the map says so once, under the map; markers, popups
   and links keep working.
 - Without script, with maps switched off (the module is then not attached),
@@ -1280,7 +1288,9 @@ Leaflet's stylesheet and the tile server, each once, through
 That call records that the page has a map; `middleware::edge_cache` turns
 the record into the `MapPolicy` response extension, the page cache stores it
 with the entry (`cache::page::Entry::map`; an entry stored before reads as no
-map) and restores it on a hit, and `middleware::security_headers` adds the
+map) and restores it on a hit (its key carries a digest of the tile settings,
+`display::map::cache_version`, so a page written under other settings is
+never served), and `middleware::security_headers` adds the
 tile origin to `img-src` on a success only, beside the frame exception when
 both apply, keeping report only mode and the report address. An error page
 that replaced a map page's body, and a `304`, get the plain policy. Leaflet's
@@ -1292,8 +1302,11 @@ source, script or stylesheet.
 (`routes::plugin_api`, `themed_response`) gets every kernel behaviour its
 markup names in a `data-behaviour` attribute (`behaviour::named_in`), not
 only `map`: each module once, as a lens's are. No plugin call is added: the
-markup is read in the kernel. A plugin's admin page (`page--admin.html`)
-attaches no behaviours, as before, so a map there stays its list. A plugin
+markup is read in the kernel, by an HTML tokenizer (`lol_html`), so a
+comment, a script's text, a template's inert content or words inside
+another attribute name nothing. A plugin's admin page (`page--admin.html`)
+attaches no behaviours and gains no tile server, as before, so a map there
+stays its list. A plugin
 names no tile server; it has none to name.
 
 **The look.** `map` (`looks/map.look.toml`, values in `display/map.rs`)
@@ -1315,14 +1328,17 @@ links exactly as in "Open in maps".
 
 **Checks.** `crates/kernel/tests/map_test.rs`: the policy with and without a
 map on a rendered item page, a page cache hit, a plugin's page with and
-without the markup, an error page, maps off, and a place name with markup and
-quotes; unit tests in `security_headers` (a `304`, report only, the frame
+without the markup (and with text that only looks like it), a plugin's admin
+page, an error page, maps off, a cached map page after the tile settings
+change, and a place name with markup and quotes; unit tests in `security_headers` (a `304`, report only, the frame
 exception), `display::map` (bad settings, Leaflet's hashes),
 `display::behaviour`, `routes::helpers` and the look catalogue.
 `tests/admin-a11y/specs/b627.spec.mjs` in Chromium (and WebKit with `npm run
 test:webkit`) at 390 and 1440 pixels, the tile server answered by the test:
 markers, the popup and its links, the keyboard, no script and refused tiles,
-with axe on each page. `performance_test`
+with axe on each page; and a map below the window that loads nothing until
+scrolled near, a small map's popup, a map in appended rows and reduced
+motion. Every request to another origin is answered or refused by the test. `performance_test`
 (`a_page_of_maps_costs_the_same_at_5_and_20_places`) holds a page of 5 and 20
 maps to the same statements and plugin calls.
 

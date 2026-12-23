@@ -76,6 +76,13 @@ async fn app(customize: impl FnOnce(&mut trovato_kernel::config::Config)) -> Tes
             .ok();
         pool.close().await;
     });
+    build(customize).await
+}
+
+/// An app over the shared database and Redis with the page cache on and
+/// `customize` applied: [`app`]'s, once the plugin is enabled, and a second
+/// app with other settings beside it.
+async fn build(customize: impl FnOnce(&mut trovato_kernel::config::Config)) -> TestApp {
     let app = TestApp::with_config(|config| {
         config.database_max_connections = 4;
         config.runtime.page_cache.ttl_secs = 300;
@@ -346,6 +353,110 @@ fn a_plugin_page_with_the_map_markup_loads_tiles_and_no_other_does() {
             "an error page loads no tiles: {p}"
         );
         assert!(!p.contains(TILES), "{p}");
+    });
+}
+
+/// Markup that only looks like a map (in a comment, a script's text, another
+/// attribute's value) makes no page with a map: no module, no stylesheet, no
+/// tile server and no tile origin. Nor does the map markup on a plugin's
+/// admin page, which draws no page behaviours: there it stays its list.
+#[test]
+fn text_that_only_looks_like_a_map_and_an_admin_page_load_no_tiles() {
+    run_test(async {
+        let app = app(|_| {}).await;
+
+        let decoy = get(
+            &app,
+            &unique("/tpa/map").replace("?map=", "?not-a-map&map="),
+        )
+        .await;
+        assert_eq!(decoy.status(), StatusCode::OK);
+        let p = policy(&decoy);
+        let html = body(decoy).await;
+        assert!(
+            html.contains("A title with markup in it."),
+            "the decoy page"
+        );
+        assert_no_map(&p, &html, "a plugin's page naming a map only in text");
+
+        let (_id, cookies) = common::user_holding(
+            &app,
+            "b627admin",
+            &["access administration pages", "write test notes"],
+        )
+        .await;
+        let response = app
+            .request_with_cookies(
+                Request::get("/admin/tpa/dashboard?map")
+                    .header(header::HOST, HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let p = policy(&response);
+        let html = body(response).await;
+        assert!(
+            html.contains("tpa-admin-content"),
+            "the plugin's admin page"
+        );
+        assert!(
+            html.contains("<span class=\"map__name\">Monteriggioni</span>"),
+            "the list of places"
+        );
+        assert_no_map(&p, &html, "a plugin's admin page with the map markup");
+    });
+}
+
+/// A page cached with a map is not served once the tile settings change:
+/// with maps turned off, the same address renders again, as a list with no
+/// map module and no tile origin; with another server, it names that one.
+#[test]
+fn a_cached_map_page_is_not_served_after_the_tile_settings_change() {
+    run_test(async {
+        let app = app(|_| {}).await;
+        let path = unique("/tpa/map");
+        let first = get(&app, &path).await;
+        assert_eq!(cache_marker(&first).as_deref(), Some("miss"));
+        let second = get(&app, &path).await;
+        assert_eq!(cache_marker(&second).as_deref(), Some("hit"));
+        let p = policy(&second);
+        assert_map_page(&p, &body(second).await, "cached with maps on");
+
+        let off = build(|config| config.runtime.map_tiles = None).await;
+        let response = get(&off, &path).await;
+        assert_ne!(cache_marker(&response).as_deref(), Some("hit"));
+        let p = policy(&response);
+        let html = body(response).await;
+        assert!(!p.contains(TILES), "{p}");
+        assert!(!html.contains("behaviours/map.js"), "maps off");
+        assert!(!html.contains("data-trovato-map-tiles"), "maps off");
+
+        let other = build(|config| {
+            let tiles = trovato_kernel::display::map::MapTiles::from_lookup(&|name| match name {
+                "MAP_TILE_URL" => Some("https://tiles.example.org/{z}/{x}/{y}.png".to_string()),
+                "MAP_TILE_ATTRIBUTION" => Some("Example tiles".to_string()),
+                _ => None,
+            })
+            .unwrap();
+            config.runtime.security_headers = config
+                .runtime
+                .security_headers
+                .clone()
+                .with_tile_origin(tiles.as_ref().map(|t| t.origin()));
+            config.runtime.map_tiles = tiles;
+        })
+        .await;
+        let response = get(&other, &path).await;
+        assert_ne!(cache_marker(&response).as_deref(), Some("hit"));
+        let p = policy(&response);
+        let html = body(response).await;
+        assert!(p.contains("https://tiles.example.org"), "{p}");
+        assert!(!p.contains(TILES), "{p}");
+        assert!(html.contains("data-url=\"https://tiles.example.org/{z}/{x}/{y}.png\""));
+        assert!(html.contains("Example tiles"));
+        assert!(!html.contains("tile.openstreetmap.org"));
     });
 }
 

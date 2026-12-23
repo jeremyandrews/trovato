@@ -4,17 +4,21 @@
 // test_plugin_api's themed page /tpa/map, which writes the map markup for
 // four numbered places, one named with markup and quotes.
 //
-// The tile server is answered here, never the real one: every tile is a
-// small grey image, or refused, by the test. Each check runs at 390 and 1440
-// pixels wide, in Chromium (the `light` project) and in WebKit (the
-// `webkit` project, `npm run test:webkit`).
+// No request leaves the browser for another origin: every tile, from
+// whichever server the kernel names, is a small grey image or refused by
+// the test, a maps app is a stub, and anything else is refused and
+// recorded. Most checks run at 390 and 1440 pixels wide, in Chromium (the
+// `light` project) and in WebKit (the `webkit` project, `npm run
+// test:webkit`).
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import zlib from 'node:zlib';
 
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'];
 const WIDTHS = [390, 1440];
-const TILES = /^https:\/\/tile\.openstreetmap\.org\/(\d+)\/(\d+)\/(\d+)\.png$/;
+// A tile's path on any server: /{z}/{x}/{y}, an extension or a suffix after.
+const TILE_PATH = /\/(\d+)\/(\d+)\/(\d+)[^/]*$/;
+const MAP_APPS = /^https:\/\/(maps\.apple\.com|www\.google\.com|www\.openstreetmap\.org)\//;
 const PLACE = '/item/b5470000-0000-4000-8000-000000000302';
 const PLACE_NAME = 'Mercato & Duomo, San Gimignano';
 const PLUGIN_PAGE = '/tpa/map';
@@ -65,40 +69,51 @@ async function expectNoAxeViolations(page, label) {
 }
 
 /**
- * Open `path` at `width`, the tile server answered (`tiles`: 'serve' or
- * 'refuse') and every tile asked for recorded, the maps apps answered too.
+ * Open `path` at `width`. Every request to another origin is answered here
+ * before it leaves the browser: a tile (any server's `/{z}/{x}/{y}` image)
+ * is a grey square or refused (`tiles`: 'serve' or 'refuse') and recorded,
+ * a maps app page is a stub, and anything else is refused and recorded in
+ * `outside`. Nothing reaches a real tile server, whichever one the kernel
+ * names.
  */
-async function open(browser, info, path, { width = 1440, tiles = 'serve', blockScripts = false } = {}) {
+async function open(browser, info, path, { width = 1440, tiles = 'serve', blockScripts = false, reducedMotion = 'no-preference' } = {}) {
+  const origin = new URL(info.project.use.baseURL).origin;
   const context = await browser.newContext({
     baseURL: info.project.use.baseURL,
     storageState: '.auth/admin.json',
     viewport: { width, height: width < 768 ? 844 : 900 },
+    reducedMotion,
   });
   const page = await context.newPage();
   const asked = [];
   const outside = [];
-  await context.route(TILES, (route) => {
-    asked.push(route.request().url());
-    return tiles === 'serve'
-      ? route.fulfill({ status: 200, contentType: 'image/png', body: TILE })
-      : route.abort('failed');
+  const leaflet = [];
+  await context.route((url) => url.origin !== origin, (route) => {
+    const url = route.request().url();
+    if (TILE_PATH.test(new URL(url).pathname)) {
+      asked.push(url);
+      return tiles === 'serve'
+        ? route.fulfill({ status: 200, contentType: 'image/png', body: TILE })
+        : route.abort('failed');
+    }
+    if (MAP_APPS.test(url)) {
+      return route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>maps</title><p>maps</p>' });
+    }
+    outside.push(url);
+    return route.abort('blockedbyclient');
   });
-  await context.route(/^https:\/\/(maps\.apple\.com|www\.google\.com|www\.openstreetmap\.org)\//, (route) =>
-    route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>maps</title><p>maps</p>' }),
-  );
   if (blockScripts) await page.route(/\.m?js(\?|$)/, (route) => route.abort());
   page.on('request', (request) => {
-    const url = new URL(request.url());
-    if (url.origin !== new URL(info.project.use.baseURL).origin && !TILES.test(request.url())) outside.push(request.url());
+    if (request.url().includes('/static/vendor/leaflet/leaflet.js')) leaflet.push(request.url());
   });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const response = await page.goto(path, { waitUntil: 'networkidle' });
   expect(response.status(), path).toBe(200);
-  return { context, page, asked, outside, errors, response };
+  return { context, page, asked, outside, leaflet, errors, response };
 }
 
-const zooms = (asked) => asked.map((u) => Number(u.match(TILES)[1]));
+const zooms = (asked) => asked.map((u) => Number(new URL(u).pathname.match(TILE_PATH)[1]));
 
 for (const width of WIDTHS) {
   test.describe(`at ${width} pixels`, () => {
@@ -254,5 +269,120 @@ test('a page without a map loads no map, script or tile', async ({ browser }, in
   expect(response.headers()['content-security-policy']).not.toContain('tile.openstreetmap.org');
   expect(await page.locator('script[src*="behaviours/map.js"], link[href*="leaflet"]').count()).toBe(0);
   expect(asked).toEqual([]);
+  await context.close();
+});
+
+test('a map below the window loads neither Leaflet nor a tile until the visitor scrolls near it', async ({ browser }, info) => {
+  const { context, page, asked, leaflet, outside } = await open(browser, info, `${PLUGIN_PAGE}?far`, { width: 390 });
+  const map = page.locator('[data-behaviour="map"]');
+  // The page has settled with the map far below: nothing asked for.
+  await expect(page.locator('script[src*="behaviours/map.js"]')).toHaveCount(1);
+  expect(leaflet).toEqual([]);
+  expect(asked).toEqual([]);
+  await expect(map).not.toHaveClass(/map--drawn/);
+  await expect(map.locator('.map__places')).toBeVisible();
+  // Scrolled near, it draws and asks for tiles.
+  await map.scrollIntoViewIfNeeded();
+  await expect(map).toHaveClass(/map--drawn/);
+  expect(leaflet).toHaveLength(1);
+  await expect.poll(() => asked.length).toBeGreaterThan(0);
+  expect(outside).toEqual([]);
+  await context.close();
+});
+
+test('on a small map the popup is measured with its menu open: every link can be reached', async ({ browser }, info) => {
+  const { context, page, errors } = await open(browser, info, `${PLUGIN_PAGE}?small`, { width: 390 });
+  const map = page.locator('[data-behaviour="map"]');
+  await expect(map).toHaveClass(/map--drawn/);
+  const canvas = map.locator('.leaflet-container');
+  // The place nearest the map's top edge: its popup opens upwards.
+  const markers = map.locator('.map__marker');
+  let top = 0;
+  let topY = Infinity;
+  for (let i = 0; i < 4; i++) {
+    const y = (await markers.nth(i).boundingBox()).y;
+    if (y < topY) [top, topY] = [i, y];
+  }
+  await markers.nth(top).click();
+  const popup = map.locator('.leaflet-popup');
+  await expect(popup.locator('details[data-behaviour="open_in_maps"]')).toHaveAttribute('open', '');
+  // Once measured and moved, the popup lies inside the map, and each link
+  // can be brought into view inside it and clicked.
+  await expect.poll(async () => {
+    const box = await canvas.boundingBox();
+    const content = await popup.locator('.leaflet-popup-content-wrapper').boundingBox();
+    return content.y >= box.y - 1 && content.y + content.height <= box.y + box.height + 1;
+  }).toBe(true);
+  const links = popup.locator('a.look-maps__link');
+  await expect(links).toHaveCount(2);
+  for (let i = 0; i < 2; i++) {
+    await links.nth(i).scrollIntoViewIfNeeded();
+    const box = await canvas.boundingBox();
+    const link = await links.nth(i).boundingBox();
+    expect(link.y).toBeGreaterThanOrEqual(box.y - 1);
+    expect(link.y + link.height).toBeLessThanOrEqual(box.y + box.height + 1);
+  }
+  await Promise.all([page.waitForURL(/^https:\/\/www\.google\.com\/maps\/dir\//), links.nth(1).click()]);
+  expect(errors).toEqual([]);
+  await context.close();
+});
+
+test('a map in rows appended in place is drawn as the first ones are', async ({ browser }, info) => {
+  const { context, page, errors } = await open(browser, info, PLUGIN_PAGE);
+  await expect(page.locator('[data-behaviour="map"]').first()).toHaveClass(/map--drawn/);
+  // What `load-more.js` does with the next page's rows: append them, then
+  // say so with `display:rows-added`.
+  await page.evaluate(() => {
+    const first = document.querySelector('[data-behaviour="map"]');
+    const row = document.createElement('div');
+    row.className = 'appended-row';
+    const map = first.cloneNode(false);
+    map.removeAttribute('data-map-drawn');
+    map.removeAttribute('data-map-watched');
+    map.classList.remove('map--drawn');
+    map.setAttribute('aria-label', 'Map: one more place');
+    const list = document.createElement('ol');
+    list.className = 'map__places';
+    const place = document.createElement('li');
+    place.className = 'map__place';
+    place.dataset.lat = '43.3183';
+    place.dataset.lon = '11.3314';
+    const name = document.createElement('span');
+    name.className = 'map__name';
+    name.textContent = 'Siena';
+    place.append(name);
+    list.append(place);
+    map.append(list);
+    row.append(map);
+    first.after(row);
+    row.dispatchEvent(new CustomEvent('display:rows-added', { bubbles: true, detail: { rows: [row] } }));
+  });
+  const added = page.locator('.appended-row [data-behaviour="map"]');
+  await added.scrollIntoViewIfNeeded();
+  await expect(added).toHaveClass(/map--drawn/);
+  await expect(added.getByRole('button', { name: 'Siena' })).toBeVisible();
+  expect(errors).toEqual([]);
+  await context.close();
+});
+
+test('with reduced motion asked for, an arrow key pans the map without animating', async ({ browser }, info) => {
+  const { context, page } = await open(browser, info, PLUGIN_PAGE, { reducedMotion: 'reduce' });
+  const map = page.locator('[data-behaviour="map"]');
+  await expect(map).toHaveClass(/map--drawn/);
+  // Leaflet marks an animated pan with `leaflet-pan-anim` on its map pane.
+  await page.evaluate(() => {
+    const pane = document.querySelector('[data-behaviour="map"] .leaflet-map-pane');
+    window.panAnimated = false;
+    new MutationObserver(() => {
+      if (pane.classList.contains('leaflet-pan-anim')) window.panAnimated = true;
+    }).observe(pane, { attributes: true, attributeFilter: ['class'] });
+  });
+  const canvas = map.locator('.leaflet-container');
+  await canvas.focus();
+  const pane = map.locator('.leaflet-map-pane');
+  const start = await pane.getAttribute('style');
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => pane.getAttribute('style')).not.toBe(start);
+  expect(await page.evaluate(() => window.panAnimated)).toBe(false);
   await context.close();
 });

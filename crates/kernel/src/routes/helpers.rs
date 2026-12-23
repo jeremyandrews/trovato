@@ -737,15 +737,20 @@ fn merge_assets_with(
     tiles: Option<&crate::display::map::MapTiles>,
     versioned: &dyn Fn(&str) -> String,
 ) {
-    use crate::display::behaviour::{Behaviour, MAP_LEAFLET, of_script};
-    // An address without its version, `?v=…`.
-    let bare = |address: &str| address.split('?').next().unwrap_or(address).to_string();
-    let current = |context: &tera::Context, key: &str| -> Vec<String> {
+    use crate::display::behaviour::{Behaviour, MAP_LEAFLET, MAP_SCRIPT};
+    if stylesheets.is_empty() && scripts.is_empty() {
+        return;
+    }
+    // A module address, its version `?v=…` aside, that is the map's.
+    let is_map = |address: &String| address.split('?').next() == Some(MAP_SCRIPT.as_str());
+    let current = |context: &mut tera::Context, key: &str| -> Vec<String> {
         context
-            .get(key)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .remove(key)
+            .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default()
     };
+    let had_sheets = context.contains_key("page_stylesheets");
+    let had_modules = context.contains_key("display_behaviours");
     let mut sheets = current(context, "page_stylesheets");
     let mut modules = current(context, "display_behaviours");
     let add = |list: &mut Vec<String>, item: &str| {
@@ -757,13 +762,16 @@ fn merge_assets_with(
     for item in scripts {
         add(&mut modules, item);
     }
-    let mut add_sheets: Vec<String> = stylesheets.to_vec();
-    let is_map = |m: &String| of_script(&bare(m)) == Some(Behaviour::Map);
+    for item in stylesheets {
+        add(&mut sheets, item);
+    }
     if modules.iter().any(is_map) {
         match tiles {
             Some(tiles) => {
                 let used = [Behaviour::Map].into_iter().collect();
-                add_sheets.extend(crate::display::behaviour::stylesheets(&used));
+                for item in crate::display::behaviour::stylesheets(&used) {
+                    add(&mut sheets, &item);
+                }
                 context.insert(
                     "map_tiles",
                     &serde_json::json!({
@@ -778,13 +786,10 @@ fn merge_assets_with(
             None => modules.retain(|m| !is_map(m)),
         }
     }
-    for item in &add_sheets {
-        add(&mut sheets, item);
-    }
-    if !sheets.is_empty() || context.contains_key("page_stylesheets") {
+    if !sheets.is_empty() || had_sheets {
         context.insert("page_stylesheets", &sheets);
     }
-    if !modules.is_empty() || context.contains_key("display_behaviours") {
+    if !modules.is_empty() || had_modules {
         context.insert("display_behaviours", &modules);
     }
 }

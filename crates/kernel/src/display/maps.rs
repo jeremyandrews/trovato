@@ -61,8 +61,9 @@ impl Point {
     }
 }
 
-/// One coordinate as a link writes it.
-fn degrees(value: f64) -> String {
+/// One coordinate as a link or a map writes it: at most six decimals, no
+/// trailing zeros.
+pub(super) fn degrees(value: f64) -> String {
     let text = format!("{value:.6}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     if text == "-0" {
@@ -293,12 +294,6 @@ fn shown(n: f64) -> String {
     } else {
         degrees(n)
     }
-}
-
-/// One coordinate as a page writes it: at most six decimals, no trailing
-/// zeros.
-pub fn written(value: f64) -> String {
-    degrees(value)
 }
 
 #[cfg(test)]

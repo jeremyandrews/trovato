@@ -138,8 +138,14 @@ async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl
     };
     // A page links the stylesheets and scripts of the build that rendered it,
     // so servers with other files, after an upgrade or during one, keep their
-    // pages apart.
-    let key = format!("{key}:{}", state.theme().all_assets_version());
+    // pages apart; and a page with a map writes the tile server, its
+    // attribution and the map module as the install's settings were, so a
+    // change to them (maps off, another server) keeps pages apart too.
+    let key = format!(
+        "{key}:{}:{}",
+        state.theme().all_assets_version(),
+        crate::display::map::cache_version(state.runtime().map_tiles.as_ref())
+    );
     let head = *request.method() == Method::HEAD;
     let path = STORE_GATE_ACTIVE
         .load(Ordering::Relaxed)

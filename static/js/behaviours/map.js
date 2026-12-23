@@ -30,6 +30,10 @@
 //   `preventDefault` on a click inside it, so its links navigate
 //   ("Reusing the menu in a map spread plugin").
 // - When tiles fail to load the map says so once; markers and links work.
+// - With reduced motion asked for, nothing animates: zooms, pans (the
+//   keyboard's and a popup's too) and the glide after a drag.
+// - Maps in rows a pager appends later (`display:rows-added`) are watched
+//   as the page's first ones are.
 
 const MAP = '[data-behaviour="map"]';
 const MENU = 'details[data-behaviour="open_in_maps"]';
@@ -162,7 +166,16 @@ async function draw(root) {
     zoomAnimation: !reduced,
     fadeAnimation: !reduced,
     markerZoomAnimation: !reduced,
+    inertia: !reduced,
   });
+  if (reduced) {
+    // Leaflet animates a pan unless told not to, and its keyboard and popup
+    // pans do not tell it: every pan here jumps.
+    const panBy = map.panBy;
+    map.panBy = function (offset, options) {
+      return panBy.call(this, offset, { ...options, animate: false });
+    };
+  }
   L.control
     .zoom({
       zoomInTitle: word(root, "labelZoomIn", "Zoom in"),
@@ -200,14 +213,21 @@ async function draw(root) {
       popupAnchor: [0, -14],
     });
     const marker = L.marker([place.lat, place.lon], { icon, keyboard: false, title: "", riseOnHover: true });
-    const content = popupContent(L, place);
-    // Escape inside the popup closes it and puts focus back on its marker.
-    content.addEventListener("keydown", (key) => {
-      if (key.key !== "Escape") return;
-      marker.closePopup();
-      button.focus();
-    });
-    marker.bindPopup(content, { maxWidth: 300, autoPanPadding: [16, 16] });
+    // Built when the popup first opens, then kept: a map of many places
+    // copies no menu the visitor never opens.
+    let content = null;
+    const popupFor = () => {
+      if (content) return content;
+      content = popupContent(L, place);
+      // Escape inside the popup closes it and puts focus back on its marker.
+      content.addEventListener("keydown", (key) => {
+        if (key.key !== "Escape") return;
+        marker.closePopup();
+        button.focus();
+      });
+      return content;
+    };
+    marker.bindPopup(popupFor, { maxWidth: 300, autoPanPadding: [16, 16] });
     button.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") byKeyboard = true;
     });
@@ -219,22 +239,26 @@ async function draw(root) {
     });
     marker.on("popupopen", (event) => {
       button.setAttribute("aria-expanded", "true");
-      const popup = event.popup.getElement();
-      const closeButton = popup?.querySelector(".leaflet-popup-close-button");
+      const popup = event.popup;
+      const closeButton = popup.getElement()?.querySelector(".leaflet-popup-close-button");
       if (closeButton) {
         closeButton.setAttribute("aria-label", close);
         closeButton.title = close;
       }
       // After the click that opened the popup has reached the document,
       // where the maps menu module closes every open menu outside the
-      // one clicked: then the popup's menu opens, and takes focus when the
+      // one clicked: then the popup's menu opens, the popup is measured
+      // again for its open menu (no taller than the map, scrolling inside
+      // when it must, and moved into view), and it takes focus when the
       // keyboard opened it.
       const keyboard = byKeyboard;
       byKeyboard = false;
       window.setTimeout(() => {
-        const copy = content.querySelector(MENU);
+        const copy = popupFor().querySelector(MENU);
         if (copy) copy.open = true;
-        if (keyboard) (content.querySelector(".look-maps__links a[href]") || content.querySelector("summary"))?.focus();
+        popup.options.maxHeight = Math.max(96, canvas.clientHeight - 64);
+        if (popup.isOpen()) popup.update();
+        if (keyboard) (popupFor().querySelector(".look-maps__links a[href]") || popupFor().querySelector("summary"))?.focus();
       }, 0);
     });
     marker.on("popupclose", (event) => {
@@ -260,30 +284,43 @@ async function draw(root) {
   root.dataset.mapDrawn = "true";
 }
 
-function watch() {
-  const roots = [...document.querySelectorAll(MAP)];
-  if (roots.length === 0) return;
-  if (!("IntersectionObserver" in window)) {
-    for (const root of roots) draw(root);
-    return;
+// Drawn when it comes near the window, not before: a map below the fold
+// loads neither Leaflet nor a tile until the visitor scrolls towards it.
+const observer =
+  "IntersectionObserver" in window
+    ? new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            observer.unobserve(entry.target);
+            draw(entry.target);
+          }
+        },
+        { rootMargin: "300px 0px" },
+      )
+    : null;
+
+/** Watch each map in `roots` that is not drawn or watched yet. */
+function watch(roots) {
+  for (const root of roots) {
+    if (root.dataset.mapWatched) continue;
+    root.dataset.mapWatched = "true";
+    if (observer) observer.observe(root);
+    else draw(root);
   }
-  // Drawn when it comes near the window, not before: a map below the fold
-  // loads neither Leaflet nor a tile until the visitor scrolls towards it.
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        observer.unobserve(entry.target);
-        draw(entry.target);
-      }
-    },
-    { rootMargin: "300px 0px" },
-  );
-  for (const root of roots) observer.observe(root);
 }
 
 if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", watch);
+  document.addEventListener("DOMContentLoaded", () => watch(document.querySelectorAll(MAP)));
 } else {
-  watch();
+  watch(document.querySelectorAll(MAP));
 }
+
+// Rows a pager appended in place (`load-more.js`) may hold maps of their
+// own: watched as the first page's are.
+document.addEventListener("display:rows-added", (event) => {
+  for (const node of event.detail?.rows ?? []) {
+    if (!(node instanceof Element)) continue;
+    watch(node.matches(MAP) ? [node] : node.querySelectorAll(MAP));
+  }
+});

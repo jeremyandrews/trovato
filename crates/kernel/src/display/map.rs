@@ -12,7 +12,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::maps::{Point, links, located, origin_label, written};
+use super::maps::{Point, degrees, links, located, origin_label};
 use super::plan::DisplayInput;
 
 /// OpenStreetMap's own tile server, the default.
@@ -48,6 +48,10 @@ pub struct MapTiles {
     attribution: String,
     /// Where those words link, when anywhere.
     attribution_url: Option<String>,
+    /// A short digest of the three settings, part of every page cache key
+    /// ([`cache_version`]).
+    #[serde(skip)]
+    version: String,
 }
 
 impl MapTiles {
@@ -88,12 +92,34 @@ impl MapTiles {
             None if own_server => Some(DEFAULT_ATTRIBUTION_URL.to_string()),
             None => None,
         };
-        Ok(Some(Self {
+        Ok(Some(Self::new(url, origin, attribution, attribution_url)))
+    }
+
+    /// The settings with their digest.
+    fn new(
+        url: String,
+        origin: String,
+        attribution: String,
+        attribution_url: Option<String>,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for part in [
+            url.as_str(),
+            attribution.as_str(),
+            attribution_url.as_deref().unwrap_or(""),
+        ] {
+            digest.update(part.as_bytes());
+            digest.update([0]);
+        }
+        let version = hex::encode(&digest.finalize()[..6]);
+        Self {
             url,
             origin,
             attribution,
             attribution_url,
-        }))
+            version,
+        }
     }
 
     /// The tile address, `{z}`, `{x}` and `{y}` in it.
@@ -120,29 +146,65 @@ impl MapTiles {
 impl Default for MapTiles {
     /// OpenStreetMap's own tile server with its attribution.
     fn default() -> Self {
-        Self {
-            url: DEFAULT_TILE_URL.to_string(),
-            origin: "https://tile.openstreetmap.org".to_string(),
-            attribution: DEFAULT_ATTRIBUTION.to_string(),
-            attribution_url: Some(DEFAULT_ATTRIBUTION_URL.to_string()),
-        }
+        Self::new(
+            DEFAULT_TILE_URL.to_string(),
+            "https://tile.openstreetmap.org".to_string(),
+            DEFAULT_ATTRIBUTION.to_string(),
+            Some(DEFAULT_ATTRIBUTION_URL.to_string()),
+        )
     }
 }
 
-/// The origin of a tile address, or why the address cannot be one.
+/// What a page cache key carries of the install's maps: the digest of the
+/// tile settings, or `off`. A page stores the tile server, its attribution
+/// and whether the map module is attached in its HTML, so a page cached
+/// before the settings changed is never served after.
+pub fn cache_version(tiles: Option<&MapTiles>) -> &str {
+    tiles.map_or("off", |t| t.version.as_str())
+}
+
+/// The origin of a tile address, or why the address cannot be one. The
+/// error never repeats the address: one may hold a key for the tile service.
 fn tile_origin(url: &str) -> Result<String, String> {
     let bad = |why: &str| {
         format!(
-            "{TILE_URL_SETTING} {why} (it is {url:?}); for example {DEFAULT_TILE_URL}, or empty to turn maps off"
+            "{TILE_URL_SETTING} {why}; for example {DEFAULT_TILE_URL}, or empty to turn maps off"
         )
     };
-    if !url.starts_with("https://") {
+    let Some(rest) = url.strip_prefix("https://") else {
         return Err(bad("must start with https://"));
-    }
+    };
     for part in ["{z}", "{x}", "{y}"] {
         if !url.contains(part) {
             return Err(bad(&format!("must hold {part}")));
         }
+    }
+    // One fixed server: a host of letters, digits, dots and hyphens, an
+    // optional port of digits, then the path. No placeholder, wildcard or
+    // account in it, so every tile comes from the one origin the policy
+    // allows.
+    let authority_end = rest
+        .find('/')
+        .ok_or_else(|| bad("must have a path after its host"))?;
+    let authority = &rest[..authority_end];
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    let port_ok =
+        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()));
+    if !host_ok || !port_ok {
+        return Err(bad(
+            "must name one host, and a port when it needs one, before its path, with no placeholder or wildcard in either",
+        ));
+    }
+    // A fragment never reaches the server: the coordinates in it would be lost.
+    if url.contains('#') {
+        return Err(bad("must not hold a fragment (#)"));
     }
     // What is left once the three are filled must be a plain address: no
     // other placeholder (a `{s}` would need every subdomain allowed), no
@@ -161,23 +223,17 @@ fn tile_origin(url: &str) -> Result<String, String> {
         ));
     }
     let parsed = url::Url::parse(&filled).map_err(|_| bad("is not an address"))?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(bad("must be a plain https address"));
-    }
-    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
-        return Err(bad("must name a host"));
+    let Some(parsed_host) = parsed.host_str().filter(|h| h.eq_ignore_ascii_case(host)) else {
+        return Err(bad("must name its host plainly"));
     };
-    if !url.starts_with(&format!("https://{host}")) {
-        // The placeholders are in the path, never in the host.
-        return Err(bad("must name its host before any placeholder"));
-    }
     Ok(match parsed.port() {
-        Some(port) => format!("https://{host}:{port}"),
-        None => format!("https://{host}"),
+        Some(port) => format!("https://{parsed_host}:{port}"),
+        None => format!("https://{parsed_host}"),
     })
 }
 
-/// An attribution link: an `https` or `http` address.
+/// An attribution link: an `https` or `http` address. The error never
+/// repeats the address.
 fn link(raw: &str) -> Result<String, String> {
     let parsed = url::Url::parse(raw)
         .ok()
@@ -186,7 +242,7 @@ fn link(raw: &str) -> Result<String, String> {
     match parsed {
         Some(_) => Ok(raw.to_string()),
         None => Err(format!(
-            "{ATTRIBUTION_URL_SETTING} must be an https:// or http:// address (it is {raw:?})"
+            "{ATTRIBUTION_URL_SETTING} must be an https:// or http:// address"
         )),
     }
 }
@@ -265,8 +321,8 @@ fn place(
         // What the shared menu template reads: the name on its button.
         "button": label,
         "numbered": false,
-        "lat": written(point.lat()),
-        "lon": written(point.lon()),
+        "lat": degrees(point.lat()),
+        "lon": degrees(point.lon()),
         "number": number,
         "origin_label": origin_label,
         "links": if menu { links(point, settings) } else { Vec::new() },
@@ -333,6 +389,17 @@ mod tests {
             "https://tile.example.org/{z}/\n{x}/{y}.png",
             "tile.openstreetmap.org/{z}/{x}/{y}.png",
             "javascript:{z}{x}{y}",
+            // A wildcard host would let a map page load images from many.
+            "https://*.example.org/{z}/{x}/{y}.png",
+            "https://*/{z}/{x}/{y}.png",
+            // A placeholder in the port names another origin per zoom.
+            "https://tiles.example.org:{z}/{x}/{y}.png",
+            // A fragment never reaches the server.
+            "https://tiles.example.org/{z}/{x}#{y}",
+            "https://tiles.example.org/{z}/{x}/{y}.png#top",
+            "https://tiles.example.org",
+            "https://tiles.example.org?{z}/{x}/{y}",
+            "https://[::1]/{z}/{x}/{y}.png",
         ] {
             let err = tiles(&[(TILE_URL_SETTING, bad), (ATTRIBUTION_SETTING, "x")]);
             assert!(
@@ -344,6 +411,75 @@ mod tests {
         assert!(err.contains(ATTRIBUTION_URL_SETTING), "{err}");
         let err = tiles(&[(ATTRIBUTION_SETTING, "two\nlines")]).unwrap_err();
         assert!(err.contains(ATTRIBUTION_SETTING), "{err}");
+    }
+
+    /// A refused address may hold an account or a key for the tile service:
+    /// the error says what is wrong without repeating it.
+    #[test]
+    fn a_refused_address_is_not_repeated() {
+        for (setting, secret) in [
+            (
+                TILE_URL_SETTING,
+                "https://user:s3cret@tiles.example.org/{z}/{x}/{y}.png",
+            ),
+            (
+                TILE_URL_SETTING,
+                "http://tiles.example.org/{z}/{x}/{y}.png?key=s3cret",
+            ),
+            (
+                TILE_URL_SETTING,
+                "https://*.example.org/{z}/{x}/{y}.png?key=s3cret",
+            ),
+        ] {
+            let err = tiles(&[(setting, secret), (ATTRIBUTION_SETTING, "x")]).unwrap_err();
+            assert!(err.contains(setting), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+        let err =
+            tiles(&[(ATTRIBUTION_URL_SETTING, "ftp://user:s3cret@example.org/")]).unwrap_err();
+        assert!(err.contains(ATTRIBUTION_URL_SETTING), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+
+    /// Each change to the tile settings, and turning maps off, gives the
+    /// page cache another version, so no page written under the old
+    /// settings is served under the new.
+    #[test]
+    fn every_tile_setting_changes_the_cache_version() {
+        let osm = tiles(&[]).unwrap();
+        let osm_again = tiles(&[]).unwrap();
+        assert_eq!(
+            cache_version(osm.as_ref()),
+            cache_version(osm_again.as_ref())
+        );
+        let other = |url: &str, words: &str, link: Option<&str>| {
+            let mut set = vec![(TILE_URL_SETTING, url), (ATTRIBUTION_SETTING, words)];
+            if let Some(link) = link {
+                set.push((ATTRIBUTION_URL_SETTING, link));
+            }
+            tiles(&set).unwrap()
+        };
+        let versions = [
+            cache_version(osm.as_ref()).to_string(),
+            cache_version(None).to_string(),
+            cache_version(other("https://a.example.org/{z}/{x}/{y}.png", "A", None).as_ref())
+                .to_string(),
+            cache_version(other("https://b.example.org/{z}/{x}/{y}.png", "A", None).as_ref())
+                .to_string(),
+            cache_version(other("https://a.example.org/{z}/{x}/{y}.png", "B", None).as_ref())
+                .to_string(),
+            cache_version(
+                other(
+                    "https://a.example.org/{z}/{x}/{y}.png",
+                    "A",
+                    Some("https://a.example.org/"),
+                )
+                .as_ref(),
+            )
+            .to_string(),
+        ];
+        let distinct: std::collections::BTreeSet<_> = versions.iter().collect();
+        assert_eq!(distinct.len(), versions.len(), "{versions:?}");
     }
 
     /// Leaflet is served as published: each file's hash is the one its

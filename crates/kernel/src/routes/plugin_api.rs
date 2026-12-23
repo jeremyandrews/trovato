@@ -2133,7 +2133,15 @@ async fn themed_response(
     // attached as a lens's are: each module once, only here. A map among
     // them makes this a page with a map, which may load tiles from the
     // install's tile server and no other; the plugin cannot name another.
-    let named = crate::display::behaviour::named_in(&parsed.body);
+    // A plugin's admin page (`page--admin.html`) draws no page behaviours,
+    // so it attaches none and gains no tile server: a map there stays its
+    // list of places.
+    let admin_page = crate::theme::ThemeEngine::is_admin_path(path);
+    let named = if admin_page {
+        std::collections::BTreeSet::new()
+    } else {
+        crate::display::behaviour::named_in(&parsed.body)
+    };
     if !named.is_empty() {
         crate::routes::helpers::merge_page_assets(
             state.theme(),
@@ -2151,7 +2159,7 @@ async fn themed_response(
     // `ThemeEngine::is_admin_path`, the same one `render_page` below uses to
     // pick `page--admin.html` as a suggestion and the themed error page uses
     // to decide the same thing.
-    let shell = if crate::theme::ThemeEngine::is_admin_path(path) {
+    let shell = if admin_page {
         crate::routes::helpers::add_site_problems_banner(state, &viewer, &mut context);
         let shell =
             crate::routes::admin_nav::insert_context(state, &viewer, path, &mut context).await;
