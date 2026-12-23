@@ -241,7 +241,7 @@ it.
 | Session list, rename, revoke and revoke-others (user and admin) | user/admin | `crates/kernel/src/routes/sessions.rs` | no | P6.5 |
 | Sessions end on password change, block, reset, logout | user/operator | `crates/kernel/src/services/session_registry.rs` | no | not taught: internal (no user or developer action) |
 | Self-service API tokens (stateless, die on revoke) | user/developer | `crates/kernel/src/routes/api_token.rs` | no | P9.5 |
-| OAuth2 server (authorize, token, revoke, JWT) | developer | `crates/kernel/src/routes/oauth.rs` | no | not taught: Ritrovo issues no OAuth2 tokens |
+| OAuth2 server (authorize, token, revoke, JWT) | developer | `crates/kernel/src/routes/oauth.rs` | no | not taught: Ritrovo issues no OAuth2 tokens; `docs/mcp.md` covers it |
 | Account profile pages | user | `crates/kernel/src/routes/user_profile.rs` | no | P6.4 |
 | Self data export | user | `crates/kernel/src/routes/user_data_export.rs` | no | P6.4 |
 | Account self-delete with re-auth | user | `crates/kernel/src/routes/user_delete.rs` | no | P6.4 |

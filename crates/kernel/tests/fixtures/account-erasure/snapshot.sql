@@ -17,6 +17,10 @@ SELECT 'user_subscriptions' AS name, to_jsonb(t) AS data FROM user_subscriptions
 UNION ALL
 SELECT 'webauthn_credentials' AS name, to_jsonb(t) AS data FROM webauthn_credentials t, account WHERE id=u
 UNION ALL
+SELECT 'oauth_consent' AS name, to_jsonb(t) AS data FROM oauth_consent t, account WHERE id=u
+UNION ALL
+SELECT 'oauth_token_family' AS name, to_jsonb(t) AS data FROM oauth_token_family t, account WHERE id=u
+UNION ALL
 SELECT 'recovery_codes' AS name, to_jsonb(t) AS data FROM recovery_codes t, account WHERE id=u
 UNION ALL
 SELECT 'recovery_email_challenges' AS name, to_jsonb(t) AS data FROM recovery_email_challenges t, account WHERE id=u

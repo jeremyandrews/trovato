@@ -42,7 +42,10 @@ SH
 cat >"$WORK/server/trovato" <<'SH'
 #!/usr/bin/env bash
 case "$1 $2" in
-"config import") echo "import $(cd "$3" && ls | tr '\n' ' ')" >>"$STATE/imports" ;;
+"config import") echo "import $(cd "$3" && ls | tr '\n' ' ')${4:-}" >>"$STATE/imports" ;;
+"site static") echo "static $4: $(cd "$5" && find . -type f | sort | tr '\n' ' ')" >>"$STATE/imports" ;;
+"site item") [[ -z "${FAKE_OLD_PAGE:-}" ]] || printf '0193a5a0-0b44-7000-8000-000000000001\tpage\tpublished\tSites built with Trovato\n' ;;
+"item delete") echo "delete $3" >>"$STATE/imports" ;;
 *) echo "stub trovato: unexpected $*" >&2; exit 1 ;;
 esac
 SH
@@ -65,10 +68,21 @@ export PATH="$WORK/bin:$PATH" SETUP_SCRIPT="$WORK/setup.sh"
 
 run() { bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1; }
 
-# 1. The network's config alone.
-if run network && grep -q 'item\.0193a5a0.*variable.site_front_page.yml' "$STATE/imports" && [[ "$(wc -l <"$STATE/imports" | tr -d ' ')" == 1 ]]; then
-    ok "the network's config is imported, and nothing else without --trovato-rs"
-else bad "the network's config import"; fi
+# 1. The network's front page alone: its config, what is stored already left
+# alone, then its pictures.
+if run network &&
+    [[ "$(sed -n 1p "$STATE/imports")" == "import item.0193a5a0"*variable.site_front_page.yml*--skip-unchanged ]] &&
+    [[ "$(sed -n 2p "$STATE/imports")" == "static default: ./sites/agriturismo-puro.webp "* ]] &&
+    [[ "$(wc -l <"$STATE/imports" | tr -d ' ')" == 2 ]]; then
+    ok "the network's config and pictures are imported, and nothing else without --trovato-rs"
+else bad "the network's front page import"; cat "$STATE/imports"; fi
+
+# 1b. A site that still has the Basic Page the front page was: deleted once
+# the new page is in.
+: >"$STATE/imports"
+if FAKE_OLD_PAGE=1 run network && [[ "$(sed -n '3,$p' "$STATE/imports")" == "delete 0193a5a0-0b44-7000-8000-000000000001" ]]; then
+    ok "the page the front page was before is deleted, after the import"
+else bad "the old front page"; cat "$STATE/imports"; fi
 
 # 2. The owner is a new site account: no network user is needed, and the
 # command that sets its password reads it unechoed.
@@ -83,7 +97,7 @@ else bad "the owner's password command"; fi
 : >"$STATE/imports"
 if run network --trovato-rs "$WORK/checkout" alice &&
     sed -n 1p "$STATE/imports" | grep -q "^import item\." &&
-    sed -n 2p "$STATE/imports" | grep -q "^setup EXEC=\[kubectl --context trovato -n network exec -i pod/trovato-abc --\] BIN=\[./trovato\] ARGS=\[$WORK/checkout alice\]$"; then
+    sed -n 3p "$STATE/imports" | grep -q "^setup EXEC=\[kubectl --context trovato -n network exec -i pod/trovato-abc --\] BIN=\[./trovato\] ARGS=\[$WORK/checkout alice\]$"; then
     ok "the network import runs first, then setup.sh with the exec prefix"
 else bad "import before setup, with the exec prefix"; cat "$STATE/imports"; fi
 
@@ -126,7 +140,10 @@ cat >"$WORK/server/trovato" <<'SH'
 #!/usr/bin/env bash
 echo "trovato $*" >>"$STATE/calls"
 case "$1 $2" in
-"config import") echo "$(basename "$3") ${5:-network}: $(cd "$3" && ls | tr '\n' ' ')" >>"$STATE/imports" ;;
+"config import")
+    into=network
+    [[ "${4:-}" != --site ]] || into="$5"
+    echo "$(basename "$3") $into: $(cd "$3" && ls | tr '\n' ' ')" >>"$STATE/imports" ;;
 "config export")
     mkdir -p "$3"
     [[ -n "${5:-}" ]] || printf 'id: en\nis_default: true\nweight: 0\n' >"$3/language.en.yml" ;;
@@ -135,7 +152,7 @@ case "$1 $2" in
         echo "$p 0.107.0 enabled yes 0"
     done ;;
 "site member") printf 'alice\talice@example.invalid\towner\n' ;;
-"site static") [[ "$3" != import ]] || echo "static $4: $(cd "$5" && find . -type f)" >>"$STATE/imports" ;;
+"site static") [[ "$3" != import ]] || echo "static $4: $(cd "$5" && find . -type f | sort | tr '\n' ' ')" >>"$STATE/imports" ;;
 site\ *) ;;
 theme\ *) [[ "$3" == --help ]] || echo "$*" >>"$STATE/imports" ;;
 *) echo "stub trovato: unexpected $*" >&2; exit 1 ;;
@@ -160,11 +177,11 @@ git -C "$stock" -c user.name=t -c user.email=t@example.invalid commit -qm site
 : >"$STATE/imports"
 if env -u SETUP_SCRIPT TROVATO_SITE_REV="$(git -C "$stock" rev-parse HEAD)" bash "$HERE/load-network.sh" network --trovato-rs "$stock" alice >"$WORK/log" 2>&1 &&
     [[ "$(sed -n 1p "$STATE/imports")" == *"item.0193a5a0"* ]] &&
-    [[ "$(sed -n 2p "$STATE/imports")" == "network network: language.it.yml " ]] &&
-    [[ "$(sed -n 3p "$STATE/imports")" == "site trovato-rs: "*gather_query.site.front_listing.yml*"item_type.docs.yml item_type.front_page.yml item_type.news.yml"*variable.llms_txt.yml* ]] &&
-    [[ "$(sed -n 4p "$STATE/imports")" == "docs trovato-rs: redirect.a.yml url_alias.a.yml " ]] &&
-    [[ "$(sed -n 5,6p "$STATE/imports")" == "theme offer trovato_rs trovato-rs"$'\n'"theme set trovato.rs trovato_rs" ]] &&
-    [[ "$(sed -n 7p "$STATE/imports")" == "static trovato-rs: ./art/icon.svg" ]] &&
+    [[ "$(sed -n 3p "$STATE/imports")" == "network network: language.it.yml " ]] &&
+    [[ "$(sed -n 4p "$STATE/imports")" == "site trovato-rs: "*gather_query.site.front_listing.yml*"item_type.docs.yml item_type.front_page.yml item_type.news.yml"*variable.llms_txt.yml* ]] &&
+    [[ "$(sed -n 5p "$STATE/imports")" == "docs trovato-rs: redirect.a.yml url_alias.a.yml " ]] &&
+    [[ "$(sed -n 6,7p "$STATE/imports")" == "theme offer trovato_rs trovato-rs"$'\n'"theme set trovato.rs trovato_rs" ]] &&
+    [[ "$(sed -n 8p "$STATE/imports")" == "static trovato-rs: ./art/icon.svg " ]] &&
     ! grep -q 'plugin install' "$STATE/calls"; then
     ok "the stock site loads through the pod: the network, the language it lacks, the site's config, its docs, its theme, then its static files"
 else bad "the stock site through the real setup.sh"; cat "$STATE/imports"; fi

@@ -1226,6 +1226,14 @@ pre .tok-comment { color: var(--code-comment); }
 .notice__foot { margin-bottom: 0.75rem; }
 
 /* Buttons the account scripts drive. */
+/* The quieter of two answers: a form's own button style would paint both alike. */
+.account-page button.form-submit.button--secondary {
+    background: var(--button-secondary);
+    color: var(--gray-700);
+}
+.account-page button.form-submit.button--secondary:hover {
+    background: var(--button-secondary-hover);
+}
 .account-page .account-button {
     padding: 0.6rem 1.2rem;
     cursor: pointer;

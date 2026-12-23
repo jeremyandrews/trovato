@@ -1,0 +1,3 @@
+# The network's own site wears Manuale; every other site keeps its own theme.
+key: theme_default
+value: manuale

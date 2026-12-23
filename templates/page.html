@@ -76,7 +76,7 @@
             {% if user_can_access_admin %}<li class="site-nav__item"><a href="/admin" class="site-nav__link">{{ t(s="Admin") }}</a></li>{% endif %}
             <li class="site-nav__item"><a href="{{ language_prefix | default(value="") }}/user/profile" class="site-nav__link">{{ t(s="Profile") }}</a></li>
             {% else %}
-            <li class="site-nav__item"><a href="{{ language_prefix | default(value="") }}/user/login" class="site-nav__link">{{ t(s="Login") }}</a></li>
+            <li class="site-nav__item"><a href="{{ language_prefix | default(value="") }}/user/login" class="site-nav__link">{% include "elements/login-label.html" %}</a></li>
             {% endif %}
             {{ menu::items(links=account_entries, prefix="site-nav") }}
             {{ menu::items(links=user_tree, prefix="site-nav") }}

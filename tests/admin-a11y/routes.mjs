@@ -53,6 +53,7 @@ export const EXPECTED_UNSEEDED = new Map([
   ['/admin/config/formats/{format}/delete', 'the built-in text formats cannot be deleted'],
   ['/admin/config/redirects/{id}/edit', 'no redirect is defined'],
   ['/admin/config/redirects/{id}/delete', 'no redirect is defined'],
+  ['/admin/config/oauth/{id}/revoke', 'no app has registered itself'],
   ['/admin/config/webhooks/{id}/edit', 'no webhook endpoint is defined'],
   ['/admin/config/webhooks/{id}/delete', 'no webhook endpoint is defined'],
   ['/admin/config/webhooks/{id}/deliveries', 'no webhook endpoint is defined'],

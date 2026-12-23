@@ -179,6 +179,16 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/oauth/authorize",
+        "a person's consent to an OAuth client: a tool is what a token can call, and no token may let another program in",
+    ),
+    (
+        "POST",
+        "/oauth/register",
+        "OAuth endpoint: a client introduces itself, before it has any credential a tool call could carry",
+    ),
+    (
+        "POST",
         "/oauth/token",
         "OAuth endpoint: authenticated by the client and grant, not by a session",
     ),

@@ -1,5 +1,5 @@
 name = "trovato_oauth2"
-description = "OAuth2 authorization server with JWT tokens"
+description = "OAuth 2.1 authorization server for the MCP endpoint and the JSON API"
 version = "0.107.0"
 api_version = "0.107"
 default_enabled = false
@@ -18,6 +18,7 @@ files = [
     "migrations/002_gather_queries.sql",
     "migrations/003_roles.sql",
     "migrations/004_add_scopes_column.sql",
+    "migrations/005_registration_consent_and_families.sql",
 ]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel

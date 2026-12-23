@@ -354,7 +354,13 @@ auditing every write handler.
 
 **The bearer bypass rule.** Two systems share the `Authorization: Bearer`
 header: opaque API tokens (`middleware/api_token.rs`) and OAuth JWTs
-(`middleware/bearer_auth.rs`).
+(`middleware/bearer_auth.rs`). *Since B419g both go through one resolver*
+(`services::api_token::resolve`) and one function
+(`middleware::api_token::authenticate`); an OAuth token is held to `/mcp`, reads
+under `/api/` and `POST /api/v1/tools/{name}`, never becomes a session, and is
+checked against its sign in's row on every request. The model is in
+`docs/mcp.md`, "How the authorization works"; the tests are
+`tests/mcp_oauth_test.rs`.
 
 *The rule, and it is the correct one:* the exemption skips **CSRF only**, and
 only on plugin API routes (`routes/plugin_api.rs:305`). It is keyed on an
