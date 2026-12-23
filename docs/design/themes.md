@@ -4820,7 +4820,7 @@ rather than opening it.
   refuses).
 
 Contact sheets: [Manuale](../images/bg46c/manuale.png),
-[its regions](../images/bg46c/manuale-regions.png), the seven base themes in
+[its regions](../images/bg46c/manuale-regions.png), the seven base themes and stock in
 [light](../images/bg46c/seven-light.png) and
 [dark](../images/bg46c/seven-dark.png), and
 [the placed tiles](../images/bg46c/docs-tiles.png) on a new site and after
