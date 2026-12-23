@@ -2208,3 +2208,144 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
         }
     });
 }
+
+/// `trovato generate --media 50` writes 50 media items of the five default
+/// types, every file owned by its item; the images are published with alt
+/// text but for one in ten decorative and one in ten unpublished, neither
+/// with alt text; and the same options again write nothing.
+#[test]
+fn generate_seeds_media_items_that_own_their_files() {
+    run_test(async {
+        let db = trovato_test_utils::ScratchDb::create("genmedia").await;
+        let pool = db.pool();
+        trovato_kernel::db::run_migrations(pool)
+            .await
+            .expect("migrate");
+        // The `blog` type the generator writes posts of, and the media types
+        // `trovato_media` installs through its migrations.
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ('blog', 'Blog', '', true, 'Title', 'core', '{\"fields\": []}')",
+        )
+        .execute(pool)
+        .await
+        .expect("the blog type");
+        let dir = common::project_root().join("plugins").join("trovato_media");
+        let info = trovato_kernel::plugin::PluginInfo::parse(&dir.join("trovato_media.info.toml"))
+            .expect("parse the manifest");
+        trovato_kernel::plugin::migration::run_plugin_migrations(
+            pool,
+            "trovato_media",
+            &info,
+            &dir,
+        )
+        .await
+        .expect("install the media types");
+
+        let options = trovato_kernel::generate::GenerateOptions {
+            items: 3,
+            comments: 0,
+            tags: 2,
+            users: 2,
+            media: 50,
+            seed: 5,
+            batch: 7,
+            parallel: 2,
+        };
+        let report =
+            trovato_kernel::generate::generate(pool, &options, "bg15cb-password-0", |_| {})
+                .await
+                .expect("generate");
+        assert!(!report.already_present);
+
+        let count = |sql: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(count("SELECT count(*) FROM item WHERE kind = 5").await, 50);
+        let by_type: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT type, count(*) FROM item WHERE kind = 5 GROUP BY type ORDER BY type",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            by_type,
+            vec![
+                ("audio".to_string(), 5),
+                ("document".to_string(), 5),
+                ("image".to_string(), 30),
+                ("remote_video".to_string(), 5),
+                ("video".to_string(), 5),
+            ]
+        );
+        // Each media item of a file source owns one file, the one its source
+        // field holds, and every file has its owner.
+        assert_eq!(count("SELECT count(*) FROM file_managed").await, 45);
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM file_managed f JOIN item i ON i.id = f.media_id \
+                 WHERE i.fields ->> 'file' = f.id::text"
+            )
+            .await,
+            45
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM item WHERE kind = 5 AND type <> 'remote_video' \
+                 AND NOT EXISTS (SELECT 1 FROM file_managed f WHERE f.media_id = item.id)"
+            )
+            .await,
+            0
+        );
+        // Every item has its one revision.
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM item i JOIN item_revision r ON r.id = i.current_revision_id \
+                 WHERE i.kind = 5 AND r.item_id = i.id"
+            )
+            .await,
+            50
+        );
+        // The images: published with alt text, but 3 decorative and 3
+        // unpublished, neither with alt text.
+        let images: Vec<(i16, bool, bool)> = sqlx::query_as(
+            "SELECT status, COALESCE((fields ->> 'decorative')::boolean, false), \
+                    COALESCE(fields ->> 'alt', '') <> '' \
+             FROM item WHERE type = 'image' ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let tally = |wanted: (i16, bool, bool)| images.iter().filter(|i| **i == wanted).count();
+        assert_eq!(tally((1, false, true)), 24, "{images:?}");
+        assert_eq!(tally((1, true, false)), 3, "{images:?}");
+        assert_eq!(tally((0, false, false)), 3, "{images:?}");
+        // Ids come from the seed and the row number.
+        assert_eq!(
+            count("SELECT count(*) FROM item WHERE id = md5('5:media:1')::uuid AND kind = 5").await,
+            1
+        );
+
+        // The same options again write nothing.
+        let digest = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT md5(string_agg(concat_ws('|', i.id, i.type, i.status, i.fields, f.id, \
+                 f.uri, f.filesize), ',' ORDER BY i.id)) \
+                 FROM item i LEFT JOIN file_managed f ON f.media_id = i.id WHERE i.kind = 5",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+        let before = digest().await;
+        let again = trovato_kernel::generate::generate(pool, &options, "bg15cb-password-0", |_| {})
+            .await
+            .expect("the same options again");
+        assert!(again.already_present, "the same options wrote again");
+        assert_eq!(digest().await, before);
+        assert_eq!(count("SELECT count(*) FROM item WHERE kind = 5").await, 50);
+    });
+}

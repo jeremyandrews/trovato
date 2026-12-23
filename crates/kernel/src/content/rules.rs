@@ -952,4 +952,160 @@ mod tests {
         };
         assert!(codes(&rules, "t", json!({ "body": "x" })).is_empty());
     }
+
+    /// The rule a published image carries: `field` is required while
+    /// `online` is not checked and the item is published.
+    fn listed() -> TypeRules {
+        rules_of(
+            json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "online", "equals": "" },
+            { "field": "status", "equals": "1" }
+        ] } }] }),
+        )
+    }
+
+    fn judged(rules: &TypeRules, status: Option<i16>, fields: Value) -> Vec<FieldValueError> {
+        check(
+            rules,
+            &defs(),
+            Values {
+                title: "t",
+                fields: &fields,
+                status,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn a_when_list_holds_only_when_every_condition_holds() {
+        let rules = listed();
+        assert_eq!(rules.rules.len(), 1, "the list parses: {:?}", rules.rules);
+        let refused = judged(&rules, Some(1), json!({}));
+        assert_eq!(
+            refused
+                .iter()
+                .map(|e| (e.field.as_str(), e.code))
+                .collect::<Vec<_>>(),
+            vec![("body", constraints::REQUIRED_WHEN)]
+        );
+        assert_eq!(
+            refused[0].message,
+            "Body is required when Online is not checked and the item is published."
+        );
+        assert!(judged(&rules, Some(1), json!({ "online": false })).len() == 1);
+        // One condition that does not hold is enough to let it pass.
+        assert!(judged(&rules, Some(1), json!({ "online": true })).is_empty());
+        assert!(judged(&rules, Some(0), json!({})).is_empty());
+        assert!(judged(&rules, Some(1), json!({ "body": "said" })).is_empty());
+        // A one condition list judges as the condition alone.
+        let one = rules_of(
+            json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "seats", "not_empty": true }
+        ] } }] }),
+        );
+        assert_eq!(judged(&one, None, json!({ "seats": 2 })).len(), 1);
+        assert!(judged(&one, None, json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_condition_on_status_reads_the_items_status() {
+        let rules = rules_of(json!({ "rules": [{ "required_when": { "field": "body",
+            "when": { "field": "status", "equals": "1" } } }] }));
+        assert_eq!(judged(&rules, Some(1), json!({})).len(), 1);
+        assert!(judged(&rules, Some(0), json!({})).is_empty());
+        assert!(judged(&rules, None, json!({})).is_empty());
+        assert_eq!(
+            judged(&rules, Some(1), json!({}))[0].message,
+            "Body is required when the item is published."
+        );
+        let unpublished = rules_of(json!({ "rules": [{ "required_when": { "field": "body",
+            "when": { "field": "status", "equals": "0" } } }] }));
+        assert_eq!(judged(&unpublished, Some(0), json!({})).len(), 1);
+
+        // On an update, a change of status alone is a change the rule names.
+        let stored = json!({});
+        let refused = check(
+            &rules,
+            &defs(),
+            Values {
+                title: "t",
+                fields: &stored,
+                status: Some(1),
+            },
+            Some(Values {
+                title: "t",
+                fields: &stored,
+                status: Some(0),
+            }),
+        );
+        assert_eq!(refused.len(), 1, "publishing is judged");
+        let untouched = check(
+            &rules,
+            &defs(),
+            Values {
+                title: "t",
+                fields: &stored,
+                status: Some(1),
+            },
+            Some(Values {
+                title: "t",
+                fields: &stored,
+                status: Some(1),
+            }),
+        );
+        assert!(untouched.is_empty(), "an untouched item stays editable");
+    }
+
+    #[test]
+    fn a_type_save_checks_every_condition_of_a_list() {
+        let problems = |settings: Value| type_problems(&defs(), &settings);
+        assert!(
+            problems(
+                json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "online", "equals": "" }, { "field": "status", "equals": "1" }
+        ] } }] })
+            )
+            .is_empty()
+        );
+        let unknown = problems(
+            json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "online", "equals": "" }, { "field": "nowhere", "equals": "1" }
+        ] } }] }),
+        );
+        assert_eq!(
+            unknown,
+            vec!["'nowhere' is not a field of this type".to_string()]
+        );
+        let neither = problems(
+            json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "online", "equals": "" }, { "field": "seats" }
+        ] } }] }),
+        );
+        assert_eq!(
+            neither,
+            vec![
+                "required_when on 'body': the condition on 'seats' needs one of 'equals' or 'not_empty'"
+                    .to_string()
+            ]
+        );
+        let empty =
+            problems(json!({ "rules": [{ "required_when": { "field": "body", "when": [] } }] }));
+        assert_eq!(
+            empty,
+            vec!["required_when on 'body' names no condition".to_string()]
+        );
+        // `status` is read by a condition, and named nowhere else.
+        let required = problems(json!({ "rules": [{ "required_when": { "field": "status",
+            "when": { "field": "online", "equals": "1" } } }] }));
+        assert_eq!(
+            required,
+            vec!["'status' may only be named in a condition".to_string()]
+        );
+        let listed = problems(json!({ "rules": [{ "at_least_one": ["status", "body"] }] }));
+        assert_eq!(
+            listed,
+            vec!["'status' may only be named in a condition".to_string()]
+        );
+    }
 }

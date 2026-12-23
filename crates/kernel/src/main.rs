@@ -5166,6 +5166,7 @@ mod generate_cli_tests {
             "--seed",
             "--batch",
             "--parallel",
+            "--media",
         ] {
             let err = Cli::try_parse_from(demo.into_iter().chain([option, "1"]))
                 .err()
