@@ -836,8 +836,11 @@ What a load changes:
   hand, delete it with
   `trovato item delete 0193a5a0-0b44-7000-8000-000000000001`.
 - It touches no hosted site, and no tile or menu link of the network's that
-  is not in the directory. To take one off the page, edit it under
-  **Structure > Tiles** or **Structure > Menus**.
+  is not in the directory. To take a tile off the page (a chat box in the
+  sidebar, say), sign in on the network's address, open **Structure > Tiles**,
+  find its row (the chat box's type is `chat`), choose **Delete** and confirm.
+  The tile form has no switch that only hides a tile. A menu link is deleted
+  the same way, from its menu under **Structure > Menus**.
 
 Before the first load, check the contact address, `hosting@trovato.site`. It
 is the one value meant to be changed, and it is in three places: the two
