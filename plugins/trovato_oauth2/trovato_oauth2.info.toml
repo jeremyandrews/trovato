@@ -2,6 +2,7 @@ name = "trovato_oauth2"
 description = "OAuth 2.1 authorization server for the MCP endpoint and the JSON API"
 version = "0.107.0"
 api_version = "0.107"
+default_enabled = false
 dependencies = []
 
 [taps]

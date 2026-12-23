@@ -133,6 +133,23 @@ and could corrupt the GC heap). Trovato compiles plugins with Cranelift, never
 Winch, so the second was not reachable here. The minimum Rust version stays
 1.97.0, so a site that builds from source needs no new toolchain.
 
+## The HTML sanitizer is ammonia 4.2.7 (RUSTSEC-2026-0716)
+
+**Who this affects:** a site with a text format of its own whose allowed tags
+include both `math` and `set`, and that allows `href` on `set` with any value.
+Such a format let a `javascript:` link through, and upgrading stops it. A format
+that lists the values `href` may take, such as `href="https://*"`, already
+refused the link, and no format Trovato ships allows either tag.
+
+**What to do:** nothing, unless your site has such a format and keeps rendered
+pages, which may still hold a link from before the upgrade. Once every server is
+upgraded:
+
+- With `PAGE_CACHE_TTL` over 0, run `trovato cache clear`.
+- With `EDGE_CACHE_S_MAXAGE` over 0, purge everything from the CDN: at the CDN
+  itself, or under "Purge the CDN" on `/admin/config/performance` when a purge
+  plugin is enabled. `trovato cache clear` does not reach a CDN.
+
 ## Tag pages page by cursor; run `trovato aggregates rebuild` once
 
 **Who this affects:** every site with tag pages (a gather that lists the
@@ -377,14 +394,17 @@ reads to it, and drop the old shape a release later. A removed column that holds
 sensitive data is scrubbed (set to `NULL` in a batched job) in the release that
 stops reading it, rather than left until the release that drops it.
 
-**A migration never holds a table for long.** `trovato migrate` and the
-server's own start time migrations give a statement one second to get its table
-lock. A statement that cannot is cancelled, so no query on that table waits
-more than about a second behind it, and tried again in a fresh transaction, up
-to 20 times with a random, doubling backoff (100 ms, capped at 5 s). A
-migration that is out of attempts fails, naming the likeliest blocking table
-and query, and the serving release is untouched. `--lock-timeout`,
-`--lock-attempts` and `--retry-backoff-ms` change these.
+**A migration waits at most a second for a table lock.** `trovato migrate` and
+the server's own start time migrations give a statement one second to get its
+table lock. A statement that cannot is cancelled, so no query on that table
+queues more than about a second behind its wait, and tried again in a fresh
+transaction, up to 20 tries in all, with a random, doubling backoff (100 ms,
+capped at 5 s). A migration that is out of attempts fails, naming, when
+Postgres could be asked during the wait, the table it waited for and the
+transaction holding it, and the serving release is untouched. `--lock-timeout`, `--lock-attempts` and `--retry-backoff-ms` change
+these. Once a statement has its lock, the table waits until the migration's
+transaction commits, so a migration keeps the work under an exclusive lock
+short and leaves backfills to a batched job.
 
 ### Rolling back
 

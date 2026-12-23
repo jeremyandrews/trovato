@@ -657,8 +657,8 @@ async fn a_no_transaction_concurrent_index_migration_applies() {
     assert!(valid, "the index is valid");
 }
 
-/// A pending concurrent index clears the lock timeout for its own file only:
-/// an `ALTER` pending beside it still gives up on a long read.
+/// A concurrent index clears the lock timeout for its own file only: an
+/// `ALTER` pending after it still gives up on a long read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_concurrent_index_leaves_the_lock_timeout_on_the_other_migrations() {
     let db = ScratchDb::create("b551_cic_beside_alter").await;
@@ -686,11 +686,11 @@ async fn a_concurrent_index_leaves_the_lock_timeout_on_the_other_migrations() {
     let both = temp_migrator(
         &dir,
         &[
-            ("2_alter.sql", "ALTER TABLE thing ADD COLUMN y INT;\n"),
             (
-                "3_index.sql",
+                "2_index.sql",
                 "-- no-transaction\nCREATE INDEX CONCURRENTLY idx_other_x ON other (x);\n",
             ),
+            ("3_alter.sql", "ALTER TABLE thing ADD COLUMN y INT;\n"),
         ],
     )
     .await;
@@ -936,7 +936,7 @@ async fn lock_timeout_applies_to_the_migrations() {
     .unwrap();
     let work = TempDir::new("lock-timeout-0");
     let mut waiting = command(&this_bin(), &url, &work)
-        .args(["migrate", "--lock-timeout", "0"])
+        .args(["migrate", "--lock-timeout", "0", "--lock-attempts", "1"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -2503,16 +2503,18 @@ async fn installer_form(
 // Lock timeout retries
 // =============================================================================
 
-/// A plugin directory whose one migration is `sql`, for `trovato migrate`.
-fn plugin_with_migration(dir: &TempDir, sql: &str) {
-    let plugin = dir.0.join("retry_probe");
+/// A plugin `name` in `dir` whose one migration is `sql`, for `trovato migrate`.
+fn plugin_with_migration(dir: &TempDir, name: &str, sql: &str) {
+    let plugin = dir.0.join(name);
     std::fs::create_dir_all(plugin.join("migrations")).unwrap();
     std::fs::write(
-        plugin.join("retry_probe.info.toml"),
-        "name = \"retry_probe\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
-         api_version = \"0.107\"\ndefault_enabled = true\ndependencies = []\n\
-         [taps]\nimplements = []\nweight = 0\n\
-         [migrations]\nfiles = [\"migrations/001_alter.sql\"]\n",
+        plugin.join(format!("{name}.info.toml")),
+        format!(
+            "name = \"{name}\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
+             api_version = \"0.107\"\ndefault_enabled = true\ndependencies = []\n\
+             [taps]\nimplements = []\nweight = 0\n\
+             [migrations]\nfiles = [\"migrations/001_alter.sql\"]\n"
+        ),
     )
     .unwrap();
     std::fs::write(plugin.join("migrations/001_alter.sql"), sql).unwrap();
@@ -2531,7 +2533,11 @@ async fn migrate_behind_a_reader(
         .await
         .unwrap();
     let plugins = TempDir::new("retry-plugins");
-    plugin_with_migration(&plugins, "ALTER TABLE thing ADD COLUMN y INT;\n");
+    plugin_with_migration(
+        &plugins,
+        "retry_probe",
+        "ALTER TABLE thing ADD COLUMN y INT;\n",
+    );
     let mut reader = PgConnection::connect(&db.url()).await.unwrap();
     sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
     sqlx::query("SELECT count(*) FROM thing")
@@ -2667,25 +2673,253 @@ async fn a_migration_out_of_attempts_fails_and_leaves_the_table_usable() {
         .expect("the table is usable");
 }
 
-/// The kernel half retries the same way: a kernel migration is recorded in
-/// `_sqlx_migrations` only once it has run.
+/// A connection inside a transaction that has run `read`, so it holds the
+/// lock the read took until it commits.
+async fn reading(url: &str, read: &'static str) -> PgConnection {
+    let mut conn = PgConnection::connect(url).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    sqlx::query(read).execute(&mut conn).await.unwrap();
+    conn
+}
+
+/// The backend process of `conn`.
+async fn backend_pid(conn: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+/// Wait until a statement starting with `statement` waits for a lock.
+async fn wait_until_blocked(url: &str, statement: &str) {
+    let mut conn = PgConnection::connect(url).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+               AND starts_with(query, $1)",
+        )
+        .bind(statement)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{statement} never waited");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The table and the counters [`blocked_once`] uses.
+const BLOCKED_ONCE_SETUP: &str = "CREATE TABLE held (x INT);\n\
+     CREATE SEQUENCE tries_a;\nCREATE SEQUENCE tries_b;\n";
+
+/// A migration that waits for the table `held` on its first try only. It
+/// counts its tries in the sequence `tries`, which a rollback leaves alone, so
+/// no test has to catch a try while it runs.
+fn blocked_once(tries: &str) -> String {
+    format!(
+        "DO $$ BEGIN IF nextval('{tries}') = 1 THEN LOCK TABLE held; END IF; END $$;\n\
+         CREATE TABLE {tries}_done (x INT);\n"
+    )
+}
+
+/// How often the two [`blocked_once`] migrations ran.
+async fn tries(db: &ScratchDb) -> (i64, i64) {
+    sqlx::query_as("SELECT a.last_value, b.last_value FROM tries_a a, tries_b b")
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
+/// A [`trovato_kernel::migrate::Policy`] of a one second lock timeout.
+fn one_second(attempts: u32) -> trovato_kernel::migrate::Policy {
+    trovato_kernel::migrate::Policy {
+        lock_timeout: Duration::from_secs(1),
+        attempts,
+        backoff: Duration::from_millis(10),
+    }
+}
+
+/// Each kernel migration gets attempts of its own: with two attempts, a second
+/// file blocked once after a first one was blocked once still runs, and both
+/// are counted.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_kernel_migration_out_of_attempts_is_not_recorded() {
-    let db = ScratchDb::create("b551_kernel_exhausted").await;
-    let dir = TempDir::new("b551-kernel");
-    let create = temp_migrator(&dir, &[("1_thing.sql", "CREATE TABLE thing (x INT);\n")]).await;
+async fn each_kernel_migration_gets_its_own_attempts() {
+    let db = ScratchDb::create("b551_kernel_attempts").await;
+    let dir = TempDir::new("b551-kernel-attempts");
+    let create = temp_migrator(&dir, &[("1_tables.sql", BLOCKED_ONCE_SETUP)]).await;
     let mut lock = trovato_kernel::migrate::MigrationLock::connect(&db.url())
         .await
         .unwrap();
     trovato_kernel::migrate::run_kernel(&mut lock, &create)
         .await
         .unwrap();
-    let mut reader = PgConnection::connect(&db.url()).await.unwrap();
-    sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
-    sqlx::query("SELECT count(*) FROM thing")
-        .execute(&mut reader)
+    let _reader = reading(&db.url(), "SELECT count(*) FROM held").await;
+    let both = temp_migrator(
+        &dir,
+        &[
+            ("2_a.sql", &blocked_once("tries_a")),
+            ("3_b.sql", &blocked_once("tries_b")),
+        ],
+    )
+    .await;
+    lock.set_policy(one_second(2)).await.unwrap();
+    let applied = trovato_kernel::migrate::run_kernel(&mut lock, &both)
+        .await
+        .expect("both migrations run");
+    drop(lock);
+    assert_eq!(applied, 2, "both migrations are counted");
+    assert_eq!(tries(&db).await, (2, 2), "each file was tried twice");
+}
+
+/// The error of `sql`, run as one kernel migration with a single attempt.
+async fn lock_timeout_error(url: &str, sql: &str) -> String {
+    let dir = TempDir::new("b551-diagnosis");
+    let migrator = temp_migrator(&dir, &[("1_probe.sql", sql)]).await;
+    let mut lock = trovato_kernel::migrate::MigrationLock::connect(url)
         .await
         .unwrap();
+    lock.set_policy(one_second(1)).await.unwrap();
+    let err = trovato_kernel::migrate::run_kernel(&mut lock, &migrator)
+        .await
+        .expect_err("the lock never comes");
+    format!("{err:#}")
+}
+
+/// A migration that got one lock and then ran out of time on a row names the
+/// transaction that wrote the row, not the one it waited for before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_timeout_names_the_last_wait_not_an_earlier_one() {
+    let db = ScratchDb::create("b551_last_wait").await;
+    sqlx::raw_sql(
+        "CREATE TABLE thing (x INT); CREATE TABLE other (x INT); INSERT INTO other VALUES (1);",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let mut reader = reading(&db.url(), "SELECT count(*) FROM thing").await;
+    let mut writer = reading(&db.url(), "UPDATE other SET x = x").await;
+    let (reader_pid, writer_pid) = (
+        backend_pid(&mut reader).await,
+        backend_pid(&mut writer).await,
+    );
+    let url = db.url();
+    // The first wait has no limit, so the reader may end as late as it likes.
+    let run = tokio::spawn(async move {
+        lock_timeout_error(
+            &url,
+            "SET LOCAL lock_timeout = 0;\nLOCK TABLE thing;\n\
+             SET LOCAL lock_timeout = '1s';\nUPDATE other SET x = 2;\n",
+        )
+        .await
+    });
+    wait_until_blocked(&db.url(), "SET LOCAL lock_timeout = 0;").await;
+    // Long enough for the first wait to be noticed; ending early only makes
+    // the test easier to pass.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    sqlx::query("COMMIT").execute(&mut reader).await.unwrap();
+    let err = run.await.unwrap();
+    assert!(
+        err.contains(&format!("table other, held by backend {writer_pid}:")),
+        "{err}"
+    );
+    assert!(!err.contains(&format!("backend {reader_pid}")), "{err}");
+}
+
+/// The transaction named is the one holding the table, not an older one that
+/// waits for the table ahead of the migration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_timeout_names_the_holder_not_an_older_waiter() {
+    let db = ScratchDb::create("b551_older_waiter").await;
+    sqlx::query("CREATE TABLE thing (x INT)")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let mut waiter = reading(&db.url(), "SELECT 1").await;
+    let waiter_pid = backend_pid(&mut waiter).await;
+    let mut reader = reading(&db.url(), "SELECT count(*) FROM thing").await;
+    let reader_pid = backend_pid(&mut reader).await;
+    let waiting = tokio::spawn(async move {
+        sqlx::query("LOCK TABLE thing")
+            .execute(&mut waiter)
+            .await
+            .map(|_| ())
+    });
+    wait_until_blocked(&db.url(), "LOCK TABLE thing").await;
+    let err = lock_timeout_error(&db.url(), "ALTER TABLE thing ADD COLUMN y INT;\n").await;
+    assert!(
+        err.contains(&format!("table thing, held by backend {reader_pid}:")),
+        "{err}"
+    );
+    assert!(!err.contains(&format!("backend {waiter_pid}")), "{err}");
+    sqlx::query("COMMIT").execute(&mut reader).await.unwrap();
+    waiting.await.unwrap().expect("the waiter gets its lock");
+}
+
+/// A no-transaction migration runs without a lock timeout, so no second
+/// connection watches it, however long it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_transaction_migration_is_not_watched() {
+    let db = ScratchDb::create("b551_unwatched").await;
+    let dir = TempDir::new("b551-unwatched");
+    let migrator = temp_migrator(
+        &dir,
+        &[("1_slow.sql", "-- no-transaction\nSELECT pg_sleep(2);\n")],
+    )
+    .await;
+    let url = format!("{}?application_name=b551_unwatched", db.url());
+    let mut lock = trovato_kernel::migrate::MigrationLock::connect(&url)
+        .await
+        .unwrap();
+    lock.set_policy(one_second(1)).await.unwrap();
+    let run = tokio::spawn(async move {
+        trovato_kernel::migrate::run_kernel(&mut lock, &migrator)
+            .await
+            .map(|applied| (applied, lock))
+    });
+    let mut most = 0;
+    while !run.is_finished() {
+        let connections: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND application_name = 'b551_unwatched'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        most = most.max(connections);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (applied, _lock) = run.await.unwrap().expect("the migration runs");
+    assert_eq!(applied, 1);
+    assert_eq!(most, 1, "only the migration's own connection is open");
+}
+
+/// A kernel migration out of attempts is not recorded in `_sqlx_migrations`,
+/// and its error names the table it waited for and the transaction holding
+/// it, not an older transaction reading another table.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_migration_out_of_attempts_names_its_blocker_and_is_not_recorded() {
+    let db = ScratchDb::create("b551_kernel_exhausted").await;
+    let dir = TempDir::new("b551-kernel");
+    let create = temp_migrator(
+        &dir,
+        &[(
+            "1_tables.sql",
+            "CREATE TABLE thing (x INT);\nCREATE TABLE other (x INT);\n",
+        )],
+    )
+    .await;
+    let mut lock = trovato_kernel::migrate::MigrationLock::connect(&db.url())
+        .await
+        .unwrap();
+    trovato_kernel::migrate::run_kernel(&mut lock, &create)
+        .await
+        .unwrap();
+    let mut older = reading(&db.url(), "SELECT count(*) FROM other").await;
+    let mut reader = reading(&db.url(), "SELECT count(*) FROM thing").await;
     let alter = temp_migrator(
         &dir,
         &[("2_alter.sql", "ALTER TABLE thing ADD COLUMN y INT;\n")],
@@ -2701,8 +2935,15 @@ async fn a_kernel_migration_out_of_attempts_is_not_recorded() {
     let err = trovato_kernel::migrate::run_kernel(&mut lock, &alter)
         .await
         .expect_err("out of attempts");
-    assert!(format!("{err:#}").contains("thing"), "{err:#}");
-    sqlx::query("COMMIT").execute(&mut reader).await.unwrap();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("table thing") && err.contains("SELECT count(*) FROM thing"),
+        "{err}"
+    );
+    assert!(!err.contains("other"), "{err}");
+    for conn in [&mut reader, &mut older] {
+        sqlx::query("COMMIT").execute(conn).await.unwrap();
+    }
     let recorded: i64 =
         sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE version = 2")
             .fetch_one(db.pool())
@@ -2710,4 +2951,42 @@ async fn a_kernel_migration_out_of_attempts_is_not_recorded() {
             .unwrap();
     assert_eq!(recorded, 0);
     drop(lock);
+}
+
+/// Each plugin gets attempts of its own: with two attempts, a second plugin
+/// blocked once after a first one was blocked once still runs, and both
+/// plugins' migrations are counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_plugin_gets_its_own_attempts() {
+    let db = ScratchDb::create("b551_plugin_attempts").await;
+    migrated(&db).await;
+    sqlx::raw_sql(BLOCKED_ONCE_SETUP)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let plugins = TempDir::new("b551-plugin-attempts");
+    plugin_with_migration(&plugins, "a_probe", &blocked_once("tries_a"));
+    plugin_with_migration(&plugins, "b_probe", &blocked_once("tries_b"));
+    let _reader = reading(&db.url(), "SELECT count(*) FROM held").await;
+    let work = TempDir::new("b551-plugin-attempts-work");
+    let child = command(&this_bin(), &db.url(), &work)
+        .args(["migrate", "--lock-timeout", "1", "--lock-attempts", "2"])
+        .args(["--retry-backoff-ms", "10"])
+        .env("PLUGINS_DIR", &plugins.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("the migration finishes")
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("and 2 plugin migration(s)"), "{stdout}");
+    assert_eq!(tries(&db).await, (2, 2), "each plugin was tried twice");
 }

@@ -74,6 +74,7 @@ RUN cargo build --target wasm32-wasip1 --release \
     -p trovato_page_builder -p trovato_captcha \
     -p trovato_series -p trovato_spam \
     -p trovato_book -p trovato_contact -p trovato_doc_ingest \
+    -p trovato_mail_postmark \
     -p goose \
     -p trovato_field_access_ref
 
@@ -97,7 +98,9 @@ COPY --from=builder /usr/src/trovato/target/release/trovato .
 # exception is trovato_field_access_ref, built above on purpose: the reference
 # tap_field_access plugin, disabled by default, whose rules a site sets in
 # config, so a site can turn on field access rules without building a plugin
-# (BL-122). scripts/ci-check-image-contents.sh fails CI if it goes missing.
+# (BL-122). trovato_mail_postmark is a stock plugin, also disabled by default: an
+# install whose host offers no SMTP sends mail with it (docs/deployment/mail-slot.md).
+# scripts/ci-check-image-contents.sh fails CI if either goes missing.
 COPY --from=builder /usr/src/trovato/target/wasm32-wasip1/release/*.wasm /tmp/wasm/
 COPY --from=builder /usr/src/trovato/plugins/ /tmp/plugin-src/
 RUN for wasm in /tmp/wasm/*.wasm; do \
