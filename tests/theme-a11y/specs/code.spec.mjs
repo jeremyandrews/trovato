@@ -20,7 +20,6 @@ for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await open(page, post, shows);
     await reflows(page);
-    await expect(page.locator('pre').first()).toHaveCSS('direction', 'ltr');
     for (const name of ['Code: c', 'Patch']) {
       const block = page.getByRole('region', { name, exact: true });
       await expect(block).toHaveAttribute('tabindex', '0');
@@ -33,6 +32,18 @@ for (const width of [390, 1440]) {
     }
   });
 }
+
+test('a patch keeps its markers first on a right to left page', async ({ page }) => {
+  await open(page, post, shows);
+  await page.evaluate(() => { document.documentElement.dir = 'rtl'; });
+  const [marker, line] = await page.locator('.diff-line--added').first().evaluate((added) => {
+    const range = document.createRange();
+    range.setStart(added.firstChild, 0);
+    range.setEnd(added.firstChild, 1);
+    return [range.getBoundingClientRect().left, added.getBoundingClientRect().left];
+  });
+  expect(marker).toBeCloseTo(line, 0);
+});
 
 test('patch lines and quote depth do not rely on colour', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
