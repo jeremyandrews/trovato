@@ -1502,9 +1502,11 @@ STUB
 chmod +x "$WORK/img/bin/docker"
 img_tree() {
   rm -rf "$WORK/img/with space/app"
-  mkdir -p "$WORK/img/with space/app/plugins/trovato_field_access_ref"
-  touch "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm" \
-        "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
+  local p
+  for p in trovato_field_access_ref trovato_mail_postmark; do
+    mkdir -p "$WORK/img/with space/app/plugins/$p"
+    touch "$WORK/img/with space/app/plugins/$p/$p.wasm" "$WORK/img/with space/app/plugins/$p/$p.info.toml"
+  done
 }
 img() { DOCKER="$WORK/img/bin/docker" IMG_ROOT="$WORK/img/with space/app" "$ROOT/scripts/ci-check-image-contents.sh" "$@"; }
 img_tree
@@ -1517,6 +1519,11 @@ expect "image: no field access module fails" 1 img x:local
 has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
 img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
 expect "image: no field access manifest fails" 1 img x:local
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm"
+expect "image: no Postmark module fails" 1 img x:local
+has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml"
+expect "image: no Postmark manifest fails" 1 img x:local
 
 # ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
 # A failing unit part must not keep the shard's integration targets from
