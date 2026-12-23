@@ -20,6 +20,10 @@
 #   8. deploy/hosted: shellcheck, the external plugin catalogue build against
 #      fixture plugins, and each site's setup against a stand in CLI.
 #
+# Every download (tofu init, tflint --init, docker pull) is tried three times
+# in all through scripts/ci-retry.sh, and every tofu init shares one provider
+# cache; no check is ever tried again (B575at).
+#
 #   ./scripts/ci-infra-check.sh
 set -euo pipefail
 
@@ -31,6 +35,13 @@ TFLINT_IMAGE="ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c49894
 TRIVY_IMAGE="ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+# shellcheck source=scripts/ci-retry.sh
+source "$ROOT/scripts/ci-retry.sh"
+# One provider cache for every tofu init here and in the scripts below: with
+# the committed lock file, a provider already in it is linked from it, not
+# fetched again. Removed with $WORK; a cache of your own is used as it is.
+export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$WORK/plugin-cache}"
+mkdir -p "$TF_PLUGIN_CACHE_DIR"
 
 step() { echo; echo "== $*"; }
 
@@ -77,14 +88,18 @@ step "tofu fmt -check"
 
 for dir in bootstrap envs/management envs/log-archive envs/eu-south-1-prod envs/scratch; do
     step "tofu validate $dir"
-    "$TOFU" -chdir="$AWS/$dir" init -backend=false -input=false -lockfile=readonly >/dev/null
+    retry "tofu init $dir" "$TOFU" -chdir="$AWS/$dir" init -backend=false -input=false -lockfile=readonly >/dev/null
     "$TOFU" -chdir="$AWS/$dir" validate
 done
 
 step "tflint"
+# The image is pulled, and the ruleset downloaded, with the retry; the checks
+# themselves run once.
+retry "docker pull tflint" docker pull -q "$TFLINT_IMAGE" >/dev/null
 cat >"$WORK/tflint.sh" <<'SH'
 set -e
-tflint --init --config /data/.tflint.hcl >/dev/null
+. /retry.sh
+retry "tflint --init" tflint --init --config /data/.tflint.hcl >/dev/null
 status=0
 for d in bootstrap envs/* modules/*; do
     echo "-- $d"
@@ -93,9 +108,11 @@ done
 exit $status
 SH
 docker run --rm -e GITHUB_TOKEN="${GITHUB_TOKEN:-}" -v "$AWS":/data -v "$WORK/tflint.sh":/run.sh:ro \
+    -v "$ROOT/scripts/ci-retry.sh":/retry.sh:ro -e RETRY_PAUSE="${RETRY_PAUSE:-2}" \
     -w /data --entrypoint /bin/sh "$TFLINT_IMAGE" /run.sh
 
 step "trivy config (zero findings)"
+retry "docker pull trivy" docker pull -q "$TRIVY_IMAGE" >/dev/null
 docker run --rm -v "$AWS":/src:ro -w /src "$TRIVY_IMAGE" config --ignorefile .trivyignore.yaml \
     --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' --skip-dirs '**/testdata/golden' .
 

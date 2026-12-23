@@ -11,7 +11,11 @@ SQL="${CREATE_SITE_SQL:-$(cd "$(dirname "$0")/.." && pwd)/kubernetes/dba/create-
 IMAGE="postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37"
 NAME="trovato-create-site-test-$$"
 FAILS=0
+# shellcheck source=../../../scripts/ci-retry.sh
+source "$(cd "$(dirname "$0")/../../.." && pwd)/scripts/ci-retry.sh"
 
+# The image is pulled with the retry first, so the test itself runs once.
+retry "docker pull postgres" docker pull -q "$IMAGE" >/dev/null
 # Password authentication on every connection, as RDS: the image's default
 # trusts 127.0.0.1, which would let a wrong password in.
 docker run -d --rm --name "$NAME" -e POSTGRES_PASSWORD=super \

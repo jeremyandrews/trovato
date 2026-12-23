@@ -47,21 +47,25 @@ status=0
 retry "flaky fetch" "$WORK/fake" "$WORK/flaky" 3 >"$WORK/flaky.out" 2>&1 || status=$?
 same "fails twice then succeeds: the helper succeeds" 0 "$status"
 same "fails twice then succeeds: three attempts" 3 "$(cat "$WORK/flaky.calls")"
-grep -q "flaky fetch: attempt 1 of 3 failed (exit 7)" "$WORK/flaky.out" &&
+if grep -q "flaky fetch: attempt 1 of 3 failed (exit 7)" "$WORK/flaky.out" &&
     grep -q "flaky fetch: attempt 2 of 3 failed (exit 7)" "$WORK/flaky.out" &&
     ! grep -q "attempt 3 of 3 failed" "$WORK/flaky.out" &&
-    grep -q "connection reset on call 2" "$WORK/flaky.out" &&
-    pass "fails twice then succeeds: each failed attempt is named, with its error" ||
+    grep -q "connection reset on call 2" "$WORK/flaky.out"; then
+    pass "fails twice then succeeds: each failed attempt is named, with its error"
+else
     fail "fails twice then succeeds: each failed attempt is named, with its error: $(cat "$WORK/flaky.out")"
+fi
 
 status=0
 retry "dead fetch" "$WORK/fake" "$WORK/dead" 0 >"$WORK/dead.out" 2>&1 || status=$?
 same "always fails: the helper returns its exit code" 7 "$status"
 same "always fails: it stops after three attempts" 3 "$(cat "$WORK/dead.calls")"
-grep -q "dead fetch: attempt 3 of 3 failed (exit 7)" "$WORK/dead.out" &&
-    grep -q "connection reset on call 3" "$WORK/dead.out" &&
-    pass "always fails: the last attempt and its original error are shown" ||
+if grep -q "dead fetch: attempt 3 of 3 failed (exit 7)" "$WORK/dead.out" &&
+    grep -q "connection reset on call 3" "$WORK/dead.out"; then
+    pass "always fails: the last attempt and its original error are shown"
+else
     fail "always fails: the last attempt and its original error are shown: $(cat "$WORK/dead.out")"
+fi
 
 status=0
 retry "good fetch" "$WORK/fake" "$WORK/good" 1 >"$WORK/good.out" 2>&1 || status=$?
@@ -103,11 +107,12 @@ SH
 chmod +x "$WORK/tofu"
 
 # infra <name> <directory whose validate fails>: runs the check, which stops
-# at that validate, before it reaches anything that needs Docker.
+# at that validate, before it reaches anything that needs Docker. With no
+# provider cache of its own, as on a laptop: the one it makes is its to remove.
 infra() {
     local status=0
     FAKE_LOG="$WORK/$1.log" FAKE_AWS="$ROOT/deploy/aws" FAKE_VALIDATE_FAILS="$2" TOFU="$WORK/tofu" KUBECONFORM=true \
-        CI_RETRY_TEST_NESTED=1 bash "$ROOT/scripts/ci-infra-check.sh" >"$WORK/$1.out" 2>&1 || status=$?
+        TF_PLUGIN_CACHE_DIR='' CI_RETRY_TEST_NESTED=1 bash "$ROOT/scripts/ci-infra-check.sh" >"$WORK/$1.out" 2>&1 || status=$?
     echo "$status"
 }
 
@@ -116,10 +121,12 @@ same "init fails once: the script fails at the last validate" 1 "$status"
 same "init fails once: init is tried again in bootstrap, then once per directory" \
     "init bootstrap|init bootstrap|validate bootstrap|init envs/management|validate envs/management|init envs/log-archive|validate envs/log-archive|init envs/eu-south-1-prod|validate envs/eu-south-1-prod|init envs/scratch|validate envs/scratch" \
     "$(grep -E '^(init|validate) ' "$WORK/last.log" | cut -d' ' -f1-2 | paste -sd'|' -)"
-grep -q "tofu init bootstrap: attempt 1 of 3 failed (exit 1)" "$WORK/last.out" &&
-    grep -q "context deadline exceeded" "$WORK/last.out" &&
-    pass "init fails once: the failed attempt is named, with tofu's error" ||
+if grep -q "tofu init bootstrap: attempt 1 of 3 failed (exit 1)" "$WORK/last.out" &&
+    grep -q "context deadline exceeded" "$WORK/last.out"; then
+    pass "init fails once: the failed attempt is named, with tofu's error"
+else
     fail "init fails once: the failed attempt is named, with tofu's error: $(cat "$WORK/last.out")"
+fi
 caches=$(grep '^init ' "$WORK/last.log" | cut -d' ' -f3 | sort -u)
 if [ "$(printf '%s\n' "$caches" | wc -l | tr -d ' ')" = 1 ] && [ "$caches" != none ]; then
     pass "every init shares one provider cache"
@@ -132,8 +139,8 @@ status=$(infra first bootstrap)
 same "validate fails: the script fails" 1 "$status"
 same "validate fails: it runs once, and nothing after it" "init bootstrap|init bootstrap|validate bootstrap" \
     "$(grep -E '^(init|validate) ' "$WORK/first.log" | cut -d' ' -f1-2 | paste -sd'|' -)"
-grep -q "Unsupported argument" "$WORK/first.out" && pass "validate fails: its error is shown" ||
-    fail "validate fails: its error is shown: $(cat "$WORK/first.out")"
+if grep -q "Unsupported argument" "$WORK/first.out"; then pass "validate fails: its error is shown"
+else fail "validate fails: its error is shown: $(cat "$WORK/first.out")"; fi
 if grep -q "validate.*attempt" "$WORK/first.out"; then fail "validate fails: it was retried"; fi
 
 [ "$FAILS" -eq 0 ] || { echo "$FAILS retry check(s) failed"; exit 1; }
