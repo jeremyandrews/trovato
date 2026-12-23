@@ -401,6 +401,23 @@ for (const width of WIDTHS) {
       await context.close();
     });
 
+    test('open in maps: of two menus opened at once, the one opened last stays', async ({ browser }, info) => {
+      const { context, page, errors } = await open(browser, info, '/gather/b547_house', { width });
+      const menus = page.locator('details[data-behaviour="open_in_maps"]');
+      // Both open before the page hears of either, as on a busy machine.
+      const after = await menus.evaluateAll(async (all) => {
+        all[1].open = true;
+        all[2].open = true;
+        // Past both menus' `toggle` events, which are tasks of their own.
+        await Promise.all([1, 2].map((n) => new Promise((done) => all[n].addEventListener('toggle', done, { once: true }))));
+        await new Promise((done) => setTimeout(done, 0));
+        return all.map((menu) => menu.open);
+      });
+      expect(after).toEqual([false, false, true, false, false, false]);
+      expect(errors).toEqual([]);
+      await context.close();
+    });
+
     test('open in maps without script: the menu opens and its links navigate', async ({ browser }, info) => {
       const { context, page } = await open(browser, info, '/gather/b547_house', { width, blockScripts: true });
       const market = page.locator('details[data-behaviour="open_in_maps"]').nth(1);

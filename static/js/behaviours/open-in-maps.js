@@ -33,17 +33,17 @@ function close(menu, focusButton) {
   if (focusButton) menu.querySelector("summary")?.focus();
 }
 
-// Opening one menu closes the others. `toggle` does not bubble: caught on
-// the way down.
-document.addEventListener(
-  "toggle",
-  (event) => {
-    const menu = event.target;
-    if (!(menu instanceof HTMLDetailsElement) || !menu.matches(MENU) || !menu.open) return;
-    for (const other of openMenus()) if (other !== menu) close(other, false);
-  },
-  true,
-);
+// Opening one menu closes the others. The `open` attribute is watched, not
+// `toggle`: that event is a task of its own, so a menu's can arrive after
+// the next menu was opened, and would close the newer one. The observer has
+// every opening in order before the page does anything else, and the last
+// one stays.
+new MutationObserver((changes) => {
+  const opened = changes.map((change) => change.target).filter((menu) => menu.matches(MENU) && menu.open);
+  if (!opened.length) return;
+  const last = opened[opened.length - 1];
+  for (const other of openMenus()) if (other !== last) close(other, false);
+}).observe(document, { attributeFilter: ["open"], subtree: true });
 
 // A click anywhere outside every open menu closes them. A click inside a
 // menu (its button, its links) is left alone, so a link is always

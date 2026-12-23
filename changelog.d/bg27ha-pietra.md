@@ -3,3 +3,5 @@ Pietra, a warm base theme for family journals and long personal stories: Fraunce
 Loading the themes parses each theme's templates one time fewer. Every theme loads the stock templates again under its own, and each file was parsed once to name a file that does not parse and again to load it; it is now parsed file by file only when loading fails, with the same errors. Building the shipped themes' templates, which a server start and every `trovato` command that loads the themes do, took 1.2 s instead of 2.6 s in a debug build; the cost had grown with each theme added.
 
 A reply above depth 4 now carries whom it answers in the thread's template context as well (`in_reply_to`, from the comments already on the page, with no lookup), and `elements/comments.html` includes `elements/comment-in-reply-to.html` where a theme can say it; the kernel's own thread still says it from depth 4.
+
+Opening one "open in maps" menu right after another now always leaves the newer one open. The script heard of each opening through the `toggle` event, which can arrive late, so on a busy machine it could close the menu just opened and keep the older one.
