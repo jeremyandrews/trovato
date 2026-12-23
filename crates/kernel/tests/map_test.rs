@@ -409,14 +409,23 @@ fn text_that_only_looks_like_a_map_and_an_admin_page_load_no_tiles() {
     });
 }
 
-/// A page cached with a map is not served once the tile settings change:
-/// with maps turned off, the same address renders again, as a list with no
-/// map module and no tile origin; with another server, it names that one.
+/// An item page cached with a map is not served once the tile settings
+/// change: with maps turned off, the same address renders again, as a list
+/// with no map module and no tile origin; with another server, it names that
+/// one.
 #[test]
 fn a_cached_map_page_is_not_served_after_the_tile_settings_change() {
     run_test(async {
         let app = app(|_| {}).await;
-        let path = unique("/tpa/map");
+        types(&app).await;
+        let place = item(
+            &app,
+            PLACE_TYPE,
+            "Monteriggioni",
+            serde_json::json!({ "field_lat": 43.3896, "field_lon": 11.2235 }),
+        )
+        .await;
+        let path = unique(&format!("/it/item/{place}"));
         let first = get(&app, &path).await;
         assert_eq!(cache_marker(&first).as_deref(), Some("miss"));
         let second = get(&app, &path).await;
