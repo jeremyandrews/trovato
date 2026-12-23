@@ -53,7 +53,14 @@ echo "setup EXEC=[$TROVATO_EXEC] BIN=[$TROVATO_BIN] ARGS=[$*]" >>"$STATE/imports
 if [[ -n "${FAKE_SETUP_EARLY:-}" ]]; then echo "setup.sh: wrong checkout" >&2; exit 1; fi
 if [[ -n "${FAKE_SETUP_INCOMPLETE:-}" ]]; then echo "setup.sh: done, except for: trovato_search" >&2; exit 1; fi
 SH
-chmod +x "$WORK"/bin/kubectl "$WORK"/server/trovato "$WORK"/setup.sh
+# A slow tee, for the setup's stderr: setup.err must be complete before it is
+# read, however late the tee writing it gets to run.
+cat >"$WORK/bin/tee" <<SH
+#!/usr/bin/env bash
+[[ -z "\${FAKE_SLOW_TEE:-}" ]] || sleep 1
+exec "$(command -v tee)" "\$@"
+SH
+chmod +x "$WORK"/bin/kubectl "$WORK"/bin/tee "$WORK"/server/trovato "$WORK"/setup.sh
 export PATH="$WORK/bin:$PATH" SETUP_SCRIPT="$WORK/setup.sh"
 
 run() { bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1; }
@@ -90,12 +97,12 @@ ls "$WORK"/tmp.* >/dev/null 2>&1 && bad "a staging directory was left behind" ||
 
 # 5. A plugin the image lacks: setup finished all it could, the script says so
 # and fails; an early stop is not described as completion.
-if FAKE_SETUP_INCOMPLETE=1 run network --trovato-rs "$WORK/checkout" alice; then
+if FAKE_SLOW_TEE=1 FAKE_SETUP_INCOMPLETE=1 run network --trovato-rs "$WORK/checkout" alice; then
     bad "an incomplete setup must not look complete"
 elif grep -q 'trovato_search' "$WORK/log" && grep -q 'finished all it could' "$WORK/log"; then
     ok "a plugin the image lacks is listed, not built"
 else bad "an incomplete setup is reported"; fi
-if FAKE_SETUP_EARLY=1 run network --trovato-rs "$WORK/checkout" alice; then
+if FAKE_SLOW_TEE=1 FAKE_SETUP_EARLY=1 run network --trovato-rs "$WORK/checkout" alice; then
     bad "an early stop must fail"
 elif grep -q 'stopped early' "$WORK/log" && ! grep -q 'finished all it could' "$WORK/log"; then
     ok "an early stop of setup is reported as one"
@@ -130,6 +137,7 @@ case "$1 $2" in
 "site member") printf 'alice\talice@example.invalid\towner\n' ;;
 "site static") [[ "$3" != import ]] || echo "static $4: $(cd "$5" && find . -type f)" >>"$STATE/imports" ;;
 site\ *) ;;
+theme\ *) [[ "$3" == --help ]] || echo "$*" >>"$STATE/imports" ;;
 *) echo "stub trovato: unexpected $*" >&2; exit 1 ;;
 esac
 SH
@@ -155,9 +163,10 @@ if env -u SETUP_SCRIPT TROVATO_SITE_REV="$(git -C "$stock" rev-parse HEAD)" bash
     [[ "$(sed -n 2p "$STATE/imports")" == "network network: language.it.yml " ]] &&
     [[ "$(sed -n 3p "$STATE/imports")" == "site trovato-rs: "*gather_query.site.front_listing.yml*"item_type.docs.yml item_type.front_page.yml item_type.news.yml"*variable.llms_txt.yml* ]] &&
     [[ "$(sed -n 4p "$STATE/imports")" == "docs trovato-rs: redirect.a.yml url_alias.a.yml " ]] &&
-    [[ "$(sed -n 5p "$STATE/imports")" == "static trovato-rs: ./art/icon.svg" ]] &&
+    [[ "$(sed -n 5,6p "$STATE/imports")" == "theme offer trovato_rs trovato-rs"$'\n'"theme set trovato.rs trovato_rs" ]] &&
+    [[ "$(sed -n 7p "$STATE/imports")" == "static trovato-rs: ./art/icon.svg" ]] &&
     ! grep -q 'plugin install' "$STATE/calls"; then
-    ok "the stock site loads through the pod: the network, the language it lacks, the site's config, its docs, then its static files"
+    ok "the stock site loads through the pod: the network, the language it lacks, the site's config, its docs, its theme, then its static files"
 else bad "the stock site through the real setup.sh"; cat "$STATE/imports"; fi
 
 echo

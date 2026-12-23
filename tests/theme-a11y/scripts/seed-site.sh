@@ -29,4 +29,10 @@ TROVATO="${TROVATO:-target/debug/trovato}"
 if grep -qs '^signature = "project"' "themes/$THEME/theme.toml"; then
     "$TROVATO" config import --site progetto "$(dirname "$0")/../project"
 fi
+# A theme made for one site is offered to nobody until an administrator says so.
+if grep -qs '^extra_only = true' "themes/$THEME/theme.toml"; then
+    for site in sailing family kernel photos magazine venue progetto; do
+        "$TROVATO" theme offer "$THEME" "$site"
+    done
+fi
 "$TROVATO" theme set "$(printf '%s.demo.test,' sailing family kernel photos magazine venue)progetto.demo.test" "$THEME"

@@ -14,7 +14,13 @@ TOFU="${TOFU:-tofu}"
 MODULES="$ROOT/deploy/aws/modules"
 LOCK="$ROOT/deploy/aws/envs/management/.terraform.lock.hcl"
 
+# shellcheck source=../../../scripts/ci-retry.sh
+source "$ROOT/scripts/ci-retry.sh"
+
 BACKUP=$(mktemp -d)
+# The provider cache scripts/ci-infra-check.sh shares, or one of this run's.
+export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$BACKUP/plugin-cache}"
+mkdir -p "$TF_PLUGIN_CACHE_DIR"
 cleanup() {
     for m in network database install; do
         rm -rf "$MODULES/$m/.terraform" "$MODULES/$m/.terraform.lock.hcl"
@@ -45,6 +51,6 @@ check_import aws_route.private_default 'rtb-07e9ca6b500580717_0\.0\.0\.0/0'
 for m in network database install; do
     echo "-- tofu test modules/$m"
     cp "$LOCK" "$MODULES/$m/.terraform.lock.hcl"
-    "$TOFU" -chdir="$MODULES/$m" init -backend=false -input=false -lockfile=readonly >/dev/null
+    retry "tofu init modules/$m" "$TOFU" -chdir="$MODULES/$m" init -backend=false -input=false -lockfile=readonly >/dev/null
     "$TOFU" -chdir="$MODULES/$m" test
 done

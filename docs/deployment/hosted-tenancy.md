@@ -403,6 +403,8 @@ trovato site role add trovato-rs anonymous --permission "access site-wide contac
 trovato config import <stage>/network               # only the languages the network lacks
 trovato config import <stage>/site --site trovato-rs
 trovato config import <stage>/site/docs --site trovato-rs
+trovato theme offer trovato_rs trovato-rs                # its own theme, for this site alone
+trovato theme set trovato.rs trovato_rs
 trovato site static import trovato-rs <stage>/static
 ```
 
@@ -431,7 +433,8 @@ it lacks after them.
 **Templates stay out; static files are the site's own.** `TEMPLATES_DIR` and
 `STATIC_DIR` are install wide: adding a site's directories would restyle, and
 serve files on, every site. A moved site renders in the stock look until it has
-a theme of its own, a child of a project base theme. The images and documents
+a theme of its own, a child of a project base theme, as trovato.rs has in
+`themes/trovato_rs`. The images and documents
 its content links to under `/static/` are imported instead with
 [`trovato site static import`](../cli-reference.md#trovato-site-static): they are
 kept in the file store under the site's prefix and answer on the site's own

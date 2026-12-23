@@ -1,0 +1,14 @@
+{#- trovato.rs's front page, an item with this id (the kernel serves `/`
+    through the item route). No breadcrumb, and the sidebar region, whose one
+    tile is the recent posts, runs under the item at full width. The h1 is the
+    item template's. -#}
+{% extends "page.html" %}
+
+{% block content %}
+<div class="front">
+    {{ content | safe }} {# SAFE: kernel render pipeline output, sanitized upstream #}
+    {% if regions is defined and regions.sidebar is defined %}
+    {{ regions.sidebar | safe }} {# SAFE: kernel tile render pipeline output #}
+    {% endif %}
+</div>
+{% endblock %}

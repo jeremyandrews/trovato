@@ -22,13 +22,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # Each download is tried three times in all (curl --retry 2), each try
+      # bounded; --fail makes an HTTP error a failure, not an error page that
+      # sha256sum then refuses.
       - name: Install OpenTofu and kubeconform
         run: |
           cd "$RUNNER_TEMP"
-          curl -sSLO https://github.com/opentofu/opentofu/releases/download/v1.13.10/tofu_1.13.10_linux_amd64.tar.gz
+          curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 300 -O https://github.com/opentofu/opentofu/releases/download/v1.13.10/tofu_1.13.10_linux_amd64.tar.gz
           echo "f606b6117ee03177374806d56d580bde7b512aff69f86d2b9f3148dced4ca375  tofu_1.13.10_linux_amd64.tar.gz" | sha256sum -c
           tar xzf tofu_1.13.10_linux_amd64.tar.gz tofu
-          curl -sSLO https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
+          curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 300 -O https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
           echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  kubeconform-linux-amd64.tar.gz" | sha256sum -c
           tar xzf kubeconform-linux-amd64.tar.gz kubeconform
       - name: Check

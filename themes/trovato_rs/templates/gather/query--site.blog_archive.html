@@ -1,0 +1,22 @@
+{#- /blog/archive: every post under its year. The rows arrive newest first, so
+    a year starts where it differs from the row before. -#}
+{% set it = active_language | default(value="en") == "it" %}
+<div class="listing">
+    <h1>{% if it %}Archivio{% else %}{{ query.label }}{% endif %}</h1>
+    {% if query.description %}<p class="listing__description">{% if it %}Tutti gli articoli del blog, anno per anno.{% else %}{{ query.description }}{% endif %}</p>{% endif %}
+    {% if rows | length == 0 %}
+    <p class="listing__empty">{% if it %}Ancora nessun articolo in archivio.{% else %}{{ query.display.empty_text | default(value="Nothing archived yet.") }}{% endif %}</p>
+    {% endif %}
+    {% set_global shown = "" %}
+    {% for row in rows %}
+    {% set year = row.created | format_date(format="%Y") %}
+    {% if year != shown %}
+    {% if not loop.first %}</ul>{% endif %}
+    <h2 id="year-{{ year }}">{{ year }}</h2>
+    <ul class="archive__items">
+    {% set_global shown = year %}
+    {% endif %}
+        <li><a href="{{ row.url | default(value='/item/' ~ row.id) }}">{{ row.title }}</a> <time datetime="{{ row.created | format_date(format='%Y-%m-%d') }}">{{ row.created | format_date }}</time></li>
+    {% if loop.last %}</ul>{% endif %}
+    {% endfor %}
+</div>

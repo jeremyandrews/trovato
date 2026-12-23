@@ -168,7 +168,7 @@ the handlers from before the rule; it never gains a line, and the guard
   - `trovato serve`
   - `trovato site`: `create`, `disable`, `domain`, `enable`, `item`, `limits`, `member`, `plugin`, `role`, `static`
   - `trovato stage`: `discard`, `list`, `prune-publishes`, `publish`, `publishes`, `review`, `undo`
-  - `trovato theme`: `set`
+  - `trovato theme`: `offer`, `set`
   - `trovato user`: `create`, `replay-erasures`, `reset-password`, `role-add`, `role-remove`, `roles`
 - Host interfaces a manifest may list in `host_interfaces`, with their functions, from `crates/wit/kernel.wit`:
   - `ai-api`: `ai-request`

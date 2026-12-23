@@ -1,0 +1,21 @@
+{#- A documentation page of trovato.rs. Its navigation fields are not printed
+    as values: the section and the links to the source go under the title, and
+    the order of the pages is the `docs` menu's, drawn by the docs tiles.
+    A wide table scrolls in its own box, never the page. -#}
+{% set it = active_language | default(value="en") == "it" %}
+{% set f = item.fields %}
+<article class="item item--docs">
+    <header class="item__header">
+        {% if f.section %}<p class="docs__section">{% if it %}{{ f.section_title_it | default(value=f.section) }}{% else %}{{ f.section }}{% endif %}</p>{% endif %}
+        <h1 class="item__title"{% if it %} lang="en"{% endif %}>{{ item.title }}</h1>
+        <p class="item__meta">
+            {% if safe_urls.edit_url %}<a href="{{ safe_urls.edit_url }}">{% if it %}Modifica su GitHub{% else %}Edit on GitHub{% endif %}</a>{% endif %}
+            {% if f.raw_url %}<a href="{{ f.raw_url }}">{% if it %}Sorgente Markdown{% else %}Markdown source{% endif %}</a>{% endif %}
+            {% if f.source_path %}<span>{% if it %}Copiata da{% else %}Mirrored from{% endif %} <code>{{ f.source_path }}</code></span>{% endif %}
+        </p>
+    </header>
+    <div class="item__content docs__body"{% if it %} lang="en"{% endif %}>
+        {% if f.html.value is defined %}{% set wrapped = '<div class="table-scroll" tabindex="0" role="group" aria-label="Table"><table>' %}{{ f.html.value | text_format(format=f.html.format) | replace(from="<table>", to=wrapped) | replace(from="</table>", to="</table></div>") | safe }} {# SAFE: text_format is the kernel's filtered output; the two replacements are this template's own markup #}{% endif %}
+        {{ plugin_output | safe }} {# SAFE: plugin_output is cleaned by display::plugin_output::sanitize (Policy::Display) #}
+    </div>
+</article>
