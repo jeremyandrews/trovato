@@ -407,6 +407,7 @@ mod tests {
             },
             files: HashMap::new(),
             comments: None,
+            comment_mode: None,
         }
     }
 

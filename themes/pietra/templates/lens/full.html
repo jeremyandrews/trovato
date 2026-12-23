@@ -1,0 +1,18 @@
+{% import "macros/pietra.html" as pietra -%}
+<article class="item">{#
+  A story on its own page: the lead photo (`field_image`) above the title,
+  the byline under it, then the story. Without `field_image` there is no
+  photo slot. The read count and the log cells as in the kernel's
+  `lens/full.html`.
+#}
+{%- include "lens/_photo.html" %}
+    <header class="item__header">
+        {% if not display.page_heading %}<h1 class="item__title">{{ item.title }}</h1>{% endif %}
+        {{ pietra::byline(author=author | default(value=false), created=item.created | default(value=false)) }}
+        {% if view_count %}<p class="item__reads statistics-counter">{{ t(s="{count} read", plural="{count} reads", count=view_count) }}</p>{% endif %}
+        {%- include "elements/item-log.html" ignore missing %}
+    </header>
+    <div class="item__content">
+{% include "lens/_body.html" %}{{ plugin_output | safe }}
+    </div>{# SAFE: plugin_output is cleaned by display::plugin_output::sanitize #}
+</article>

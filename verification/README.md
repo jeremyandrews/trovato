@@ -4,10 +4,12 @@ Two kinds of model of Trovato live here:
 
 - `tla/`: TLA+ specifications of cache generations and the edge cache purge
   drain, model checked by `scripts/tla-check.sh` (B405).
-- The rest of this directory: Lean 4 models of the item access rule (B400a)
-  and of the edge cache headers (B400h), with proofs of what they guarantee.
-  This README is about those; the edge cache model has its own section,
-  [The edge cache headers](#the-edge-cache-headers-b400h).
+- The rest of this directory: Lean 4 models of the item access rule (B400a),
+  of the edge cache headers (B400h) and of Gather paging and the field filter
+  (B400b), with proofs of what they guarantee. This README is about those; the
+  edge cache model and the Gather model each have their own section,
+  [The edge cache headers](#the-edge-cache-headers-b400h) and
+  [Gather paging and the field filter](#gather-paging-and-the-field-filter-b400b).
 
 ## What is modeled
 
@@ -268,6 +270,123 @@ and compares its headers with the oracle's. The model is given the facts the
 generator knows it built, so the Rust's own reading of the raw headers is
 checked too. It also replays the counterexamples to B489's merge by hand.
 
+## Gather paging and the field filter (B400b)
+
+### What is modeled
+
+`Trovato/GatherPaging.lean` mirrors the paging plan of an access checked
+Gather, `crates/kernel/src/gather/paging.rs` (B399), for a page asked for by
+number alone (a bare `?page=N`): the counting scan of up to `max_scan`
+candidates, where the page starts in it (`visible_at`), the windows and their
+backfill rounds (`next_window`, `offer`, `end_window`), the scan cap and the
+numbers of `PageOutcome` (`capped`, `total`, `total_is_lower_bound`). A row
+carries its item id, its sort key and the facts the access rule reads; whether
+the viewer sees it is `Trovato.Access.decide_item_access` on those facts,
+imported from `Trovato/Access.lean`, never restated. The database is any
+answer that lists the rows in `ORDER BY key, id` order (`add_sorts` ends every
+Item gather's order on the unique id), so each query may be a different
+answer and the proofs show they are one list.
+
+The same file models how `access_item_from_row` rebuilds an item from the
+access columns of a gather row (`id`, `type`, `status`, `author_id`,
+`stage_id`, `_access_kind` and `_access_fields`), the facts
+`gather_access_facts` reads from an item, and `add_access_columns`' rule for
+those columns: a base column is added only when no projection already takes
+its name (by name, label or `fields.` path), so a projection that takes the
+name of an access column without being that base column stands in for it
+(`Projection.shadows`, `ownColumn`).
+
+`Trovato/FieldFilter.lean` mirrors the field projections and the field filter:
+`QueryField::result_key`, `field_projection_map` (an explicit `fields.x` key,
+nested ones too, maps back to its top level field), `whole_fields_projection_keys`,
+the names `apply_field_filtering` asks the field access decision about
+(`field_names_to_decide`) and `filter_row_fields`. The decision itself
+(`tap_field_access`) is a stand in, `may`: the theorems hold for every answer
+it gives.
+
+A request carrying a `page_at` anchor (the link the pager draws past the scan
+cap) is not modeled; it is held to "filter, then paginate" by the property
+test `a_page_is_filter_then_paginate` in `paging.rs`. The SQL that fetches the
+candidates is held to the rule by B401's agreement test.
+
+### What is proven
+
+`Trovato/GatherPagingTheorems.lean` and `Trovato/FieldFilterTheorems.lean`.
+Each paging theorem holds for every data set, viewer, page size greater than
+zero, page number, scan cap and fetch factor, with at least one backfill round
+(`max_backfill_rounds`, 6 by default; `GATHER_ACCESS_MAX_ROUNDS` accepts only a
+positive value, and with none no window would ever be read):
+
+1. **Paging equivalence** (`paging_equivalence`). Where the scan reaches the
+   page (there are fewer candidates than `max_scan`, or the scan holds every visible
+   row through the page's last), page N of the plan is exactly
+   `((rows.filter visible).drop ((N-1) * size)).take size` of the rows in
+   `ORDER BY key, id` order, and the page is not flagged as capped.
+   Past that region (`paging_past_cap`): the page is a prefix of that same
+   page, never a row of another, and is flagged `capped` with its total a
+   lower bound. One request decides at most `max_scan` candidates, so a page
+   whose rows lie past them cannot be counted by number alone; this is the
+   documented limit of a bare `?page=N`, and the `page_at` anchor is how a
+   reader goes past it. `plan_capped` proves the flag is set exactly outside
+   the region.
+2. **No denied row escapes** (`no_denied_row_escapes`). Every row of every
+   page is one `decide_item_access` allows, inside the region or past it.
+3. **No skip, no repeat** (`no_skip_no_repeat_prefix`). For every K, pages 1
+   to K laid end to end are a prefix of the rows the viewer may see, with no
+   row twice; where page K is in the region (`no_skip_no_repeat`) they are
+   exactly the first `K * size` of them.
+4. **Reconstruction soundness** (`reconstruction_sound`, `reconstruction_facts`).
+   For a gather whose projections leave every access column the item's own
+   (`ownColumn`: no projection takes the name of `id`, `type`, `status`,
+   `author_id` or `stage_id` unless it is that base column; every gather that
+   lists only plain base columns, `SELECT item.*` among them, by
+   `ownColumn_of_plain`), the item rebuilt from the row gives the same access
+   facts, so the same decision, as the full item. Past that
+   (`reconstruction_shadowed`): where a projection takes such a name, say
+   `fields.owner` labelled `author_id`, the rebuilt item carries that
+   projection's value in the column's place and the access pass decides on it.
+   This is the documented limit of the access check of an ordinary gather;
+   export refuses such a gather (`GatherService::prepare_export`), the page path does
+   not yet.
+5. **No restricted field escapes.** For every gather's own field list
+   (`filter_gather_row` over `QueryField`s): through a `SELECT item.*` row's
+   nested `fields` (`gather_star_no_restricted_field`), through every
+   projection of the whole `fields` column the gather lists, labelled or not
+   (`gather_whole_no_restricted_field`), and through the key of every explicit
+   `fields.x` projection it lists, nested paths and labels included
+   (`gather_key_no_restricted_field`), no field the viewer may not read is
+   left in a filtered row. They rest on `star_no_restricted_field`,
+   `whole_no_restricted_field` and `key_no_restricted_field` over the filter's
+   inputs, and on `mem_field_projection_map` and
+   `mem_whole_fields_projection_keys`: every projection the gather lists is
+   in the map the filter reads.
+
+The other theorems in the files are lemmas. `ord_eq` is the one to read: two
+answers sorted by the key and the unique id are the same list, so the count
+scan and the windows never disagree on a tie.
+
+### How it is held to the Rust
+
+`trovato_spec --paging` reads one paging case a line (rows with their ids,
+keys and access facts, each distinct facts value once in `facts_table`, the
+page, the size and the bounds) and writes the plan's page and numbers, filter
+then paginate's page and whether the case is in the region.
+`trovato_spec --fields` reads one field filter case a line (the gather's
+projections, the denied field names, the row, whether it has a `type`) and
+writes the filtered row.
+`crates/kernel/tests/gather_lean_differential_test.rs` generates row sets
+with heavy sort key ties, mostly denied and mostly allowed viewers and more
+rows than the scan cap, hands them over shuffled, and runs B399's planner
+(`plan_page`, through `gather::lean_spec`) and the real field filter on each,
+comparing every answer with the oracle's. The Rust arm puts the rows in the
+order of the `ORDER BY` the query builder writes for an Item gather
+(`lean_spec::rank_order` reads it from the built SQL), so a builder that
+stopped ending the order on the id would leave tied rows in the shuffled order
+and fail the test. It replays B399's recorded counterexample (1,001 visible
+rows, one a page) and its cut short page, and checks `access_item_from_row`
+against the full item on generated items: the same item facts, and every
+plugin sent the same declared fields with the same values.
+
 ## Building and running locally
 
 Install elan (`curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh`);
@@ -282,7 +401,8 @@ lake exe trovato_spec --schema > schema.txt  # after changing a structure
 cd ..
 TROVATO_SPEC_BIN=$PWD/verification/.lake/build/bin/trovato_spec PROPTEST_CASES=20000 \
   cargo test -p trovato-kernel --test access_lean_differential_test \
-  --test edge_cache_lean_differential_test -- --nocapture
+  --test edge_cache_lean_differential_test --test gather_lean_differential_test \
+  -- --nocapture
 ```
 
 Without `TROVATO_SPEC_BIN` the differential test skips itself, so `cargo test`

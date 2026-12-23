@@ -17,6 +17,7 @@ pub mod registry;
 mod render;
 pub mod settings;
 pub mod sheet;
+pub mod site_theme;
 pub mod tokens;
 pub mod venue;
 mod viewer;
@@ -30,6 +31,10 @@ mod bolina_tests;
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod fonts_tests;
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod pietra_tests;
 
 pub use engine::{
     ActiveThemes, BrokenTemplate, RenderScope, TemplateParseError, ThemeEngine,

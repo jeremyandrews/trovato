@@ -6,9 +6,8 @@
 // adjusts, saves and switches back.
 import { expect } from '@playwright/test';
 import { axeViolations, expectEdged, focusVisible, keepsTextSpacing, reflows } from './checks.mjs';
-import { jobSizes, open, palettes, shoot, test, theme, url, useSettings, viewed } from './demo.mjs';
+import { jobSizes, open, palettes, shoot, signIn, test, theme, url, useSettings, viewed } from './demo.mjs';
 
-const password = process.env.THEME_A11Y_PASSWORD;
 const screens = [
   ['gallery', '/admin/appearance', '.theme-card'],
   ['customise', `/admin/appearance/customise?theme=${theme}`, 'form.customise'],
@@ -18,30 +17,6 @@ const screens = [
 async function chooseOwn(page) {
   await page.getByRole('radio', { name: 'Your own colours' }).check();
   await expect(page.locator('.own-colours')).toBeVisible();
-}
-
-// Signed in from inside the page: only the browser resolves *.demo.test. Once
-// for the file, as the login is rate limited; a test takes the cookies.
-let owner;
-async function signIn(page) {
-  if (owner) {
-    await page.context().addCookies(owner);
-    return;
-  }
-  await page.goto(url('family', '/user/login'));
-  const status = await page.evaluate(
-    async ([username, pass]) =>
-      (
-        await fetch('/user/login/json', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ username, password: pass }),
-        })
-      ).status,
-    ['marta', password],
-  );
-  expect(status, 'the owner signs in').toBe(200);
-  owner = await page.context().cookies();
 }
 
 test.describe('owner screens', () => {

@@ -1,0 +1,15 @@
+{#- A person's initials on a palette surface: the kernel keeps no picture of
+    an account. Hidden from assistive technology, which reads the name
+    beside it. -#}
+{% macro avatar(name) -%}
+{%- set words = name | trim | split(pat=" ") -%}
+<span class="avatar" aria-hidden="true">{{ words | first | truncate(length=1, end="") | upper }}{% if words | length > 1 %}{{ words | last | truncate(length=1, end="") | upper }}{% endif %}</span>
+{%- endmacro avatar %}
+
+{#- Who wrote a story and when, under its title. -#}
+{% macro byline(author, created) -%}
+<p class="byline">
+{%- if author %}{{ self::avatar(name=author.name) }}<span class="byline__name">{% if author.url %}<a href="{{ author.url }}">{{ author.name }}</a>{% else %}{{ author.name }}{% endif %}</span>{% endif %}
+{%- if created %} <time class="byline__date" datetime="{{ created | format_date(format="%Y-%m-%d") }}">{{ created | format_date }}</time>{% endif -%}
+</p>
+{%- endmacro byline %}

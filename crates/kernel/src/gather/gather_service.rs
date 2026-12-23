@@ -3166,32 +3166,7 @@ impl GatherService {
                 asked_at.push(None);
                 continue;
             };
-            let mut names: Vec<String> = Vec::new();
-            let mut note = |name: &str| {
-                if !names.iter().any(|n| n == name) {
-                    names.push(name.to_string());
-                }
-            };
-            if is_star {
-                if let Some(obj) = row.get("fields").and_then(|v| v.as_object()) {
-                    for k in obj.keys() {
-                        note(k);
-                    }
-                }
-            } else {
-                for (_out, item_field) in field_map {
-                    note(item_field);
-                }
-                // A whole `fields` projection is decided per nested key, as the
-                // star case is.
-                for key in whole_fields_keys {
-                    if let Some(obj) = row.get(key).and_then(|v| v.as_object()) {
-                        for k in obj.keys() {
-                            note(k);
-                        }
-                    }
-                }
-            }
+            let names = access::field_names_to_decide(row, is_star, field_map, whole_fields_keys);
             asked_at.push(Some(asked.len()));
             asked.push((*id, item_type.to_string(), names));
         }
