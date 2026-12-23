@@ -50,16 +50,36 @@ pub async fn run_plugin_migrations(
     // On an error the lock is dropped, which closes its connection and frees it.
     crate::migrate::refuse_plugin_problems(lock.conn(), [(plugin_name, info)]).await?;
     lock.set_policy(crate::migrate::Policy::default()).await?;
+    let applied = run_plugin_retrying(&mut lock, plugin_name, info, plugin_dir).await?;
+    lock.release().await?;
+    Ok(applied)
+}
+
+/// [`run_plugin_migrations_on`], tried again as the lock's
+/// [`crate::migrate::Policy`] says when a statement hits `lock_timeout`.
+async fn run_plugin_retrying(
+    lock: &mut crate::migrate::MigrationLock,
+    plugin_name: &str,
+    info: &PluginInfo,
+    plugin_dir: &Path,
+) -> Result<Vec<String>> {
     let mut attempt = 1;
-    let applied = loop {
-        match run_plugin_migrations_on(lock.conn(), plugin_name, info, plugin_dir).await {
-            Ok(applied) => break applied,
+    loop {
+        let watch = lock.watch();
+        match watch
+            .run(run_plugin_migrations_on(
+                lock.conn(),
+                plugin_name,
+                info,
+                plugin_dir,
+            ))
+            .await
+        {
+            Ok(applied) => return Ok(applied),
             Err(e) => lock.retry_after(e, attempt).await?,
         }
         attempt += 1;
-    };
-    lock.release().await?;
-    Ok(applied)
+    }
 }
 
 /// [`run_plugin_migrations`] on a connection that already holds the lock.
@@ -288,10 +308,11 @@ pub fn resolve_migration_order(plugins: &HashMap<String, PluginInfo>) -> Result<
 
 /// Run all pending migrations for all plugins in dependency order.
 ///
-/// Only through [`crate::migrate::run_plugins`], on the connection holding the
-/// migration lock: this takes neither the lock nor the incompatible check.
+/// Only through [`crate::migrate::run_plugins`], which holds the migration
+/// lock: this takes neither the lock nor the incompatible check. Each plugin
+/// is tried again on its own when a statement hits `lock_timeout`.
 pub(crate) async fn run_all_pending_migrations(
-    conn: &mut PgConnection,
+    lock: &mut crate::migrate::MigrationLock,
     plugins: &crate::migrate::PluginSet,
 ) -> Result<HashMap<String, Vec<String>>> {
     // Build a PluginInfo-only map for ordering
@@ -310,7 +331,7 @@ pub(crate) async fn run_all_pending_migrations(
                 continue;
             }
 
-            match run_plugin_migrations_on(&mut *conn, plugin_name, info, dir).await {
+            match run_plugin_retrying(lock, plugin_name, info, dir).await {
                 Ok(applied) => {
                     if !applied.is_empty() {
                         results.insert(plugin_name.clone(), applied);
