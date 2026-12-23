@@ -1478,8 +1478,8 @@ async fn narrow_to_site(
             }
 
             // A row named from outside the set is one of the site's own: a
-            // menu link's parent, and a tile's machine name, unique across
-            // every site.
+            // menu link's parent, and the machine name of a tile it does not
+            // have yet.
             if entity_type == entity_types::MENU_LINK {
                 let parents: Vec<String> = kept
                     .iter()
@@ -3690,6 +3690,10 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             // would refuse.
             if tile.tile_type == "gather_query" {
                 crate::models::tile::gather_tile_items(&tile.config)
+                    .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
+            }
+            if tile.tile_type == "language_switcher" {
+                crate::models::tile::switcher_languages(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             }
             Ok(ParsedFile::plain(ConfigEntity::Tile(tile)))

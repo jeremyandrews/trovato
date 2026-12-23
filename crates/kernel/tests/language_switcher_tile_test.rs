@@ -16,6 +16,10 @@
 //! (`language_switcher_links`) this file's requests exercise through the
 //! router.
 //!
+//! The languages a tile's own `languages` setting leaves are tested on a
+//! network of seven, in a database of its own: languages belong to the whole
+//! network, so adding five to the shared one would change every other test.
+//!
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
 mod common;
@@ -24,6 +28,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use common::{TestApp, defer_cleanup, run_test, shared_app};
+use serde_json::json;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
 use trovato_kernel::models::{CreateItem, CreateUrlAlias, UrlAlias};
@@ -154,6 +159,11 @@ async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
 
 /// Place a `language_switcher` tile in the sidebar. Removed when the test ends.
 async fn switcher_tile(app: &TestApp, machine_name: &str) -> Uuid {
+    switcher_tile_with(app, machine_name, json!({})).await
+}
+
+/// [`switcher_tile`], with this `config`.
+async fn switcher_tile_with(app: &TestApp, machine_name: &str, config: serde_json::Value) -> Uuid {
     let tile = Tile::create(
         &app.db,
         CreateTile {
@@ -161,7 +171,7 @@ async fn switcher_tile(app: &TestApp, machine_name: &str) -> Uuid {
             label: "Language".to_string(),
             region: Some("sidebar".to_string()),
             tile_type: Some("language_switcher".to_string()),
-            config: Some(serde_json::json!({})),
+            config: Some(config),
             visibility: Some(serde_json::json!({})),
             weight: Some(0),
             status: Some(1),
@@ -314,5 +324,317 @@ fn a_language_with_no_translation_falls_back_to_its_front_page() {
         assert!(!it.contains("aria-current"), "{it}");
         let he = anchor_with_href(tile, "/he");
         assert!(!he.contains("aria-current"), "{he}");
+    });
+}
+
+// -----------------------------------------------------------------------------
+// The languages a tile chooses, on a network of seven.
+// -----------------------------------------------------------------------------
+
+/// The network's languages, in its order: `en` is there from the migrations,
+/// and `und` ("no language") from an import, as on trovato.site.
+const NETWORK_LANGUAGES: [(&str, &str); 7] = [
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("it", "Italian"),
+    ("de", "German"),
+    ("fr", "French"),
+    ("zh", "Chinese"),
+    ("und", "Undefined"),
+];
+
+struct Network {
+    app: TestApp,
+    /// Never dropped, being in a `static`: the next run's `drop_stale` does.
+    _db: trovato_test_utils::ScratchDb,
+}
+
+static NETWORK: std::sync::OnceLock<Network> = std::sync::OnceLock::new();
+
+/// An app whose network has [`NETWORK_LANGUAGES`] and no other.
+fn network() -> &'static TestApp {
+    &NETWORK
+        .get_or_init(|| {
+            let handle = common::shared_runtime_handle();
+            std::thread::spawn(move || {
+                handle.block_on(async {
+                    trovato_test_utils::ScratchDb::drop_stale("switcher").await;
+                    let db = trovato_test_utils::ScratchDb::create("switcher").await;
+                    trovato_kernel::db::run_migrations(db.pool())
+                        .await
+                        .expect("migrate the network");
+                    let url = db.url();
+                    let app = TestApp::with_config(|config| config.database_url = url).await;
+                    sqlx::query("DELETE FROM language WHERE id <> 'en'")
+                        .execute(&app.db)
+                        .await
+                        .expect("clear the harness's languages");
+                    for (weight, (id, label)) in (0i32..).zip(NETWORK_LANGUAGES) {
+                        sqlx::query(
+                            "INSERT INTO language (id, label, weight, is_default, direction) \
+                             VALUES ($1, $2, $3, false, 'ltr') \
+                             ON CONFLICT (id) DO UPDATE SET weight = $3",
+                        )
+                        .bind(id)
+                        .bind(label)
+                        .bind(weight)
+                        .execute(&app.db)
+                        .await
+                        .expect("add a language");
+                    }
+                    app.state.reload_languages().await.expect("reload");
+                    Network { app, _db: db }
+                })
+            })
+            .join()
+            .expect("app init thread panicked")
+        })
+        .app
+}
+
+/// The codes the tile `machine_name` links to on `path`, in order, or `None`
+/// when the page has no such tile.
+async fn offered(app: &TestApp, path: &str, machine_name: &str) -> Option<Vec<String>> {
+    let (status, html) = get(app, path).await;
+    assert_eq!(status, StatusCode::OK, "{path}:\n{html}");
+    let tile = tile_html(&html, machine_name)?;
+    Some(
+        tile.split("hreflang=\"")
+            .skip(1)
+            .map(|rest| rest[..rest.find('"').unwrap()].to_string())
+            .collect(),
+    )
+}
+
+/// A page of the network at `/{slug}`, in English and in Italian.
+async fn network_page(app: &TestApp) -> String {
+    ensure_item_type(app).await;
+    let marker = stamp();
+    let (id, alias) = page(app, &format!("chosen-{marker}"), &marker, &["en", "it"]).await;
+    translate(app, id, "it", &format!("Scelta {marker}")).await;
+    alias
+}
+
+#[test]
+fn a_tile_links_only_to_the_languages_it_names_in_the_networks_order() {
+    run_test(async {
+        let app = network();
+        let path = network_page(app).await;
+        for (languages, expected) in [
+            (json!(["en", "it"]), vec!["en", "it"]),
+            (json!(["it", "en"]), vec!["en", "it"]),
+            // One the network lacks, and `und`, are left out.
+            (json!(["en", "it", "pt-br", "und"]), vec!["en", "it"]),
+            // The language being read is shown though it was not chosen.
+            (json!(["it", "de"]), vec!["en", "it", "de"]),
+        ] {
+            let machine = format!("chosen_{}", stamp());
+            switcher_tile_with(app, &machine, json!({ "languages": languages })).await;
+            assert_eq!(
+                offered(app, &path, &machine).await.unwrap_or_default(),
+                expected,
+                "{languages}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_tile_that_names_no_language_links_to_all_but_und() {
+    run_test(async {
+        let app = network();
+        let path = network_page(app).await;
+        for config in [
+            json!({}),
+            json!({ "languages": [] }),
+            json!({ "languages": null }),
+        ] {
+            let machine = format!("every_{}", stamp());
+            switcher_tile_with(app, &machine, config.clone()).await;
+            assert_eq!(
+                offered(app, &path, &machine).await.unwrap_or_default(),
+                ["en", "es", "it", "de", "fr", "zh"],
+                "{config}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_tile_left_with_one_language_is_not_drawn() {
+    run_test(async {
+        let app = network();
+        let path = network_page(app).await;
+        let machine = format!("single_{}", stamp());
+        switcher_tile_with(app, &machine, json!({ "languages": ["en"] })).await;
+        assert_eq!(offered(app, &path, &machine).await, None);
+
+        // Read in Italian, the same tile leads back to English.
+        let italian = format!("/it{path}");
+        assert_eq!(
+            offered(app, &italian, &machine).await.unwrap_or_default(),
+            ["en", "it"]
+        );
+        let (_, html) = get(app, &italian).await;
+        let tile = tile_html(&html, &machine).unwrap();
+        assert!(anchor_with_href(tile, &italian).contains("aria-current=\"true\""));
+    });
+}
+
+// -----------------------------------------------------------------------------
+// The tile form.
+// -----------------------------------------------------------------------------
+
+/// The language checkboxes on the tile form: each one's code and whether it
+/// is ticked, in order.
+fn language_boxes(html: &str) -> Vec<(String, bool)> {
+    let form = common::form_in(html, "tile_form").expect("the tile form");
+    form.split("<input ")
+        .skip(1)
+        .map(|rest| &rest[..rest.find('>').unwrap()])
+        .filter(|input| input.contains("name=\"languages[]\""))
+        .map(|input| {
+            let value = input.split("value=\"").nth(1).unwrap();
+            (
+                value[..value.find('"').unwrap()].to_string(),
+                input.contains(" checked"),
+            )
+        })
+        .collect()
+}
+
+/// Save the edit form at `path` with these languages ticked.
+async fn save_languages(
+    app: &TestApp,
+    cookies: &str,
+    path: &str,
+    languages: &[&str],
+) -> (StatusCode, String) {
+    let form = body_text(
+        app.request_with_cookies(Request::get(path).body(Body::empty()).unwrap(), cookies)
+            .await,
+    )
+    .await;
+    let mut body = common::form_fields(&form, "tile_form");
+    body.push_str("&label=Languages&region=sidebar&tile_type=language_switcher&weight=0&status=1");
+    for language in languages {
+        body.push_str(&format!(
+            "&languages%5B%5D={}",
+            urlencoding::encode(language)
+        ));
+    }
+    let response = app
+        .request_with_cookies(
+            Request::post(path)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_text(response).await)
+}
+
+#[test]
+fn the_tile_form_offers_the_networks_languages_and_keeps_the_choice() {
+    run_test(async {
+        let app = network();
+        let machine = format!("form_{}", stamp());
+        // `pt-br` came from another install: this network lacks it.
+        let id = switcher_tile_with(app, &machine, json!({ "languages": ["it", "pt-br"] })).await;
+        let path = format!("/admin/structure/tiles/{id}/edit");
+        let (_, cookies) = common::owned_login(app, "switchform", true).await;
+        let edit = || async {
+            body_text(
+                app.request_with_cookies(
+                    Request::get(&path).body(Body::empty()).unwrap(),
+                    &cookies,
+                )
+                .await,
+            )
+            .await
+        };
+        let stored = || async {
+            sqlx::query_scalar::<_, serde_json::Value>("SELECT config FROM tile WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let ticked = |on: &[&str], codes: &[&str]| -> Vec<(String, bool)> {
+            codes
+                .iter()
+                .map(|c| (c.to_string(), on.contains(c)))
+                .collect()
+        };
+        let network = ["en", "es", "it", "de", "fr", "zh"];
+        let with_absent = ["en", "es", "it", "de", "fr", "zh", "pt-br"];
+
+        let html = edit().await;
+        assert_eq!(
+            language_boxes(&html),
+            ticked(&["it", "pt-br"], &with_absent)
+        );
+        assert!(html.contains("Italian</label>"), "named, not only coded");
+        // The script of the form shows one type's group and hides the others:
+        // each holds its own fields and closes, so none hides the next.
+        let form = common::form_in(&html, "tile_form").unwrap();
+        let start = |name: &str| {
+            form.find(&format!("<div id=\"{name}\" class=\"tile-type-fields\">"))
+                .unwrap_or_else(|| panic!("no group {name}"))
+        };
+        for (group, field) in [
+            ("fields-gather_query", "name=\"route_args\""),
+            ("fields-language_switcher", "name=\"languages[]\""),
+        ] {
+            let from = start(group);
+            let mut depth = 0i32;
+            let mut end = None;
+            for (at, _) in form[from..].match_indices("div") {
+                match &form[from + at - 1..from + at] {
+                    "<" => depth += 1,
+                    "/" => depth -= 1,
+                    _ => continue,
+                }
+                if depth == 0 {
+                    end = Some(from + at);
+                    break;
+                }
+            }
+            let inside = &form[from..end.unwrap_or_else(|| panic!("{group} never closes"))];
+            assert_eq!(
+                inside.matches(field).count(),
+                form.matches(field).count(),
+                "{group}"
+            );
+            assert_eq!(inside.matches("class=\"tile-type-fields\"").count(), 1);
+            assert!(!inside.contains("name=\"audience\""), "{inside}");
+        }
+
+        // Saved as shown, nothing is lost.
+        let (status, html) = save_languages(app, &cookies, &path, &["it", "pt-br"]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+        assert_eq!(stored().await, json!({ "languages": ["it", "pt-br"] }));
+
+        let (status, _) = save_languages(app, &cookies, &path, &["en", "it"]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(stored().await, json!({ "languages": ["en", "it"] }));
+        assert_eq!(
+            language_boxes(&edit().await),
+            ticked(&["en", "it"], &network)
+        );
+
+        // None ticked is a choice too: every language.
+        let (status, _) = save_languages(app, &cookies, &path, &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(stored().await, json!({ "languages": [] }));
+        assert_eq!(language_boxes(&edit().await), ticked(&[], &network));
+
+        // What is not a language code is refused beside the boxes.
+        let (status, html) = save_languages(app, &cookies, &path, &["en", "Not a code"]).await;
+        assert_ne!(status, StatusCode::SEE_OTHER);
+        assert!(html.contains("id=\"languages-error\""), "{html}");
+        assert_eq!(stored().await, json!({ "languages": [] }));
     });
 }

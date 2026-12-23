@@ -2128,6 +2128,57 @@ async fn a_gather_tile_item_count_survives_import_and_export() {
     db.cleanup().await;
 }
 
+/// A language switcher's `languages` arrive with an import and leave with an
+/// export, and a malformed list is refused, naming what is wrong with it.
+#[tokio::test]
+async fn a_language_switchers_languages_survive_import_and_export() {
+    let db = ScratchDb::new("switcherlangs").await;
+    let storage = db.storage();
+    let tile_id = "0193a5a0-0003-7000-8000-0000000000e1";
+    let file = format!("tile.{tile_id}.yml");
+    let yaml = |languages: &str| {
+        format!(
+            "id: {tile_id}\nmachine_name: switcher_rt\nlabel: Languages\nregion: header\n\
+             tile_type: language_switcher\nconfig:\n  languages: {languages}\nvisibility: {{}}\n\
+             weight: 0\nstatus: 1\nplugin: core\n\
+             stage_id: 0193a5a0-0000-7000-8000-000000000001\ncreated: 1767225600\nchanged: 1767225600\n"
+        )
+    };
+
+    let mut accepted = Vec::new();
+    for malformed in ["en", "[en, 3]", "[en, English]", "{en: true}"] {
+        let dir = TempConfigDir::new("switcherlangs_bad");
+        dir.write(&file, &yaml(malformed));
+        match import_config(&storage, db.pool(), dir.path(), false).await {
+            Ok(_) => accepted.push(malformed.to_string()),
+            Err(e) if !format!("{e:#}").contains("languages must be a list") => {
+                accepted.push(format!("{malformed}: {e:#}"));
+            }
+            Err(_) => {}
+        }
+    }
+
+    let dir = TempConfigDir::new("switcherlangs");
+    dir.write(&file, &yaml("[en, it]"));
+    let imported = import_config(&storage, db.pool(), dir.path(), false).await;
+    let export = TempConfigDir::new("switcherlangs_export");
+    let exported = export_config(&storage, db.pool(), export.path(), false).await;
+    let text = std::fs::read_to_string(export.path().join(&file));
+    db.cleanup().await;
+
+    assert!(
+        accepted.is_empty(),
+        "not refused as malformed: {accepted:?}"
+    );
+    imported.expect("the tile must import clean");
+    exported.expect("export must succeed");
+    let text = text.expect("the tile must be exported");
+    assert!(
+        text.contains("config:\n  languages:\n  - en\n  - it\n"),
+        "{text}"
+    );
+}
+
 /// A tile's `audience` visibility rule (anonymous-only or signed-in-only)
 /// arrives with its import and leaves with its export, same as any other
 /// `visibility` key (B174).

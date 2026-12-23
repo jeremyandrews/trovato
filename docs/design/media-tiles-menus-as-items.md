@@ -671,7 +671,7 @@ per region.
   | `basic` (today `custom_html`) | `text` | `body` (TextLong with its text format) |
   | `menu` | `menu` | `menu` (List of the site's menus), `depth` (Integer) |
   | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean) |
-  | `language_switcher` | `language_switcher` | none |
+  | `language_switcher` | `language_switcher` | `languages` (List of the network's languages; none for every one) |
   | `user_login` | `user_login` | none |
   | `search_form` | `search_form` | none |
   | `chat` | `chat` | none |
