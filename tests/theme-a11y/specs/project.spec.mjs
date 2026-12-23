@@ -59,9 +59,18 @@ if (signature === 'project') {
     });
   }
 
-  test.describe('project, its docs page', () => {
+  test.describe('project, the default settings', () => {
     test.beforeAll(async () => {
       await useSettings({ palette: palettes[0] });
+    });
+
+    test('a long word in a name or a title widens nothing, 320', async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 256 });
+      await open(page, url('progetto'), '.project__docs');
+      for (const selector of ['.site-branding__name', '.project__button', '.project__card-title a', '.project__news h3 a']) {
+        await page.locator(selector).first().evaluate((link) => { link.textContent = 'CANAPO_MAX_PARALLEL_JOBS'.repeat(3); });
+      }
+      await reflows(page);
     });
 
     test('an anchor lands below the header', async ({ page }) => {
