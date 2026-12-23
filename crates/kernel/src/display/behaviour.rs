@@ -111,4 +111,24 @@ mod tests {
             ]
         );
     }
+
+    /// A page attaches a behaviour by an address with a version, and a
+    /// module's own `import` writes none: a browser would run a behaviour
+    /// that another module imports twice, as two modules. What behaviours
+    /// share is in a module that is not a behaviour.
+    #[test]
+    fn no_module_imports_a_behaviour() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/js/behaviours");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            for line in source.lines().filter(|l| l.starts_with("import ")) {
+                for behaviour in Behaviour::ALL {
+                    let file = format!("/{}.js\"", behaviour.as_str().replace('_', "-"));
+                    assert!(!line.contains(&file), "{}: {line}", path.display());
+                }
+            }
+        }
+    }
 }
