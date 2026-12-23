@@ -171,6 +171,16 @@ const KEPT_FILES: &[(&str, &str)] = &[
 /// outlives the text it allows.
 const KEPT_LINES: &[(&str, &str, &str)] = &[
     (
+        "crates/kernel/src/theme/trovato_rs_tests.rs",
+        "(\"site.blog_listing\", \"Blog\", \"Blog\"),",
+        "the title of the blog content type's listing gather",
+    ),
+    (
+        "crates/kernel/src/theme/trovato_rs_tests.rs",
+        "(\"site.blog_archive\", \"Archive\", \"Archivio\"),",
+        "the blog content type's archive gather",
+    ),
+    (
         "docs/api-reference.md",
         "\"label\": \"Blog\",",
         "the label of the blog content type's listing gather, blog_listing",
