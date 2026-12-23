@@ -1296,7 +1296,7 @@ async fn legacy_post_list(
         .map(|row| crate::display::listing::Row::from_gather(row, item_type))
         .collect::<Option<_>>()?;
     Some(
-        crate::display::post_list::render(state, viewer, rows, language, stage_ids, &[], false)
+        crate::display::post_list::render(state, viewer, rows, language, stage_ids, &[], None)
             .await,
     )
 }

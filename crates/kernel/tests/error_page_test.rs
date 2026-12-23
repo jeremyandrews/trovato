@@ -209,3 +209,62 @@ fn a_framework_rejection_is_app_error_too() {
         assert!(value["message"].is_string(), "{value}");
     });
 }
+
+/// BG36: a page route whose id segment is not a UUID (an imported site's old
+/// `/item/<nid>` style link) is a page that does not exist: the themed 404 a
+/// browser gets for a missing item, where axum's `Path` refusal was a `400`.
+/// An admin route keeps its `400`, and so does the item API.
+#[test]
+fn a_page_id_that_is_not_a_uuid_is_not_found() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, cookies) =
+            user_holding(app, "b84-page", &["access content", "administer users"]).await;
+
+        for path in [
+            "/item/99".to_string(),
+            "/item/99/edit".to_string(),
+            "/item/99/delete".to_string(),
+            "/item/99/revisions".to_string(),
+            "/item/99/latest".to_string(),
+            "/item/99/revisions/compare".to_string(),
+            format!("/item/{MISSING}/revisions/58"),
+            format!("/item/{MISSING}/revisions/58/delete"),
+            "/user/99/cancel".to_string(),
+            "/comment/99/edit".to_string(),
+            "/comment/99/delete".to_string(),
+        ] {
+            let a = get(app, &path, Some(BROWSER), &cookies).await;
+            assert_themed(&a, StatusCode::NOT_FOUND, "/", &path);
+            let a = get(app, &path, None, &cookies).await;
+            assert_app_error(&a, StatusCode::NOT_FOUND, &format!("{path}, script"));
+        }
+
+        let a = get(app, "/admin/people/99/cancel", Some(BROWSER), &cookies).await;
+        assert_themed(&a, StatusCode::BAD_REQUEST, "/admin", "admin cancel");
+        let a = get(app, "/api/v1/item/99", None, &cookies).await;
+        assert_app_error(&a, StatusCode::BAD_REQUEST, "item API");
+
+        // The item edit and delete posts serve JSON clients as well as their
+        // forms: a JSON post with an id that is not a UUID keeps its 400.
+        for path in ["/item/99/edit", "/item/99/delete"] {
+            let request = Request::post(path)
+                .header("x-forwarded-for", test_ip_for("b84-page"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = app.request_with_cookies(request, &cookies).await;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let a = Answer {
+                status,
+                content_type: String::new(),
+                location: None,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            };
+            assert_app_error(&a, StatusCode::BAD_REQUEST, &format!("{path}, JSON post"));
+        }
+    });
+}

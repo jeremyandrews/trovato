@@ -108,12 +108,21 @@ fn config_menus_cache() -> ConfigMenusCache {
         .build()
 }
 
-/// What one stage's menus weigh in [`CONFIG_MENUS`]: one for the entry, and
-/// one for each link and each alias it holds.
+/// What one stage's menus weigh in [`CONFIG_MENUS`]: one for the entry, one
+/// for each link and each alias it holds, and [`DOCS_PAGE_WEIGHT`] for each
+/// page [`ConfigMenus::docs_pages`] may come to hold: it is filled after the
+/// entry is weighed.
 fn config_menus_weight(menus: &ConfigMenus) -> u32 {
-    let held = menus.links.len().saturating_add(menus.sources.len());
+    let held = menus
+        .links
+        .len()
+        .saturating_add(menus.sources.len())
+        .saturating_add(menus.top_level("docs").count() * DOCS_PAGE_WEIGHT);
     u32::try_from(held).map_or(u32::MAX, |held| held.saturating_add(1))
 }
+
+/// A docs page's two openings, each at most 200 characters, in links.
+const DOCS_PAGE_WEIGHT: usize = 4;
 
 /// Drop every cached config menu.
 ///
@@ -166,9 +175,43 @@ pub struct ConfigMenus {
     links: Vec<CachedLink>,
     /// What each link path that is an alias stands for.
     sources: HashMap<String, String>,
+    /// The pages the top level of the `docs` menu leads to, by the link's path
+    /// as drawn: read when a page first draws them ([`super::docs::cards`])
+    /// and dropped with the menus.
+    pub(super) docs_pages: tokio::sync::OnceCell<HashMap<String, super::docs::LinkedPage>>,
 }
 
 impl ConfigMenus {
+    /// The links [`config_trees`] can draw at the top level of the menu called
+    /// `name`: those with no parent in it.
+    fn top_level<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a CachedLink> {
+        let of_menu = move |c: &&CachedLink| c.link.menu_name == name && !c.link.hidden;
+        let ids: HashSet<Uuid> = self
+            .links
+            .iter()
+            .filter(|c| c.link.menu_name == name)
+            .map(|c| c.link.id)
+            .collect();
+        self.links
+            .iter()
+            .filter(of_menu)
+            .filter(move |c| c.link.parent_id.is_none_or(|p| !ids.contains(&p)))
+    }
+
+    /// Each top level link of the menu called `name` that leads to an item: its
+    /// path as drawn, and the item.
+    pub(super) fn items_of(&self, name: &str, known_languages: &[String]) -> Vec<(String, Uuid)> {
+        self.top_level(name)
+            .filter_map(|c| {
+                let page = without_language(&c.follow_path, known_languages);
+                let source = self.sources.get(&c.follow_path);
+                let source = source.or_else(|| self.sources.get(&page));
+                let item = item_id_from_source(source.unwrap_or(&page))?;
+                Some((c.link.path.clone(), item))
+            })
+            .collect()
+    }
+
     /// Whether the stage has a menu called `name` at all, whoever is looking.
     pub fn has_menu(&self, name: &str) -> bool {
         self.links.iter().any(|c| c.link.menu_name == name)
@@ -275,6 +318,7 @@ async fn load_config_menus(
             .map(|(link, follow_path)| CachedLink { link, follow_path })
             .collect(),
         sources,
+        docs_pages: tokio::sync::OnceCell::new(),
     })
 }
 
@@ -833,8 +877,34 @@ mod tests {
             sources: (0..100_000)
                 .map(|n| (format!("/alias-{n}"), format!("/item/{n}")))
                 .collect(),
+            ..ConfigMenus::default()
         });
         assert_eq!(config_menus_weight(&large), 100_001);
+        // A docs page's openings count from the start, though read later.
+        let docs = |parent_id, hidden| CachedLink {
+            link: MenuLink {
+                id: Uuid::now_v7(),
+                menu_name: "docs".to_string(),
+                path: "/a".to_string(),
+                title: "A".to_string(),
+                parent_id,
+                weight: 0,
+                hidden,
+                plugin: "core".to_string(),
+                stage_id: stage,
+                created: 0,
+                changed: 0,
+            },
+            follow_path: "/a".to_string(),
+        };
+        let top = docs(None, false);
+        let under = docs(Some(top.link.id), false);
+        let elsewhere = docs(Some(Uuid::now_v7()), false);
+        let menus = ConfigMenus {
+            links: vec![top, under, elsewhere, docs(None, true)],
+            ..ConfigMenus::default()
+        };
+        assert_eq!(config_menus_weight(&menus), 1 + 4 + 2 * 4);
         for site in 1..=20u128 {
             cache.insert(
                 (Some(Uuid::from_u128(site)), stage, "en".to_string()),
