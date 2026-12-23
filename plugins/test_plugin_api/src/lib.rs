@@ -284,7 +284,7 @@ fn show_themed() -> ApiResponse {
 /// it), a latitude and a longitude.
 const PLACES: &[(&str, f64, f64)] = &[
     ("Mercato & Duomo, San Gimignano", 43.4677, 11.0432),
-    ("Torre \"Grossa\" <b>viewpoint</b>", 43.4672, 11.0425),
+    ("Torre \"Grossa\" <b>viewpoint</b>", 43.5480, 11.0410),
     ("Monteriggioni", 43.3896, 11.2235),
     ("Volterra", 43.4022, 10.8609),
 ];

@@ -1998,6 +1998,10 @@ pre .tok-comment { color: var(--code-comment); }
 
 ul.map__places { list-style: none; padding-inline-start: 0; }
 
+/* Drawn, the markers stand for the list. */
+.map__places[hidden],
+.map--drawn > .map__places { display: none; }
+
 .map__place {
     display: flex;
     flex-wrap: wrap;
@@ -2041,22 +2045,21 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 
 .map .leaflet-control-attribution a { color: #1e40af; }
 
-/* A marker: a 44 px button around a pin, its number on it when it has one. */
+/* A marker: a round 32 px button on its place, its number on it when it
+   has one, else a dot. */
 .map__pin { background: none; border: 0; }
 
 .map__marker {
     display: grid;
     place-items: center;
-    inline-size: 36px;
-    block-size: 36px;
+    inline-size: 32px;
+    block-size: 32px;
     padding: 0;
     border: 2px solid #fff;
-    border-radius: 50% 50% 50% 0;
+    border-radius: 50%;
     background: var(--primary, #1d4ed8);
     color: #fff;
-    box-shadow: 0 2px 6px rgb(0 0 0 / 0.35);
-    position: relative;
-    transform: rotate(-45deg);
+    box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
     cursor: pointer;
 }
 
@@ -2071,16 +2074,9 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 .map__marker--numbered::before { content: none; }
 
 .map__marker-number {
-    transform: rotate(45deg);
     font-size: 0.875rem;
     font-weight: 700;
     line-height: 1;
-}
-
-.map__marker::after {
-    content: "";
-    position: absolute;
-    inset: -6px;
 }
 
 .map__marker:focus-visible {

@@ -1,0 +1,16 @@
+import { chromium } from '@playwright/test';
+const browser = await chromium.launch();
+const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+await ctx.route(/tile\.openstreetmap\.org/, (r) => r.abort('failed'));
+const page = await ctx.newPage();
+page.on('console', (m) => console.log('console:', m.text()));
+await page.goto('http://localhost:3199/tpa/map', { waitUntil: 'networkidle' });
+await page.waitForSelector('.map--drawn');
+const boxes = await page.$$eval('.map__marker, .leaflet-control-zoom a, .leaflet-control-attribution', (els) => els.map((e) => { const r = e.getBoundingClientRect(); return [e.className, e.textContent.trim().slice(0, 20), Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]; }));
+console.log(JSON.stringify(boxes));
+const marker = page.getByRole('button', { name: '4 Volterra' });
+await marker.focus();
+await page.keyboard.press('Enter');
+await page.waitForTimeout(500);
+console.log('popups', await page.locator('.leaflet-popup').count(), 'active', await page.evaluate(() => document.activeElement.outerHTML.slice(0, 120)));
+await browser.close();

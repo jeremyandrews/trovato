@@ -114,9 +114,8 @@ function popupContent(L, place) {
   content.className = "map__popup";
   const menu = place.item.querySelector(MENU);
   if (menu) {
-    const copy = menu.cloneNode(true);
-    copy.open = true;
-    content.append(copy);
+    // Opened each time the popup opens (`popupopen` below).
+    content.append(menu.cloneNode(true));
   } else {
     const name = document.createElement("p");
     name.className = "map__popup-name";
@@ -192,9 +191,9 @@ async function draw(root) {
     const icon = L.divIcon({
       html: button,
       className: "map__pin",
-      iconSize: [36, 36],
-      iconAnchor: [18, 36],
-      popupAnchor: [0, -34],
+      iconSize: [32, 32],
+      iconAnchor: [16, 16],
+      popupAnchor: [0, -14],
     });
     const marker = L.marker([place.lat, place.lon], { icon, keyboard: false, title: "", riseOnHover: true });
     const content = popupContent(L, place);
@@ -208,6 +207,12 @@ async function draw(root) {
     button.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") byKeyboard = true;
     });
+    // Leaflet reads Enter on a marker as a click of its own; the button's
+    // native click follows, and the two would open and close the popup at
+    // once. The button's click is the one kept.
+    button.addEventListener("keypress", (event) => {
+      if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+    });
     marker.on("popupopen", (event) => {
       button.setAttribute("aria-expanded", "true");
       const popup = event.popup.getElement();
@@ -216,8 +221,17 @@ async function draw(root) {
         closeButton.setAttribute("aria-label", close);
         closeButton.title = close;
       }
-      if (byKeyboard) content.querySelector("a[href], summary")?.focus();
+      // After the click that opened the popup has reached the document,
+      // where the maps menu module closes every open menu outside the
+      // one clicked: then the popup's menu opens, and takes focus when the
+      // keyboard opened it.
+      const keyboard = byKeyboard;
       byKeyboard = false;
+      window.setTimeout(() => {
+        const copy = content.querySelector(MENU);
+        if (copy) copy.open = true;
+        if (keyboard) (content.querySelector(".look-maps__links a[href]") || content.querySelector("summary"))?.focus();
+      }, 0);
     });
     marker.on("popupclose", (event) => {
       button.setAttribute("aria-expanded", "false");
@@ -233,7 +247,9 @@ async function draw(root) {
     map.setView([found[0].lat, found[0].lon], Number.isFinite(zoom) ? Math.min(Math.max(zoom, 1), 19) : 15);
   } else {
     const bounds = L.latLngBounds(found.map((p) => [p.lat, p.lon]));
-    map.fitBounds(bounds, { padding: [40, 40], maxZoom: 17 });
+    // Clear of the zoom buttons (top left) and the attribution (bottom
+    // right), so no marker lies under a control.
+    map.fitBounds(bounds, { paddingTopLeft: [72, 72], paddingBottomRight: [48, 48], maxZoom: 17 });
   }
   root.querySelector(".map__places")?.setAttribute("hidden", "");
   root.classList.add("map--drawn");

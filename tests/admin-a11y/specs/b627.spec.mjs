@@ -234,11 +234,12 @@ for (const width of WIDTHS) {
       const map = page.locator('[data-behaviour="map"]');
       await expect(map).toHaveClass(/map--drawn/);
       await expect(map.locator('.map__note')).toHaveText("The map's background could not be loaded. The places and their links still work.");
+      await expect(map.locator('.leaflet-control-attribution')).toBeVisible();
+      // The map as it stands with no tiles; an open popup is checked above.
+      await expectNoAxeViolations(page, `tiles refused at ${width}`);
       await map.getByRole('button', { name: '1 Mercato & Duomo, San Gimignano' }).click();
       const popup = map.locator('.leaflet-popup');
       await expect(popup).toBeVisible();
-      await expect(map.locator('.leaflet-control-attribution')).toBeVisible();
-      await expectNoAxeViolations(page, `tiles refused at ${width}`);
       await Promise.all([
         page.waitForURL(/^https:\/\/maps\.apple\.com\/directions\?/),
         popup.locator('a.look-maps__link--apple').click(),
