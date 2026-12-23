@@ -118,6 +118,10 @@ impl Fixture {
             .execute(db)
             .await;
         let tenants = self.tenants.lock().unwrap().clone();
+        let _ = sqlx::query("DELETE FROM users WHERE tenant_id = ANY($1)")
+            .bind(&tenants)
+            .execute(db)
+            .await;
         let _ = sqlx::query("DELETE FROM tenant WHERE id = ANY($1)")
             .bind(&tenants)
             .execute(db)
@@ -199,10 +203,14 @@ impl Fixture {
         id
     }
 
-    async fn move_to(&self, item: Uuid, tenant: Uuid) {
-        sqlx::query("UPDATE item SET tenant_id = $2 WHERE id = $1")
+    /// Move `item` to the blog `tenant`, its author the blog's copy of
+    /// `author`: content names an author of its own blog.
+    async fn move_to(&self, item: Uuid, tenant: Uuid, author: Uuid) {
+        let author = self.app.account_on(tenant, author).await;
+        sqlx::query("UPDATE item SET tenant_id = $2, author_id = $3 WHERE id = $1")
             .bind(item)
             .bind(tenant)
+            .bind(author)
             .execute(&self.app.db)
             .await
             .expect("move the item to the second blog");
@@ -296,12 +304,14 @@ fn a_media_item_is_visible_wherever_an_item_using_it_is() {
             f.may(in_post, "view", &stranger).await,
             "and to every reader of the post"
         );
-        for id in [in_draft, unused] {
-            assert!(
-                !f.may(id, "view", &stranger).await,
-                "view any content opens no media item that no visible item uses"
-            );
-        }
+        assert!(
+            !f.may(unused, "view", &stranger).await,
+            "view any content opens no media item that no visible item uses"
+        );
+        assert!(
+            f.may(in_draft, "view", &stranger).await,
+            "view any content shows the draft, and so the media item it uses"
+        );
         assert!(
             !f.may(in_post, "edit", &stranger).await,
             "edit any content edits no media item"
@@ -353,7 +363,7 @@ fn the_media_the_viewer_may_use() {
         let b_unpublished = f.media(b, false).await;
         let elsewhere = f.media(b, false).await;
         let blog = f.other_blog().await;
-        f.move_to(elsewhere, blog).await;
+        f.move_to(elsewhere, blog, b).await;
         // A content item is never media, whoever wrote it.
         let a_post = f.post(a, true).await;
 
