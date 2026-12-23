@@ -1234,14 +1234,15 @@ pub(crate) async fn render_thread(
             names.insert(author, user.shown_name().to_string());
         }
     }
-    let places = thread_places(&shown.iter().map(depth_of).collect::<Vec<_>>());
+    let depths: Vec<i16> = shown.iter().map(depth_of).collect();
+    let places = thread_places(&depths).into_iter().zip(threads(&depths));
 
     // Edit and Delete links where the pages behind them would let the viewer
     // in, decided from the permissions already loaded: no query per comment.
     let rendered: Vec<serde_json::Value> = shown
         .iter()
         .zip(places)
-        .map(|(comment, (replies_follow, lists_closed))| {
+        .map(|(comment, ((replies_follow, lists_closed), (thread_replies, ends_thread)))| {
             serde_json::json!({
                 "id": comment.id,
                 "depth": depth_of(comment),
@@ -1261,6 +1262,8 @@ pub(crate) async fn render_thread(
                 "in_reply_to_earlier_page": answered(comment).is_some_and(|author| author.is_none()),
                 "replies_follow": replies_follow,
                 "lists_closed": lists_closed,
+                "thread_replies": thread_replies,
+                "ends_thread": ends_thread,
             })
         })
         .collect();
@@ -1335,6 +1338,24 @@ pub(crate) fn thread_places(depths: &[i16]) -> Vec<(bool, usize)> {
             }
         })
         .collect()
+}
+
+/// For each comment of a page, from the page's depths in thread order: how
+/// many replies its thread has on the page when the comment starts one, and
+/// whether it is the last reply of a thread that starts on the page. A theme
+/// wraps a thread's replies with these.
+fn threads(depths: &[i16]) -> Vec<(usize, bool)> {
+    let mut threads = vec![(0, false); depths.len()];
+    let mut start = None;
+    for (n, &depth) in depths.iter().enumerate() {
+        if depth == 0 {
+            start = Some(n);
+        } else if let Some(start) = start {
+            threads[start].0 += 1;
+            threads[n].1 = depths.get(n + 1).is_none_or(|&next| next == 0);
+        }
+    }
+    threads
 }
 
 /// The permission whose holders are told a comment thread failed to render.
@@ -2266,6 +2287,24 @@ mod tests {
         ] {
             assert_eq!(thread_places(depths), places, "{depths:?}");
         }
+    }
+
+    /// A thread that started on an earlier page is not one of this page's.
+    #[test]
+    fn threads_count_the_replies_of_each_that_starts_on_the_page() {
+        assert_eq!(
+            threads(&[2, 1, 0, 1, 2, 0, 0, 1]),
+            [
+                (0, false),
+                (0, false),
+                (2, false),
+                (0, false),
+                (0, true),
+                (0, false),
+                (1, false),
+                (0, true)
+            ]
+        );
     }
 
     const UNPUBLISHED: i16 = 0;

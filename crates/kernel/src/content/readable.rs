@@ -1,6 +1,193 @@
 //! Code, patches and quotes a keyboard and a screen reader can read, in the
 //! block editor's blocks and in formatted text alike.
 
+use unicode_width::UnicodeWidthChar;
+
+use super::block_render::is_diff;
+use crate::routes::helpers::html_escape;
+
+/// The columns a code block always has room for: what fits at 320 CSS pixels
+/// at the largest text size.
+const NARROWEST: usize = 20;
+
+/// The deepest quote with a class of its own; a deeper one shares it.
+const DEEPEST_QUOTE: usize = 6;
+
+/// `html`, already sanitized, with
+/// - each `<pre>` that may scroll a named region a keyboard can focus,
+/// - each line of a patch in a `diff-line` span, classed by its marker,
+/// - each `<blockquote>` classed by its depth, `quote-depth-1` to `-6`.
+///
+/// It adds only markup written here and a language name
+/// ([`crate::theme::is_language_name`]). It relies on sanitized HTML writing
+/// `<` and `>` nowhere but around a tag.
+pub(crate) fn readable(html: String) -> String {
+    if !html.contains("<pre") && !html.contains("<blockquote") {
+        return html;
+    }
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut quotes = 0usize;
+    let mut rest = html.as_str();
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let (tag, after) = split_tag(&rest[at..]);
+        rest = after;
+        match tag[1..].trim_end_matches('>').split(' ').next() {
+            Some("blockquote") => {
+                quotes += 1;
+                push_quote(&mut out, tag, quotes.min(DEEPEST_QUOTE));
+            }
+            Some("/blockquote") => {
+                quotes = quotes.saturating_sub(1);
+                out.push_str(tag);
+            }
+            Some("pre") => {
+                let (body, after) = after.split_at(after.find("</pre>").unwrap_or(after.len()));
+                push_code(&mut out, tag, body);
+                rest = after;
+            }
+            _ => out.push_str(tag),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The tag `html` starts with, and what follows it.
+fn split_tag(html: &str) -> (&str, &str) {
+    html.split_at(html.find('>').map_or(html.len(), |end| end + 1))
+}
+
+fn push_quote(out: &mut String, tag: &str, depth: usize) {
+    let class = format!("quote-depth-{depth}");
+    match tag.split_once(" class=\"") {
+        Some((before, own)) => {
+            out.extend([before, " class=\"", &class, " ", own]);
+        }
+        None => {
+            let own = &tag["<blockquote".len()..];
+            out.extend(["<blockquote class=\"", &class, "\"", own]);
+        }
+    }
+}
+
+fn push_code(out: &mut String, tag: &str, body: &str) {
+    let (code_tag, code) = if body.starts_with("<code") {
+        split_tag(body)
+    } else {
+        ("", body)
+    };
+    let language = language_of(code_tag).or_else(|| language_of(tag));
+    let patch = language.is_some_and(is_diff);
+    out.push_str("<pre");
+    if columns(body) > NARROWEST {
+        let name = match language {
+            _ if patch => crate::i18n::text("Patch", &[]),
+            Some(language) => crate::i18n::text("Code: {language}", &[("language", language)]),
+            None => crate::i18n::text("Code", &[]),
+        };
+        out.push_str(" tabindex=\"0\" role=\"region\" aria-label=\"");
+        out.push_str(&html_escape(&name));
+        out.push('"');
+    }
+    out.push_str(&tag["<pre".len()..]);
+    out.push_str(code_tag);
+    let (code, end) = code.split_at(code.rfind("</code>").unwrap_or(code.len()));
+    if patch && code.lines().all(is_balanced) {
+        push_patch(out, code);
+    } else {
+        out.push_str(code);
+    }
+    out.push_str(end);
+}
+
+/// The language `tag`'s class names, when it is a name.
+fn language_of(tag: &str) -> Option<&str> {
+    let classes = tag.split_once(" class=\"")?.1.split('"').next()?;
+    classes
+        .split_whitespace()
+        .find_map(|class| class.strip_prefix("language-"))
+        .filter(|name| crate::theme::is_language_name(name))
+}
+
+/// The columns of the longest line of `code` (escaped, perhaps with tags),
+/// tabs running to the next multiple of 8.
+fn columns(code: &str) -> usize {
+    let (mut longest, mut column) = (0, 0);
+    let mut rest = code;
+    while let Some(c) = rest.chars().next() {
+        let mut taken = c.len_utf8();
+        match c {
+            '<' => {
+                let (tag, _) = split_tag(rest);
+                taken = tag.len();
+                if tag.starts_with("<br") {
+                    column = 0;
+                }
+            }
+            '&' => {
+                taken = rest.find(';').map_or(taken, |end| end + 1);
+                column += 1;
+            }
+            '\n' => column = 0,
+            '\t' => column = (column / 8 + 1) * 8,
+            c => column += c.width().unwrap_or(0),
+        }
+        longest = longest.max(column);
+        rest = &rest[taken..];
+    }
+    longest
+}
+
+/// Whether every tag `line` opens it also closes, so a span can hold it.
+fn is_balanced(line: &str) -> bool {
+    let mut open = 0usize;
+    for (at, _) in line.match_indices('<') {
+        if !line[at..].starts_with("</") {
+            open += 1;
+        } else if open == 0 {
+            return false;
+        } else {
+            open -= 1;
+        }
+    }
+    open == 0
+}
+
+/// Each line of `code` in a span, its line break outside it so the text
+/// reads and copies as before.
+fn push_patch(out: &mut String, code: &str) {
+    let mut lines = code.split_inclusive('\n').peekable();
+    let mut old_file = false;
+    while let Some(line) = lines.next() {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let marks = |line: &str, marker| shown(line).starts_with(marker);
+        // The file header's `---` and `+++` are a pair of lines.
+        let new_file = old_file && marks(text, "+++ ");
+        old_file = marks(text, "--- ") && lines.peek().is_some_and(|next| marks(next, "+++ "));
+        out.push_str(if old_file || new_file {
+            "<span class=\"diff-line\">"
+        } else if marks(text, "@@") {
+            "<span class=\"diff-line diff-line--hunk\">"
+        } else if marks(text, "+") {
+            "<span class=\"diff-line diff-line--added\">"
+        } else if marks(text, "-") {
+            "<span class=\"diff-line diff-line--removed\">"
+        } else {
+            "<span class=\"diff-line\">"
+        });
+        out.extend([text, "</span>", &line[text.len()..]]);
+    }
+}
+
+/// `line` from its first character of text, past any tags before it.
+fn shown(mut line: &str) -> &str {
+    while line.starts_with('<') {
+        line = split_tag(line).1;
+    }
+    line
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]

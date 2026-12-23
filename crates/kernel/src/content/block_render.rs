@@ -60,7 +60,7 @@ pub fn render_blocks(blocks: &[Value]) -> String {
         };
         html.push_str(&rendered);
     }
-    html
+    super::readable::readable(html)
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +196,12 @@ pub(crate) fn is_known_language(name: &str) -> bool {
     syntax_for(name).is_some()
 }
 
+/// Whether `language` names a patch, whose lines
+/// [`readable`](super::readable::readable) classes instead of syntect.
+pub(super) fn is_diff(language: &str) -> bool {
+    matches!(language, "diff" | "patch")
+}
+
 fn draw_code_block(code: &str, language: &str, highlighted: bool) -> String {
     let name = language.trim().to_ascii_lowercase();
     let syntax = syntax_for(&name);
@@ -206,7 +212,7 @@ fn draw_code_block(code: &str, language: &str, highlighted: bool) -> String {
         _ => String::new(),
     };
     let body = syntax
-        .filter(|_| highlighted)
+        .filter(|_| highlighted && !is_diff(&name))
         .and_then(|syntax| highlight(code, syntax))
         .unwrap_or_else(|| html_escape(code));
     format!("<pre><code{class}>{body}</code></pre>")
@@ -516,7 +522,7 @@ mod tests {
             }
         })];
         let html = render_blocks(&blocks);
-        assert!(html.contains("<blockquote>"));
+        assert!(html.contains("<blockquote class=\"quote-depth-1\">"));
         assert!(html.contains("<p>To be or not to be.</p>"));
         assert!(html.contains("<cite>Shakespeare</cite>"));
         assert!(html.contains("</blockquote>"));
@@ -529,7 +535,7 @@ mod tests {
             "data": { "text": "Just a quote." }
         })];
         let html = render_blocks(&blocks);
-        assert!(html.contains("<blockquote><p>Just a quote.</p></blockquote>"));
+        assert!(html.contains("><p>Just a quote.</p></blockquote>"));
         assert!(!html.contains("<cite>"));
     }
 
@@ -544,7 +550,7 @@ mod tests {
         })];
         let html = render_blocks(&blocks);
         assert!(
-            html.contains("<pre><code class=\"language-rust\">"),
+            html.contains("><code class=\"language-rust\">"),
             "Expected language class in output, got: {html}"
         );
         // syntect produces <span> tags for highlighted tokens
@@ -596,13 +602,18 @@ mod tests {
             assert_eq!(code_block("a < b", language), expected, "{language}");
             assert_eq!(plain_code_block("a < b", language), expected, "{language}");
         }
-        for language in ["Rust", "rs", " rust ", "diff"] {
+        for language in ["Rust", "rs", " rust "] {
             let html = code_block("fn f() {}", language);
             assert!(
                 html.starts_with(r#"<pre><code class="language-"#) && html.contains("tok-"),
                 "{language}: {html}"
             );
         }
+        // A patch is named and left to `readable`, whatever the case it is typed in.
+        assert_eq!(
+            code_block("+a", "Diff"),
+            r#"<pre><code class="language-diff">+a</code></pre>"#
+        );
         assert_eq!(
             plain_code_block("fn f() {}", "Rust"),
             r#"<pre><code class="language-rust">fn f() {}</code></pre>"#

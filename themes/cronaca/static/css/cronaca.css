@@ -606,15 +606,17 @@ a {
     object-fit: cover;
 }
 
-/* Text keeps its measure; a table takes the column's whole width. */
+/* Text keeps its measure; a table takes the column's whole width, and code,
+   patches and quoted mail 80 columns of it. */
 .item__content {
     line-height: var(--leading);
 }
 
 /* A field's text sits in its field's box, so the measure holds each child
    of a field but a table's box. */
-.item__content > :not(.field),
-.item__content > .field > :not(.table-scroll) {
+.item__content > :not(.field, pre, blockquote),
+.item__content > .field > :not(.table-scroll, pre, blockquote),
+.comment__body > :not(pre, blockquote) {
     max-inline-size: var(--measure);
 }
 
@@ -636,18 +638,79 @@ figcaption {
     font-size: 0.875rem;
 }
 
-code, kbd, samp, pre {
+code, kbd, samp, pre, blockquote {
     font-family: var(--font-code);
     font-size: 0.875em;
 }
 
+:is(pre, blockquote) :is(code, blockquote) {
+    font-size: inherit;
+}
+
+:not(pre) > code {
+    padding: 0.1em;
+    background: var(--surface-code);
+}
+
+/* ═══ Code, patches and quoted mail: 80 columns of the code face where the
+   column has room, the ch being this box's own. ═══ */
+pre, blockquote {
+    max-inline-size: min(100%, calc(80ch + 2rem));
+}
+
+/* The narrow inline padding leaves room for a patch's marker beside an 80
+   column line. A block the kernel gives no focus to (it may scroll nowhere)
+   wraps. */
 pre {
-    padding: 0.75em 1em;
+    padding: 0.75em 0.5rem;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+    tab-size: 8;
     background: var(--surface-code);
     border: var(--cr-hairline);
     line-height: 1.5;
+}
+
+pre[role="region"] {
+    white-space: pre;
+    overflow-wrap: normal;
+}
+
+/* A patch: every line as wide as the longest, so a tint runs the width of
+   the scrolled block. The markers stay in the text. */
+pre:has(.diff-line) > code {
+    display: inline-block;
+    min-inline-size: 100%;
+}
+
+.diff-line {
+    display: inline-block;
+    min-inline-size: 100%;
+}
+
+.diff-line--added { background: var(--diff-add); }
+.diff-line--removed { background: var(--diff-del); }
+.diff-line--hunk { color: var(--text-muted); }
+
+/* Quoted mail: a bar per depth, and a `>` beside it on the quote's first
+   line, so quotes that open together read `> > >`. The bar thins as the
+   quotes deepen, never changing colour alone. */
+blockquote {
+    position: relative;
+    margin-inline: 0;
+    padding-inline-start: 2.25ch;
+    border-inline-start: 0.125rem solid var(--text-muted);
+}
+
+blockquote.quote-depth-1 {
+    border-inline-start-width: 0.25rem;
+}
+
+blockquote::before {
+    content: "> " / "";
+    position: absolute;
+    inset-inline-start: 0.5ch;
+    color: var(--text-muted);
 }
 
 /* ═══ Tables: full width, scrolling inside their own box (the kernel's
@@ -698,6 +761,74 @@ thead th,
 table:not(:has(> thead)) > tbody:first-of-type > tr:first-child:not(:has(> td)) > th {
     background: var(--surface-header);
     font-weight: 700;
+}
+
+/* ═══ Comments: a hairline and 0.75rem per level instead of cards, to depth
+   6, or 3 on a phone, so a deep reply keeps its line length. Each heading
+   says whom a reply answers, so the kernel's line below it would repeat
+   that. ═══ */
+.comment {
+    margin: 0;
+    padding: 0.625rem 0;
+    background: none;
+    border: 0;
+}
+
+.comments__list > .comments__item {
+    border-block-start: var(--cr-hairline);
+}
+
+.comments__replies {
+    padding-inline-start: 0.6875rem;
+    border-inline-start: var(--cr-hairline);
+}
+
+.comments__item:has(> :is(.comment--depth-6, .comment--deep)) > .comments__replies {
+    padding-inline-start: 0;
+    border: 0;
+}
+
+@media (max-width: 30rem) {
+    .comments__item:has(> :is(.comment--depth-3, .comment--depth-4, .comment--depth-5)) > .comments__replies {
+        padding-inline-start: 0;
+        border: 0;
+    }
+}
+
+.comment__heading {
+    gap: 0 0.75rem;
+    margin-block-end: 0.25rem;
+    font-family: var(--font-body);
+    font-size: 0.875rem;
+}
+
+.comment__author {
+    font-size: inherit;
+    color: var(--text);
+}
+
+.comment__date,
+.comment__re {
+    font-size: var(--cr-small);
+    color: var(--text-muted);
+}
+
+.comment > .comment__in-reply-to {
+    display: none;
+}
+
+.comment__body {
+    color: var(--text);
+    line-height: var(--leading);
+}
+
+.comment-thread > summary {
+    min-block-size: 1.5rem;
+    margin-block-end: 0.375rem;
+    color: var(--text-muted);
+    font-size: var(--cr-small);
+    font-weight: 600;
+    cursor: pointer;
 }
 
 /* ═══ Forms: forms.css, linked after this sheet, draws a submit label
