@@ -35,6 +35,13 @@
 # from the list), or in --sha mode when no CI run of the commit appears in 10
 # minutes. Writes `run_id=<id>` to $GITHUB_OUTPUT. Needs gh, GH_TOKEN and
 # GITHUB_REPOSITORY.
+#
+# Exits 3, --or-build too, when another workflow's run (ATTEMPT empty) was
+# cancelled, whether or not the artifact is there: the gate ends rather than
+# hold its runner for a run nobody waits for (B575ar). The run itself is asked,
+# every third poll and before the wait ends, since a run cancelled before its
+# jobs were created lists no jobs, and one cancelled after Build tests lists
+# that job as a success.
 set -euo pipefail
 
 repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}
@@ -57,8 +64,29 @@ esac
 out() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
 }
+# Exits 3 when the run was cancelled, and sets run_attempt otherwise. Only
+# another workflow's run is asked: a run's own jobs are cancelled with it. A
+# call that fails is asked again, up to $1 times in all; unanswered,
+# run_attempt is empty.
+stop_if_cancelled() {
+  run_attempt=$attempt
+  [ -z "$attempt" ] || return 0
+  local try=1
+  until run_attempt=$(gh api "$api" --jq 'if .conclusion == "cancelled" then "cancelled" else .run_attempt end'); do
+    run_attempt=""
+    [ "$try" -lt "$1" ] || return 0
+    try=$((try + 1))
+    sleep 20 &
+    wait $!
+  done
+  if [ "$run_attempt" = cancelled ]; then
+    echo "::error::CI run $run was cancelled, so nothing is run from its $artifact artifact; re-run all of that run's jobs, then this job"
+    exit 3
+  fi
+}
 # --or-build: the gate builds these binaries itself; say why, and stop.
 build_instead() {
+  stop_if_cancelled "${asks:-3}"
   echo "::notice::no $artifact from run $run ($1), so the flake gate builds those test binaries itself"
   out found=0
   exit 0
@@ -120,6 +148,7 @@ ended_polls=0
 # means the artifact was removed: it is kept a day.
 stopped() {
   if [ -n "$or_build" ]; then
+    asks=1 # the step is being killed: no time to ask twice
     build_instead "the wait reached the step's timeout; the last listing read $state and $job was ${c:-not finished}"
   fi
   if [ "$c" = success ] && [ "$state" = none ]; then
@@ -134,7 +163,10 @@ n=0
 told=""
 while :; do
   state=$(gh api "$api/artifacts?name=$artifact" --jq "$state_jq") || state=unanswered
-  [ "$state" = ready ] && break
+  if [ "$state" = ready ]; then
+    stop_if_cancelled 3
+    break
+  fi
   if [ "$state" = expired ]; then
     if [ -n "$or_build" ]; then build_instead "it has expired: it is kept a day"; fi
     echo "::error::$job' $artifact artifact of run $run has expired (it is kept a day); re-run all of that run's jobs, not only the failed ones, to build it again"
@@ -151,10 +183,10 @@ while :; do
     if [ "$ended_polls" -ge 3 ]; then build_instead "$job ended $c without it"; fi
   fi
   n=$((n + 1))
+  if [ $((n % 3)) = 0 ]; then stop_if_cancelled 1; fi
   if [ $((n % 3)) = 0 ] && [ -z "$c" ]; then
-    a=${attempt:-$(gh api "$api" --jq '.run_attempt' || true)}
-    if [ -n "$a" ]; then
-      c=$(gh api "$api/attempts/$a/jobs?per_page=100" --jq "$job_jq") ||
+    if [ -n "$run_attempt" ]; then
+      c=$(gh api "$api/attempts/$run_attempt/jobs?per_page=100" --jq "$job_jq") ||
         { c=""; echo "the job list of run $run did not answer; asking again"; }
     fi
     if [ "$c" = absent ]; then
