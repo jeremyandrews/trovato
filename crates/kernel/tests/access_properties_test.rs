@@ -117,6 +117,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             author_id,
             published,
             kind: 0,
+            used_by_viewable: false,
         })
 }
 

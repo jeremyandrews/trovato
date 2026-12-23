@@ -156,6 +156,19 @@ fn site_permissions() -> Vec<String> {
         "view own unpublished content".to_string(),
         "administer site".to_string(),
     ];
+    // The media rule's permissions (BG15 part 4).
+    for p in [
+        "access media overview",
+        "create media",
+        "edit own media",
+        "edit any media",
+        "delete own media",
+        "delete any media",
+        "administer media",
+        "administer media types",
+    ] {
+        all.push(p.to_string());
+    }
     for op in ["view", "update", "edit", "delete", "create"] {
         all.push(format!("{op} any content"));
         all.push(format!("{op} own content"));
@@ -228,20 +241,25 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         prop::sample::select(ITEM_TYPES.to_vec()),
         uuid(),
         prop::bool::weighted(0.5),
-        // Content nine draws in ten; otherwise a registered kind or any
-        // other code, which the Kind step denies alike.
+        // Content most draws; media (decided by the media rule) one in seven;
+        // otherwise a registered kind or any other code, which the Kind step
+        // denies alike.
         prop_oneof![
             18 => Just(0_i16),
+            3 => Just(5_i16),
             1 => 1_i16..=4,
             1 => any::<i16>(),
         ],
+        // Used by an item the viewer may view: read by the media rule alone.
+        prop::bool::weighted(0.3),
     )
-        .prop_map(|(id, t, author_id, published, kind)| ItemFacts {
+        .prop_map(|(id, t, author_id, published, kind, used_by_viewable)| ItemFacts {
             id,
             item_type: t.to_string(),
             author_id,
             published,
             kind,
+            used_by_viewable,
         })
 }
 
@@ -679,6 +697,12 @@ steps!(
     RoleOwn,
     RoleOwnUnpublished,
     NoGrant,
+    MediaAdminister,
+    MediaAny,
+    MediaOwn,
+    MediaUsedBy,
+    MediaCreate,
+    MediaDeny,
 );
 
 // ---------------------------------------------------------------------------
@@ -882,6 +906,7 @@ fn own_unpublished_line(author: &str) -> String {
             author_id: viewer,
             published: false,
             kind: 0,
+            used_by_viewable: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1001,6 +1026,7 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 published: i == 3,
                 item_type: "item type".into(),
                 kind: i16::try_from(i).expect("a small index"),
+                used_by_viewable: i == 9,
             },
             stage: if i == 12 {
                 StageFacts::Missing

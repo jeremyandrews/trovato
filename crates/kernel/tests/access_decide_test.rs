@@ -207,6 +207,7 @@ fn every_variant_round_trips_through_json() {
                 author_id: Uuid::from_u128(7),
                 published: false,
                 kind: 0,
+                used_by_viewable: false,
             },
             stage,
             groups,

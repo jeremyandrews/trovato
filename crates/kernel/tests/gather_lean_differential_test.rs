@@ -134,6 +134,7 @@ fn row_facts(id: u64, visible: bool, admin: bool) -> AccessFacts {
             author_id: Uuid::nil(),
             published: visible || id % 2 == 1,
             kind: if !visible && id % 2 == 1 { 2 } else { 0 },
+            used_by_viewable: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
