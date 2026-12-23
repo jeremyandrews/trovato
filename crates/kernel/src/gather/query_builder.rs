@@ -98,6 +98,10 @@ pub struct GatherQueryBuilder {
     /// projected as `super::access::ACCESS_FIELDS_COLUMN` so the access
     /// pass can send them. Empty leaves the emitted SQL as it was.
     access_fields: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+
+    /// The viewer's site rule, when the predicate must be exact
+    /// ([`Self::with_site_rule`]).
+    site_rule: Option<crate::access::sql::SiteRule>,
 }
 
 impl GatherQueryBuilder {
@@ -122,6 +126,7 @@ impl GatherQueryBuilder {
             type_gin: false,
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
+            site_rule: None,
         }
     }
 
@@ -144,6 +149,7 @@ impl GatherQueryBuilder {
             type_gin: false,
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
+            site_rule: None,
         }
     }
 
@@ -187,6 +193,14 @@ impl GatherQueryBuilder {
         declared: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     ) -> Self {
         self.access_fields = declared;
+        self
+    }
+
+    /// Set the site rule ([`crate::access::sql::site_rule_sql`]) that makes
+    /// an item gather's access predicate exact, for a page read without the
+    /// access scan (B507).
+    pub(crate) fn with_site_rule(mut self, rule: Option<crate::access::sql::SiteRule>) -> Self {
+        self.site_rule = rule;
         self
     }
 
@@ -437,7 +451,8 @@ impl GatherQueryBuilder {
     /// Push the SQL-expressible slice of item access into the query as a
     /// mandatory predicate (Story 3.4, design §1 tier a).
     ///
-    /// This is a **sound superset** filter: it only ever excludes rows the
+    /// With a site rule ([`Self::with_site_rule`]) it is exact. Otherwise it
+    /// is a **sound superset** filter: it only ever excludes rows the
     /// authoritative post-fetch `check_access` pass would also deny, so it can
     /// never hide an item the viewer may see. The residual (plugin
     /// `tap_item_access` votes, and the authenticated role tier) is enforced by
@@ -456,6 +471,18 @@ impl GatherQueryBuilder {
     /// anonymous visitor is not seen here: no in-tree plugin gives one.
     fn add_access_predicate(&self, query: &mut SelectStatement) {
         if self.is_item_table() {
+            // The whole rule: a governed row by its groups alone, any other
+            // by the site rule, as `check_access` splits them.
+            if let Some(rule) = &self.site_rule {
+                query.and_where(Expr::cust(match &self.group_predicate {
+                    None => rule.as_sql().to_string(),
+                    Some(groups) if rule.is_published_only() => {
+                        groups.with_site_rule(rule.as_sql())
+                    }
+                    Some(groups) => groups.deciding_governed_rows(rule.as_sql()),
+                }));
+                return;
+            }
             // Group rules (B298a): exact, not a superset. The post fetch
             // `check_access` pass applies the same rule source again.
             if let Some(predicate) = &self.group_predicate {
