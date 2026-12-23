@@ -3,6 +3,7 @@
 //! entry has and leave out the ones it lacks.
 
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde_json::json;
 
@@ -15,6 +16,21 @@ use crate::models::tenant::DEFAULT_TENANT_ID;
 pub(super) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
+
+/// The engine every draw shares, since one takes seconds to load, with only
+/// the themes drawn here.
+static ENGINE: LazyLock<Mutex<ThemeEngine>> = LazyLock::new(|| {
+    let stock = root().join("templates");
+    let (mut themes, _) = discover_with_refusals(&[
+        root().join("themes"),
+        root().join("crates/kernel/tests/fixtures/bg46c_themes"),
+    ]);
+    themes.retain(|t| ["bolina", "manuale", "manuale_child"].contains(&t.machine_name.as_str()));
+    let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
+        .unwrap()
+        .with_themes(themes, std::slice::from_ref(&stock), None);
+    Mutex::new(engine)
+});
 
 /// `template` drawn by Bolina.
 fn render(template: &str, context: serde_json::Value) -> String {
@@ -29,11 +45,8 @@ pub(super) fn draw(
     template: &str,
     context: serde_json::Value,
 ) -> String {
-    let stock = root().join("templates");
-    let (themes, _) = discover_with_refusals(&[
-        root().join("themes"),
-        root().join("crates/kernel/tests/fixtures/bg46c_themes"),
-    ]);
+    // A draw that failed left the engine whole.
+    let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
     let rows = [
         ("theme_default".to_string(), json!(theme)),
         ("themes_extra".to_string(), json!([theme])),
@@ -47,11 +60,8 @@ pub(super) fn draw(
         key,
         value,
     });
-    let map = build_map(&themes, &rows);
+    let map = build_map(&engine.themes(), &rows);
     assert_eq!(map.site(DEFAULT_TENANT_ID).theme, theme, "not refused");
-    let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
-        .unwrap()
-        .with_themes(themes, std::slice::from_ref(&stock), None);
     engine.set_map(map);
     let context = tera::Context::from_value(context).unwrap();
     tokio::runtime::Builder::new_current_thread()
