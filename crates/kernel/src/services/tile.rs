@@ -8,8 +8,10 @@ use anyhow::Result;
 use sqlx::PgPool;
 
 use crate::menu::MenuTreeLink;
+use crate::middleware::language::NO_LANGUAGE;
 use crate::models::tile::{
     CreateTile, Tile, UpdateTile, gather_tile_items, gather_tile_layout, gather_tile_route_args,
+    switcher_languages,
 };
 use crate::routes::gather::{gather_page_path, query_language};
 use crate::routes::helpers::{TranslationLink, html_escape};
@@ -559,14 +561,27 @@ fn render_template_for(
 /// this same page in that language when the route knows where that is (an
 /// item page does, through `translations`), else to that language's front
 /// page — the fallback Drupal's own switcher uses for a page with no
-/// translation. No settings beyond the usual title and visibility.
+/// translation. Its config's `languages` narrows the list to the ones a site
+/// chooses, languages being the whole network's ([`switcher_shows`]); one
+/// that cannot be read (config import and the tile form both refuse it) counts
+/// as no choice, with a warning.
 ///
-/// `None`, and so no tile at all, on a site with one enabled language: there
-/// is nothing to switch to.
+/// `None`, and so no tile at all, when that leaves one language: there is
+/// nothing to switch to.
 fn render_language_switcher_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
     let languages = render.state.languages();
+    let chosen = switcher_languages(&tile.config).unwrap_or_else(|message| {
+        tracing::warn!(tile = %tile.machine_name, "{message}");
+        Vec::new()
+    });
+    let shown: Vec<String> = languages
+        .known()
+        .iter()
+        .filter(|language| switcher_shows(language, &chosen, render.language))
+        .cloned()
+        .collect();
     let links = language_switcher_links(
-        &languages.known(),
+        &shown,
         languages.default_language(),
         languages.prefix_default(),
         render.language,
@@ -580,6 +595,16 @@ fn render_language_switcher_tile(tile: &Tile, render: &TileRenderContext<'_>) ->
     context.insert("tile", tile);
     context.insert("links", &links);
     Some(render_tile_template(tile, render, &context))
+}
+
+/// Whether a language switcher tile that chose `chosen` shows `language` to a
+/// reader of `active`: always the language being read, so the page is marked;
+/// else a chosen one, or any when none was chosen. Never [`NO_LANGUAGE`],
+/// which is nothing to switch to.
+fn switcher_shows(language: &str, chosen: &[String], active: &str) -> bool {
+    language == active
+        || (language != NO_LANGUAGE
+            && (chosen.is_empty() || chosen.iter().any(|code| code == language)))
 }
 
 /// The links a language switcher tile shows: one per language in
@@ -1015,6 +1040,23 @@ mod tests {
 
         let he = links.iter().find(|l| l["language"] == "he").unwrap();
         assert_eq!(he["path"], "/he");
+    }
+
+    #[test]
+    fn a_switcher_shows_the_chosen_languages_and_the_one_being_read() {
+        let network = ["en", "es", "it", "de", "fr", "zh", "und"];
+        let shown = |chosen: &[&str], active: &str| -> Vec<&str> {
+            let chosen: Vec<String> = chosen.iter().map(|c| lang(c)).collect();
+            network
+                .into_iter()
+                .filter(|language| switcher_shows(language, &chosen, active))
+                .collect()
+        };
+        assert_eq!(shown(&["it", "en"], "en"), ["en", "it"]);
+        assert_eq!(shown(&["en", "it"], "de"), ["en", "it", "de"]);
+        assert_eq!(shown(&["en", "pt-br", "und"], "en"), ["en"]);
+        assert_eq!(shown(&[], "en"), ["en", "es", "it", "de", "fr", "zh"]);
+        assert_eq!(shown(&["en"], "und"), ["en", "und"], "being read");
     }
 
     /// On a site that prefixes its default language, the switcher sends a

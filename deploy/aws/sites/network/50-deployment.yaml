@@ -56,7 +56,7 @@ spec:
         # an idle core; requests size the nodes and the autoscaler adds pods.
         # (deploy/aws/.trivyignore.yaml)
         - name: trovato
-          image: 998249988223.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:502bbddeb652ac8949f0d5b901572f1ed716e4a320e6d890f3f2a51bdf515228
+          image: 998249988223.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:f89510d877bbcb02e28ea172cdc4f6d1352d03e11b02c92b47d594fea36a750d
           ports:
             - name: http
               containerPort: 3000
