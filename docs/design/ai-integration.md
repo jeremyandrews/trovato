@@ -136,7 +136,7 @@ A tool is one named operation, declared once with its input and output schemas, 
 
 ## The `trovato_ai` plugin
 
-The plugin brings AI into the editing workflow. It declares `tap_perm`, `tap_menu`, `tap_item_presave`, `tap_form_alter` and `tap_chat_actions`, and asks for the `ai-api`, `logging`, `user-api` and `variables` host interfaces. It is not enabled by default.
+The plugin brings AI into the editing workflow. It declares `tap_perm`, `tap_menu`, `tap_item_presave`, `tap_form_alter` and `tap_chat_actions`, and asks for the `ai-api`, `logging`, `user-api` and `variables` host interfaces. A new site has it on (from 0.107); with no AI provider configured it changes nothing on save.
 
 ### Field rules
 

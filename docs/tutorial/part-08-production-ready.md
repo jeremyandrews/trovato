@@ -39,7 +39,9 @@ EOF
 `openssl rand -hex 32` prints 64 random hexadecimal characters. Each secret:
 
 - **`JWT_SECRET`** signs the tokens of the bundled OAuth2 plugin,
-  `trovato_oauth2`, which is enabled by default. Without it the plugin is loaded
+  `trovato_oauth2`. A new site has that plugin off from kernel 0.107 (the image
+  this tutorial pins is older and has it on). With the plugin on and no secret,
+  the plugin is loaded
   but OAuth2 is off, and every start logs the INFO line
   `OAuth2 is off: set JWT_SECRET (32 bytes or more) to turn it on`. The kernel
   needs at least 32 bytes and switches OAuth2 off with a shorter one, which it

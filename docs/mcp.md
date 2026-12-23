@@ -34,9 +34,12 @@ server of a cluster can answer any request of it.
 
 What the site needs, once:
 
-- `trovato_oauth2` enabled, which it is on a new install, and `JWT_SECRET` set
-  to 32 bytes or more (`openssl rand -hex 32`). Without the secret the site
-  offers no OAuth and a client must hold a token.
+- `trovato_oauth2` enabled. A new install leaves it off: turn it on at
+  **Plugins** (`/admin/plugins`) or with `trovato plugin enable trovato_oauth2`.
+  While it is off the addresses below answer "Page not found" and a client
+  must hold a token.
+- `JWT_SECRET` set to 32 bytes or more (`openssl rand -hex 32`). Without the
+  secret the site offers no OAuth and a client must hold a token.
 - An `https` address the client can reach, and `SITE_URL` set to exactly that
   address. claude.ai and ChatGPT connect from their own servers, so a site on
   your laptop or behind a VPN cannot be reached.
