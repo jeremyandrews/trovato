@@ -1955,7 +1955,10 @@ impl CronService {
         .await
         {
             Some(Ok(count)) if count > 0 => {
-                info!(count = count, "removed expired OAuth sign ins and unused clients");
+                info!(
+                    count = count,
+                    "removed expired OAuth sign ins and unused clients"
+                );
                 tasks_run.push(format!("cleanup_oauth: {count}"));
             }
             Some(Err(e)) => warn!(error = %e, "failed to clean up after OAuth"),

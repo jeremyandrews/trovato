@@ -557,10 +557,7 @@ pub async fn take_back_consent(state: &AppState, user_id: Uuid, id: Uuid) -> Res
     if let Some(client_id) = &client_id {
         state
             .audit_trail()
-            .security_in(
-                &mut tx,
-                revoked_event(user_id, client_id, None, "self"),
-            )
+            .security_in(&mut tx, revoked_event(user_id, client_id, None, "self"))
             .await?;
     }
     tx.commit().await?;
@@ -795,7 +792,10 @@ pub async fn exchange_code(
     let data: CodeData = serde_json::from_str(&stored).context("failed to read a code's data")?;
     // OAuth 2.1 no longer has the client repeat its redirect address; one that
     // does must repeat the same.
-    let same_redirect = match (ask.redirect_uri.filter(|u| !u.is_empty()), &data.redirect_uri) {
+    let same_redirect = match (
+        ask.redirect_uri.filter(|u| !u.is_empty()),
+        &data.redirect_uri,
+    ) {
         (Some(repeated), Some(asked)) => repeated == asked,
         _ => true,
     };

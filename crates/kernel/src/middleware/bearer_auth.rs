@@ -11,9 +11,7 @@
 //! do and which paths refuse it are decided in one place for both
 //! ([`super::api_token`]).
 
-use axum::{
-    body::Body, extract::State, http::Request, middleware::Next, response::Response,
-};
+use axum::{body::Body, extract::State, http::Request, middleware::Next, response::Response};
 use tower_sessions::Session;
 
 use crate::state::AppState;

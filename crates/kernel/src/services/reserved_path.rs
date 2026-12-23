@@ -24,8 +24,20 @@
 /// The path prefixes a stored source or alias may never start with, after
 /// stripping a language prefix.
 const RESERVED_PREFIXES: &[&str] = &[
-    "/admin", "/api", "/static", "/files", "/file", "/install", "/oauth", "/health", "/search",
-    "/cron", "/_tenant", "/_theme", "/_in", "/.well-known/oauth-protected-resource",
+    "/admin",
+    "/api",
+    "/static",
+    "/files",
+    "/file",
+    "/install",
+    "/oauth",
+    "/health",
+    "/search",
+    "/cron",
+    "/_tenant",
+    "/_theme",
+    "/_in",
+    "/.well-known/oauth-protected-resource",
     "/.well-known/oauth-authorization-server",
 ];
 

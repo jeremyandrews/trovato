@@ -218,10 +218,7 @@ async fn register(
     Extension(ip): Extension<ClientIp>,
     body: Bytes,
 ) -> Response {
-    if state.oauth().is_none() {
-        return not_running();
-    }
-    if !oauth_client::registration_open(&state).await {
+    if state.oauth().is_none() || !oauth_client::registration_open(&state).await {
         return uncached(
             StatusCode::FORBIDDEN,
             error_body(
@@ -758,13 +755,13 @@ async fn token(
     State(state): State<AppState>,
     body: Result<Posted<TokenRequest>, FormRejection>,
 ) -> Response {
-    let Some(oauth) = state.oauth() else {
-        return not_running();
-    };
     let Ok(Posted(ask)) = body else {
         return refused(&OAuthError::InvalidRequest(
             "the body must be a form (application/x-www-form-urlencoded)",
         ));
+    };
+    let Some(oauth) = state.oauth() else {
+        return not_running();
     };
     let answered = match ask.grant_type.as_str() {
         "authorization_code" => {
@@ -826,13 +823,13 @@ async fn revoke(
     State(state): State<AppState>,
     body: Result<Posted<RevokeRequest>, FormRejection>,
 ) -> Response {
-    let Some(oauth) = state.oauth() else {
-        return not_running();
-    };
     let Ok(Posted(ask)) = body else {
         return refused(&OAuthError::InvalidRequest(
             "the body must be a form (application/x-www-form-urlencoded)",
         ));
+    };
+    let Some(oauth) = state.oauth() else {
+        return not_running();
     };
     match give_up(&state, oauth, &ask).await {
         Ok(()) => uncached(StatusCode::OK, json!({})),
@@ -845,14 +842,7 @@ async fn give_up(
     oauth: &OAuthService,
     ask: &RevokeRequest,
 ) -> Result<(), OAuthError> {
-    oauth::revoke(
-        state,
-        oauth,
-        &ask.token,
-        &ask.client_id,
-        &ask.client_secret,
-    )
-    .await
+    oauth::revoke(state, oauth, &ask.token, &ask.client_id, &ask.client_secret).await
 }
 
 #[cfg(test)]

@@ -172,13 +172,27 @@ handler the resolved holder, so a session holds no credential.
 A token without `full` is refused account management: `/api/tokens`, everything
 under `/user` (password, email, profile, sessions, passkeys, recovery codes,
 account deletion, the token form). No token at all may use
-`/oauth/authorize`, because only a person in a browser consents. No
-`trovato_oidc_login` plugin exists yet, so there are no linked external accounts
-to protect.
+`/oauth/authorize`, because only a person in a browser consents.
 
-Seam for B419g: an OAuth principal's grant comes from `credential_grant_of` in
-`tools/invoke.rs`, which holds no scopes (so grants nothing) until OAuth scopes
-map onto a `TokenGrant`.
+### OAuth tokens (B419g)
+
+An OAuth access token is the same principal by another credential. One resolver
+(`services::api_token::resolve`) answers for both kinds with a `TokenHolder`:
+the user, the `TokenGrant` and the credential. The scope a person consented to
+becomes the grant, with no tool allowlist and never `apply`, so
+`auth_scope::effective_rights` decides for it exactly as for an API token, and
+`credential_grant_of` in `tools/invoke.rs` reads the grant again from the sign
+in's row on every call.
+
+It is narrower than an API token in one way. It is given to somebody else's
+program through a browser, so `middleware::api_token` holds it to `/mcp`, to
+`GET` under `/api/` and to `POST /api/v1/tools/{name}`: every write it can make
+passes the invoker, and becomes a proposal.
+
+Consent itself is not a tool. `POST /oauth/authorize` is on the reviewed
+allowlist with that reason: a tool is what a token can call, and no token may
+let another program in. Taking a consent back is one (`oauth_consent_revoke`).
+[mcp.md](../mcp.md) has the protocol and the security model.
 
 ## 5. One audit record per invocation
 
@@ -227,7 +241,7 @@ Field access save, is the first, and "Adding an admin write" in
 `tools-coverage.md` is the recipe.
 
 Planned: every kernel JSON route becomes a thin adapter over the invoker
-(B419d), MCP gains OAuth (B419g), and HTML forms call the invoker (B419h). MCP
+(B419d), and HTML forms call the invoker (B419h). MCP takes OAuth (B419g) and
 is served by the kernel over HTTP at `/mcp` (B419f).
 
 ## The registered tools
@@ -257,6 +271,9 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `stage_discard` | destructive | `publish stages` |
 | `undo_stage_publish_review` | read | `publish stages` (changes nothing; before the undo is prepared it answers `prepared: false` with what goes back) |
 | `undo_stage_publish` | write | `publish stages` (`review: true` prepares the undo and answers its review only; a stale review is a conflict carrying the fresh review) |
+| `oauth_client_revoke` | destructive | `administer oauth clients` |
+| `oauth_registration_set` | write | `administer oauth clients` |
+| `oauth_consent_revoke` | destructive | `access content` (the caller's own consents only) |
 | `proposal_get` | read | `access content` (a caller sees only its own proposals) |
 
 ## JSON routes as adapters (B419d, in progress)

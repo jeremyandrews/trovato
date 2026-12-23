@@ -504,7 +504,8 @@ fn document_url(client_id: &str) -> Option<url::Url> {
         return None;
     }
     let url = url::Url::parse(client_id).ok()?;
-    let secure = url.scheme() == "https" || crate::host::http::loopback_allowed_for_tests(client_id);
+    let secure =
+        url.scheme() == "https" || crate::host::http::loopback_allowed_for_tests(client_id);
     (secure
         && url.as_str() == client_id
         && url.path() != "/"
@@ -819,7 +820,10 @@ mod tests {
     fn only_a_loopback_port_may_differ() {
         for (registered, asked) in [
             ("https://a.example/cb", "https://a.example/cb"),
-            ("http://localhost/callback", "http://localhost:51234/callback"),
+            (
+                "http://localhost/callback",
+                "http://localhost:51234/callback",
+            ),
             ("http://127.0.0.1:1/cb?x=1", "http://127.0.0.1:2/cb?x=1"),
             ("http://[::1]/cb", "http://[::1]:7/cb"),
         ] {

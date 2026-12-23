@@ -259,11 +259,9 @@ pub fn gated_plugin_routes(state: &AppState) -> Router<AppState> {
                 gate_external_login,
             )),
         )
-        .merge(
-            oauth::router().merge(oauth_pages::router()).route_layer(
-                axum::middleware::from_fn_with_state(state.clone(), gate_oauth2),
-            ),
-        )
+        .merge(oauth::router().merge(oauth_pages::router()).route_layer(
+            axum::middleware::from_fn_with_state(state.clone(), gate_oauth2),
+        ))
         .merge(
             admin_audit::router().route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),

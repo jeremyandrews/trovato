@@ -46,7 +46,7 @@ const DISCONNECT_FORM_ID: &str = "oauth_consent_revoke";
 
 /// The account route of this module.
 pub(crate) const ACCOUNT_ROUTES: &[AccountRoute] = &[AccountRoute {
-    path: CONNECTED,
+    path: "/user/connected-apps",
     param: Param::Any,
     methods: || get(connected).post(disconnect),
 }];
@@ -178,11 +178,11 @@ async fn set_registration(
     PostedBody(pairs): PostedBody<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let (user, form_state) =
-        match submission(&state, &session, &posted, REGISTRATION_FORM_ID).await {
-            Ok(checked) => checked,
-            Err(response) => return response,
-        };
+    let (user, form_state) = match submission(&state, &session, &posted, REGISTRATION_FORM_ID).await
+    {
+        Ok(checked) => checked,
+        Err(response) => return response,
+    };
     let open = posted.contains("open");
     match web_tool::run(&state, user.id, REGISTRATION_SET, json!({ "open": open })).await {
         Ok(_) => {
