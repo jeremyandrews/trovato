@@ -1562,6 +1562,12 @@ impl CronService {
         self.tasks.set_plugin_services(content_lock, audit);
     }
 
+    /// Say whether the image styles plugin was enabled at boot, so the old
+    /// derivatives of its styles are swept.
+    pub fn set_image_styles(&mut self, enabled: bool) {
+        self.tasks.set_image_styles(enabled);
+    }
+
     /// Set the email service: for sending queued emails, and for the plugin
     /// `mail` calls made from `tap_cron` and `tap_queue_worker`.
     pub fn set_email_service(
@@ -1959,6 +1965,23 @@ impl CronService {
                 tasks_run.push(format!("expire_tool_proposals: {count}"));
             }
             Some(Err(e)) => warn!(error = %e, "failed to expire tool proposals"),
+            _ => {}
+        }
+
+        // Remove derivatives of image style versions no longer current.
+        match bounded(
+            "sweep_stale_derivatives",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.sweep_stale_derivatives(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "removed old image style derivatives");
+                tasks_run.push(format!("sweep_stale_derivatives: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to remove old image style derivatives"),
             _ => {}
         }
 

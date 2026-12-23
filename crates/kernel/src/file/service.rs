@@ -764,8 +764,8 @@ impl FileService {
     /// set declares and `Permanent`, through [`Self::store_within_ceiling`].
     ///
     /// Storing an id that already exists keeps its storage URI, rewrites the
-    /// bytes only when they changed, and touches the row only when something in
-    /// it changed, so re-importing an unchanged config set changes nothing.
+    /// bytes only when they changed (removing the derivatives made of the old
+    /// ones), and touches the row only when something in it changed, so re-importing an unchanged config set changes nothing.
     pub async fn store(&self, file: StoreFile<'_>) -> Result<UploadResult> {
         let limit = self.try_upload_limit(file.owner_id, file.mime_type).await?;
         Self::check_size(file.data.len(), limit)?;
@@ -838,14 +838,24 @@ impl FileService {
 
         let now = chrono::Utc::now().timestamp();
         let alt_text = file.alt_text.map(|t| t.trim().to_string());
+        // An image's upright size, read from its header, for the `width` and
+        // `height` its pictures are drawn with.
+        let dimensions: Option<(i32, i32)> = file
+            .mime_type
+            .starts_with("image/")
+            .then(|| crate::services::image_style::upright_dimensions(file.data))
+            .flatten()
+            .and_then(|(w, h)| Some((i32::try_from(w).ok()?, i32::try_from(h).ok()?)));
         // An id another site's file holds updates nothing (the tenant guard in
         // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
-            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id, scan_verdict, scan_provider)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11, $12, $13)
+            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id, scan_verdict, scan_provider, width, height)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11, $12, $13, $14, $15)
             ON CONFLICT (id) DO UPDATE SET
                 filename = EXCLUDED.filename,
+                width = EXCLUDED.width,
+                height = EXCLUDED.height,
                 filemime = EXCLUDED.filemime,
                 filesize = EXCLUDED.filesize,
                 status = EXCLUDED.status,
@@ -874,6 +884,8 @@ impl FileService {
         .bind(tenant)
         .bind(scanned.verdict)
         .bind(&scanned.provider)
+        .bind(dimensions.map(|(w, _)| w))
+        .bind(dimensions.map(|(_, h)| h))
         .execute(&self.pool)
         .await;
         let written = match written {
@@ -893,6 +905,12 @@ impl FileService {
                 warn!(error = %format!("{cleanup:#}"), uri = %uri, "failed to remove the bytes of an upload whose record was not written");
             }
             return Err(anyhow::Error::new(e).context("failed to write file record"));
+        }
+
+        // New bytes at a URI that had others: every derivative made of the old
+        // ones goes, so the next request makes it again from these.
+        if bytes_changed && !is_new {
+            self.remove_derivatives(&uri).await;
         }
 
         let url = self.storage.public_url(&uri);
@@ -1359,6 +1377,90 @@ impl FileService {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Remove the derivatives of every style version no longer current: each
+    /// `styles/<style>.<version>/` directory whose style now has another
+    /// version, or no longer resolves at all (a deleted style, a width its
+    /// set no longer lists). Unversioned directories, which the previous
+    /// release reads and writes, are left for a later release to remove.
+    /// The number of directories removed.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot list its style directories; a directory that
+    /// fails to delete is logged and tried again on the next run.
+    pub async fn sweep_stale_derivatives(&self) -> Result<u64> {
+        let mut removed = 0;
+        // The directories first, then the styles read fresh: a directory is
+        // made only after its version was saved, so every directory listed
+        // here has its version in what is read next, even one another server
+        // saved a moment ago and this one has not reloaded yet.
+        let dirs = self.storage.stored_styles().await?;
+        crate::services::image_style::reload(&self.pool).await?;
+        for dir in dirs {
+            let Some((style, Some(version))) = crate::services::image_style::split_segment(&dir)
+            else {
+                continue;
+            };
+            let current = crate::services::image_style::resolve(style);
+            if current.is_some_and(|c| c.version == version) {
+                continue;
+            }
+            match self.storage.delete_style(&dir).await {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    warn!(error = %format!("{e:#}"), style = %dir, "failed to remove old derivatives");
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Remove every stored derivative of the original at `uri`, in every
+    /// style directory, versioned or not: its bytes changed, so none of them
+    /// shows it any more. A failure is logged; the derivative it leaves is
+    /// served until the style's next version.
+    async fn remove_derivatives(&self, uri: &str) {
+        let styles = match self.storage.stored_styles().await {
+            Ok(styles) => styles,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), uri = %uri, "failed to list derivatives to remove");
+                return;
+            }
+        };
+        let path = uri.strip_prefix("local://").unwrap_or(uri);
+        for name in &styles {
+            let copy = crate::services::image_style::derivative_uri(name, path);
+            if let Err(e) = self.storage.delete(&copy).await {
+                warn!(error = %format!("{e:#}"), uri = %copy, "failed to remove an old derivative");
+            }
+        }
+    }
+
+    /// Record the upright size of the managed image at `uri` from its bytes
+    /// `data`, when its row has none yet (a file stored before sizes were
+    /// recorded). Its `changed` time is left alone: nothing a person edited
+    /// changed. A failure is logged and the image is drawn without a size,
+    /// as before.
+    pub async fn record_missing_dimensions(&self, uri: &str, data: &[u8]) {
+        let Some((w, h)) = crate::services::image_style::upright_dimensions(data)
+            .and_then(|(w, h)| Some((i32::try_from(w).ok()?, i32::try_from(h).ok()?)))
+        else {
+            return;
+        };
+        let done = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "UPDATE file_managed SET width = $1, height = $2 \
+             WHERE uri = $3 AND (width IS NULL OR height IS NULL) /*TENANT*/",
+        )))
+        .bind(w)
+        .bind(h)
+        .bind(uri)
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = done {
+            warn!(error = %e, uri = %uri, "failed to record an image's size");
+        }
     }
 
     /// Remove objects queued by committed account deletions. A failure keeps

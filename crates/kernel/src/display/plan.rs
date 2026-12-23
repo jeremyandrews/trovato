@@ -239,6 +239,24 @@ pub struct Context {
     /// date ([`cache_key`]), so every other key holds across requests.
     #[serde(skip)]
     pub now: i64,
+    /// The `sizes` its images are read with: the enclosing spread's cell
+    /// width at each breakpoint ([`crate::services::image_set::sizes`]),
+    /// `None` outside any spread, which is `100vw`. In a fragment cache key.
+    pub image_sizes: Option<String>,
+    /// Whether the item's first image is the page's first: the first image
+    /// of the first spread, drawn eager and fetched first. In a fragment
+    /// cache key.
+    pub eager_first_image: bool,
+}
+
+impl Context {
+    /// The `sizes` its images are read with.
+    pub fn image_sizes(&self) -> String {
+        self.image_sizes
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "100vw".to_string())
+    }
 }
 
 /// Everything [`plan_display`] reads.
@@ -265,7 +283,8 @@ pub struct DisplayInput<'a> {
 /// regions. A field the viewer may not see is not in the tree; a field with
 /// no value, or a value its look cannot draw, is in it with nothing to draw.
 pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
-    let lens = plan_lens(input);
+    let mut lens = plan_lens(input);
+    let eager_image = input.context.eager_first_image && mark_first_image_eager(&mut lens);
     let mut tags = BTreeSet::new();
     collect_tags(&lens, &mut tags);
     let mut behaviours = std::collections::BTreeSet::new();
@@ -275,7 +294,61 @@ pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
         cache_tags: tags.into_iter().collect(),
         behaviours,
         page_heading: input.support.page_heading,
+        eager_image,
     }
+}
+
+/// The looks whose values are images the plan may mark eager.
+const IMAGE_LOOKS: &[&str] = &["image", "image_background"];
+
+/// The looks whose one value holds its images in `images`, the first drawn
+/// first (a gallery's first thumbnail, a carousel's first slide).
+const IMAGES_LOOKS: &[&str] = &["image_gallery", "image_carousel"];
+
+/// Mark the first image `node` draws, in drawing order and through the lenses
+/// nested in it, as the page's first (`docs/design/display.md`, section 5):
+/// eager, fetched first. Only that one; a gallery's or carousel's later
+/// images stay lazy. Whether it found one to mark.
+fn mark_first_image_eager(node: &mut LensNode) -> bool {
+    fn mark(image: &mut Value) -> bool {
+        let Some(image) = image.as_object_mut() else {
+            return false;
+        };
+        image.insert("eager".to_string(), Value::Bool(true));
+        image.insert("high_priority".to_string(), Value::Bool(true));
+        true
+    }
+    for field in node.fields_mut() {
+        match &mut field.values {
+            Prepared::Values { values } if IMAGE_LOOKS.contains(&field.look.as_str()) => {
+                if values.first_mut().is_some_and(mark) {
+                    return true;
+                }
+            }
+            Prepared::Values { values } if IMAGES_LOOKS.contains(&field.look.as_str()) => {
+                if values
+                    .first_mut()
+                    .and_then(|v| v.get_mut("images"))
+                    .and_then(Value::as_array_mut)
+                    .and_then(|images| images.first_mut())
+                    .is_some_and(mark)
+                {
+                    return true;
+                }
+            }
+            Prepared::Targets { targets } => {
+                for target in targets.iter_mut() {
+                    if let Target::Lens { node } = target
+                        && mark_first_image_eager(node)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The behaviours the looks and groups of `node`, and of every lens nested
@@ -344,6 +417,28 @@ fn collect_behaviours(
 fn collect_tags(node: &LensNode, tags: &mut BTreeSet<String>) {
     tags.insert(lens_tag(&node.item_type, &node.lens));
     for field in node.fields() {
+        // The image sets its pictures are drawn with: saving one purges only
+        // the pages that drew with it.
+        if let Prepared::Values { values } = &field.values {
+            for value in values {
+                let sets = std::iter::once(value).chain(
+                    value
+                        .get("images")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten(),
+                );
+                for image in sets {
+                    if let Some(set) = image
+                        .get("set")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        tags.insert(format!("image_set:{set}"));
+                    }
+                }
+            }
+        }
         if let Prepared::Targets { targets } = &field.values {
             for target in targets {
                 if let Target::Lens { node } = target {
@@ -1068,5 +1163,11 @@ pub(crate) fn cache_key_material(input: &DisplayInput<'_>) -> Value {
         "link_aliases": sorted(support.link_aliases.iter().map(|(k, v)| (k.clone(), v.clone()))),
         "page_builder": sorted(support.page_builder.iter().map(|(k, v)| (k.clone(), v.clone()))),
         "terms": sorted(support.terms.iter().map(|(k, v)| (*k, v.clone()))),
+        // The image sets its images may draw with, at their versions.
+        "image_sets": support.image_styles.then(|| sorted(
+            crate::services::image_style::image_sets()
+                .into_iter()
+                .map(|s| (s.name.clone(), s.cache_version())),
+        )),
     })
 }

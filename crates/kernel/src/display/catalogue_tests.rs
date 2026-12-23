@@ -369,11 +369,11 @@ fn cases() -> Vec<Case> {
         case("image", FieldType::File, json!(PDF))
             .plan(&["[]"])
             .absent(&["<img"]),
-        case("image_background", FieldType::File, json!(IMAGE)).html(&[
-            "alt=\"\"",
-            "Boats at dawn",
-            "fetchpriority=\"high\"",
-        ]),
+        // Lazy outside a hero lens unless it is the page's first image
+        // (`docs/design/display.md`, "Performance rules").
+        case("image_background", FieldType::File, json!(IMAGE))
+            .html(&["alt=\"\"", "Boats at dawn", "loading=\"lazy\""])
+            .absent(&["fetchpriority"]),
         case("image_url", FieldType::File, json!(IMAGE))
             .html(&["/files/harbour.jpg"])
             .absent(&["<img"]),
@@ -1146,4 +1146,149 @@ fn an_image_style_is_drawn_only_when_something_serves_it() {
         with.contains("src=\"/files/styles/thumbnail/2026/12/harbour.jpg\""),
         "{with}"
     );
+}
+
+/// **B478h.** The plan decides loading priority: with the page's first
+/// image in this row, only the first image the lens draws is eager and
+/// fetched first; every other image is lazy. A hero's images are always
+/// eager. Each image is the set's `<picture>`, read with the `sizes` the
+/// enclosing spread gave, at the original's shape.
+#[test]
+fn the_plan_marks_only_the_pages_first_image_eager() {
+    let theme = engine();
+    let definitions = vec![
+        FieldDefinition::new("field_a", FieldType::File).label("A"),
+        FieldDefinition::new("field_b", FieldType::File).label("B"),
+    ];
+    let item = ItemData {
+        id: Some(uuid(ITEM)),
+        item_type: "t".into(),
+        title: "Visible".into(),
+        fields: json!({ "field_a": IMAGE, "field_b": IMAGE }),
+        definitions: definitions.clone(),
+        meta: ItemMeta::default(),
+    };
+    let lens_named = |name: &str| ResolvedLens {
+        lens: name.into(),
+        config: serde_json::from_value(json!({
+            "fields": [
+                { "field": "field_a", "look": "image" },
+                { "field": "field_b", "look": "image" },
+            ]
+        }))
+        .unwrap(),
+        generated: false,
+        version: 1,
+    };
+    // The seeded `card` set, in the registry the plan reads.
+    crate::services::image_style::replace(
+        Vec::new(),
+        vec![crate::services::image_set::ImageSet {
+            id: Uuid::nil(),
+            name: "card".into(),
+            label: "Card".into(),
+            widths: vec![400, 800, 1200],
+            formats: vec!["avif".into(), "original".into()],
+            fallback_width: 800,
+            ratio: "3:2".into(),
+            fit: "crop".into(),
+            created: 0,
+            changed: 0,
+        }],
+    );
+    let mut support = support();
+    support.image_styles = true;
+    if let Some(file) = support.files.get_mut(&uuid(IMAGE)) {
+        file["path"] = json!("2026/12/harbour.jpg");
+        file["width"] = json!(1600);
+        file["height"] = json!(1200);
+    }
+    let sizes = "(min-width: 768px) 50.00vw, 100vw";
+    let plan = |lens: &ResolvedLens, eager: bool| {
+        let context = Context {
+            image_sizes: Some(sizes.into()),
+            eager_first_image: eager,
+            ..Context::default()
+        };
+        plan::plan_display(&DisplayInput {
+            item: &item,
+            lens,
+            visibility: &plan::FieldVisibility::allow(["field_a", "field_b"]),
+            locale: "en",
+            support: &support,
+            context: &context,
+            path: TraversalPath::starting_at(item.id),
+        })
+    };
+    let first_value = |tree: &super::tree::DisplayTree, field: &str| -> Value {
+        match &tree
+            .lens
+            .fields()
+            .find(|f| f.field == field)
+            .unwrap()
+            .values
+        {
+            super::tree::Prepared::Values { values } => values[0].clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // The plan, first: the first image eager, the second not.
+    let card = lens_named(lens::CARD);
+    let mut tree = plan(&card, true);
+    let a = first_value(&tree, "field_a");
+    let b = first_value(&tree, "field_b");
+    assert_eq!(
+        (a["eager"].clone(), a["high_priority"].clone()),
+        (json!(true), json!(true))
+    );
+    assert_eq!(
+        (b["eager"].clone(), b["high_priority"].clone()),
+        (json!(false), json!(false))
+    );
+    assert_eq!(a["picture"]["sizes"], sizes);
+    assert!(
+        a["picture"]["src"]
+            .as_str()
+            .unwrap()
+            .contains("/files/styles/card_800_jpeg."),
+        "a card draws the card set: {a}"
+    );
+    // The page records the set it drew with, so saving it purges the page.
+    assert!(
+        tree.cache_tags.contains(&"image_set:card".to_string()),
+        "{:?}",
+        tree.cache_tags
+    );
+    // Not the first spread: nothing is eager.
+    let lazy = plan(&card, false);
+    assert_eq!(first_value(&lazy, "field_a")["eager"], json!(false));
+    // A hero's every image is eager.
+    let hero = plan(&lens_named(lens::HERO), false);
+    assert_eq!(first_value(&hero, "field_a")["eager"], json!(true));
+    assert_eq!(first_value(&hero, "field_b")["eager"], json!(true));
+
+    // Then the markup it draws.
+    draw::draw(&mut tree, &theme);
+    let html = tree.lens.html().replace("&#x2F;", "/");
+    assert_eq!(html.matches("<picture>").count(), 2, "{html}");
+    assert_eq!(
+        html.matches("loading=\"eager\" fetchpriority=\"high\"")
+            .count(),
+        1,
+        "{html}"
+    );
+    assert_eq!(
+        html.matches("loading=\"lazy\" decoding=\"async\"").count(),
+        1,
+        "{html}"
+    );
+    assert_eq!(
+        html.matches(&format!("sizes=\"{sizes}\"")).count(),
+        4,
+        "{html}"
+    );
+    // A card crops to 3:2: the fallback 800 wide is 533 high.
+    assert!(html.contains("width=\"800\" height=\"533\""), "{html}");
+    assert!(html.contains("type=\"image/avif\""), "{html}");
 }

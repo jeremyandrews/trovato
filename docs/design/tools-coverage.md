@@ -317,6 +317,12 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/customise` | `admin_customise::customise_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/preview` | `admin_customise::preview` | allowlisted: theme preview: keeps unsaved settings in the session alone, changes no site data |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/use` | `admin_customise::use_theme` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/add` | `admin_image_style::add_style_submit` | `image_style_create` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/sets/add` | `admin_image_style::add_set_submit` | `image_set_create` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/sets/{name}/delete` | `admin_image_style::delete_set_submit` | `image_set_delete` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/sets/{name}/edit` | `admin_image_style::edit_set_submit` | `image_set_update` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/{name}/delete` | `admin_image_style::delete_style_submit` | `image_style_delete` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/{name}/edit` | `admin_image_style::edit_style_submit` | `image_style_update` |
 | stage, workflow, configuration, appearance | POST | `/admin/config/performance` | `admin_performance::handle_post` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/off` | `admin_site_plugins::turn_off` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/on` | `admin_site_plugins::turn_on` | pending |

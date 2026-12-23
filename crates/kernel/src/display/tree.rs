@@ -30,6 +30,10 @@ pub struct DisplayTree {
     /// The item's page builder content holds the page's `<h1>` (a Hero at
     /// level 1): a lens leaves out its own title heading when it is set.
     pub page_heading: bool,
+    /// The plan marked one of its images the page's first (eager, fetched
+    /// first): a listing asked to mark the first image stops asking once a
+    /// row has one, and asks the next row while none has.
+    pub eager_image: bool,
 }
 
 /// One item seen through one lens.

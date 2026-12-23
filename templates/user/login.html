@@ -27,7 +27,7 @@
             </button>
             <div id="passkey-login-message" class="login-card__passkey-message" role="status" hidden></div>
         </div>
-        <script src="/static/js/passkey-login.js" defer></script>
+        <script src="/static/js/passkey-login.js?v={{ asset_version() }}" defer></script>
         {% else %}
         <p class="login-card__passkey-note">
             {{ t(s="Passkey sign-in isn't available on this site — it needs a secure address (HTTPS or a hostname), not a bare IP address.") }}

@@ -1395,6 +1395,29 @@ impl AppState {
         // page rendered untemplated and the cause was one warning line. A
         // deployment theme that does not parse is refused instead, in
         // `with_themes`, and the site keeps the stock theme.
+        //
+        // The static files are read off the async threads: a large
+        // `STATIC_DIR` must not hold up the probes answering meanwhile.
+        let asset_versions = {
+            let static_dirs = config.runtime.static_dirs.clone();
+            let index_dirs = crate::routes::static_files::index_dirs(&config.runtime);
+            let plugin_dirs = plugin_static_dirs.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut versions = crate::theme::asset_version::AssetVersions::of_install(
+                    &static_dirs,
+                    &index_dirs,
+                );
+                for (plugin, dir) in &plugin_dirs {
+                    versions.add_own(
+                        &format!("/static/plugins/{plugin}"),
+                        &crate::routes::static_files::content_hashes(std::slice::from_ref(dir)),
+                    );
+                }
+                versions
+            })
+            .await
+            .context("failed to version the static files")?
+        };
         let theme = ThemeEngine::new(&template_dirs, locale.clone(), metrics.clone())
             .inspect_err(|e| {
                 tracing::error!(
@@ -1405,6 +1428,7 @@ impl AppState {
             .context("failed to load templates from the search path")?
             .with_components(page_builder_components.clone())
             .context("failed to load page builder components")?
+            .with_asset_versions(asset_versions)
             .with_themes(themes, &template_dirs, locale.clone())
             .with_refused(refused_themes);
         let theme = Arc::new(theme);
@@ -1783,6 +1807,9 @@ impl AppState {
             db.clone(),
         )));
 
+        if enabled_set.contains("trovato_image_styles") {
+            services::image_style::set_serving(true);
+        }
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
@@ -1845,6 +1872,7 @@ impl AppState {
             content_lock.clone().filter(|_| content_lock_enabled),
             audit.clone(),
         );
+        cron.set_image_styles(image_styles.is_some());
         cron.set_email_service(email.clone());
         cron.set_message_service(message.clone());
         cron.set_archive_worker(services::data_export::ArchiveWorker {
@@ -2128,6 +2156,14 @@ impl AppState {
             warn!(error = %e, "failed to load lens configurations; every type draws its default");
         }
 
+        // The image styles and sets (`services::image_style`), which every
+        // derivative address and image look reads synchronously.
+        if state.inner.image_styles.is_some()
+            && let Err(e) = crate::services::image_style::reload(state.db()).await
+        {
+            warn!(error = %e, "failed to load image styles; only synthesised widths resolve");
+        }
+
         // Cache generations (`cache::generation`): writes from here bump, and
         // a bump from any server clears that cache here. A single server runs
         // this too; it then only ever sees its own bumps.
@@ -2262,6 +2298,14 @@ impl AppState {
             CacheKind::Lenses => {
                 if let Err(e) = crate::display::store::reload(self.db()).await {
                     warn!(error = %e, "failed to reload lens configurations after a bump");
+                    return false;
+                }
+            }
+            CacheKind::ImageStyles => {
+                if self.inner.image_styles.is_some()
+                    && let Err(e) = crate::services::image_style::reload(self.db()).await
+                {
+                    warn!(error = %e, "failed to reload image styles after a bump");
                     return false;
                 }
             }

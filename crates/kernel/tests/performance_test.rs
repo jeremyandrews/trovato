@@ -1445,7 +1445,7 @@ fn spread_listing(query_id: &str, items: u32, spread: &str) -> trovato_kernel::g
     let mut query = lens_listing(query_id, items, &format!("/perf-spread/{query_id}.xml"));
     query.display.feed = None;
     query.display.layout = serde_json::from_value(match spread {
-        "grid" => serde_json::json!({
+        "grid" | "photo_grid" => serde_json::json!({
             "spread": { "name": "grid", "settings": { "columns": { "base": 1, "md": 2, "lg": 4 } } },
             "row": { "lens": "card" },
         }),
@@ -1471,7 +1471,7 @@ fn spread_listing(query_id: &str, items: u32, spread: &str) -> trovato_kernel::g
         }),
     })
     .expect("spread layout");
-    if spread == "gallery" {
+    if spread == "gallery" || spread == "photo_grid" {
         query.definition.item_type = Some(PHOTO_TYPE.to_string());
     }
     query
@@ -1656,6 +1656,8 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
             spread_listing("perf_carousel_20", 20, "carousel"),
             spread_listing("perf_gallery_5", 5, "gallery"),
             spread_listing("perf_gallery_20", 20, "gallery"),
+            spread_listing("perf_photo_grid_5", 5, "photo_grid"),
+            spread_listing("perf_photo_grid_20", 20, "photo_grid"),
         ];
         for query in &queries {
             let gather = std::sync::Arc::clone(app.state.gather());
@@ -1675,6 +1677,8 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
             ("spread_carousel_20", "/gather/perf_carousel_20"),
             ("spread_gallery_5", "/gather/perf_gallery_5"),
             ("spread_gallery_20", "/gather/perf_gallery_20"),
+            ("spread_photo_grid_5", "/gather/perf_photo_grid_5"),
+            ("spread_photo_grid_20", "/gather/perf_photo_grid_20"),
         ] {
             for caches in BOTH {
                 visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
@@ -1704,16 +1708,47 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
         common::settle_cache_generations().await;
         drop(alone);
 
-        // carousel 5 cold, warm; carousel 20 cold, warm; gallery 5 cold, warm; gallery 20 cold, warm.
+        // carousel 5 cold, warm; carousel 20 cold, warm; gallery 5 cold, warm;
+        // gallery 20 cold, warm; photo grid 5 cold, warm; photo grid 20 cold, warm.
         for (i, visit) in visits.iter().enumerate() {
             let want = if i % 4 < 2 { 5 } else { 20 };
             // A carousel's slides; a gallery's thumbnails, each a link to
-            // its own image (a row without one would be a text cell).
+            // its own image (a row without one would be a text cell); a
+            // grid's cards, each with its image (B478h).
             let markers: &[&str] = if i < 4 {
                 &["class=\"spread-carousel__slide\""]
-            } else {
+            } else if i < 8 {
                 &["class=\"spread-gallery__cell\"", "data-lightbox-item"]
+            } else {
+                &["class=\"spread-grid__cell\"", "class=\"look-image\""]
             };
+            // The grid is its page's first spread: its first image is eager and
+            // fetched first, every other lazy. The perf site does not enable
+            // `trovato_image_styles`, so each is the original file; the
+            // picture path (`image_set::picture`) adds no statement, being
+            // synchronous code over the in memory registry, and
+            // `image_sets_test` checks its markup.
+            if i >= 8 {
+                assert_eq!(
+                    visit
+                        .body
+                        .matches("loading=\"eager\" fetchpriority=\"high\"")
+                        .count(),
+                    1,
+                    "{}: {}",
+                    visit.key,
+                    visit.body
+                );
+                assert_eq!(
+                    visit
+                        .body
+                        .matches("loading=\"lazy\" decoding=\"async\"")
+                        .count(),
+                    want - 1,
+                    "{}",
+                    visit.key
+                );
+            }
             for marker in markers {
                 assert_eq!(
                     visit.body.matches(marker).count(),
@@ -1725,7 +1760,7 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
             }
             check(visit);
         }
-        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7), (8, 10), (9, 11)] {
             let (a, b) = (&visits[five].counts, &visits[twenty].counts);
             assert_eq!(
                 a.statements, b.statements,

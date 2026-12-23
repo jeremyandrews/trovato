@@ -123,7 +123,13 @@ pub async fn render_error_pages(
         };
         let html = themed_page(&state, &session, &path, destination.as_deref(), &marker)
             .await
-            .unwrap_or_else(|| fallback_page(&marker, home_for(&path)));
+            .unwrap_or_else(|| {
+                fallback_page(
+                    &marker,
+                    home_for(&path),
+                    &state.theme().asset_address(STYLESHEET),
+                )
+            });
         return replace_body(response, "text/html; charset=utf-8", html);
     }
 
@@ -334,13 +340,22 @@ async fn themed_page(
     }
 }
 
-/// The one built-in error page, for when the theme itself cannot render.
-pub fn fallback_page(marker: &ErrorPage, (home, home_label): (&str, &str)) -> String {
+/// The sheet [`fallback_page`] links.
+pub const STYLESHEET: &str = "/static/css/base.css";
+
+/// The one built-in error page, for when the theme itself cannot render,
+/// linking `stylesheet` ([`STYLESHEET`], with its version where the caller
+/// has the server's state).
+pub fn fallback_page(
+    marker: &ErrorPage,
+    (home, home_label): (&str, &str),
+    stylesheet: &str,
+) -> String {
     let title = title_for(marker.status);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title>
-<link rel="stylesheet" href="/static/css/base.css"></head>
+<link rel="stylesheet" href="{stylesheet}"></head>
 <body>
 <main class="error-fallback">
 <h1>{title}</h1>
@@ -376,7 +391,7 @@ mod tests {
             status: StatusCode::NOT_FOUND,
             message: "<b>gone</b>".to_string(),
         };
-        let page = fallback_page(&marker, home_for("/admin/content"));
+        let page = fallback_page(&marker, home_for("/admin/content"), STYLESHEET);
         assert!(page.contains(r#"href="/admin""#), "{page}");
         assert!(!page.contains("javascript:"), "{page}");
         assert!(page.contains(r#"class="error-fallback""#), "{page}");
@@ -386,7 +401,7 @@ mod tests {
             page.contains("&lt;b&gt;gone"),
             "the message is escaped: {page}"
         );
-        let page = fallback_page(&marker, home_for("/blog/x"));
+        let page = fallback_page(&marker, home_for("/blog/x"), STYLESHEET);
         assert!(page.contains(r#"href="/""#), "{page}");
     }
 }
