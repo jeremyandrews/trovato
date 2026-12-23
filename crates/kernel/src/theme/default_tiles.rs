@@ -37,7 +37,8 @@ fn empty_object() -> serde_json::Value {
     serde_json::json!({})
 }
 
-/// Check a theme's `[[tiles]]` against the regions it declares.
+/// Check a theme's `[[tiles]]` against the regions it declares, and a language
+/// switcher's chosen languages.
 pub(crate) fn check(
     tiles: &[DefaultTile],
     regions: &[super::regions::Region],
@@ -54,6 +55,10 @@ pub(crate) fn check(
                 "the tile {} is placed in {}, a region the theme does not declare",
                 tile.machine_name, tile.region
             ));
+        }
+        if tile.tile_type == "language_switcher" {
+            crate::models::tile::switcher_languages(&tile.config)
+                .map_err(|message| format!("the tile {}: {message}", tile.machine_name))?;
         }
     }
     Ok(())
@@ -109,4 +114,37 @@ pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> 
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_language_switchers_malformed_languages_refuse_the_theme() {
+        let regions = [super::super::regions::Region {
+            name: "header".into(),
+            label: "Header".into(),
+            landmark: super::super::regions::Landmark::Region,
+        }];
+        let tile = |languages: serde_json::Value| DefaultTile {
+            machine_name: "language_switcher".into(),
+            label: "Languages".into(),
+            region: "header".into(),
+            tile_type: "language_switcher".into(),
+            config: serde_json::json!({ "languages": languages }),
+            weight: 0,
+        };
+        assert_eq!(
+            check(&[tile(serde_json::json!(["en", "it"]))], &regions),
+            Ok(())
+        );
+        let refused = check(&[tile(serde_json::json!("en"))], &regions).unwrap_err();
+        assert!(
+            refused.contains("language_switcher") && refused.contains("languages must be a list"),
+            "{refused}"
+        );
+    }
 }

@@ -368,6 +368,37 @@ pub fn gather_tile_route_args(config: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Why a `language_switcher` tile's `languages` was refused, worded for
+/// whoever set it.
+pub const SWITCHER_LANGUAGES_ERROR: &str =
+    "languages must be a list of language codes, such as [\"en\", \"it\"].";
+
+/// The languages a `language_switcher` tile's config chooses (`languages`),
+/// as stored; none when it is missing, null or empty, which means every one.
+/// A code the network has no language for is kept here and never drawn, so a
+/// config moves between installs.
+///
+/// # Errors
+///
+/// [`SWITCHER_LANGUAGES_ERROR`] when `languages` is not a list of language
+/// codes.
+pub fn switcher_languages(
+    config: &serde_json::Value,
+) -> std::result::Result<Vec<String>, &'static str> {
+    let list = match config.get("languages") {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(value) => value.as_array().ok_or(SWITCHER_LANGUAGES_ERROR)?,
+    };
+    list.iter()
+        .map(|code| {
+            code.as_str()
+                .filter(|code| super::language::validate_language_id(code).is_ok())
+                .map(str::to_string)
+                .ok_or(SWITCHER_LANGUAGES_ERROR)
+        })
+        .collect()
+}
+
 /// A `gather_query` tile's display overrides (`docs/design/display.md`,
 /// section 4, "Elsewhere"): `spread` (a name and settings), `row` (a lens,
 /// or fields) and `offset` (rows another spread on the page already shows).
@@ -462,6 +493,34 @@ mod tests {
             stage_id: LIVE_STAGE_ID,
             created: 0,
             changed: 0,
+        }
+    }
+
+    #[test]
+    fn switcher_languages_reads_a_list_of_codes_or_none() {
+        use serde_json::json;
+        for none in [
+            json!({}),
+            json!({ "languages": null }),
+            json!({ "languages": [] }),
+        ] {
+            assert_eq!(switcher_languages(&none), Ok(Vec::new()), "{none}");
+        }
+        assert_eq!(
+            switcher_languages(&json!({ "languages": ["en", "pt-br"] })),
+            Ok(vec!["en".to_string(), "pt-br".to_string()])
+        );
+        for bad in [
+            json!("en"),
+            json!(["en", 1]),
+            json!(["English"]),
+            json!([""]),
+        ] {
+            assert_eq!(
+                switcher_languages(&json!({ "languages": bad })),
+                Err(SWITCHER_LANGUAGES_ERROR),
+                "{bad}"
+            );
         }
     }
 

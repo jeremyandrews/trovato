@@ -1150,6 +1150,45 @@ fn an_imported_tile_keeps_its_id_and_dates_and_reruns_unchanged() {
     });
 }
 
+/// A `trovato import` tile record keeps a language switcher's `languages`, and
+/// one whose list is malformed is refused.
+#[test]
+fn an_imported_language_switcher_keeps_its_languages() {
+    run_test(async {
+        let app = shared_app().await;
+        let tile = Uuid::now_v7();
+        forget_rows(app, "tile", vec![tile]);
+        let line = |languages: serde_json::Value| {
+            json!({
+                "type": "tile", "id": tile, "machine_name": format!("bg132_{}", tile.simple()),
+                "label": "BG132 languages", "region": "sidebar_first", "status": 0,
+                "tile_type": "language_switcher", "config": {"languages": languages},
+                "created": Y2014, "changed": Y2015
+            })
+        };
+        for malformed in [json!("en"), json!(["en", 3]), json!(["English"])] {
+            let error = run(app, &[line(malformed.clone())], false)
+                .await
+                .expect_err("refused");
+            let failed = error.downcast_ref::<ImportFailed>().unwrap();
+            assert!(
+                failed.message.contains("languages must be a list"),
+                "{malformed}: {failed}"
+            );
+        }
+        let lines = [line(json!(["en", "it"]))];
+        let report = run(app, &lines, false).await.expect("imports");
+        assert_eq!(report.of("tile").created, 1);
+        let config: serde_json::Value = sqlx::query_scalar("SELECT config FROM tile WHERE id = $1")
+            .bind(tile)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(config, json!({"languages": ["en", "it"]}));
+        assert_eq!(run(app, &lines, false).await.unwrap().changes(), 0);
+    });
+}
+
 // =============================================================================
 // Drupal password hashes (B296d)
 // =============================================================================

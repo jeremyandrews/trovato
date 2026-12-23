@@ -69,7 +69,7 @@ fn validate_direction(direction: &str) -> Result<()> {
 /// alphanumeric subtags (e.g., "en", "fr", "pt-br", "zh-hans"), or a private
 /// use tag: `x` and at least one subtag (e.g., "x-pirate"), BCP 47's form for a
 /// language of the site's own.
-fn validate_language_id(id: &str) -> Result<()> {
+pub(crate) fn validate_language_id(id: &str) -> Result<()> {
     if id.is_empty() || id.len() > 12 {
         anyhow::bail!("language ID must be 1-12 characters, got '{id}'");
     }

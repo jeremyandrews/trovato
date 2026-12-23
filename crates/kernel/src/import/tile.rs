@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::record::TileRecord;
 use super::{Outcome, Run, SiteTable, refuse_other_site, require_flag, require_id, require_order};
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::tile::Tile;
+use crate::models::tile::{Tile, switcher_languages};
 use crate::routes::helpers::is_valid_machine_name;
 use crate::routes::tile_admin::AUDIENCE_VALUES;
 
@@ -84,6 +84,9 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
             .unwrap_or("filtered_html");
         super::require_format(run, format)?;
     }
+    if tile_type == "language_switcher" {
+        switcher_languages(&config).map_err(|message| anyhow::anyhow!("config.{message}"))?;
+    }
     let visibility = r
         .visibility
         .clone()
@@ -131,14 +134,21 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
     if stored.as_ref() == Some(&wanted) {
         return Ok(Outcome::Unchanged);
     }
-    // A machine name is unique across every site; one another site holds
-    // is refused without naming that site's tile.
+    // A new name is one no site's tile has; one another site holds is refused
+    // without naming that site's tile. A tile keeping its name may share it: a
+    // theme places a tile of the same name on every site using it.
+    let keeps_name = stored
+        .as_ref()
+        .is_some_and(|tile| tile.machine_name == wanted.machine_name);
     let holder: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id, tenant_id FROM tile WHERE machine_name = $1 AND stage_id = $2 AND id <> $3",
+        "SELECT id, tenant_id FROM tile WHERE machine_name = $1 AND stage_id = $2 AND id <> $3 \
+         AND (tenant_id = $4 OR NOT $5) LIMIT 1",
     )
     .bind(&wanted.machine_name)
     .bind(LIVE_STAGE_ID)
     .bind(r.id)
+    .bind(run.tenant)
+    .bind(keeps_name)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the machine name")?;

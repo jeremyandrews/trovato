@@ -145,7 +145,7 @@ trap 'rm -rf "$WORK"' EXIT
 STAGE=$("${EXEC[@]}" mktemp -d)
 [ -n "$STAGE" ] || { echo "setup.sh: could not make a directory beside trovato" >&2; exit 1; }
 trap 'rm -rf "$WORK"; "${EXEC[@]}" rm -rf "$STAGE"' EXIT
-mkdir "$WORK/network" "$WORK/retired"
+mkdir "$WORK/network" "$WORK/retired" "$WORK/tiles"
 cp -R "$SITE/config" "$WORK/site"
 # The languages are the network's, shared by every site on it: the site import
 # skips them with a warning. One the network has stays exactly as it is, its
@@ -259,6 +259,19 @@ for file in $(grep '^menu_link\.' <<<"$held" || true); do
         sed 's/^hidden: false$/hidden: true/' "$WORK/held-link" >"$WORK/site/$file"
     fi
 done
+# The theme's language switcher shows English and Italian, the site's two
+# languages of the network's many. A theme places its tiles once, so a site
+# given the tile before the theme said so has no `languages` in its config:
+# give it the two. A list that is there, an empty one (every language)
+# included, is the owner's choice and stays.
+for file in $(grep '^tile\.' <<<"$held" || true); do
+    "${EXEC[@]}" cat "$STAGE/held/$file" </dev/null >"$WORK/held-tile"
+    grep -qx 'machine_name: language_switcher' "$WORK/held-tile" || continue
+    grep -qx 'tile_type: language_switcher' "$WORK/held-tile" || continue
+    ! awk '/^[^ ]/ { config = /^config:/ } config && /^  languages:/ { found = 1 } END { exit !found }' "$WORK/held-tile" || continue
+    awk '/^config:( \{\})?$/ { print "config:\n  languages:\n  - en\n  - it"; next } { print }' "$WORK/held-tile" >"$WORK/tiles/$file"
+    grep -qx '  - it' "$WORK/tiles/$file" || { echo "setup.sh: $file has a config of an unknown shape" >&2; exit 1; }
+done
 for file in $(grep '^gather_query\.trovato_site\.' <<<"$held" || true); do
     query=${file#gather_query.trovato_site.}
     query=${query%.yml}
@@ -310,12 +323,15 @@ if [ -e "$SITE/$photo" ]; then
     cp "$SITE/$photo" "$WORK/static/photos/"
 fi
 
-tar -C "$WORK" -cf - network retired site static | "${EXEC[@]}" tar -C "$STAGE" -xf -
+tar -C "$WORK" -cf - network retired tiles site static | "${EXEC[@]}" tar -C "$STAGE" -xf -
 if [ -n "$(ls "$WORK/network")" ]; then
     run config import "$STAGE/network"
 fi
 if [ -n "$(ls "$WORK/retired")" ]; then
     run config import "$STAGE/retired" --site "$SITE_MACHINE"
+fi
+if [ -n "$(ls "$WORK/tiles")" ]; then
+    run config import "$STAGE/tiles" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE language switcher"
 fi
 # An import that stops on one file is reported at the end; the docs still load.
 run config import "$STAGE/site" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config"

@@ -1,0 +1,1 @@
+The AWS `network` site runs the kernel of `12975652` with AgriturismoPuro's plugins and theme on top. It brings the landing page of trovato.site, the theme `trovato_rs`, image sets, and OAuth 2.1 for MCP clients.
