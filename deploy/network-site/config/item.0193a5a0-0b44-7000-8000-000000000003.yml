@@ -1,0 +1,103 @@
+# The hosted network's own front page: a Landing page (`landing_page`) made of
+# page builder blocks (docs/page-builder.md), on the Manuale theme. Load it
+# with deploy/aws/scripts/load-network.sh, or by hand as "The main site's
+# front page" in docs/deployment/hosted-tenancy.md says. A load puts back this
+# file's words and cards, so change the page here, not in the item editor.
+#
+# Check before loading: hosting@trovato.site. It is the one value meant to be
+# changed, and it is in three places: the two "Request an invite" buttons here
+# (ctaUrl and buttonUrl) and the footer (tile.*-000000000004.yml). Those
+# buttons are where a later invite request form, and after 1.0 signup, takes
+# over.
+#
+# To add a site: put its picture in ../static/sites/ and add a card to the
+# first Card Grid below. The grid is laid out for any number of cards.
+id: 0193a5a0-0b44-7000-8000-000000000003
+type: landing_page
+title: Good websites live here.
+language: en
+status: 1
+promote: false
+sticky: false
+comment_mode: hidden
+created: 1798000000
+changed: 1798000000
+fields:
+  layout:
+    root:
+      props: {}
+    content:
+    - type: Hero
+      props:
+        id: Hero-top
+        variant: minimal
+        headingLevel: 1
+        title: Good websites live here.
+        subtitle: Trovato.site hosts websites on Trovato, an open source content management system written in Rust.
+        ctaText: Request an invite
+        ctaUrl: mailto:hosting@trovato.site
+    - type: SectionWrapper
+      props:
+        id: SectionWrapper-featured-sites
+        maxWidth: wide
+        padding: default
+      zones:
+        content:
+        - type: TextBlock
+          props:
+            id: TextBlock-featured-sites
+            content: "## Built with Trovato"
+        - type: CardGrid
+          props:
+            id: CardGrid-featured-sites
+            columns: 2
+            variant: feature
+            cardHeadingLevel: 3
+            cards:
+            - title: Agriturismo PURO
+              body: A restored stone farmhouse in Barga, Tuscany, with photos, availability and booking in five languages.
+              image_url: /static/sites/agriturismo-puro.webp
+              image_alt: "The Agriturismo PURO home page: the stone farmhouse above its garden in the sun, with a form to choose arrival and departure dates."
+              link_url: https://agriturismopuro.trovato.site
+              link_text: Visit Agriturismo PURO
+            # Once trovato.rs has DNS, change this address to
+            # https://trovato.rs, here and in "More about Trovato" below.
+            - title: Trovato
+              body: "The home of the Trovato project: what it is, how to start, documentation and news."
+              image_url: /static/sites/trovato.webp
+              image_alt: "The Trovato project's home page: its name over the line A content management system written in Rust, and four cards of what it does."
+              link_url: https://trovato-rs.trovato.site
+              link_text: Visit Trovato
+    - type: SectionWrapper
+      props:
+        id: SectionWrapper-reasons
+        maxWidth: wide
+        padding: default
+      zones:
+        content:
+        - type: CardGrid
+          props:
+            id: CardGrid-reasons
+            columns: 3
+            variant: compact
+            cardHeadingLevel: 2
+            cards:
+            - title: Fast
+              body: Rust runs the whole page, from the database to the browser.
+            - title: Safe
+              body: Every plugin runs in a sandbox and reaches only what it was given.
+            - title: In your language
+              body: Publish pages, menus and listings in as many languages as you need.
+        - type: TextBlock
+          props:
+            id: TextBlock-reasons
+            content: "[More about Trovato](https://trovato-rs.trovato.site)"
+    - type: Cta
+      props:
+        id: Cta-get-a-site
+        variant: fullWidth
+        headingLevel: 2
+        heading: Want a site here?
+        body: Signup is by invite only for now. Tell us about the site you have in mind.
+        buttonText: Request an invite
+        buttonUrl: mailto:hosting@trovato.site

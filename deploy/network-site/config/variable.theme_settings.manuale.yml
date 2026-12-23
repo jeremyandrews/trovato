@@ -1,0 +1,25 @@
+# Manuale with the owner's own colours (Appearance, "Your own colours"): the
+# cream, ink and clay of assets/brand/BRAND.md. The dark colours are derived
+# from them. The font is the one of Manuale's with a true bold, which the
+# headline needs. Every setting is named, as a save writes them.
+key: theme_settings.manuale
+value:
+  v: 1
+  values:
+    scheme: device
+    palette: lavagna
+    accent: ""
+    custom_palette:
+      page: "#faf5ef"
+      text: "#221b16"
+      accent: "#b14b2e"
+    font_heading: atkinson-hyperlegible-next
+    font_body: atkinson-hyperlegible-next
+    text_size: 1.0
+    line_length: medium
+    density: regular
+    sidebar: left
+    header_style: compact
+    post_list: cards
+    featured_images: "off"
+    sticky_bar: false

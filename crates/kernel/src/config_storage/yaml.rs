@@ -180,8 +180,8 @@ pub struct ConfigOpResult {
     pub warnings: Vec<String>,
     /// Files an import into one site skipped, each named in a warning.
     pub skipped: usize,
-    /// Entities an import into one site found already stored as the file
-    /// says, so left alone.
+    /// Entities an import into one site, or [`import_changed_config`], found
+    /// already stored as the file says, so left alone.
     pub unchanged: usize,
     /// Per entity type, the ids an import into one site replaced because
     /// another site holds them.
@@ -807,6 +807,20 @@ pub async fn import_config(
     import_config_with_env(storage, pool, dir, dry_run, &env).await
 }
 
+/// [`import_config`], leaving out every entity already stored exactly as its
+/// file says, as an import into one site always does: a second import of the
+/// same set counts them all as `unchanged` and writes nothing. A role is
+/// always written: it has no exported form here to compare with.
+pub async fn import_changed_config(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    dir: &Path,
+    dry_run: bool,
+) -> Result<ConfigOpResult> {
+    let env = |name: &str| std::env::var(name).ok();
+    import_set(storage, pool, dir, dry_run, &env, true).await
+}
+
 /// Where import reads a secret's `TROVATO_SECRET_*` variable from.
 pub type SecretLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
 
@@ -829,6 +843,19 @@ pub async fn import_config_with_env(
     dir: &Path,
     dry_run: bool,
     env: &SecretLookup,
+) -> Result<ConfigOpResult> {
+    import_set(storage, pool, dir, dry_run, env, false).await
+}
+
+/// The import itself; `skip_unchanged` leaves out what is stored already
+/// ([`import_changed_config`]).
+async fn import_set(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    dir: &Path,
+    dry_run: bool,
+    env: &SecretLookup,
+    skip_unchanged: bool,
 ) -> Result<ConfigOpResult> {
     info!(
         log_type = "config",
@@ -892,7 +919,7 @@ pub async fn import_config_with_env(
         .into());
     }
 
-    if site.is_some() {
+    if site.is_some() || skip_unchanged {
         drop_unchanged(storage, pool, &mut parsed, &mut result).await?;
     }
 
@@ -1516,8 +1543,9 @@ fn text_format_problem(format: &crate::content::text_format::TextFormat) -> Resu
     Ok(())
 }
 
-/// Leave out of an import into one site every entity already stored as its
-/// file says, so that importing a site's own export reports no change.
+/// Leave out of an import every entity already stored as its file says, so
+/// that importing a site's own export, or the same set again, reports no
+/// change.
 async fn drop_unchanged(
     storage: &dyn ConfigStorage,
     pool: &PgPool,

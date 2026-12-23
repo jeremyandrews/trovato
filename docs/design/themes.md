@@ -4913,6 +4913,12 @@ rather than opening it.
   the site with `trovato theme offer` and choose it there. `themes/trovato_rs`
   is trovato.rs's: a shipped child, since a hosted network runs the image as it
   is, and offered to that site alone by its `setup.sh`.
+- **Page builder blocks** (BG116). Manuale sets the blocks' `--pb-*` colours
+  from its palette and draws a Landing page in its own manner: a minimal Hero
+  beside an accent rule, feature cards as a large picture over its words (the
+  last of an odd number takes a row of its own), compact cards on a rule,
+  three to a row or one, and a full width Call to Action as a deep band. A
+  footer with a menu is one row from 48rem.
 - **The job** finds Manuale by itself. The project site gains a "News" link
   to its front page, so its menu marks where the reader is, and, for a theme
   with the `project` signature, a slogan: Bolina, Cronaca and Rivista set a
