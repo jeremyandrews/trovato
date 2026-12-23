@@ -403,7 +403,8 @@ pub const ERR_DB_CONSTRAINT: i32 = -88;
 /// No provider configured (or enabled) for the requested operation type.
 pub const ERR_AI_NO_PROVIDER: i32 = -20;
 
-/// HTTP request to the AI provider failed (timeout, network error, DNS).
+/// HTTP request to the AI provider failed (timeout, network error, DNS), or
+/// the kernel could not read the AI settings. Either is worth retrying.
 pub const ERR_AI_REQUEST_FAILED: i32 = -21;
 
 /// Rate limit exceeded — either the provider returned HTTP 429 or the

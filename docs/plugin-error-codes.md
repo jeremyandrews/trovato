@@ -34,7 +34,7 @@ An array `where` on `update` or `delete` that is empty, names an unknown op, or 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
 | -20 | `ERR_AI_NO_PROVIDER` | No provider configured for this operation type | Admin must configure a provider in AI settings |
-| -21 | `ERR_AI_REQUEST_FAILED` | HTTP request to AI provider failed | Check provider availability; retry later |
+| -21 | `ERR_AI_REQUEST_FAILED` | HTTP request to AI provider failed, or the AI settings could not be read | Check provider availability; retry later |
 | -22 | `ERR_AI_RATE_LIMITED` | Rate limit exceeded (provider or local) | Wait and retry; check rate limit configuration |
 | -23 | `ERR_AI_INVALID_REQUEST` | Malformed `AiRequest` JSON | Check AiRequest structure and message roles |
 | -24 | `ERR_AI_AUTH_FAILED` | Provider returned 401/403 | Check API key configuration |

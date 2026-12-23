@@ -10,8 +10,8 @@
 //! `{"ok": <content>}` if a provider actually answered. The integration test
 //! dispatches this plugin under a **background** `RequestState` and asserts the
 //! code: with the `ai_background` capability the call clears authorization and
-//! reaches provider resolution (no provider configured in the test ⇒
-//! `ERR_AI_NO_PROVIDER`); under a web/anonymous `RequestState` the same call is
+//! reaches the provider lookup (settings the test makes unreadable ⇒
+//! `ERR_AI_REQUEST_FAILED`); under a web/anonymous `RequestState` the same call is
 //! denied at the permission gate (`ERR_AI_PERMISSION_DENIED`), proving the
 //! web-denial is intact even for a capability-holding plugin.
 

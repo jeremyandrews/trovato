@@ -44,7 +44,11 @@
 //! - Only `publish` publishes, and only from pending: a comment a moderator has
 //!   already decided on is not re-decided here.
 //! - `spam` applies to a pending *or* published comment, because retroactively
-//!   removing spam is the point of classifying asynchronously.
+//!   removing spam is the point of classifying asynchronously, but only while
+//!   the comment is still in the status it was created in: a pending comment a
+//!   moderator has approved stays approved.
+//! - A verdict applies only to the text it was reached about: a comment edited
+//!   after it was queued keeps its status until a human looks at it.
 //!
 //! Every decision is logged, so a false positive can be found later rather than
 //! inferred.
@@ -254,7 +258,8 @@ fn tap_queue_worker(job: Value) -> Value {
         panic!("trovato_spam: unreadable verdict");
     };
 
-    let applied = apply(comment_id, verdict);
+    let status_at_insert = job.get("status_at_insert").and_then(Value::as_i64);
+    let applied = apply(comment_id, verdict, body, status_at_insert);
 
     trovato_sdk::host::log(
         "info",
@@ -323,23 +328,24 @@ fn classification_prompt(job: &Value, body: &str) -> String {
 
 /// Apply a verdict, returning whether a row changed.
 ///
-/// Each write carries the status it expects in the `where` clause, which makes it
-/// a compare-and-set: if a moderator got there first, the update matches nothing
-/// and the human decision stands.
-fn apply(comment_id: &str, verdict: Verdict) -> bool {
-    let (new_status, expected) = match verdict {
-        // Publishing is only ever a promotion out of the queue.
-        Verdict::Publish => (STATUS_PUBLISHED, vec![STATUS_PENDING]),
+/// Each write is a compare-and-set on what the verdict was reached about, so a
+/// human decision or a later edit always stands:
+///
+/// - the `where` clause carries the status the write expects, so if a moderator
+///   got there first the update matches nothing;
+/// - it carries the body that was classified, so a comment edited after it was
+///   queued is not published (or marked spam) on a verdict about other text.
+fn apply(comment_id: &str, verdict: Verdict, body: &str, status_at_insert: Option<i64>) -> bool {
+    let new_status = match verdict {
+        Verdict::Publish => STATUS_PUBLISHED,
         // A hold is what the comment is already doing.
         Verdict::Hold => return false,
-        // Spam applies to a pending comment and to one already visible: taking
-        // spam down after the fact is the point of classifying asynchronously.
-        Verdict::Spam => (STATUS_SPAM, vec![STATUS_PENDING, STATUS_PUBLISHED]),
+        Verdict::Spam => STATUS_SPAM,
     };
 
-    for from in expected {
+    for from in expected_statuses(verdict, status_at_insert) {
         let data = json!({ "status": new_status });
-        let where_clause = json!({ "id": comment_id, "status": from });
+        let where_clause = json!({ "id": comment_id, "status": from, "body": body });
 
         match db_host::update(COMMENT_TABLE, &data, &where_clause) {
             Ok(0) => continue,
@@ -356,6 +362,25 @@ fn apply(comment_id: &str, verdict: Verdict) -> bool {
     }
 
     false
+}
+
+/// The statuses a verdict may move a comment out of.
+///
+/// Publishing is only ever a promotion out of the queue. Spam applies to the
+/// status the comment was created in, pending or published (taking spam down
+/// after the fact is the point of classifying asynchronously), and to nothing
+/// else: a pending comment a moderator has since approved stays approved.
+fn expected_statuses(verdict: Verdict, status_at_insert: Option<i64>) -> Vec<i64> {
+    match verdict {
+        Verdict::Publish => vec![STATUS_PENDING],
+        Verdict::Hold => Vec::new(),
+        Verdict::Spam => match status_at_insert {
+            Some(STATUS_PUBLISHED) => vec![STATUS_PUBLISHED],
+            // A job with no recorded status is treated as the narrower case.
+            Some(STATUS_PENDING) | None => vec![STATUS_PENDING],
+            Some(_) => Vec::new(),
+        },
+    }
 }
 
 /// Truncate on a character boundary, so a multi-byte character cannot split.
@@ -420,8 +445,33 @@ mod tests {
     #[test]
     fn a_hold_verdict_writes_nothing() {
         assert!(
-            !apply("00000000-0000-0000-0000-000000000000", Verdict::Hold),
+            !apply(
+                "00000000-0000-0000-0000-000000000000",
+                Verdict::Hold,
+                "text",
+                Some(STATUS_PENDING)
+            ),
             "a hold must not touch the row"
+        );
+    }
+
+    /// A spam verdict never reverses a moderator: it moves a comment only out of
+    /// the status it was created in.
+    #[test]
+    fn a_spam_verdict_applies_only_from_the_status_at_insert() {
+        assert_eq!(
+            expected_statuses(Verdict::Spam, Some(STATUS_PENDING)),
+            vec![STATUS_PENDING]
+        );
+        assert_eq!(
+            expected_statuses(Verdict::Spam, Some(STATUS_PUBLISHED)),
+            vec![STATUS_PUBLISHED]
+        );
+        assert_eq!(expected_statuses(Verdict::Spam, None), vec![STATUS_PENDING]);
+        assert!(expected_statuses(Verdict::Spam, Some(STATUS_SPAM)).is_empty());
+        assert_eq!(
+            expected_statuses(Verdict::Publish, Some(STATUS_PUBLISHED)),
+            vec![STATUS_PENDING]
         );
     }
 

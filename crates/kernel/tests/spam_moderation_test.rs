@@ -6,12 +6,16 @@
 //! `tap_queue_worker` → the `ai-request` host function. The plugin path has no
 //! stubs; the provider is a loopback stub where a test needs one.
 //!
-//! What matters most is the **failure posture**. With no AI provider
-//! configured, classification cannot happen: the plugin leaves the comment
-//! where it was and finishes the job, so a site that turned the plugin on
-//! without a provider does not fill its dead letter queue. With a provider that
-//! fails (a loopback stub), the plugin still leaves the comment where it was,
-//! and the job survives to be retried.
+//! What matters most is the **failure posture**. With a provider that fails (a
+//! loopback stub), the plugin leaves the comment where it was, and the job
+//! survives to be retried. A verdict that does arrive moves only the comment it
+//! was reached about: not one edited since, and not one a moderator has
+//! already decided on. With no AI provider at all the job finishes and the
+//! comment is untouched; `fresh_install_defaults_test` proves that through a
+//! comment posted on a fresh install.
+//!
+//! Every test runs inside [`serial`], which puts the AI settings back and
+//! removes the items and comments the test seeded, whether it passed or not.
 //!
 //! Build the plugin first:
 //! `cargo build -p trovato_spam --target wasm32-wasip1 --release \
@@ -27,7 +31,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use sqlx::{PgPool, Row};
 
 use trovato_kernel::cron::CronService;
-use trovato_kernel::models::{CommentStatus, SiteConfig};
+use trovato_kernel::models::SiteConfig;
 use trovato_kernel::plugin::{DbPolicy, PluginConfig, PluginInfo, PluginRuntime};
 use trovato_kernel::services::ai_provider::{AiProviderService, allow_loopback_provider_for_tests};
 use trovato_kernel::tap::{RequestServices, RequestState, TapDispatcher, TapRegistry, UserContext};
@@ -41,6 +45,7 @@ const QUEUE: &str = "comment_moderation";
 /// Stored comment statuses, as the kernel's `CommentStatus` defines them.
 const STATUS_PUBLISHED: i16 = 1;
 const STATUS_PENDING: i16 = 2;
+const STATUS_SPAM: i16 = 3;
 
 /// The drain claims by `plugin_name`, so these tests would steal each other's
 /// rows. Serialized at the OS-thread level, as the queue-v2 suite is.
@@ -59,13 +64,24 @@ static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("build test runtime")
 });
 
-fn serial<F: std::future::Future<Output = ()>>(body: F) {
+fn serial<F: std::future::Future<Output = ()> + Send + 'static>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
     // No `TestApp` here installs it, and a reqwest client needs it: alone (the
     // target's own binary, not CI's bundle), every test panicked "No provider
     // set".
     trovato_kernel::tls::install_crypto_provider();
-    RT.block_on(TURN.hold_while(AI_SETTINGS.hold_while(body)));
+    RT.block_on(TURN.hold_while(AI_SETTINGS.hold_while(async move {
+        let pool = pool().await;
+        let saved = snapshot_ai_settings(&pool).await;
+        // On a task of its own, so a failed assertion still reaches the
+        // cleanup below before it is raised again.
+        let outcome = tokio::spawn(body).await;
+        restore_ai_settings(&pool, saved).await;
+        remove_seeded(&pool).await;
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    })));
 }
 
 /// The site wide AI providers, which every test here reads (no provider, or the
@@ -73,12 +89,75 @@ fn serial<F: std::future::Future<Output = ()>>(body: F) {
 /// test, the lock every file that changes the AI settings shares.
 static AI_SETTINGS: common::SiteLock = common::SiteLock::new("ai_settings");
 
+/// The default tenant's AI settings rows a test may overwrite, so they are put
+/// back exactly as they were. Another tenant's rows are never touched.
+const AI_KEYS: [&str; 2] = ["ai_providers", "ai_defaults"];
+
+async fn snapshot_ai_settings(pool: &PgPool) -> Vec<(&'static str, Option<serde_json::Value>)> {
+    let mut saved = Vec::new();
+    for key in AI_KEYS {
+        saved.push((
+            key,
+            SiteConfig::get(pool, key).await.expect("read AI settings"),
+        ));
+    }
+    saved
+}
+
+async fn restore_ai_settings(pool: &PgPool, saved: Vec<(&'static str, Option<serde_json::Value>)>) {
+    for (key, value) in saved {
+        match value {
+            Some(value) => SiteConfig::set(pool, key, value)
+                .await
+                .expect("restore AI settings"),
+            None => {
+                sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
+                    .bind(key)
+                    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+                    .execute(pool)
+                    .await
+                    .expect("remove the AI settings a test wrote");
+            }
+        }
+    }
+}
+
+/// Every `(comment, item)` pair [`seed_comment`] created, removed by [`serial`]
+/// when the test ends, passed or failed.
+static SEEDED: Mutex<Vec<(uuid::Uuid, uuid::Uuid)>> = Mutex::new(Vec::new());
+
+async fn remove_seeded(pool: &PgPool) {
+    let seeded = std::mem::take(&mut *SEEDED.lock().unwrap_or_else(|p| p.into_inner()));
+    let (comments, items): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = seeded.into_iter().unzip();
+    sqlx::query("DELETE FROM comment WHERE id = ANY($1)")
+        .bind(&comments)
+        .execute(pool)
+        .await
+        .expect("remove seeded comments");
+    sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+        .bind(&items)
+        .execute(pool)
+        .await
+        .expect("remove seeded items");
+    sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+        .bind(&items)
+        .execute(pool)
+        .await
+        .expect("remove the seeded items' search queue rows");
+    clean_queue(pool).await;
+}
+
 /// A loopback OpenAI compatible provider. It records every request body it
 /// receives, and answers each chat completion with `answer` as the model's
-/// words, or with a 500 when `answer` is `None`.
+/// words, or with a 500 when `answer` is `None`. Abort the returned task to
+/// close its listener.
 async fn stub_provider(
     answer: Option<&'static str>,
-) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+) -> (
+    String,
+    Arc<Mutex<Vec<serde_json::Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = Arc::clone(&seen);
     let handler = move |axum::Json(body): axum::Json<serde_json::Value>| {
@@ -105,12 +184,12 @@ async fn stub_provider(
     let app = axum::Router::new().route("/chat/completions", axum::routing::post(handler));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     let base_url = format!("http://{addr}");
     allow_loopback_provider_for_tests(&base_url);
-    (base_url, seen)
+    (base_url, seen, server)
 }
 
 /// Point every operation the plugin might ask for at `base_url`, the way the
@@ -144,35 +223,25 @@ async fn point_provider_at(pool: &PgPool, base_url: &str) {
     .expect("write ai_defaults");
 }
 
-/// Remove the provider a test wrote.
-async fn clear_providers(pool: &PgPool) {
-    for key in ["ai_providers", "ai_defaults"] {
-        sqlx::query("DELETE FROM site_config WHERE key = $1")
-            .bind(key)
-            .execute(pool)
-            .await
-            .expect("clear the AI provider settings");
-    }
-}
-
-/// Run `body` with a stub provider configured, and remove the provider
-/// afterwards even when `body` panics.
+/// Run `body` with a stub provider configured, and stop the stub afterwards
+/// even when `body` panics. [`serial`] puts the AI settings back.
 async fn with_stub_provider<F, Fut>(pool: &PgPool, answer: Option<&'static str>, body: F)
 where
     F: FnOnce(Arc<Mutex<Vec<serde_json::Value>>>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let (base_url, seen) = stub_provider(answer).await;
+    let (base_url, seen, server) = stub_provider(answer).await;
     point_provider_at(pool, &base_url).await;
     let outcome = tokio::spawn(body(seen)).await;
-    clear_providers(pool).await;
+    server.abort();
     if let Err(error) = outcome {
         std::panic::resume_unwind(error.into_panic());
     }
 }
 
-/// Queue a classification job for `comment_id` the way the plugin does.
-async fn queue_job(pool: &PgPool, comment_id: uuid::Uuid) {
+/// Queue a classification job for `comment_id` the way the plugin does, for a
+/// comment created in `status_at_insert` with [`SEEDED_BODY`].
+async fn queue_job(pool: &PgPool, comment_id: uuid::Uuid, status_at_insert: i16) {
     sqlx::query(
         "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) \
          VALUES ($1, $2, $3, $4)",
@@ -181,9 +250,10 @@ async fn queue_job(pool: &PgPool, comment_id: uuid::Uuid) {
     .bind(QUEUE)
     .bind(serde_json::json!({
         "comment_id": comment_id,
-        "body": "Buy cheap watches at example.com",
+        "body": SEEDED_BODY,
         "author_id": uuid::Uuid::nil(),
         "item_id": uuid::Uuid::now_v7(),
+        "status_at_insert": status_at_insert,
     }))
     .bind(chrono::Utc::now().timestamp())
     .execute(pool)
@@ -265,7 +335,11 @@ async fn clean_queue(pool: &PgPool) {
         .unwrap();
 }
 
-/// Seed an item type, an item and a comment, and return the comment id.
+/// The body every seeded comment, and the job queued for it, carries.
+const SEEDED_BODY: &str = "Buy cheap watches at example.com";
+
+/// Seed an item type, an item and a comment, and return the comment id. The
+/// item and comment are removed when the test ends (see [`remove_seeded`]).
 ///
 /// Written with plain SQL rather than the services, because this binary builds its
 /// own runtime and pool rather than using the shared `TestApp`.
@@ -313,15 +387,20 @@ async fn seed_comment(pool: &PgPool, status: i16) -> uuid::Uuid {
     .expect("seed item");
 
     let comment_id = uuid::Uuid::now_v7();
+    SEEDED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((comment_id, item_id));
     sqlx::query(
         "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, status, created, changed) \
-         VALUES ($1, $2, NULL, $3, 'Buy cheap watches at example.com', 'filtered_html', $4, $5, $5)",
+         VALUES ($1, $2, NULL, $3, $6, 'filtered_html', $4, $5, $5)",
     )
     .bind(comment_id)
     .bind(item_id)
     .bind(author)
     .bind(status)
     .bind(now)
+    .bind(SEEDED_BODY)
     .execute(pool)
     .await
     .expect("seed comment");
@@ -415,7 +494,7 @@ fn a_pending_comment_stays_pending_when_the_provider_fails() {
         clean_queue(&pool).await;
 
         let comment_id = seed_comment(&pool, STATUS_PENDING).await;
-        queue_job(&pool, comment_id).await;
+        queue_job(&pool, comment_id, STATUS_PENDING).await;
 
         let drained = pool.clone();
         with_stub_provider(&pool, None, move |seen| async move {
@@ -464,7 +543,7 @@ fn the_classification_request_carries_no_temperature() {
         clean_queue(&pool).await;
 
         let comment_id = seed_comment(&pool, STATUS_PENDING).await;
-        queue_job(&pool, comment_id).await;
+        queue_job(&pool, comment_id, STATUS_PENDING).await;
 
         let drained = pool.clone();
         with_stub_provider(&pool, Some("hold"), move |seen| async move {
@@ -499,59 +578,112 @@ fn the_classification_request_carries_no_temperature() {
     });
 }
 
-/// With no AI provider configured, a new comment keeps the status the site
-/// gives new comments, and its classification job finishes on its first
-/// attempt: no retry, no dead letter. A site that turns the plugin on before it
-/// configures a provider gets no queue full of failures.
+/// Change a seeded comment the way a person would, between the job being
+/// queued and the verdict arriving.
+async fn set_comment(pool: &PgPool, id: uuid::Uuid, column_value: (&str, serde_json::Value)) {
+    match column_value {
+        ("body", serde_json::Value::String(body)) => {
+            sqlx::query("UPDATE comment SET body = $2 WHERE id = $1")
+                .bind(id)
+                .bind(body)
+                .execute(pool)
+                .await
+                .expect("edit the comment");
+        }
+        ("status", value) => {
+            sqlx::query("UPDATE comment SET status = $2 WHERE id = $1")
+                .bind(id)
+                .bind(value.as_i64().expect("a status number") as i16)
+                .execute(pool)
+                .await
+                .expect("moderate the comment");
+        }
+        other => panic!("not a change this file makes: {other:?}"),
+    }
+}
+
+/// A verdict is about the text that was classified. A pending comment its
+/// author edits after it was queued is not published on the verdict for its
+/// earlier text; one left as it was is.
 #[test]
-fn with_no_provider_the_job_finishes_and_the_comment_is_untouched() {
+fn a_publish_verdict_does_not_publish_a_comment_edited_since_it_was_queued() {
     serial(async {
         let pool = pool().await;
         clean_queue(&pool).await;
-        clear_providers(&pool).await;
 
-        let status = CommentStatus::default_for_new_comments(&pool)
-            .await
-            .as_i16();
-        let comment_id = seed_comment(&pool, status).await;
-        let disp = dispatcher();
+        let untouched = seed_comment(&pool, STATUS_PENDING).await;
+        queue_job(&pool, untouched, STATUS_PENDING).await;
+        let edited = seed_comment(&pool, STATUS_PENDING).await;
+        queue_job(&pool, edited, STATUS_PENDING).await;
+        set_comment(
+            &pool,
+            edited,
+            ("body", serde_json::json!("Now with a link to a casino")),
+        )
+        .await;
 
-        // The job the plugin queues for a new comment, through its own tap.
-        let comment = serde_json::json!({
-            "id": comment_id,
-            "item_id": uuid::Uuid::now_v7(),
-            "author_id": uuid::Uuid::nil(),
-            "body": "Buy cheap watches at example.com",
-            "status": status,
-        });
-        let state = background_state(&pool, disp.runtime().clone());
-        disp.dispatch_to_plugin("tap_comment_insert", &comment.to_string(), PLUGIN, state)
-            .await
-            .expect("the plugin implements tap_comment_insert");
-        assert_eq!(queued_jobs(&pool).await.len(), 1, "the comment was queued");
-
-        let cron = cron_with(pool.clone(), disp.clone());
-        let stats = cron.drain_plugin_queues().await.expect("drain");
-
-        assert_eq!(
-            (stats.succeeded, stats.retried, stats.dead_lettered),
-            (1, 0, 0),
-            "with no provider the job finishes on its first attempt: {stats:?}"
-        );
-        let left: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM plugin_queue WHERE plugin_name = $1")
-                .bind(PLUGIN)
-                .fetch_one(&pool)
+        let drained = pool.clone();
+        with_stub_provider(&pool, Some("publish"), move |_| async move {
+            let pool = drained;
+            let stats = cron_with(pool.clone(), dispatcher())
+                .drain_plugin_queues()
                 .await
-                .unwrap();
-        assert_eq!(left, 0, "no job is left to retry and none is dead lettered");
-        assert_eq!(
-            comment_status(&pool, comment_id).await,
-            status,
-            "the comment keeps the status it was created in"
-        );
+                .expect("drain");
+            assert_eq!(stats.succeeded, 2, "both verdicts arrive: {stats:?}");
+            assert_eq!(
+                comment_status(&pool, untouched).await,
+                STATUS_PUBLISHED,
+                "the comment the verdict was about is published"
+            );
+            assert_eq!(
+                comment_status(&pool, edited).await,
+                STATUS_PENDING,
+                "an edited comment waits for a human, not for a verdict on other text"
+            );
+        })
+        .await;
+    });
+}
 
+/// A spam verdict that arrives after a moderator approved the pending comment
+/// does not take the approval back; one for a comment still pending applies.
+#[test]
+fn a_late_spam_verdict_does_not_reverse_a_moderator_approval() {
+    serial(async {
+        let pool = pool().await;
         clean_queue(&pool).await;
+
+        let waiting = seed_comment(&pool, STATUS_PENDING).await;
+        queue_job(&pool, waiting, STATUS_PENDING).await;
+        let approved = seed_comment(&pool, STATUS_PENDING).await;
+        queue_job(&pool, approved, STATUS_PENDING).await;
+        set_comment(
+            &pool,
+            approved,
+            ("status", serde_json::json!(STATUS_PUBLISHED)),
+        )
+        .await;
+
+        let drained = pool.clone();
+        with_stub_provider(&pool, Some("spam"), move |_| async move {
+            let pool = drained;
+            let stats = cron_with(pool.clone(), dispatcher())
+                .drain_plugin_queues()
+                .await
+                .expect("drain");
+            assert_eq!(stats.succeeded, 2, "both verdicts arrive: {stats:?}");
+            assert_eq!(
+                comment_status(&pool, waiting).await,
+                STATUS_SPAM,
+                "a pending comment is marked spam"
+            );
+            assert_eq!(
+                comment_status(&pool, approved).await,
+                STATUS_PUBLISHED,
+                "a moderator's approval stands"
+            );
+        })
+        .await;
     });
 }
 
