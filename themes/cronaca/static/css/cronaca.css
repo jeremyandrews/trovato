@@ -638,9 +638,12 @@ figcaption {
     font-size: 0.875rem;
 }
 
+/* No ligatures: the face would join `+++` and draw `->` and `/=` as one
+   sign each, which a patch does not say. */
 code, kbd, samp, pre, blockquote {
     font-family: var(--font-code);
     font-size: 0.875em;
+    font-variant-ligatures: none;
 }
 
 :is(pre, blockquote) :is(code, blockquote) {

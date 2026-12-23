@@ -24,16 +24,18 @@ if (theme === 'cronaca') {
           for (let at = comment; at; at = at.parentElement) {
             rules += at.matches('.comments__replies') && parseFloat(getComputedStyle(at).borderInlineStartWidth) > 0;
           }
-          const ch = document.createElement('span');
-          ch.textContent = '0'.repeat(10);
+          // The line's length in letters, by a sentence that has them all.
+          const sample = document.createElement('span');
+          sample.textContent = 'the quick brown fox jumps over a lazy dog';
+          sample.style.whiteSpace = 'nowrap';
           const body = comment.querySelector('.comment__body');
-          body.append(ch);
-          const columns = body.getBoundingClientRect().width / (ch.getBoundingClientRect().width / 10);
-          ch.remove();
+          body.append(sample);
+          const letters = (body.clientWidth / sample.getBoundingClientRect().width) * sample.textContent.length;
+          sample.remove();
           return {
             depth: Number(comment.className.match(/comment--depth-(\d+)/)[1]),
             rules,
-            columns,
+            letters,
             answers: comment.querySelector('.comment__heading .comment__re')?.textContent ?? '',
             repeated: comment.querySelector('.comment__in-reply-to')?.checkVisibility() ?? false,
           };
@@ -42,7 +44,7 @@ if (theme === 'cronaca') {
       expect(Math.max(...comments.map((c) => c.depth))).toBe(8);
       for (const c of comments) {
         expect(c.rules, `rules at depth ${c.depth}`).toBe(Math.min(c.depth, cap));
-        expect(c.columns, `line length at depth ${c.depth}`).toBeGreaterThan(30);
+        expect(c.letters, `line length at depth ${c.depth}`).toBeGreaterThan(35);
         expect(c.answers, `depth ${c.depth}`).toMatch(c.depth ? /^re: \S/ : /^$/);
         expect(c.repeated, `depth ${c.depth} says it once`).toBe(false);
       }
