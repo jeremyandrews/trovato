@@ -4909,8 +4909,10 @@ rather than opening it.
   one template. It has Manuale's options, sheet, landing and docs layout. A
   child is given none of its base's tiles, so it repeats the `[[tiles]]`. To
   make a project's site one: copy that directory into a directory of
-  `THEMES_DIR`, rename it, change the palette and the wordmark, add its name
-  to the site's `themes_extra` and choose it there.
+  `THEMES_DIR`, rename it, change the palette and the wordmark, offer it to
+  the site with `trovato theme offer` and choose it there. `themes/trovato_rs`
+  is trovato.rs's: a shipped child, since a hosted network runs the image as it
+  is, and offered to that site alone by its `setup.sh`.
 - **The job** finds Manuale by itself. The project site gains a "News" link
   to its front page, so its menu marks where the reader is, and, for a theme
   with the `project` signature, a slogan: Bolina, Cronaca and Rivista set a

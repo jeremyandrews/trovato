@@ -968,6 +968,7 @@ pub async fn execute_and_render(
                 &filter_form,
                 term,
                 post_list.as_ref().map(|p| p.html.as_str()),
+                &language,
             )
             .unwrap_or_else(|| {
                 render_gather_content_html(
@@ -1357,9 +1358,13 @@ fn render_gather_with_theme(
     filter_form: &str,
     term: Option<&serde_json::Value>,
     post_list: Option<&str>,
+    language: &str,
 ) -> Option<String> {
     // Build context
     let mut context = tera::Context::new();
+    // As the page and item templates have it, for a theme that prints words
+    // of its own.
+    context.insert("active_language", language);
     context.insert("query", query);
     context.insert("rows", &result.items);
     // The rows drawn through their lens, when they are items

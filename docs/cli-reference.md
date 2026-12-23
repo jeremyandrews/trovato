@@ -518,7 +518,27 @@ at the first one refused and names it; the sites before it stay set. Under each
 site it prints the stylesheet and the `<body>` classes its pages now have, to
 check a page against. It ends with the clear of `themes` that `trovato cache clear` does, so
 running servers serve the new sheet without a restart. The theme
-accessibility job (`tests/theme-a11y/`) switches palettes with it.
+accessibility job (`tests/theme-a11y/`) switches palettes with it. A site
+already on the theme, with no settings file given, is left as it is: no new
+revision of its look is recorded.
+
+## `trovato theme offer`
+
+```
+trovato theme offer <theme> <site>
+```
+
+Offers `<theme>` to the site with the machine name `<site>` (`trovato site
+list`), as a network administrator. A theme marked `extra_only` is offered to
+no site until this names one, and then to that site alone
+([themes](design/themes.md), "Theme choice"). It adds the theme to the site's
+own `themes_extra` beside those already there and changes nothing else: the
+site keeps the theme it uses until its owner, or `trovato theme set`, chooses
+the new one. A theme that is not installed and a site that does not exist are
+refused, with nothing stored and exit 1. Offering a theme the site was already
+offered this way changes nothing and says so. When it changed something it ends
+with the clear of `themes` that `trovato cache clear` does, so the site's appearance screen lists
+the theme without a restart.
 
 ## `trovato mail`
 

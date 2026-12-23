@@ -76,6 +76,9 @@ pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> 
             .await?
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
+    if tiles.iter().all(|tile| placed.contains(&tile.machine_name)) {
+        return Ok(());
+    }
     let now = chrono::Utc::now().timestamp();
     for tile in tiles {
         if placed.contains(&tile.machine_name) {

@@ -2337,6 +2337,143 @@ async fn theme_set_takes_several_hosts_and_stops_at_a_refused_one() {
     assert_eq!(theme_of(sites[2]).await.unwrap(), None);
 }
 
+/// `trovato theme offer` offers a theme kept for one site to that site alone,
+/// beside what it was offered before; a rerun, of it or of `theme set`, writes
+/// nothing; an unknown theme or site is refused with nothing stored.
+#[tokio::test]
+async fn theme_offer_offers_a_theme_to_one_site_and_a_rerun_changes_nothing() {
+    let db = migrated("cli_theme_offer").await;
+    let mut sites = Vec::new();
+    for name in ["ours", "other"] {
+        let site = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(name)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tenant_domain (hostname, tenant_id) VALUES ($1, $2)")
+            .bind(format!("{name}.cli-offer.test"))
+            .bind(site)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sites.push(site);
+    }
+    // Only the themes used here: each command parses every theme it is given.
+    let themes = tempfile::tempdir().unwrap();
+    for theme in [
+        "themes/foglio",
+        "themes/manuale",
+        "crates/kernel/tests/fixtures/bg46c_themes/manuale_child",
+    ] {
+        let theme = repo_root().join(theme);
+        std::os::unix::fs::symlink(&theme, themes.path().join(theme.file_name().unwrap())).unwrap();
+    }
+    let dirs = themes.path().to_str().unwrap();
+    let theme = async |args: &[&str]| {
+        let mut all = vec!["theme"];
+        all.extend(args);
+        run_with_env(&db.url(), &all, "", &[("THEMES_DIR", dirs)]).await
+    };
+    // Every row of a site's settings, its tiles and its looks, with when each
+    // was written.
+    let rows = async |site: Uuid| -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT key || value::text || updated::text FROM site_config WHERE tenant_id = $1 \
+             UNION ALL SELECT machine_name || changed::text FROM tile WHERE tenant_id = $1 \
+             UNION ALL SELECT note || revision::text FROM site_theme_revision WHERE tenant_id = $1 \
+             ORDER BY 1",
+        )
+        .bind(site)
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    };
+    let extra = async |site: Uuid| -> Option<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT value FROM site_config WHERE tenant_id = $1 AND key = 'themes_extra'",
+        )
+        .bind(site)
+        .fetch_optional(db.pool())
+        .await
+        .unwrap()
+    };
+    let other_before = rows(sites[1]).await;
+
+    // Commands that do not wait on each other run together: each start of the
+    // binary takes seconds.
+    let refused = tokio::join!(
+        // Not offered yet, so not to be chosen.
+        theme(&["set", "ours.cli-offer.test", "manuale_child"]),
+        theme(&["offer", "nosuch", "ours"]),
+        theme(&["offer", "foglio", "nowhere"]),
+    );
+    for (ran, said) in [
+        (refused.0, "not offered to this site"),
+        (refused.1, "nosuch is not installed"),
+        (refused.2, "no site named nowhere"),
+    ] {
+        assert_eq!(ran.code, Some(1), "{}", ran.all());
+        assert!(ran.stderr.contains(said), "{}", ran.all());
+    }
+    assert_eq!(extra(sites[0]).await, None);
+
+    // Two offers at once: neither drops the other's theme.
+    let (foglio, child) = tokio::join!(
+        theme(&["offer", "foglio", "ours"]),
+        theme(&["offer", "manuale_child", "ours"]),
+    );
+    for (ran, said) in [
+        (foglio, "foglio is now offered to ours.\n"),
+        (child, "manuale_child is now offered to ours.\n"),
+    ] {
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+        assert!(ran.stdout.contains(said), "{}", ran.all());
+    }
+    let offered = extra(sites[0]).await.unwrap();
+    let mut names: Vec<&str> = offered
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["foglio", "manuale_child"]);
+    let ran = theme(&["set", "ours.cli-offer.test", "manuale_child"]).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+
+    let before = rows(sites[0]).await;
+    assert!(
+        before.iter().any(|row| row.starts_with("docs_tree")),
+        "{before:?}"
+    );
+    let (offer, set, other) = tokio::join!(
+        theme(&["offer", "manuale_child", "ours"]),
+        theme(&["set", "ours.cli-offer.test", "manuale_child"]),
+        theme(&["set", "other.cli-offer.test", "manuale_child"]),
+    );
+    assert_eq!(offer.code, Some(0), "{}", offer.all());
+    assert!(
+        offer
+            .stdout
+            .contains("manuale_child is already offered to ours; nothing changed.\n"),
+        "{}",
+        offer.all()
+    );
+    assert_eq!(set.code, Some(0), "{}", set.all());
+    assert_eq!(rows(sites[0]).await, before);
+
+    // The other site is given nothing, and may not choose it.
+    assert_eq!(other.code, Some(1), "{}", other.all());
+    assert!(
+        other.stderr.contains("not offered to this site"),
+        "{}",
+        other.all()
+    );
+    assert_eq!(rows(sites[1]).await, other_before);
+}
+
 // =============================================================================
 // trovato mail (B341)
 // =============================================================================

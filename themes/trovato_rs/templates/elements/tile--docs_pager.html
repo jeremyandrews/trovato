@@ -1,0 +1,13 @@
+{#- The stock pager, with its words in the page's language. A section of the
+    menu is no page to read next: `setup.sh` gives it only a fragment for an
+    address, which the kernel's pager steps over. Page titles are in English. -#}
+{% set it = active_language | default(value="en") == "it" %}
+<nav class="docs-pager" aria-label="{% if it %}Pagina precedente e successiva{% else %}{{ t(s='Previous and next page') }}{% endif %}">
+{%- if prev %}
+<a class="docs-pager__link docs-pager__link--prev" href="{{ prev.href }}" rel="prev"><span class="docs-pager__label">{% if it %}Precedente{% else %}{{ t(s='Previous') }}{% endif %}</span> <span class="docs-pager__title"{% if it %} lang="en"{% endif %}>{{ prev.title }}</span></a>
+{%- endif %}
+<a class="docs-pager__link docs-pager__link--up" href="{% if it %}/it{% endif %}/learn"><span class="docs-pager__label">{% if it %}Su{% else %}Up{% endif %}</span> <span class="docs-pager__title">{% if it %}Tutta la documentazione{% else %}All documentation{% endif %}</span></a>
+{%- if next %}
+<a class="docs-pager__link docs-pager__link--next" href="{{ next.href }}" rel="next"><span class="docs-pager__label">{% if it %}Successiva{% else %}{{ t(s='Next') }}{% endif %}</span> <span class="docs-pager__title"{% if it %} lang="en"{% endif %}>{{ next.title }}</span></a>
+{%- endif %}
+</nav>

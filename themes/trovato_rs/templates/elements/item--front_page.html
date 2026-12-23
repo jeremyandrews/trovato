@@ -1,0 +1,53 @@
+{#- trovato.rs's front page item: the wordmark heading, the opening text, the
+    two buttons and the drawing, then the cards and the gallery. The fields are
+    read here and `children`, every field as a labelled value, is not printed.
+    `setup.sh` gives both fields a text format; the drawing takes the theme's
+    colours and stays out of the accessibility tree. -#}
+{% import "macros/site.html" as site_words %}
+{% set it = active_language | default(value="en") == "it" %}
+<div class="front-hero">
+    <div class="front-hero__copy">
+        <h1 class="front__title"><span class="visually-hidden">{{ item.title }}</span><svg class="front__wordmark" viewBox="0 40 706 180" width="256" height="65" aria-hidden="true" focusable="false">{{ site_words::word() }}</svg></h1>
+        {% if item.fields.body.value is defined %}{{ item.fields.body.value | text_format(format=item.fields.body.format) }}{% endif %}
+        <nav class="front-hero__actions" aria-label="{% if it %}Come iniziare{% else %}Get started{% endif %}">
+            {% if it %}
+            <a class="tr-button" href="/it/get-started">Come iniziare</a>
+            <a class="tr-button tr-button--secondary" href="/it/why">Perché Trovato</a>
+            {% else %}
+            <a class="tr-button" href="/get-started">Get started</a>
+            <a class="tr-button tr-button--secondary" href="/why">Why Trovato</a>
+            {% endif %}
+        </nav>
+    </div>
+    <div class="front-hero__art">
+        <svg viewBox="0 0 780 400" aria-hidden="true" focusable="false">
+            <path d="M 46 76 C 140 20, 210 140, 300 92 S 470 20, 560 84 S 700 190, 620 240 S 480 320, 482 272" class="hero-search" pathLength="1" stroke="var(--art-faint)" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="70" cy="84" r="15" fill="none" stroke="var(--art-soft)" stroke-width="8"/>
+            <rect x="182" y="28" width="48" height="48" rx="8" fill="none" stroke="var(--art-soft)" stroke-width="8" stroke-linejoin="round"/>
+            <circle cx="330" cy="96" r="11" fill="none" stroke="var(--art-soft)" stroke-width="8"/>
+            <rect x="452" y="24" width="40" height="40" rx="8" fill="none" stroke="var(--art-soft)" stroke-width="8" stroke-linejoin="round"/>
+            <circle cx="600" cy="90" r="16" fill="none" stroke="var(--art-soft)" stroke-width="8"/>
+            <rect x="694" y="38" width="44" height="44" rx="8" fill="none" stroke="var(--art-soft)" stroke-width="8" stroke-linejoin="round"/>
+            <rect x="90" y="188" width="40" height="40" rx="8" fill="none" stroke="var(--art-soft)" stroke-width="8" stroke-linejoin="round"/>
+            <circle cx="250" cy="170" r="13" fill="none" stroke="var(--art-soft)" stroke-width="8"/>
+            <circle cx="560" cy="190" r="10" fill="none" stroke="var(--art-soft)" stroke-width="8"/>
+            <rect x="650" y="158" width="36" height="36" rx="8" fill="none" stroke="var(--art-soft)" stroke-width="8" stroke-linejoin="round"/>
+            <circle cx="78" cy="322" r="9" fill="none" stroke="var(--art-soft)" stroke-width="8"/>
+            <rect x="173" y="285" width="30" height="30" rx="8" fill="none" stroke="var(--art-soft)" stroke-width="8" stroke-linejoin="round"/>
+            <circle cx="640" cy="300" r="13" fill="none" stroke="var(--art-soft)" stroke-width="8"/>
+            <circle cx="716" cy="250" r="8" fill="none" stroke="var(--art-soft)" stroke-width="8"/>
+            <path d="M 400 128 L 400 268 Q 400 344 480 344" stroke="var(--art-stroke)" fill="none" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M 336 196 L 462 196" stroke="var(--art-stroke)" fill="none" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="482" cy="272" r="24" class="hero-dot" fill="var(--art-dot)"/>
+            
+        </svg>
+    </div>
+</div>
+{#- The text format keeps the classes and drops the `<section>` elements round
+    the cards and round the gallery, so this one grid places both. It drops
+    `loading` and the strip's name and tab stop too, which are put back here. -#}
+<div class="front-proof">
+{% if item.fields.proof.value is defined %}{% set shots = '="/static/screenshots/' %}{% set picture = '<img src' ~ shots %}{% set lazy_picture = '<img loading="lazy" src' ~ shots %}{% if it %}{% set strip = '<div class="carousel__track" tabindex="0" role="region" aria-label="Schermate di siti fatti con Trovato">' %}{% else %}{% set strip = '<div class="carousel__track" tabindex="0" role="region" aria-label="Screenshots of sites built on Trovato">' %}{% endif %}{{ item.fields.proof.value | text_format(format=item.fields.proof.format) | replace(from='<div class="carousel__track">', to=strip) | replace(from=picture, to=lazy_picture) | safe }} {# SAFE: text_format is the kernel's filtered output; the replacements are this template's own markup #}{% endif %}
+</div>
+{#- Buttons, dots and a counter for the gallery; without it the strip scrolls. -#}
+<script src="{{ theme_asset(path='js/front-carousel.js') }}" defer></script>

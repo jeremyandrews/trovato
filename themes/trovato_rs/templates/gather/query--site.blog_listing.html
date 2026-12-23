@@ -1,0 +1,13 @@
+{#- /blog: an h1, what the page is, a card for each post, and the archive. -#}
+{% set it = active_language | default(value="en") == "it" %}
+<div class="listing">
+    <h1>{{ query.label }}</h1>
+    {% if query.description %}<p class="listing__description">{% if it %}Articoli più lunghi su come funziona Trovato e sul perché è fatto così.{% else %}{{ query.description }}{% endif %}</p>{% endif %}
+    {% if rows | length == 0 %}
+    <p class="listing__empty">{% if it %}Ancora nessun articolo.{% else %}{{ query.display.empty_text | default(value="No posts yet.") }}{% endif %}</p>
+    {% else %}
+    {% set summary_of = "field_body" %}{% include "elements/teasers.html" %}
+    {% endif %}
+    <p class="listing__more"><a href="{% if it %}/it{% endif %}/blog/archive">{% if it %}Tutti gli articoli, anno per anno{% else %}Every post, by year{% endif %}</a></p>
+    {% if pager %}{% include "gather/pager.html" %}{% endif %}
+</div>

@@ -19,9 +19,12 @@ fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); sed 's/^/     /' "$WORK/log"; }
 # plugin/<name> (status), policy/<name>, on/<site>/<plugin>, imports; on_disk
 # lists plugins found but not installed, not_on_disk installed ones whose
 # module is gone; role/<site>/<role> a permission a line; old_roles (kernel
-# 0.107.0) has no `site role list` and no `site static`; held/ what an export of
+# 0.107.0) has no `site role list`, no `site static`
+# and no `theme offer`; held/ what an export of
 # the site writes; languages/ the network's own languages; static/<site>/ a
-# site's static files, and static_writes a line for each one stored.
+# site's static files, and static_writes a line for each one stored;
+# offered/<site>/<theme>, site/<name>/theme, and theme_writes a line for each
+# change of either; no_theme an install whose THEMES_DIR lacks the theme.
 cat >"$WORK/trovato" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -73,6 +76,18 @@ case "$1 $2" in
 "plugin policy")
     [ ! -f "$S/fail_policy" ] || { echo "Error: the change could not be stored" >&2; exit 1; }
     echo "$4" >"$S/policy/$3" ;;
+"theme offer")
+    [ ! -f "$S/old_roles" ] || { echo "error: unrecognized subcommand 'offer'" >&2; exit 2; }
+    [ "$3" != --help ] || exit 0
+    [ ! -f "$S/no_theme" ] || { echo "Error: The theme $3 is not installed." >&2; exit 1; }
+    [ -d "$S/site/$4" ] || { echo "Error: There is no site named $4." >&2; exit 1; }
+    mkdir -p "$S/offered/$4"
+    [ -f "$S/offered/$4/$3" ] || { touch "$S/offered/$4/$3"; echo "$3 $4" >>"$S/theme_writes"; } ;;
+"theme set")
+    # A site is known by its host, and may choose what it was offered.
+    site=$(cd "$S/site" && grep -lx "$3" */domains | cut -d/ -f1)
+    [ -f "$S/offered/$site/$4" ] || { echo "Error: The theme $4 is not offered to this site." >&2; exit 1; }
+    [ "$(cat "$S/site/$site/theme" 2>/dev/null)" = "$4" ] || { echo "$4" >"$S/site/$site/theme"; echo "$3 $4" >>"$S/theme_writes"; } ;;
 "config import")
     [ -d "$3" ] || { echo "Error: no such directory $3" >&2; exit 1; }
     echo "$3 ${5:-network} $(cd "$3" && ls | tr '\n' ' ')" >>"$S/imports"
@@ -96,6 +111,8 @@ printf 'id: en\nlabel: English\nis_default: true\nweight: 0\n' >"$SITE/config/la
 printf 'id: it\nlabel: Italiano\nis_default: false\nweight: 10\n' >"$SITE/config/language.it.yml"
 mkdir -p "$SITE/static/art/inline" "$SITE/static/css" "$SITE/static/js" "$SITE/static/fonts" "$SITE/static/docs/raw"
 echo '<svg/>' >"$SITE/static/art/icon.svg"
+mkdir -p "$SITE/config/files"
+echo photo >"$SITE/config/files/jeremy-andrews.jpg"
 echo '# Install' >"$SITE/static/docs/raw/install.md"
 for f in art/inline/hero.svg art/inline/hero.html css/site.css js/x.js fonts/OFL.txt fonts/a.woff2 page.html; do
     echo x >"$SITE/static/$f"
@@ -103,9 +120,17 @@ done
 echo '*.ignored.txt' >"$SITE/.gitignore"
 echo x >"$SITE/static/local.ignored.txt"
 for f in item_type.blog.yml item_type.page.yml \
-    item_type.news.yml item_type.docs.yml item_type.front_page.yml variable.llms_txt.yml docs/item.one.yml docs/redirect.one.yml; do
+    item_type.news.yml item_type.docs.yml item_type.front_page.yml variable.llms_txt.yml docs/redirect.one.yml; do
     echo "id: $f" >"$SITE/config/$f"
 done
+# Three documentation pages, whose files are not in reading order.
+page() { # <id> <weight> <section_key> <section> <title>
+    printf "fields:\n  html:\n    value: |\n      title: Not this\n  section: %s\n  section_key: %s\n  weight: %s\nid: '%s'\ntitle: %s\n" "$4" "$3" "$2" "$1" "$5" >"$SITE/config/docs/item.$1.yml"
+    printf "alias: /learn/%s\nid: 'x%s'\nsource: /item/%s\n" "$1" "$1" "$1" >"$SITE/config/docs/url_alias.$1.yml"
+}
+page aa 110 start "Start here" "Installing"
+page bb 140 tutorial "The tutorial" "'Part 1: Hello'"
+page cc 100 start "Start here" "Read me first"
 printf 'id: a\ncreated: 1\n' >"$SITE/config/url_alias.a.yml"
 printf 'id: b\ncreated: 1\nchanged: 2\n' >"$SITE/config/docs/url_alias.b.yml"
 printf 'query_id: blog_listing\nlabel: Blog posts\n' >"$SITE/config/gather_query.blog_listing.yml"
@@ -176,7 +201,7 @@ fi
 staged="$STUB_STATE/imported/site"
 if grep -q 'network network language.it.yml $' "$STUB_STATE/imports" &&
     grep -q '/site trovato-rs ' "$STUB_STATE/imports" && ! grep -qE '/site trovato-rs .*(item_type.page|item_type.blog|gather_query.blog_listing)' "$STUB_STATE/imports" &&
-    [ "$(tail -n 1 "$STUB_STATE/imports" | sed 's/^.*\/site\/docs/docs/')" = "docs trovato-rs item.one.yml redirect.one.yml url_alias.b.yml " ] &&
+    [ "$(tail -n 1 "$STUB_STATE/imports" | sed 's/^.*\/site\/docs/docs/')" = "docs trovato-rs item.aa.yml item.bb.yml item.cc.yml redirect.one.yml url_alias.aa.yml url_alias.b.yml url_alias.bb.yml url_alias.cc.yml " ] &&
     [ -e "$staged/item_type.docs.yml" ] && [ -e "$staged/item_type.front_page.yml" ] && [ -e "$staged/variable.llms_txt.yml" ]; then
     pass "the languages go to the network, then the config and the docs to the site, without the network's types"
 else
@@ -195,6 +220,27 @@ if diff "$WORK/front" "$staged/item.$FRONT.yml" >>"$WORK/log" && diff "$WORK/fro
 else
     fail "the front page's fields get a text format, in both languages"
 fi
+# The docs menu, as path, title, parent and weight, by weight.
+docs_menu() {
+    grep -lx "menu_name: docs" "$staged"/menu_link.*.yml | while read -r f; do
+        awk '{ v = $0; sub(/^[a-z_]*: /, "", v) } /^path/ { p = v } /^title/ { t = v } /^parent_id/ { r = v } /^weight/ { w = v } /^id/ { i = v } END { print w "|" (r == "null" ? 0 : 1) "|" i "|" p "|" t "|" r }' "$f"
+    done | sort -t'|' -k1,1n -k2,2n | cut -d'|' -f3-
+}
+S1=0193b000-0005-7000-8000-000000000101
+S2=0193b000-0005-7000-8000-000000000102
+printf '%s\n' "$S1|'#start'|Start here|null" "cc|/learn/cc|Read me first|$S1" "aa|/learn/aa|Installing|$S1" \
+    "$S2|'#tutorial'|The tutorial|null" "bb|/learn/bb|'Part 1: Hello'|$S2" >"$WORK/menu"
+if docs_menu | diff "$WORK/menu" - >>"$WORK/log"; then
+    pass "the docs menu holds each section and its pages, in the order of the documentation"
+else
+    fail "the docs menu holds each section and its pages, in the order of the documentation"
+fi
+if [ "$(cat "$STUB_STATE/site/trovato-rs/theme")" = trovato_rs ] && [ "$(ls "$STUB_STATE/offered")" = trovato-rs ] &&
+    [ ! -e "$STUB_STATE/site/default/theme" ] && [ "$(wc -l <"$STUB_STATE/theme_writes")" -eq 2 ]; then
+    pass "the site gets its own theme, which no other site is offered"
+else
+    fail "the site gets its own theme, which no other site is offered"
+fi
 if ! grep -q field_photo "$staged/item.$JEREMY.yml" && grep -qx 'changed: 1785542400' "$staged/url_alias.a.yml" &&
     [ "$(grep -c '^changed:' "$staged/docs/url_alias.b.yml")" = 1 ]; then
     pass "the photo the network's page type cannot hold is left out, and every alias says when it changed"
@@ -207,7 +253,7 @@ else
     fail "nothing is retired on a new site, and the checkout is untouched"
 fi
 
-if [ "$(cd "$STUB_STATE/static/trovato-rs" && find . -type f | sort | tr '\n' ' ')" = "./art/icon.svg ./docs/raw/install.md " ] &&
+if [ "$(cd "$STUB_STATE/static/trovato-rs" && find . -type f | sort | tr '\n' ' ')" = "./art/icon.svg ./docs/raw/install.md ./photos/jeremy-andrews.jpg " ] &&
     grep -qx '# Install' "$STUB_STATE/static/trovato-rs/docs/raw/install.md"; then
     pass "the site's images and documents are imported, without its styles, scripts, fonts, markup or untracked files"
 else
@@ -221,9 +267,9 @@ fi
 
 state >"$WORK/before"
 if setup && state | diff "$WORK/before" - >/dev/null; then
-    pass "a second run changes no site, domain, plugin, language or static file"
+    pass "a second run changes no site, domain, plugin, language, theme or static file"
 else
-    fail "a second run changes no site, domain, plugin, language or static file"
+    fail "a second run changes no site, domain, plugin, language, theme or static file"
 fi
 
 mkdir "$WORK/bin"
@@ -274,11 +320,19 @@ if ! setup && [ "$(cat "$STUB_STATE/role/trovato-rs/anonymous user")" = "access 
 else
     fail "kernel 0.107.0's names of the two visitor roles are used where it runs"
 fi
-if [ "$(tail -n 1 "$WORK/log")" = "setup.sh: done, except for: static files" ] &&
+if [ "$(tail -n 1 "$WORK/log")" = "setup.sh: done, except for: theme static files" ] &&
     grep -q '/site/docs trovato-rs ' "$STUB_STATE/imports" && [ -f "$STUB_STATE/on/trovato-rs/trovato_search" ]; then
-    pass "a kernel without the static file command still loads the rest, and says what is left out"
+    pass "a kernel without the theme or the static file command still loads the rest, and says what is left out"
 else
-    fail "a kernel without the static file command still loads the rest, and says what is left out"
+    fail "a kernel without the theme or the static file command still loads the rest, and says what is left out"
+fi
+
+fresh
+touch "$STUB_STATE/no_theme"
+if ! setup && [ "$(tail -n 1 "$WORK/log")" = "setup.sh: done, except for: theme" ] && [ -d "$STUB_STATE/static/trovato-rs" ]; then
+    pass "an install without the theme still loads the rest, and says so"
+else
+    fail "an install without the theme still loads the rest, and says so"
 fi
 
 fresh
@@ -289,6 +343,19 @@ if setup && [ "$(ls "$STUB_STATE/imported/retired")" = gather_query.trovato_site
     pass "a gather left by the site's old plugin gives up its feed before the config that needs it"
 else
     fail "a gather left by the site's old plugin gives up its feed before the config that needs it"
+fi
+
+fresh
+mkdir "$STUB_STATE/held"
+for link in "gone docs 1785542400" "owners docs 1790000000" "main main 1785542400"; do
+    read -r id menu created <<<"$link"
+    printf 'id: %s\nmenu_name: %s\nhidden: false\ncreated: %s\n' "$id" "$menu" "$created" >"$STUB_STATE/held/menu_link.$id.yml"
+done
+if setup && grep -qx 'hidden: true' "$STUB_STATE/imported/site/menu_link.gone.yml" &&
+    [ ! -e "$STUB_STATE/imported/site/menu_link.owners.yml" ] && [ ! -e "$STUB_STATE/imported/site/menu_link.main.yml" ]; then
+    pass "a docs page the site no longer has loses its link, and the owner's own links stay"
+else
+    fail "a docs page the site no longer has loses its link, and the owner's own links stay"
 fi
 
 fresh
