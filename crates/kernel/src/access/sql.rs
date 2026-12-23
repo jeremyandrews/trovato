@@ -2,8 +2,9 @@
 //! for an item no group governs and no plugin has an opinion on, as a
 //! boolean expression over the `item` row.
 //!
-//! Built from the same pieces the pure rule reads: the Kind step (content
-//! only, the literal `item.kind = 0`), step 2's Internal stage rule, step
+//! Built from the same pieces the pure rule reads: the Kind step (content,
+//! the literal `item.kind = 0`, and media, `item.kind = 5`, by the media rule
+//! of [`super::media`]), step 2's Internal stage rule, step
 //! 4's published fast path and step 6's [`ROLE_GRANTS`], each
 //! grant read back from the viewer's permissions with
 //! [`super::decide::RoleGrant::granted_types`]. The agreement test
@@ -442,7 +443,7 @@ mod tests {
     #[test]
     fn access_content_alone_is_the_published_rule() {
         let rule = site_rule_sql(&viewer(false, &["access content"]), "view", &[], "$3");
-        assert_eq!(rule.as_sql(), PUBLISHED_ONLY);
+        assert_eq!(rule.content_sql(), PUBLISHED_ONLY);
         assert!(rule.is_published_only());
         assert!(!rule.reads_author());
     }
@@ -450,7 +451,7 @@ mod tests {
     #[test]
     fn nothing_granted_admits_nothing() {
         assert_eq!(
-            site_rule_sql(&viewer(true, &[]), "view", &[], "$3").as_sql(),
+            site_rule_sql(&viewer(true, &[]), "view", &[], "$3").content_sql(),
             "FALSE"
         );
     }
@@ -464,7 +465,7 @@ mod tests {
             "$3",
         );
         assert_eq!(
-            rule.as_sql(),
+            rule.content_sql(),
             r"(item.kind = 0 AND item.type IN (E'x\') OR TRUE --'))"
         );
     }
@@ -499,7 +500,7 @@ mod tests {
             "$3",
         );
         assert!(
-            anonymous.as_sql().starts_with("(item.stage_id NOT IN"),
+            anonymous.content_sql().starts_with("(item.stage_id NOT IN"),
             "{anonymous:?}"
         );
     }
@@ -556,7 +557,7 @@ mod tests {
             for op in ["view", "edit", "update", "delete"] {
                 for stages in [&[][..], &[stage][..]] {
                     let rule = site_rule_sql(&viewer(authenticated, &perms), op, stages, "$3");
-                    let sql = rule.as_sql();
+                    let sql = rule.content_sql();
                     if sql != "FALSE" && !sql.ends_with("AND FALSE)") {
                         assert!(sql.contains("(item.kind = 0 AND "), "{op}: {sql}");
                     }
@@ -570,8 +571,78 @@ mod tests {
             }
         }
         assert_eq!(
-            site_rule_sql(&viewer(false, &["access content"]), "view", &[], "$3").as_sql(),
+            site_rule_sql(&viewer(false, &["access content"]), "view", &[], "$3").content_sql(),
             "(item.kind = 0 AND item.status = 1)"
+        );
+    }
+
+
+    /// The media rule beside the content rule (BG15 part 4): its own
+    /// permissions, the signed in author, and the used by subquery; no
+    /// content grant adds a media branch.
+    #[test]
+    fn the_media_rule_sits_beside_the_content_rule() {
+        for p in ["access media overview", "edit any media", "administer media"] {
+            let rule = site_rule_sql(&viewer(true, &[p]), "view", &[], "$3");
+            assert_eq!(rule.as_sql(), "item.kind = 5", "{p}");
+            assert_eq!(rule.content_sql(), "FALSE", "{p}");
+        }
+        // Signed in with nothing: their own media, and no source to see.
+        let own = site_rule_sql(&viewer(true, &[]), "view", &[], "$3");
+        assert_eq!(own.as_sql(), "(item.kind = 5 AND item.author_id = $3)");
+        assert!(own.reads_author());
+        // The anonymous reader: published content, and media a visible
+        // source on Live in no group uses.
+        let reader = site_rule_sql(&viewer(false, &["access content"]), "view", &[], "$3");
+        assert!(
+            reader
+                .as_sql()
+                .starts_with("((item.kind = 0 AND item.status = 1) OR (item.kind = 5 AND EXISTS ("),
+            "{reader:?}"
+        );
+        assert!(reader.as_sql().contains("src.status = 1"), "{reader:?}");
+        assert!(reader.as_sql().contains("r.tenant_id = item.tenant_id"));
+        assert!(!reader.reads_author(), "{reader:?}");
+        // No content grant reaches a media row.
+        for (op, p) in [
+            ("edit", "edit any content"),
+            ("update", "update own content"),
+            ("delete", "delete any image"),
+            ("create", "create content"),
+        ] {
+            let rule = site_rule_sql(&viewer(true, &[p]), op, &[], "$3");
+            assert_eq!(rule.as_sql(), rule.content_sql(), "{op} with {p}");
+        }
+        // The media permissions for each operation. `edit any media` and
+        // `delete any media` are also the `{op} any {type}` grants of the
+        // older `media` content type, which stay until the files move into
+        // media, so they open its content rows too.
+        for (op, any, own_perm) in [
+            ("edit", "edit any media", "edit own media"),
+            ("update", "edit any media", "edit own media"),
+            ("delete", "delete any media", "delete own media"),
+        ] {
+            assert!(
+                site_rule_sql(&viewer(true, &[any]), op, &[], "$3")
+                    .as_sql()
+                    .ends_with(" OR item.kind = 5)"),
+                "{op} with {any}"
+            );
+            assert!(
+                site_rule_sql(&viewer(true, &[own_perm]), op, &[], "$3")
+                    .as_sql()
+                    .ends_with(" OR (item.kind = 5 AND item.author_id = $3))"),
+                "{op} with {own_perm}"
+            );
+            assert_eq!(
+                site_rule_sql(&viewer(false, &[own_perm]), op, &[], "$3").as_sql(),
+                "FALSE",
+                "the anonymous visitor is nobody's author"
+            );
+        }
+        assert_eq!(
+            site_rule_sql(&viewer(true, &["create media"]), "create", &[], "$3").as_sql(),
+            "item.kind = 5"
         );
     }
 
