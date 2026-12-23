@@ -378,18 +378,28 @@ async fn the_fixture_config_set_is_idempotent() {
 
 /// The hosted network's own front page (`deploy/network-site/config`): it
 /// sets `site_front_page` on a fresh install, and importing it again leaves
-/// every row it wrote as it was.
+/// every row it wrote as it was. `network_front_page_test` serves the page.
 #[tokio::test]
 async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
     let db = ScratchDb::new("networksite").await;
     let storage = db.storage();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/network-site/config");
+    // The page builder plugin's type, which a server adds at its first start.
+    sqlx::query(
+        "INSERT INTO item_type (type, label, plugin) \
+         VALUES ('landing_page', 'Landing page', 'trovato_page_builder')",
+    )
+    .execute(db.pool())
+    .await
+    .expect("failed to add the landing page type");
     let snapshot = || async {
         sqlx::query_scalar::<_, serde_json::Value>(
             "SELECT jsonb_build_array( \
                (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM item i), \
                (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM url_alias a), \
-               (SELECT value FROM site_config WHERE key = 'site_front_page'))",
+               (SELECT jsonb_object_agg(c.key, c.value) FROM site_config c), \
+               (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tile t), \
+               (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM menu_link m))",
         )
         .fetch_one(db.pool())
         .await
@@ -420,16 +430,25 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
         snapshots[0][0][0]["comment_mode"], "hidden",
         "the page takes no comments"
     );
-    let body = snapshots[0][0][0]["fields"]["body"]["value"]
-        .as_str()
-        .unwrap();
-    let html = trovato_kernel::content::FilterPipeline::full_html().process(body);
-    for id in ["featured-sites", "get-a-site"] {
-        assert!(
-            html.contains(&format!("id=\"{id}\"")),
-            "{id} lost in {html}"
-        );
-    }
+    // The sites and the way in, each under its own heading.
+    let blocks = &snapshots[0][0][0]["fields"]["layout"]["content"];
+    let featured = &blocks[1]["zones"]["content"];
+    assert_eq!(
+        featured[0]["props"]["content"], "## Built with Trovato",
+        "{blocks}"
+    );
+    let cards = featured[1]["props"]["cards"].as_array().expect("the cards");
+    assert!(
+        !cards.is_empty()
+            && cards.iter().all(|card| {
+                ["title", "body", "image_url", "image_alt", "link_url"]
+                    .iter()
+                    .all(|key| card[key].as_str().is_some_and(|v| !v.is_empty()))
+            }),
+        "each site has a name, words, a described picture and an address: {cards:?}"
+    );
+    assert_eq!(blocks[3]["type"], "Cta");
+    assert_eq!(blocks[3]["props"]["heading"], "Want a site here?");
     assert_eq!(
         snapshots[0], snapshots[1],
         "the second import changed a row"

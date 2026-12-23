@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
 # Load a hosted network's content into its running site, from this checkout
-# (README, A hosted network): the network's landing config, then optionally
-# trovato.rs as a site of the network. Everything runs inside the site's
-# server pod with `kubectl -n <site> exec`; nothing is built
-# or mounted, and no secret is created.
+# (README, A hosted network): the network's own front page (its config and
+# pictures), then optionally trovato.rs as a site of the network. Everything
+# runs inside the site's server pod with `kubectl -n <site> exec`; nothing is
+# built or mounted, and no secret is created.
 #
 #   deploy/aws/scripts/load-network.sh <site>
 #   deploy/aws/scripts/load-network.sh <site> --trovato-rs <trovato-site checkout> <owner>
 #
-# 1. `trovato config import` of deploy/network-site/config, staged in /tmp of
-#    the server by a tar pipe.
+# 1. deploy/network-site, staged in /tmp of the server by a tar pipe:
+#    `trovato config import` of its config/ (the page, its theme and colours,
+#    menu and footer), then `trovato site static import` of its static/, so the
+#    network's files under /static/ are exactly the ones there. The Basic Page
+#    that was the front page before is deleted, if the site still has it.
 # 2. With --trovato-rs: deploy/hosted/sites/trovato-rs/setup.sh, with
 #    TROVATO_EXEC set to the same prefix. The site's owner is a new account
 #    of the site, made by `site create` with no password; the command that
 #    sets one is printed at the end. The network's own administrator is made
 #    by `trovato install` (README, A hosted network), not by this script.
 #
-# Safe to run again. trovato.rs is a stock site: every plugin it runs is in
+# Safe to run again: what is stored as the files say is counted as unchanged
+# and left alone. trovato.rs is a stock site: every plugin it runs is in
 # the kernel image, and the rest is config. A plugin the image does not carry
 # is reported at the end.
 # Needs kubectl and a site that add-site.sh has deployed.
@@ -36,8 +40,8 @@ if [[ $# -gt 0 ]]; then
 fi
 check_site "$site"
 REPO="$(cd "$AWS_DIR/../.." && pwd)"
-CONFIG="$REPO/deploy/network-site/config"
-[[ -d "$CONFIG" ]] || die "no $CONFIG"
+CONTENT="$REPO/deploy/network-site"
+[[ -d "$CONTENT/config" && -d "$CONTENT/static" ]] || die "no config/ and static/ in $CONTENT"
 site_has "$site" deployment || die "$site has no servers yet: run add-site.sh first"
 
 # Every call runs in one pod, chosen once: the staged directory is in that
@@ -52,16 +56,27 @@ exec_prefix=(kubectl -n "$site" exec -i "pod/$pod" --)
 child_prefix="kubectl --context $KUBE_CONTEXT -n $site exec -i pod/$pod --"
 BIN="./trovato"
 
-echo "== the network's config"
+echo "== the network's front page"
 stage="$("${exec_prefix[@]}" mktemp -d)"
 [[ -n "$stage" ]] || die "could not make a directory in the server"
 # lib.sh's exit trap removes the local private directory: keep that.
 trap 'rm -rf "$PRIVATE_DIR"; "${exec_prefix[@]}" rm -rf "$stage" || true' EXIT
-tar -C "$CONFIG" -cf - . | "${exec_prefix[@]}" tar -C "$stage" -xf -
-"${exec_prefix[@]}" "$BIN" config import "$stage"
+tar -C "$CONTENT" -cf - config static | "${exec_prefix[@]}" tar -C "$stage" -xf -
+"${exec_prefix[@]}" "$BIN" config import "$stage/config" --skip-unchanged
+"${exec_prefix[@]}" "$BIN" site static import default "$stage/static"
+
+# The front page was a Basic Page of this id until it became a landing page,
+# which is another item (an import never changes an item's type). `/hosting`
+# and `/` name the new one now, so the old one goes. The id in --after is the
+# one before it: the listing holds the old page or nothing with its id.
+old_page=0193a5a0-0b44-7000-8000-000000000001
+held="$("${exec_prefix[@]}" "$BIN" site item list default --type page --after 0193a5a0-0b44-7000-8000-000000000000 --limit 1 </dev/null)"
+if [[ "$held" == "$old_page"$'\t'* ]]; then
+    "${exec_prefix[@]}" "$BIN" item delete "$old_page" </dev/null
+fi
 
 [[ -n "$checkout" ]] || {
-    echo "load-network.sh: the network's config is loaded"
+    echo "load-network.sh: the network's front page is loaded"
     exit 0
 }
 

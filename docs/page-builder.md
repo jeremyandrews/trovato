@@ -80,6 +80,14 @@ is drawn with an empty one. See
 [plugin-development.md](plugin-development.md#ids-and-anchors) for how a
 component declares these.
 
+## Colours from the theme
+
+The components' sheet, `static/css/page-builder.css`, names each of its
+colours as a custom property with a fixed default, listed at its head. A
+theme that sets them on `:root` gives every component its own palette, light
+and dark: Manuale sets them from the palette the owner chose. A theme that
+sets none shows the defaults.
+
 ## A layout on another content type
 
 Open the content type's field list and choose **Page layout (page builder)**

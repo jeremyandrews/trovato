@@ -1,0 +1,16 @@
+# The footer's contact line, on every page of the network's own site.
+id: 0193a5a0-0b44-7000-8000-000000000004
+machine_name: network_contact
+label: Questions?
+region: footer
+tile_type: custom_html
+config:
+  body: <p><a href="mailto:hosting@trovato.site">hosting@trovato.site</a></p>
+  format: filtered_html
+visibility: {}
+weight: 0
+status: 1
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1798000000
+changed: 1798000000
