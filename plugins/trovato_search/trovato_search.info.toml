@@ -2,7 +2,7 @@ name = "trovato_search"
 description = "Client-side search powered by Pagefind"
 version = "0.107.0"
 api_version = "0.107"
-default_enabled = false
+default_enabled = true
 dependencies = []
 
 [taps]

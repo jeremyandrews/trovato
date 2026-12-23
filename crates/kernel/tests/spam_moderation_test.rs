@@ -246,10 +246,14 @@ fn background_state(pool: &PgPool, runtime: Arc<PluginRuntime>) -> RequestState 
     RequestState::new(UserContext::system_unloaded(), services)
 }
 
+/// A cron service as a running site builds it: the tap dispatcher and the AI
+/// provider service wired in, so a worker's `ai_request` resolves a provider
+/// from the site's settings (none, or the stub a test configured).
 fn cron_with(pool: PgPool, disp: Arc<TapDispatcher>) -> Arc<CronService> {
     let redis = redis::Client::open(trovato_test_utils::env::redis_url()).expect("redis client");
-    let mut cron = CronService::new(redis, pool);
+    let mut cron = CronService::new(redis, pool.clone());
     cron.set_tap_dispatcher(disp);
+    cron.set_ai_providers(Arc::new(AiProviderService::new(pool)));
     Arc::new(cron)
 }
 
