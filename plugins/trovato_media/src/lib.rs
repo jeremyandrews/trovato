@@ -38,7 +38,10 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
         ),
         PermissionDefinition::new("create media", "Create media items of any type"),
         PermissionDefinition::new("edit own media", "Edit the media items you uploaded"),
-        PermissionDefinition::new("edit any media", "See and edit every media item of the site"),
+        PermissionDefinition::new(
+            "edit any media",
+            "See and edit every media item of the site",
+        ),
         PermissionDefinition::new("delete own media", "Delete the media items you uploaded"),
         PermissionDefinition::new("delete any media", "Delete any media item of the site"),
         PermissionDefinition::new(

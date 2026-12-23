@@ -279,7 +279,8 @@ fn the_kind_step_closes_every_kind_but_content_and_media() {
 /// A media item (kind 5) is decided by the media rule alone: every case's
 /// facts, as a media item nothing visible uses, with none of the media
 /// permissions, are allowed only to the administrator and, to view, to the
-/// signed in author; no content grant, group or plugin answer reaches it.
+/// signed in author; no content grant, group or plugin answer reaches it. The
+/// stage step holds for it as for content.
 #[test]
 fn a_media_item_is_decided_by_the_media_rule_alone() {
     let (_, cases) = cases();
@@ -288,10 +289,24 @@ fn a_media_item_is_decided_by_the_media_rule_alone() {
         facts.item.kind = 5;
         facts.item.used_by_viewable = false;
         let got = decide_item_access(&facts);
+        // The stage step holds for media as for content.
+        let stage_closed = facts.stage == StageFacts::Missing
+            || (matches!(
+                facts.stage,
+                StageFacts::Found {
+                    visibility: StageVisibilityFact::Internal,
+                    ..
+                }
+            ) && !facts.viewer.authenticated);
         let expected = if facts.viewer.admin {
             AccessDecision {
                 allowed: true,
                 step: AccessStep::Bypass,
+            }
+        } else if stage_closed {
+            AccessDecision {
+                allowed: false,
+                step: AccessStep::MediaDeny,
             }
         } else if facts.operation == "view" && facts.viewer.is_author(facts.item.author_id) {
             AccessDecision {
@@ -307,7 +322,7 @@ fn a_media_item_is_decided_by_the_media_rule_alone() {
         assert_eq!(got, expected, "{} as a media item", case.name);
         // Used by an item the viewer may view, it is visible to them.
         facts.item.used_by_viewable = true;
-        if facts.operation == "view" {
+        if facts.operation == "view" && !stage_closed {
             assert!(decide_item_access(&facts).allowed, "{} used", case.name);
         }
     }

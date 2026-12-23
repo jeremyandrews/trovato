@@ -18,6 +18,8 @@
 //!   deleted is the delete's own check, not this rule's.
 //! - **create**: `administer media` or `create media`.
 //! - Any other operation is denied.
+//! - First of all, as for content: an item whose stage cannot be found is
+//!   denied, and one on an Internal stage is denied to the anonymous visitor.
 //!
 //! "The media the viewer may use" (the library, the browse API, the picker)
 //! is the view rule without its used by branch: [`may_use_sql`].
@@ -25,7 +27,10 @@
 //! The same rule is in SQL ([`super::sql::site_rule_sql`]) and in the Lean
 //! model (`verification/Trovato/Access.lean`).
 
-use super::decide::{AccessDecision, AccessFacts, AccessStep, ViewerFacts, has_permission};
+use super::decide::{
+    AccessDecision, AccessFacts, AccessStep, StageFacts, ViewerFacts, has_permission,
+    stage_is_internal,
+};
 
 /// See and edit every media item, and everything the other media
 /// permissions grant.
@@ -59,6 +64,14 @@ pub fn sees_all_media(viewer: &ViewerFacts) -> bool {
 /// after the administrator bypass.
 pub fn step_media(facts: &AccessFacts) -> AccessDecision {
     let viewer = &facts.viewer;
+    // The stage step holds for media as for content: a stage that cannot be
+    // found never opens an item, nor an Internal one to the anonymous
+    // visitor. (Media items are Live only until the stage work.)
+    if matches!(facts.stage, StageFacts::Missing)
+        || (stage_is_internal(&facts.stage) && !viewer.authenticated)
+    {
+        return AccessDecision::deny(AccessStep::MediaDeny);
+    }
     let held = |p: &str| has_permission(viewer, p);
     let own = viewer.is_author(facts.item.author_id);
     let (any, own_permission) = match facts.operation.as_str() {

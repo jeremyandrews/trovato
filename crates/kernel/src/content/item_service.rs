@@ -4113,13 +4113,9 @@ impl ItemService {
         // plugin is asked about it). The media rule reads one fact more, and
         // only when its other branches deny a view: whether an item the
         // viewer may view uses the media item (BG15 part 4).
-        if item.kind == crate::content::kind::MEDIA_CODE
-            && operation == "view"
-            && !crate::access::media::step_media(&facts).allowed
-        {
-            facts.item.used_by_viewable = self.media_used_by_viewable(item, user).await;
-        }
-        if decide::step_kind(&facts).is_some() {
+        // A media item reads its stage first, below, as content does.
+        let media = item.kind == crate::content::kind::MEDIA_CODE;
+        if !media && decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
 
@@ -4152,6 +4148,12 @@ impl ItemService {
                     StageFacts::Missing
                 }
             };
+        }
+        if media {
+            if operation == "view" && !crate::access::media::step_media(&facts).allowed {
+                facts.item.used_by_viewable = self.media_used_by_viewable(item, user).await;
+            }
+            return Ok(facts);
         }
         if decide::step_stage(&facts).is_some() {
             return Ok(facts);

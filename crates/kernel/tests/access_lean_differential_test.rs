@@ -253,14 +253,16 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         // Used by an item the viewer may view: read by the media rule alone.
         prop::bool::weighted(0.3),
     )
-        .prop_map(|(id, t, author_id, published, kind, used_by_viewable)| ItemFacts {
-            id,
-            item_type: t.to_string(),
-            author_id,
-            published,
-            kind,
-            used_by_viewable,
-        })
+        .prop_map(
+            |(id, t, author_id, published, kind, used_by_viewable)| ItemFacts {
+                id,
+                item_type: t.to_string(),
+                author_id,
+                published,
+                kind,
+                used_by_viewable,
+            },
+        )
 }
 
 fn stage() -> impl Strategy<Value = StageFacts> {

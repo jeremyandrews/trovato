@@ -190,7 +190,11 @@ pub fn site_rule_sql(
     let (content, content_reads_author) =
         content_rule(viewer, op, internal_stages, author_param, "item");
     let (media, media_reads_author) = match media_rule(viewer, op, author_param) {
-        Some((m, reads)) => (Some(m), reads),
+        // Step 2 holds for media too: no Internal stage for the anonymous.
+        Some((m, reads)) => match (not_internal(internal_stages), viewer.authenticated) {
+            (Some(n), false) => (Some(format!("({n} AND {m})")), reads),
+            _ => (Some(m), reads),
+        },
         None => (None, false),
     };
     let sql = match (&media, content.as_str()) {
@@ -576,13 +580,16 @@ mod tests {
         );
     }
 
-
     /// The media rule beside the content rule (BG15 part 4): its own
     /// permissions, the signed in author, and the used by subquery; no
     /// content grant adds a media branch.
     #[test]
     fn the_media_rule_sits_beside_the_content_rule() {
-        for p in ["access media overview", "edit any media", "administer media"] {
+        for p in [
+            "access media overview",
+            "edit any media",
+            "administer media",
+        ] {
             let rule = site_rule_sql(&viewer(true, &[p]), "view", &[], "$3");
             assert_eq!(rule.as_sql(), "item.kind = 5", "{p}");
             assert_eq!(rule.content_sql(), "FALSE", "{p}");
