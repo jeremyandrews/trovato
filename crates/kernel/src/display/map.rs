@@ -330,7 +330,7 @@ mod tests {
             "https://tile.example.org/{z}/{x}/{y}.png; script-src *",
             "https://tile.example.org/{z}/{x}/{y}.png 'unsafe-inline'",
             "https://user:pw@tile.example.org/{z}/{x}/{y}.png",
-            "https://tile.example.org/{z}/{x}/{y}.png\n",
+            "https://tile.example.org/{z}/\n{x}/{y}.png",
             "tile.openstreetmap.org/{z}/{x}/{y}.png",
             "javascript:{z}{x}{y}",
         ] {

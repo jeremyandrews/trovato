@@ -2356,6 +2356,8 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
         // Leaflet's stylesheet once, whatever the number of maps.
         for (i, visit) in visits.iter().enumerate() {
             let rows = if i < 2 { 5 } else { 20 };
+            // Addresses as a browser reads them: Tera writes `/` as `&#x2F;`.
+            let html = visit.body.replace("&#x2F;", "/");
             for (marker, want) in [
                 ("data-behaviour=\"map\"", rows),
                 ("class=\"map__place\"", rows),
@@ -2365,7 +2367,7 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
                 ("data-trovato-map-tiles", 1),
             ] {
                 assert_eq!(
-                    visit.body.matches(marker).count(),
+                    html.matches(marker).count(),
                     want,
                     "{} {marker}: {}",
                     visit.key,

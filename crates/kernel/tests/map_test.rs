@@ -214,11 +214,13 @@ fn cache_marker(response: &Response) -> Option<String> {
         .map(|v| v.to_str().unwrap().to_string())
 }
 
+/// The page's HTML, a slash Tera wrote as `&#x2F;` read back as `/`, as a
+/// browser reads it, so an address is found however it was escaped.
 async fn body(response: Response) -> String {
     let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
         .await
         .unwrap();
-    String::from_utf8_lossy(&bytes).into_owned()
+    String::from_utf8_lossy(&bytes).replace("&#x2F;", "/")
 }
 
 /// What a page with a map carries and a page without one does not.
@@ -326,11 +328,7 @@ fn a_plugin_page_with_the_map_markup_loads_tiles_and_no_other_does() {
         assert_map_page(&p, &html, "the plugin's map page");
         // The kernel's tile server, never one from the page.
         assert!(
-            html.contains(
-                "data-url=\"https://tile.openstreetmap.org/{z}/{x}/{y}.png\""
-            ) || html.contains(
-                "data-url=\"https:&#x2F;&#x2F;tile.openstreetmap.org&#x2F;{z}&#x2F;{x}&#x2F;{y}.png\""
-            ),
+            html.contains("data-url=\"https://tile.openstreetmap.org/{z}/{x}/{y}.png\""),
             "the tile server"
         );
         assert!(html.contains("Torre &quot;Grossa&quot; &lt;b&gt;viewpoint&lt;/b&gt;"));
