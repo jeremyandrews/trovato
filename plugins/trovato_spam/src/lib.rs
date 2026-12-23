@@ -5,9 +5,11 @@
 //!
 //! # The pieces this uses, and why they were idle
 //!
-//! Every part of this existed before the plugin did. The AI provider registry has
-//! a `Moderation` operation type that nothing invoked, and the admin AI-features
-//! screen already lets an operator point a provider at it. The `ai_background`
+//! Every part of this existed before the plugin did. The classification is an
+//! ordinary chat request, so it goes to the provider the admin AI screen names
+//! for the Chat operation. (The registry's `Moderation` operation is one the
+//! kernel does not serve: a request for it is refused before any provider is
+//! looked up, so a plugin asking for it could never classify.) The `ai_background`
 //! manifest capability authorizes an AI call made outside a web request. The queue
 //! host interface has retries and a dead-letter tier. `tap_comment_insert` and
 //! `tap_queue_worker` are both dispatched. What was missing was a comment status
@@ -27,15 +29,26 @@
 //! says, and this plugin only ever moves it *away* from pending on a verdict it
 //! actually received:
 //!
-//! - Provider unreachable, or a response that cannot be read as a verdict → the
-//!   job traps, which the queue counts as a failed attempt and retries with
-//!   backoff before dead-lettering. The comment stays exactly where it was, which
-//!   for a moderated site means waiting for a human.
+//! - No AI provider configured (`ERR_AI_NO_PROVIDER`) → the job finishes at
+//!   once and the comment stays exactly where it was. Nothing can classify it,
+//!   and retrying would only fill the dead letter queue with one job per
+//!   comment, so a site that has this plugin on and no provider gets moderation
+//!   exactly as if the plugin were off. Turning AI off (`ERR_AI_DISABLED`) is
+//!   handled the same way.
+//! - Any other failure (provider unreachable or refusing, or a response that
+//!   cannot be read as a verdict) → the job traps, which the queue counts as a
+//!   failed attempt and retries with backoff before dead lettering. The comment
+//!   stays exactly where it was, which for a moderated site means waiting for a
+//!   human.
 //! - A `hold` verdict changes nothing, for the same reason.
 //! - Only `publish` publishes, and only from pending: a comment a moderator has
 //!   already decided on is not re-decided here.
 //! - `spam` applies to a pending *or* published comment, because retroactively
-//!   removing spam is the point of classifying asynchronously.
+//!   removing spam is the point of classifying asynchronously, but only while
+//!   the comment is still in the status it was created in: a pending comment a
+//!   moderator has approved stays approved.
+//! - A verdict applies only to the text it was reached about: a comment edited
+//!   after it was queued keeps its status until a human looks at it.
 //!
 //! Every decision is logged, so a false positive can be found later rather than
 //! inferred.
@@ -176,7 +189,8 @@ fn tap_comment_insert(comment: Value) -> Value {
 /// Panics when the provider cannot be reached or its answer cannot be read as a
 /// verdict. That is deliberate: a WASM trap is how the queue is told an attempt
 /// failed, so the job is retried with backoff and dead-lettered if the provider
-/// stays down — and the comment stays where it was throughout.
+/// stays down — and the comment stays where it was throughout. With no provider
+/// configured at all there is nothing to wait for, so the job finishes instead.
 #[plugin_tap]
 fn tap_queue_worker(job: Value) -> Value {
     let Some(comment_id) = job.get("comment_id").and_then(|v| v.as_str()) else {
@@ -196,20 +210,20 @@ fn tap_queue_worker(job: Value) -> Value {
         return json!({ "status": "ok", "verdict": "hold", "applied": false });
     }
 
-    let request = AiRequest::new(AiOperationType::Moderation)
-        .with_messages(vec![
-            AiMessage::system(SYSTEM_PROMPT),
-            AiMessage::user(classification_prompt(&job, body)),
-        ])
-        .with_options(
-            // A verdict is a word; there is no reason to pay for more.
-            AiRequestOptions::new()
-                .with_max_tokens(64)
-                .with_temperature(0.0),
-        );
+    let request = classification_request(&job, body);
 
     let response = match trovato_sdk::host::ai_request(&request) {
         Ok(response) => response,
+        Err(trovato_sdk::host_errors::ERR_AI_NO_PROVIDER) => {
+            // Nothing is configured, so no retry can succeed: finish the job and
+            // leave the comment where the site's default put it.
+            trovato_sdk::host::log(
+                "info",
+                PLUGIN,
+                &format!("comment {comment_id}: no AI provider is configured; leaving it as it is"),
+            );
+            return json!({"status":"skipped","reason":"no_ai_provider"});
+        }
         Err(trovato_sdk::host_errors::ERR_AI_DISABLED) => {
             trovato_sdk::host::log(
                 "info",
@@ -244,7 +258,8 @@ fn tap_queue_worker(job: Value) -> Value {
         panic!("trovato_spam: unreadable verdict");
     };
 
-    let applied = apply(comment_id, verdict);
+    let status_at_insert = job.get("status_at_insert").and_then(Value::as_i64);
+    let applied = apply(comment_id, verdict, body, status_at_insert);
 
     trovato_sdk::host::log(
         "info",
@@ -273,6 +288,22 @@ are not sure, or when the comment may be abusive rather than spam, so a human \
 reviews it. Use `publish` only for a comment that is plainly a genuine \
 contribution. Reply with the single word and nothing else.";
 
+/// The classification request for a job.
+///
+/// A Chat request, which is the operation the kernel serves and the one the
+/// admin AI screen points at a provider. It sets no temperature: current
+/// Anthropic models refuse any temperature with a 400, and a verdict is one
+/// word, so the provider's default costs nothing.
+fn classification_request(job: &Value, body: &str) -> AiRequest {
+    AiRequest::new(AiOperationType::Chat)
+        .with_messages(vec![
+            AiMessage::system(SYSTEM_PROMPT),
+            AiMessage::user(classification_prompt(job, body)),
+        ])
+        // A verdict is a word; there is no reason to pay for more.
+        .with_options(AiRequestOptions::new().with_max_tokens(64))
+}
+
 /// Build the classification prompt from the job.
 ///
 /// The account signals are here because they are what a classifier needs to tell
@@ -297,23 +328,24 @@ fn classification_prompt(job: &Value, body: &str) -> String {
 
 /// Apply a verdict, returning whether a row changed.
 ///
-/// Each write carries the status it expects in the `where` clause, which makes it
-/// a compare-and-set: if a moderator got there first, the update matches nothing
-/// and the human decision stands.
-fn apply(comment_id: &str, verdict: Verdict) -> bool {
-    let (new_status, expected) = match verdict {
-        // Publishing is only ever a promotion out of the queue.
-        Verdict::Publish => (STATUS_PUBLISHED, vec![STATUS_PENDING]),
+/// Each write is a compare-and-set on what the verdict was reached about, so a
+/// human decision or a later edit always stands:
+///
+/// - the `where` clause carries the status the write expects, so if a moderator
+///   got there first the update matches nothing;
+/// - it carries the body that was classified, so a comment edited after it was
+///   queued is not published (or marked spam) on a verdict about other text.
+fn apply(comment_id: &str, verdict: Verdict, body: &str, status_at_insert: Option<i64>) -> bool {
+    let new_status = match verdict {
+        Verdict::Publish => STATUS_PUBLISHED,
         // A hold is what the comment is already doing.
         Verdict::Hold => return false,
-        // Spam applies to a pending comment and to one already visible: taking
-        // spam down after the fact is the point of classifying asynchronously.
-        Verdict::Spam => (STATUS_SPAM, vec![STATUS_PENDING, STATUS_PUBLISHED]),
+        Verdict::Spam => STATUS_SPAM,
     };
 
-    for from in expected {
+    for from in expected_statuses(verdict, status_at_insert) {
         let data = json!({ "status": new_status });
-        let where_clause = json!({ "id": comment_id, "status": from });
+        let where_clause = json!({ "id": comment_id, "status": from, "body": body });
 
         match db_host::update(COMMENT_TABLE, &data, &where_clause) {
             Ok(0) => continue,
@@ -330,6 +362,25 @@ fn apply(comment_id: &str, verdict: Verdict) -> bool {
     }
 
     false
+}
+
+/// The statuses a verdict may move a comment out of.
+///
+/// Publishing is only ever a promotion out of the queue. Spam applies to the
+/// status the comment was created in, pending or published (taking spam down
+/// after the fact is the point of classifying asynchronously), and to nothing
+/// else: a pending comment a moderator has since approved stays approved.
+fn expected_statuses(verdict: Verdict, status_at_insert: Option<i64>) -> Vec<i64> {
+    match verdict {
+        Verdict::Publish => vec![STATUS_PENDING],
+        Verdict::Hold => Vec::new(),
+        Verdict::Spam => match status_at_insert {
+            Some(STATUS_PUBLISHED) => vec![STATUS_PUBLISHED],
+            // A job with no recorded status is treated as the narrower case.
+            Some(STATUS_PENDING) | None => vec![STATUS_PENDING],
+            Some(_) => Vec::new(),
+        },
+    }
 }
 
 /// Truncate on a character boundary, so a multi-byte character cannot split.
@@ -394,8 +445,33 @@ mod tests {
     #[test]
     fn a_hold_verdict_writes_nothing() {
         assert!(
-            !apply("00000000-0000-0000-0000-000000000000", Verdict::Hold),
+            !apply(
+                "00000000-0000-0000-0000-000000000000",
+                Verdict::Hold,
+                "text",
+                Some(STATUS_PENDING)
+            ),
             "a hold must not touch the row"
+        );
+    }
+
+    /// A spam verdict never reverses a moderator: it moves a comment only out of
+    /// the status it was created in.
+    #[test]
+    fn a_spam_verdict_applies_only_from_the_status_at_insert() {
+        assert_eq!(
+            expected_statuses(Verdict::Spam, Some(STATUS_PENDING)),
+            vec![STATUS_PENDING]
+        );
+        assert_eq!(
+            expected_statuses(Verdict::Spam, Some(STATUS_PUBLISHED)),
+            vec![STATUS_PUBLISHED]
+        );
+        assert_eq!(expected_statuses(Verdict::Spam, None), vec![STATUS_PENDING]);
+        assert!(expected_statuses(Verdict::Spam, Some(STATUS_SPAM)).is_empty());
+        assert_eq!(
+            expected_statuses(Verdict::Publish, Some(STATUS_PUBLISHED)),
+            vec![STATUS_PENDING]
         );
     }
 
@@ -443,6 +519,21 @@ mod tests {
 
         assert_eq!(result.get("verdict").and_then(|v| v.as_str()), Some("hold"));
         assert_eq!(result.get("applied").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    /// The request is a Chat request with no temperature on the wire.
+    #[test]
+    fn the_classification_request_is_chat_with_no_temperature() {
+        let request = classification_request(&json!({ "comment_id": "c1" }), "hello");
+        let wire = serde_json::to_value(&request).unwrap();
+
+        assert_eq!(wire.get("operation").and_then(|v| v.as_str()), Some("chat"));
+        let options = wire.get("options").cloned().unwrap_or_default();
+        assert!(
+            options.get("temperature").is_none_or(Value::is_null),
+            "no temperature may be sent, got {wire}"
+        );
+        assert_eq!(options.get("max_tokens").and_then(|v| v.as_u64()), Some(64));
     }
 
     #[test]

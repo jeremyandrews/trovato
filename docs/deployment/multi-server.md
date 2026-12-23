@@ -115,6 +115,8 @@ The published image, `ghcr.io/jeremyandrews/trovato`, holds under `/app`:
   rules come from its `field_rules` variable
   ([its README](../../plugins/trovato_field_access_ref/README.md)), so a site
   can have field level access rules without building a plugin of its own.
+  `trovato_mail_postmark`, also disabled, sends mail through Postmark
+  ([Mail through a plugin](mail-slot.md)).
 - `templates/` and `static/`.
 
 MCP needs no process of its own: the `trovato` server answers it at `/mcp`, over HTTP, to a client holding an API token (`docs/mcp.md`). Sessions are kept in Redis, so any server answers any request, and a proxy in front must forward `/mcp` unbuffered, with its `Authorization` header.

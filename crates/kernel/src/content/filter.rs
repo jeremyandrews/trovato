@@ -2460,6 +2460,56 @@ mod policy_tests {
         }
         assert_eq!(strip_html(input), "ab");
     }
+
+    // SECURITY REGRESSION TEST: RUSTSEC-2026-0716 (XSS). ammonia before 4.2.7
+    // took MathML's `<set href>` for the SVG animation tag of the same name
+    // and never checked the address. No fixed policy allows `math` or `set`,
+    // but a stored format may list any tag but `script` and `style`, so the
+    // format that allows exactly what the attack needs is cleaned here too.
+    #[test]
+    fn no_policy_keeps_a_javascript_link_on_a_mathml_set() {
+        // The advisory's payload, then the same with a handler and a script.
+        let payloads = [
+            r#"
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+            <set href="javascript:alert(1)"><mi>x</mi></set>
+        </math>
+    "#,
+            r#"<math><set href="JavaScript:alert(1)" onclick="alert(1)"><mi>x</mi></set><script>alert(1)</script></math>"#,
+        ];
+        let tags = ["math", "mi", "set"].map(String::from);
+        let attributes = [("set".to_string(), vec!["href".to_string()])].into();
+        let configured = ConfiguredHtmlFilter::new(&tags, &attributes);
+        // The format does keep the element and a web address on it, so what is
+        // missing below was removed for its scheme.
+        let safe = r#"<math><set href="https://example.com/"><mi>x</mi></set></math>"#;
+        assert_eq!(configured.process(safe), safe);
+
+        for payload in payloads {
+            let mut cleaned: Vec<(String, String)> = [
+                Policy::Basic,
+                Policy::FilteredHtml,
+                Policy::TrustedHtml,
+                Policy::PageBuilder,
+                Policy::Markdown,
+                Policy::Display,
+            ]
+            .into_iter()
+            .map(|policy| {
+                let out = FilterPipeline::sanitize(policy, payload);
+                (format!("{policy:?}"), out)
+            })
+            .collect();
+            cleaned.push(("strip_html".to_string(), strip_html(payload)));
+            cleaned.push(("configured".to_string(), configured.process(payload)));
+            for (name, out) in cleaned {
+                let lower = out.to_ascii_lowercase();
+                for banned in ["<script", "onclick", "javascript:", "alert("] {
+                    assert!(!lower.contains(banned), "{name} keeps {banned}: {out}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

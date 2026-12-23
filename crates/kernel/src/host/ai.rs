@@ -487,9 +487,12 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         _ => crate::services::ai_switch::AiFeature::Generation,
                     };
                     if let Err(disabled) = ai_svc.ai_allowed(feature).await {
-                        // Provider configuration is unavailable when its database is unreachable.
+                        // Settings that cannot be read are a failure to retry,
+                        // not a site with no provider: a plugin that skips its
+                        // work on `ERR_AI_NO_PROVIDER` must not lose a job to a
+                        // database blip.
                         return if disabled.unavailable {
-                            host_errors::ERR_AI_NO_PROVIDER
+                            host_errors::ERR_AI_REQUEST_FAILED
                         } else {
                             host_errors::ERR_AI_DISABLED
                         };
@@ -527,7 +530,7 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                                 error = %e,
                                 "failed to resolve AI provider"
                             );
-                            return host_errors::ERR_AI_NO_PROVIDER;
+                            return host_errors::ERR_AI_REQUEST_FAILED;
                         }
                     };
 

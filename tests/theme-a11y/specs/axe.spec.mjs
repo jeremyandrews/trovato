@@ -18,6 +18,33 @@ eachView(async (page, view) => {
   expect(violations).toEqual([]);
 }, 'axe');
 
+// Links in the page builder's blocks on its dark and brand bands, and in a
+// pale summary box inside one, on the theme's own page and colours. The blocks
+// are added as templates/pb/ draws them, with their stylesheet last, as a
+// Landing page has them. axe leaves a link of exactly its background's colour
+// undecided, so undecided fails too.
+const BLOCKS = (band) => `<section class="pb-section pb-section--pad-default pb-bg--${band}">
+  <div class="pb-text-block"><p>Words and <a href="#band">a link</a>.</p></div>
+  <div class="pb-feature"><div class="pb-feature__text"><a href="#band" class="pb-feature__link">Learn more</a></div></div>
+  <figure class="pb-youtube"><figcaption class="pb-youtube__transcript"><a href="#band">View transcript</a></figcaption></figure>
+  <aside class="pb-summary pb-summary--info"><div class="pb-text-block"><a href="#band">A link in the box</a></div></aside>
+</section>`;
+eachView(async (page) => {
+  await page.addStyleTag({ url: '/static/css/page-builder.css' });
+  for (const band of ['dark', 'brand']) {
+    await page.locator('main').evaluate((main, blocks) => { main.innerHTML = blocks; }, BLOCKS(band));
+    const unread = async (selector) => {
+      const { violations, incomplete } = await new AxeBuilder({ page })
+        .withRules(['color-contrast']).include(selector).analyze();
+      return [...violations, ...incomplete].flatMap((r) => r.nodes.map((n) => n.target.join(' ')));
+    };
+    expect(await unread('main a'), `links on a ${band} band`).toEqual([]);
+    await page.locator('.pb-feature__link').hover();
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
+    expect(await unread('.pb-feature__link'), `a hovered link on a ${band} band`).toEqual([]);
+  }
+}, 'block links', { sizes: [{ width: 1440, height: 900 }], list: pages.filter(([name]) => name === 'front') });
+
 // Stock with an owner's colours, in both modes since the owner follows the
 // device. A footer tile is added as the tile service draws one, and the
 // current menu link is checked hovered: the places a reversed pair or a hover

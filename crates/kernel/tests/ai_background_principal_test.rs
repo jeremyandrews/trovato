@@ -14,15 +14,17 @@
 //!
 //! - **Background principal** (`UserContext::system_unloaded()`): the `ai_background`
 //!   capability clears authorization, so the call proceeds to provider
-//!   resolution. No provider is configured against the (never-connected) test
-//!   pool, so the host returns `ERR_AI_NO_PROVIDER` — proof that authorization
-//!   passed rather than being denied.
+//!   resolution. The test pool points at a port nothing listens on, so the AI
+//!   settings cannot be read and the host returns `ERR_AI_REQUEST_FAILED`, the
+//!   retryable failure, rather than `ERR_AI_NO_PROVIDER`: proof that
+//!   authorization passed rather than being denied, and that unreadable settings
+//!   are never reported as a site with no provider.
 //! - **Anonymous web** (`UserContext::anonymous()`): the permission gate denies
 //!   the call with `ERR_AI_PERMISSION_DENIED` **before** provider resolution,
 //!   proving the web denial is byte-for-byte intact even for a plugin that holds
 //!   the background capability.
 //!
-//! The two codes are distinct (`-20` vs `-27`), so a background principal and a
+//! The two codes are distinct (`-21` vs `-27`), so a background principal and a
 //! web caller are unambiguously separable through the real host path.
 
 use std::path::{Path, PathBuf};
@@ -61,16 +63,26 @@ fn dispatcher_with_fixture() -> Arc<TapDispatcher> {
     Arc::new(TapDispatcher::new(Arc::clone(&runtime), registry))
 }
 
-/// A never-connected lazy pool: the AI provider service is present (so the host
-/// clears the "no AI service" check), but has no configured provider, so provider
-/// resolution fails with `ERR_AI_NO_PROVIDER` for any call that clears authz.
+/// A lazy pool on a port nothing listens on: the AI provider service is present
+/// (so the host clears the "no AI service" check), but its settings cannot be
+/// read, so any call that clears authz fails with `ERR_AI_REQUEST_FAILED`.
+/// (It used to point at `localhost/trovato`, which on a machine with that
+/// database could read real settings and reach a real provider.)
 fn lazy_pool() -> sqlx::PgPool {
-    sqlx::postgres::PgPool::connect_lazy("postgres://localhost/trovato").expect("lazy pool")
+    // A short wait: the first connection is refused at once, and the default
+    // thirty second acquire timeout would only make the test slow.
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
+        .connect_lazy("postgres://trovato:trovato@127.0.0.1:1/unreachable")
+        .expect("lazy pool")
 }
 
 /// Build a background `RequestState` whose services carry a present-but-empty AI
 /// provider service and the fixture's runtime (for tap dispatch).
 fn state_with(user: UserContext, runtime: Arc<PluginRuntime>) -> RequestState {
+    // A reqwest client needs a TLS provider, and no `TestApp` here installs
+    // one: run alone, the target panicked "No provider set".
+    trovato_kernel::tls::install_crypto_provider();
     let db = lazy_pool();
     let ai_providers = Some(Arc::new(AiProviderService::new(db.clone())));
     let services = RequestServices::for_background(db, ai_providers, None, reqwest::Client::new())
@@ -97,11 +109,12 @@ async fn background_principal_with_capability_passes_authorization() {
         .await
         .expect("fixture implements tap_cron");
 
-    // Capability holds ⇒ authorization clears; with no provider configured the
-    // host reaches resolution and returns ERR_AI_NO_PROVIDER — NOT a denial.
+    // Capability holds ⇒ authorization clears; the host then cannot read the AI
+    // settings and returns the retryable ERR_AI_REQUEST_FAILED, NOT a denial,
+    // and not ERR_AI_NO_PROVIDER, which a plugin may take as "skip this work".
     assert_eq!(
         ai_code(&result.output),
-        host_errors::ERR_AI_NO_PROVIDER as i64,
+        host_errors::ERR_AI_REQUEST_FAILED as i64,
         "background principal with ai_background must clear authz (reach provider resolution), \
          not be denied"
     );
