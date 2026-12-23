@@ -517,7 +517,18 @@ fn the_preview_of_an_account_that_is_gone_says_so_and_is_not_an_error() {
 fn the_admin_delete_page_of_an_account_that_is_gone_is_not_found() {
     run_test(async {
         let app = shared_app().await;
-        let (_, cookies) = common::owned_login(app, "b575au_admin", true).await;
+        // Not an administrator: an administrator account this test removed
+        // could be the one another test's deletion counted on, and the
+        // last administrator guard would refuse that deletion.
+        let (manager, cookies) =
+            common::user_holding(app, "b575au_manager", &["administer users"]).await;
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(manager)
+                .execute(&db)
+                .await;
+        });
         let gone = vanished_account(app).await;
         let response = app
             .request_with_cookies(
