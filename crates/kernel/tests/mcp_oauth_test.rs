@@ -1034,7 +1034,7 @@ fn an_oauth_token_has_the_same_rights_on_the_json_api() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let mut over_api: Vec<String> = body["tools"]
+        let mut over_api: Vec<String> = body["items"]
             .as_array()
             .unwrap()
             .iter()

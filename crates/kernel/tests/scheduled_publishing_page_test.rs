@@ -43,7 +43,6 @@ const KNOWN_UNROUTED: &[&str] = &[
     "/admin/config/image-styles",
     "/admin/config/locale",
     "/admin/config/locale/import",
-    "/admin/config/oauth",
     "/admin/config/seo",
     "/admin/categories",
 ];

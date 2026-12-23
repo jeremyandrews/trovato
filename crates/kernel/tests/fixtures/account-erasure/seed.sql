@@ -30,6 +30,10 @@ BEGIN
         VALUES (u,shared_item) ON CONFLICT DO NOTHING;
         INSERT INTO webauthn_credentials (id,user_id,credential_id,passkey_json)
         VALUES (u,u,u::text,'{}') ON CONFLICT DO NOTHING;
+        INSERT INTO oauth_consent (id,user_id,tenant_id,client_id,scope,requested,redirect_uri,created,changed)
+        VALUES (u,u,'0193a5a0-0001-7000-8000-000000000001','erasure-test','content:read','content:read','https://client.example/cb',1,1) ON CONFLICT DO NOTHING;
+        INSERT INTO oauth_token_family (id,consent_id,scope,refresh_id,created,expires)
+        VALUES (u,u,'content:read',u,1,2) ON CONFLICT DO NOTHING;
         INSERT INTO recovery_codes (id,user_id,code_hash)
         VALUES (u,u,u::text) ON CONFLICT DO NOTHING;
         INSERT INTO recovery_email_challenges (id,user_id,flow_id,code_hash,expires_at)

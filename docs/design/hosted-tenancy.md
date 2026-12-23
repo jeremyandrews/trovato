@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 126 tables: 87 site, 21 both, 18 operator (site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 129 tables: 90 site, 21 both, 18 operator (site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -217,6 +217,9 @@ so 29 are open.
 | `message_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `not_found_log` | site | `tenant_id` | `tenant_id` | - | B585 |
 | `oauth_client` | site | none | `tenant_id` | V26 | plugin `trovato_oauth2` |
+| `oauth_consent` | site | `tenant_id` | not exported | - | plugin `trovato_oauth2`; tokens name the site's address, so people consent again after a move |
+| `oauth_registered_client` | site | `tenant_id` | not exported | - | plugin `trovato_oauth2`; a client registers again |
+| `oauth_token_family` | site | `consent_id` | not exported | - | plugin `trovato_oauth2`; transient |
 | `pagefind_index_status` | site | none | rebuilt | V16 | plugin `trovato_search` |
 | `password_reset_tokens` | site | `user_id` | not exported | - | transient |
 | `pending_file_erasure` | operator | none | - | - | storage retry queue |

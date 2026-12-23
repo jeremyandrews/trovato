@@ -25,7 +25,8 @@
 /// stripping a language prefix.
 const RESERVED_PREFIXES: &[&str] = &[
     "/admin", "/api", "/static", "/files", "/file", "/install", "/oauth", "/health", "/search",
-    "/cron", "/_tenant", "/_theme", "/_in",
+    "/cron", "/_tenant", "/_theme", "/_in", "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-authorization-server",
 ];
 
 /// Whether `path` itself, taken literally, is a kernel system path.

@@ -309,8 +309,9 @@ struct ConnectedRow {
 
 /// GET /user/connected-apps
 async fn connected(State(state): State<AppState>, session: Session) -> Response {
-    let Some(user) = helpers::session_user(&state, &session).await else {
-        return Redirect::to("/user/login?destination=/user/connected-apps").into_response();
+    let user = match helpers::require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
     };
     let viewer = helpers::user_context_for(&state, &user).await;
     let apps: Vec<ConnectedRow> = match oauth::consents_of(state.db(), user.id).await {
@@ -356,8 +357,9 @@ async fn disconnect(
     PostedBody(pairs): PostedBody<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let Some(user) = helpers::session_user(&state, &session).await else {
-        return Redirect::to("/user/login?destination=/user/connected-apps").into_response();
+    let user = match helpers::require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
     };
     let viewer = helpers::user_context_for(&state, &user).await;
     let form_state = match admin_form::check_as(

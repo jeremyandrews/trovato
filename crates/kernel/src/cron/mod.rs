@@ -1945,6 +1945,23 @@ impl CronService {
             _ => {}
         }
 
+        // Remove the OAuth sign ins that expired and the clients nobody used.
+        match bounded(
+            "cleanup_oauth",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_oauth(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "removed expired OAuth sign ins and unused clients");
+                tasks_run.push(format!("cleanup_oauth: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to clean up after OAuth"),
+            _ => {}
+        }
+
         // Close the proposals nobody decided in time.
         match bounded(
             "expire_tool_proposals",

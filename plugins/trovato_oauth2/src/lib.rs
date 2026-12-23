@@ -1,7 +1,9 @@
-//! OAuth2 provider plugin for Trovato.
+//! OAuth 2.1 for Trovato: how an app is let in to `/mcp` and the JSON API.
 //!
-//! Provides OAuth2 authorization server with JWT token issuance,
-//! supporting authorization_code, client_credentials, and refresh_token grants.
+//! This plugin holds the tables, the permission and the switch; the kernel
+//! serves the authorization server while it is enabled
+//! (`crates/kernel/src/routes/oauth.rs`), with the authorization code and
+//! refresh token grants.
 
 use trovato_sdk::prelude::*;
 
@@ -16,7 +18,7 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuDefinition> {
     vec![
-        MenuDefinition::new("/admin/config/oauth", "OAuth Clients")
+        MenuDefinition::new("/admin/config/oauth", "Connected apps")
             .permission("administer oauth clients")
             .parent("/admin/config"),
     ]
