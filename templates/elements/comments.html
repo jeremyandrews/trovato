@@ -40,6 +40,8 @@
             <h{{ level }} class="comment__heading">
                 <span class="comment__author">{% if comment.author_url %}<a href="{{ comment.author_url }}">{{ author }}</a>{% else %}{{ author }}{% endif %}</span>
                 <time class="comment__date" datetime="{{ comment.created }}">{{ comment.created | format_date(time=true) }}</time>
+                {#- A theme that says whom a reply answers in its heading puts it here. #}
+                {%- include "elements/comment-re.html" ignore missing %}
                 {% if comment.subject %}<span class="comment__subject">{{ comment.subject }}</span>{% endif %}
             </h{{ level }}>
             {# Shown by base.css where the indent no longer shows the parent: its
@@ -76,7 +78,10 @@
             </footer>
             {% endif %}
         </article>
-        {% if comment.replies_follow %}<ol class="comments__replies" role="list">{% else %}</li>{% for _ in range(end=comment.lists_closed) %}</ol></li>{% endfor %}{% endif %}
+        {#- A theme that wraps each thread's replies opens and closes its wrapper
+            in these two. #}
+        {%- if comment.thread_replies %}{% include "elements/comment-replies-start.html" ignore missing %}{% endif %}
+        {% if comment.replies_follow %}<ol class="comments__replies" role="list">{% else %}</li>{% for _ in range(end=comment.lists_closed) %}</ol>{% if loop.last and comment.ends_thread %}{% include "elements/comment-replies-end.html" ignore missing %}{% endif %}</li>{% endfor %}{% endif %}
         {% endfor %}
     </ol>
     {# A long thread is paged at the content type's count. #}

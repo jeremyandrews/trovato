@@ -60,7 +60,7 @@ pub fn render_blocks(blocks: &[Value]) -> String {
         };
         html.push_str(&rendered);
     }
-    html
+    super::readable::readable(html)
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +173,9 @@ fn render_code(data: &Value) -> String {
 
 /// A code block as the kernel draws one, for the block editor's code block
 /// and Markdown's fenced code alike: `<pre><code>`, highlighted as `tok-`
-/// classed spans when syntect knows the language. The block is named by a
+/// classed spans when syntect knows the language, but for a patch: its lines
+/// are escaped text, which [`readable`](super::readable::readable) classes at
+/// the end of a text format or of [`render_blocks`]. The block is named by a
 /// `language-<name>` class only when syntect knows `language`, lowercased,
 /// and it is a name ([`crate::theme::is_language_name`]), so the class is
 /// one of syntect's own names, never an arbitrary string a writer typed.
@@ -196,6 +198,12 @@ pub(crate) fn is_known_language(name: &str) -> bool {
     syntax_for(name).is_some()
 }
 
+/// Whether `language` names a patch, whose lines
+/// [`readable`](super::readable::readable) classes instead of syntect.
+pub(super) fn is_diff(language: &str) -> bool {
+    matches!(language, "diff" | "patch")
+}
+
 fn draw_code_block(code: &str, language: &str, highlighted: bool) -> String {
     let name = language.trim().to_ascii_lowercase();
     let syntax = syntax_for(&name);
@@ -206,7 +214,7 @@ fn draw_code_block(code: &str, language: &str, highlighted: bool) -> String {
         _ => String::new(),
     };
     let body = syntax
-        .filter(|_| highlighted)
+        .filter(|_| highlighted && !is_diff(&name))
         .and_then(|syntax| highlight(code, syntax))
         .unwrap_or_else(|| html_escape(code));
     format!("<pre><code{class}>{body}</code></pre>")
@@ -516,7 +524,7 @@ mod tests {
             }
         })];
         let html = render_blocks(&blocks);
-        assert!(html.contains("<blockquote>"));
+        assert!(html.contains("<blockquote class=\"quote-depth-1\">"));
         assert!(html.contains("<p>To be or not to be.</p>"));
         assert!(html.contains("<cite>Shakespeare</cite>"));
         assert!(html.contains("</blockquote>"));
@@ -529,8 +537,10 @@ mod tests {
             "data": { "text": "Just a quote." }
         })];
         let html = render_blocks(&blocks);
-        assert!(html.contains("<blockquote><p>Just a quote.</p></blockquote>"));
-        assert!(!html.contains("<cite>"));
+        assert_eq!(
+            html,
+            "<blockquote class=\"quote-depth-1\"><p>Just a quote.</p></blockquote>"
+        );
     }
 
     #[test]
@@ -544,7 +554,10 @@ mod tests {
         })];
         let html = render_blocks(&blocks);
         assert!(
-            html.contains("<pre><code class=\"language-rust\">"),
+            html.starts_with(
+                "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code: rust\">\
+                 <code class=\"language-rust\">"
+            ),
             "Expected language class in output, got: {html}"
         );
         // syntect produces <span> tags for highlighted tokens
@@ -596,13 +609,18 @@ mod tests {
             assert_eq!(code_block("a < b", language), expected, "{language}");
             assert_eq!(plain_code_block("a < b", language), expected, "{language}");
         }
-        for language in ["Rust", "rs", " rust ", "diff"] {
+        for language in ["Rust", "rs", " rust "] {
             let html = code_block("fn f() {}", language);
             assert!(
                 html.starts_with(r#"<pre><code class="language-"#) && html.contains("tok-"),
                 "{language}: {html}"
             );
         }
+        // A patch is named and left to `readable`, whatever the case it is typed in.
+        assert_eq!(
+            code_block("+a", "Diff"),
+            r#"<pre><code class="language-diff">+a</code></pre>"#
+        );
         assert_eq!(
             plain_code_block("fn f() {}", "Rust"),
             r#"<pre><code class="language-rust">fn f() {}</code></pre>"#

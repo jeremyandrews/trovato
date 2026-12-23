@@ -7460,6 +7460,7 @@ dependencies = [
  "trovato-sdk",
  "trovato-search-index",
  "unicode-normalization",
+ "unicode-width",
  "url",
  "urlencoding",
  "uuid",
