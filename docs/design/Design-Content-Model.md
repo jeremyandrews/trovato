@@ -515,7 +515,7 @@ is the answer:
    deleted is the delete's own check); to create one, `administer media` or
    `create media`. "Used by an item the viewer may view" is a fact the caller
    reads (`ItemFacts::used_by_viewable`): the item reference index names the
-   content items of the media item's blog whose own values use it, and the
+   content items of the media item's site whose own values use it, and the
    item check runs on each, stopping at the first the viewer may view. No
    other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
    each kind's own part replaces the deny with its rule.
@@ -566,7 +566,7 @@ through a group or another stage is left to the check, so the SQL never admits
 a media row the check refuses. "The media the viewer may use" (the library,
 the browse API, the picker) is `access::media::may_use_sql`, read through
 `content::media::may_use_among` and `may_use_page`: every media item of the
-blog for a holder of `access media overview`, `edit any media` or `administer
+site for a holder of `access media overview`, `edit any media` or `administer
 media`, and their own for anyone else signed in.
 
 | Listing | Predicate | Kind |

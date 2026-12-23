@@ -555,12 +555,12 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
         .or_else(|| types.iter().find(|t| t.name == FALLBACK_TYPE))
 }
 
-/// Which of `ids` are media items of the current blog `viewer` may use
+/// Which of `ids` are media items of the current site `viewer` may use
 /// (BG15 part 4): [`crate::access::media::may_use_sql`] over the rows, in the
 /// order of their ids. The library, the browse API and the picker read the
-/// media a viewer may use through this or [`may_use_page`]. The blog is the
+/// media a viewer may use through this or [`may_use_page`]. The site is the
 /// request's site, or the default tenant outside one
-/// ([`crate::tenant_scope::write_tenant`]), so a media item of another blog
+/// ([`crate::tenant_scope::write_tenant`]), so a media item of another site
 /// is never among them.
 pub async fn may_use_among(
     pool: &sqlx::PgPool,
@@ -582,7 +582,7 @@ pub async fn may_use_among(
         .context("list the media the viewer may use")
 }
 
-/// Up to `limit` of the media items of the current blog `viewer` may use,
+/// Up to `limit` of the media items of the current site `viewer` may use,
 /// in the order of their ids, starting after `after` (the last id of the
 /// page before, or `None` for the first page). See [`may_use_among`].
 pub async fn may_use_page(

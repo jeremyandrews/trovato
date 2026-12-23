@@ -3954,7 +3954,7 @@ impl ItemService {
 
     /// The media rule's fact "used by an item the viewer may view"
     /// ([`crate::access::ItemFacts::used_by_viewable`], BG15 part 4): whether
-    /// a content item of the media item's own blog, whose own row's values
+    /// a content item of the media item's own site, whose own row's values
     /// use it (an `item_reference` row on the source's stage), is one `user`
     /// may view, by the item check. Read in pages of sources and stopping at
     /// the first visible one. A source that cannot be read, or whose check

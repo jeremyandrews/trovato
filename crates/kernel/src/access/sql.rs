@@ -322,7 +322,7 @@ fn media_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(Str
 }
 
 /// "Used by an item the viewer may view" over the `item` row (a media row):
-/// a content item of the row's own blog, on Live and in no group, whose Live
+/// a content item of the row's own site, on Live and in no group, whose Live
 /// values use it (an `item_reference` row) and which the content rule admits
 /// to the viewer. `None` when the content rule admits no source. The item
 /// check also counts a source a group or a stage other than Live opens to the

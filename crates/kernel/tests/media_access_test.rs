@@ -9,12 +9,12 @@
 //! is not visible to the anonymous visitor and is to the draft's author, an
 //! unpublished media item a published post uses is visible to its readers,
 //! and the SQL site rule admits exactly what the item check allows. Second,
-//! "the media the viewer may use": every media item of the blog for a holder
+//! "the media the viewer may use": every media item of the site for a holder
 //! of `access media overview`, `edit any media` or `administer media`, the
-//! viewer's own for anyone else, and never a media item of another blog.
+//! viewer's own for anyone else, and never a media item of another site.
 //!
 //! Each test owns its content type, its media type, its users, its items, its
-//! reference rows and its second blog, and removes them when it ends.
+//! reference rows and its second site, and removes them when it ends.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`).
 
@@ -190,21 +190,21 @@ impl Fixture {
         .expect("a reference row");
     }
 
-    /// A second blog, removed when the test ends.
-    async fn other_blog(&self) -> Uuid {
+    /// A second site, removed when the test ends.
+    async fn other_site(&self) -> Uuid {
         let id = Uuid::now_v7();
         sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
             .bind(id)
             .bind(format!("bg15e_{}", id.simple()))
             .execute(&self.app.db)
             .await
-            .expect("create a second blog");
+            .expect("create a second site");
         self.tenants.lock().unwrap().push(id);
         id
     }
 
-    /// Move `item` to the blog `tenant`, its author the blog's copy of
-    /// `author`: content names an author of its own blog.
+    /// Move `item` to the site `tenant`, its author the site's copy of
+    /// `author`: content names an author of its own site.
     async fn move_to(&self, item: Uuid, tenant: Uuid, author: Uuid) {
         let author = self.app.account_on(tenant, author).await;
         sqlx::query("UPDATE item SET tenant_id = $2, author_id = $3 WHERE id = $1")
@@ -213,7 +213,7 @@ impl Fixture {
             .bind(author)
             .execute(&self.app.db)
             .await
-            .expect("move the item to the second blog");
+            .expect("move the item to the second site");
     }
 
     /// Whether `ctx` may `op` the item `id`, by the item check.
@@ -345,9 +345,9 @@ fn a_media_item_is_visible_wherever_an_item_using_it_is() {
     });
 }
 
-/// "The media the viewer may use": every media item of the blog for the
+/// "The media the viewer may use": every media item of the site for the
 /// three media permissions that see all, the viewer's own for anyone else,
-/// and never another blog's.
+/// and never another site's.
 #[test]
 fn the_media_the_viewer_may_use() {
     run_test(async {
@@ -362,8 +362,8 @@ fn the_media_the_viewer_may_use() {
         let b_published = f.media(b, true).await;
         let b_unpublished = f.media(b, false).await;
         let elsewhere = f.media(b, false).await;
-        let blog = f.other_blog().await;
-        f.move_to(elsewhere, blog, b).await;
+        let site = f.other_site().await;
+        f.move_to(elsewhere, site, b).await;
         // A content item is never media, whoever wrote it.
         let a_post = f.post(a, true).await;
 
@@ -376,7 +376,7 @@ fn the_media_the_viewer_may_use() {
             a_post,
         ];
         let set = |ids: &[Uuid]| ids.iter().copied().collect::<BTreeSet<Uuid>>();
-        let this_blog = set(&[a_published, a_unpublished, b_published, b_unpublished]);
+        let this_site = set(&[a_published, a_unpublished, b_published, b_unpublished]);
 
         let cases: Vec<(&str, UserContext, BTreeSet<Uuid>)> = vec![
             ("a", reader(a, &[]), set(&[a_published, a_unpublished])),
@@ -390,22 +390,22 @@ fn the_media_the_viewer_may_use() {
             (
                 "overview",
                 reader(staff, &["access media overview"]),
-                this_blog.clone(),
+                this_site.clone(),
             ),
             (
                 "edit any",
                 reader(staff, &["edit any media"]),
-                this_blog.clone(),
+                this_site.clone(),
             ),
             (
                 "administer",
                 reader(staff, &["administer media"]),
-                this_blog.clone(),
+                this_site.clone(),
             ),
             (
                 "site administrator",
                 UserContext::administrator(staff, vec![]),
-                this_blog.clone(),
+                this_site.clone(),
             ),
         ];
         let first = mine.iter().min().copied().unwrap();
@@ -433,9 +433,9 @@ fn the_media_the_viewer_may_use() {
             }
         }
 
-        // On the second blog, only its own media item, whoever asks.
+        // On the second site, only its own media item, whoever asks.
         let scope = Scope {
-            tenant: blog,
+            tenant: site,
             network_host: false,
         };
         for (label, ctx, _) in &cases {
@@ -444,10 +444,10 @@ fn the_media_the_viewer_may_use() {
                 trovato_kernel::content::media::may_use_among(&app.db, ctx, &mine),
             )
             .await
-            .expect("the media the viewer may use on the second blog");
+            .expect("the media the viewer may use on the second site");
             assert!(
                 among.iter().all(|id| *id == elsewhere),
-                "{label}: the second blog shows only its own media: {among:?}"
+                "{label}: the second site shows only its own media: {among:?}"
             );
         }
         let staff_there = tenant_scope::scope(
@@ -459,7 +459,7 @@ fn the_media_the_viewer_may_use() {
             ),
         )
         .await
-        .expect("administer media on the second blog");
+        .expect("administer media on the second site");
         assert_eq!(staff_there, vec![elsewhere]);
     });
 }

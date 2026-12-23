@@ -494,9 +494,9 @@ own/any wording, and two administration permissions:
 The six editor permissions are the first four rows: `access media overview`, `create media`, `edit own media`, `edit any media`, `delete own media` and `delete any media`; edit and delete share a row each. No permission is needed to see a media item
 through an item that uses it: that is the item's access, as it is a file's
 today. **The media the viewer may use** (in the picker and the browse API) are
-every media item of the blog, published or not, for a holder of `access media
+every media item of the site, published or not, for a holder of `access media
 overview`, `edit any media` or `administer media` (authors keep seeing every
-file of their blog, as `access files` gives them today); for anyone else signed
+file of their site, as `access files` gives them today); for anyone else signed
 in, the media items they uploaded; for the anonymous visitor, none. It is one
 SQL predicate, `access::media::may_use_sql`, read through
 `content::media::may_use_among` and `may_use_page`.
@@ -1055,7 +1055,7 @@ The three rules:
 
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
-| media | `administer media`, `access media overview` or `edit any media`, each for every media item of the blog, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
+| media | `administer media`, `access media overview` or `edit any media`, each for every media item of the site, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
 | tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): `administer tiles` only, because the role and audience conditions live on the placement, not the item | `administer tiles` | `administer tiles` |
 | menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to `administer menus` | `administer menus` (the item form's menu settings keep their gate) | `administer menus` |
 
@@ -1400,7 +1400,7 @@ store), BG11u (stages for non content kinds).
    and not another's; `administer media` sees all; `create media` creates;
    and, in `crates/kernel/tests/media_access_test.rs`, the used by fact through
    the item check and the SQL site rule, and "the media the viewer may use",
-   never another blog's. Failed on `main`: no media rule.
+   never another site's. Failed on `main`: no media rule.
    As built, the media rule also keeps the stage step (a missing stage, or an
    Internal one for the anonymous visitor, denies), so the Lean theorem that
    the anonymous visitor never gets an item on an Internal stage holds for
