@@ -214,6 +214,9 @@ docs_link() { # <id> <path> <title> <parent> <weight>
     printf 'id: %s\nmenu_name: docs\npath: %s\ntitle: %s\nparent_id: %s\nweight: %s\n' "$@"
     printf 'hidden: false\nplugin: core\nstage_id: 0193a5a0-0000-7000-8000-000000000001\ncreated: 1785542400\nchanged: 1785542400\n'
 }
+docs=("$WORK"/site/docs/item.*.yml)
+pages=${#docs[@]}
+[ -e "${docs[0]}" ] || { docs=(/dev/null); pages=0; } # a site with no documentation
 awk '
     FNR == 1 { flush(); id = weight = key = section = title = "" }
     /^id: / { id = $2; gsub(/\047|"/, "", id) }
@@ -222,8 +225,8 @@ awk '
     /^  section_key: / { key = $2 }
     /^  section: / { section = substr($0, 12) }
     function flush() { if (id != "" && weight != "" && key != "") print weight "\t" id "\t" key "\t" section "\t" title }
-    END { flush() }' "$WORK"/site/docs/item.*.yml | sort -n >"$WORK/docs-order"
-[ "$(wc -l <"$WORK/docs-order")" -eq "$(find "$WORK/site/docs" -name 'item.*.yml' | wc -l)" ] ||
+    END { flush() }' "${docs[@]}" </dev/null | sort -n >"$WORK/docs-order"
+[ "$(wc -l <"$WORK/docs-order")" -eq "$pages" ] ||
     { echo "setup.sh: a documentation page has no weight or section" >&2; exit 1; }
 seen=""
 sections=0
@@ -301,8 +304,11 @@ while IFS= read -r -d '' file; do
     mkdir -p "$WORK/$(dirname "$file")"
     cp "$SITE/$file" "$WORK/$file"
 done <"$WORK/static-files"
-mkdir -p "$WORK/static/photos"
-cp "$SITE/config/files/jeremy-andrews.jpg" "$WORK/static/photos/"
+photo=config/files/jeremy-andrews.jpg
+if [ -e "$SITE/$photo" ]; then
+    mkdir -p "$WORK/static/photos"
+    cp "$SITE/$photo" "$WORK/static/photos/"
+fi
 
 tar -C "$WORK" -cf - network retired site static | "${EXEC[@]}" tar -C "$STAGE" -xf -
 if [ -n "$(ls "$WORK/network")" ]; then
