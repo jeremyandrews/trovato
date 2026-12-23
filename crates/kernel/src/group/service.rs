@@ -491,7 +491,7 @@ impl GroupService {
     /// included), and the counts and the creator membership are written in
     /// the item's own transaction: no reader ever sees the group without
     /// them, and a failure leaves nothing behind. Every other create of an
-    /// item of a group type gives its group the same ([`GroupSeed`]).
+    /// item of a group type gives its group the same.
     pub async fn create_group(
         &self,
         group_type: &str,
