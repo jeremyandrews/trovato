@@ -69,10 +69,11 @@ export PATH="$WORK/bin:$PATH" SETUP_SCRIPT="$WORK/setup.sh"
 run() { bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1; }
 
 # 1. The network's front page alone: its config, what is stored already left
-# alone, then its pictures.
+# alone, then its pictures, every file the repository's directory holds.
+pictures="$(cd "$HERE/../../network-site/static" && find . -type f | sort | tr '\n' ' ')"
 if run network &&
     [[ "$(sed -n 1p "$STATE/imports")" == "import item.0193a5a0"*variable.site_front_page.yml*--skip-unchanged ]] &&
-    [[ "$(sed -n 2p "$STATE/imports")" == "static default: ./sites/agriturismo-puro.webp "* ]] &&
+    [[ "$(sed -n 2p "$STATE/imports")" == "static default: $pictures" && "$pictures" == *.webp* ]] &&
     [[ "$(wc -l <"$STATE/imports" | tr -d ' ')" == 2 ]]; then
     ok "the network's config and pictures are imported, and nothing else without --trovato-rs"
 else bad "the network's front page import"; cat "$STATE/imports"; fi

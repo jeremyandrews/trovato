@@ -4918,7 +4918,10 @@ rather than opening it.
   beside an accent rule, feature cards as a large picture over its words (the
   last of an odd number takes a row of its own), compact cards on a rule,
   three to a row or one, and a full width Call to Action as a deep band. A
-  footer with a menu is one row from 48rem.
+  footer with a menu is one row from 48rem. In every theme a link standing on
+  a section's dark or brand background takes the band's text colour,
+  underlined (`axe.spec.mjs`, "block links";
+  [before, above, and after](../images/bg116/links-on-bands.png)).
 - **The job** finds Manuale by itself. The project site gains a "News" link
   to its front page, so its menu marks where the reader is, and, for a theme
   with the `project` signature, a slogan: Bolina, Cronaca and Rivista set a
