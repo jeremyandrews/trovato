@@ -757,8 +757,10 @@ mod tests {
     fn the_menu_declares_its_page_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "route").collect();
-        assert_eq!(api.len(), 18);
+        // 18, and the map page (B627).
+        assert_eq!(api.len(), 19);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
+        assert!(api.iter().any(|m| m.callback == "show_map"));
         assert_eq!(
             api.iter()
                 .find(|m| m.callback == "upload_attachment")
