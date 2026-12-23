@@ -3357,7 +3357,14 @@ impl ItemService {
         let mut item_ids: Vec<Uuid> = files.iter().flat_map(|f| f.item_ids.clone()).collect();
         item_ids.sort();
         item_ids.dedup();
-        let items = Item::find_by_ids(&self.inner.pool, &item_ids).await?;
+        // A media item never vouches for a file here: serving through media is
+        // later work (BG15ga), and until then a file is served by the
+        // content items that use it, as before the media rule (BG15 part 4).
+        let items: Vec<Item> = Item::find_by_ids(&self.inner.pool, &item_ids)
+            .await?
+            .into_iter()
+            .filter(|item| item.kind != crate::content::kind::MEDIA_CODE)
+            .collect();
         let allowed = self.access_batch(&items, "view", viewer).await;
         let viewable: std::collections::HashSet<Uuid> = items
             .iter()
