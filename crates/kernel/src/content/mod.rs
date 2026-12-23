@@ -40,6 +40,7 @@ pub mod page_builder;
 pub mod page_builder_components;
 pub mod page_meta;
 pub mod preview;
+mod readable;
 mod record_type;
 pub mod reentry;
 pub mod references;
