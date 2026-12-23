@@ -2883,7 +2883,8 @@ async fn a_no_transaction_migration_is_not_watched() {
     let mut most = 0;
     while !run.is_finished() {
         let connections: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'b551_unwatched'",
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND application_name = 'b551_unwatched'",
         )
         .fetch_one(db.pool())
         .await
