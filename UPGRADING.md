@@ -136,9 +136,19 @@ Winch, so the second was not reachable here. The minimum Rust version stays
 ## The HTML sanitizer is ammonia 4.2.7 (RUSTSEC-2026-0716)
 
 **Who this affects:** a site with a text format of its own whose allowed tags
-include both `math` and `set`, with `href` allowed on `set`: such a format let a
-`javascript:` link through, and upgrading stops it. No format Trovato ships
-allows either tag, and nobody has to do anything beyond the upgrade.
+include both `math` and `set`, and that allows `href` on `set` with any value.
+Such a format let a `javascript:` link through, and upgrading stops it. A format
+that lists the values `href` may take, such as `href="https://*"`, already
+refused the link, and no format Trovato ships allows either tag.
+
+**What to do:** nothing, unless your site has such a format and keeps rendered
+pages, which may still hold a link from before the upgrade. Once every server is
+upgraded:
+
+- With `PAGE_CACHE_TTL` over 0, run `trovato cache clear`.
+- With `EDGE_CACHE_S_MAXAGE` over 0, purge everything from the CDN: at the CDN
+  itself, or under "Purge the CDN" on `/admin/config/performance` when a purge
+  plugin is enabled. `trovato cache clear` does not reach a CDN.
 
 ## Tag pages page by cursor; run `trovato aggregates rebuild` once
 
