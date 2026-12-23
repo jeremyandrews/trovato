@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -248,20 +249,29 @@ const WATCH_POLL: Duration = Duration::from_millis(50);
 
 impl Watch {
     /// Run `attempt`; when it fails on a lock timeout, say what it waited for.
-    pub(crate) async fn run<T>(self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
-        let Some(timeout) = self.timeout else {
-            return attempt.await;
-        };
-        let mut seen = None;
-        let result = tokio::select! {
-            biased;
-            result = attempt => result,
-            never = self.observe(timeout / 4, &mut seen) => match never {},
-        };
-        match (result, seen) {
-            (Err(e), Some(seen)) if is_lock_timeout(&e) => Err(e.context(seen)),
-            (result, _) => result,
-        }
+    ///
+    /// Boxed: the attempt and the watch side by side would otherwise sit
+    /// inline in every caller's future, up to the server's start, and that
+    /// overflowed a thread's stack.
+    pub(crate) fn run<'a, T: Send + 'a>(
+        self,
+        attempt: impl Future<Output = Result<T>> + Send + 'a,
+    ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(timeout) = self.timeout else {
+                return attempt.await;
+            };
+            let mut seen = None;
+            let result = tokio::select! {
+                biased;
+                result = attempt => result,
+                never = self.observe(timeout / 4, &mut seen) => match never {},
+            };
+            match (result, seen) {
+                (Err(e), Some(seen)) if is_lock_timeout(&e) => Err(e.context(seen)),
+                (result, _) => result,
+            }
+        })
     }
 
     /// After `delay`, which a statement that gets its lock never reaches, keep
