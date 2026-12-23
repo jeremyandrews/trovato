@@ -687,6 +687,27 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "oauth_consent",
+        kind: TableKind::Site,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "oauth_registered_client",
+        kind: TableKind::Site,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "oauth_token_family",
+        kind: TableKind::Site,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "pagefind_index_status",
         kind: TableKind::Site,
         export: ExportKey::Rebuilt,
@@ -1256,6 +1277,9 @@ pub const EXPORT_ORDER: &[&str] = &[
     "message_outbox",
     "not_found_log",
     "oauth_client",
+    "oauth_registered_client",
+    "oauth_consent",
+    "oauth_token_family",
     "pagefind_index_status",
     "password_reset_tokens",
     "plugin_queue",
@@ -1682,8 +1706,9 @@ mod tests {
         // (B484a) are two both and one operator; `gather_export_job` (BG11
         // part 15) is a both table, and so is `site_static_file` (BG85h);
         // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
-        // beside `image_style`.
-        assert_eq!(count(TableKind::Site), 88);
+        // beside `image_style`, and so are the three OAuth tables beside
+        // `oauth_client` (B419g).
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 18);
         assert_eq!(count(TableKind::Fixture), 10);

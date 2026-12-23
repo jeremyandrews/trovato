@@ -46,6 +46,11 @@
     <h2 class="account-page__section">{{ t(s="API tokens") }}</h2>
     <p>{{ t(s="A token lets a program use the site's API as you.") }}
     <a href="{{ language_prefix }}/user/tokens">{{ t(s="Manage your API tokens") }}</a></p>
+    {% if oauth_enabled %}
+    <h2 class="account-page__section">{{ t(s="Connected apps") }}</h2>
+    <p>{{ t(s="An app you connect may use this site as you, within what you allow it.") }}
+    <a href="{{ language_prefix }}/user/connected-apps">{{ t(s="See your connected apps") }}</a></p>
+    {% endif %}
 
     <h2 class="account-page__section">{{ t(s="Delete my account") }}</h2>
     <p>{{ t(s="Closing your account deletes it, your password and passkeys, your API tokens and every signed-in session.") }}

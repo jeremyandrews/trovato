@@ -20,12 +20,11 @@
 //!
 //! Sits after the session layer and both authentication layers
 //! (`authenticate_bearer_token`, `authenticate_api_token`), so it reads the
-//! session the handler will run on. A request an API token authenticated,
-//! with no signed-in cookie session, runs on an ephemeral session
-//! `authenticate_api_token` builds fresh for it, which never carries a flag,
-//! so such a request is not gated. A request carrying a signed-in cookie
-//! session (with or without a token beside it, and every OAuth bearer
-//! request, which keeps the cookie session) is gated by that session's flags.
+//! session the handler will run on. A request a token authenticated (an API
+//! token or an OAuth one), with no signed-in cookie session, runs on an
+//! ephemeral session built fresh for it, which never carries a flag, so such a
+//! request is not gated. A request carrying a signed-in cookie session (with
+//! or without a token beside it) is gated by that session's flags.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, header};

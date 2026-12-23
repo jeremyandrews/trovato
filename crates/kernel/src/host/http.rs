@@ -846,6 +846,13 @@ fn builder_with_resolver(backend: Arc<dyn HostResolver>) -> reqwest::ClientBuild
         .redirect(revalidating_redirect_policy())
 }
 
+/// Whether the kernel may send a request to `url`, an address a stranger chose:
+/// the literal half of the fence, which a client from
+/// [`hardened_outbound_builder`] completes when it connects.
+pub(crate) fn outbound_url_allowed(url: &Url) -> bool {
+    loopback_allowed_for_tests(url.as_str()) || check_url_policy(url).is_ok()
+}
+
 /// The SSRF-hardened outbound client builder shared by every kernel path that
 /// issues plugin-influenced HTTP. Installs the rebinding-safe DNS resolver
 /// (layer 2) and per-hop redirect revalidation (layer 3). Callers add their own

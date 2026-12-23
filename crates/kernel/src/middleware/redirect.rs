@@ -57,6 +57,7 @@ pub(crate) fn skips_redirects(path: &str) -> bool {
         || path.starts_with("/file")
         || path.starts_with("/install")
         || path.starts_with("/oauth")
+        || path.starts_with("/.well-known/oauth-")
         || crate::routes::account::is_account_route(path)
         || crate::routes::health::is_probe_path(path)
         || path == "/"
@@ -300,6 +301,8 @@ mod tests {
             "/file/x.png",
             "/install",
             "/oauth/authorize",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
             "/",
         ] {
             assert!(skips_redirects(path), "{path}");

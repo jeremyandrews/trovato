@@ -1,0 +1,35 @@
+{% extends "page.html" %}
+
+{% block title %}{{ t(s="Allow {name}?", name=client_name) }}{% endblock %}
+
+{% block page_body %}
+<div class="account-page account-page--delete">
+    <h1 class="account-page__title account-page__title--tight">{{ t(s="Allow {name}?", name=client_name) }}</h1>
+    <p class="account-page__lede">
+        {{ t(s="An app that calls itself {name} asks to use this site as you, {account}.", name=client_name, account=account_name) }}
+    </p>
+    <p>{{ t(s="Your answer is sent to:") }} <strong>{{ redirect_host }}</strong></p>
+    {% if client_kind == "dynamic" %}
+    <div class="notice notice--warn notice--spaced">
+        {{ t(s="This app registered itself, so nobody at this site has checked its name.") }}
+        {{ t(s="Allow it only if you started this yourself, just now, and you know that address.") }}
+    </div>
+    {% elif client_kind == "metadata_document" %}
+    <div class="notice notice--warn notice--spaced">
+        <p>{{ t(s="Nobody at this site has checked this app. It describes itself at:") }} <strong>{{ client_id }}</strong></p>
+        <p>{{ t(s="Allow it only if you started this yourself, just now, and you know that address.") }}</p>
+    </div>
+    {% endif %}
+    {% if loopback %}
+    <div class="notice notice--warn notice--spaced">
+        {{ t(s="That address is a program on your own computer. The site cannot tell which program it is.") }}
+    </div>
+    {% endif %}
+    {{ form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+    <p class="account-page__note">
+        {{ t(s="It can never do more than your account can.") }}
+        {{ t(s="A change it makes is only a proposal until a person applies it.") }}
+        {{ t(s="You can disconnect it at any time under Connected apps in your account.") }}
+    </p>
+</div>
+{% endblock %}

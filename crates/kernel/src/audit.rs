@@ -170,6 +170,20 @@ pub enum SecurityEventKind {
     /// Emitted after the delete, and only for a token that was there to go.
     ApiTokenRevoked,
 
+    // ── OAuth ───────────────────────────────────────────────────────────────
+    /// The account let an OAuth client act for it. `subject_hash` is the hash
+    /// of the client's id; `details.scope` is what was given. Never the name
+    /// the client gave itself: that is free text.
+    OAuthConsentGranted,
+    /// An OAuth client may no longer act for the account. `details.reason` is
+    /// `"self"` (the person took it back), `"client_revoked"` (an administrator
+    /// revoked the client) or `"account_blocked"`.
+    OAuthConsentRevoked,
+    /// **Alert-worthy.** A refresh token or an authorization code was used a
+    /// second time, so a copy of it is in other hands. Every token of that sign
+    /// in was revoked. `details.what` is `"refresh_token"` or `"code"`.
+    OAuthTokenReused,
+
     // ── Account recovery (Story 4.6) ────────────────────────────────────────
     /// A recovery flow was initiated for an account.
     RecoveryInitiated,
@@ -291,6 +305,9 @@ impl SecurityEventKind {
             Self::SessionEnded => "session.ended",
             Self::ApiTokenCreated => "api_token.created",
             Self::ApiTokenRevoked => "api_token.revoked",
+            Self::OAuthConsentGranted => "oauth.consent_granted",
+            Self::OAuthConsentRevoked => "oauth.consent_revoked",
+            Self::OAuthTokenReused => "oauth.token_reused",
             Self::RecoveryInitiated => "recovery.initiated",
             Self::RecoveryMethodInitiated => "recovery.method_initiated",
             Self::RecoveryVerdict => "recovery.verdict",
@@ -904,6 +921,9 @@ mod tests {
             SecurityEventKind::SessionEnded,
             SecurityEventKind::ApiTokenCreated,
             SecurityEventKind::ApiTokenRevoked,
+            SecurityEventKind::OAuthConsentGranted,
+            SecurityEventKind::OAuthConsentRevoked,
+            SecurityEventKind::OAuthTokenReused,
             SecurityEventKind::RecoveryInitiated,
             SecurityEventKind::RecoveryMethodInitiated,
             SecurityEventKind::RecoveryVerdict,

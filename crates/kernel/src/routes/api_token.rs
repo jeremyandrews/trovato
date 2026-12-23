@@ -274,7 +274,7 @@ struct TokenRow {
     apply: bool,
 }
 
-fn page_time(t: chrono::DateTime<Utc>) -> String {
+pub(super) fn page_time(t: chrono::DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 

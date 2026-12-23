@@ -41,6 +41,7 @@ pub mod mail_worker;
 pub mod menu_link;
 pub mod message;
 pub mod oauth;
+pub mod oauth_client;
 pub mod operator;
 pub mod pathauto;
 pub mod recovery_builtins;

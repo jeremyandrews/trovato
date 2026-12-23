@@ -1,0 +1,78 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{% block content %}
+{% if not running %}
+<div class="notice notice--warn" role="status">{{ t(s="OAuth is not running: it needs the JWT_SECRET setting. No app can connect.") }}</div>
+{% endif %}
+<div class="admin-card">
+    <p>{{ t(s="A person connects an app by giving it this address:") }} <code>{{ mcp_url }}</code></p>
+    {{ registration_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% if clients or list.filtered %}
+<div class="admin-card">
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+</div>
+{% endif %}
+{% if clients %}
+{{ list::count(list=list) }}
+<div class="table-scroll" role="region" aria-labelledby="oauth-clients-caption" tabindex="0">
+    <table class="table">
+        <caption id="oauth-clients-caption">{{ t(s="Apps that introduced themselves") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Name it gives itself") }}</th>
+                <th scope="col">{{ t(s="Sends people back to") }}</th>
+                <th scope="col">{{ t(s="How it is known") }}</th>
+                <th scope="col">{{ t(s="People") }}</th>
+                <th scope="col">{{ t(s="Last used") }}</th>
+                <th scope="col">{{ t(s="Operations") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for client in clients %}
+            <tr>
+                <th scope="row"><span id="row-{{ client.id }}">{{ client.name }}</span></th>
+                <td>{% for host in client.hosts %}<code>{{ host }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</td>
+                <td>{% if client.kind == "metadata_document" %}{{ t(s="Described at its own address") }}<br><code>{{ client.client_id }}</code>{% else %}{{ t(s="Registered itself") }}{% endif %}</td>
+                <td>{{ client.people }}</td>
+                <td>{{ admin_time(ts=client.last_used) }}</td>
+                <td class="operations">
+                    {% if client.revoked %}{{ list::status(label=t(s="Revoked"), kind="problem") }}{% else %}{{ list::delete_link(href="/admin/config/oauth/" ~ client.id ~ "/revoke", text=t(s="Revoke", ctx="row action"), id="act-revoke-" ~ client.id, row_id="row-" ~ client.id) }}{% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+<p>{{ t(s="Nobody has checked these names: each app chose its own.") }}</p>
+{{ list::pager(list=list, action=path, label=t(s="Pages of apps")) }}
+{% elif list.filtered %}
+{{ list::empty(message=t(s="No app matches this filter."), add_url=path, add_label=t(s="Clear filter")) }}
+{% else %}
+{{ list::empty(message=t(s="No app has introduced itself yet.")) }}
+{% endif %}
+{% if configured %}
+<div class="table-scroll" role="region" aria-labelledby="oauth-configured-caption" tabindex="0">
+    <table class="table">
+        <caption id="oauth-configured-caption">{{ t(s="Apps in the site's configuration") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Name") }}</th>
+                <th scope="col">{{ t(s="Client id") }}</th>
+                <th scope="col">{{ t(s="Sends people back to") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for client in configured %}
+            <tr>
+                <th scope="row">{{ client.name }}</th>
+                <td><code>{{ client.client_id }}</code></td>
+                <td>{% for host in client.hosts %}<code>{{ host }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endif %}
+{% endblock content %}
