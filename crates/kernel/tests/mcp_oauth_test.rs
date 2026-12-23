@@ -28,6 +28,7 @@ use rmcp::transport::auth::{AuthClient, AuthorizationManager, AuthorizationReque
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
 use sha2::Digest;
+use trovato_kernel::models::SiteConfig;
 use uuid::Uuid;
 
 const PLUGIN: &str = "trovato_oauth2";
@@ -183,6 +184,7 @@ fn own_client(app: &'static TestApp, client_id: &str) {
         for sql in [
             "DELETE FROM oauth_consent WHERE client_id = $1",
             "DELETE FROM oauth_registered_client WHERE client_id = $1",
+            "DELETE FROM oauth_client WHERE client_id = $1",
         ] {
             let _ = sqlx::query(sql).bind(&client_id).execute(&app.db).await;
         }
@@ -410,6 +412,130 @@ impl RawClient {
         assert_eq!(status, StatusCode::OK, "{body}");
         tokens_of(&body)
     }
+
+    /// A code for `parameters`, from the signed in `browser`, whose person
+    /// answers with `choices` when they are asked.
+    async fn code(
+        &self,
+        site: &Site,
+        browser: &mut Browser,
+        parameters: &BTreeMap<&'static str, String>,
+        choices: &str,
+    ) -> String {
+        let mut page = browser.get(&authorize_url(site, parameters)).await;
+        if page.location.is_none() {
+            assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+            page = browser.answer(site, &page, choices).await;
+        }
+        query_of(&page.location.expect("back to the client"))["code"].clone()
+    }
+}
+
+/// A client an administrator configured, with a secret.
+struct Configured {
+    raw: RawClient,
+    secret: String,
+}
+
+impl Configured {
+    /// Configure a client that receives codes at `redirect_uri`, owning its row.
+    async fn new(site: &Site, redirect_uri: &str, grants: Value, scopes: Value) -> Self {
+        use argon2::PasswordHasher;
+        let raw = RawClient {
+            http: http(),
+            id: format!("configured-{}", Uuid::now_v7().simple()),
+            redirect_uri: redirect_uri.to_string(),
+            verifier: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        };
+        let secret = Uuid::new_v4().to_string();
+        let salt =
+            argon2::password_hash::SaltString::encode_b64(Uuid::new_v4().as_bytes()).unwrap();
+        let hash = argon2::Argon2::default()
+            .hash_password(secret.as_bytes(), &salt)
+            .unwrap()
+            .to_string();
+        own_client(site.app, &raw.id);
+        sqlx::query(
+            "INSERT INTO oauth_client \
+               (client_id, client_secret_hash, name, redirect_uris, grant_types, scopes) \
+             VALUES ($1, $2, 'Configured Client', $3, $4, $5)",
+        )
+        .bind(&raw.id)
+        .bind(hash)
+        .bind(json!([redirect_uri]))
+        .bind(grants)
+        .bind(scopes)
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        Self { raw, secret }
+    }
+
+    async fn set_scopes(&self, site: &Site, scopes: Value) {
+        sqlx::query("UPDATE oauth_client SET scopes = $2 WHERE client_id = $1")
+            .bind(&self.raw.id)
+            .bind(scopes)
+            .execute(&site.app.db)
+            .await
+            .unwrap();
+    }
+
+    async fn set_grants(&self, site: &Site, grants: Value) {
+        sqlx::query("UPDATE oauth_client SET grant_types = $2 WHERE client_id = $1")
+            .bind(&self.raw.id)
+            .bind(grants)
+            .execute(&site.app.db)
+            .await
+            .unwrap();
+    }
+
+    async fn exchange(&self, site: &Site, code: &str, secret: &str) -> (StatusCode, Value) {
+        self.raw
+            .token(
+                site,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", code),
+                    ("client_id", &self.raw.id),
+                    ("client_secret", secret),
+                    ("code_verifier", &self.raw.verifier),
+                ],
+            )
+            .await
+    }
+
+    async fn refresh(&self, site: &Site, refresh: &str, secret: &str) -> (StatusCode, Value) {
+        self.raw
+            .token(
+                site,
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh),
+                    ("client_id", &self.raw.id),
+                    ("client_secret", secret),
+                ],
+            )
+            .await
+    }
+}
+
+/// A browser `name` has signed in with.
+async fn signed_in(site: &Site, name: &str) -> Browser {
+    let mut browser = Browser::new();
+    let page = browser
+        .sign_in_at(site, &site.url("/user/connected-apps"), name)
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+    browser
+}
+
+/// What proposing a page through the JSON API answers `token`.
+async fn propose(site: &Site, token: &str) -> StatusCode {
+    let page = new_page(&common::username("oauth proposal"));
+    let path = "/api/v1/tools/item_create";
+    api(site, reqwest::Method::POST, path, token, Some(page))
+        .await
+        .0
 }
 
 fn tokens_of(body: &Value) -> Tokens {
@@ -1298,10 +1424,13 @@ fn registration_is_refused_when_the_setting_is_off() {
     common::run_test(async {
         let site = site();
         REGISTRATION.hold().await;
+        let key = "oauth_client_registration";
+        let before = SiteConfig::get(&site.app.db, key).await.unwrap();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM site_config WHERE key = 'oauth_client_registration'")
-                .execute(&site.app.db)
-                .await;
+            let _ = match before {
+                Some(value) => SiteConfig::set(&site.app.db, key, value).await,
+                None => SiteConfig::delete(&site.app.db, key).await.map(|_| ()),
+            };
         });
         let client = RawClient::register(site, HOSTED).await;
         let (_, admin) = administrator(site.app, "oauth_off").await;
@@ -1432,5 +1561,390 @@ fn a_client_can_revoke_its_own_token() {
             mcp_status(site, &tokens.access).await,
             StatusCode::UNAUTHORIZED
         );
+    });
+}
+
+const BOTH_GRANTS: [&str; 2] = ["authorization_code", "refresh_token"];
+
+#[test]
+fn a_configured_client_proves_itself_every_time() {
+    common::run_test(async {
+        let site = site();
+        let (_, name) = person(site.app, "oauth_conf", EDITOR).await;
+        let client = Configured::new(site, HOSTED, json!(BOTH_GRANTS), json!([])).await;
+        let mut browser = signed_in(site, &name).await;
+        let parameters = client.raw.parameters(site, "content:read");
+        let code = client.raw.code(site, &mut browser, &parameters, READ).await;
+        for wrong in ["", "wrong"] {
+            let (status, body) = client.exchange(site, &code, wrong).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body["error"], "invalid_client");
+        }
+        let (status, body) = client.exchange(site, &code, &client.secret).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tokens = tokens_of(&body);
+        assert_eq!(mcp_status(site, &tokens.access).await, StatusCode::OK);
+        let (status, body) = client.refresh(site, &tokens.refresh, "wrong").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "invalid_client");
+        let (status, body) = client.refresh(site, &tokens.refresh, &client.secret).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    });
+}
+
+#[test]
+fn a_configured_client_uses_only_the_grants_it_was_given() {
+    common::run_test(async {
+        let site = site();
+        let (_, name) = person(site.app, "oauth_grants", EDITOR).await;
+        let client = Configured::new(site, HOSTED, json!(BOTH_GRANTS), json!([])).await;
+        let mut browser = signed_in(site, &name).await;
+        let parameters = client.raw.parameters(site, "content:read");
+        let code = client.raw.code(site, &mut browser, &parameters, READ).await;
+        let (status, body) = client.exchange(site, &code, &client.secret).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tokens = tokens_of(&body);
+        let code = client.raw.code(site, &mut browser, &parameters, READ).await;
+
+        // No grant listed, and a list that is not one, are no grant at all.
+        for grants in [json!([]), json!({"any": true}), json!("authorization_code")] {
+            client.set_grants(site, grants.clone()).await;
+            let asked = browser.get(&authorize_url(site, &parameters)).await;
+            let answer = query_of(&asked.location.expect("the client is told"));
+            assert_eq!(answer["error"], "unauthorized_client", "{grants}");
+            for (status, body) in [
+                client.exchange(site, &code, &client.secret).await,
+                client.refresh(site, &tokens.refresh, &client.secret).await,
+            ] {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{grants}");
+                assert_eq!(body["error"], "unauthorized_client", "{grants}");
+            }
+        }
+        client.set_grants(site, json!(["authorization_code"])).await;
+        let (_, body) = client.refresh(site, &tokens.refresh, &client.secret).await;
+        assert_eq!(body["error"], "unauthorized_client");
+        let (status, body) = client.exchange(site, &code, &client.secret).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    });
+}
+
+#[test]
+fn taking_a_scope_from_a_configured_client_takes_it_from_its_tokens() {
+    common::run_test(async {
+        let site = site();
+        let (_, name) = person(site.app, "oauth_narrow", EDITOR).await;
+        let client = Configured::new(
+            site,
+            HOSTED,
+            json!(BOTH_GRANTS),
+            json!(["content:read", "content:write"]),
+        )
+        .await;
+        let mut browser = signed_in(site, &name).await;
+        let parameters = client.raw.parameters(site, ALL_SCOPES);
+        let screen = browser.get(&authorize_url(site, &parameters)).await;
+        assert!(!screen.html.contains(r#"value="full""#), "{}", screen.html);
+        let code = client
+            .raw
+            .code(site, &mut browser, &parameters, WRITE)
+            .await;
+        let unused = client
+            .raw
+            .code(site, &mut browser, &parameters, WRITE)
+            .await;
+        let (status, body) = client.exchange(site, &code, &client.secret).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tokens = tokens_of(&body);
+        assert_eq!(tokens.scope, "content:write");
+        assert_eq!(propose(site, &tokens.access).await, StatusCode::ACCEPTED);
+
+        client.set_scopes(site, json!(["content:read"])).await;
+        assert_eq!(
+            propose(site, &tokens.access).await,
+            StatusCode::FORBIDDEN,
+            "a token already out loses the scope"
+        );
+        assert_eq!(mcp_status(site, &tokens.access).await, StatusCode::OK);
+        let (status, body) = client.exchange(site, &unused, &client.secret).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["scope"], "content:read", "a code already out too");
+        let (status, body) = client.refresh(site, &tokens.refresh, &client.secret).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let narrowed = tokens_of(&body);
+        assert_eq!(narrowed.scope, "content:read", "and what replaces it");
+
+        // A list that is not one allows nothing.
+        client.set_scopes(site, json!({"any": true})).await;
+        assert_eq!(
+            mcp_status(site, &narrowed.access).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let (_, body) = client
+            .refresh(site, &narrowed.refresh, &client.secret)
+            .await;
+        assert_eq!(body["error"], "invalid_grant");
+    });
+}
+
+#[test]
+fn nothing_is_sent_to_a_configured_address_that_is_not_acceptable() {
+    common::run_test(async {
+        let site = site();
+        let (_, name) = person(site.app, "oauth_plain", EDITOR).await;
+        let mut browser = signed_in(site, &name).await;
+        let plain = "http://client.example/callback";
+        let client = Configured::new(site, plain, json!(BOTH_GRANTS), json!([])).await;
+        let mut unnamed = client.raw.parameters(site, "content:read");
+        unnamed.remove("redirect_uri");
+        let mut mistaken = unnamed.clone();
+        mistaken.insert("response_type", "token".to_string());
+        for parameters in [unnamed, mistaken, client.raw.parameters(site, "full")] {
+            let page = browser.get(&authorize_url(site, &parameters)).await;
+            assert_eq!(page.status, StatusCode::BAD_REQUEST, "{parameters:?}");
+            assert!(page.location.is_none(), "{:?}", page.location);
+        }
+    });
+}
+
+#[test]
+fn a_token_issued_for_less_never_becomes_more() {
+    common::run_test(async {
+        let site = site();
+        let (_, name) = person(site.app, "oauth_widen", EDITOR).await;
+        let client = RawClient::register(site, LOOPBACK).await;
+        let first = client.tokens(site, &name, ALL_SCOPES, FULL).await;
+        let mut browser = signed_in(site, &name).await;
+        let parameters = client.parameters(site, ALL_SCOPES);
+        client.code(site, &mut browser, &parameters, READ).await;
+        let (status, body) = client.refresh(site, &first.refresh).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let reading = tokens_of(&body);
+        assert_eq!(reading.scope, "content:read");
+        client.code(site, &mut browser, &parameters, FULL).await;
+        assert_eq!(propose(site, &reading.access).await, StatusCode::FORBIDDEN);
+        let (_, body) = client.refresh(site, &reading.refresh).await;
+        assert_eq!(body["scope"], "content:read");
+    });
+}
+
+#[test]
+fn a_code_is_known_to_be_used_from_the_moment_it_is_taken() {
+    common::run_test(async {
+        let site = site();
+        let (user, name) = person(site.app, "oauth_race", EDITOR).await;
+        let client = RawClient::register(site, HOSTED).await;
+        let mut browser = signed_in(site, &name).await;
+        let parameters = client.parameters(site, "content:read");
+        let mut redis = site
+            .app
+            .state
+            .redis()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+
+        // An exchange that is refused after it took the code: whoever comes
+        // second finds the code used, however far the first one got.
+        let code = client.code(site, &mut browser, &parameters, READ).await;
+        let mut stranger = client.verifier.clone();
+        stranger.replace_range(..1, "~");
+        let (status, _) = client
+            .token(
+                site,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("client_id", &client.id),
+                    ("code_verifier", &stranger),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let used = format!("oauth:used:{code}");
+        let family: Option<String> = redis::cmd("GET")
+            .arg(&used)
+            .query_async(&mut redis)
+            .await
+            .unwrap();
+        assert!(family.is_some(), "taken and not remembered");
+
+        // Two exchanges at once: the first is held where it stores its sign in
+        // while the second one comes.
+        let code = client.code(site, &mut browser, &parameters, READ).await;
+        let used = format!("oauth:used:{code}");
+        let mut hold = site.app.db.begin().await.unwrap();
+        sqlx::query("SELECT id FROM oauth_consent WHERE user_id = $1 FOR UPDATE")
+            .bind(user)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let second = async {
+            loop {
+                let family: Option<String> = redis::cmd("GET")
+                    .arg(&used)
+                    .query_async(&mut redis)
+                    .await
+                    .unwrap();
+                if family.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let answer = client.exchange(site, &code).await;
+            hold.rollback().await.unwrap();
+            answer
+        };
+        let (first, second) = tokio::join!(client.exchange(site, &code), second);
+        for (status, body) in [first, second] {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"], "invalid_grant");
+        }
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oauth_token_family f \
+             JOIN oauth_consent c ON c.id = f.consent_id WHERE c.user_id = $1",
+        )
+        .bind(user)
+        .fetch_one(&site.app.db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "no sign in came of it");
+    });
+}
+
+#[test]
+fn a_verifier_is_one_rfc_7636_allows() {
+    common::run_test(async {
+        let site = site();
+        let (_, name) = person(site.app, "oauth_verifier", EDITOR).await;
+        let mut client = RawClient::register(site, HOSTED).await;
+        let mut browser = signed_in(site, &name).await;
+        for (verifier, good) in [
+            ("a".repeat(42), false),
+            ("a".repeat(129), false),
+            (format!("{} ", "a".repeat(43)), false),
+            (format!("{}é", "a".repeat(43)), false),
+            ("a".repeat(43), true),
+            (format!("{}-._~", "Z9".repeat(62)), true),
+        ] {
+            // The challenge matches every time: only the verifier's own shape
+            // is wrong.
+            client.verifier = verifier;
+            let parameters = client.parameters(site, "content:read");
+            let code = client.code(site, &mut browser, &parameters, READ).await;
+            let (status, body) = client.exchange(site, &code).await;
+            if good {
+                assert_eq!(status, StatusCode::OK, "{} {body}", client.verifier);
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{}", client.verifier);
+                assert_eq!(body["error"], "invalid_request");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_redirect_repeated_at_the_exchange_is_the_one_the_code_went_to() {
+    common::run_test(async {
+        let site = site();
+        let (_, name) = person(site.app, "oauth_repeat", EDITOR).await;
+        let mut client = RawClient::register(site, HOSTED).await;
+        let mut browser = signed_in(site, &name).await;
+        let mut parameters = client.parameters(site, "content:read");
+        // Its only address: the client need not name it.
+        parameters.remove("redirect_uri");
+        for (repeated, good) in [
+            ("https://evil.example/oauth/callback", false),
+            (HOSTED, true),
+            ("", true),
+        ] {
+            let code = client.code(site, &mut browser, &parameters, READ).await;
+            client.redirect_uri = repeated.to_string();
+            let (status, body) = client.exchange(site, &code).await;
+            if good {
+                assert_eq!(status, StatusCode::OK, "{repeated:?} {body}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{repeated:?}");
+                assert_eq!(body["error"], "invalid_grant");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_person_can_make_the_site_read_only_so_many_documents() {
+    common::run_test(async {
+        let site = site();
+        REGISTRATION.hold_shared().await;
+        let (_, name) = person(site.app, "oauth_docs", EDITOR).await;
+        let known = RawClient::register(site, HOSTED).await;
+        let mut browser = signed_in(site, &name).await;
+        let mut parameters = known.parameters(site, "content:read");
+        let mut refused = None;
+        for n in 0..=20 {
+            // Behind the outbound fence, so nothing is really asked.
+            let id = format!("https://127.0.0.1/{n}.json");
+            parameters.insert("client_id", id);
+            let page = browser.get(&authorize_url(site, &parameters)).await;
+            if page.status != StatusCode::BAD_REQUEST {
+                refused = Some((n, page.status));
+                break;
+            }
+        }
+        assert_eq!(refused, Some((20, StatusCode::TOO_MANY_REQUESTS)));
+        // An app the site knows without asking anyone still works.
+        let page = browser
+            .get(&known.authorize_url(site, "content:read"))
+            .await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+    });
+}
+
+#[test]
+fn an_administrator_can_find_every_client_that_introduced_itself() {
+    common::run_test(async {
+        let site = site();
+        let (_, admin) = administrator(site.app, "oauth_pages").await;
+        let name = common::username("crowd");
+        let owned = name.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM oauth_registered_client WHERE name = $1")
+                .bind(owned)
+                .execute(&site.app.db)
+                .await;
+        });
+        // One client, then more than a page of others used after it.
+        sqlx::query(
+            "INSERT INTO oauth_registered_client \
+               (id, tenant_id, client_id, kind, name, redirect_uris, created, last_used) \
+             SELECT gen_random_uuid(), $1, $2 || '-' || n || '-', 'dynamic', $2, $3, \
+                    $4 + n, $4 + n FROM generate_series(1, 51) n",
+        )
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .bind(&name)
+        .bind(json!([HOSTED]))
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        let oldest: Uuid =
+            sqlx::query_scalar("SELECT id FROM oauth_registered_client WHERE client_id = $1")
+                .bind(format!("{name}-1-"))
+                .fetch_one(&site.app.db)
+                .await
+                .unwrap();
+        let revoke = format!("/admin/config/oauth/{oldest}/revoke");
+        let mut browser = Browser::new();
+        let list = format!("/admin/config/oauth?q={name}");
+        let first = browser.sign_in_at(site, &site.url(&list), &admin).await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.html);
+        assert!(!first.html.contains(&revoke), "fifty newer ones come first");
+        assert!(first.html.contains("page=2"), "{}", first.html);
+        let second = browser.get(&site.url(&format!("{list}&page=2"))).await;
+        assert!(second.html.contains(&revoke), "{}", second.html);
+        // And by its client id.
+        let found = browser
+            .get(&site.url(&format!("/admin/config/oauth?q={name}-1-")))
+            .await;
+        assert!(found.html.contains(&revoke), "{}", found.html);
     });
 }
