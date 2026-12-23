@@ -126,9 +126,6 @@ pub struct GroupService {
     pub(super) items: Arc<ItemService>,
     content_types: Arc<ContentTypeRegistry>,
     pub(super) email: std::sync::OnceLock<Arc<crate::services::email::EmailService>>,
-    /// Sees every membership event with the tenant scope it ran in; set only
-    /// by tests.
-    probe: std::sync::OnceLock<EventProbe>,
 }
 
 /// What a test watches membership events with: the event's JSON and the
@@ -149,7 +146,6 @@ impl GroupService {
             items,
             content_types,
             email: std::sync::OnceLock::new(),
-            probe: std::sync::OnceLock::new(),
         }
     }
 
@@ -157,7 +153,7 @@ impl GroupService {
     /// nothing in the kernel sets it.
     #[doc(hidden)]
     pub fn set_event_probe(&self, probe: EventProbe) {
-        let _ = self.probe.set(probe);
+        self.rules().set_event_probe(probe);
     }
 
     /// Give the service the mail queue its flows notify through.
@@ -494,7 +490,8 @@ impl GroupService {
     /// The item is written by [`ItemService`] (its taps, alias and revision
     /// included), and the counts and the creator membership are written in
     /// the item's own transaction: no reader ever sees the group without
-    /// them, and a failure leaves nothing behind.
+    /// them, and a failure leaves nothing behind. Every other create of an
+    /// item of a group type gives its group the same ([`GroupSeed`]).
     pub async fn create_group(
         &self,
         group_type: &str,
@@ -507,31 +504,8 @@ impl GroupService {
             .get(group_type)
             .cloned()
             .ok_or_else(|| GroupError::UnknownType(group_type.to_string()))?;
-        // Only a person is made a member: a context that is not a signed in person, or
-        // that acts as a service account (a hand built context that names the
-        // legacy anonymous row, say), has no membership to give. An id that names no
-        // account at all still fails the membership's foreign key, so the group is
-        // not created.
-        // Asked only when the type would make the creator a member at all.
-        let person = t.creator_membership
-            && matches!(creator.actor(), crate::tap::Actor::User(_))
-            && !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND service_kind IS NOT NULL)",
-            )
-            .bind(creator.id)
-            .fetch_one(&self.pool)
-            .await?;
-        let member = (t.creator_membership && person).then_some(creator.id);
-        let mut roles = t.creator_roles.clone();
-        roles.sort();
-        roles.dedup();
-        let seed = GroupSeed {
-            member,
-            into_group: None,
-            roles: if member.is_some() { roles } else { Vec::new() },
-        };
-        let item = self
-            .items
+        let seed = GroupSeed::for_new_group(&self.pool, &t, creator).await?;
+        self.items
             .create_seeded(
                 CreateItem {
                     item_type: group_type.to_string(),
@@ -548,20 +522,7 @@ impl GroupService {
                 creator,
                 &seed,
             )
-            .await?;
-        if let Some(user) = member {
-            self.rules().forget_user(user).await;
-            self.member_event(
-                "insert",
-                "create",
-                &item,
-                user,
-                Some("active"),
-                Some(&seed.roles),
-            )
-            .await;
-        }
-        Ok(item)
+            .await
     }
 
     /// The group `group_id` and its type, locked for this transaction.
@@ -1000,25 +961,7 @@ impl GroupService {
         state: Option<&str>,
         roles: Option<&[String]>,
     ) {
-        let payload = RelationshipEvent {
-            event,
-            kind: "member",
-            action,
-            group_id: group.id,
-            group_type: &group.item_type,
-            target_type: "user",
-            target_id: user_id,
-            state,
-            roles,
-        };
-        let json = serde_json::to_string(&payload).unwrap_or_default();
-        if let Some(probe) = self.probe.get() {
-            probe(&json, crate::tenant_scope::tenant());
-        }
-        // What the member may see changed; the group's page is one of those
-        // things for every cache keyed on it.
-        crate::edge_cache::purge([crate::edge_cache::tags::item_tag(group.id)]);
-        self.items.group_event(&json).await;
+        member_event(&self.items, event, action, group, user_id, state, roles).await;
     }
 
     // -----------------------------------------------------------------------
@@ -1054,6 +997,69 @@ pub(crate) struct GroupSeed {
 }
 
 impl GroupSeed {
+    /// The seed of a new group of type `t` that `creator` creates: the one
+    /// rule for who starts as its member, whatever route creates it.
+    ///
+    /// Only a person is made a member: a context that is not a signed in
+    /// person, or that acts as a service account (a hand built context that
+    /// names the legacy anonymous row, say), has no membership to give, and
+    /// the group starts with its counts alone. An id that names no account at
+    /// all is refused when the membership is written, so the group is not
+    /// created.
+    pub(crate) async fn for_new_group(
+        pool: &PgPool,
+        t: &GroupType,
+        creator: &UserContext,
+    ) -> Result<Self> {
+        // The account is read only when the type would make the creator a
+        // member at all.
+        let person = t.creator_membership
+            && matches!(creator.actor(), crate::tap::Actor::User(_))
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND service_kind IS NOT NULL)",
+            )
+            .bind(creator.id)
+            .fetch_one(pool)
+            .await
+            .context("read the group creator's account")?;
+        let mut roles = if person {
+            t.creator_roles.clone()
+        } else {
+            Vec::new()
+        };
+        roles.sort();
+        roles.dedup();
+        Ok(Self {
+            member: person.then_some(creator.id),
+            roles,
+            into_group: None,
+        })
+    }
+
+    /// Drop the creator's cached grants. Call it as soon as the group is
+    /// committed, before anything that reads it as them.
+    pub(crate) async fn forget_creator(&self, rules: &GroupRules) {
+        if let Some(user) = self.member {
+            rules.forget_user(user).await;
+        }
+    }
+
+    /// Tell plugins of the creator's membership of the new group `group`.
+    pub(crate) async fn announce(&self, items: &ItemService, group: &Item) {
+        if let Some(user) = self.member {
+            member_event(
+                items,
+                "insert",
+                "create",
+                group,
+                user,
+                Some(MemberState::Active.as_str()),
+                Some(&self.roles),
+            )
+            .await;
+        }
+    }
+
     /// The group the new item is content of, when it is not itself a group.
     pub(crate) fn content_group(&self) -> Option<Uuid> {
         self.into_group
@@ -1094,6 +1100,35 @@ impl GroupSeed {
         }
         Ok(())
     }
+}
+
+/// Send one membership event of `group` to `tap_group_relationship`.
+async fn member_event(
+    items: &ItemService,
+    event: &str,
+    action: &str,
+    group: &Item,
+    user_id: Uuid,
+    state: Option<&str>,
+    roles: Option<&[String]>,
+) {
+    let payload = RelationshipEvent {
+        event,
+        kind: "member",
+        action,
+        group_id: group.id,
+        group_type: &group.item_type,
+        target_type: "user",
+        target_id: user_id,
+        state,
+        roles,
+    };
+    let json = serde_json::to_string(&payload).unwrap_or_default();
+    items.group_rules().probe_event(&json);
+    // What the member may see changed; the group's page is one of those
+    // things for every cache keyed on it.
+    crate::edge_cache::purge([crate::edge_cache::tags::item_tag(group.id)]);
+    items.group_event(&json).await;
 }
 
 /// Refuse `user_id` as a member unless it is a user, and hold its row until
