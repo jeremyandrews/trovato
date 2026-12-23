@@ -14,7 +14,9 @@
 //! 3. `trovato plugin new` writes a guide into the plugin it scaffolds, and
 //!    that guide passes the same check;
 //! 4. the script that finds the documentation matching a plugin's pinned SDK
-//!    finds this checkout's `docs/`.
+//!    finds this checkout's `docs/`;
+//! 5. every command the section "When you merge `main`" names would run as
+//!    written: its script, flags, package, test target and variables exist.
 //!
 //! They read files and run `cargo metadata`, so they need no database.
 //! Each file is read through `project_root().join("<literal path>")` so that
@@ -270,5 +272,69 @@ fn the_docs_path_script_finds_the_pinned_docs() {
         String::from_utf8_lossy(&out.stderr).contains("trovato-sdk"),
         "the failure must say trovato-sdk is not a dependency: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// **1.5** Every command and path the section "When you merge `main`" names
+/// exists and would run as written, and the check catches one that would
+/// not.
+#[test]
+fn the_merge_section_names_only_commands_that_run() {
+    let root = project_root();
+    let text = read(&project_root().join("AGENTS.md"));
+    let problems = agent_guide::check_merge_section(&root, &text);
+    assert!(
+        problems.is_empty(),
+        "the section `{}` names commands or paths that do not exist:\n{}",
+        agent_guide::MERGE_SECTION,
+        problems.join("\n")
+    );
+
+    // Each way a command can go stale is caught.
+    let section = |rows: &str| {
+        format!(
+            "{}\n\n| File | Kind | On a conflict |\n|---|---|---|\n{rows}\n| `a` | b | c |\n| `a` | b | c |\n| `a` | b | c |\n| `a` | b | c |\n\n## Next\n",
+            agent_guide::MERGE_SECTION
+        )
+    };
+    for (row, why) in [
+        (
+            "| `x` | generated | `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test no_such_test` |",
+            "test target",
+        ),
+        (
+            "| `x` | generated | `NOT_READ_ANYWHERE=1 cargo test -p trovato-kernel --test agent_guide_test` |",
+            "does not read",
+        ),
+        (
+            "| `x` | generated | `cargo test -p no-such-package --test agent_guide_test` |",
+            "package",
+        ),
+        (
+            "| `x` | append only | `./scripts/new-migration.sh --no-such-flag` |",
+            "does not take",
+        ),
+        (
+            "| `x` | append only | `./scripts/no-such-script.sh` |",
+            "does not exist",
+        ),
+        (
+            "| `x` | generated | take main's and merge by hand |",
+            "names no command",
+        ),
+        (
+            "| `crates/no/such/file.txt` | hand written | keep both |",
+            "not a path",
+        ),
+    ] {
+        let found = agent_guide::check_merge_section(&root, &section(row));
+        assert!(
+            found.iter().any(|p| p.contains(why)),
+            "a row `{row}` must be reported ({why}); got {found:?}"
+        );
+    }
+    assert!(
+        !agent_guide::check_merge_section(&root, "# no such section\n").is_empty(),
+        "a guide without the section must be reported"
     );
 }

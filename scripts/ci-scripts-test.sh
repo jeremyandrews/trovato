@@ -14,7 +14,8 @@
 # run as its binary), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
 # (crates/ci-tools, run as its binary), the site manifests trigger
-# check and the Flake gate's cache key check (likewise), the Coverage shard script
+# check and the Flake gate's cache key check (likewise), the shared files
+# warning (likewise, through scripts/changelog-check.sh), the Coverage shard script
 # (scripts/ci-coverage-shard.sh) and its watchdog (scripts/ci-watchdog.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
@@ -2546,13 +2547,60 @@ chmod +x "$WORK/fakecargo-fail/cargo" "$WORK/fakecargo-nobin/cargo"
 # helper_left_nothing <fake cargo dir>: with every path inherited, the build
 # must fail and leave none set.
 helper_left_nothing() {
-  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_GATE_ISSUES=/usr/bin/true FLAKE_LINT=/usr/bin/true CI_CHECK_PENDING_LIST=/usr/bin/true CI_CHECK_SITE_MANIFESTS=/usr/bin/true CI_CHECK_CACHE_ENV=/usr/bin/true PATH="$1:$PATH" \
+  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_GATE_ISSUES=/usr/bin/true FLAKE_LINT=/usr/bin/true CI_CHECK_PENDING_LIST=/usr/bin/true CI_CHECK_SITE_MANIFESTS=/usr/bin/true CI_CHECK_CACHE_ENV=/usr/bin/true CI_CHECK_SHARED_FILES=/usr/bin/true PATH="$1:$PATH" \
     bash -c '. "$0/scripts/ci-tools-bin.sh"; if ci_tools_build; then exit 1; fi
-      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_GATE_ISSUES:-}${FLAKE_LINT:-}${CI_CHECK_PENDING_LIST:-}${CI_CHECK_SITE_MANIFESTS:-}${CI_CHECK_CACHE_ENV:-}" ]' "$ROOT"
+      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_GATE_ISSUES:-}${FLAKE_LINT:-}${CI_CHECK_PENDING_LIST:-}${CI_CHECK_SITE_MANIFESTS:-}${CI_CHECK_CACHE_ENV:-}${CI_CHECK_SHARED_FILES:-}" ]' "$ROOT"
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
-expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV" -a -x "$CI_CHECK_SELF_HOSTED_ACTOR"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV" -a -x "$CI_CHECK_SELF_HOSTED_ACTOR" -a -x "$CI_CHECK_SHARED_FILES"
+
+# ── ci-check-shared-files (B625), through scripts/changelog-check.sh ────────
+# The check warns and never fails: a hand edit of the bot owned weights file
+# prints a warning, the refresh workflow's own commit prints none, and the
+# script exits 0 either way. The fixture holds a copy of changelog-check.sh
+# and runs the binary built above (CI_CHECK_SHARED_FILES).
+
+SF="$WORK/shared-files"
+SF_BOT_NAME='github-actions[bot]'
+SF_BOT_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+sf_git() {
+  git -C "$SF" -c user.name="${SF_NAME:-Someone}" -c user.email="${SF_EMAIL:-someone@example.com}" \
+    -c commit.gpgsign=false "$@"
+}
+# sf_commit <file> <text>: write the file and commit it.
+sf_commit() {
+  mkdir -p "$SF/$(dirname "$1")"
+  printf '%s\n' "$2" > "$SF/$1"
+  sf_git add -A
+  sf_git commit -q -m "$1"
+}
+# sf_run <head branch> [binary]: the changelog check against main, its output in sf.out.
+sf_run() {
+  (cd "$SF" && SHARED_FILES_BRANCH="$1" CI_CHECK_SHARED_FILES="${2:-$CI_CHECK_SHARED_FILES}" \
+    ./scripts/changelog-check.sh main) > "$WORK/sf.out" 2>&1
+}
+sf_warned() { grep -q '^::warning::\.config/ci-test-weights\.txt is owned by \.github/workflows/refresh-weights\.yml' "$WORK/sf.out"; }
+sf_silent() { ! grep -q '::warning::' "$WORK/sf.out"; }
+mkdir -p "$SF/scripts"
+sf_git init -q -b main
+cp "$ROOT/scripts/changelog-check.sh" "$SF/scripts/"
+sf_commit .config/ci-test-weights.txt "a_test 10"
+sf_git switch -q -c feature
+sf_commit .config/ci-test-weights.txt "a_test 12"
+expect "shared files: a hand edited weights file exits 0" 0 sf_run feature
+expect "shared files: a hand edited weights file warns" 0 sf_warned
+expect "shared files: the warning says to take main's version" 0 grep -qF 'git checkout origin/main -- .config/ci-test-weights.txt' "$WORK/sf.out"
+sf_git switch -q -c ci/refresh-weights main
+SF_NAME=$SF_BOT_NAME SF_EMAIL=$SF_BOT_EMAIL sf_commit .config/ci-test-weights.txt "a_test 11"
+expect "shared files: the bot's refresh exits 0" 0 sf_run ci/refresh-weights
+expect "shared files: the bot's refresh does not warn" 0 sf_silent
+sf_git switch -q -c renamed
+expect "shared files: the bot's commits on another branch exit 0" 0 sf_run renamed
+expect "shared files: the bot's commits on another branch do not warn" 0 sf_silent
+sf_git switch -q feature
+expect "shared files: no binary, the check is skipped and the script exits 0" 0 sf_run feature /no/such/ci-check-shared-files
+expect "shared files: no binary says it skipped" 0 grep -q 'shared files check .* skipped' "$WORK/sf.out"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 

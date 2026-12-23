@@ -225,6 +225,55 @@ tell your files from `main`'s, and the check's message gives the full command:
 The migration itself must still leave the previous release working; see
 [docs/design/upgrades-and-probes.md](docs/design/upgrades-and-probes.md#3-the-compatibility-rule-expand-then-contract).
 
+## When you merge `main`
+
+About twenty pull requests a day merge to `main`, and a branch that lives a
+day conflicts in the same few files each time. `AGENTS.md`, section "When you
+merge `main`", has the table: each file, its kind, and what to do. What does
+not fit in a row:
+
+- **Merge, then resolve, then regenerate.** `git fetch origin && git merge
+  origin/main`; resolve the hand written files; for each generated one, take
+  `main`'s version (`git checkout origin/main -- <path>`, or `main`'s side of
+  a generated block) and run its command last, once everything it reads is
+  merged. The command writes what your branch and `main` do together, which a
+  hand merge of two outputs is not.
+- **Which test guards which file.** `agent_guide_test` fails on a stale facts
+  block in `AGENTS.md`, `tools_coverage_test` on a stale block in
+  `docs/design/tools-coverage.md`, `performance_test` on stale files under
+  `crates/kernel/tests/fixtures/performance_counts/` (one per page, visitor
+  and cache state, so two branches conflict only on a page both change),
+  `gather_stock_sql_test` on a stale
+  `crates/kernel/tests/fixtures/stock_gather_sql.txt`, and every CI build's
+  `--locked` on a `Cargo.lock` that needs an update. `cargo update --workspace`
+  resolves only what the workspace's own manifests ask for, so it never moves
+  a dependency `main` did not.
+- **Bot owned files.** `.config/ci-test-weights.txt` is written by
+  `.github/workflows/refresh-weights.yml` from `main`'s runs, on the branch
+  `ci/refresh-weights`; a feature pull request never edits it
+  ([docs/testing-ci.md](docs/testing-ci.md#fixing-a-red-gate)). A new target
+  runs at the `@default` weight until a refresh lists it.
+  `scripts/changelog-check.sh` runs `ci-check-shared-files`
+  (`crates/ci-tools/src/shared_files.rs`), which prints a warning on a pull
+  request that changes it, by hand or by resolving a conflict in it, and
+  nothing for the workflow's own commits or for a refresh merged in from
+  `main`. It never fails the job.
+- **Append only files.** In `.config/slow-tests.txt` keep both sides' lines.
+  In `.config/ci-budgets.txt` the last `suite` line is the baseline: keep
+  `main`'s lines, put yours after them. The suite gate reads only the last, and when
+  the merged suite is over it, its message gives the line to add. In `crates/kernel/migrations/` a merge never conflicts, but a
+  migration of yours may no longer sort last; the Version Step job says so,
+  and `./scripts/new-migration.sh --renumber` moves it
+  ([above](#adding-a-kernel-migration)).
+- **Hand written lists.** `UPGRADING.md` puts the newest entry first, so every
+  branch adds at the same line: keep both, yours above. `docs/admin/inventory.md`
+  holds a row per route and a route count per group: keep both sides' rows and
+  recount the groups you touched (the test checks the rows, not the counts).
+  `crates/kernel/src/main.rs`, `crates/kernel/src/state.rs`,
+  `docs/cli-reference.md` and `crates/kernel/tests/tenant_isolation_test.rs`
+  conflict because each pull request adds a command, a field or a table row
+  next to the last one: keep both.
+
 ## Performance tests
 
 A change that makes a page run more statements, cache lookups or plugin calls

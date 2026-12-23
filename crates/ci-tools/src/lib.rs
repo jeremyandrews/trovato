@@ -26,6 +26,9 @@
 //!   `site-manifests.yml` covers it ([`site_manifests`]).
 //! * `ci-check-self-hosted-actor`: every `runs-on` route to the self hosted
 //!   runner requires `github.actor == 'jeremyandrews'` ([`self_hosted_actor`]).
+//! * `ci-check-shared-files`: warns when a pull request changes a bot owned
+//!   file by hand, and names the command beside a changed generated file
+//!   ([`shared_files`]); it never fails.
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
@@ -39,17 +42,27 @@ pub mod paths;
 pub mod pending_list;
 pub mod pystr;
 pub mod self_hosted_actor;
+pub mod shared_files;
 pub mod site_manifests;
+
+/// A GitHub Actions warning annotation for `message`, escaped as [`error_line`]
+/// escapes it.
+pub fn warning_line(message: &str) -> String {
+    format!("::warning::{}", escape(message))
+}
+
+fn escape(message: &str) -> String {
+    message
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
 
 /// A GitHub Actions error annotation for `message`, escaped as the runner
 /// reads workflow command data (`%`, carriage return and newline), so a file
 /// name holding a newline cannot start a workflow command of its own.
 pub fn error_line(message: &str) -> String {
-    let escaped = message
-        .replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A");
-    format!("::error::{escaped}")
+    format!("::error::{}", escape(message))
 }
 
 #[cfg(test)]
