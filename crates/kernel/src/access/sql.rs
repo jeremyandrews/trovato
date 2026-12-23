@@ -118,13 +118,22 @@ fn render(template: &str, values: Vec<Value>) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteRule {
     sql: String,
+    content: String,
     reads_author: bool,
 }
 
 impl SiteRule {
-    /// The expression.
+    /// The expression: the content rule, and the media rule beside it when
+    /// it admits anything.
     pub fn as_sql(&self) -> &str {
         &self.sql
+    }
+
+    /// The content part alone: what the rule admits of content rows. A
+    /// listing whose rows are content only (search: the media kind is not
+    /// searchable) may read this instead.
+    pub fn content_sql(&self) -> &str {
+        &self.content
     }
 
     /// Whether the expression reads the author placeholder, so its caller
@@ -133,17 +142,18 @@ impl SiteRule {
         self.reads_author
     }
 
-    /// Whether the rule is "published" and nothing else: what a viewer whose
-    /// only grant is `access content` gets on stages none of which is
-    /// Internal, and the status rule listings used before B401.
+    /// Whether the content part is "published" and nothing else: what a
+    /// viewer whose only grant is `access content` gets on stages none of
+    /// which is Internal, and the status rule listings used before B401. For
+    /// a listing of content rows alone, which the media part never admits.
     pub fn is_published_only(&self) -> bool {
-        self.sql == PUBLISHED_ONLY
+        self.content == PUBLISHED_ONLY
     }
 }
 
 /// What [`site_rule_sql`] gives a viewer whose only grant is `access
-/// content`, on stages none of which is Internal: published items, the
-/// status rule listings used before B401.
+/// content`, on stages none of which is Internal, for content rows:
+/// published items, the status rule listings used before B401.
 pub const PUBLISHED_ONLY: &str = "(item.kind = 0 AND item.status = 1)";
 
 /// The site rule for `viewer` and `op` over the `item` row. Type names and
@@ -155,25 +165,60 @@ pub const PUBLISHED_ONLY: &str = "(item.kind = 0 AND item.status = 1)";
 /// For a row whose stage exists, no group governs and no plugin answers, it
 /// is true exactly when [`super::decide_item_access`] allows:
 ///
-/// - the Kind step: a row of any kind but content is refused (every allowing
-///   branch carries `item.kind = 0`);
+/// - the Kind step: a row of any kind but content and media is refused
+///   (every allowing branch carries `item.kind = 0` or `item.kind = 5`);
 /// - step 2: an anonymous viewer is refused every Internal stage;
 /// - step 4: viewing a published item on a stage that is not Internal, with
 ///   `access content`;
 /// - step 6: a role grant for any author's items of the type, for the
 ///   signed in viewer's own items of the type, or `view own unpublished
-///   content` on their own unpublished item when signed in.
+///   content` on their own unpublished item when signed in;
+/// - the media rule ([`super::media::step_media`]), for a media row: its
+///   permissions, its signed in author, or, to view, an item using it the
+///   viewer may view. That last is [`used_by_viewable_sql`], which counts a
+///   source on Live in no group, by the content rule: a source the item
+///   check reaches only through a group or a stage other than Live is left
+///   to the item check, so the SQL never admits a media row the check
+///   refuses.
 pub fn site_rule_sql(
     viewer: &ViewerFacts,
     op: &str,
     internal_stages: &[Uuid],
     author_param: &str,
 ) -> SiteRule {
-    let not_internal = not_internal(internal_stages);
+    let (content, content_reads_author) =
+        content_rule(viewer, op, internal_stages, author_param, "item");
+    let (media, media_reads_author) = match media_rule(viewer, op, author_param) {
+        Some((m, reads)) => (Some(m), reads),
+        None => (None, false),
+    };
+    let sql = match (&media, content.as_str()) {
+        (None, _) => content.clone(),
+        (Some(m), "FALSE") => m.clone(),
+        (Some(m), c) => format!("({c} OR {m})"),
+    };
+    SiteRule {
+        sql,
+        content,
+        reads_author: content_reads_author || media_reads_author,
+    }
+}
+
+/// The content rule over the row named `alias` (`item`, or a subquery's own
+/// name for the row): the Kind step for content, step 2, step 4 and step 6.
+/// Returns the expression and whether it reads the author placeholder.
+fn content_rule(
+    viewer: &ViewerFacts,
+    op: &str,
+    internal_stages: &[Uuid],
+    author_param: &str,
+    alias: &str,
+) -> (String, bool) {
+    let not_internal = not_internal_on(internal_stages, alias);
     let mut reads_author = false;
 
     let mut allowed = Vec::new();
-    if let Some(fast) = fast_path(viewer, op, not_internal.as_deref()) {
+    if let Some(fast) = fast_path_on(viewer, op, not_internal.as_deref(), alias) {
         allowed.push(fast);
     }
     let grants = Grants::of(viewer, op);
@@ -181,41 +226,123 @@ pub fn site_rule_sql(
         allowed.push("TRUE".to_string());
     }
     if !grants.any_types.is_empty() {
-        allowed.push(format!("item.type IN {}", list(&grants.any_types)));
+        allowed.push(format!("{alias}.type IN {}", list(&grants.any_types)));
     }
     // "own" compares the stored author with the viewer's id, as step 6
     // does; `Grants::of` leaves them out for a viewer who is not signed in.
     if grants.own_all {
         reads_author = true;
-        allowed.push(format!("item.author_id = {author_param}"));
+        allowed.push(format!("{alias}.author_id = {author_param}"));
     } else if !grants.own_types.is_empty() {
         reads_author = true;
         allowed.push(format!(
-            "(item.author_id = {author_param} AND item.type IN {})",
+            "({alias}.author_id = {author_param} AND {alias}.type IN {})",
             list(&grants.own_types)
         ));
     }
     if op == "view" && viewer.signed_in_person() && has_permission(viewer, VIEW_OWN_UNPUBLISHED) {
         reads_author = true;
         allowed.push(format!(
-            "(item.author_id = {author_param} AND item.status <> 1)"
+            "({alias}.author_id = {author_param} AND {alias}.status <> 1)"
         ));
     }
 
     // The Kind step: every allowing branch holds for content alone, as the
-    // literal `item.kind = 0` (never a bound parameter, so a generic plan can
+    // literal `kind = 0` (never a bound parameter, so a generic plan can
     // still prove a partial index on `kind`). No role grant reaches an item
     // of another kind.
+    let content = crate::content::kind::listable_predicate_on(alias);
     let allowed = match allowed.as_slice() {
         [] => "FALSE".to_string(),
-        [one] => format!("({CONTENT} AND {one})"),
-        many => format!("({CONTENT} AND ({}))", many.join(" OR ")),
+        [one] => format!("({content} AND {one})"),
+        many => format!("({content} AND ({}))", many.join(" OR ")),
     };
     let sql = match (&not_internal, viewer.authenticated) {
         (Some(n), false) => format!("({n} AND {allowed})"),
         _ => allowed,
     };
-    SiteRule { sql, reads_author }
+    (sql, reads_author)
+}
+
+/// The media rule ([`super::media::step_media`]) over the `item` row, for
+/// media rows alone (the literal `item.kind = 5`), with whether it reads the
+/// author placeholder. `None` when it admits no row.
+fn media_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(String, bool)> {
+    use super::media::{
+        ADMINISTER_MEDIA, CREATE_MEDIA, DELETE_ANY_MEDIA, DELETE_OWN_MEDIA, EDIT_ANY_MEDIA,
+        EDIT_OWN_MEDIA, sees_all_media,
+    };
+    let media = crate::content::kind::media_predicate_qualified();
+    let held = |p: &str| has_permission(viewer, p);
+    let own = format!("item.author_id = {author_param}");
+    let (any, own_permission) = match op {
+        "view" => {
+            if sees_all_media(viewer) {
+                return Some((media.to_string(), false));
+            }
+            let mut branches = Vec::new();
+            let mut reads_author = false;
+            if viewer.signed_in_person() {
+                branches.push(own);
+                reads_author = true;
+            }
+            if let Some((used, reads)) = used_by_viewable_sql(viewer, author_param) {
+                branches.push(used);
+                reads_author |= reads;
+            }
+            return match branches.as_slice() {
+                [] => None,
+                [one] => Some((format!("({media} AND {one})"), reads_author)),
+                many => Some((
+                    format!("({media} AND ({}))", many.join(" OR ")),
+                    reads_author,
+                )),
+            };
+        }
+        "create" => {
+            return (held(ADMINISTER_MEDIA) || held(CREATE_MEDIA))
+                .then(|| (media.to_string(), false));
+        }
+        "update" | "edit" => (EDIT_ANY_MEDIA, EDIT_OWN_MEDIA),
+        "delete" => (DELETE_ANY_MEDIA, DELETE_OWN_MEDIA),
+        _ => return None,
+    };
+    if held(ADMINISTER_MEDIA) || held(any) {
+        Some((media.to_string(), false))
+    } else if viewer.signed_in_person() && held(own_permission) {
+        Some((format!("({media} AND {own})"), true))
+    } else {
+        None
+    }
+}
+
+/// "Used by an item the viewer may view" over the `item` row (a media row):
+/// a content item of the row's own blog, on Live and in no group, whose Live
+/// values use it (an `item_reference` row) and which the content rule admits
+/// to the viewer. `None` when the content rule admits no source. The item
+/// check also counts a source a group or a stage other than Live opens to the
+/// viewer ([`super::ItemFacts::used_by_viewable`]); this one leaves those to
+/// it, so it never admits a row the check refuses.
+pub fn used_by_viewable_sql(viewer: &ViewerFacts, author_param: &str) -> Option<(String, bool)> {
+    // Live is always Public, so the source's rule needs no Internal stage.
+    let (source_rule, reads_author) = content_rule(viewer, "view", &[], author_param, "src");
+    if source_rule == "FALSE" {
+        return None;
+    }
+    let live = render("$1", vec![crate::models::stage::LIVE_STAGE_ID.into()]);
+    Some((
+        format!(
+            "EXISTS (SELECT 1 FROM item_reference r JOIN item src ON src.id = r.source_id \
+             WHERE r.target_id = item.id AND r.tenant_id = item.tenant_id \
+             AND src.tenant_id = item.tenant_id AND r.stage_id = {live} \
+             AND src.stage_id = {live} \
+             AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = src.type) \
+             AND NOT EXISTS (SELECT 1 FROM group_relationship gc WHERE gc.target_type = 'item' \
+             AND gc.target_id = src.id AND gc.kind = 'content') \
+             AND {source_rule})"
+        ),
+        reads_author,
+    ))
 }
 
 /// The rows of an ungoverned item a plugin may decide for `viewer` and `op`:
@@ -269,15 +396,31 @@ pub fn declared_fields_sql(
 
 /// `item.stage_id NOT IN (...)` over `internal_stages`, when there are any.
 fn not_internal(internal_stages: &[Uuid]) -> Option<String> {
-    (!internal_stages.is_empty()).then(|| format!("item.stage_id NOT IN {}", list(internal_stages)))
+    not_internal_on(internal_stages, "item")
+}
+
+/// [`not_internal`] over the row named `alias`.
+fn not_internal_on(internal_stages: &[Uuid], alias: &str) -> Option<String> {
+    (!internal_stages.is_empty())
+        .then(|| format!("{alias}.stage_id NOT IN {}", list(internal_stages)))
 }
 
 /// Step 4 as SQL: viewing a published item on a stage that is not Internal,
 /// with `access content`. `None` when the step never allows this viewer.
 fn fast_path(viewer: &ViewerFacts, op: &str, not_internal: Option<&str>) -> Option<String> {
+    fast_path_on(viewer, op, not_internal, "item")
+}
+
+/// [`fast_path`] over the row named `alias`.
+fn fast_path_on(
+    viewer: &ViewerFacts,
+    op: &str,
+    not_internal: Option<&str>,
+    alias: &str,
+) -> Option<String> {
     (op == "view" && has_permission(viewer, ACCESS_CONTENT)).then(|| match not_internal {
-        Some(n) => format!("(item.status = 1 AND {n})"),
-        None => "item.status = 1".to_string(),
+        Some(n) => format!("({alias}.status = 1 AND {n})"),
+        None => format!("{alias}.status = 1"),
     })
 }
 

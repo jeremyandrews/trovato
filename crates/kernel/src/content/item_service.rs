@@ -6820,6 +6820,7 @@ mod tests {
                     author_id: Uuid::from_u128(2),
                     published: true,
                     kind: 0,
+                    used_by_viewable: false,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

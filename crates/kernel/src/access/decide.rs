@@ -1146,6 +1146,7 @@ mod tests {
                 author_id: Uuid::from_u128(9),
                 published,
                 kind: 0,
+                used_by_viewable: false,
             },
             stage,
             groups: GroupAccessFacts::none(),
