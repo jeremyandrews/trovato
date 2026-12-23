@@ -105,9 +105,11 @@ exits 0, or exits nonzero on any failure.
   100): a statement cancelled on the lock timeout is tried again in a fresh
   transaction, after a random wait up to the backoff, which doubles each try
   and is capped at 5 seconds. Each kernel file and each plugin gets its own
-  attempts. A migration that is out of attempts fails the command, naming the
-  table it waited for and the backend and query of the transaction holding
-  it; the release that is serving is untouched. The server runs its own start
+  attempts. A migration that is out of attempts fails the command and
+  leaves the release that is serving untouched. The error names the table it
+  waited for and the backend holding it, with that backend's query up to its
+  first literal value, when a second connection could read them during the
+  wait; with no connection to spare it reports the timeout alone. The server runs its own start
   time migrations under the same defaults.
 - It refuses when a migration is marked failed (dirty), was edited after it
   was applied, or was applied by a newer release and named incompatible. These

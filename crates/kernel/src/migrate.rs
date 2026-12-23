@@ -244,8 +244,8 @@ pub(crate) struct Watch {
     timeout: Option<Duration>,
 }
 
-/// How often a [`Watch`] looks at a waiting migration.
-const WATCH_POLL: Duration = Duration::from_millis(50);
+/// Longest a [`Watch`] goes between two looks at the migration.
+const WATCH_POLL_CAP: Duration = Duration::from_secs(1);
 
 impl Watch {
     /// Run `attempt`; when it fails on a lock timeout, say what it waited for.
@@ -265,7 +265,7 @@ impl Watch {
             let result = tokio::select! {
                 biased;
                 result = attempt => result,
-                never = self.observe(timeout / 4, &mut seen) => match never {},
+                never = self.observe((timeout / 4).min(WATCH_POLL_CAP), &mut seen) => match never {},
             };
             match (result, seen) {
                 (Err(e), Some(seen)) if is_lock_timeout(&e) => Err(e.context(seen)),
@@ -274,36 +274,85 @@ impl Watch {
         })
     }
 
-    /// After `delay`, which a statement that gets its lock never reaches, keep
-    /// `seen` at what the migration's backend waits for. Failing to look only
-    /// loses the diagnosis.
-    async fn observe(&self, delay: Duration, seen: &mut Option<String>) -> Infallible {
-        tokio::time::sleep(delay).await;
+    /// Every `poll`, put into `seen` what the migration's backend waits for.
+    /// `poll` is a fraction of the lock timeout, so the wait that times out is
+    /// always looked at after any earlier wait of the same attempt. Failing to
+    /// look only loses the diagnosis.
+    async fn observe(&self, poll: Duration, seen: &mut Option<String>) -> Infallible {
+        tokio::time::sleep(poll).await;
         if let Ok(mut conn) = PgConnection::connect_with(&self.options).await {
-            loop {
-                let row: Option<(String, i32, String)> = sqlx::query_as(
-                    "SELECT c.relname::text, a.pid, a.query \
-                     FROM pg_locks w \
-                     JOIN pg_class c ON c.oid = w.relation \
-                     JOIN pg_stat_activity a ON a.pid = ANY (pg_blocking_pids(w.pid)) \
-                     WHERE w.pid = $1 AND NOT w.granted \
-                     ORDER BY a.xact_start NULLS LAST LIMIT 1",
-                )
-                .bind(self.pid)
-                .fetch_optional(&mut conn)
-                .await
-                .ok()
-                .flatten();
-                if let Some((table, pid, query)) = row {
-                    *seen = Some(format!(
-                        "waiting for table {table}, held by backend {pid}: {query}"
+            // Every kind of lock counts, not only a table's: a wait for a row
+            // is one for the transaction that wrote it, and its table is that
+            // of the row lock the waiter took first. `pg_blocking_pids` lists
+            // the sessions queued ahead beside the holders, so a session that
+            // is itself waiting for the same lock sorts last.
+            while let Ok(row) = sqlx::query_as::<_, (Option<String>, i32, Option<String>, bool)>(
+                "SELECT c.relname::text, b.pid, a.query, \
+                        EXISTS (SELECT 1 FROM pg_locks q \
+                                WHERE q.pid = b.pid AND NOT q.granted \
+                                  AND (q.locktype, q.relation, q.page, q.tuple, q.transactionid) \
+                                      IS NOT DISTINCT FROM \
+                                      (w.locktype, w.relation, w.page, w.tuple, w.transactionid) \
+                               ) AS queued \
+                 FROM pg_locks w \
+                 CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS b(pid) \
+                 LEFT JOIN pg_stat_activity a ON a.pid = b.pid \
+                 LEFT JOIN pg_class c ON c.oid = COALESCE(w.relation, \
+                     (SELECT t.relation FROM pg_locks t \
+                      WHERE t.pid = w.pid AND t.locktype = 'tuple' AND t.granted LIMIT 1)) \
+                 WHERE w.pid = $1 AND NOT w.granted \
+                 ORDER BY queued, a.xact_start NULLS LAST LIMIT 1",
+            )
+            .bind(self.pid)
+            .fetch_optional(&mut conn)
+            .await
+            {
+                if let Some((table, pid, query, queued)) = row {
+                    *seen = Some(describe_wait(
+                        table.as_deref(),
+                        pid,
+                        query.as_deref().unwrap_or_default(),
+                        queued,
                     ));
                 }
-                tokio::time::sleep(WATCH_POLL).await;
+                tokio::time::sleep(poll).await;
             }
+            *seen = None;
         }
         std::future::pending().await
     }
+}
+
+/// What a migration waits for, for its error. `queued` says that backend `pid`
+/// waits for the same lock ahead of the migration; `pid` 0 is how Postgres
+/// shows a prepared transaction.
+fn describe_wait(table: Option<&str>, pid: i32, query: &str, queued: bool) -> String {
+    let what = table.map_or_else(|| "a lock".to_string(), |t| format!("table {t}"));
+    if pid == 0 {
+        return format!("waiting for {what}, held by a prepared transaction");
+    }
+    let who = if queued {
+        format!("queued behind backend {pid}, which waits for it too")
+    } else {
+        format!("held by backend {pid}")
+    };
+    format!("waiting for {what}, {who}: {}", without_values(query))
+}
+
+/// `query` up to the first place a value or a comment can start. The query is
+/// another session's, and its literals can hold a password or personal data
+/// that must not reach a deployment's log.
+fn without_values(query: &str) -> String {
+    let mut previous = ' ';
+    for (at, c) in query.char_indices() {
+        let in_word = previous.is_alphanumeric() || previous == '_';
+        let comment = query[at..].starts_with("--") || query[at..].starts_with("/*");
+        if matches!(c, '\'' | '$') || comment || (c.is_ascii_digit() && !in_word) {
+            return format!("{}...", &query[..at]);
+        }
+        previous = c;
+    }
+    query.to_string()
 }
 
 /// Whether `err` is Postgres cancelling a statement on `lock_timeout`
@@ -619,6 +668,9 @@ pub async fn run_kernel(lock: &mut MigrationLock, migrator: &Migrator) -> Result
             report.problems.join("\n  ")
         );
     }
+    if report.pending.is_empty() {
+        return Ok(0);
+    }
     // A `CREATE INDEX CONCURRENTLY` waits, by design, for every older
     // transaction, and `lock_timeout` would cancel it and leave an INVALID
     // index, so a no-transaction migration runs with the timeout cleared.
@@ -638,13 +690,18 @@ pub async fn run_kernel(lock: &mut MigrationLock, migrator: &Migrator) -> Result
                 version,
                 "a kernel migration runs outside a transaction, without lock_timeout"
             );
-            let ran = run_kernel_migration(lock, &tolerant, *version).await;
+            // Nothing can time out here, so nothing watches it.
+            let ran = Box::pin(run_kernel_migration(lock, &tolerant, *version)).await;
             let configured = lock.lock_timeout;
             lock.apply_lock_timeout(configured).await?;
             ran?;
         } else {
             let mut attempt = 1;
-            while let Err(e) = run_kernel_migration(lock, &tolerant, *version).await {
+            while let Err(e) = lock
+                .watch()
+                .run(run_kernel_migration(lock, &tolerant, *version))
+                .await
+            {
                 lock.retry_after(e, attempt).await?;
                 attempt += 1;
             }
@@ -660,18 +717,13 @@ async fn run_kernel_migration(
     migrator: &Migrator,
     version: i64,
 ) -> Result<()> {
-    let watch = lock.watch();
     // `run_direct` rather than `run`: `run` is generic over `Acquire`, which
     // on a borrowed connection makes every caller's future fail the `Send`
     // check (sqlx documents `run_direct` as the way around exactly that).
-    watch
-        .run(async {
-            migrator
-                .run_direct(Some(version), lock.conn(), false)
-                .await
-                .context("failed to run kernel migrations")
-        })
+    migrator
+        .run_direct(Some(version), lock.conn(), false)
         .await
+        .context("failed to run kernel migrations")
 }
 
 /// Apply the pending plugin migrations of `plugins` on the lock's connection.
@@ -768,6 +820,36 @@ pub async fn read_report(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blocking_query_is_shown_without_its_values() {
+        for (query, shown) in [
+            ("SELECT count(*) FROM thing", "SELECT count(*) FROM thing"),
+            ("SELECT x2 FROM t_3", "SELECT x2 FROM t_3"),
+            (
+                "ALTER ROLE app PASSWORD 'hunter2'",
+                "ALTER ROLE app PASSWORD ...",
+            ),
+            ("UPDATE t SET phone = 5551234", "UPDATE t SET phone = ..."),
+            ("SELECT $q$secret$q$", "SELECT ..."),
+            ("SELECT x -- secret", "SELECT x ..."),
+            ("SELECT x /* secret */", "SELECT x ..."),
+        ] {
+            assert_eq!(super::without_values(query), shown);
+        }
+    }
+
+    #[test]
+    fn a_wait_is_described_by_what_holds_it() {
+        assert_eq!(
+            super::describe_wait(Some("thing"), 7, "SELECT x", true),
+            "waiting for table thing, queued behind backend 7, which waits for it too: SELECT x"
+        );
+        assert_eq!(
+            super::describe_wait(None, 0, "", false),
+            "waiting for a lock, held by a prepared transaction"
+        );
+    }
+
     /// `AppState::new` awaits these, and every test spawns `AppState::new` on a
     /// multi-threaded runtime, so they must stay `Send`. sqlx's generic
     /// `Acquire` breaks that silently for every caller; this fails to compile

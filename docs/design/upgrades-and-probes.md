@@ -113,10 +113,13 @@ trovato migrate --dry-run    # list what would be applied; change nothing
   `--retry-backoff-ms` (100 ms), doubles each try and is capped at 5 s. The
   retry covers kernel and plugin migrations, from `trovato migrate` and from
   the migrations a server runs at start. A file that is out of attempts fails
-  the run, naming the table it waited for and the backend and last query of
-  the transaction holding it, as `pg_blocking_pids` showed them from a second
-  connection during the wait (the lock timeout error names neither); nothing
-  of that file is recorded, and the Job's `backoffLimit` is the last backstop.
+  the run, naming the table it waited for and the backend holding it, as
+  `pg_blocking_pids` showed them from a second connection during the wait (the
+  lock timeout error names neither). That connection looks four times per lock
+  timeout, at least once a second, and not at all when there is no timeout. The
+  holder's query is cut at its first literal value, which can be a secret, and
+  when the connection cannot be made the error is the timeout alone. Nothing of
+  that file is recorded, and the Job's `backoffLimit` is the last backstop.
   A `-- no-transaction` kernel migration runs with the timeout cleared, and
   only that file: each pending kernel migration runs on its own.
 - **Which plugins.** The same set `serve` would run: plugins enabled in

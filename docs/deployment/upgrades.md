@@ -69,8 +69,8 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    A statement that cannot get its table lock within one second is cancelled
    and tried again, up to 20 tries in all, so no query on that table queues
    more than about a second behind its wait. If a long query still holds the
-   table after the last try, the Job fails naming the table and the
-   transaction holding it; the Job then runs again by itself (`backoffLimit: 3`).
+   table after the last try, the Job fails, naming the table and
+   the transaction holding it when it could look them up during the wait; the Job then runs again by itself (`backoffLimit: 3`).
 
 4. Roll out the new image:
 

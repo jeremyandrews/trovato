@@ -8,7 +8,8 @@ statement that times out is tried again in a fresh transaction, up to 20 tries
 for each kernel file or plugin, with a doubling random backoff from 100 ms to
 5 s, for kernel and plugin migrations, from `trovato migrate` and from the
 migrations a server runs at start. A migration that is out of attempts fails,
-naming the table it waited for and the transaction holding it. `trovato
+naming the table it waited for and the transaction holding it when Postgres
+could be asked during the wait. `trovato
 migrate` takes `--lock-attempts` and `--retry-backoff-ms`, and `--lock-timeout`
 now defaults to 1 second. The migrate Job manifests under `deploy/` no longer
 pass the flag. `UPGRADING.md` and `docs/deployment/upgrades.md` say that every

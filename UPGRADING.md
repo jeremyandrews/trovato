@@ -382,9 +382,9 @@ the server's own start time migrations give a statement one second to get its
 table lock. A statement that cannot is cancelled, so no query on that table
 queues more than about a second behind its wait, and tried again in a fresh
 transaction, up to 20 tries in all, with a random, doubling backoff (100 ms,
-capped at 5 s). A migration that is out of attempts fails, naming the table it
-waited for and the transaction holding it, and the serving release is
-untouched. `--lock-timeout`, `--lock-attempts` and `--retry-backoff-ms` change
+capped at 5 s). A migration that is out of attempts fails, naming, when
+Postgres could be asked during the wait, the table it waited for and the
+transaction holding it, and the serving release is untouched. `--lock-timeout`, `--lock-attempts` and `--retry-backoff-ms` change
 these. Once a statement has its lock, the table waits until the migration's
 transaction commits, so a migration keeps the work under an exclusive lock
 short and leaves backfills to a batched job.
