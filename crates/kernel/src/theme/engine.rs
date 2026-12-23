@@ -1817,8 +1817,8 @@ impl ThemeEngine {
         self.versions.read().install() == version
     }
 
-    /// One version of every static address this engine writes
-    /// ([`AssetVersions::all`]).
+    /// One version of every static address this engine writes, which any of
+    /// their files changes.
     pub fn all_assets_version(&self) -> String {
         self.versions.read().all().to_string()
     }
