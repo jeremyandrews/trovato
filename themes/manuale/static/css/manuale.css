@@ -115,6 +115,7 @@ a {
 .site-branding__name {
     display: inline-block;
     min-block-size: 1.5rem;
+    max-inline-size: 100%;
     font-family: var(--font-heading);
     font-weight: 800;
     font-size: 1.25rem;
@@ -231,12 +232,14 @@ a {
             block-size: var(--ma-header);
         }
 
+        /* One line: the slogan gives way first, then the navigation, and
+           the name keeps the least width. */
         & .site-branding {
-            flex: 0 1 auto;
+            flex: 0 1000 auto;
             flex-wrap: nowrap;
+            min-inline-size: 12rem;
         }
 
-        /* One line each: the slogan gives way first. */
         & :is(.site-branding__name, .site-branding__slogan) {
             overflow: hidden;
             text-overflow: ellipsis;
@@ -309,6 +312,7 @@ a {
 }
 
 .project__button {
+    max-inline-size: 100%;
     padding: 0.625rem 1.25rem;
     font-weight: 700;
     line-height: 1.4;
@@ -368,6 +372,7 @@ a {
 .post-list .field--look-text_linked a {
     display: inline-block;
     min-block-size: 1.5rem;
+    max-inline-size: 100%;
     color: var(--text);
     text-decoration-line: none;
 }
@@ -390,8 +395,8 @@ a {
 
 /* ═══ Lists of posts ═══ */
 .post-list--cards {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
-    gap: 1.5rem;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+    gap: 1rem;
 }
 
 .post-list--cards .lens--card {
@@ -426,7 +431,7 @@ a {
     border-block-end: var(--ma-hairline);
 }
 
-.post-list :is(.lens--compact) .field--look-text_linked a {
+.post-list .lens--compact .field--look-text_linked a {
     font-weight: 700;
 }
 
@@ -860,6 +865,12 @@ code, kbd, samp, pre {
     font-size: 0.875em;
 }
 
+/* Code reads left to right, whatever the page's language does. */
+pre, code {
+    direction: ltr;
+    unicode-bidi: isolate;
+}
+
 :not(pre) > code {
     padding: 0.1em 0.3em;
     background: var(--surface-code);
@@ -873,6 +884,7 @@ pre code {
 /* A long line wraps: the kernel's code block takes no focus, and one that
    scrolled would be out of a keyboard's reach. */
 pre {
+    text-align: left;
     max-inline-size: min(100%, calc(80ch + 2rem));
     padding: 0.875rem 1rem;
     white-space: pre-wrap;

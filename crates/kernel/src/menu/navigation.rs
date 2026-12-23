@@ -109,7 +109,8 @@ fn config_menus_cache() -> ConfigMenusCache {
 }
 
 /// What one stage's menus weigh in [`CONFIG_MENUS`]: one for the entry, and
-/// one for each link and each alias it holds.
+/// one for each link and each alias it holds. [`ConfigMenus::docs_openings`] is
+/// read after the entry is weighed, so it is not counted.
 fn config_menus_weight(menus: &ConfigMenus) -> u32 {
     let held = menus.links.len().saturating_add(menus.sources.len());
     u32::try_from(held).map_or(u32::MAX, |held| held.saturating_add(1))

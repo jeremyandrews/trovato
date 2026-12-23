@@ -2298,7 +2298,9 @@ hierarchy.*
 ### Manuale: a project's manual
 
 *For open source project and documentation sites: a project front page, docs
-read in order, code first, news.* A manuale is a handbook.
+read in order, code first, news.* A manuale is a handbook. Three facts
+below changed when it was built (the block's `tabindex`, the news pager and
+where "On this page" sits on a phone): see "Part (m), last third".
 
 - **Type:** headings and body Public Sans, code **JetBrains Mono**
   (`font_code = "jetbrains-mono"` in Manuale's `theme.toml`), density

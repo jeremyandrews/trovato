@@ -4,8 +4,9 @@
 //! placed in; and the anchors every item page's second and third level
 //! headings get.
 //!
-//! Every test makes its own menu, under a name no other test uses, its own
-//! pages and its own tiles, and removes them. A docs tile draws nothing on a
+//! Every test makes its own menu, under a name no other test uses (the docs
+//! cards read `docs`, so theirs adds links to that one), its own pages and its
+//! own tiles, and removes them. A docs tile draws nothing on a
 //! page its menu does not link to, so the tiles never show on another test's
 //! pages.
 //!
@@ -97,12 +98,16 @@ struct Page {
 }
 
 async fn page(app: &TestApp, title: &str, body: &str) -> Page {
+    page_of(app, ITEM_TYPE, title, body).await
+}
+
+async fn page_of(app: &TestApp, item_type: &str, title: &str, body: &str) -> Page {
     let id = app
         .state
         .items()
         .create(
             CreateItem {
-                item_type: ITEM_TYPE.to_string(),
+                item_type: item_type.to_string(),
                 title: title.to_string(),
                 author_id: Uuid::nil(),
                 status: Some(1),
@@ -767,33 +772,32 @@ fn a_link_with_a_language_prefix_marks_only_that_language() {
 
 /// A card of the `docs` menu says the page's opening in the reader's
 /// language: the translation's where there is one, the page's own otherwise.
-#[test]
 fn a_docs_card_opens_with_the_translation() {
     run_test(async {
         let app = app();
         let translated = page(app, "Guide", "<p>English opening.</p>").await;
         let own = page(app, "Notes", "<p>Only English.</p>").await;
-        for page in [&translated, &own] {
+        let limited = page_of(app, &limited_type(app).await, "Plans", "<p>Secret.</p>").await;
+        for page in [&translated, &own, &limited] {
             link(app, "docs", &page.alias, &page.title, None, 0, false).await;
         }
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'it', 'Guida', $2)",
-        )
-        .bind(translated.id)
-        .bind(serde_json::json!({
-            "field_body": { "value": "<p>Inizio italiano.</p>", "format": "full_html" },
-        }))
-        .execute(&app.db)
-        .await
-        .unwrap();
+        for page in [&translated, &limited] {
+            sqlx::query(
+                "INSERT INTO item_translation (item_id, language, title, fields) \
+                 VALUES ($1, 'it', 'Guida', $2)",
+            )
+            .bind(page.id)
+            .bind(serde_json::json!({
+                "field_body": { "value": "<p>Inizio italiano.</p>", "format": "full_html" },
+            }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
         trovato_kernel::menu::navigation::invalidate_config_menus();
 
         let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
-        for (language, openings) in [
-            ("en", ["English opening.", "Only English."]),
-            ("it", ["Inizio italiano.", "Only English."]),
-        ] {
+        for (language, opening) in [("en", "English opening."), ("it", "Inizio italiano.")] {
             let menus =
                 trovato_kernel::menu::navigation::site_menus(&app.state, &viewer, language, "/")
                     .await;
@@ -804,11 +808,49 @@ fn a_docs_card_opens_with_the_translation() {
                 &menus.menus_by_name["docs"],
             )
             .await;
-            for (page, opening) in [&translated, &own].into_iter().zip(openings) {
+            for (page, opening) in [
+                (&translated, Some(opening)),
+                (&own, Some("Only English.")),
+                (&limited, None),
+            ] {
                 let card = cards.iter().find(|c| c.href.ends_with(&page.alias));
                 let card = card.unwrap_or_else(|| panic!("a card for {}", page.alias));
-                assert_eq!(card.summary.as_deref(), Some(opening), "{language}");
+                assert_eq!(card.summary.as_deref(), opening, "{language}");
             }
         }
     });
+}
+
+/// A content type whose body only a role no viewer here holds may see.
+async fn limited_type(app: &TestApp) -> String {
+    let name = format!(
+        "docs_limited_{}",
+        &Uuid::now_v7().simple().to_string()[20..]
+    );
+    let (db, owned) = (app.db.clone(), name.clone());
+    defer_cleanup(move || async move {
+        trovato_kernel::models::ItemType::delete(&db, &owned)
+            .await
+            .ok();
+    });
+    let body = FieldDefinition::new("field_body", FieldType::TextLong).label("Body");
+    let types = app.state.content_types();
+    types
+        .create(
+            &name,
+            "Limited",
+            None,
+            serde_json::json!({ "fields": [body] }),
+        )
+        .await
+        .expect("create type");
+    let limits = trovato_kernel::content::field_limits::FieldLimits {
+        view: true,
+        edit: false,
+    };
+    types
+        .set_field_limits(&name, &[("field_body".into(), limits)])
+        .await
+        .expect("limit the body");
+    name
 }

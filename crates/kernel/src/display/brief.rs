@@ -16,7 +16,7 @@ use crate::content::page_meta::plain_text;
 const SUMMARY_LENGTH: usize = 200;
 
 /// The summary field of `fields`, else the body, as the text `part` takes from
-/// its HTML, cut to [`SUMMARY_LENGTH`]; `None` when both are empty.
+/// its HTML, cut to `SUMMARY_LENGTH`; `None` when both are empty.
 pub fn summary(
     definitions: &[FieldDefinition],
     fields: &Value,
@@ -32,7 +32,7 @@ pub fn summary(
 }
 
 /// The text `part` takes from a stored text's HTML, cut to
-/// [`SUMMARY_LENGTH`]; `None` for an empty one and for a value of another
+/// `SUMMARY_LENGTH`; `None` for an empty one and for a value of another
 /// kind.
 pub fn field_text(value: &Value, part: fn(&str) -> String) -> Option<String> {
     let value = *crate::content::field_value::form_values(Some(value)).first()?;
