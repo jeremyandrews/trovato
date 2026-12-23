@@ -484,9 +484,9 @@ own/any wording, and two administration permissions:
 
 | Permission | Grants |
 |---|---|
-| `access media overview` | the library at `/admin/content/media` and `/media`, `/api/v1/media/browse` and the picker's list |
+| `access media overview` | the library at `/admin/content/media` and `/media`, `/api/v1/media/browse` and the picker's list; see every media item, published or not |
 | `create media` | create media of any type (and through the picker's upload) |
-| `edit own media`, `edit any media` | edit media |
+| `edit own media`, `edit any media` | edit media; `edit any media` also sees every media item, published or not |
 | `delete own media`, `delete any media` | delete media, subject to the usage refusal |
 | `administer media` | see and edit every media item, force a delete of used media, bulk actions on others' media |
 | `administer media types` | add and edit media types and their fields |
@@ -494,8 +494,12 @@ own/any wording, and two administration permissions:
 The six editor permissions are the first four rows: `access media overview`, `create media`, `edit own media`, `edit any media`, `delete own media` and `delete any media`; edit and delete share a row each. No permission is needed to see a media item
 through an item that uses it: that is the item's access, as it is a file's
 today. **The media the viewer may use** (in the picker and the browse API) are
-the published media of the site, plus the viewer's own unpublished media, plus
-every media item for `administer media`.
+every media item of the blog, published or not, for a holder of `access media
+overview`, `edit any media` or `administer media` (authors keep seeing every
+file of their blog, as `access files` gives them today); for anyone else signed
+in, the media items they uploaded; for the anonymous visitor, none. It is one
+SQL predicate, `access::media::may_use_sql`, read through
+`content::media::may_use_among` and `may_use_page`.
 
 They are declared by `trovato_media` (`tap_perm`), replacing its four per
 type permissions; the move maps `create media content` to `create media`,
@@ -1051,14 +1055,15 @@ The three rules:
 
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
-| media | `administer media`; `access media overview` for the media the viewer may use (published, or own); own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
+| media | `administer media`, `access media overview` or `edit any media`, each for every media item of the blog, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
 | tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): `administer tiles` only, because the role and audience conditions live on the placement, not the item | `administer tiles` | `administer tiles` |
 | menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to `administer menus` | `administer menus` (the item form's menu settings keep their gate) | `administer menus` |
 
 The Lean model (`verification/Trovato/Access.lean`) gains the three rules with
 a theorem that a media item is never visible to a viewer without
-`access media overview` or `administer media` unless an item using it is
-visible to that viewer or the viewer is its author, and a theorem that a tile
+`access media overview`, `edit any media` or `administer media` unless an item
+using it is visible to that viewer or the viewer is its author
+(`media_visible_only_if`, built in BG15e), and a theorem that a tile
 is never visible outside rendering without `administer tiles`; the
 differential test covers them.
 
@@ -1380,7 +1385,7 @@ store), BG11u (stages for non content kinds).
    Waits on: BG15ca. Unblocks: plugin sources (oEmbed providers, document
    previews).
 
-4. **Media access and permissions (BG15e).**
+4. **Media access and permissions (BG15e).** Built.
    Scope: the media Kind rule; the six editor and two administration
    permissions declared by `trovato_media`; "the media the viewer may use";
    the Lean model rule and theorem; the differential cases.
@@ -1389,8 +1394,18 @@ store), BG11u (stages for non content kinds).
    published media item used only by a draft is not visible to an anonymous
    viewer and is to the draft's author; an unpublished media item used by a
    published post is visible to its readers; a holder of `view any content`
-   sees no unused media; `edit own media` edits own and not others'. Fails on
-   `main`: no kind 5.
+   sees no unused media; `edit own media` edits own and not others';
+   `access media overview` and `edit any media` see another's unpublished
+   media; a signed in viewer with none of these sees their own unused media
+   and not another's; `administer media` sees all; `create media` creates;
+   and, in `crates/kernel/tests/media_access_test.rs`, the used by fact through
+   the item check and the SQL site rule, and "the media the viewer may use",
+   never another blog's. Failed on `main`: no media rule.
+   As built, the media rule also keeps the stage step (a missing stage, or an
+   Internal one for the anonymous visitor, denies), so the Lean theorem that
+   the anonymous visitor never gets an item on an Internal stage holds for
+   media too; and the SQL counts a using item on Live in no group, leaving a
+   source a group or another stage opens to the item check.
    Waits on: BG15ca, BG11g. Unblocks: BG15f.
 
 5. **Files move into media: the migration (BG15f).**
@@ -1468,7 +1483,8 @@ store), BG11u (stages for non content kinds).
    filter narrows; a filter matching one row in 6,000 stops at 5,000 examined
    and continues from the cursor; a word matching more than 1,000 says "refine
    your search"; the browse API keeps today's keys, refuses `page=2`, lists
-   another user's unpublished media only to `administer media`. Fails on
+   another user's unpublished media only to a holder of `access media
+   overview`, `edit any media` or `administer media`. Fails on
    `main`.
    Waits on: BG15h. Unblocks: BG15m.
 

@@ -17,8 +17,8 @@ Two kinds of model of Trovato live here:
 viewer may view, update or delete an item. It is a pure function of
 `AccessFacts`, a sequence of steps where the first that decides is the
 answer: the administrator bypass, the item's kind (BG11 part 6: an item of any
-kind but content is decided by its kind's rule alone, and denied until that
-rule lands), the stage, group rules, the published fast path, the plugins'
+kind but content is decided by its kind's rule alone: a media item by the
+media rule of BG15 part 4, every other kind denied until its rule lands), the stage, group rules, the published fast path, the plugins'
 `tap_item_access` answers, and the site role permissions. An item's kind is its
 code (`item.kind`), an `Int` in the model; content is 0.
 
@@ -116,16 +116,27 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    corollaries hold unchanged.
 
 8. **The Kind step** (`non_content_denied`, BG11 part 6). Every item of a kind
-   but content is denied, at the Kind step, to every viewer but the
+   but content and media is denied, at the Kind step, to every viewer but the
    administrator: whatever they hold, no role grant for content (`view any
    content`, `edit any content`, `{op} any {type}`), no plugin, no group and no
    stage reaches it, and the background principal is no exception. So a form
    submission is never visible to a viewer without a grant on its form, the
-   administrator aside (no kind has a grant yet). Its corollary
+   administrator aside (no kind but media has a grant yet). Its corollary
    (`allowed_only_admin_or_content`): whatever is allowed is the
-   administrator's or a content item's; and on a content item the Kind step
-   decides nothing (`content_passes_the_kind_step`), so theorems 1 to 7 are
-   about content as they were.
+   administrator's, a content item's or a media item's; and on a content item
+   the Kind step decides nothing (`content_passes_the_kind_step`), so theorems
+   1 to 7 are about content as they were. Where one of them speaks of every
+   kind, it states the media rule's case too: default deny lists the media
+   grants, the Internal stage theorem holds for media by the media rule's own
+   stage step, `unpublished_view` adds the media rule as a seventh way in, and
+   `private_groups` is about items the media rule does not decide.
+9. **The media rule** (BG15 part 4). A media item is decided by the media rule
+   alone (`media_decided_by_its_rule`); it is visible only to the
+   administrator, a holder of `administer media`, `edit any media` or `access
+   media overview`, its signed in author, or a viewer who may view an item
+   using it (`media_visible_only_if`); and no content grant, plugin answer or
+   group standing reaches it (`no_content_grant_reaches_media`). More grants
+   never take a media item away either (`more_grants_never_deny`).
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.

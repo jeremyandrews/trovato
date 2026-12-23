@@ -182,6 +182,31 @@ implicitly, like every permission here.
 | `/admin/content/files/{id}/alt-text` | POST | `administer files` |
 | `/admin/media` | GET | `access files` |
 
+### Media items
+
+A media item (an image, a document, a video, an audio file or a remote video,
+an item of kind `media`) is decided by its own rule, never by the content
+permissions: `view any content` and `edit any content` do not reach it. The
+`trovato_media` plugin declares the eight media permissions. No role holds
+them by default yet; the files move into media later, and that change grants
+them in place of the older `view media content`, `create media content`,
+`edit media content` and `delete media content`, which stay until then.
+
+| Permission | Grants |
+|---|---|
+| `access media overview` | see every media item of the site, published or not; the media library and the picker list them |
+| `create media` | create media items of any type |
+| `edit own media` | edit the media items you uploaded |
+| `edit any media` | see and edit every media item of the site |
+| `delete own media` | delete the media items you uploaded |
+| `delete any media` | delete any media item of the site |
+| `administer media` | see, edit and delete every media item of the site |
+| `administer media types` | add and edit media types and their fields |
+
+Without any of them, a signed in person sees the media items they uploaded,
+and every viewer sees a media item that an item they may view uses, published
+or not: a picture is visible wherever the post using it is.
+
 ## People
 
 | Route | Method | Permission |
