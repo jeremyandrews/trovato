@@ -3,12 +3,15 @@
 //!
 //! Drives the real WASM plugin through the real kernel path: `tap_comment_insert`
 //! → the queue host function → `plugin_queue` → the v2 drain →
-//! `tap_queue_worker` → the `ai-request` host function. No stubs.
+//! `tap_queue_worker` → the `ai-request` host function. The plugin path has no
+//! stubs; the provider is a loopback stub where a test needs one.
 //!
-//! What can be asserted without a provider is exactly what matters most: the
-//! **failure posture**. With no AI provider configured, classification cannot
-//! happen, and the plugin must leave the comment where it was rather than guess.
-//! These tests prove that, and that the job survives to be retried.
+//! What matters most is the **failure posture**. With no AI provider
+//! configured, classification cannot happen: the plugin leaves the comment
+//! where it was and finishes the job, so a site that turned the plugin on
+//! without a provider does not fill its dead letter queue. With a provider that
+//! fails (a loopback stub), the plugin still leaves the comment where it was,
+//! and the job survives to be retried.
 //!
 //! Build the plugin first:
 //! `cargo build -p trovato_spam --target wasm32-wasip1 --release \
@@ -24,8 +27,9 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use sqlx::{PgPool, Row};
 
 use trovato_kernel::cron::CronService;
+use trovato_kernel::models::{CommentStatus, SiteConfig};
 use trovato_kernel::plugin::{DbPolicy, PluginConfig, PluginInfo, PluginRuntime};
-use trovato_kernel::services::ai_provider::AiProviderService;
+use trovato_kernel::services::ai_provider::{AiProviderService, allow_loopback_provider_for_tests};
 use trovato_kernel::tap::{RequestServices, RequestState, TapDispatcher, TapRegistry, UserContext};
 
 /// The plugin under test, and its `plugin_queue.plugin_name`.
@@ -61,7 +65,130 @@ fn serial<F: std::future::Future<Output = ()>>(body: F) {
     // target's own binary, not CI's bundle), every test panicked "No provider
     // set".
     trovato_kernel::tls::install_crypto_provider();
-    RT.block_on(TURN.hold_while(body));
+    RT.block_on(TURN.hold_while(AI_SETTINGS.hold_while(body)));
+}
+
+/// The site wide AI providers, which every test here reads (no provider, or the
+/// stub a test points at) and which other targets write: held alone for each
+/// test, the lock every file that changes the AI settings shares.
+static AI_SETTINGS: common::SiteLock = common::SiteLock::new("ai_settings");
+
+/// A loopback OpenAI compatible provider. It records every request body it
+/// receives, and answers each chat completion with `answer` as the model's
+/// words, or with a 500 when `answer` is `None`.
+async fn stub_provider(
+    answer: Option<&'static str>,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let handler = move |axum::Json(body): axum::Json<serde_json::Value>| {
+        let record = Arc::clone(&record);
+        async move {
+            record.lock().unwrap_or_else(|p| p.into_inner()).push(body);
+            match answer {
+                Some(content) => (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "model": "stub-model",
+                        "choices": [{"message": {"role": "assistant", "content": content},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    })),
+                ),
+                None => (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"error": {"message": "stub failure"}})),
+                ),
+            }
+        }
+    };
+    let app = axum::Router::new().route("/chat/completions", axum::routing::post(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://{addr}");
+    allow_loopback_provider_for_tests(&base_url);
+    (base_url, seen)
+}
+
+/// Point every operation the plugin might ask for at `base_url`, the way the
+/// admin AI screen stores it.
+async fn point_provider_at(pool: &PgPool, base_url: &str) {
+    SiteConfig::set(
+        pool,
+        "ai_providers",
+        serde_json::json!([{
+            "id": "spam-stub",
+            "label": "Spam stub",
+            "protocol": "open_ai_compatible",
+            "base_url": base_url,
+            "api_key_env": "",
+            "models": [
+                {"operation": "chat", "model": "stub-model"},
+                {"operation": "moderation", "model": "stub-model"}
+            ],
+            "rate_limit_rpm": 0,
+            "enabled": true,
+        }]),
+    )
+    .await
+    .expect("write ai_providers");
+    SiteConfig::set(
+        pool,
+        "ai_defaults",
+        serde_json::json!({"chat": "spam-stub", "moderation": "spam-stub"}),
+    )
+    .await
+    .expect("write ai_defaults");
+}
+
+/// Remove the provider a test wrote.
+async fn clear_providers(pool: &PgPool) {
+    for key in ["ai_providers", "ai_defaults"] {
+        sqlx::query("DELETE FROM site_config WHERE key = $1")
+            .bind(key)
+            .execute(pool)
+            .await
+            .expect("clear the AI provider settings");
+    }
+}
+
+/// Run `body` with a stub provider configured, and remove the provider
+/// afterwards even when `body` panics.
+async fn with_stub_provider<F, Fut>(pool: &PgPool, answer: Option<&'static str>, body: F)
+where
+    F: FnOnce(Arc<Mutex<Vec<serde_json::Value>>>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (base_url, seen) = stub_provider(answer).await;
+    point_provider_at(pool, &base_url).await;
+    let outcome = tokio::spawn(body(seen)).await;
+    clear_providers(pool).await;
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+/// Queue a classification job for `comment_id` the way the plugin does.
+async fn queue_job(pool: &PgPool, comment_id: uuid::Uuid) {
+    sqlx::query(
+        "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(PLUGIN)
+    .bind(QUEUE)
+    .bind(serde_json::json!({
+        "comment_id": comment_id,
+        "body": "Buy cheap watches at example.com",
+        "author_id": uuid::Uuid::nil(),
+        "item_id": uuid::Uuid::now_v7(),
+    }))
+    .bind(chrono::Utc::now().timestamp())
+    .execute(pool)
+    .await
+    .expect("queue a classification job");
 }
 
 /// One runtime for the binary: each `PluginRuntime` reserves a large
@@ -275,56 +402,149 @@ fn a_new_comment_is_queued_for_classification() {
     });
 }
 
-/// The posture that matters: with classification unavailable, a held comment stays
-/// held. Nothing publishes on a failure.
+/// The posture that matters: when the provider fails, a held comment stays
+/// held and the job survives to be retried. Nothing publishes on a failure.
 #[test]
-fn a_pending_comment_stays_pending_when_classification_is_unavailable() {
+fn a_pending_comment_stays_pending_when_the_provider_fails() {
     serial(async {
         let pool = pool().await;
         clean_queue(&pool).await;
 
         let comment_id = seed_comment(&pool, STATUS_PENDING).await;
+        queue_job(&pool, comment_id).await;
+
+        let drained = pool.clone();
+        with_stub_provider(&pool, None, move |seen| async move {
+            let pool = drained;
+            let cron = cron_with(pool.clone(), dispatcher());
+            let stats = cron.drain_plugin_queues().await.expect("drain");
+
+            assert!(
+                !seen.lock().unwrap().is_empty(),
+                "the classification must reach the configured provider"
+            );
+            assert_eq!(
+                comment_status(&pool, comment_id).await,
+                STATUS_PENDING,
+                "with the provider failing, the comment must be left exactly where it was"
+            );
+            assert_eq!(
+                stats.succeeded, 0,
+                "a classification that could not happen is not a success: {stats:?}"
+            );
+            assert_eq!(stats.retried, 1, "the failed attempt is retried: {stats:?}");
+
+            // And the work is not lost: the attempt was counted and the job is
+            // still there to retry.
+            let jobs = queued_jobs(&pool).await;
+            assert_eq!(jobs.len(), 1, "the job must survive to be retried");
+            assert!(
+                jobs[0].2 >= 1,
+                "the failed attempt must be counted, attempts were {}",
+                jobs[0].2
+            );
+        })
+        .await;
+
+        clean_queue(&pool).await;
+    });
+}
+
+/// The classification request sends no temperature: current Anthropic models
+/// refuse any temperature with a 400, so a request carrying one fails on every
+/// comment. The kernel sends none when the plugin sets none.
+#[test]
+fn the_classification_request_carries_no_temperature() {
+    serial(async {
+        let pool = pool().await;
+        clean_queue(&pool).await;
+
+        let comment_id = seed_comment(&pool, STATUS_PENDING).await;
+        queue_job(&pool, comment_id).await;
+
+        let drained = pool.clone();
+        with_stub_provider(&pool, Some("hold"), move |seen| async move {
+            let pool = drained;
+            let cron = cron_with(pool.clone(), dispatcher());
+            let stats = cron.drain_plugin_queues().await.expect("drain");
+
+            let requests = seen.lock().unwrap().clone();
+            assert_eq!(
+                requests.len(),
+                1,
+                "one classification request reaches the provider: {stats:?}"
+            );
+            assert!(
+                requests[0].get("temperature").is_none(),
+                "the classification request must carry no temperature, it was {}",
+                requests[0]
+            );
+            assert_eq!(
+                stats.succeeded, 1,
+                "a hold verdict finishes the job: {stats:?}"
+            );
+            assert_eq!(
+                comment_status(&pool, comment_id).await,
+                STATUS_PENDING,
+                "a hold verdict leaves the comment where it was"
+            );
+        })
+        .await;
+
+        clean_queue(&pool).await;
+    });
+}
+
+/// With no AI provider configured, a new comment keeps the status the site
+/// gives new comments, and its classification job finishes on its first
+/// attempt: no retry, no dead letter. A site that turns the plugin on before it
+/// configures a provider gets no queue full of failures.
+#[test]
+fn with_no_provider_the_job_finishes_and_the_comment_is_untouched() {
+    serial(async {
+        let pool = pool().await;
+        clean_queue(&pool).await;
+        clear_providers(&pool).await;
+
+        let status = CommentStatus::default_for_new_comments(&pool)
+            .await
+            .as_i16();
+        let comment_id = seed_comment(&pool, status).await;
         let disp = dispatcher();
 
-        // Queue the job the way the plugin does.
-        sqlx::query(
-            "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) \
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(PLUGIN)
-        .bind(QUEUE)
-        .bind(serde_json::json!({
-            "comment_id": comment_id,
-            "body": "Buy cheap watches at example.com",
-            "author_id": uuid::Uuid::nil(),
+        // The job the plugin queues for a new comment, through its own tap.
+        let comment = serde_json::json!({
+            "id": comment_id,
             "item_id": uuid::Uuid::now_v7(),
-        }))
-        .bind(chrono::Utc::now().timestamp())
-        .execute(&pool)
-        .await
-        .expect("queue a classification job");
+            "author_id": uuid::Uuid::nil(),
+            "body": "Buy cheap watches at example.com",
+            "status": status,
+        });
+        let state = background_state(&pool, disp.runtime().clone());
+        disp.dispatch_to_plugin("tap_comment_insert", &comment.to_string(), PLUGIN, state)
+            .await
+            .expect("the plugin implements tap_comment_insert");
+        assert_eq!(queued_jobs(&pool).await.len(), 1, "the comment was queued");
 
         let cron = cron_with(pool.clone(), disp.clone());
         let stats = cron.drain_plugin_queues().await.expect("drain");
 
         assert_eq!(
-            comment_status(&pool, comment_id).await,
-            STATUS_PENDING,
-            "with no provider, the comment must be left exactly where it was"
+            (stats.succeeded, stats.retried, stats.dead_lettered),
+            (1, 0, 0),
+            "with no provider the job finishes on its first attempt: {stats:?}"
         );
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM plugin_queue WHERE plugin_name = $1")
+                .bind(PLUGIN)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, 0, "no job is left to retry and none is dead lettered");
         assert_eq!(
-            stats.succeeded, 0,
-            "a classification that could not happen is not a success: {stats:?}"
-        );
-
-        // And the work is not lost: the attempt was counted and the job is still
-        // there to retry.
-        let jobs = queued_jobs(&pool).await;
-        assert_eq!(jobs.len(), 1, "the job must survive to be retried");
-        assert!(
-            jobs[0].2 >= 1,
-            "the failed attempt must be counted, attempts were {}",
-            jobs[0].2
+            comment_status(&pool, comment_id).await,
+            status,
+            "the comment keeps the status it was created in"
         );
 
         clean_queue(&pool).await;
