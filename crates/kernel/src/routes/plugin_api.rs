@@ -2129,6 +2129,19 @@ async fn themed_response(
     let viewer = crate::routes::helpers::get_user_context(session, state).await;
     crate::routes::helpers::inject_site_context_for(state, session, &viewer, &mut context, path)
         .await;
+    // The kernel behaviours the plugin's markup names (`data-behaviour`),
+    // attached as a lens's are: each module once, only here. A map among
+    // them makes this a page with a map, which may load tiles from the
+    // install's tile server and no other; the plugin cannot name another.
+    let named = crate::display::behaviour::named_in(&parsed.body);
+    if !named.is_empty() {
+        crate::routes::helpers::merge_page_assets(
+            &mut context,
+            &[],
+            &crate::display::behaviour::scripts(&named),
+            state.runtime().map_tiles.as_ref(),
+        );
+    }
     // A plugin's admin page gets the kernel's own sidebar context, the same
     // one `render_admin_template` builds for a kernel admin page: before this,
     // `page--admin.html` rendered for a plugin path with no `admin_nav` at
