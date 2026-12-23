@@ -2723,7 +2723,6 @@ mod tests {
 }
 
 #[cfg(test)]
-// Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod page_id_tests {
     use super::PageId;
