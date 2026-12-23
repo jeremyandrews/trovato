@@ -1207,17 +1207,19 @@ pub(crate) async fn render_thread(
         || viewer.has_permission(super::user_profile::ACCESS_USER_PROFILES)
         || viewer.has_permission("administer users");
     let depth_of = |comment: &Comment| if settings.threaded { comment.depth } else { 0 };
-    // What a reply from depth 4 answers, for "In reply to": the author of
-    // the comment it answers when that comment is on this page (`Some(Some)`),
-    // and `Some(None)` when it is on an earlier page, whose author would cost
-    // a lookup this page does not otherwise make. Only this page's comments
-    // are indexed, never the whole thread.
+    // What a reply answers, for "In reply to": the author of the comment it
+    // answers when that comment is on this page (`Some(Some)`), and
+    // `Some(None)` when it is on an earlier page, whose author would cost a
+    // lookup this page does not otherwise make. Only this page's comments
+    // are indexed, never the whole thread. The kernel's template says it
+    // from depth 4, where the indent stops; a theme that stacks shallower
+    // replies as siblings says it from depth 1.
     let on_page: std::collections::HashMap<Uuid, Uuid> =
         shown.iter().map(|c| (c.id, c.author_id)).collect();
     let answered = |comment: &Comment| {
         comment
             .parent_id
-            .filter(|_| depth_of(comment) >= 4)
+            .filter(|_| depth_of(comment) >= 1)
             .map(|parent| on_page.get(&parent).copied())
     };
     let mut names: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();

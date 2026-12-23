@@ -209,3 +209,28 @@ export function record(file, row) {
   mkdirSync(results, { recursive: true });
   appendFileSync(join(results, file), `${JSON.stringify(row)}\n`);
 }
+
+// Signs in as the family journal's owner, from inside the page: only the
+// browser resolves *.demo.test. Once for the worker, as the login is rate
+// limited; a test takes the cookies.
+let owner;
+export async function signIn(page) {
+  if (owner) {
+    await page.context().addCookies(owner);
+    return;
+  }
+  await page.goto(url('family', '/user/login'));
+  const status = await page.evaluate(
+    async ([username, pass]) =>
+      (
+        await fetch('/user/login/json', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username, password: pass }),
+        })
+      ).status,
+    ['marta', process.env.THEME_A11Y_PASSWORD],
+  );
+  expect(status, 'the owner signs in').toBe(200);
+  owner = await page.context().cookies();
+}
