@@ -3,21 +3,60 @@
 //! prints each field once and as markup, and each of the site's listings has
 //! one `h1`, with the theme's words in the page's language.
 
-use serde_json::{Value, json};
+// Paths in full and names of its own, and no line of another file: the flake
+// gate selects every test that names a changed file's imports and helpers, and
+// `json` or `render` is most of the kernel's.
 
-use super::bolina_tests::{draw, root};
-use super::registry::discover_with_refusals;
+/// The repository.
+fn trovato_rs_checkout() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
 
-const FRONT_ITEM: &str = "elements/item--front_page.html";
+/// One engine for the file, since one takes seconds to load, with the theme
+/// chosen by the default site.
+static TROVATO_RS_ENGINE: std::sync::LazyLock<super::ThemeEngine> =
+    std::sync::LazyLock::new(|| {
+        let stock = trovato_rs_checkout().join("templates");
+        let (mut themes, _) =
+            super::registry::discover_with_refusals(&[trovato_rs_checkout().join("themes")]);
+        themes.retain(|t| ["manuale", "trovato_rs"].contains(&t.machine_name.as_str()));
+        let engine =
+            super::ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
+                .unwrap()
+                .with_themes(themes, std::slice::from_ref(&stock), None);
+        let tenant_id = crate::models::tenant::DEFAULT_TENANT_ID;
+        let rows = [
+            ("theme_default", serde_json::json!("trovato_rs")),
+            ("themes_extra", serde_json::json!(["trovato_rs"])),
+        ]
+        .map(|(key, value)| super::choice::ThemeRow {
+            tenant_id,
+            key: key.to_string(),
+            value,
+        });
+        let map = super::choice::build_map(&engine.themes(), &rows);
+        assert_eq!(map.site(tenant_id).theme, "trovato_rs", "not refused");
+        engine.set_map(map);
+        engine
+    });
 
-fn render(template: &str, context: Value) -> String {
-    draw("trovato_rs", json!({}), template, context)
+/// `template` drawn by the theme, inside a request's render scope (outside
+/// one every render is stock).
+fn trovato_rs_draw(template: &str, context: serde_json::Value) -> String {
+    let context = tera::Context::from_value(context).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(super::scope_request("/", async {
+            TROVATO_RS_ENGINE.tera().render(template, &context).unwrap()
+        }))
 }
 
 /// Discovery refuses a palette that breaks a rule, so loading is passing.
 #[test]
 fn trovato_rs_is_a_child_of_manuale_offered_to_nobody_by_itself() {
-    let (themes, refused) = discover_with_refusals(&[root().join("themes")]);
+    let (themes, refused) =
+        super::registry::discover_with_refusals(&[trovato_rs_checkout().join("themes")]);
     assert!(refused.is_empty(), "{refused:?}");
     let find = |name: &str| {
         themes
@@ -35,10 +74,10 @@ fn trovato_rs_is_a_child_of_manuale_offered_to_nobody_by_itself() {
     assert_eq!(tiles(theme), tiles(manuale), "a child is given none");
 }
 
-fn front(language: &str) -> String {
-    render(
-        FRONT_ITEM,
-        json!({
+fn trovato_rs_front(language: &str) -> String {
+    trovato_rs_draw(
+        "elements/item--front_page.html",
+        serde_json::json!({
             "active_language": language,
             "item": { "id": "0193b000-0000-7000-8000-000000000001", "title": "Trovato", "type": "front_page",
                 "fields": {
@@ -53,7 +92,7 @@ fn front(language: &str) -> String {
 #[test]
 fn the_front_page_prints_each_field_once_and_as_markup() {
     for (language, button) in [("en", "Get started"), ("it", "Come iniziare")] {
-        let page = front(language);
+        let page = trovato_rs_front(language);
         for text in ["The lede.", "A card", "The gallery"] {
             assert_eq!(page.matches(text).count(), 1, "{text}: {page}");
         }
@@ -82,9 +121,9 @@ fn every_listing_page_has_one_h1_in_the_pages_language() {
     ];
     for (query, en, it) in listings {
         for (language, title) in [("en", en), ("it", it)] {
-            let page = render(
+            let page = trovato_rs_draw(
                 &format!("gather/query--{query}.html"),
-                json!({
+                serde_json::json!({
                     "active_language": language,
                     "query": { "query_id": query, "label": en, "description": "", "display": {} },
                     "rows": [], "items": [], "total": 0, "page": 1, "total_pages": 0,
@@ -109,9 +148,9 @@ fn every_listing_page_has_one_h1_in_the_pages_language() {
 /// navigation field as a labelled value. A wide table gets a box to scroll in.
 #[test]
 fn a_docs_page_places_its_fields() {
-    let page = render(
+    let page = trovato_rs_draw(
         "elements/item--docs.html",
-        json!({
+        serde_json::json!({
             "active_language": "it",
             "item": { "title": "Installing", "type": "docs", "fields": {
                 "html": { "format": "full_html", "value": "<table><tbody><tr><td>One</td></tr></tbody></table>" },
