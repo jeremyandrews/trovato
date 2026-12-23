@@ -88,6 +88,7 @@ async fn take_turn(app: &'static TestApp) {
         .bind(DEFAULT_TENANT_ID)
         .execute(&app.db)
         .await;
+        common::delete_default_site_theme(&app.db).await;
         registry::load_active(&app.db, app.state.theme()).await;
         common::settle_cache_generations().await;
     });

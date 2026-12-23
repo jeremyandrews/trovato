@@ -1627,10 +1627,10 @@ migration in part (o1), expand only:
   nothing updates it (a trigger refuses), and only retention (below) or the
   site's own removal deletes it. Every save
   writes a full new row, never a delta, so any revision is complete on its own.
-- `site_theme_live`: one row per site, `tenant_id`, `revision`, and
-  `settings_rev` as part (b) uses it. The live revision is a **pointer**;
-  publishing, restoring and undoing move the pointer, with a compare and swap
-  on the revision the editor started from.
+- `site_theme_live`: one row per site, `tenant_id` and `revision` (part
+  (o1) keeps no `settings_rev` here; see "Part (o), first code part" at the
+  end). The live revision is a **pointer**; publishing, restoring and undoing
+  move the pointer, with a compare and swap on the revision the editor started from.
 
 The two tables are listed in the BG57 inventory as site tables
 (`tenant_id`, "Export by `tenant_id`"). **Retention** is one rule, applied inside
@@ -1677,18 +1677,19 @@ away and back, and compares.
 part (o1) ships, a site with `theme_settings.<machine name>` rows gets a site
 theme whose first revision is built from them: the `theme_default` theme is
 the base and its row the `[defaults]`, every other theme's row a
-`[kept.<machine name>]` table (note: "Imported from your earlier settings").
+`[kept.<machine name>]` table (note: "Created from existing settings").
 The old rows stay for one release (expand, then contract), and the release
 keeps them **in step**: a save writes the new revision and, in the same
-transaction, the legacy row of the chosen base and its `settings_rev`, and
-`site_theme_live` records that `settings_rev` as `legacy_rev`. A server still
-on the previous release writes only the legacy row and bumps `settings_rev`.
-A new server that finds a legacy `settings_rev` different from `legacy_rev`
-treats it as an edit made by an older server and imports it as a new
-revision (note "Imported from an earlier server's save") before its own
-compare and swap, so writes accepted by either release stay visible and
-conflict detection sees both. A mixed version test writes through each and
-reads through both. The following release drops the legacy writes and rows.
+transaction, the legacy row and, for settings, its `settings_rev`. A server
+still on the previous release, and a configuration import, write only the
+legacy rows. At every map rebuild a new server compares each site's legacy
+rows with its live revision and, where they differ, records them as a new
+revision (note "Imported from settings saved elsewhere"), so writes accepted
+by either release stay visible. (Part (o1) compares the rows themselves
+rather than a `legacy_rev` beside the pointer: a `theme_default` write and a
+configuration import never bump `settings_rev`.) A mixed version test writes
+through each and reads through both. The following release drops the legacy
+writes and rows.
 
 **The controls write into it.** Save on the customise screen builds a new
 revision from the live one with the changed `[defaults]` (and media
@@ -4715,3 +4716,77 @@ then the four owner sets (with the device's scheme), light and dark at
 A theme based directly on stock supplies its own palette list because
 it replaces the stock stylesheet. Its children still inherit that list.
 Compiler revision 5 refreshes cached site sheets.
+
+## Part (o), first code part: what this run built
+
+Every site's look is now one site theme. Migration
+`20261231022815_site_theme.sql` adds the two tables of "The site theme (part
+(o))", expand only: `site_theme_revision` (a trigger refuses every update) and
+`site_theme_live`, the pointer. Both are site tables in the BG57 inventory,
+exported by `tenant_id`, and deleting a site deletes them.
+`crates/kernel/src/theme/site_theme.rs` is the store.
+
+- **A revision** holds one file, `theme.toml`: `base` (the theme the site
+  chose; left out when it follows the network default), `[defaults]` (the
+  stored `values` for that theme) and one `[kept.<machine name>]` table per
+  other theme it has settings for. A setting holding what TOML cannot (a
+  null, a whole number past `i64`) at any depth is left out whole: no reader
+  accepts it, so it reads as the theme's default, and a save is never
+  refused for it. Dropping only the part TOML cannot hold could make a
+  setting valid that was not, and change what the site renders. A look whose
+  `theme.toml` would not read back as the same look is refused, so no
+  rebuild records it again and again.
+- **Every save** of `theme_default` or `theme_settings.*` through
+  `choice::write` (the customise screen, the gallery, `trovato theme set`)
+  and the network appearance save (`registry::save_active`) records a
+  revision in the transaction that writes the row, numbered one past the
+  newest one under a lock per site, and moves the pointer. Before it writes,
+  the save records any rows written without a revision since the live one,
+  so a save on the previous release that no rebuild has read yet keeps its
+  own revision. The first save of a site with nothing stored creates its
+  site theme.
+- **Retention** is applied by the save that records a revision, in its
+  transaction: the site keeps its newest 200 revisions and at most 16 MB of
+  `files`, whichever is fewer, the oldest deleted first and the live one
+  (the newest) never.
+- **The theme map** takes each site's look from its live revision: a
+  rebuild reads the theme rows and then every live revision, two queries,
+  never at a request (plus, for each site whose rows differ, the
+  transaction that records them). Pages, the sheet hash and
+  `/_theme/{sha256}.css` are compiled and served exactly as part (c) does, so
+  a revision's sheet is cached under its own hash and a return to an earlier
+  look is served from the same cache entry. The active theme is still the
+  base, so the regions, the tile form's choices and every tile placement are
+  as before.
+- **Existing settings and older servers.** The rows in `site_config` stay in
+  step. At each map rebuild, the first one at start included, a site whose
+  rows differ from its live revision gets a new one built from the rows: the
+  first, for a site that had settings before this release, is noted "Created
+  from existing settings"; any later one ("Imported from settings saved
+  elsewhere") is a save by a server on the previous release or a
+  configuration import. A site with no settings gets nothing until its first
+  save. This compares the rows with the revision rather than a `legacy_rev`
+  beside the pointer, because `theme_default` and a configuration import
+  never bump `settings_rev`; so `site_theme_live` has no `settings_rev` or
+  `legacy_rev`.
+
+Not built yet, and left to the rest of (o1): `author_id` (it needs its entry
+in the account erasure registry, and the save paths do not pass the
+signed in user down yet), `base_version` (a theme has no version today),
+media references, the live revision number in the theme map (it carries the
+look itself), the pointer move that swaps one map entry instead of
+rebuilding the map, and its measurement at 10,000 sites. The history
+screen, restore and the compare and swap on the pointer come with (o2).
+
+Cost, still to measure at 10,000 sites with the pointer move: each rebuild
+reads and parses every live `theme.toml`, and the first start after the
+upgrade records each site with settings in a transaction of its own while
+the map waits for it.
+
+Tests: `crates/kernel/tests/site_theme_test.rs` (first save, second save,
+immutability, the migration with unchanged compiled sheets under every
+kept theme, an older server's save, another site's revision by id, regions,
+retention) and the unit tests in `site_theme.rs` (the `theme.toml` round
+trip, what TOML cannot hold). The contact sheet
+`docs/images/bg90b/unchanged.png` shows a demo site's front page, light and
+dark at 1440 and 390, before and after the migration.
