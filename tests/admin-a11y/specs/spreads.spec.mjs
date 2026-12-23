@@ -75,6 +75,17 @@ async function carousel(page, root = '[data-spread="carousel"]') {
   }, root);
 }
 
+/** Wait until the carousel rests on a real slide, and return which. */
+async function restingSlide(page, root) {
+  let n = null;
+  await expect.poll(async () => {
+    const s = await carousel(page, root);
+    n = s.aligned && Number.isInteger(s.atStart) ? s.atStart : null;
+    return n;
+  }, { timeout: 5000 }).not.toBeNull();
+  return n;
+}
+
 /** Wait until the carousel has come to rest on real slide `n`. */
 async function restsOn(page, n, root) {
   await expect.poll(async () => {
@@ -274,8 +285,12 @@ test.describe('carousel', () => {
     await expect(root.locator('button').first()).toHaveClass(/spread-carousel__rotation/);
     await expect(rotation).toHaveAttribute('aria-label', 'Stop slide rotation');
     expect((await carousel(page)).politeness).toBe('off');
-    // It moves by itself (every 3 seconds).
-    await restsOn(page, 2);
+    // It moves by itself (every 3 seconds): from the real slide it rests on
+    // now to the next. It started on load, and the page settles only once
+    // each slide's image is made, so which slide that is depends on how long
+    // the derivatives took.
+    const resting = await restingSlide(page);
+    await restsOn(page, resting % STORIES + 1);
 
     // Hover holds it; the live region speaks meanwhile.
     await page.locator('.spread-carousel__track').hover();
