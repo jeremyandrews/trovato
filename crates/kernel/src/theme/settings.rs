@@ -137,8 +137,10 @@ closed_enum!(
     /// (`signature` in `theme.toml`). `lead`: the lead story and the two
     /// after it above the list, which leaves them out, and with the sidebar
     /// on, each author's latest story in it. `most_discussed`: the week's
-    /// most discussed posts first in the sidebar, when it is on.
-    Signature { Lead => "lead", MostDiscussed => "most_discussed" }
+    /// most discussed posts first in the sidebar, when it is on. `project`:
+    /// the top level pages of the `docs` menu as cards (`docs_cards`), each
+    /// with its opening line, and the posts one heading level down.
+    Signature { Lead => "lead", MostDiscussed => "most_discussed", Project => "project" }
 );
 
 closed_enum!(

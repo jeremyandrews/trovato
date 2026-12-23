@@ -1,0 +1,41 @@
+{% extends "page.html" %}
+{#- Manuale's front page (docs/design/themes.md, "Manuale"): the project's
+    name and slogan, the first two links of the main menu as buttons, the
+    documentation grid and the news. A block without a source is left out. -#}
+
+{% block title %}{{ site_name | default(value="Trovato") }}{% endblock %}
+
+{% block page_body %}
+<div class="project">
+    <div class="project__intro">
+        <h1 class="project__name">{{ site_name | default(value="Trovato") }}</h1>
+        {% if site_slogan %}<p class="project__slogan">{{ site_slogan }}</p>{% endif %}
+        {% if menus_by_name is defined %}{% set start = menus_by_name | get(key="main", default=[]) | slice(end=2) %}{% else %}{% set start = [] %}{% endif %}
+        {% if start %}
+        <div class="project__start">
+            {% for link in start %}<a class="project__button" href="{{ link.path }}">{{ link.title }}</a>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </div>
+    {% if docs_cards is defined and docs_cards %}
+    <section class="project__docs" aria-labelledby="project-docs">
+        <h2 class="project__label" id="project-docs">{{ t(s="Documentation") }}</h2>
+        <ol class="project__cards" role="list">
+            {% for card in docs_cards %}
+            <li class="project__card">
+                <h3 class="project__card-title"><a href="{{ card.href }}">{{ card.title }}</a></h3>
+                {% if card.summary %}<p class="project__card-summary">{{ card.summary }}</p>{% endif %}
+            </li>
+            {% endfor %}
+        </ol>
+    </section>
+    {% endif %}
+    {% if content %}
+    <section class="project__news" aria-labelledby="project-news">
+        <h2 class="project__label" id="project-news">{{ t(s="News") }}</h2>
+        {{ content | safe }} {# SAFE: kernel render pipeline output, HTML sanitized via SAFE_TAGS and Tera autoescape #}
+    </section>
+    {% endif %}
+</div>
+{% endblock page_body %}

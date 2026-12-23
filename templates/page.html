@@ -28,7 +28,7 @@
 <div class="site-header">
     <div class="container">
         <div class="site-branding">
-            <a href="{{ language_prefix | default(value="") }}/" class="site-branding__name">{{ site_name | default(value="Trovato") }}</a>
+            {% include "elements/wordmark.html" %}
             {% if site_slogan %}
             <span class="site-branding__slogan">{{ site_slogan }}</span>
             {% endif %}
@@ -143,6 +143,7 @@
    sidebar when they have tiles, which stack after the content on a narrow
    screen. With neither sidebar the main column fills the width. #}
 <div class="page-layout">
+    {%- include "elements/sidebar-before.html" ignore missing %}
     <div class="page-layout__main">
         {% if breadcrumbs is defined and breadcrumbs %}
         {% set crumb_label = "Breadcrumb" %}
@@ -181,10 +182,7 @@
         {% endfor %}
         {% endblock extra_regions %}
     </div>
-    {% set region_name = "sidebar" %}{% set region_class = "page-layout__sidebar" %}
-    {% include "elements/region.html" %}
-    {% set region_name = "sidebar_second" %}{% set region_class = "page-layout__sidebar" %}
-    {% include "elements/region.html" %}
+    {% include "elements/sidebars.html" %}
 </div>
 {% endblock %}
 

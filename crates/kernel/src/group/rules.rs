@@ -248,6 +248,16 @@ impl GroupTypeSet {
             .is_ok()
     }
 
+    /// Whether an item of `item_type` may be a group or the content of one.
+    pub(crate) fn may_hold(&self, item_type: &str) -> bool {
+        self.types.contains_key(item_type)
+            || self
+                .types
+                .values()
+                .flat_map(|t| &t.content_types)
+                .any(|content| content.item_type == item_type)
+    }
+
     /// The SQL predicate for `op` and `user` over the `item` row from these
     /// types, or `None` when group rules cannot affect the result. What
     /// [`GroupRules::predicate`] returns for the server's current types.

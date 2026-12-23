@@ -4,10 +4,21 @@
 //! Built from the viewer's menu tree the page context already holds
 //! ([`super::SiteMenus::menus_by_name`]), so it costs no query. Hidden links
 //! and links the viewer may not follow are gone from that tree already.
+//! [`cards`] draws the menu's top level for a project's front page.
 
-use serde::Serialize;
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
 
 use super::MenuTreeLink;
+use super::navigation::{ConfigMenus, config_menus};
+use crate::content::page_meta::plain_text;
+use crate::display::{brief, lens, listing};
+use crate::models::stage::LIVE_STAGE_ID;
+use crate::state::AppState;
+use crate::tap::UserContext;
 
 /// One entry of a docs tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,6 +54,184 @@ pub struct DocsPage {
     pub prev: Option<PagerLink>,
     /// The page after this one, depth first.
     pub next: Option<PagerLink>,
+}
+
+/// A page of the docs menu on a project's front page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocsCard {
+    /// The link text.
+    pub title: String,
+    /// Where it goes.
+    pub href: String,
+    /// The first paragraph of the page's summary, else of its body, when the
+    /// link leads to a page the viewer may read that has one.
+    pub summary: Option<String>,
+}
+
+/// What a card reads of a [`MenuTreeLink`].
+#[derive(Debug, Deserialize)]
+pub struct CardLink<'a> {
+    /// The link text.
+    pub title: &'a str,
+    /// Where it goes.
+    pub path: &'a str,
+}
+
+/// An item a link leads to, as the menu cache holds it.
+#[derive(Debug)]
+pub struct LinkedPage {
+    item: Uuid,
+    /// The opening of its summary and of its body where a translation gives
+    /// the field, by the field's name; empty where the translation empties it.
+    translated: HashMap<String, String>,
+}
+
+/// How much of a stored text an opening is read from, so that a card costs
+/// the same however long its page is.
+const OPENING_SOURCE: usize = 8 * 1024;
+
+/// A card for each of `links`, the top level of the `docs` menu as `viewer`
+/// sees it in `language`. The pages come from the item cache and what the
+/// links lead to from the menu cache, so a warm front page runs no statement
+/// for them: a page whose access takes one (it may be in a group, or is off
+/// Live) has its title alone.
+pub async fn cards(
+    state: &AppState,
+    viewer: &UserContext,
+    language: &str,
+    links: &[CardLink<'_>],
+) -> Vec<DocsCard> {
+    let menus = config_menus(state, LIVE_STAGE_ID, language).await;
+    let linked = linked_pages(state, &menus, language).await;
+    let page_of = |link: &CardLink<'_>| linked.and_then(|pages| pages.get(link.path));
+    let summaries = summaries(state, viewer, links.iter().filter_map(page_of)).await;
+    links
+        .iter()
+        .map(|link| DocsCard {
+            title: link.title.to_string(),
+            href: link.path.to_string(),
+            summary: page_of(link).and_then(|page| summaries.get(&page.item).cloned()),
+        })
+        .collect()
+}
+
+/// The opening of each of `linked` that `viewer` may read, by its item.
+async fn summaries<'a>(
+    state: &AppState,
+    viewer: &UserContext,
+    linked: impl Iterator<Item = &'a LinkedPage>,
+) -> HashMap<Uuid, String> {
+    let translated: HashMap<Uuid, &HashMap<String, String>> =
+        linked.map(|page| (page.item, &page.translated)).collect();
+    let ids: Vec<Uuid> = translated.keys().copied().collect();
+    let items = state.items();
+    let loaded = items.load_many(&ids).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to load the docs menu's pages");
+        Vec::new()
+    });
+    let mut pages = Vec::new();
+    for page in loaded {
+        if page.stage_id == LIVE_STAGE_ID && !items.may_be_in_a_group(viewer, &page.item_type).await
+        {
+            pages.push(page);
+        }
+    }
+    // Item access is decided on the item as stored, as its own page decides
+    // it; the fields it then shows are the translation's.
+    let mut allowed = items.access_batch(&pages, "view", viewer).await.into_iter();
+    pages.retain(|_| allowed.next().unwrap_or(false));
+    for page in &mut pages {
+        if let Some(fields) = page.fields.as_object_mut() {
+            let texts = translated[&page.id].iter();
+            fields.extend(texts.map(|(name, text)| (name.clone(), text.as_str().into())));
+        }
+        items.filter_fields_outside_groups(page, viewer).await;
+    }
+    pages
+        .into_iter()
+        .filter_map(|page| {
+            let definitions = listing::definitions_for(state, &page.item_type, &[&page.fields]);
+            let summary = brief::summary(&definitions, |name| {
+                let value = page.fields.get(name)?;
+                match translated[&page.id].get(name) {
+                    Some(text) => Some(text.clone()).filter(|text| !text.is_empty()),
+                    None => opening(value),
+                }
+            })?;
+            Some((page.id, summary))
+        })
+        .collect()
+}
+
+/// The pages the docs menu's links lead to in `language`, read once per fill
+/// of the menu cache; `None` when they cannot be read.
+async fn linked_pages<'a>(
+    state: &AppState,
+    menus: &'a ConfigMenus,
+    language: &str,
+) -> Option<&'a HashMap<String, LinkedPage>> {
+    let translates = language != state.default_language()
+        && state.is_plugin_enabled("trovato_content_translation");
+    menus
+        .docs_pages
+        .get_or_try_init(|| async {
+            let links = menus.items_of("docs", &state.known_languages());
+            let ids: Vec<Uuid> = links.iter().map(|(_, item)| *item).collect();
+            let pages: HashMap<Uuid, HashMap<String, String>> = state
+                .items()
+                .types_and_translated_fields(&ids, translates.then_some(language))
+                .await?
+                .into_iter()
+                .map(|(id, item_type, fields)| {
+                    let texts = fields.map(|fields| translated_texts(state, &item_type, &fields));
+                    (id, texts.unwrap_or_default())
+                })
+                .collect();
+            anyhow::Ok(
+                links
+                    .into_iter()
+                    .filter_map(|(path, item)| {
+                        let translated = pages.get(&item)?.clone();
+                        Some((path, LinkedPage { item, translated }))
+                    })
+                    .collect(),
+            )
+        })
+        .await
+        .inspect_err(|e| tracing::warn!(error = %e, "failed to read the docs menu's pages"))
+        .ok()
+}
+
+/// The openings of the summary and the body `fields` gives an item of
+/// `item_type`.
+fn translated_texts(state: &AppState, item_type: &str, fields: &Value) -> HashMap<String, String> {
+    let definitions = listing::definitions_for(state, item_type, &[fields]);
+    [
+        lens::summary_field(&definitions),
+        lens::body_field(&definitions),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|field| {
+        let text = opening(fields.get(&field.field_name)?).unwrap_or_default();
+        Some((field.field_name.clone(), text))
+    })
+    .collect()
+}
+
+/// The first paragraph of a stored text, cut to a summary's length.
+fn opening(value: &Value) -> Option<String> {
+    brief::field_text(value, OPENING_SOURCE, first_paragraph)
+}
+
+/// The first paragraph of `html` with any text, or all its text when it has
+/// no paragraph.
+fn first_paragraph(html: &str) -> String {
+    html.split("</p>")
+        .filter_map(|part| Some(&part[part.rfind("<p>").or_else(|| part.rfind("<p "))?..]))
+        .map(plain_text)
+        .find(|text| !text.is_empty())
+        .unwrap_or_else(|| plain_text(html))
 }
 
 /// The page `is_page` picks out (by a link's path) in `menu`, or `None` when
