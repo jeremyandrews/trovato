@@ -2,8 +2,9 @@
 // a block with a line over 20 columns is a named region a keyboard can
 // scroll, and a patch's lines and a quote's depth are told in words and
 // markers, never by colour alone. On Cronaca, which styles them: an 80
-// column patch line fits at 1440, the tints differ in lightness, and each
-// quote has a bar and a `>` of its own.
+// column patch line fits at 1440, added and removed lines have tints of their
+// own (theme::palette checks how far apart they are), and each quote has a
+// bar and a `>` of its own.
 import { expect } from '@playwright/test';
 import { reflows } from './checks.mjs';
 import { open, pages, palettes, shoot, test, theme, useSettings } from './demo.mjs';
@@ -19,6 +20,7 @@ for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await open(page, post, shows);
     await reflows(page);
+    await expect(page.locator('pre').first()).toHaveCSS('direction', 'ltr');
     for (const name of ['Code: c', 'Patch']) {
       const block = page.getByRole('region', { name, exact: true });
       await expect(block).toHaveAttribute('tabindex', '0');
@@ -48,6 +50,10 @@ test('patch lines and quote depth do not rely on colour', async ({ page }) => {
 
   expect(starts[1][1], 'depth 2 is further in').toBeGreaterThan(starts[0][1]);
   expect(starts[2][1], 'depth 3 is further in').toBeGreaterThan(starts[1][1]);
+  // The tints: the added lines', the removed lines' and the block's own.
+  const tints = await page.evaluate(() =>
+    ['.diff-line--added', '.diff-line--removed', 'pre:has(.diff-line)'].map((selector) => getComputedStyle(document.querySelector(selector)).backgroundColor));
+  expect(new Set(tints).size, `three backgrounds: ${tints}`).toBe(3);
   const quotes = await page.locator('.item__content blockquote').evaluateAll((all) =>
     all.map((quote) => [getComputedStyle(quote, '::before').content, parseFloat(getComputedStyle(quote).borderInlineStartWidth) > 0]));
   expect(quotes).toEqual(Array(3).fill(['"> " / ""', true]));

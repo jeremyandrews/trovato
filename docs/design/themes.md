@@ -3845,7 +3845,8 @@ describes them, with the choices below.
   - Each line of a `language-diff` or `language-patch` block is a
     `<span class="diff-line">`, with `diff-line--added`, `--removed` or
     `--hunk` by its first character, which stays in the text. The `---` and
-    `+++` lines that name the files are plain. The line break stays outside
+    `+++` lines that name the files are plain, as are the message before a
+    mailed patch's first hunk and its `-- ` signature. The line break stays outside
     the span, so a copied patch still applies. A patch whose own markup
     crosses a line break is left as it was. `code_block` no longer passes a
     patch through syntect, whose spans cross lines and had no colours of
@@ -3854,13 +3855,15 @@ describes them, with the choices below.
     one as the sixth, before any class of its own.
 - **Other themes** keep how they draw all three: the only change a reader
   meets is that a block with a long line is a tab stop with a focus ring,
-  whether or not that theme wraps it. The page builder's rich text does not
+  whether or not that theme wraps it, and that `base.css` draws code left
+  to right on a right to left page too, where a patch's marker had moved to
+  the other end of its line. The page builder's rich text does not
   pass through a text format, and gets none of this.
 - **Cronaca's CSS.** Code, patches and quoted mail take
   `min(100%, calc(80ch + 2rem))` in the code face. A block's inline padding
   is 0.5rem, so a line of 80 columns fits beside a patch's marker. Only a
-  region stops wrapping, so a block no keyboard can reach never scrolls. A
-  patch's tints run the width of its longest line. A quote's bar is 0.25rem
+  region stops wrapping, so a block no keyboard can reach never scrolls, and only on a
+  screen, so print wraps. A patch's tints run the width of its longest line. A quote's bar is 0.25rem
   at the first depth and 0.125rem below it, with a `>` beside it on the
   quote's first line (empty alternative text), so quotes that open together
   read `> > >`.

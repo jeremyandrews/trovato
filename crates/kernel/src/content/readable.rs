@@ -158,6 +158,9 @@ fn is_balanced(line: &str) -> bool {
 /// reads and copies as before.
 fn push_patch(out: &mut String, code: &str) {
     let mut lines = code.split_inclusive('\n').peekable();
+    // What `git format-patch` writes before the first hunk is a message,
+    // whose own lines may start with a dash.
+    let mut in_hunk = !code.lines().any(|line| shown(line).starts_with("@@"));
     let mut old_file = false;
     while let Some(line) = lines.next() {
         let text = line.trim_end_matches(['\r', '\n']);
@@ -165,17 +168,21 @@ fn push_patch(out: &mut String, code: &str) {
         // The file header's `---` and `+++` are a pair of lines.
         let new_file = old_file && marks(text, "+++ ");
         old_file = marks(text, "--- ") && lines.peek().is_some_and(|next| marks(next, "+++ "));
-        out.push_str(if old_file || new_file {
-            "<span class=\"diff-line\">"
-        } else if marks(text, "@@") {
-            "<span class=\"diff-line diff-line--hunk\">"
-        } else if marks(text, "+") {
-            "<span class=\"diff-line diff-line--added\">"
-        } else if marks(text, "-") {
-            "<span class=\"diff-line diff-line--removed\">"
-        } else {
-            "<span class=\"diff-line\">"
-        });
+        in_hunk |= marks(text, "@@");
+        // `-- ` alone starts the mail's signature.
+        out.push_str(
+            if !in_hunk || old_file || new_file || shown(text) == "-- " {
+                "<span class=\"diff-line\">"
+            } else if marks(text, "@@") {
+                "<span class=\"diff-line diff-line--hunk\">"
+            } else if marks(text, "+") {
+                "<span class=\"diff-line diff-line--added\">"
+            } else if marks(text, "-") {
+                "<span class=\"diff-line diff-line--removed\">"
+            } else {
+                "<span class=\"diff-line\">"
+            },
+        );
         out.extend([text, "</span>", &line[text.len()..]]);
     }
 }
@@ -268,6 +275,34 @@ mod tests {
         // The HTML parser reads a carriage return and line feed as one break.
         assert!(formatted.contains(&lines.replace('\r', "")), "{formatted}");
         assert!(!both("+a", "c").concat().contains("diff-line"));
+    }
+
+    #[test]
+    fn a_mailed_patch_classes_its_hunks_and_not_its_message_or_signature() {
+        let mail = "- a point\n---\n x | 2 +-\n@@ -1 +1 @@\n-a\n+b\n-- \n2.39";
+        for html in both(mail, "diff") {
+            let classed: Vec<&str> = html
+                .split("diff-line--")
+                .skip(1)
+                .map(|line| line.split('<').next().unwrap())
+                .collect();
+            assert_eq!(
+                classed,
+                ["hunk\">@@ -1 +1 @@", "removed\">-a", "added\">+b"],
+                "{html}"
+            );
+        }
+    }
+
+    /// The pass finds tags by `<` and `>`, so an attribute must never hold
+    /// either bare.
+    #[test]
+    fn a_tag_written_in_an_attribute_is_not_marked_up() {
+        let html = formatted(
+            r#"<a title="<pre onfocus=x>12345678901234567890">a</a><blockquote>q</blockquote>"#,
+        );
+        assert!(!html.contains("tabindex"), "{html}");
+        assert!(html.contains(r#"title="&lt;pre onfocus=x&gt;"#), "{html}");
     }
 
     /// Markup across a line break cannot be cut into lines, so the patch

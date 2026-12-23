@@ -674,9 +674,12 @@ pre {
     line-height: 1.5;
 }
 
-pre[role="region"] {
-    white-space: pre;
-    overflow-wrap: normal;
+/* Paper cannot scroll. */
+@media screen {
+    pre[role="region"] {
+        white-space: pre;
+        overflow-wrap: normal;
+    }
 }
 
 /* A patch: every line as wide as the longest, so a tint runs the width of
