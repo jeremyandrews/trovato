@@ -888,6 +888,13 @@ pre {
     --code-type: light-dark(#7A5A1F, #DFC085);
 }
 
+/* Manuale sets every `pre` left to right, for code. Preformatted prose reads
+   as its page does. */
+pre:not(:has(> code)) {
+    direction: inherit;
+    text-align: start;
+}
+
 pre .tok-comment {
     font-style: italic;
 }
