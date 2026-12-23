@@ -9,6 +9,12 @@ once onto a new network and once over the site the previous `setup.sh` left.
 The standalone site for comparison is that same trovato-site commit run
 with its own `./scripts/run.sh` (kernel 0.107.0, its own theme).
 
+Checked again on 2026-12-23 by BG117 on a local hosted network with this
+branch's kernel, loaded twice with `setup.sh`, and compared page by page with
+the same standalone site. The hosted site now has its own theme, `trovato_rs`
+(`themes/trovato_rs`, a child of Manuale), so rows 3, 4, 6, 7 and 11 are
+closed. The pictures are in `docs/images/bg117/`.
+
 trovato.rs is a stock site: it has no plugin of its own. Front page, docs,
 news, Italian pages, redirects and `/llms.txt` come from its config.
 
@@ -19,22 +25,23 @@ new row is a regression. Rank is how much a visitor notices.
 
 | # | Page or feature | Standalone site | Hosted site `trovato-rs` | What it waits for |
 |---|---|---|---|---|
-| 3 | Look | trovato.rs theme: logo, hero, footer, the carousel's script | The stock theme. The front page, docs and news items print "front_page / August 1, 2026 / by anonymous" under the title, and the gallery is a plain list. A picture wider than the page runs off it, on a phone most of all: the stock theme sets no width on images in the text (seen by BG85h, once the images loaded) | A trovato.rs theme. `TEMPLATES_DIR` is install wide, so the site's templates stay out |
-| 4 | Docs pages' navigation | Previous and next links, section, "Edit on GitHub" | The page and its highlighted code render; after them the navigation fields print as labelled values ("Previous title: Read me first", "Raw markdown: ...") | Row 3: the site's `item--docs.html` places those fields |
 | 5 | Search `/search?q=gather` | 38 results | 9 results: the docs match by title only | Kernel gap: the `item_search_vector` function reads a type's fields from `item_type` and never from `site_item_type`, so the text of a site's own types (`docs`, `news`, `front_page`) is not indexed |
-| 6 | Italian: listings and menus | "Impara", "Notizie", "Perché" | Items are Italian, with `hreflang`; `/it/learn` and `/it/news` are titled "Learn" and "News", and the menu mixes both languages | Row 3: the site's templates carry those words. A gather's label and a menu link's title have no translation in config |
-| 7 | Language switcher | "Questa pagina in italiano" | None | Row 3, or the kernel's language switcher tile placed on the site |
 | 8 | `page` and `blog` types | Moderated; `page` has a photo field | The network's `page` and `blog`: neither is moderated, and the Jeremy Andrews page has no photo. `setup.sh` leaves `item_type.page.yml` and `item_type.blog.yml` out, and takes `field_photo` out of that page, which would print its id | Kernel gap: a site cannot override a network type. `trovato config import --site` of either file: "item_type 'page' is stored on another site or the network, and an import into a site never writes there" |
 | 9 | Registration, and what an account may do | `/user/register` 200; an account may comment, held for review until three are approved | `/user/register` 403: only an account the owner makes signs in, and it may not comment | Kernel gap: `allow_user_registration`, `comment_default_status`, `comment_trust_threshold` and config roles are the network's. Comments stay closed on purpose: with no `comment_default_status` of its own, the site would publish each one at once |
 | 10 | Search and alias settings | AI search stages and search statistics off; aliases by pattern | The network's settings: `variable.search.yml` and `variable.pathauto_patterns.yml` are skipped | Kernel gap: both are the network's. An item added on the site needs its alias typed in |
-| 11 | Heading of a listing page | `h1` | `h2`: `/learn`, `/news`, `/blog`, `/blog/archive` have no `h1` | The stock gather template |
 | 12 | Languages | The site's own | Loading the site adds Italian to the network: `trovato.site/it/` answers 200 with the English page (308 before) | Kernel gap: languages are the network's |
 | 13 | Search page in the browser | Pagefind index | Server results only | By design in `host` mode: one bundle would hold every site's items |
+| 14 | Words of the kernel's own on Italian pages | The site has its own comments template, in both languages | Under a post or a page, "Comments", "No comments yet" and "Log in to post a comment", and in the footer the colour scheme picker, are in English on Italian pages. So are the kind and the date of a search result | An Italian catalogue for the kernel's own words. `trovato locale import` is the whole network's, so `setup.sh` loads none |
 
-## Closed since the last check (2026-12-12)
+## Closed since the check of 2026-12-12
 
 | Was | Now |
 |---|---|
+| Row 3: the stock theme, with no logo, hero, footer or carousel, "front_page / August 1, 2026 / by anonymous" under titles, and pictures running off a phone | Fixed (BG117): the theme `trovato_rs`, which `setup.sh` offers to this site alone and chooses. It has the site's palette in light and dark, its wordmark, front page, listings and footer, and no picture or table is wider than the page |
+| Row 4: the docs pages' navigation printed as labelled values | Fixed (BG117): Manuale's tree, "On this page" list and previous and next links, from a `docs` menu `setup.sh` writes in the order of the documentation, with the section's name and "Edit on GitHub" under the title |
+| Row 6: listings and menus in English on Italian pages | Fixed (BG117): the theme names the listings, the menu's links and the sections of the documentation in Italian. The kernel's own words: row 14 |
+| Row 7: no language switcher | Fixed (BG117): the kernel's switcher in the header, and "Questa pagina in italiano" in the footer |
+| Row 11: listing pages with no `h1` | Fixed (BG117): `/learn`, `/news`, `/blog` and `/blog/archive` have one each |
 | Row 1: images and files under `/static/` that content links to answered 404, the front page's among them | Fixed (BG85h): `setup.sh` imports the site's images and documents with `trovato site static import`, and they answer on the site's own addresses only. A kernel without that command loads the rest and names the static files as left out |
 | Row 2: `/learn/raw/<slug>` redirected to `/static/docs/raw/<slug>.md`, which answered 404 | Fixed (BG85h): the markdown is among those files |
 | Loading the site put the network's languages in the site's order | Fixed (BG85h): `setup.sh` adds only a language the network lacks, after the ones it has |

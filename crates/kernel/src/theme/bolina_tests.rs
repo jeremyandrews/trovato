@@ -25,7 +25,9 @@ static ENGINE: LazyLock<Mutex<ThemeEngine>> = LazyLock::new(|| {
         root().join("themes"),
         root().join("crates/kernel/tests/fixtures/bg46c_themes"),
     ]);
-    themes.retain(|t| ["bolina", "manuale", "manuale_child"].contains(&t.machine_name.as_str()));
+    themes.retain(|t| {
+        ["bolina", "manuale", "manuale_child", "trovato_rs"].contains(&t.machine_name.as_str())
+    });
     let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
         .unwrap()
         .with_themes(themes, std::slice::from_ref(&stock), None);

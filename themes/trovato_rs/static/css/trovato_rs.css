@@ -688,6 +688,14 @@ button.form-submit,
 }
 
 /* ═══ Items ═══ */
+.breadcrumb {
+    margin-block-end: 1.25rem;
+}
+
+.breadcrumb__separator {
+    margin-inline: 0.375rem;
+}
+
 .item__meta > :not(:first-child)::before,
 .item__footer > :not(:first-child)::before {
     content: "·" / "";
@@ -813,6 +821,17 @@ button.form-submit,
     border-block-start: var(--ma-hairline);
 }
 
+/* The site's own code colours, each 4.5:1 on the code panel. On `pre`, since the
+   compiled sheet sets the kernel's on `:root` after this one. */
+pre {
+    --code-comment: light-dark(#6B5B4E, #A2917F);
+    --code-string: light-dark(#4A6B3D, #A8C48F);
+    --code-constant: light-dark(#7A4B7A, #D5A3D5);
+    --code-keyword: light-dark(#96421F, #E08963);
+    --code-function: light-dark(#2F5F73, #8FBFD4);
+    --code-type: light-dark(#7A5A1F, #DFC085);
+}
+
 .code__lang {
     padding-block-end: 0.25rem;
     font-family: var(--font-code);
@@ -820,6 +839,35 @@ button.form-submit,
     letter-spacing: 0.05em;
     text-transform: uppercase;
     color: var(--text-muted);
+}
+
+/* Beside the text the contents scroll in the nav, which takes focus, and not
+   in the region round it. */
+@media (min-width: 75rem) {
+    .page-layout > .region--sidebar_second:has(.page-contents) {
+        max-block-size: none;
+        overflow: visible;
+    }
+
+    .region--sidebar_second .page-contents {
+        max-block-size: calc(100vh - var(--ma-top) - 1rem);
+        margin: -0.5rem;
+        padding: 0.5rem;
+        overflow-y: auto;
+    }
+}
+
+/* A link outside a sentence is 24 pixels tall, and one box when it wraps, so
+   its focus ring is whole. */
+.item__meta a,
+.item__footer a,
+.teaser__title a,
+.listing__more a,
+.archive__items a,
+.search-results .lens__title a,
+.tr-footer__bottom > :first-child a {
+    display: inline-block;
+    min-block-size: 1.5rem;
 }
 
 /* ═══ The documentation index ═══ */
@@ -1062,6 +1110,7 @@ button.form-submit,
 
 .search-form.form > .form-item {
     display: flex;
+    flex-basis: 11rem;
 }
 
 .search-filter-sort {
@@ -1103,7 +1152,10 @@ button.form-submit,
     display: flex;
     gap: 0.375rem;
     align-items: center;
-    min-block-size: 1.5rem;
+}
+
+.search-filter-type label {
+    line-height: 1.5rem;
 }
 
 .search-summary {
@@ -1168,6 +1220,7 @@ button.form-submit,
 
 .tr-footer__mark {
     display: block;
+    margin-block-end: 0.5rem;
     color: var(--text);
 }
 

@@ -1,6 +1,8 @@
-{#- Manuale's page contents, with its words in the page's language. -#}
+{#- Manuale's page contents, with its words in the page's language. A long
+    list scrolls beside the text; the nav is the box that does, and takes focus
+    so the arrow keys can move it. -#}
 {% if active_language | default(value="en") == "it" %}{% set name = "In questa pagina" %}{% else %}{% set name = t(s="On this page") %}{% endif %}
-<nav class="page-contents" aria-label="{{ name }}">
+<nav class="page-contents" aria-label="{{ name }}" tabindex="0">
 <p class="docs-fold__label" aria-hidden="true">{{ name }}</p>
 <details class="docs-fold">
 <summary class="docs-fold__summary">{{ name }}</summary>
