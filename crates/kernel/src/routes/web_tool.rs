@@ -44,7 +44,7 @@ pub fn caller(
     token: Option<&crate::middleware::api_token::ApiTokenAuth>,
 ) -> (Principal, Channel) {
     match token {
-        Some(token) => (Principal::api_token(user_id, token.token_id), Channel::Api),
+        Some(token) => (token.principal(user_id), Channel::Api),
         None => (Principal::session(user_id), Channel::Form),
     }
 }

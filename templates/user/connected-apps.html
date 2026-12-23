@@ -1,0 +1,45 @@
+{% extends "page.html" %}
+
+{% block title %}{{ t(s="Connected apps") }}{% endblock %}
+
+{% block page_body %}
+<div class="account-page account-page--sessions">
+    <h1 class="account-page__title account-page__title--tight">{{ t(s="Connected apps") }}</h1>
+    <p class="account-page__lede">
+        {{ t(s="These apps may act as you on this site, within what you allowed.") }}
+        {{ t(s="Disconnect one and it stops working at once; to come back, it must ask you again.") }}
+    </p>
+    {% if apps %}
+    {{ form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+    <table class="account-table account-table--spaced account-table--gutter">
+        <caption class="visually-hidden">{{ t(s="Connected apps") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Name") }}</th>
+                <th scope="col">{{ t(s="Sends you back to") }}</th>
+                <th scope="col">{{ t(s="May do") }}</th>
+                <th scope="col">{{ t(s="Allowed") }}</th>
+                <th scope="col"><span class="visually-hidden">{{ t(s="Actions") }}</span></th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for app in apps %}
+            <tr>
+                <td id="app-{{ app.id }}">{{ app.name }}</td>
+                <td class="account-table__muted">{{ app.host }}</td>
+                <td class="account-table__muted">{{ app.scope }}</td>
+                <td class="account-table__muted">{{ app.since }}</td>
+                <td class="account-table__actions">
+                    <button type="submit" form="{{ form_id }}" name="id" value="{{ app.id }}" id="disconnect-{{ app.id }}" class="account-row-button" aria-labelledby="disconnect-{{ app.id }} app-{{ app.id }}">{{ t(s="Disconnect") }}</button>
+                </td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p class="text-faint">{{ t(s="You have connected no apps.") }}</p>
+    {% endif %}
+
+    <p class="account-page__back"><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
+</div>
+{% endblock %}

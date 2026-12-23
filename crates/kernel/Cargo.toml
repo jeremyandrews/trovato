@@ -126,7 +126,7 @@ workspace = true
 
 [dev-dependencies]
 # The MCP client the `/mcp` tests drive the kernel with, over real HTTP (B419f).
-rmcp = { version = "3.10", default-features = false, features = ["server", "macros", "client", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.10", default-features = false, features = ["server", "macros", "client", "auth", "transport-streamable-http-client-reqwest"] }
 # The in-memory span exporter, for the export tests.
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
 # Parses the RSS and Atom the feed routes emit, so the feed tests check them

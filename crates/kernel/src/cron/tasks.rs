@@ -259,6 +259,12 @@ impl CronTasks {
         crate::tools::proposals::expire(&self.pool).await
     }
 
+    /// Remove the OAuth sign ins that expired and the clients that registered
+    /// and came to nothing, on every site (B419g).
+    pub async fn cleanup_oauth(&self) -> Result<u64> {
+        crate::services::oauth::sweep(&self.pool).await
+    }
+
     /// Prune the 404 log to the smaller of its day and row caps, reading the
     /// current settings fresh: a cron task is not the request path, so
     /// reading them here (rather than keeping its own copy) keeps a changed

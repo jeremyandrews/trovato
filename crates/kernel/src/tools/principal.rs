@@ -9,7 +9,8 @@ pub enum Credential {
     Session,
     /// An API token (its id, never the token).
     ApiToken { id: Option<Uuid> },
-    /// An OAuth token: the client it was issued to, and the token's id.
+    /// An OAuth token: the client it was issued to, and the sign in (the token
+    /// family) it belongs to, which is what the site can revoke.
     OAuth { client_id: String, id: Option<Uuid> },
     /// Nobody signed in.
     Anonymous,
@@ -75,17 +76,6 @@ impl Principal {
         Self {
             user_id: Some(user_id),
             credential: Credential::ApiToken { id: None },
-        }
-    }
-
-    /// An OAuth token issued to `client_id`.
-    pub fn oauth(user_id: Uuid, client_id: impl Into<String>) -> Self {
-        Self {
-            user_id: Some(user_id),
-            credential: Credential::OAuth {
-                client_id: client_id.into(),
-                id: None,
-            },
         }
     }
 

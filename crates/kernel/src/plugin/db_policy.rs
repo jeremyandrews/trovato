@@ -184,6 +184,11 @@ const PROTECTED_TABLES: &[&str] = &[
     // reaches the queue through the `message` host interface.
     "message_outbox",
     "oauth_client",
+    // The OAuth clients that introduced themselves, what each person let them
+    // do and the sign ins under it (B419g): a row written here is a grant.
+    "oauth_consent",
+    "oauth_registered_client",
+    "oauth_token_family",
     "password_reset_tokens",
     "plugin_migration",
     "plugin_permission",

@@ -1999,6 +1999,7 @@ pub(crate) async fn render_profile(
         "external_login_enabled",
         &state.is_plugin_enabled("trovato_oidc_login"),
     );
+    context.insert("oauth_enabled", &state.oauth().is_some());
     context.insert("profile_form", &form);
     context.insert("password_form", &password_form);
     if let Some(success) = page.success {

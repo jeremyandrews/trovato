@@ -127,6 +127,11 @@ pub const REGISTRY: &[Entry] = &[
         reason: "Delete the account’s provider links and any encrypted refresh tokens.",
     },
     Entry {
+        column: "oauth_consent.user_id",
+        action: Action::Cascade,
+        reason: "End what the account let other apps do; their tokens go with it.",
+    },
+    Entry {
         column: "record_event.author_id",
         action: Action::PluginTap,
         reason: "Remove records the account authored.",

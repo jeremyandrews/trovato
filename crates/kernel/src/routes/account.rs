@@ -107,6 +107,7 @@ const TABLES: &[&[AccountRoute]] = &[
     super::sessions::ACCOUNT_ROUTES,
     super::recovery::ACCOUNT_ROUTES,
     super::api_token::ACCOUNT_ROUTES,
+    super::oauth_pages::ACCOUNT_ROUTES,
     super::admin_user::ACCOUNT_ROUTES,
 ];
 

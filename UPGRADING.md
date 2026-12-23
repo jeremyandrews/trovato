@@ -7,6 +7,49 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## OAuth is for people's clients now: old tokens, `client_credentials` and some redirects end
+
+**Who this affects:** a site with `trovato_oauth2` enabled and `JWT_SECRET` set
+that has a program getting tokens from `/oauth/token`. No other site needs to do
+anything, but every site with both now lets MCP clients connect by address: see
+the last point.
+
+**What changed:**
+
+- Access and refresh tokens issued before the upgrade are refused. A client asks
+  again.
+- The `client_credentials` grant is gone. A token always stands for a person who
+  consented. Give a program that acts for nobody an API token of an account made
+  for it (`/user/tokens`).
+- An access token used to carry its user's permissions unscoped. It now carries
+  a scope the person chose (`content:read`, `content:write` or `full`), lasts an
+  hour, and works only at `/mcp`, for reading under `/api/`, and at
+  `POST /api/v1/tools/{name}`, where a write becomes a proposal. A program that
+  wrote through another route with an OAuth token needs an API token.
+- `/oauth/authorize` answers a person with a page asking them to consent,
+  instead of a code at once, and refuses a request with no PKCE `S256`
+  challenge, for a client with a secret too.
+- A redirect address must be `https`, or `http` on `localhost`, `127.0.0.1` or
+  `[::1]`. A configured client with any other is refused.
+- A refresh token works once. Its replacement is in the answer; using the old
+  one again ends the sign in.
+- `/oauth/token` and `/oauth/revoke` answer errors as
+  `{"error": "invalid_grant", "error_description": "..."}` (RFC 6749), not in the
+  site's own error shape.
+- `/mcp` answers a missing or refused token with a longer `WWW-Authenticate`
+  value, `Bearer resource_metadata="..."`, where it was the word `Bearer`.
+- Any MCP client may register itself at `/oauth/register`. It can do nothing
+  until a person signs in and allows it.
+
+**What to do:** set `SITE_URL` to the exact address people use, since tokens and
+metadata name it. Change it and every client connects again. To keep new clients
+out, clear "Let apps register themselves" at `/admin/config/oauth`, which takes
+the permission "administer oauth clients".
+
+**How to find out:** `SELECT client_id, redirect_uris, grant_types FROM
+oauth_client;` lists the clients you configured. Look for `client_credentials`
+and for a redirect that starts with neither `https://` nor a loopback `http://`.
+
 ## A site's own comment template must print `comment_form`
 
 **Who this affects:** a site whose theme or `TEMPLATES_DIR` overrides

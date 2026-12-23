@@ -277,6 +277,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/delete` | `admin_user::delete_user` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/edit` | `admin_user::edit_user_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/users/{user_id}/sessions/{device_id}/revoke` | `sessions::admin_revoke_session` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/connected-apps` | `oauth_pages::disconnect` | `oauth_consent_revoke` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/data-export` | `user_data_export::request` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/delete/confirm` | `user_delete::delete_confirm_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/delete/passkey/finish` | `user_delete::passkey_finish` | pending |
@@ -323,6 +324,8 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/sets/{name}/edit` | `admin_image_style::edit_set_submit` | `image_set_update` |
 | stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/{name}/delete` | `admin_image_style::delete_style_submit` | `image_style_delete` |
 | stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/{name}/edit` | `admin_image_style::edit_style_submit` | `image_style_update` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/oauth/registration` | `oauth_pages::set_registration` | `oauth_registration_set` |
+| stage, workflow, configuration, appearance | POST | `/admin/config/oauth/{id}/revoke` | `oauth_pages::revoke_submit` | `oauth_client_revoke` |
 | stage, workflow, configuration, appearance | POST | `/admin/config/performance` | `admin_performance::handle_post` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/off` | `admin_site_plugins::turn_off` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/on` | `admin_site_plugins::turn_on` | pending |
@@ -391,6 +394,8 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | sign in, installer and plumbing | POST | `/install/admin` | `install::install_admin_submit` | allowlisted: the installer: runs before any account or tool exists |
 | sign in, installer and plumbing | POST | `/install/site` | `install::install_site_submit` | allowlisted: the installer: runs before any account or tool exists |
 | sign in, installer and plumbing | POST | `/mail/webhook/mailgun` | `mail_webhook::mailgun` | allowlisted: inbound webhook, authenticated by the provider's signature, not by a person |
+| sign in, installer and plumbing | POST | `/oauth/authorize` | `oauth::decide` | allowlisted: a person's consent to an OAuth client: a tool is what a token can call, and no token may let another program in |
+| sign in, installer and plumbing | POST | `/oauth/register` | `oauth::register` | allowlisted: OAuth endpoint: a client introduces itself, before it has any credential a tool call could carry |
 | sign in, installer and plumbing | POST | `/oauth/revoke` | `oauth::revoke` | allowlisted: OAuth endpoint: authenticated by the client and grant, not by a session |
 | sign in, installer and plumbing | POST | `/oauth/token` | `oauth::token` | allowlisted: OAuth endpoint: authenticated by the client and grant, not by a session |
 | sign in, installer and plumbing | POST | `/system/ajax` | `admin::ajax_callback` | allowlisted: form plumbing: re-renders a form for a plugin's ajax callback and saves nothing |

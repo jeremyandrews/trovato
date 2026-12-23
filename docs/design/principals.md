@@ -155,8 +155,6 @@ database guards above.
 
 ## Follow ups
 
-- The OAuth client credentials identifier (`services/oauth.rs`) is a sentinel
-  id that should become a service account on this model.
 - Group creation asks once whether its creator is a service account when the
   group type makes the creator a member (`GroupService::create_group`); the
   question goes away with the legacy anonymous row.
