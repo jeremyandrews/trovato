@@ -2245,9 +2245,9 @@ async fn validate_item_field_values(
     // An item the target already holds is an update: a value it keeps as
     // stored is not judged again, as on every other write path.
     let ids: Vec<Uuid> = items.iter().map(|(_, item)| item.id).collect();
-    let stored: HashMap<Uuid, (String, serde_json::Value)> =
-        match sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
-            "SELECT id, title, fields FROM item WHERE id = ANY($1)",
+    let stored: HashMap<Uuid, (String, serde_json::Value, i16)> =
+        match sqlx::query_as::<_, (Uuid, String, serde_json::Value, i16)>(
+            "SELECT id, title, fields, status FROM item WHERE id = ANY($1)",
         )
         .bind(&ids)
         .fetch_all(pool)
@@ -2255,7 +2255,7 @@ async fn validate_item_field_values(
         {
             Ok(rows) => rows
                 .into_iter()
-                .map(|(id, title, fields)| (id, (title, fields)))
+                .map(|(id, title, fields, status)| (id, (title, fields, status)))
                 .collect(),
             Err(e) => {
                 failures.push(ConfigImportFailure {
@@ -2278,10 +2278,12 @@ async fn validate_item_field_values(
             defs,
             type_rules,
             Some(&item.fields),
-            stored.map(|(_, fields)| fields),
+            stored.map(|(_, fields, _)| fields),
             crate::content::item_checks::Titles {
                 input: &item.title,
-                stored: stored.map(|(title, _)| title.as_str()),
+                stored: stored.map(|(title, _, _)| title.as_str()),
+                status: Some(item.status),
+                stored_status: stored.map(|(_, _, status)| *status),
             },
             &categories,
             kinds,

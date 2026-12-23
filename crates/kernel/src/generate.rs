@@ -51,6 +51,11 @@ pub struct GenerateOptions {
     pub tags: u64,
     /// Members (the administrator is extra).
     pub users: u64,
+    /// Media items of the five default media types ([`media_sql`]). Left
+    /// out of the marker when 0, so a site generated before the option keeps
+    /// the marker it was written with.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub media: u64,
     /// The seed every value is derived from.
     pub seed: u64,
     /// Rows per statement. Shapes no row, so not part of the marker.
@@ -59,6 +64,12 @@ pub struct GenerateOptions {
     /// Statements in flight at once. Shapes no row, so not part of the marker.
     #[serde(skip)]
     pub parallel: usize,
+}
+
+/// Whether `n` is 0, for the marker.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes the field by reference.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The `site_config` key recording what was generated.
@@ -128,6 +139,97 @@ fn id_sql(seed: u64, kind: &str, n: &str) -> String {
     format!("md5('{seed}:{kind}:' || ({n})::text)::uuid")
 }
 
+/// The five default media types (`trovato_media`), in the order of
+/// [`MEDIA_ROTATION`]'s first use of each.
+const MEDIA_TYPES: [&str; 5] = ["image", "document", "video", "audio", "remote_video"];
+
+/// The type of media item `n`, by `(n - 1) % 10`: six images in ten, then
+/// one of each other type.
+const MEDIA_ROTATION: [&str; 10] = [
+    "image",
+    "image",
+    "image",
+    "image",
+    "image",
+    "image",
+    "document",
+    "video",
+    "audio",
+    "remote_video",
+];
+
+/// The statement writing media items `$1..=$3` (`$2` the generator's clock)
+/// with their one revision each, and for every type on a file source the
+/// `file_managed` row it owns (`media_id`, no stored bytes) and its
+/// `file_reference` row, as a save of the item writes them.
+///
+/// Item `n` is of type `MEDIA_ROTATION[(n - 1) % 10]`. Counting images
+/// alone from 0, image `i` is published with alt text, except when `i % 10`
+/// is 3, a published decorative image without alt text, or 7, an unpublished
+/// image without alt text and not decorative (the "missing alt text" rows).
+/// Each media item is by member `1 + (n * 5) % users`, and every value comes
+/// from the seed and `n`.
+fn media_sql(seed: u64, users: u64, words: &str) -> String {
+    let rotation = sql_array(&MEDIA_ROTATION);
+    format!(
+        "WITH base AS ( \
+           SELECT n, (n - 1) % 10 AS r, ((n - 1) / 10) * 6 + (n - 1) % 10 AS i \
+           FROM generate_series($1::bigint, $3::bigint) n \
+         ), src AS ( \
+           SELECT n, {item_id} AS id, {rev_id} AS rev, {file_id} AS file, {author} AS author, \
+             ({rotation})[1 + r] AS type, \
+             (ARRAY['jpg','jpg','jpg','jpg','jpg','jpg','pdf','mp4','mp3',''])[1 + r] AS ext, \
+             (ARRAY['image/jpeg','image/jpeg','image/jpeg','image/jpeg','image/jpeg', \
+                    'image/jpeg','application/pdf','video/mp4','audio/mpeg',''])[1 + r] AS mime, \
+             r < 6 AND i % 10 = 3 AS decorative, \
+             CASE WHEN r < 6 AND i % 10 = 7 THEN 0 ELSE 1 END AS status, \
+             CASE WHEN r < 6 AND i % 10 NOT IN (3, 7) THEN \
+               'A generated picture of ' || w[1 + (n * 17 + 3) % 64] || ' and ' \
+                 || w[1 + (n * 23 + 7) % 64] END AS alt, \
+             1000 + (n * 7919) % 500000 AS filesize, \
+             640 + (n * 37) % 1280 AS width, 480 + (n * 53) % 720 AS height, \
+             'Media ' || n || ': ' || w[1 + (n * 19) % 64] || ' ' || w[1 + (n * 31 + 9) % 64] \
+               AS title, \
+             $2::bigint - n * 60 AS created \
+           FROM base, (SELECT {words} AS w) lists \
+         ), rows AS ( \
+           SELECT src.*, CASE WHEN type = 'remote_video' THEN jsonb_build_object( \
+               'url', jsonb_build_object('uri', 'https://video.example.invalid/watch/' || n, \
+                                         'title', ''), \
+               'provider', 'example') \
+             ELSE jsonb_strip_nulls(jsonb_build_object( \
+               'file', file::text, 'mime', mime, 'filesize', filesize, \
+               'width', CASE WHEN type = 'image' THEN width END, \
+               'height', CASE WHEN type = 'image' THEN height END, \
+               'alt', alt, 'decorative', CASE WHEN decorative THEN true END)) \
+             END AS fields \
+           FROM src \
+         ), rev AS ( \
+           INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+           SELECT rev, id, author, title, status, fields, created, 'generated' FROM rows \
+         ), items AS ( \
+           INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+                             changed, promote, sticky, fields, comment_count, language, \
+                             item_group_id) \
+           SELECT id, rev, type, title, author, status, created, created, 0, 0, fields, 0, 'en', id \
+           FROM rows \
+         ), files AS ( \
+           INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+                                     created, changed, media_id) \
+           SELECT file, author, 'media-' || n || '.' || ext, \
+                  'local://generated/media/' || n || '.' || ext, mime, filesize, 1, created, \
+                  created, id \
+           FROM rows WHERE type <> 'remote_video' \
+         ) \
+         INSERT INTO file_reference (file_id, item_id) \
+         SELECT file, id FROM rows WHERE type <> 'remote_video'",
+        item_id = id_sql(seed, "media", "n"),
+        rev_id = id_sql(seed, "media_rev", "n"),
+        file_id = id_sql(seed, "media_file", "n"),
+        author = id_sql(seed, "user", &format!("1 + (n * 5) % {users}")),
+    )
+}
+
 /// Generate the site described by `options` into `pool`'s database.
 ///
 /// The schema must be migrated and the `trovato_blog` plugin installed and
@@ -166,6 +268,21 @@ pub async fn generate(
             "the `blog` item type is missing: install and enable the trovato_blog plugin \
              (`trovato plugin install trovato_blog && trovato plugin enable trovato_blog`)"
         );
+    }
+    if options.media > 0 {
+        let media_types: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_type WHERE kind = 'media' AND type = ANY($1)",
+        )
+        .bind(&MEDIA_TYPES[..])
+        .fetch_one(pool)
+        .await?;
+        if media_types != i64::try_from(MEDIA_TYPES.len())? {
+            bail!(
+                "--media needs the five default media types: install and enable the \
+                 trovato_media plugin \
+                 (`trovato plugin install trovato_media && trovato plugin enable trovato_media`)"
+            );
+        }
     }
 
     let mut report = GenerateReport::default();
@@ -418,6 +535,28 @@ pub async fn generate(
         });
     }
 
+    // Media items, each with the file row it owns, in one statement per
+    // batch: the foreign keys between the four are checked at its end.
+    if options.media > 0 {
+        let started = Instant::now();
+        run_batches(
+            pool,
+            "media",
+            options.media,
+            options,
+            &progress,
+            media_sql(seed, options.users, &words),
+            vec![now],
+        )
+        .await
+        .context("writing media items")?;
+        report.phases.push(PhaseReport {
+            name: "media items (with their files)",
+            rows: options.media,
+            seconds: started.elapsed().as_secs_f64(),
+        });
+    }
+
     // The site itself, and statistics for the planner.
     let started = Instant::now();
     progress("site settings and ANALYZE");
@@ -429,7 +568,7 @@ pub async fn generate(
     ] {
         crate::models::SiteConfig::set(pool, key, value).await?;
     }
-    sqlx::query("ANALYZE users, category_tag, item, item_revision, comment")
+    sqlx::query("ANALYZE users, category_tag, item, item_revision, comment, file_managed")
         .execute(pool)
         .await?;
     report.phases.push(PhaseReport {

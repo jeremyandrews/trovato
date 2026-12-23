@@ -179,6 +179,19 @@ pub fn required_when_message(field: &str, condition: &str, equals: Option<&str>)
     }
 }
 
+/// The message for an empty `field` a `required_when` rule requires while
+/// each of `conditions` holds, each in words (`"Topic is other"`, `"the item
+/// is published"`): `"Alternative text is required when Decorative is not
+/// checked and the item is published."`.
+pub fn required_when_all_message(field: &str, conditions: &[String]) -> String {
+    let joined = match conditions {
+        [] => return format!("{field} is required."),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    format!("{field} is required when {joined}.")
+}
+
 pub(crate) fn characters(n: usize) -> String {
     if n == 1 {
         "1 character".to_string()
