@@ -124,7 +124,8 @@
         <nav class="breadcrumb" aria-label="{% if it %}Percorso{% else %}{{ t(s='Breadcrumb') }}{% endif %}">
             {% for crumb in breadcrumbs %}
             {% if loop.last %}
-            <span aria-current="page">{{ site_words::label(title=crumb.title, it=it) }}</span>
+            {# Under Learn stand the documentation's pages, whose titles are in English. #}
+            <span aria-current="page"{% if it and loop.index > 2 and breadcrumbs.1.title == "Learn" %} lang="en"{% endif %}>{{ site_words::label(title=crumb.title, it=it) }}</span>
             {% else %}
             {% if crumb.path %}<a href="{{ crumb.path }}">{{ site_words::label(title=crumb.title, it=it) }}</a>{% else %}<span>{{ site_words::label(title=crumb.title, it=it) }}</span>{% endif %}
             <span class="breadcrumb__separator" aria-hidden="true">&rsaquo;</span>

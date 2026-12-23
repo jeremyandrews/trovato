@@ -43,7 +43,7 @@ fn front(language: &str) -> String {
             "item": { "id": "0193b000-0000-7000-8000-000000000001", "title": "Trovato", "type": "front_page",
                 "fields": {
                     "body": { "format": "full_html", "value": "<p class=\"front-hero__lede\">The lede.</p>" },
-                    "proof": { "format": "full_html", "value": "<section><a class=\"feature-card\" href=\"/why\"><h2 class=\"feature-card__title\">A card</h2></a></section><h2>The gallery</h2>" },
+                    "proof": { "format": "full_html", "value": "<section><a class=\"feature-card\" href=\"/why\"><h2 class=\"feature-card__title\">A card</h2></a></section><h2>The gallery</h2><div class=\"carousel\"><div class=\"carousel__track\"><figure><img src=\"/static/screenshots/a.webp\" alt=\"\" loading=\"lazy\"></figure></div></div>" },
                 } },
             "children": "<div class=\"field\">Printed as a value</div>",
         }),
@@ -62,6 +62,12 @@ fn the_front_page_prints_each_field_once_and_as_markup() {
         assert!(!page.contains("full_html"), "{page}");
         assert!(!page.contains("Printed as a value"), "{page}");
         assert_eq!(page.matches("<h1").count(), 1);
+        // The text format drops these; the template puts them back.
+        assert_eq!(page.matches("loading=\"lazy\"").count(), 1, "{page}");
+        assert!(
+            page.contains("class=\"carousel__track\" tabindex=\"0\" role=\"region\" aria-label="),
+            "{page}"
+        );
         assert!(page.contains(&format!(">{button}</a>")), "{page}");
     }
 }

@@ -1,7 +1,9 @@
 {#- A page: title and text. It is not dated, so no date and no author. Five of
     the site's pages open with a drawing beside their first paragraphs, chosen
     by the item's id, which the site's config fixes: the body's text format
-    keeps no class to place one by. The drawings are the site's static files. -#}
+    keeps no class to place one by. A sixth has its author's photo there, which
+    the network's page type has no field for (`setup.sh` puts it among the
+    site's static files, where the drawings are). -#}
 {% set banner = "" %}
 {% if item.id == "0193b000-0003-7000-8000-000000000001" %}{% set banner = "diagram-onerow" %}
 {% elif item.id == "0193b000-0003-7000-8000-000000000004" %}{% set banner = "shot-terminal" %}
@@ -13,6 +15,9 @@
     <h1 class="item__title">{{ item.title }}</h1>
     {% if banner %}
     <div class="page-banner"><img src="/static/art/{{ banner }}.svg" alt=""{% if banner == "diagram-onerow" %} width="720" height="400"{% elif banner == "shot-terminal" %} width="800" height="440"{% else %} width="640" height="420"{% endif %}></div>
+    {% endif %}
+    {% if item.id == "0193b000-0003-7000-8000-000000000009" %}
+    <div class="page-banner page-banner--photo"><img src="/static/photos/jeremy-andrews.jpg" alt="{% if active_language | default(value="en") == "it" %}Jeremy Andrews in Alaska su una barca, con cappello da pioggia e giubbotto salvagente, mentre fa una smorfia{% else %}Jeremy Andrews in a rain hat and life vest on a boat in Alaska, making a face{% endif %}" width="768" height="1024"></div>
     {% endif %}
     <div class="item__content">
         {{ children | safe }} {# SAFE: kernel field pipeline and tap output, both sanitized upstream #}

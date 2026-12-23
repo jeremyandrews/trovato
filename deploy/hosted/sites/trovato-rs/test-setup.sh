@@ -111,6 +111,8 @@ printf 'id: en\nlabel: English\nis_default: true\nweight: 0\n' >"$SITE/config/la
 printf 'id: it\nlabel: Italiano\nis_default: false\nweight: 10\n' >"$SITE/config/language.it.yml"
 mkdir -p "$SITE/static/art/inline" "$SITE/static/css" "$SITE/static/js" "$SITE/static/fonts" "$SITE/static/docs/raw"
 echo '<svg/>' >"$SITE/static/art/icon.svg"
+mkdir -p "$SITE/config/files"
+echo photo >"$SITE/config/files/jeremy-andrews.jpg"
 echo '# Install' >"$SITE/static/docs/raw/install.md"
 for f in art/inline/hero.svg art/inline/hero.html css/site.css js/x.js fonts/OFL.txt fonts/a.woff2 page.html; do
     echo x >"$SITE/static/$f"
@@ -251,7 +253,7 @@ else
     fail "nothing is retired on a new site, and the checkout is untouched"
 fi
 
-if [ "$(cd "$STUB_STATE/static/trovato-rs" && find . -type f | sort | tr '\n' ' ')" = "./art/icon.svg ./docs/raw/install.md " ] &&
+if [ "$(cd "$STUB_STATE/static/trovato-rs" && find . -type f | sort | tr '\n' ' ')" = "./art/icon.svg ./docs/raw/install.md ./photos/jeremy-andrews.jpg " ] &&
     grep -qx '# Install' "$STUB_STATE/static/trovato-rs/docs/raw/install.md"; then
     pass "the site's images and documents are imported, without its styles, scripts, fonts, markup or untracked files"
 else
@@ -341,6 +343,19 @@ if setup && [ "$(ls "$STUB_STATE/imported/retired")" = gather_query.trovato_site
     pass "a gather left by the site's old plugin gives up its feed before the config that needs it"
 else
     fail "a gather left by the site's old plugin gives up its feed before the config that needs it"
+fi
+
+fresh
+mkdir "$STUB_STATE/held"
+for link in "gone docs 1785542400" "owners docs 1790000000" "main main 1785542400"; do
+    read -r id menu created <<<"$link"
+    printf 'id: %s\nmenu_name: %s\nhidden: false\ncreated: %s\n' "$id" "$menu" "$created" >"$STUB_STATE/held/menu_link.$id.yml"
+done
+if setup && grep -qx 'hidden: true' "$STUB_STATE/imported/site/menu_link.gone.yml" &&
+    [ ! -e "$STUB_STATE/imported/site/menu_link.owners.yml" ] && [ ! -e "$STUB_STATE/imported/site/menu_link.main.yml" ]; then
+    pass "a docs page the site no longer has loses its link, and the owner's own links stay"
+else
+    fail "a docs page the site no longer has loses its link, and the owner's own links stay"
 fi
 
 fresh

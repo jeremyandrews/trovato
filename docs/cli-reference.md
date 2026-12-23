@@ -536,8 +536,8 @@ own `themes_extra` beside those already there and changes nothing else: the
 site keeps the theme it uses until its owner, or `trovato theme set`, chooses
 the new one. A theme that is not installed and a site that does not exist are
 refused, with nothing stored and exit 1. Offering a theme the site was already
-offered this way changes nothing and says so. It ends with the clear of
-`themes` that `trovato cache clear` does, so the site's appearance screen lists
+offered this way changes nothing and says so. When it changed something it ends
+with the clear of `themes` that `trovato cache clear` does, so the site's appearance screen lists
 the theme without a restart.
 
 ## `trovato mail`

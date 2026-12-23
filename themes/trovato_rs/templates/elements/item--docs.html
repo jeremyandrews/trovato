@@ -7,7 +7,7 @@
 <article class="item item--docs">
     <header class="item__header">
         {% if f.section %}<p class="docs__section">{% if it %}{{ f.section_title_it | default(value=f.section) }}{% else %}{{ f.section }}{% endif %}</p>{% endif %}
-        <h1 class="item__title">{{ item.title }}</h1>
+        <h1 class="item__title"{% if it %} lang="en"{% endif %}>{{ item.title }}</h1>
         <p class="item__meta">
             {% if safe_urls.edit_url %}<a href="{{ safe_urls.edit_url }}">{% if it %}Modifica su GitHub{% else %}Edit on GitHub{% endif %}</a>{% endif %}
             {% if f.raw_url %}<a href="{{ f.raw_url }}">{% if it %}Sorgente Markdown{% else %}Markdown source{% endif %}</a>{% endif %}

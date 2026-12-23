@@ -44,9 +44,10 @@
     </div>
 </div>
 {#- The text format keeps the classes and drops the `<section>` elements round
-    the cards and round the gallery, so this one grid places both. -#}
+    the cards and round the gallery, so this one grid places both. It drops
+    `loading` and the strip's name and tab stop too, which are put back here. -#}
 <div class="front-proof">
-{% if item.fields.proof.value is defined %}{{ item.fields.proof.value | text_format(format=item.fields.proof.format) }}{% endif %}
+{% if item.fields.proof.value is defined %}{% if it %}{% set strip = '<div class="carousel__track" tabindex="0" role="region" aria-label="Schermate di siti fatti con Trovato">' %}{% else %}{% set strip = '<div class="carousel__track" tabindex="0" role="region" aria-label="Screenshots of sites built on Trovato">' %}{% endif %}{{ item.fields.proof.value | text_format(format=item.fields.proof.format) | replace(from='<div class="carousel__track">', to=strip) | replace(from='<img src="/static/screenshots/', to='<img loading="lazy" src="/static/screenshots/') | safe }} {# SAFE: text_format is the kernel's filtered output; the replacements are this template's own markup #}{% endif %}
 </div>
 {#- Buttons, dots and a counter for the gallery; without it the strip scrolls. -#}
 <script src="{{ theme_asset(path='js/front-carousel.js') }}" defer></script>

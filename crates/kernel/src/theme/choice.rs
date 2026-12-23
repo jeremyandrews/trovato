@@ -800,7 +800,9 @@ pub async fn write(
 /// the themes it was already offered, written by a network administrator
 /// through [`write()`], so a theme that is not installed is refused as it is
 /// there. Returns whether anything was written: a site already offered the
-/// theme by name keeps its row as it is.
+/// theme by name keeps its row as it is. Two offers to one site at once are
+/// made one after the other, so neither drops the other's theme; nothing else
+/// writes the key.
 pub async fn offer_to_site(
     pool: &sqlx::PgPool,
     engine: &super::ThemeEngine,
@@ -811,6 +813,13 @@ pub async fn offer_to_site(
         .await?
         .ok_or_else(|| WriteError::Refused(format!("There is no site named {site}.")))?
         .id;
+    // Held until this returns. `write` stores on a connection of its own.
+    let mut lock = pool.begin().await.map_err(anyhow::Error::from)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('themes_extra:' || $1::text))")
+        .bind(tenant)
+        .execute(&mut *lock)
+        .await
+        .map_err(anyhow::Error::from)?;
     let mut extra = stored_extra(pool, tenant).await?;
     if extra.iter().any(|name| name == theme) && loaded(&engine.themes(), theme).is_some() {
         return Ok(false);
@@ -830,6 +839,7 @@ pub async fn offer_to_site(
         value,
     )
     .await?;
+    lock.commit().await.map_err(anyhow::Error::from)?;
     Ok(true)
 }
 

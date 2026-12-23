@@ -193,7 +193,8 @@ rewrite "item.$FRONT.yml" '^    format: full_html$' awk '
 rewrite "item_translation.$FRONT.it.yml" '"proof": \{"format": "full_html"' \
     sed -E 's/^    "(body|proof)": (".*")(,?)$/    "\1": {"format": "full_html", "value": \2}\3/'
 # The network's `page` has no photo field, and a value its type does not have
-# is printed as the bare id: the page goes without (STATUS.md).
+# is printed as the bare id. The photo is a static file instead (below), which
+# the theme places on that page (STATUS.md).
 rewrite item.0193b000-0003-7000-8000-000000000009.yml '^  body:' sed '/^  field_photo: /d'
 
 # An alias with no `changed` is stamped with the time of the
@@ -245,6 +246,16 @@ done <"$WORK/docs-order"
 # owner may delete them at /admin/gather.
 run config export "$STAGE/held" --site "$SITE_MACHINE" >/dev/null
 held=$("${EXEC[@]}" ls "$STAGE/held" </dev/null)
+# A docs page or section the site no longer has would keep its link. No command
+# deletes one, so a link this script wrote before (its fixed `created` tells it
+# from one the owner added) and writes no more is hidden.
+for file in $(grep '^menu_link\.' <<<"$held" || true); do
+    [ ! -e "$WORK/site/$file" ] || continue
+    "${EXEC[@]}" cat "$STAGE/held/$file" </dev/null >"$WORK/held-link"
+    if grep -qx 'menu_name: docs' "$WORK/held-link" && grep -qx 'created: 1785542400' "$WORK/held-link"; then
+        sed 's/^hidden: false$/hidden: true/' "$WORK/held-link" >"$WORK/site/$file"
+    fi
+done
 for file in $(grep '^gather_query\.trovato_site\.' <<<"$held" || true); do
     query=${file#gather_query.trovato_site.}
     query=${query%.yml}
@@ -290,6 +301,8 @@ while IFS= read -r -d '' file; do
     mkdir -p "$WORK/$(dirname "$file")"
     cp "$SITE/$file" "$WORK/$file"
 done <"$WORK/static-files"
+mkdir -p "$WORK/static/photos"
+cp "$SITE/config/files/jeremy-andrews.jpg" "$WORK/static/photos/"
 
 tar -C "$WORK" -cf - network retired site static | "${EXEC[@]}" tar -C "$STAGE" -xf -
 if [ -n "$(ls "$WORK/network")" ]; then

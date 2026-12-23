@@ -84,7 +84,8 @@
                        escaped by their looks, its excerpt the snippet
                        crate::search::snippet::render built (tags stripped, text escaped
                        exactly once, only its own markers turned into <mark>). #}
-                    {{ result.html | safe }}
+                    {# The kernel names a result's kind by its type's label, in one language. #}
+                    {% if it %}{{ result.html | replace(from='field-type">Basic Page<', to='field-type">Pagina<') | replace(from='field-type">Documentation<', to='field-type">Documentazione<') | replace(from='field-type">News<', to='field-type">Notizie<') | replace(from='field-type">Blog Post<', to='field-type">Blog<') | safe }}{% else %}{{ result.html | replace(from='field-type">Basic Page<', to='field-type">Page<') | replace(from='field-type">Blog Post<', to='field-type">Blog<') | safe }}{% endif %} {# SAFE: as above; the replacements are fixed text, and no snippet can hold their quote and bracket unescaped #}
                     {% endfor %}
                 </div>
 
@@ -128,7 +129,7 @@
    Every `<` is written `\u003c` (the same JSON string) so no value can close
    the tag or open a comment inside it. #}
 <script id="scolta-config" type="application/json">
-{{ scolta_config | json_encode() | replace(from="<", to="\u003c") | safe }}
+{{ scolta_config | json_encode() | replace(from="<", to="\u003c") | safe }} {# SAFE: JSON in a data block, with every `<` escaped above #}
 </script>
 <script src="/static/js/scolta.js?v={{ asset_version() }}"></script>
 <script src="/static/js/search-init.js?v={{ asset_version() }}"></script>

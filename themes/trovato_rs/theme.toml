@@ -4,6 +4,8 @@ for = "trovato.rs"
 base = "manuale"
 # Offered to one site by name (`trovato theme offer trovato_rs trovato-rs`).
 extra_only = true
+screenshot = "screenshot.png"
+screenshot_dark = "screenshot-dark.png"
 font_budget_kb = 200
 font_budget_reason = "Manuale's 163 KB and 34 KB for a real SemiBold of Public Sans, which the kernel ships in Regular only"
 
