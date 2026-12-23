@@ -4600,14 +4600,30 @@ rather than opening it.
   or one in `navigation`, makes it as tall as its content, so it scrolls
   away. `scroll-padding-block-start` on the root clears it.
 - **Tiles.** `[[tiles]]` places the docs tree, the contents, the pager and
-  the language switcher the first time a site uses the theme.
+  the language switcher the first time a site uses the theme. As with every
+  placed tile they stay with the site: on another theme the docs tiles go on
+  showing on docs pages, and the switcher in its header, until the owner
+  removes them.
 - **Fonts.** Public Sans over JetBrains Mono is 163 KB. The budget is 195,
   as Cronaca's: every theme offers Atkinson Hyperlegible Next, which comes to
   195 KB beside the code face.
 - **Palettes** carry the design's key values, the rest derived by the rules
   under "The seven themes". Moved, because a part (d) rule refused the value:
 
-@@PALETTES@@
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Lavagna light | `accent` | `oklch(0.48 0.10 200)` (the design's) | `oklch(0.48 0.08 200)` | outside sRGB; chroma reduced to the gamut |
+  | Officina light | `accent` | `oklch(0.50 0.12 60)` (the design's) | `oklch(0.5 0.115 60)` | outside sRGB; the same |
+  | Lavagna, Quaderno, Officina light | `text-muted`, `text-faint` | L 0.508, 0.505, 0.502 | L 0.5, 0.497, 0.494 | 4.38, 4.40, 4.39:1 on the secondary button fill |
+  | every dark set | `text-muted`, `text-faint` | L 0.653 | L 0.66 | 4.48:1 on the same fill |
+  | Lavagna, Quaderno light | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.35 0.11 145)` | under 0.08 from `error` in protanopia |
+  | Officina light | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.338 0.104 145)` | 4.47:1 on its own fill |
+  | every dark set | `ok` | about `oklch(0.645 0.12 145)` | `oklch(0.754 0.12 145)` | under 0.08 from `error` in deuteranopia |
+  | every light set | `diff-add`, `diff-del` | 0.03 apart | 0.09 apart | 0.03 apart leaves `diff-del` out of gamut |
+  | every dark set | `diff-add`, `diff-del` | 0.03 apart | 0.12 apart | 0.012 apart in protanopia |
+
+  Each was checked by putting the rule's value back alone: discovery refuses
+  every one.
 - **A project's own site as a child.**
   `crates/kernel/tests/fixtures/bg46c_themes/manuale_child` is the worked
   example, not shipped: a `theme.toml` with `base = "manuale"`, one palette
@@ -4618,7 +4634,11 @@ rather than opening it.
   make a project's site one: copy that directory into a directory of
   `THEMES_DIR`, rename it, change the palette and the wordmark, add its name
   to the site's `themes_extra` and choose it there.
-- **The job** finds Manuale by itself. `project.spec.mjs` runs for a theme
+- **The job** finds Manuale by itself. The project site gains a "News" link
+  to its front page, so its menu marks where the reader is, and, for a theme
+  with the `project` signature, a slogan: Bolina, Cronaca and Rivista set a
+  slogan in the line of the site's name, which the check for links in running
+  text refuses. `project.spec.mjs` runs for a theme
   with the `project` signature: axe, focus and reflow on the front page and
   the reference page, in English and Italian, light and dark, at 320, 390 and
   1440, at each `sidebar` value; the columns; an anchor below the header;
@@ -4632,7 +4652,9 @@ rather than opening it.
 Contact sheets: [Manuale](../images/bg46c/manuale.png),
 [its regions](../images/bg46c/manuale-regions.png), the seven base themes in
 [light](../images/bg46c/seven-light.png) and
-[dark](../images/bg46c/seven-dark.png).
+[dark](../images/bg46c/seven-dark.png), and
+[the placed tiles](../images/bg46c/docs-tiles.png) on a new site and after
+the owner moved one, removed one, changed theme and came back.
 
 ## Stock palette aware: what this run built
 
