@@ -772,6 +772,7 @@ fn a_link_with_a_language_prefix_marks_only_that_language() {
 
 /// A card of the `docs` menu says the page's opening in the reader's
 /// language: the translation's where there is one, the page's own otherwise.
+#[test]
 fn a_docs_card_opens_with_the_translation() {
     run_test(async {
         let app = app();
