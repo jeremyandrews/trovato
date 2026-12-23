@@ -106,7 +106,13 @@ and no Rust code or image is built from that directory. So `ci.yml` and
   workflow `infrastructure.yml`, which `ci.yml` calls on every full run too, so
   the tools' versions and checksums are in one place. Among its checks, the
   committed manifests hold no `${NAME}` placeholder and pass kubeconform in
-  strict mode, as the ones rendered from the fixture do.
+  strict mode, as the ones rendered from the fixture do. Its downloads (the
+  two tools, each `tofu init`, `tflint --init` and the images) are tried
+  three times in all, through curl's own retry and `scripts/ci-retry.sh`,
+  and every `tofu init` shares one provider cache, so the AWS provider is
+  fetched once per job; kubeconform, which retries its own schema downloads,
+  keeps them in one cache for both of its runs. A check that fails is never
+  tried again.
 - **Provenance comments**: `scripts/provenance-check.sh`, which reads every
   tracked file.
 
