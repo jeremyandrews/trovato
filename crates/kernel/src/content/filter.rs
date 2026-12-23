@@ -89,11 +89,14 @@ impl FilterPipeline {
         Self::new().add(TrustedHtmlFilter)
     }
 
-    /// Process text through all filters in the pipeline.
+    /// Process text through all filters in the pipeline, then mark up its
+    /// code and quotes (`content::readable`), which no filter would keep.
     pub fn process(&self, input: &str) -> String {
-        self.filters
+        let html = self
+            .filters
             .iter()
-            .fold(input.to_string(), |acc, filter| filter.process(&acc))
+            .fold(input.to_string(), |acc, filter| filter.process(&acc));
+        super::readable::readable(html)
     }
 }
 

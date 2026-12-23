@@ -696,11 +696,15 @@ body = '''
 <p>The patch that went in is short. This is the hunk that matters:</p>
 <pre><code class="language-diff">--- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -2412,9 +2412,12 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
+@@ -2409,10 +2409,14 @@ static void get_scan_count(struct lruvec *lruvec,
+ 	file_cost = total_cost + sc->file_cost;
+ 	total_cost = anon_cost + file_cost;
+ 
 -	ap = swappiness * (total_cost + 1);
 -	ap /= anon_cost + 1;
 -	fp = (200 - swappiness) * (total_cost + 1);
 -	fp /= file_cost + 1;
++	/* Refaults decide the split; two lists alike share swappiness evenly */
 +	balance = scan_balance(lruvec);
 +	if (balance == SCAN_EQUAL)
 +		balance = swappiness / 2;
@@ -708,7 +712,20 @@ body = '''
 +	ap /= anon_cost + 1;
 +	fp = (100 - balance) * (total_cost + 1);
 +	fp /= file_cost + 1;
+ 
+ 	fraction[0] = ap;
+ 	fraction[1] = fp;
 </code></pre>
+<p>The scan loop did not change, and the reason is still in the thread:</p>
+<blockquote>
+<blockquote>
+<blockquote>
+<p>Can we not simply raise the batch size and leave the ratio alone?</p>
+</blockquote>
+<p>A larger batch evicts the wrong pages faster. The ratio is the problem.</p>
+</blockquote>
+<p>Agreed, and v5 keeps the batch as it is. Please add that to the changelog.</p>
+</blockquote>
 <p>Benchmarks posted with the series show the largest gain on hosts running many small containers, where the old fixed ratio tended to evict file pages that were about to be read again.</p>
 '''
 

@@ -7355,6 +7355,7 @@ dependencies = [
  "trovato-test-utils",
  "ttf-parser",
  "unicode-normalization",
+ "unicode-width",
  "url",
  "urlencoding",
  "uuid",

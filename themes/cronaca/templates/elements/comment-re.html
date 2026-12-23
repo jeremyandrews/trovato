@@ -1,0 +1,5 @@
+{%- if comment.in_reply_to %}
+                <span class="comment__re">{{ t(s="re: {name}", name=comment.in_reply_to) }}</span>
+{%- elif comment.in_reply_to_earlier_page %}
+                <span class="comment__re">{{ t(s="re: a comment on an earlier page") }}</span>
+{%- endif %}
