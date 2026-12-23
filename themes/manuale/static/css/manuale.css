@@ -792,46 +792,47 @@ a {
     margin-inline-end: 0;
 }
 
-/* Each part of the footer on its own line, evenly apart. */
-.site-footer {
+/* A footer with a menu: each part on its own line, evenly apart. A child
+   theme that draws a footer of its own has no `.footer-nav`, so keeps it. */
+.site-footer:has(> .footer-nav) {
     display: flex;
     flex-direction: column;
     gap: var(--ma-gap);
 }
 
-.site-footer > .region {
+.site-footer:has(> .footer-nav) > .region {
     margin-block: 0;
 }
 
-/* From 48rem the footer is one row: the menu, each tile, the site's line,
-   then the colour scheme at the inline end. */
+/* From 48rem it is one row: the menu, each tile, the site's line, then the
+   colour scheme at the inline end. */
 @media (min-width: 48rem) {
-    .footer {
+    .footer:has(.footer-nav) {
         display: flex;
         gap: var(--ma-gap) 3rem;
         align-items: start;
         padding-inline: max(1.25rem, calc((100% - 79.5rem) / 2));
     }
 
-    .footer > * {
+    .footer:has(.footer-nav) > * {
         flex: none;
         max-inline-size: none;
         margin: 0;
         padding-inline: 0;
     }
 
-    .site-footer {
+    .footer:has(.footer-nav) > .site-footer {
         flex: 1 1 0;
         flex-flow: row wrap;
         gap: var(--ma-gap) 3rem;
         min-inline-size: 0;
     }
 
-    .site-footer > :is(.region--footer_top, .region--footer_bottom) {
+    .site-footer:has(> .footer-nav) > :is(.region--footer_top, .region--footer_bottom) {
         flex: 1 0 100%;
     }
 
-    .site-footer > .region--footer {
+    .site-footer:has(> .footer-nav) > .region--footer {
         max-inline-size: 100%;
     }
 }
