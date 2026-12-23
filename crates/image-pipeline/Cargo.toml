@@ -1,0 +1,13 @@
+[package]
+name = "trovato-image-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Decoding, resizing and encoding of image derivatives"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true

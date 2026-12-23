@@ -601,21 +601,25 @@ The kernel can serve a resized copy of any uploaded image. The plugin
 style's copy is at:
 
 ```text
-/files/styles/{style}/{path}
+/files/styles/{style}.{version}/{path}
 ```
 
-where `{path}` is the part of the file's public URL after `/files/`. `w` and a
-width, such as `w400`, gives a copy that wide without defining a style. Open
-your logo's public URL with `/files/` changed to `/files/styles/thumbnail/` to
-see it. The copies are JPEG, whatever the original was.
+where `{path}` is the part of the file's public URL after `/files/` and
+`{version}` is eight letters and digits the kernel works out from the style's
+effects. Saving a style changes its version, so every copy gets a new address
+and no browser keeps showing the old one. `w` and a width, such as `w400`,
+gives a copy that wide without defining a style. The address without a version,
+`/files/styles/thumbnail/{path}`, still works for now. A copy keeps the
+original's format (a PNG stays a PNG) unless the style names another.
 
-The styles are rows the plugin installs. There is no screen to change them. The
-plugin registers a link to `/admin/config/image-styles`, which **Structure >
-Menus** lists under "Plugin-registered navigation", and that address answers
-"Page not found". Ritrovo's templates use no style. In a template of
-your own, the kernel's `responsive_image` filter writes a `<picture>` whose
-`<img>` lists `w400`, `w800` and `w1200` copies in its `srcset`, with AVIF and
-WebP sources beside it.
+The plugin also defines image sets, lists of widths and formats a page offers a
+browser, which picks the smallest that fills the space: `card`, `hero`,
+`thumbnail` and `content`. Both are edited at **Configuration > Image styles**
+(`/admin/config/image-styles`), where a style's page previews it on the newest
+image on the site. Ritrovo's templates use no style. Every image an image look
+draws is a `<picture>` from its lens's set, and in a template of your own the
+kernel's `responsive_image` filter writes the same markup:
+`{{ file | responsive_image(alt="Logo", set="card") | safe }}`.
 
 ## Step 7: The front page
 

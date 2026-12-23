@@ -1056,6 +1056,15 @@ pre {
     overflow-x: auto;
 }
 
+/* Code reads left to right in every language: right to left would move a
+   patch's marker to the other end of its line. Other preformatted text
+   follows the page. */
+pre:has(> code, .diff-line) {
+    direction: ltr;
+    text-align: left;
+    unicode-bidi: isolate;
+}
+
 /* Highlighted code: syntect scopes, one tok- class per scope atom, to the
    seven token roles, in this one place, and only inside a code block.
    Where a span matches two roles of equal weight the later wins, so a
@@ -1677,6 +1686,15 @@ pre .tok-comment { color: var(--code-comment); }
 .look-image img {
     max-width: 100%;
     height: auto;
+}
+
+/* The link around an image is the image's box. As an inline block (a theme
+   gives `.lens a` one for its target size) it would shrink to its content,
+   and an image sized as a share of its box would then measure nothing: a
+   lazy one is never in view, so it never loads and never grows. */
+.lens .look-image > a,
+.look-image > a {
+    display: block;
 }
 
 .look-image figcaption {

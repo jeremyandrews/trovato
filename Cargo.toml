@@ -10,6 +10,7 @@ members = [
     "crates/test-utils",
     "crates/kernel-test-common",
     "crates/search-index",
+    "crates/image-pipeline",
     "benchmarks/phase0",
     "benchmarks/load-test",
     "benchmarks/field-queries",
@@ -194,6 +195,7 @@ homepage = "https://github.com/jeremyandrews/trovato"
 # Every crate that takes zip takes it from here.
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2"] }
 trovato-money = { path = "crates/money" }
+trovato-image-pipeline = { path = "crates/image-pipeline" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
@@ -250,6 +252,7 @@ sqlparser = { version = "0.63", features = ["visitor"] }
 sha2 = "0.10"
 # Unicode NFC for unique field keys (BG11p4); the version already in Cargo.lock.
 unicode-normalization = "0.1"
+unicode-width = "0.2"
 hostname = "0.4"
 async-trait = "0.1"
 urlencoding = "2"
@@ -387,4 +390,34 @@ opt-level = 3
 [profile.dev.package.minicbor]
 opt-level = 3
 [profile.dev.package.pagefind_stem]
+opt-level = 3
+# Image derivatives (B478h): the `image` crate's encoders are generic over
+# their writer and compile where they are named, so the derivative pipeline
+# lives in `trovato-image-pipeline` and is optimized here with the codecs it
+# calls. An AVIF of a 1600 pixel wide picture took 269 s unoptimized and 17 s
+# this way (15.8 s in a release build; measured locally, 2026-12-21), and a
+# debug server answering a page of pictures timed the browser checks out.
+[profile.dev.package.trovato-image-pipeline]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.ravif]
+opt-level = 3
+[profile.dev.package.rav1e]
+opt-level = 3
+[profile.dev.package.v_frame]
+opt-level = 3
+[profile.dev.package.av-scenechange]
+opt-level = 3
+[profile.dev.package.av1-grain]
+opt-level = 3
+[profile.dev.package.avif-serialize]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
 opt-level = 3

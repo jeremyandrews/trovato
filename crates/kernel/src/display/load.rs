@@ -263,6 +263,8 @@ pub(crate) async fn render(
         stage: request.stage,
         heading_level: 1,
         now: chrono::Utc::now().timestamp(),
+        image_sizes: None,
+        eager_first_image: false,
     };
     let input = DisplayInput {
         item: &item,

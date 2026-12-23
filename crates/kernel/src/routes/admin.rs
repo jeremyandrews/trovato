@@ -404,11 +404,10 @@ async fn list_files(
         for file in &files {
             if let Some(path) = file.uri.strip_prefix("local://")
                 && file.filemime.starts_with("image/")
+                // The versioned address: an edit to the style changes it.
+                && let Some(url) = crate::services::image_style::derivative_url("thumbnail", path)
             {
-                thumbnails.insert(
-                    file.id.to_string(),
-                    format!("/files/styles/thumbnail/{path}"),
-                );
+                thumbnails.insert(file.id.to_string(), url);
             }
         }
     }

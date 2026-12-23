@@ -549,8 +549,12 @@ fn cached_derivative_is_still_access_checked() {
             "an admin generates the derivative"
         );
         assert!(
-            uploads_dir().join("styles/w400").join(&path).exists(),
-            "the derivative is cached on disk"
+            uploads_dir()
+                .join("styles")
+                .join(w400_dir())
+                .join(&path)
+                .exists(),
+            "the derivative is cached on disk, under its style's versioned name"
         );
 
         let resp = get(app, &url).await;
@@ -867,6 +871,11 @@ fn media_browse_is_scoped_to_the_viewer() {
 fn the_files_listing_shows_a_thumbnail_beside_an_image() {
     run_test(async {
         let app = styles_app();
+        // The plugin's tables, with its seeded `thumbnail` style, read in.
+        common::ensure_plugin_tables(app, IMAGE_STYLES);
+        trovato_kernel::services::image_style::reload(&app.db)
+            .await
+            .expect("read the image styles");
         let cookies = admin_cookies(app).await;
         let owner = user_id_of(app, &{
             let n: String = sqlx::query_scalar(
@@ -922,9 +931,17 @@ fn the_files_listing_shows_a_thumbnail_beside_an_image() {
             let start = html[..at].rfind("<tr>").unwrap();
             html[start..at].to_string()
         };
+        // The style's versioned address: an edit to `thumbnail` changes it.
+        let src = trovato_kernel::services::image_style::derivative_url(
+            "thumbnail",
+            &format!("2026/11/thumb-{tag}.jpg"),
+        )
+        .unwrap();
+        assert!(src.starts_with("/files/styles/thumbnail."), "{src}");
         assert!(
             row(image).contains(&format!(
-                r#"<img class="list-thumbnail" src="&#x2F;files&#x2F;styles&#x2F;thumbnail&#x2F;2026&#x2F;11&#x2F;thumb-{tag}.jpg" alt="" width="48" height="48" loading="lazy">"#
+                r#"<img class="list-thumbnail" src="{}" alt="" width="48" height="48" loading="lazy">"#,
+                src.replace('/', "&#x2F;")
             )),
             "an image has its picture: {html}"
         );
@@ -1334,4 +1351,11 @@ fn access_is_decided_without_reading_the_file() {
 
         let _ = std::fs::remove_dir_all(&dir);
     });
+}
+
+/// The directory the `w400` style's derivatives are stored in: its name and
+/// the version of its effects (B478h).
+fn w400_dir() -> String {
+    let resolved = trovato_kernel::services::image_style::resolve("w400").expect("w400 resolves");
+    trovato_kernel::services::image_style::segment("w400", &resolved.version)
 }

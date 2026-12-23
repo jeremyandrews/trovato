@@ -7370,6 +7370,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato-image-pipeline"
+version = "0.107.0"
+dependencies = [
+ "anyhow",
+ "image",
+]
+
+[[package]]
 name = "trovato-kernel"
 version = "0.107.0"
 dependencies = [
@@ -7448,9 +7456,11 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "trovato-doc-convert",
+ "trovato-image-pipeline",
  "trovato-sdk",
  "trovato-search-index",
  "unicode-normalization",
+ "unicode-width",
  "url",
  "urlencoding",
  "uuid",

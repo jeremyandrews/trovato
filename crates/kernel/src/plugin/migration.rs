@@ -49,7 +49,15 @@ pub async fn run_plugin_migrations(
     let mut lock = crate::migrate::MigrationLock::acquire(pool).await?;
     // On an error the lock is dropped, which closes its connection and frees it.
     crate::migrate::refuse_plugin_problems(lock.conn(), [(plugin_name, info)]).await?;
-    let applied = run_plugin_migrations_on(lock.conn(), plugin_name, info, plugin_dir).await?;
+    lock.set_policy(crate::migrate::Policy::default()).await?;
+    let mut attempt = 1;
+    let applied = loop {
+        match run_plugin_migrations_on(lock.conn(), plugin_name, info, plugin_dir).await {
+            Ok(applied) => break applied,
+            Err(e) => lock.retry_after(e, attempt).await?,
+        }
+        attempt += 1;
+    };
     lock.release().await?;
     Ok(applied)
 }
@@ -134,10 +142,14 @@ async fn run_plugin_migrations_on(
         sqlx::raw_sql(AssertSqlSafe(sql))
             .execute(&mut *tx)
             .await
-            .map_err(|e| PluginError::MigrationFailed {
-                plugin: plugin_name.to_string(),
-                migration: migration_file.to_string(),
-                details: e.to_string(),
+            .map_err(|e| {
+                let failed = PluginError::MigrationFailed {
+                    plugin: plugin_name.to_string(),
+                    migration: migration_file.to_string(),
+                    details: e.to_string(),
+                };
+                // Keep the database error as the source: a retry looks for a lock timeout in it.
+                anyhow::Error::new(e).context(failed)
             })?;
 
         // Record in plugin_migration
