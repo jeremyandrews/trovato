@@ -1,5 +1,5 @@
-# A main menu of the site's own replaces the links the plugins offer (Blog,
-# Media). This one link is hidden, so the header shows the site's name and
+# A main menu of the site's own replaces the links the plugins offer. This
+# one link is hidden, so the header shows the site's name and
 # "Log in" alone; add links here to give the site a menu.
 id: 0193a5a0-0b44-7000-8000-000000000006
 menu_name: main

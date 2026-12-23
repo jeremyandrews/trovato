@@ -202,7 +202,10 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
             !page.contains("project__"),
             "none of Manuale's own landing beside the page"
         );
-        assert_eq!(page.matches("href=\"mailto:hosting@trovato.site\"").count(), 3);
+        assert_eq!(
+            page.matches("href=\"mailto:hosting@trovato.site\"").count(),
+            3
+        );
         for address in [
             "https://agriturismopuro.trovato.site",
             "https://trovato-rs.trovato.site",
@@ -227,7 +230,11 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
             .theme()
             .site_theme(trovato_kernel::models::tenant::DEFAULT_TENANT_ID);
         assert_eq!(sheet, format!("{}.css", network.sheet.sha256));
-        let own = network.settings.custom_palette.as_ref().expect("own colours");
+        let own = network
+            .settings
+            .custom_palette
+            .as_ref()
+            .expect("own colours");
         assert_eq!(
             [own.page.as_str(), own.text.as_str(), own.accent.as_str()],
             ["#faf5ef", "#221b16", "#b14b2e"]
@@ -257,7 +264,10 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
         let looks = look_revisions(&app).await;
         let (config, files) = load(&url, uploads.path()).await;
         assert!(config.contains("Imported 0 config entities"), "{config}");
-        assert!(files.contains("0 stored, 2 unchanged, 0 removed"), "{files}");
+        assert!(
+            files.contains("0 stored, 2 unchanged, 0 removed"),
+            "{files}"
+        );
         assert_eq!(look_revisions(&app).await, looks);
     });
 }

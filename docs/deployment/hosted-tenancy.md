@@ -798,7 +798,7 @@ on the Manuale theme, made of the same blocks and settings any site owner has:
   `site_front_page` set to that alias, the theme choice, Manuale's settings
   with the network's colours as "Your own colours", the footer's contact tile
   and its "Log in" link, and one hidden link in the main menu, which keeps the
-  plugins' own links (Blog, Media) out of the header.
+  plugins' own links out of the header.
 - `deploy/network-site/static/` holds the cards' pictures, served under
   `/static/` on the network's own address only.
 

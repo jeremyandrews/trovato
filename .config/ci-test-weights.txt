@@ -128,6 +128,7 @@ trovato-kernel::comment_thread_settings_test 6.2
 trovato-kernel::comment_trust_ladder_test 6.5
 trovato-kernel::config_admin_coverage_test 8.0
 trovato-kernel::config_import_test 58.0
+trovato-kernel::network_front_page_test 30.0
 trovato-kernel::config_storage_test 4.2
 trovato-kernel::contact_form_test 13.3
 trovato-kernel::content_lock_test 5.2

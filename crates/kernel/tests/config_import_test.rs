@@ -397,7 +397,7 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
             "SELECT jsonb_build_array( \
                (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM item i), \
                (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM url_alias a), \
-               (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.key) FROM site_config c), \
+               (SELECT jsonb_object_agg(c.key, c.value) FROM site_config c), \
                (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tile t), \
                (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM menu_link m))",
         )
