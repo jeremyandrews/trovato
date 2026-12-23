@@ -23,11 +23,16 @@
 //! 5. A step that decides does not read the facts of the steps after it:
 //!    changing the plugins' answers never changes a decision taken before
 //!    step 5.
-//! 6. An item of any kind but content is denied at the Kind step to every
-//!    viewer but the administrator, whatever they hold: no role grant for
-//!    content (`view any content`, `edit any content`, `{op} any {type}`),
-//!    no plugin, no group and no stage reaches it. Properties 1 to 5 are
-//!    about content, the kind `item()` draws.
+//! 6. An item of any kind but content and media is denied at the Kind step
+//!    to every viewer but the administrator, whatever they hold: no role
+//!    grant for content (`view any content`, `edit any content`, `{op} any
+//!    {type}`), no plugin, no group and no stage reaches it. Properties 1 to
+//!    5 are about content, the kind `item()` draws.
+//! 7. A media item (kind 5) is decided by the media rule alone (BG15 part
+//!    4): every grant that opens content, every plugin grant and group
+//!    standing together open no media item to a viewer who is not the
+//!    administrator, not its author, holds no media permission and sees no
+//!    item using it.
 //!
 //! Written before any fix to the SQL predicates, and not edited by the steps
 //! that make them agree.
@@ -446,12 +451,13 @@ proptest! {
         }
     }
 
-    /// 6. Every kind but content is denied at the Kind step, unless the
-    ///    administrator asks. The background principal is no exception.
+    /// 6. Every kind but content and media is denied at the Kind step,
+    ///    unless the administrator asks. The background principal is no
+    ///    exception.
     #[test]
     fn every_kind_but_content_is_denied_at_the_kind_step(
         mut f in facts(),
-        kind in prop_oneof![1_i16..=4, 5_i16..=i16::MAX, i16::MIN..=-1],
+        kind in prop_oneof![1_i16..=4, 6_i16..=i16::MAX, i16::MIN..=-1],
         every_grant in any::<bool>(),
     ) {
         f.item.kind = kind;
@@ -482,6 +488,39 @@ proptest! {
         let d = decide_item_access(&f);
         prop_assert!(d.allowed);
         prop_assert_eq!(d.step, AccessStep::Bypass);
+    }
+
+    /// 7. A media item is decided by the media rule alone: every content
+    ///    grant, plugin grant and group standing together open nothing to a
+    ///    viewer who is not its author, holds no media permission and sees no
+    ///    item using it.
+    #[test]
+    fn no_content_grant_reaches_a_media_item(mut f in facts(), op in prop::sample::select(vec!["view", "update", "edit", "delete", "create"])) {
+        f.item.kind = 5;
+        f.item.used_by_viewable = false;
+        f.viewer.admin = false;
+        f.operation = op.to_string();
+        if f.viewer.is_author(f.item.author_id) {
+            f.item.author_id = Uuid::from_u128(0xdead);
+        }
+        for op in ["view", "update", "edit", "delete", "create"] {
+            for p in [
+                format!("{op} any content"),
+                format!("{op} any {}", f.item.item_type),
+                format!("{op} {} content", f.item.item_type),
+                format!("{op} own content"),
+                format!("{op} own {}", f.item.item_type),
+            ] {
+                f.viewer.permissions.push(p);
+            }
+        }
+        f.viewer.permissions.push("access content".to_string());
+        f.viewer.permissions.push("view own unpublished content".to_string());
+        f.viewer.permissions.push("bypass group access".to_string());
+        f.plugins.push(PluginVerdict::GrantUnpublished);
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+        prop_assert_eq!(d.step, AccessStep::MediaDeny);
     }
 
     /// The rule is total and deterministic: the same facts, the same answer.
