@@ -19,7 +19,7 @@ use crate::models::comment::{
 };
 use crate::models::{Comment, CommentStatus, CreateComment, UpdateComment};
 use crate::pagination::{Page, PageParams};
-use crate::routes::helpers::{require_csrf_header, require_login_json, user_context_for};
+use crate::routes::helpers::{PageId, require_csrf_header, require_login_json, user_context_for};
 use crate::state::AppState;
 
 /// The text format a comment posted through the comment routes is stored in,
@@ -1597,7 +1597,7 @@ async fn reply_page(
 async fn reply_to_item(
     State(state): State<AppState>,
     session: Session,
-    Path(item_id): Path<Uuid>,
+    PageId(item_id): PageId<Uuid>,
 ) -> axum::response::Response {
     reply_page(
         &state,
@@ -1614,7 +1614,7 @@ async fn reply_to_item(
 async fn reply_to_comment(
     State(state): State<AppState>,
     session: Session,
-    Path((item_id, parent_id)): Path<(Uuid, Uuid)>,
+    PageId((item_id, parent_id)): PageId<(Uuid, Uuid)>,
 ) -> axum::response::Response {
     reply_page(
         &state,
@@ -1764,7 +1764,7 @@ async fn render_edit_page(
 async fn edit_page(
     State(state): State<AppState>,
     session: Session,
-    Path(id): Path<Uuid>,
+    PageId(id): PageId<Uuid>,
 ) -> axum::response::Response {
     let (viewer, comment, target) = match comment_for_operation(&state, &session, id, "edit").await
     {
@@ -1893,7 +1893,7 @@ async fn edit_submit(
 async fn delete_page(
     State(state): State<AppState>,
     session: Session,
-    Path(id): Path<Uuid>,
+    PageId(id): PageId<Uuid>,
 ) -> axum::response::Response {
     let (viewer, comment, target) =
         match comment_for_operation(&state, &session, id, "delete").await {
