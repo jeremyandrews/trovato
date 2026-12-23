@@ -2414,6 +2414,7 @@ jobs:
       # test file matched nothing main had saved and rebuilt every dependency
       # (B219b; scripts/ci-check-docker-recipe.sh fails if they come back).
       - name: Build the dependency layer
+        if: github.event_name == 'push'
         uses: docker/build-push-action@v6
         with:
           context: .
