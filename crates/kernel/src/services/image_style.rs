@@ -50,8 +50,11 @@ const ENCODER_VERSION: &str = "2";
 /// The JPEG quality derivatives are written at.
 const JPEG_QUALITY: u8 = 82;
 
-/// The AVIF encoder speed (1 slowest, 10 fastest) and quality.
-const AVIF_SPEED: u8 = 8;
+/// The AVIF encoder speed (1 slowest, 10 fastest) and quality. A derivative is
+/// made on the request that first asks for it, so the fastest speed: about a
+/// third of speed 8's time for a file under a tenth larger, and still well
+/// under half the JPEG's bytes.
+const AVIF_SPEED: u8 = 10;
 /// See [`AVIF_SPEED`].
 const AVIF_QUALITY: u8 = 70;
 
