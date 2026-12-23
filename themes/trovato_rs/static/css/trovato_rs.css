@@ -531,6 +531,7 @@ button.form-submit,
     font: inherit;
     font-size: 1.75rem;
     line-height: 0;
+    padding-block-end: 0.375rem;
     color: var(--text);
     background: var(--page);
     border: 0.0625rem solid var(--tr-control);
@@ -555,6 +556,7 @@ button.form-submit,
 
 .carousel__dot {
     min-inline-size: 1.5rem;
+    padding: 0;
     background: none;
     border: 0;
 }
