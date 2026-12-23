@@ -3,30 +3,66 @@
 //! entry has and leave out the ones it lacks.
 
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde_json::json;
 
+use super::choice::{ThemeRow, build_map};
 use super::registry::discover_with_refusals;
 use super::settings::{FeaturedImages, HeaderStyle, PostList, Sidebar, font_kb};
-use super::{ActiveThemes, ThemeEngine, scope_request};
+use super::{ThemeEngine, scope_request};
+use crate::models::tenant::DEFAULT_TENANT_ID;
 
-fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// `template` drawn by Bolina inside a request's render scope (outside one
-/// every render is stock).
-fn render(template: &str, context: serde_json::Value) -> String {
+/// The engine every draw shares, since one takes seconds to load, with only
+/// the themes drawn here.
+static ENGINE: LazyLock<Mutex<ThemeEngine>> = LazyLock::new(|| {
     let stock = root().join("templates");
-    let (themes, _) = discover_with_refusals(&[root().join("themes")]);
+    let (mut themes, _) = discover_with_refusals(&[
+        root().join("themes"),
+        root().join("crates/kernel/tests/fixtures/bg46c_themes"),
+    ]);
+    themes.retain(|t| ["bolina", "manuale", "manuale_child"].contains(&t.machine_name.as_str()));
     let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
         .unwrap()
         .with_themes(themes, std::slice::from_ref(&stock), None);
-    engine.set_active(ActiveThemes {
-        default: "bolina".into(),
-        admin: "stock".into(),
+    Mutex::new(engine)
+});
+
+/// `template` drawn by Bolina.
+fn render(template: &str, context: serde_json::Value) -> String {
+    draw("bolina", json!({}), template, context)
+}
+
+/// `template` drawn by `theme` with `settings` saved over its defaults,
+/// inside a request's render scope (outside one every render is stock).
+pub(super) fn draw(
+    theme: &str,
+    settings: serde_json::Value,
+    template: &str,
+    context: serde_json::Value,
+) -> String {
+    // A draw that failed left the engine whole.
+    let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
+    let rows = [
+        ("theme_default".to_string(), json!(theme)),
+        ("themes_extra".to_string(), json!([theme])),
+        (
+            format!("theme_settings.{theme}"),
+            json!({ "v": 1, "values": settings }),
+        ),
+    ]
+    .map(|(key, value)| ThemeRow {
+        tenant_id: DEFAULT_TENANT_ID,
+        key,
+        value,
     });
-    assert_eq!(engine.active().default, "bolina", "Bolina is not refused");
+    let map = build_map(&engine.themes(), &rows);
+    assert_eq!(map.site(DEFAULT_TENANT_ID).theme, theme, "not refused");
+    engine.set_map(map);
     let context = tera::Context::from_value(context).unwrap();
     tokio::runtime::Builder::new_current_thread()
         .build()

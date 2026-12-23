@@ -2492,6 +2492,28 @@ impl ItemService {
             .collect())
     }
 
+    /// The type of each of `item_ids` that exists, and its translated fields
+    /// where it has a translation in `language`.
+    pub async fn types_and_translated_fields(
+        &self,
+        item_ids: &[Uuid],
+        language: Option<&str>,
+    ) -> Result<Vec<(Uuid, String, Option<serde_json::Value>)>> {
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as(
+            "SELECT i.id, i.type, t.fields FROM item i \
+             LEFT JOIN item_translation t ON t.item_id = i.id AND t.language = $2 \
+             WHERE i.id = ANY($1)",
+        )
+        .bind(item_ids)
+        .bind(language)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to load item types and translated fields")
+    }
+
     /// Load an item and invoke tap_item_view for rendering.
     ///
     /// Enforces item-level access, then **drops the fields this viewer may not
@@ -5465,6 +5487,30 @@ impl ItemService {
         }
         self.filter_visible_fields(&mut visible, user, "view").await;
         Ok(visible)
+    }
+
+    /// Whether an item of `item_type` may be a group or in one, and so take a
+    /// statement to decide what `user` sees of it.
+    pub(crate) async fn may_be_in_a_group(&self, user: &UserContext, item_type: &str) -> bool {
+        if crate::group::skips_group_facts(user) {
+            return false;
+        }
+        let types = self.inner.groups.types().await;
+        types.map_or(true, |set| set.may_hold(item_type))
+    }
+
+    /// Drop from `item`, which is in no group ([`Self::may_be_in_a_group`]),
+    /// the fields `user` may not view, with no statement.
+    pub(crate) async fn filter_fields_outside_groups(&self, item: &mut Item, user: &UserContext) {
+        let Some(fields) = item.fields.as_object() else {
+            return;
+        };
+        let names: Vec<String> = fields.keys().cloned().collect();
+        let no_groups = FieldAccessItem { groups: Vec::new() };
+        let decisions = self
+            .field_access_decisions_for(user, &item.item_type, &names, "view", Some(&no_groups))
+            .await;
+        apply_field_decisions(&mut item.fields, &decisions);
     }
 
     async fn filter_visible_fields(

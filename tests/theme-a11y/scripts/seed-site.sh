@@ -24,4 +24,9 @@ TROVATO="${TROVATO:-target/debug/trovato}"
 "$TROVATO" config import --site venue assets/demo/venue/site
 "$TROVATO" locale import --language it assets/demo/it.po
 "$TROVATO" config import "$(dirname "$0")/../config"
+# A slogan beside the project's name, for a theme that draws a project's
+# front page: the others set it in the name's line.
+if grep -qs '^signature = "project"' "themes/$THEME/theme.toml"; then
+    "$TROVATO" config import --site progetto "$(dirname "$0")/../project"
+fi
 "$TROVATO" theme set "$(printf '%s.demo.test,' sailing family kernel photos magazine venue)progetto.demo.test" "$THEME"

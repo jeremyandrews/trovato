@@ -1581,6 +1581,7 @@ name = "main"
 link = [
   { title = "Get started", path = "/docs/get-started" },
   { title = "Documentation", path = "/docs" },
+  { title = "News", path = "/#project-news" },
 ]
 
 [[site.menu]]
