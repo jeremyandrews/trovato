@@ -3888,9 +3888,12 @@ describes them, with the choices below.
     `<span class="diff-line">`, with `diff-line--added`, `--removed` or
     `--hunk` by its first character, which stays in the text. The `---` and
     `+++` lines that name the files are plain, as are the message before a
-    mailed patch's first hunk and its `-- ` signature. The line break stays outside
-    the span, so a copied patch still applies. A patch whose own markup
-    crosses a line break is left as it was. `code_block` no longer passes a
+    mailed patch's first hunk and its `-- ` signature; the line counts in a
+    hunk's header tell them from a change that reads the same. The line
+    break, a newline or a `<br>`, stays outside the span, so a copied patch
+    still applies. A patch whose own markup crosses a line break is left as
+    it was, and so is one past the 2,000 patch lines a text marks up: a blank
+    line costs its writer a byte and the page 31. `code_block` no longer passes a
     patch through syntect, whose spans cross lines and had no colours of
     their own.
   - A `<blockquote>` is classed `quote-depth-1` to `quote-depth-6`, a deeper
@@ -3899,7 +3902,8 @@ describes them, with the choices below.
   meets is that a block with a long line is a tab stop with a focus ring,
   whether or not that theme wraps it, and that `base.css` draws code left
   to right on a right to left page too, where a patch's marker had moved to
-  the other end of its line. The page builder's rich text does not
+  the other end of its line. A `<pre>` that holds no `<code>` and no patch
+  follows the page. The page builder's rich text does not
   pass through a text format, and gets none of this.
 - **Cronaca's CSS.** Code, patches and quoted mail take
   `min(100%, calc(80ch + 2rem))` in the code face. A block's inline padding
@@ -3923,8 +3927,8 @@ describes them, with the choices below.
 - **The demo:** the kernel site's code heavy post gained context lines, an 80
   column line in its patch, and a quote three levels deep.
 - **The job:** `code.spec.mjs`, for every theme: the regions are named,
-  focusable and scroll with the arrow keys, every classed patch line starts
-  with its marker, and the quotes carry their depth; on Cronaca the patch
+  focusable and scroll with the arrow keys, every patch line has the class
+  its marker calls for, and the quotes carry their depth; on Cronaca the patch
   fits at 1440 and scrolls at 390, and each quote has its bar and `>`.
   `threads.spec.mjs`, for Cronaca: the rules per depth, the line length and
   "re:" across the 40 comments, and the disclosure from the keyboard with

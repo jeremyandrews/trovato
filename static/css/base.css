@@ -1050,15 +1050,19 @@ form select:focus {
     box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
-/* A long code line scrolls inside its block, not the page (WCAG 1.4.10).
-   Code reads left to right in every language: right to left would move a
-   patch's marker to the other end of its line. */
+/* A long code line scrolls inside its block, not the page (WCAG 1.4.10). */
 pre {
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+/* Code reads left to right in every language: right to left would move a
+   patch's marker to the other end of its line. Other preformatted text
+   follows the page. */
+pre:has(> code, .diff-line) {
     direction: ltr;
     text-align: left;
     unicode-bidi: isolate;
-    max-width: 100%;
-    overflow-x: auto;
 }
 
 /* Highlighted code: syntect scopes, one tok- class per scope atom, to the

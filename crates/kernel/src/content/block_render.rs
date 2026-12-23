@@ -173,7 +173,9 @@ fn render_code(data: &Value) -> String {
 
 /// A code block as the kernel draws one, for the block editor's code block
 /// and Markdown's fenced code alike: `<pre><code>`, highlighted as `tok-`
-/// classed spans when syntect knows the language. The block is named by a
+/// classed spans when syntect knows the language, but for a patch: its lines
+/// are escaped text, which [`readable`](super::readable::readable) classes at
+/// the end of a text format or of [`render_blocks`]. The block is named by a
 /// `language-<name>` class only when syntect knows `language`, lowercased,
 /// and it is a name ([`crate::theme::is_language_name`]), so the class is
 /// one of syntect's own names, never an arbitrary string a writer typed.
@@ -535,8 +537,10 @@ mod tests {
             "data": { "text": "Just a quote." }
         })];
         let html = render_blocks(&blocks);
-        assert!(html.contains("><p>Just a quote.</p></blockquote>"));
-        assert!(!html.contains("<cite>"));
+        assert_eq!(
+            html,
+            "<blockquote class=\"quote-depth-1\"><p>Just a quote.</p></blockquote>"
+        );
     }
 
     #[test]
@@ -550,7 +554,10 @@ mod tests {
         })];
         let html = render_blocks(&blocks);
         assert!(
-            html.contains("><code class=\"language-rust\">"),
+            html.starts_with(
+                "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code: rust\">\
+                 <code class=\"language-rust\">"
+            ),
             "Expected language class in output, got: {html}"
         );
         // syntect produces <span> tags for highlighted tokens

@@ -13,6 +13,10 @@ const NARROWEST: usize = 20;
 /// The deepest quote with a class of its own; a deeper one shares it.
 const DEEPEST_QUOTE: usize = 6;
 
+/// The patch lines one text marks up. A blank line grows from one byte to
+/// 31, so a patch past what is left stays as it was written.
+const PATCH_LINES: usize = 2000;
+
 /// `html`, already sanitized, with
 /// - each `<pre>` that may scroll a named region a keyboard can focus,
 /// - each line of a patch in a `diff-line` span, classed by its marker,
@@ -27,6 +31,7 @@ pub(crate) fn readable(html: String) -> String {
     }
     let mut out = String::with_capacity(html.len() + 256);
     let mut quotes = 0usize;
+    let mut patch_lines = PATCH_LINES;
     let mut rest = html.as_str();
     while let Some(at) = rest.find('<') {
         out.push_str(&rest[..at]);
@@ -43,7 +48,7 @@ pub(crate) fn readable(html: String) -> String {
             }
             Some("pre") => {
                 let (body, after) = after.split_at(after.find("</pre>").unwrap_or(after.len()));
-                push_code(&mut out, tag, body);
+                push_code(&mut out, tag, body, &mut patch_lines);
                 rest = after;
             }
             _ => out.push_str(tag),
@@ -71,16 +76,19 @@ fn push_quote(out: &mut String, tag: &str, depth: usize) {
     }
 }
 
-fn push_code(out: &mut String, tag: &str, body: &str) {
-    let (code_tag, code) = if body.starts_with("<code") {
-        split_tag(body)
+fn push_code(out: &mut String, tag: &str, body: &str, patch_lines: &mut usize) {
+    let inner = body.trim_start();
+    // The code element's tag, with any space before it.
+    let (code_tag, code) = if inner.starts_with("<code") {
+        let code = split_tag(inner).1;
+        body.split_at(body.len() - code.len())
     } else {
         ("", body)
     };
     let language = language_of(code_tag).or_else(|| language_of(tag));
     let patch = language.is_some_and(is_diff);
     out.push_str("<pre");
-    if columns(body) > NARROWEST {
+    if may_scroll(body) {
         let name = match language {
             _ if patch => crate::i18n::text("Patch", &[]),
             Some(language) => crate::i18n::text("Code: {language}", &[("language", language)]),
@@ -93,8 +101,11 @@ fn push_code(out: &mut String, tag: &str, body: &str) {
     out.push_str(&tag["<pre".len()..]);
     out.push_str(code_tag);
     let (code, end) = code.split_at(code.rfind("</code>").unwrap_or(code.len()));
-    if patch && code.lines().all(is_balanced) {
-        push_patch(out, code);
+    let wanted = if patch { *patch_lines + 1 } else { 0 };
+    let lines: Vec<&str> = lines(code).take(wanted).collect();
+    if patch && lines.len() <= *patch_lines && lines.iter().all(|line| is_balanced(text_of(line))) {
+        *patch_lines -= lines.len();
+        push_patch(out, &lines);
     } else {
         out.push_str(code);
     }
@@ -110,10 +121,10 @@ fn language_of(tag: &str) -> Option<&str> {
         .filter(|name| crate::theme::is_language_name(name))
 }
 
-/// The columns of the longest line of `code` (escaped, perhaps with tags),
-/// tabs running to the next multiple of 8.
-fn columns(code: &str) -> usize {
-    let (mut longest, mut column) = (0, 0);
+/// Whether a line of `code` (escaped, perhaps with tags) is over
+/// [`NARROWEST`] columns, tabs running to the next multiple of 8.
+fn may_scroll(code: &str) -> bool {
+    let mut column = 0;
     let mut rest = code;
     while let Some(c) = rest.chars().next() {
         let mut taken = c.len_utf8();
@@ -133,10 +144,30 @@ fn columns(code: &str) -> usize {
             '\t' => column = (column / 8 + 1) * 8,
             c => column += c.width().unwrap_or(0),
         }
-        longest = longest.max(column);
+        if column > NARROWEST {
+            return true;
+        }
         rest = &rest[taken..];
     }
-    longest
+    false
+}
+
+/// The lines of `code`, each with its break: a newline, a `<br>`, or the two
+/// together as a format that turns newlines into `<br>` writes them.
+fn lines(code: &str) -> impl Iterator<Item = &str> {
+    code.split_inclusive('\n').flat_map(|line| {
+        let last = text_of(line)
+            .rfind("<br>")
+            .map_or(0, |at| at + "<br>".len());
+        let (before, last) = line.split_at(last);
+        before.split_inclusive("<br>").chain([last])
+    })
+}
+
+/// `line` without its break.
+fn text_of(line: &str) -> &str {
+    let line = line.trim_end_matches(['\r', '\n']);
+    line.strip_suffix("<br>").unwrap_or(line)
 }
 
 /// Whether every tag `line` opens it also closes, so a span can hold it.
@@ -154,37 +185,63 @@ fn is_balanced(line: &str) -> bool {
     open == 0
 }
 
-/// Each line of `code` in a span, its line break outside it so the text
-/// reads and copies as before.
-fn push_patch(out: &mut String, code: &str) {
-    let mut lines = code.split_inclusive('\n').peekable();
+/// Each line in a span, its break outside it so the text reads and copies as
+/// before.
+fn push_patch(out: &mut String, lines: &[&str]) {
+    let marks = |line: &str, marker| shown(line).starts_with(marker);
     // What `git format-patch` writes before the first hunk is a message,
     // whose own lines may start with a dash.
-    let mut in_hunk = !code.lines().any(|line| shown(line).starts_with("@@"));
+    let mut in_hunk = !lines.iter().any(|line| marks(line, "@@"));
+    // The lines the open hunk still has of the old file and of the new, by
+    // its header. A change among them may read like a file header.
+    let (mut old, mut new) = (0usize, 0usize);
     let mut old_file = false;
-    while let Some(line) = lines.next() {
-        let text = line.trim_end_matches(['\r', '\n']);
-        let marks = |line: &str, marker| shown(line).starts_with(marker);
+    for (at, line) in lines.iter().enumerate() {
+        let text = text_of(line);
+        let mut counted = false;
+        match shown(text).chars().next() {
+            Some('-') if old > 0 => (old, counted) = (old - 1, true),
+            Some('+') if new > 0 => (new, counted) = (new - 1, true),
+            Some(' ') | None => (old, new) = (old.saturating_sub(1), new.saturating_sub(1)),
+            Some('\\') => {}
+            _ => (old, new) = hunk_sizes(shown(text)).unwrap_or_default(),
+        }
         // The file header's `---` and `+++` are a pair of lines.
         let new_file = old_file && marks(text, "+++ ");
-        old_file = marks(text, "--- ") && lines.peek().is_some_and(|next| marks(next, "+++ "));
+        old_file = !counted
+            && marks(text, "--- ")
+            && lines.get(at + 1).is_some_and(|next| marks(next, "+++ "));
         in_hunk |= marks(text, "@@");
         // `-- ` alone starts the mail's signature.
-        out.push_str(
-            if !in_hunk || old_file || new_file || shown(text) == "-- " {
-                "<span class=\"diff-line\">"
-            } else if marks(text, "@@") {
-                "<span class=\"diff-line diff-line--hunk\">"
-            } else if marks(text, "+") {
-                "<span class=\"diff-line diff-line--added\">"
-            } else if marks(text, "-") {
-                "<span class=\"diff-line diff-line--removed\">"
-            } else {
-                "<span class=\"diff-line\">"
-            },
-        );
+        let signature = !counted && shown(text) == "-- ";
+        out.push_str(if !in_hunk || old_file || new_file || signature {
+            "<span class=\"diff-line\">"
+        } else if marks(text, "@@") {
+            "<span class=\"diff-line diff-line--hunk\">"
+        } else if marks(text, "+") {
+            "<span class=\"diff-line diff-line--added\">"
+        } else if marks(text, "-") {
+            "<span class=\"diff-line diff-line--removed\">"
+        } else {
+            "<span class=\"diff-line\">"
+        });
         out.extend([text, "</span>", &line[text.len()..]]);
     }
+}
+
+/// How many lines of the old file and of the new a hunk header,
+/// `@@ -1,2 +1,3 @@`, says its hunk holds; a range with no count is one line.
+fn hunk_sizes(header: &str) -> Option<(usize, usize)> {
+    let mut ranges = header.strip_prefix("@@ -")?.split(' ');
+    let size = |range: &str| {
+        range
+            .split_once(',')
+            .map_or(Some(1), |(_, lines)| lines.parse().ok())
+    };
+    Some((
+        size(ranges.next()?)?,
+        size(ranges.next()?.strip_prefix('+')?)?,
+    ))
 }
 
 /// `line` from its first character of text, past any tags before it.
@@ -275,6 +332,83 @@ mod tests {
         // The HTML parser reads a carriage return and line feed as one break.
         assert!(formatted.contains(&lines.replace('\r', "")), "{formatted}");
         assert!(!both("+a", "c").concat().contains("diff-line"));
+    }
+
+    /// Each line's class past `diff-line`, first letter only: added, removed,
+    /// hunk, or `.` for none.
+    fn kinds(html: &str) -> String {
+        html.split("<span class=\"diff-line")
+            .skip(1)
+            .map(|line| {
+                line.strip_prefix(" diff-line--")
+                    .map_or(".", |kind| &kind[..1])
+            })
+            .collect()
+    }
+
+    /// A hunk's own line counts tell a changed line from a file header or a
+    /// signature that reads the same.
+    #[test]
+    fn a_changed_line_that_looks_like_a_header_is_still_a_change() {
+        for (patch, expected) in [
+            (
+                "--- a\n+++ b\n@@ -1 +1 @@\n--- old\n+++ new\n--- a\n+++ b",
+                "..hra..",
+            ),
+            ("@@ -1,3 +1,2 @@ fn\n-- \n \n\n-- \n2.39", "hr...."),
+            ("@@ -1 +1 @@\n-a\n\\ No newline\n+++ b", "hr.a"),
+            // A count too high ends at the first line no hunk holds.
+            ("@@ -1,9 +1,9 @@\n-a\ndiff --git\n--- a\n+++ b", "hr..."),
+            // No counts to go by: the pair is a header.
+            ("@@@ -1 -1 +1 @@@\n--- a\n+++ b\n+c", "h..a"),
+        ] {
+            for html in both(patch, "diff") {
+                assert_eq!(kinds(&html), expected, "{html}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_divided_by_br_is_classed_line_by_line() {
+        let code = r#"<pre><code class="language-diff">-old<br>+new<br><br>+a</code></pre>"#;
+        let html = formatted(code);
+        assert_eq!(kinds(&html), "ra.a", "{html}");
+        assert!(html.contains("-old</span><br><span"), "{html}");
+
+        let html = crate::content::FilterPipeline::new()
+            .add(crate::content::filter::FilteredHtmlFilter)
+            .add(crate::content::filter::NewlineFilter)
+            .process(
+                "<pre><code class=\"language-diff\">@@ -1,2 +1,2 @@\n a\n--- b\n+++ c</code></pre>",
+            );
+        assert_eq!(kinds(&html), "h.ra", "{html}");
+        assert!(html.contains("--- b</span><br>\n<span"), "{html}");
+    }
+
+    #[test]
+    fn space_before_the_code_element_hides_neither_its_language_nor_its_lines() {
+        let html = formatted(
+            "<pre>  <code class=\"language-diff\">-old\n+a line longer than twenty</code></pre>",
+        );
+        assert!(
+            html.starts_with(&format!("{REGION}\"Patch\">  <code")),
+            "{html}"
+        );
+        assert_eq!(kinds(&html), "ra", "{html}");
+    }
+
+    /// A blank line costs a writer one byte and the page 31.
+    #[test]
+    fn a_text_marks_up_so_many_patch_lines_and_no_more() {
+        let patch = |lines| {
+            format!(
+                "<pre><code class=\"language-diff\">+a{}</code></pre>",
+                "\n".repeat(lines)
+            )
+        };
+        assert_eq!(kinds(&formatted(&patch(2000))).len(), 2000);
+        assert_eq!(kinds(&formatted(&patch(2001))), "");
+        assert_eq!(kinds(&formatted(&patch(1500).repeat(300))).len(), 1500);
     }
 
     #[test]
