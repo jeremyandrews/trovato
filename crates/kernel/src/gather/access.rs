@@ -354,6 +354,47 @@ fn retain_allowed_fields(
     fields.retain(|k, _| decisions.get(k).copied().unwrap_or(true));
 }
 
+/// The item field names `apply_field_filtering` asks the field access
+/// decision about for one row, each once, in the order first met: for a
+/// `SELECT item.*` row, the keys of its nested `fields` object; otherwise the
+/// item field behind each explicit `fields.*` projection, then the keys of
+/// each whole `fields` projection's object. Pure, so the Lean differential
+/// test (B400b) can ask what the service asks.
+pub(crate) fn field_names_to_decide(
+    row: &serde_json::Value,
+    is_star: bool,
+    field_map: &[(String, String)],
+    whole_fields_keys: &[String],
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut note = |name: &str| {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    };
+    if is_star {
+        if let Some(obj) = row.get("fields").and_then(|v| v.as_object()) {
+            for k in obj.keys() {
+                note(k);
+            }
+        }
+    } else {
+        for (_out, item_field) in field_map {
+            note(item_field);
+        }
+        // A whole `fields` projection is decided per nested key, as the
+        // star case is.
+        for key in whole_fields_keys {
+            if let Some(obj) = row.get(key).and_then(|v| v.as_object()) {
+                for k in obj.keys() {
+                    note(k);
+                }
+            }
+        }
+    }
+    names
+}
+
 /// Drop the fields the viewer may not see from one projected gather row
 /// (Story 3.4 tier-2), given the per-type field-access `decisions` (a `false`
 /// value = deny). Pure so the drop mechanics are unit-tested without a DB or a
