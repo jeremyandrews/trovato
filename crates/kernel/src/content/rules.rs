@@ -1,23 +1,34 @@
-//! Rules ac.any(|r| matches!(r, TypeRule::AtLeastOneoss the fields of an item type, and the item title's own
+//! Rules across the fields of an item type, and the item title's own
 //! constraints: how a type holds them, the check a type save runs on them
 //! ([`type_problems`]) and the judgement of one write against them
 //! ([`check`]).
 //!
 //! The rules are stored on the type, in `item_type.settings.rules`, a list of
-//! [`Rule`]s (JSON, so a stored type needs no migration):
+//! rules (JSON, so a stored type needs no migration), read as [`TypeRule`]s:
 //!
 //! | Rule | Shape | Code |
 //! |---|---|---|
 //! | at least one | `{"at_least_one": ["title", "body"]}` | `at_least_one` |
 //! | comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `compare` |
 //! | required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}` | `required_when` |
+//! | required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` |
 //!
-//! A plugin anchors a rule on one of its fields (`FieldDefinition::rule`,
-//! stored in the field's `settings.rules`); [`TypeRules::from_settings`]
-//! lifts those into the type's rules, so a rule is judged the same wherever
-//! it was declared. `"title"` names the item title in every rule, and
+//! A condition says `equals`, compared as the form posts the value (a
+//! Boolean is `"1"` checked and `""` not, an absent value included), or
+//! `not_empty`. A `when` list holds only while every one of its conditions
+//! holds; one condition object is the list of that one. The refusal names
+//! each condition in words ("Alternative text is required when Decorative is
+//! not checked and the item is published.").
+//!
+//! A plugin anchors a rule on one of its fields (`FieldDefinition::rule`, or
+//! `FieldDefinition::required_when_all` for a `when` list, stored in the
+//! field's `settings.rules`); [`TypeRules::from_settings`] lifts those into
+//! the type's rules, so a rule is judged the same wherever it was declared.
+//! `"title"` names the item title in every rule, and
 //! `settings.title_constraints` gives it `required`, `min_length`,
-//! `max_length` (at most 255, its column's size) and `pattern`.
+//! `max_length` (at most 255, its column's size) and `pattern`. `"status"`
+//! ([`STATUS`]) names the item's status in a condition, and only there:
+//! `"1"` published, `"0"` not.
 //!
 //! `compare` orders numbers (`Integer`, `Float`) as numbers, dates (`Date`,
 //! `DateTime`) by their date, and text (`Text`, the title) by the Unicode code
@@ -26,10 +37,11 @@
 //! demands a field it does not show.
 //!
 //! On an update a rule is judged only when the write changes a field it
-//! names, so an item saved before the rule existed stays editable while the
-//! edit leaves those fields alone. A stored rule the kernel cannot use (one
-//! saved before this check, or naming a field since deleted) is skipped with
-//! a warning, never refused for.
+//! names, its conditions' included (a change of status is one: publishing an
+//! image without alt text is refused), so an item saved before the rule
+//! existed stays editable while the edit leaves those fields alone. A stored
+//! rule the kernel cannot use (one saved before this check, or naming a field
+//! since deleted) is skipped with a warning, never refused for.
 
 use std::collections::HashSet;
 
@@ -377,8 +389,10 @@ impl Comparable {
 /// constraints, each in words: a list that does not parse, a rule naming a
 /// field the type does not have, a `compare` between fields of different or
 /// no comparable kinds, a `required_when` on a field with a `visible_when`
-/// (a form would demand a field it can hide), a condition that does not say
-/// `equals` or `not_empty`, an unusable title constraint. Empty when it can.
+/// (a form would demand a field it can hide), a condition (each of a `when`
+/// list) that does not say `equals` or `not_empty` or reads a field the type
+/// does not have, an empty `when` list, `status` named anywhere but in a
+/// condition, an unusable title constraint. Empty when it can.
 ///
 /// The one check every type save runs: the type registry's create, replace,
 /// update and field edits, a plugin's declaration, a config import.

@@ -15,6 +15,15 @@
 //! - each post's unique field claims, when the `blog` type has a unique field
 //!   (`content::item_write::apply_row_effects`, the same as every item write);
 //! - `--comments` published comments, spread over the posts newest first;
+//! - `--media` media items of the five default media types (`trovato_media`
+//!   installed), six images in every ten, then a document, a video, an audio
+//!   and a remote video, each with one revision; every item of a file source
+//!   owns one `file_managed` row (`media_id`) with its `file_reference` row,
+//!   and no bytes are stored. Images are published with alt text, except one
+//!   in ten published as decorative without it and one in ten unpublished
+//!   without it and not decorative, the rows a "missing alt text" listing
+//!   finds ([`media_sql`]). With `--media 0` (the default) the marker is the
+//!   one a site generated before the option holds;
 //! - the site marked installed, its front page set to `/blog`;
 //! - an `account.created` security event for every account, the
 //!   administrator's with `details.admin`, in the transaction that writes them.

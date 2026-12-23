@@ -1,3 +1,4 @@
+| required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` | `field` is required while every condition holds; a Boolean compares `"1"` checked and `""` not, an absent value included |
 # Trovato Design: Content Model
 
 Content in Trovato is an item: one row with its fields in a single JSONB
@@ -260,24 +261,31 @@ type declaration and config import share. One stored before that gate existed
 is judged without the unusable constraint, with a warning.
 
 **Rules across fields.** A type's rules are stored on the type, in
-`item_type.settings.rules`, a list of `trovato_sdk::types::Rule`:
+`item_type.settings.rules`, a list of `trovato_sdk::types::Rule`, whose
+`required_when` may also take a list of conditions (the kernel reads them as
+`content::rules::TypeRule`):
 
 | Rule | Shape | Code | Meaning |
 |---|---|---|---|
 | at least one | `{"at_least_one": ["title", "body"]}` | `at_least_one` | at least one named field is not empty |
 | comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `compare` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two fields of one comparable kind: numbers (`Integer`, `Float`), dates (`Date`, `DateTime`, compared by date) or text (`Text`, the title, by Unicode code point of the trimmed values); skipped while either is empty |
 | required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}`, or `"when": {"field": "company", "not_empty": true}` | `required_when` | `field` is required while the condition holds; `equals` compares the value as the form posts it |
+| required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` | `field` is required while every condition holds; a Boolean compares `"1"` checked and `""` not, an absent value included |
 
 `title` names the item title in every rule, and
 `settings.title_constraints` gives it `required`, `min_length`, `max_length`
-(at most 255, its column's size) and `pattern`, judged as a field's are. A
+(at most 255, its column's size) and `pattern`, judged as a field's are.
+`status` names the item's status in a condition, and nowhere else: `"1"`
+published, `"0"` not; a change of status is a change the rule names. A
 plugin anchors a rule on one of its fields (`FieldDefinition::rule`, stored in
 the field's `settings.rules`); the type registry lifts those into the type's
 rules (`ContentTypeRegistry::rules_of`), so a rule is judged the same wherever
 it was declared. A type save refuses a rule naming a field the type does not
 have, a `compare` across kinds or on a field of no comparable kind, a
 `required_when` on a field with a `visible_when` (a form would demand a field
-it can hide) and an unusable title constraint (`rules::type_problems`): the
+it can hide), an empty `when` list or a condition that says neither `equals`
+nor `not_empty`, `status` outside a condition and an unusable title
+constraint (`rules::type_problems`): the
 registry's create, replace, update and field edit, a plugin's declaration
 (refused at boot, logged with the plugin) and config import. Deleting a field
 a rule names is refused until the rule is changed. A type whose
