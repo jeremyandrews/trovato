@@ -1,0 +1,16 @@
+{#- Manuale's page contents, with its words in the page's language. A long
+    list scrolls beside the text; the nav is the box that does, and takes focus
+    so the arrow keys can move it. Only the documentation has it, whose headings
+    are in English in both languages. -#}
+{% if active_language | default(value="en") == "it" %}{% set name = "In questa pagina" %}{% else %}{% set name = t(s="On this page") %}{% endif %}
+<nav class="page-contents" aria-label="{{ name }}" tabindex="0">
+<p class="docs-fold__label" aria-hidden="true">{{ name }}</p>
+<details class="docs-fold">
+<summary class="docs-fold__summary">{{ name }}</summary>
+<ul class="page-contents__list"{% if active_language | default(value="en") == "it" %} lang="en"{% endif %}>
+{%- for heading in headings %}
+<li class="page-contents__item page-contents__item--h{{ heading.level }}"><a href="#{{ heading.id }}">{{ heading.text }}</a></li>
+{%- endfor %}
+</ul>
+</details>
+</nav>

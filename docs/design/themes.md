@@ -4909,8 +4909,10 @@ rather than opening it.
   one template. It has Manuale's options, sheet, landing and docs layout. A
   child is given none of its base's tiles, so it repeats the `[[tiles]]`. To
   make a project's site one: copy that directory into a directory of
-  `THEMES_DIR`, rename it, change the palette and the wordmark, add its name
-  to the site's `themes_extra` and choose it there.
+  `THEMES_DIR`, rename it, change the palette and the wordmark, offer it to
+  the site with `trovato theme offer` and choose it there. `themes/trovato_rs`
+  is trovato.rs's: a shipped child, since a hosted network runs the image as it
+  is, and offered to that site alone by its `setup.sh`.
 - **Page builder blocks** (BG116). Manuale sets the blocks' `--pb-*` colours
   from its palette and draws a Landing page in its own manner: a minimal Hero
   beside an accent rule, feature cards as a large picture over its words (the

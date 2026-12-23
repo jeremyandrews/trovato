@@ -1,0 +1,14 @@
+{#- The cards of the news and the blog listing. Set `summary_of` to the field
+    that holds the text; a row's own summary wins. -#}
+<ul class="listing__items">
+{% for row in rows %}
+<li class="teaser">
+<h2 class="teaser__title"><a href="{{ row.url | default(value='/item/' ~ row.id) }}">{{ row.title }}</a></h2>
+<p class="teaser__meta"><time datetime="{{ row.created | format_date(format='%Y-%m-%d') }}">{{ row.created | format_date }}</time></p>
+{% set text = "" %}
+{% if row.fields.summary.value is defined %}{% set text = row.fields.summary.value | plain_text %}
+{% elif row.fields[summary_of].value is defined %}{% set text = row.fields[summary_of].value | plain_text | truncate(length=200, end="…") %}{% endif %}
+{% if text %}<p class="teaser__summary">{{ text }}</p>{% endif %}
+</li>
+{% endfor %}
+</ul>

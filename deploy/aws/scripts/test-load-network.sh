@@ -147,6 +147,7 @@ case "$1 $2" in
 "site member") printf 'alice\talice@example.invalid\towner\n' ;;
 "site static") [[ "$3" != import ]] || echo "static $4: $(cd "$5" && find . -type f | sort | tr '\n' ' ')" >>"$STATE/imports" ;;
 site\ *) ;;
+theme\ *) [[ "$3" == --help ]] || echo "$*" >>"$STATE/imports" ;;
 *) echo "stub trovato: unexpected $*" >&2; exit 1 ;;
 esac
 SH
@@ -172,9 +173,10 @@ if env -u SETUP_SCRIPT TROVATO_SITE_REV="$(git -C "$stock" rev-parse HEAD)" bash
     [[ "$(sed -n 3p "$STATE/imports")" == "network network: language.it.yml " ]] &&
     [[ "$(sed -n 4p "$STATE/imports")" == "site trovato-rs: "*gather_query.site.front_listing.yml*"item_type.docs.yml item_type.front_page.yml item_type.news.yml"*variable.llms_txt.yml* ]] &&
     [[ "$(sed -n 5p "$STATE/imports")" == "docs trovato-rs: redirect.a.yml url_alias.a.yml " ]] &&
-    [[ "$(sed -n 6p "$STATE/imports")" == "static trovato-rs: ./art/icon.svg " ]] &&
+    [[ "$(sed -n 6,7p "$STATE/imports")" == "theme offer trovato_rs trovato-rs"$'\n'"theme set trovato.rs trovato_rs" ]] &&
+    [[ "$(sed -n 8p "$STATE/imports")" == "static trovato-rs: ./art/icon.svg " ]] &&
     ! grep -q 'plugin install' "$STATE/calls"; then
-    ok "the stock site loads through the pod: the network, the language it lacks, the site's config, its docs, then its static files"
+    ok "the stock site loads through the pod: the network, the language it lacks, the site's config, its docs, its theme, then its static files"
 else bad "the stock site through the real setup.sh"; cat "$STATE/imports"; fi
 
 echo

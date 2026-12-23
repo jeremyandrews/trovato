@@ -1,0 +1,15 @@
+{#- A news item: its kind and its date, no author, since news is the site's. -#}
+{% set it = active_language | default(value="en") == "it" %}
+<article class="item item--news">
+    <header class="item__header">
+        <h1 class="item__title">{{ item.title }}</h1>
+        <p class="item__meta"><span>{% if it %}Notizie{% else %}News{% endif %}</span> <time datetime="{{ item.created | format_date(format='%Y-%m-%d') }}">{{ item.created | format_date }}</time></p>
+    </header>
+    <div class="item__content">
+        {{ children | safe }} {# SAFE: kernel field pipeline and tap output, both sanitized upstream #}
+    </div>
+    <p class="item__footer">
+        <a href="{% if it %}/it{% endif %}/news">{% if it %}Tutte le notizie{% else %}All news{% endif %}</a>
+        <a href="/rss/news.xml">RSS</a>
+    </p>
+</article>
