@@ -4,6 +4,7 @@
 //! and RenderElement to HTML conversion.
 
 pub mod accent;
+pub mod asset_version;
 pub mod choice;
 pub mod colour;
 pub mod colour_name;

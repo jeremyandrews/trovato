@@ -1,0 +1,27 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{% if editing %}{{ t(s="Edit image set {name}", name=name) }}{% else %}{{ t(s="Add image set") }}{% endif %}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Each width and format of a set is made from the original the first time a browser asks for it. Saving gives every image in this set new addresses.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<div class="image-style-editor">
+<div class="admin-card">
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% if editing %}
+<section class="admin-card image-style-preview" aria-labelledby="preview-heading">
+    <h2 id="preview-heading">{{ t(s="Preview") }}</h2>
+    {% if preview_html %}
+    <figure class="image-set-preview__picture">
+        {{ preview_html | safe }} {# SAFE: built by `services::image_set::picture`, which escapes every attribute value; it holds only derivative addresses of the sample image #}
+        <figcaption>{{ t(s="The newest image on the site through this set, half the width of a wide screen.") }}</figcaption>
+    </figure>
+    <h3>{{ t(s="The markup a page emits") }}</h3>
+    <pre class="image-set-preview__markup" tabindex="0"><code>{{ preview_markup }}</code></pre>
+    {% else %}
+    <p>{{ t(s="Upload an image to the site to preview sets on it.") }}</p>
+    {% endif %}
+</section>
+{% endif %}
+</div>
+{% endblock content %}

@@ -330,7 +330,11 @@ fn the_image_style_the_field_names_is_the_image_source() {
         assert_eq!(status, StatusCode::OK, "{html}");
 
         let path = uri.strip_prefix("local://").unwrap();
-        let styled = format!("/files/styles/thumbnail/{path}");
+        // The address the kernel builds for the style: versioned when the
+        // style is loaded, as it is wherever the image styles plugin runs
+        // (B478h).
+        let styled = trovato_kernel::services::image_style::derivative_url("thumbnail", path)
+            .expect("a style address");
         let images = images_of(&html, &styled);
         assert_eq!(
             images.len(),

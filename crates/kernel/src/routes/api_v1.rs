@@ -560,11 +560,12 @@ async fn browse_media(
         .iter()
         .map(|f| {
             let url = storage.public_url(&f.uri);
+            // The versioned address: an edit to the style changes it.
             let thumbnail_url = if f.filemime.starts_with("image/") {
-                Some(format!(
-                    "/files/styles/thumbnail/{}",
-                    f.uri.strip_prefix("local://").unwrap_or(&f.uri)
-                ))
+                crate::services::image_style::derivative_url(
+                    "thumbnail",
+                    f.uri.strip_prefix("local://").unwrap_or(&f.uri),
+                )
             } else {
                 None
             };
@@ -725,6 +726,13 @@ async fn preview_page_builder_component(
         };
         references.push(resolved);
     }
+    // The addresses the public page links, version included, so the canvas
+    // holds one link for a sheet both name.
+    let addressed = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|address| state.theme().asset_address(address))
+            .collect()
+    };
     let mut results = Vec::with_capacity(components.len());
     for (component, references) in components.into_iter().zip(&references) {
         let page = serde_json::json!({ "root": {}, "content": [component] });
@@ -734,8 +742,8 @@ async fn preview_page_builder_component(
         ) {
             Ok(rendered) => results.push(serde_json::json!({
                 "html": rendered.html,
-                "stylesheets": rendered.stylesheets,
-                "scripts": rendered.scripts,
+                "stylesheets": addressed(&rendered.stylesheets),
+                "scripts": addressed(&rendered.scripts),
                 "errors": errors,
             })),
             Err(e) => {

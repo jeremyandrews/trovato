@@ -76,6 +76,7 @@ account; the content importer keeps each record's own author.
 
 ```
 trovato migrate [--status | --dry-run] [--lock-timeout <SECONDS>]
+               [--lock-attempts <N>] [--retry-backoff-ms <MS>]
 ```
 
 Applies every pending kernel migration, then every pending migration of the
@@ -95,12 +96,18 @@ exits 0, or exits nonzero on any failure.
   plugin, and ends with `Pending: <n>`. Unknown ones were applied by a newer
   release. Takes no lock, writes nothing.
 - `--dry-run`: lists what would be applied. Takes no lock, writes nothing.
-- `--lock-timeout <SECONDS>` (default 10; 0 waits forever): how long one
-  statement may wait for a table lock before the migration rolls back and the
-  command fails. It does not apply to the wait for another run, which polls
-  the lock. A kernel half that includes a
-  `-- no-transaction` migration (a concurrent index build) runs without it,
-  and it is put back for the plugin migrations.
+- `--lock-timeout <SECONDS>` (default 1; 0 waits forever): how long one
+  statement may wait for a table lock before it is cancelled and its
+  transaction rolls back. It does not apply to the wait for another run, which polls
+  the lock. A `-- no-transaction` kernel migration (a concurrent index build)
+  runs without it, and it is put back for every other migration.
+- `--lock-attempts <N>` (default 20) and `--retry-backoff-ms <MS>` (default
+  100): a statement cancelled on the lock timeout is tried again in a fresh
+  transaction, after a random wait up to the backoff, which doubles each try
+  and is capped at 5 seconds. A migration that is out of attempts fails the
+  command, naming the table and the query of the oldest open transaction
+  holding it; the release that is serving is untouched. The server runs its
+  own start time migrations under the same defaults.
 - It refuses when a migration is marked failed (dirty), was edited after it
   was applied, or was applied by a newer release and named incompatible. These
   are checked before anything is applied, so a refusal changes nothing. (On a

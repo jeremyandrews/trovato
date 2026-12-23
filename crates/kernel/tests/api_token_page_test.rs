@@ -161,7 +161,7 @@ fn the_token_page_offers_a_create_form_and_says_the_token_is_shown_once() {
             "the page warns that the token is shown once"
         );
         assert!(
-            html.contains("src=\"/static/js/api-tokens.js\""),
+            html.contains("src=\"/static/js/api-tokens.js?v="),
             "the page loads its script from a file"
         );
     });

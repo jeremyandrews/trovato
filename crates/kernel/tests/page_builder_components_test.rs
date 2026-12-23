@@ -338,7 +338,7 @@ fn a_page_using_them_saves_and_renders_the_snapshot() {
         for sheet in &rendered.stylesheets {
             let escaped = sheet.replace('/', "&#x2F;");
             assert_eq!(
-                page.matches(&format!(r#"<link rel="stylesheet" href="{escaped}">"#))
+                page.matches(&format!(r#"<link rel="stylesheet" href="{escaped}?v="#))
                     .count(),
                 1,
                 "{sheet} linked once in the head"
@@ -356,6 +356,28 @@ fn a_page_using_them_saves_and_renders_the_snapshot() {
         assert_eq!(css.status(), StatusCode::OK);
         assert_eq!(css.headers()[header::CONTENT_TYPE], "text/css");
         assert!(body_string(css).await.contains(".promo-cards"));
+        // BG30q: the address the page links is kept a day, being the file's
+        // own version; without it, or with the install's version (which does
+        // not vouch for a plugin's file), the browser checks each time.
+        let version_after = |needle: &str| {
+            let at = page.find(needle).expect(needle) + needle.len();
+            page[at..at + page[at..].find('"').unwrap()].to_string()
+        };
+        let own = version_after("promo-cards.css?v=");
+        let install = version_after("/static/css/base.css?v=");
+        assert_ne!(own, install);
+        for (query, expected) in [
+            (format!("?v={own}"), "public, max-age=86400"),
+            (String::new(), "no-cache"),
+            (format!("?v={install}"), "no-cache"),
+        ] {
+            let address = format!("/static/plugins/{PLUGIN}/promo-cards.css{query}");
+            let css = app
+                .request(Request::get(&address).body(Body::empty()).unwrap())
+                .await;
+            assert_eq!(css.status(), StatusCode::OK, "{address}");
+            assert_eq!(css.headers()[header::CACHE_CONTROL], expected, "{address}");
+        }
         let missing = app
             .request(
                 Request::get(format!("/static/plugins/{PLUGIN}/../{PLUGIN}.info.toml"))
@@ -1225,7 +1247,7 @@ fn a_batched_preview_answers_each_component_in_order() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|s| s.as_str().unwrap().ends_with("promo-cards.css")),
+                .any(|s| s.as_str().unwrap().contains("/promo-cards.css?v=")),
             "{}",
             results[2]
         );
@@ -1402,14 +1424,14 @@ fn the_canvas_links_the_stylesheets_the_public_page_links() {
             // The comment form under the item attaches the form sheet
             // (form::assets); it is not the layout's, and the canvas holds
             // no form.
-            .filter(|href| href != "/static/css/forms.css")
+            .filter(|href| !href.starts_with("/static/css/forms.css?v="))
             .collect();
         assert!(
             linked.iter().any(|s| s.starts_with("/static/css/base.css")),
             "{linked:?}"
         );
         assert!(
-            linked.iter().any(|s| s.ends_with("promo-cards.css")),
+            linked.iter().any(|s| s.contains("/promo-cards.css?v=")),
             "{linked:?}"
         );
         assert_eq!(canvas, linked);
@@ -1514,7 +1536,7 @@ fn a_batch_gives_each_gather_reference_its_own_row_limit() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|s| s.as_str().unwrap().ends_with("spreads/grid.css")),
+                    .any(|s| s.as_str().unwrap().contains("spreads/grid.css?v=")),
                 "{result}"
             );
         }

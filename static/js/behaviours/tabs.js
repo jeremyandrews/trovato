@@ -173,6 +173,12 @@ for (const box of document.querySelectorAll('[data-behaviour="tabs"][data-spread
       sections.forEach((section) => {
         section.hidden = false;
       });
+      // Ids of this module's own: a page that also attaches the accordion
+      // links it with a version and this import has none, so the browser
+      // holds two accordion modules, each counting its panels from 0.
+      panels.forEach((panel) => {
+        if (panel && !panel.id) panel.id = `display-tab-${next++}-section`;
+      });
       controls = headings.map((heading, index) =>
         heading && panels[index] ? disclose(heading, panels[index], index === shown, labelled) : null,
       );

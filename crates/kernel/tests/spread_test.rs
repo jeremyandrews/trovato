@@ -1059,7 +1059,7 @@ fn a_carousel_is_a_scroll_snap_row_of_labelled_slides() {
         assert!(!drawn.contains("style=\""), "no inline style:\n{drawn}");
         assert!(html.contains("/static/css/spreads/carousel.css"));
         assert!(
-            html.contains("<script type=\"module\" src=\"/static/js/behaviours/carousel.js\">")
+            html.contains("<script type=\"module\" src=\"/static/js/behaviours/carousel.js?v=")
         );
         assert_eq!(inline_scripts(&html), 0, "no inline script:\n{html}");
         assert!(

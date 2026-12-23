@@ -1000,6 +1000,7 @@ pub async fn execute_and_render(
                 exposed_form: filter_form.clone(),
                 default_title: true,
                 instance: None,
+                eager_first_image: true,
             };
             page_assets = crate::display::spread_render::render(state, page, &effective).await;
             page_assets.html.clone()
@@ -1042,7 +1043,12 @@ pub async fn execute_and_render(
         );
     }
     super::helpers::inject_site_context(state, session, &mut context, base_path).await;
-    super::helpers::merge_page_assets(&mut context, &page_assets.stylesheets, &page_assets.scripts);
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &page_assets.stylesheets,
+        &page_assets.scripts,
+    );
     if !params.feeds.is_empty() {
         let mut feeds = params.feeds.clone();
         feeds.extend(state.feeds().links.iter().cloned());

@@ -7,7 +7,7 @@
    cards' buttons belong to one kernel-built form (form=, formaction), and Start
    over is another; static/js/assistant.js upgrades them to fetch calls and
    streams a turn as it happens. #}
-<link rel="stylesheet" href="/static/css/assistant.css">
+<link rel="stylesheet" href="/static/css/assistant.css?v={{ asset_version() }}">
 
 <div class="assistant" data-conversation-id="{{ conversation_id }}">
 
@@ -110,4 +110,4 @@
     {{ proposal_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
 
-<script src="/static/js/assistant.js"></script>
+<script src="/static/js/assistant.js?v={{ asset_version() }}"></script>

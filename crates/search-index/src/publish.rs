@@ -54,11 +54,16 @@ pub fn staging_dir_for(live: &Path, suffix: &str) -> PathBuf {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
+    parent.join(format!("{}{suffix}", staging_prefix(live)))
+}
+
+/// What the name of every staging directory of `live` starts with.
+pub fn staging_prefix(live: &Path) -> String {
     let name = live
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "pagefind".to_string());
-    parent.join(format!(".{name}_build_{suffix}"))
+    format!(".{name}_build_")
 }
 
 /// Write a bundle into `dir`, which must not exist yet.

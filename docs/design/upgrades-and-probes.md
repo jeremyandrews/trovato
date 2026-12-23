@@ -69,7 +69,9 @@ from yet. This design gives BG4 one function to exempt them with
 trovato migrate              # apply pending kernel then plugin migrations
 trovato migrate --status     # list applied, pending and unknown (newer) migrations
 trovato migrate --dry-run    # list what would be applied; change nothing
-          [--lock-timeout <SECONDS>]   # default 10, 0 = wait forever
+          [--lock-timeout <SECONDS>]   # default 1, 0 = wait forever
+          [--lock-attempts <N>]        # default 20
+          [--retry-backoff-ms <MS>]    # default 100
 ```
 
 - **One lock for the whole run.** The command opens one dedicated connection
@@ -99,9 +101,18 @@ trovato migrate --dry-run    # list what would be applied; change nothing
   second run waits for the first whatever the timeout. The timeout
   limits how long a migration's DDL can sit in the lock queue on a busy table.
   Without it, an `ALTER TABLE` waiting behind a long read blocks every later
-  read of that table, which takes the site down. On timeout the migration's
-  transaction rolls back, the command exits nonzero, and the Kubernetes Job
-  retries it (`backoffLimit`).
+  read of that table, which takes the site down. The default is one second, so
+  that is the longest any query waits behind a migration. On timeout the
+  statement's transaction rolls back and it is tried again in a fresh one, up
+  to `--lock-attempts` (20) tries, after a random wait (full jitter) below a
+  ceiling that starts at `--retry-backoff-ms` (100 ms), doubles each try and is
+  capped at 5 s. The retry covers kernel and plugin migrations, from
+  `trovato migrate` and from the migrations a server runs at start. A file
+  that is out of attempts fails the run, naming the table and the last query of
+  the oldest transaction holding one, if Postgres shows it; nothing of that
+  file is recorded, and the Job's `backoffLimit` is the last backstop. A
+  `-- no-transaction` kernel migration runs with the timeout cleared, and
+  only that file: each pending kernel migration runs on its own.
 - **Which plugins.** The same set `serve` would run: plugins enabled in
   `plugin_status`, plus discovered plugins not yet in `plugin_status` that
   `serve` would auto-enable (`default_enabled`, not in `DISABLED_PLUGINS`). The
@@ -166,9 +177,9 @@ Allowed at any time ("expand"):
   one. `IF NOT EXISTS` is refused: a failed or cancelled build leaves an
   INVALID index under its name, and the retry must fail on it loudly (fix:
   `DROP INDEX CONCURRENTLY <name>` by hand, then rerun) rather than record the
-  migration over it. A kernel half that includes such a file runs with
+  migration over it. Such a file runs with
   `lock_timeout` cleared, because the build waits for older transactions by
-  design; the timeout is put back before the plugin migrations. A `UNIQUE`
+  design; the timeout is put back for every other migration. A `UNIQUE`
   index on an existing table is a new constraint and needs a marker. A
   `DROP INDEX CONCURRENTLY` likewise needs a `-- no-transaction` file of its
   own, and a marker, as every index drop does. A marker waives the
@@ -225,8 +236,10 @@ binary can see: sqlx records the description (`incompatible ...`) in
 `_sqlx_migrations`, and plugin file names are stored in `plugin_migration`. An
 older binary refuses to start on such a schema (with `MIGRATE_ON_START=false`,
 to become ready), so a rollback across it
-fails loudly instead of corrupting data. Such a release needs downtime, and
-`UPGRADING.md` must say so.
+fails loudly instead of corrupting data. Below 1.0.0 such a release needs downtime, and
+`UPGRADING.md` must say so. From 1.0.0 on the rule refuses the name outright:
+there is no downtime path, and a change that would break the previous release
+is staged across releases.
 
 **Backfills (data migrations).** A migration that rewrites rows runs inside the
 Job's transaction while the site serves. The budget: **at most about one

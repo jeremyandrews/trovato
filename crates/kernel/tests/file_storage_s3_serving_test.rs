@@ -360,16 +360,22 @@ fn image_derivatives_are_stored_in_the_bucket_and_still_access_checked() {
         let made = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(image::load_from_memory(&made).is_ok());
         let stored = other_server(f)
-            .read(&format!("local://styles/w8/{path}"))
+            .read(&format!("local://styles/{}/{path}", w8_dir()))
             .await
             .expect("the derivative is in the bucket");
         assert_eq!(stored, made.to_vec());
-        assert!(!f.uploads_dir.join("styles/w8").join(&path).exists());
+        assert!(
+            !f.uploads_dir
+                .join("styles")
+                .join(w8_dir())
+                .join(&path)
+                .exists()
+        );
 
         // Served again from the bucket: replace the stored bytes and see them.
         let marker = png_bytes();
         other_server(f)
-            .write(&format!("local://styles/w8/{path}"), &marker)
+            .write(&format!("local://styles/{}/{path}", w8_dir()), &marker)
             .await
             .unwrap();
         let again = get(&f.app, &url, None).await;
@@ -396,7 +402,7 @@ fn image_derivatives_are_stored_in_the_bucket_and_still_access_checked() {
         );
         assert!(
             other_server(f)
-                .exists(&format!("local://styles/w8/{path}"))
+                .exists(&format!("local://styles/{}/{path}", w8_dir()))
                 .await
                 .unwrap()
         );
@@ -430,7 +436,7 @@ fn a_private_derivative_is_not_reached_by_spelling_tricks() {
         );
         assert!(
             other_server(f)
-                .exists(&format!("local://styles/w8/{path}"))
+                .exists(&format!("local://styles/{}/{path}", w8_dir()))
                 .await
                 .unwrap()
         );
@@ -503,7 +509,7 @@ fn a_deleted_images_derivative_is_not_served() {
             header_of(&made, "x-content-type-options".parse().unwrap()),
             "nosniff"
         );
-        let derivative = format!("local://styles/w8/{path}");
+        let derivative = format!("local://styles/{}/{path}", w8_dir());
         assert!(other_server(f).exists(&derivative).await.unwrap());
 
         let id: Uuid = sqlx::query_scalar("SELECT id FROM file_managed WHERE uri = $1")
@@ -965,7 +971,7 @@ fn account_deletion_removes_owned_s3_bytes() {
         });
         let response = get(&f.app, &format!("/files/styles/w8/{path}"), None).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let derivative = format!("local://styles/w8/{path}");
+        let derivative = format!("local://styles/{}/{path}", w8_dir());
         let storage = other_server(f);
         assert!(storage.exists(&uri).await.unwrap());
         assert!(storage.exists(&derivative).await.unwrap());
@@ -991,4 +997,11 @@ fn account_deletion_removes_owned_s3_bytes() {
                 .unwrap();
         assert_eq!(remaining, 0);
     });
+}
+
+/// The directory the `w8` style's derivatives are stored in: its name and the
+/// version of its effects (B478h).
+fn w8_dir() -> String {
+    let resolved = trovato_kernel::services::image_style::resolve("w8").expect("w8 resolves");
+    trovato_kernel::services::image_style::segment("w8", &resolved.version)
 }

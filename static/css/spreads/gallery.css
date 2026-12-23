@@ -19,6 +19,8 @@
     overflow: hidden;
 }
 
+.spread-gallery__link > picture { display: block; }
+
 .spread-gallery__link:focus-visible {
     outline: 3px solid var(--primary, #1d4ed8);
     outline-offset: 2px;

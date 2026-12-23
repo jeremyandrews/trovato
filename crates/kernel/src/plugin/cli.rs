@@ -491,6 +491,7 @@ pub async fn cmd_plugin_migrate(
     } else {
         // All plugins
         let mut lock = crate::migrate::MigrationLock::acquire(pool).await?;
+        lock.set_policy(crate::migrate::Policy::default()).await?;
         let results = crate::migrate::run_plugins(&mut lock, &discovered).await?;
         lock.release().await?;
         if results.is_empty() {

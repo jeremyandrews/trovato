@@ -35,6 +35,25 @@ pub struct Library {
     pub js: &'static [Script],
 }
 
+impl Library {
+    /// The library as `form/form.html` reads it, each stylesheet's and
+    /// script's address written by `address` (which adds its version).
+    pub fn addressed(&self, address: impl Fn(&str) -> String) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "css": self.css.iter().map(|href| address(href)).collect::<Vec<_>>(),
+            "js": self
+                .js
+                .iter()
+                .map(|script| serde_json::json!({
+                    "src": address(script.src),
+                    "integrity": script.integrity,
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
 const fn local(src: &'static str) -> Script {
     Script {
         src,
