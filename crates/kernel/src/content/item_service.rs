@@ -6126,7 +6126,7 @@ fn access_result_verdict(a: &AccessResult) -> crate::access::PluginVerdict {
 /// The fields of `fields` (an item's stored field document) a plugin whose
 /// manifest declares `access` is sent about an item of `item_type`: those it
 /// declared for that type that the item has, and no other (B411).
-fn declared_input_fields(
+pub(crate) fn declared_input_fields(
     access: &crate::plugin::AccessDecl,
     item_type: &str,
     fields: &serde_json::Value,
