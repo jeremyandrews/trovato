@@ -172,7 +172,7 @@ it.
 | `chat` tile (AI chat widget) | user | `static/js/chat-widget.js` | yes: tile.0193a5a0-0003-...-0009.yml | P9.4 |
 | `gather_query` tile rendered on the server | user/admin | `templates/elements/tile--gather_query.html` | no | P3.5 |
 | `menu` tile rendered on the server | user | `templates/elements/tile--menu.html` | no | not taught: Ritrovo draws menus in page.html |
-| Language switcher tile | user | `templates/elements/tile--language_switcher.html` | no | not taught: Ritrovo's conference template draws its own switcher (P7.3) |
+| Language switcher tile, of every language or the ones its `languages` names | user/admin | `templates/elements/tile--language_switcher.html` | no | not taught: Ritrovo's conference template draws its own switcher (P7.3) |
 | Login form tile (`user_login`) | user | `crates/kernel/src/services/tile.rs` | no | not taught: Ritrovo has no login tile |
 | Search form tile (`search_form`), and `full_html` keeping a plain GET search form | user/admin | `crates/kernel/src/services/tile.rs` | no | not taught: Ritrovo draws no search box |
 | Tile visibility (roles, paths, audience, content types) | admin | `crates/kernel/src/models/tile.rs` | yes: tile ...0009.yml (roles, paths_exclude) | P3.5 |

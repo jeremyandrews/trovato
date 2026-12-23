@@ -498,6 +498,37 @@ HTML into a `custom_html` tile. Every text format's sanitizer strips a form;
 `full_html` keeps a plain GET one (see `UPGRADING.md`), so migrated content
 still renders, but a new search box has no reason to go through HTML at all.
 
+### Language Switcher Tile
+
+**A language switcher tile** (`tile_type: language_switcher`) links to this
+same page in each language, the one being read marked, or to that language's
+front page when the page has no translation there. Languages belong to the
+whole network, so a site chooses the ones its switcher shows with
+`languages` in the tile's config, a list of language codes:
+
+```yaml
+config:
+  languages:
+  - en
+  - it
+```
+
+- The links keep the network's order, whatever order the list has.
+- The language being read is always shown, even if it was not chosen.
+- With no `languages`, or an empty list, every language is shown. `und` ("no
+  language") never is, unless the page itself is read in it.
+- A chosen language the network does not have is left out.
+- When one language is left, the tile is not drawn.
+
+The tile form has a checkbox for each language, and none ticked means every
+one; saving it that way stores an empty list, which says an owner chose. The
+form needs `administer site`, so on a hosted network a network administrator
+opens it; a site's owner role does not. A
+theme's `[[tiles]]`, `config import` and `trovato import` take the same config
+and refuse a `languages` that is not a list of language codes. The setting
+changes only this tile: addresses, `hreflang`, the sitemap and language
+negotiation still cover every language of the network.
+
 ### Item Template Variables
 
 An item page (`/item/{id}`, and every alias of one) renders its `item--{type}`

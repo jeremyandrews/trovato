@@ -358,6 +358,41 @@ else
     fail "a docs page the site no longer has loses its link, and the owner's own links stay"
 fi
 
+# A site given the theme's language switcher before the theme named its
+# languages. switcher <config as an export writes it>.
+switcher() {
+    fresh
+    mkdir "$STUB_STATE/held"
+    printf 'id: sw\nmachine_name: language_switcher\nlabel: Languages\nregion: header\ntile_type: language_switcher\n%s\nvisibility: {}\nweight: 0\n' "$1" >"$STUB_STATE/held/tile.sw.yml"
+    # Another tile of the owner's, never touched.
+    printf 'id: own\nmachine_name: mine\ntile_type: language_switcher\nconfig: {}\nvisibility: {}\n' >"$STUB_STATE/held/tile.own.yml"
+}
+switcher 'config: {}'
+sed 's/^config: {}$/config:\n  languages:\n  - en\n  - it/' "$STUB_STATE/held/tile.sw.yml" >"$WORK/chosen"
+if setup && [ "$(ls "$STUB_STATE/imported/tiles")" = tile.sw.yml ] && diff "$WORK/chosen" "$STUB_STATE/imported/tiles/tile.sw.yml" >>"$WORK/log" &&
+    grep -q '/tiles trovato-rs ' "$STUB_STATE/imports"; then
+    pass "a language switcher with no choice of languages gets English and Italian"
+else
+    fail "a language switcher with no choice of languages gets English and Italian"
+fi
+cp "$STUB_STATE/imported/tiles/tile.sw.yml" "$STUB_STATE/held/"
+: >"$STUB_STATE/imports"
+if setup && ! grep -q '/tiles ' "$STUB_STATE/imports"; then
+    pass "a second run leaves the language switcher as it is"
+else
+    fail "a second run leaves the language switcher as it is"
+fi
+kept=1
+for choice in $'config:\n  languages:\n  - it\n  - de' $'config:\n  languages: []' $'config:\n  note: x\n  languages:\n  - de'; do
+    switcher "$choice"
+    setup && ! grep -q '/tiles ' "$STUB_STATE/imports" || kept=0
+done
+if [ "$kept" = 1 ]; then
+    pass "languages the owner chose, every one included, are kept"
+else
+    fail "languages the owner chose, every one included, are kept"
+fi
+
 fresh
 touch "$STUB_STATE/fail_policy"
 if ! setup && [ "$(cat "$STUB_STATE/plugin/trovato_search")" = disabled ]; then

@@ -13,6 +13,7 @@ mod common;
 
 use common::{TestApp, defer_cleanup, run_test};
 use serde_json::json;
+use trovato_kernel::config_storage::yaml;
 use trovato_kernel::theme::choice::{self, Writer};
 use trovato_kernel::theme::registry;
 use uuid::Uuid;
@@ -148,5 +149,83 @@ fn a_theme_places_its_tiles_once_and_never_undoes_the_owner() {
                 ("docs_tree".into(), "sidebar".into(), docs("docs_tree")),
             ]
         );
+    });
+}
+
+/// trovato.rs's theme gives its site a language switcher of two languages. On
+/// a network where another site was given a tile of the same name, the site's
+/// own still leaves in an export and comes back with an import, its languages
+/// with it, and the other site's is not touched.
+#[test]
+fn a_placed_language_switcher_keeps_its_languages_through_config() {
+    run_test(async {
+        let app = app();
+        let theme = registry::discover(&[common::project_root().join("themes")])
+            .into_iter()
+            .find(|t| t.machine_name == "trovato_rs")
+            .expect("trovato_rs");
+        let (tenant, other) = (site(app).await, site(app).await);
+        for id in [tenant, other] {
+            trovato_kernel::theme::default_tiles::place(&app.db, id, &theme.tiles)
+                .await
+                .expect("place the theme's tiles");
+        }
+        let switcher = |tenant: Uuid| async move {
+            tiles(app, tenant)
+                .await
+                .into_iter()
+                .find(|(name, _, _)| name == "language_switcher")
+                .expect("a language switcher")
+                .2
+        };
+        let chosen = json!({ "languages": ["en", "it"] });
+        assert_eq!(switcher(tenant).await, chosen);
+
+        let machine: String = sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
+            .bind(tenant)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let scope = trovato_kernel::config_storage::site::scope(&app.db, &machine)
+            .await
+            .expect("the site's scope");
+        let storage = app.config_storage().as_ref();
+        let exported = tempfile::tempdir().unwrap();
+        trovato_kernel::tenant_scope::scope(
+            scope,
+            yaml::export_config(storage, &app.db, exported.path(), false),
+        )
+        .await
+        .expect("export the site");
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM tile WHERE tenant_id = $1 AND machine_name = 'language_switcher'",
+        )
+        .bind(tenant)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let file = format!("tile.{id}.yml");
+        let text = std::fs::read_to_string(exported.path().join(&file)).expect("the tile's file");
+        assert!(
+            text.contains("config:\n  languages:\n  - en\n  - it\n"),
+            "{text}"
+        );
+
+        // Imported over a tile with no choice, as setup.sh of trovato.rs does.
+        sqlx::query("UPDATE tile SET config = '{}' WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let set = tempfile::tempdir().unwrap();
+        std::fs::write(set.path().join(&file), &text).unwrap();
+        trovato_kernel::tenant_scope::scope(
+            scope,
+            yaml::import_config(storage, &app.db, set.path(), false),
+        )
+        .await
+        .expect("a site's own tile imports whatever another site named its own");
+        assert_eq!(switcher(tenant).await, chosen);
+        assert_eq!(switcher(other).await, chosen);
     });
 }
