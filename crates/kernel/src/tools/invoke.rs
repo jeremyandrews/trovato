@@ -463,9 +463,9 @@ pub async fn user_context(
 /// `None` for a credential with no grant of its own (a browser session, nobody
 /// signed in). An API token is looked up by its id every call: a token that is
 /// revoked, expired, or whose owner is blocked, or a principal that does not
-/// name its token, is `Unauthenticated`. An OAuth token has no grant until
-/// B419g maps its scopes onto one; until then it holds none, which grants
-/// nothing.
+/// name its token, is `Unauthenticated`. An OAuth token is
+/// looked up the same way, by the sign in it belongs to: its grant is the scope
+/// the person's consent holds now, and it never carries `apply`.
 async fn credential_grant_of(
     state: &AppState,
     principal: &Principal,
@@ -482,13 +482,17 @@ async fn credential_grant_of(
                 .ok_or(ToolError::Unauthenticated)
         }
         Credential::ApiToken { id: None } => Err(ToolError::Unauthenticated),
-        // The seam for B419g: an OAuth token's scopes become a `TokenGrant` here.
-        Credential::OAuth { .. } => Ok(Some(TokenGrant {
-            scopes: Vec::new(),
-            tools: Vec::new(),
-            apply: false,
-            expires_at: chrono::Utc::now(),
-        })),
+        // The consented scope as it stands now, by the sign in the token
+        // belongs to; `None` once anything it depends on has ended.
+        Credential::OAuth {
+            client_id,
+            id: Some(id),
+        } => crate::services::oauth::live_grant(state, *id, user_id, client_id)
+            .await
+            .map_err(ToolError::internal)?
+            .map(Some)
+            .ok_or(ToolError::Unauthenticated),
+        Credential::OAuth { id: None, .. } => Err(ToolError::Unauthenticated),
     }
 }
 

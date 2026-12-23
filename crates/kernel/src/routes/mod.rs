@@ -88,6 +88,7 @@ pub mod mail_webhook;
 pub mod mcp;
 pub mod metrics;
 pub mod oauth;
+pub mod oauth_pages;
 pub mod owned_vocabulary;
 pub mod password_reset;
 pub mod plugin_admin;
@@ -259,10 +260,9 @@ pub fn gated_plugin_routes(state: &AppState) -> Router<AppState> {
             )),
         )
         .merge(
-            oauth::router().route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                gate_oauth2,
-            )),
+            oauth::router().merge(oauth_pages::router()).route_layer(
+                axum::middleware::from_fn_with_state(state.clone(), gate_oauth2),
+            ),
         )
         .merge(
             admin_audit::router().route_layer(axum::middleware::from_fn_with_state(

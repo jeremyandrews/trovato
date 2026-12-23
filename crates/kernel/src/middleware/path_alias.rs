@@ -569,11 +569,7 @@ async fn answer(
             if let Some(auth) = request
                 .extensions()
                 .get::<crate::middleware::api_token::ApiTokenAuth>()
-                && let Some(refusal) = crate::middleware::api_token::account_refusal(
-                    request.method(),
-                    new_uri.path(),
-                    &auth.grant,
-                )
+                && let Some(refusal) = auth.refusal(request.method(), new_uri.path())
             {
                 return Ok(refusal);
             }

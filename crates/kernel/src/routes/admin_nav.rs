@@ -452,6 +452,8 @@ const CATEGORIES: &str = "trovato_categories";
 const REDIRECTS: &str = "trovato_redirects";
 /// The webhooks plugin, as [`COMMENTS`].
 const WEBHOOKS: &str = "trovato_webhooks";
+/// The OAuth plugin, as [`COMMENTS`].
+const OAUTH2: &str = "trovato_oauth2";
 /// The audit log plugin, as [`COMMENTS`].
 const AUDIT_LOG: &str = "trovato_audit_log";
 
@@ -1007,6 +1009,20 @@ pub const LINKS: &[Link] = &[
             "/admin/config/webhooks",
             Permission("administer webhooks"),
             "Addresses that are sent a signed message when content, comments or users change.",
+        )
+    },
+    // Every site has its own apps, so the page is on a hosted site's address
+    // too, for a network administrator who goes there.
+    Link {
+        at: At::Anywhere,
+        plugin: Some(OAUTH2),
+        synonyms: &["oauth", "connectors", "mcp", "claude", "chatgpt", "clients"],
+        ..page(
+            Configuration,
+            "Connected apps",
+            "/admin/config/oauth",
+            Permission(crate::tools::oauth_ops::ADMINISTER),
+            "The apps that may ask people to let them use the site, and whether new ones may.",
         )
     },
     Link {

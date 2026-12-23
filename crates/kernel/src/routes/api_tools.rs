@@ -61,7 +61,7 @@ async fn principal(
 ) -> Result<Principal, AppError> {
     let user = require_login_json(state, session).await?;
     Ok(match token {
-        Some(Extension(token)) => Principal::api_token(user.id, token.token_id),
+        Some(Extension(token)) => token.principal(user.id),
         None => Principal::session(user.id),
     })
 }

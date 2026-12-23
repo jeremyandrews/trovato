@@ -118,7 +118,7 @@ impl TrovatoMcpServer {
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         let holder = holder_of(extensions)
             .ok_or_else(|| McpError::invalid_request("authentication required", None))?;
-        Ok(Principal::api_token(holder.user.id, holder.token_id))
+        Ok(holder.principal())
     }
 
     /// The tools `principal` may call, as MCP tools with `annotations` and
@@ -222,7 +222,7 @@ async fn visible_tools(state: &AppState, principal: &Principal) -> Result<Vec<St
 /// the token stops resolving (the next request would be refused anyway), or
 /// when a notification cannot be sent.
 async fn watch_tool_list(state: AppState, holder: TokenHolder, peer: rmcp::Peer<RoleServer>) {
-    let principal = Principal::api_token(holder.user.id, holder.token_id);
+    let principal = holder.principal();
     let mut registry = state.plugin_tools().change_count();
     let mut visible = visible_tools(&state, &principal).await.ok();
     let mut tick = 0u32;

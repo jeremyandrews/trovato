@@ -1,630 +1,878 @@
-//! OAuth2 routes.
+//! The authorization server's endpoints (B419g).
 //!
-//! Provides /oauth/authorize, /oauth/token, and /oauth/revoke endpoints.
-//! Implements RFC 6749 (OAuth 2.0) with PKCE (RFC 7636).
+//! | Path | For |
+//! |---|---|
+//! | `/.well-known/oauth-protected-resource` (and `/mcp` under it) | the resource and who authorizes for it (RFC 9728) |
+//! | `/.well-known/oauth-authorization-server` | the endpoints and what they support (RFC 8414) |
+//! | `/oauth/register` | a client introduces itself (RFC 7591) |
+//! | `/oauth/authorize` | the person signs in, sees who asks for what, and decides |
+//! | `/oauth/token` | code and refresh token for tokens |
+//! | `/oauth/revoke` | a client gives its tokens up (RFC 7009) |
+//!
+//! All but `/oauth/authorize` are called by programs: they read no cookie and no
+//! bearer token, so there is nothing of a person's for another site to abuse, and
+//! they answer errors in the JSON of RFC 6749. `/oauth/authorize` is the
+//! opposite: only a person in a browser session may use it, and a request
+//! carrying a token is refused before it gets here (`middleware::api_token`).
 
-use axum::{
-    Router,
-    extract::State,
-    http::StatusCode,
-    response::IntoResponse,
-    routing::{get, post},
-};
-use serde::Deserialize;
-use uuid::Uuid;
+use std::collections::HashMap;
 
-use crate::services::oauth::CLIENT_CREDENTIALS_USER_ID;
+use axum::body::Bytes;
+use axum::extract::rejection::FormRejection;
+use axum::extract::{Extension, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Form as Posted, Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tower_sessions::Session;
+
+use super::{admin_form, helpers};
+use crate::auth_scope::Scope;
+use crate::content::submission::PostedForm;
+use crate::form::{Form, FormElement, ValidationError};
+use crate::middleware::ClientIp;
+use crate::models::User;
+use crate::services::oauth::{self, CodeExchange, OAuthError, OAuthService, SCOPES};
+use crate::services::oauth_client::{self, Client, ClientKind, RegistrationRequest};
 use crate::state::AppState;
 
-/// Token request payload (application/x-www-form-urlencoded per RFC 6749 §4.1.3).
-#[derive(Debug, Deserialize)]
-pub struct TokenRequest {
-    pub grant_type: String,
-    #[serde(default)]
-    pub client_id: String,
-    #[serde(default)]
-    pub client_secret: String,
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub redirect_uri: String,
-    #[serde(default)]
-    pub refresh_token: String,
-    #[serde(default)]
-    pub scope: String,
-    /// PKCE code verifier (RFC 7636).
-    #[serde(default)]
-    pub code_verifier: String,
-}
+/// Where the resource's metadata is, and where a client that derives the address
+/// from the resource's own path looks for it (RFC 9728 section 3.1).
+const RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource";
+const RESOURCE_METADATA_AT_PATH: &str = "/.well-known/oauth-protected-resource/mcp";
+/// Where the authorization server's metadata is.
+const SERVER_METADATA: &str = "/.well-known/oauth-authorization-server";
 
-/// Revoke request payload (application/x-www-form-urlencoded per RFC 7009 §2.1).
-#[derive(Debug, Deserialize)]
-pub struct RevokeRequest {
-    pub token: String,
-    /// Client ID — required to verify token ownership (RFC 7009 §2.1).
-    #[serde(default)]
-    pub client_id: String,
-    /// Client secret — required for confidential clients.
-    #[serde(default)]
-    pub client_secret: String,
-}
+/// The consent form.
+const CONSENT_FORM_ID: &str = "oauth_consent";
+/// The key the request waits under, in the consent form's saved state.
+const REQUEST_KEY: &str = "authorization_request";
 
-/// Maximum allowed length for scope strings to prevent memory abuse.
-const MAX_SCOPE_LENGTH: usize = 1000;
+/// How many clients one address may register in an hour.
+const REGISTRATIONS_PER_HOUR: u32 = 20;
+/// The largest registration read.
+const MAX_REGISTRATION_BYTES: usize = 64 * 1024;
+/// The longest `state` carried for a client.
+const MAX_STATE_LENGTH: usize = 2048;
 
-/// Maximum allowed length for PKCE code_verifier (RFC 7636 §4.1: 43-128 chars,
-/// but we allow up to 256 for safety margin).
-const MAX_CODE_VERIFIER_LENGTH: usize = 256;
-
-/// Validate that a scope string contains only safe characters and is bounded in length.
-///
-/// Scope tokens are defined in RFC 6749 §3.3 as: `%x21 / %x23-5B / %x5D-7E`
-/// (printable ASCII except `"` and `\`, separated by spaces).
-fn validate_scope(scope: &str) -> bool {
-    if scope.is_empty() {
-        return true;
-    }
-    if scope.len() > MAX_SCOPE_LENGTH {
-        return false;
-    }
-    scope
-        .bytes()
-        .all(|b| b == 0x20 || b == 0x21 || (0x23..=0x5B).contains(&b) || (0x5D..=0x7E).contains(&b))
-}
-
-/// Build token response headers per RFC 6749 §5.1.
-fn token_response_headers() -> [(axum::http::HeaderName, &'static str); 2] {
-    [
-        (axum::http::header::CACHE_CONTROL, "no-store"),
-        (axum::http::header::PRAGMA, "no-cache"),
-    ]
-}
-
-/// Create the OAuth routes.
+/// The authorization server's routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/oauth/authorize", get(authorize))
+        .route(RESOURCE_METADATA, get(resource_metadata))
+        .route(RESOURCE_METADATA_AT_PATH, get(resource_metadata))
+        .route(SERVER_METADATA, get(server_metadata))
+        .route("/oauth/register", post(register))
+        .route("/oauth/authorize", get(authorize).post(decide))
         .route("/oauth/token", post(token))
         .route("/oauth/revoke", post(revoke))
 }
 
-/// GET /oauth/authorize — authorization consent page.
+/// Whether `path` is an endpoint a program calls, where no bearer token
+/// identifies anyone.
+pub(crate) fn is_client_endpoint(path: &str) -> bool {
+    matches!(
+        path.trim_end_matches('/'),
+        "/oauth/register"
+            | "/oauth/token"
+            | "/oauth/revoke"
+            | RESOURCE_METADATA
+            | RESOURCE_METADATA_AT_PATH
+            | SERVER_METADATA
+    )
+}
+
+/// The space separated names of every scope.
+fn all_scopes() -> String {
+    SCOPES.map(Scope::as_str).join(" ")
+}
+
+/// The `WWW-Authenticate` of a 401: `Bearer`, and where OAuth is on, where to
+/// find out how to be authorized (RFC 9728 section 5.1). `presented` when the
+/// request did carry a token.
+pub(crate) fn challenge(state: &AppState, presented: bool) -> HeaderValue {
+    let bare = HeaderValue::from_static("Bearer");
+    if state.oauth().is_none() {
+        return bare;
+    }
+    let mut value = format!(
+        r#"Bearer resource_metadata="{}{RESOURCE_METADATA}", scope="{}""#,
+        state.base_url(),
+        all_scopes()
+    );
+    if presented {
+        value.push_str(r#", error="invalid_token""#);
+    }
+    HeaderValue::from_str(&value).unwrap_or(bare)
+}
+
+// =============================================================================
+// Metadata
+// =============================================================================
+
+/// A document that says how things are now: a setting may change it.
+fn document(body: serde_json::Value) -> Response {
+    ([(header::CACHE_CONTROL, "no-cache")], Json(body)).into_response()
+}
+
+/// GET /.well-known/oauth-protected-resource
+async fn resource_metadata(State(state): State<AppState>) -> Response {
+    if state.oauth().is_none() || !crate::mcp::enabled(&state).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let base_url = state.base_url();
+    document(json!({
+        "resource": oauth::resource_of(&base_url),
+        "authorization_servers": [base_url],
+        "scopes_supported": SCOPES.map(Scope::as_str),
+        "bearer_methods_supported": ["header"],
+    }))
+}
+
+/// GET /.well-known/oauth-authorization-server
+async fn server_metadata(State(state): State<AppState>) -> Response {
+    if state.oauth().is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let base_url = state.base_url();
+    let open = oauth_client::registration_open(&state).await;
+    let mut body = json!({
+        "issuer": base_url,
+        "authorization_endpoint": format!("{base_url}/oauth/authorize"),
+        "token_endpoint": format!("{base_url}/oauth/token"),
+        "revocation_endpoint": format!("{base_url}/oauth/revoke"),
+        "scopes_supported": SCOPES.map(Scope::as_str),
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "revocation_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "code_challenge_methods_supported": ["S256"],
+        "authorization_response_iss_parameter_supported": true,
+        "client_id_metadata_document_supported": open,
+    });
+    if open {
+        body["registration_endpoint"] = json!(format!("{base_url}/oauth/register"));
+    }
+    document(body)
+}
+
+// =============================================================================
+// What a program is answered
+// =============================================================================
+
+fn not_running() -> Response {
+    crate::error::AppError::with_status(StatusCode::SERVICE_UNAVAILABLE, "OAuth not enabled")
+        .into_response()
+}
+
+/// An answer no cache may keep (RFC 6749 section 5.1).
+fn uncached(status: StatusCode, body: impl Serialize) -> Response {
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        Json(body),
+    )
+        .into_response()
+}
+
+fn error_body(code: &str, description: &str) -> serde_json::Value {
+    json!({ "error": code, "error_description": description })
+}
+
+fn refused(error: &OAuthError) -> Response {
+    let status = match error {
+        OAuthError::InvalidClient => StatusCode::UNAUTHORIZED,
+        OAuthError::Internal(e) => {
+            tracing::error!(error = %e, "an OAuth request failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        _ => StatusCode::BAD_REQUEST,
+    };
+    uncached(status, error_body(error.code(), &error.to_string()))
+}
+
+// =============================================================================
+// Registration
+// =============================================================================
+
+/// POST /oauth/register
+async fn register(
+    State(state): State<AppState>,
+    Extension(ip): Extension<ClientIp>,
+    body: Bytes,
+) -> Response {
+    if state.oauth().is_none() {
+        return not_running();
+    }
+    if !oauth_client::registration_open(&state).await {
+        return uncached(
+            StatusCode::FORBIDDEN,
+            error_body(
+                "access_denied",
+                "This site does not let clients register themselves",
+            ),
+        );
+    }
+    let who = format!("{}:{}", crate::tenant_scope::write_tenant(), ip.0);
+    if let Err(retry_after) = state
+        .rate_limiter()
+        .check_limit(
+            "oauth_register",
+            &who,
+            REGISTRATIONS_PER_HOUR,
+            std::time::Duration::from_secs(3600),
+        )
+        .await
+    {
+        let mut response = uncached(
+            StatusCode::TOO_MANY_REQUESTS,
+            error_body("temporarily_unavailable", "Too many registrations"),
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+        return response;
+    }
+    let request = (body.len() <= MAX_REGISTRATION_BYTES)
+        .then(|| serde_json::from_slice::<RegistrationRequest>(&body).ok())
+        .flatten();
+    let Some(request) = request else {
+        return uncached(
+            StatusCode::BAD_REQUEST,
+            error_body(
+                "invalid_client_metadata",
+                "The body must be a JSON object describing the client",
+            ),
+        );
+    };
+    match oauth_client::register(state.db(), request).await {
+        Ok(Some(client)) => uncached(
+            StatusCode::CREATED,
+            json!({
+                "client_id": client.client_id,
+                "client_id_issued_at": chrono::Utc::now().timestamp(),
+                "client_name": client.name,
+                "redirect_uris": client.redirect_uris,
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "scope": all_scopes(),
+            }),
+        ),
+        Ok(None) => uncached(
+            StatusCode::BAD_REQUEST,
+            error_body(
+                "invalid_redirect_uri",
+                "At least one redirect_uris entry must be https, or http on a loopback address, \
+                 with no fragment and no user",
+            ),
+        ),
+        Err(e) => refused(&OAuthError::Internal(e)),
+    }
+}
+
+// =============================================================================
+// Authorization
+// =============================================================================
+
+/// What a client asked for, checked: everything a decision needs. It waits in
+/// the consent form's saved state on the server, so what the person answers is
+/// what was checked, whatever the browser sends back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuthorizationRequest {
+    client_id: String,
+    /// Where the answer goes.
+    redirect_uri: String,
+    /// Whether the client named that address or left it to its registration.
+    redirect_named: bool,
+    /// The widest scope asked for.
+    requested: Scope,
+    state: Option<String>,
+    code_challenge: String,
+}
+
+impl AuthorizationRequest {
+    /// The scopes the person may choose from.
+    fn offered(&self, client: &Client) -> Vec<Scope> {
+        SCOPES
+            .into_iter()
+            .filter(|scope| *scope <= self.requested && client.may_hold(*scope))
+            .collect()
+    }
+}
+
+/// The redirect that answers a client: `parameters`, its `state` and this site's
+/// issuer (RFC 9207) added to `redirect_uri`.
+///
+/// `303`, so that a browser that posted the consent form gets the client's page
+/// and never posts the form's fields to it.
+fn answer(
+    state: &AppState,
+    redirect_uri: &str,
+    client_state: Option<&str>,
+    parameters: &[(&str, &str)],
+) -> Response {
+    let base_url = state.base_url();
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.extend_pairs(parameters);
+    if let Some(client_state) = client_state {
+        query.append_pair("state", client_state);
+    }
+    query.append_pair("iss", &base_url);
+    // Appended to the address as registered, not to a parsed and rewritten one.
+    let separator = match redirect_uri.split_once('?') {
+        None => "?",
+        Some((_, "")) => "",
+        Some(_) => "&",
+    };
+    let location = format!("{redirect_uri}{separator}{}", query.finish());
+    match HeaderValue::from_str(&location) {
+        Ok(location) => (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, location),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                (
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                ),
+            ],
+        )
+            .into_response(),
+        Err(_) => helpers::render_error("The app's address is not valid."),
+    }
+}
+
+/// Why a request cannot be put to the person, in RFC 6749's word and in one a
+/// person can read.
+struct Problem {
+    code: &'static str,
+    message: &'static str,
+}
+
+/// Check what a client asked for beyond who it is and where the answer goes.
+fn checked(
+    base_url: &str,
+    client: &Client,
+    redirect_uri: &str,
+    parameters: &HashMap<String, String>,
+) -> Result<AuthorizationRequest, Problem> {
+    let get = |name: &str| {
+        parameters
+            .get(name)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    };
+    let problem = |code, message| Err(Problem { code, message });
+    if get("response_type") != Some("code") {
+        return problem(
+            "unsupported_response_type",
+            "The app asked for something other than a code.",
+        );
+    }
+    if !client.supports_grant("authorization_code") {
+        return problem("unauthorized_client", "The app may not ask for a code.");
+    }
+    // An absent method means `plain` (RFC 7636), so it must be there.
+    let Some(code_challenge) = get("code_challenge")
+        .filter(|c| get("code_challenge_method") == Some("S256") && oauth::is_challenge(c))
+    else {
+        return problem(
+            "invalid_request",
+            "The app did not protect its request with PKCE and S256, which this site requires.",
+        );
+    };
+    if oauth::check_resource(base_url, get("resource")).is_err() {
+        return problem(
+            "invalid_target",
+            "The app asked for access to a resource that is not this site's.",
+        );
+    }
+    let state = get("state");
+    if state.is_some_and(|s| s.len() > MAX_STATE_LENGTH) {
+        return problem("invalid_request", "The app's request is too long.");
+    }
+    let request = AuthorizationRequest {
+        client_id: client.client_id.clone(),
+        redirect_uri: redirect_uri.to_string(),
+        redirect_named: get("redirect_uri").is_some(),
+        // A client that names no scope the site has gets the narrowest.
+        requested: get("scope")
+            .and_then(oauth::widest_scope)
+            .unwrap_or(Scope::ContentRead),
+        state: state.map(str::to_string),
+        code_challenge: code_challenge.to_string(),
+    };
+    if request.offered(client).is_empty() {
+        return problem("invalid_scope", "The app may not hold what it asked for.");
+    }
+    Ok(request)
+}
+
+/// GET /oauth/authorize
 async fn authorize(
     State(state): State<AppState>,
-    session: tower_sessions::Session,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> impl IntoResponse {
-    let Some(oauth) = state.oauth() else {
-        return crate::error::AppError::with_status(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "OAuth not enabled",
-        )
-        .into_response();
+    session: Session,
+    Query(parameters): Query<HashMap<String, String>>,
+) -> Response {
+    if state.oauth().is_none() {
+        return not_running();
+    }
+    // The person first: an unknown caller learns nothing about clients, and
+    // cannot make the site fetch a metadata document.
+    let user = match helpers::require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
     };
-
-    // Validate response_type (RFC 6749 §4.1.1 — REQUIRED, MUST be "code")
-    let response_type = params
-        .get("response_type")
-        .map(|s| s.as_str())
-        .unwrap_or("");
-    if response_type != "code" {
-        return crate::error::AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "response_type must be 'code'",
-        )
-        .into_response();
-    }
-
-    let user_id = match super::helpers::require_login(&state, &session).await {
-        Ok(user) => user.id,
-        Err(redirect) => return redirect,
-    };
-
-    let client_id = params.get("client_id").map(|s| s.as_str()).unwrap_or("");
-    let redirect_uri = params.get("redirect_uri").map(|s| s.as_str()).unwrap_or("");
-    let scope = params.get("scope").map(|s| s.as_str()).unwrap_or("");
-    let state_param = params.get("state").map(|s| s.as_str()).unwrap_or("");
-
-    // Validate scope characters (RFC 6749 §3.3)
-    if !validate_scope(scope) {
-        return crate::error::AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "Invalid scope characters",
-        )
-        .into_response();
-    }
-
-    // PKCE parameters (RFC 7636)
-    let code_challenge = params.get("code_challenge").map(|s| s.as_str());
-    let code_challenge_method = params.get("code_challenge_method").map(|s| s.as_str());
-
-    // Validate code_challenge_method if provided (only S256 accepted per RFC 7636 §4.2)
-    if let Some(method) = code_challenge_method
-        && method != "S256"
-    {
-        return crate::error::AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "code_challenge_method must be 'S256'",
-        )
-        .into_response();
-    }
-
-    // If code_challenge_method is provided, code_challenge must be too
-    if code_challenge_method.is_some() && code_challenge.is_none() {
-        return crate::error::AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "code_challenge required when code_challenge_method is provided",
-        )
-        .into_response();
-    }
-
-    // Validate client
-    let client = match oauth.find_client(client_id).await {
-        Ok(Some(c)) => c,
+    let client_id = parameters.get("client_id").map_or("", String::as_str);
+    let client = match oauth_client::find_or_fetch(&state, client_id).await {
+        Ok(Some(client)) => client,
         Ok(None) => {
-            return crate::error::AppError::with_status(StatusCode::BAD_REQUEST, "Unknown client")
-                .into_response();
+            return helpers::render_error(
+                "This site does not know the app that sent you here, or no longer lets it in.",
+            );
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to find OAuth client");
-            return crate::error::AppError::with_status(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal error",
-            )
-            .into_response();
+        Err(e) => return failed(&e),
+    };
+    let asked = parameters
+        .get("redirect_uri")
+        .map(String::as_str)
+        .filter(|uri| !uri.is_empty());
+    // Until the address is known to be the client's, nothing is sent to it.
+    let Some(redirect_uri) = client.redirect_for(asked) else {
+        return helpers::render_error(
+            "The app asked for the answer to be sent to an address it did not register.",
+        );
+    };
+    let consent = match oauth::consent_of(state.db(), user.id, &client.client_id).await {
+        Ok(consent) => consent.filter(|c| c.redirect_uri == redirect_uri),
+        Err(e) => return failed(&e),
+    };
+    let request = match checked(&state.base_url(), &client, &redirect_uri, &parameters) {
+        Ok(request) => request,
+        // Anyone can register a client with any https address, so sending every
+        // mistake there would turn the site into an open redirector. Only an
+        // address an administrator or this person has already accepted gets one.
+        Err(problem) if client.kind == ClientKind::Configured || consent.is_some() => {
+            return answer(
+                &state,
+                &redirect_uri,
+                parameters.get("state").map(String::as_str),
+                &[
+                    ("error", problem.code),
+                    ("error_description", problem.message),
+                ],
+            );
         }
+        Err(problem) => return helpers::render_error(problem.message),
     };
 
-    // Validate redirect_uri
-    let redirect_uris: Vec<String> =
-        serde_json::from_value(client.redirect_uris.clone()).unwrap_or_default();
-
-    // RFC 6749 §3.1.2.3: If multiple redirect URIs are registered, the client
-    // MUST include the redirect_uri parameter in the authorization request.
-    if redirect_uri.is_empty() && redirect_uris.len() > 1 {
-        return crate::error::AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "redirect_uri required when client has multiple registered URIs",
-        )
-        .into_response();
-    }
-
-    if !redirect_uris.contains(&redirect_uri.to_string()) {
-        return crate::error::AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "Invalid redirect_uri",
-        )
-        .into_response();
-    }
-
-    // Public clients MUST use PKCE
-    if !client.is_confidential() && code_challenge.is_none() {
-        return crate::error::AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "PKCE required for public clients",
-        )
-        .into_response();
-    }
-
-    // Filter the requested scope to only scopes this client is authorized for.
-    // This ensures the auth code (and eventually the token) never contains
-    // scopes beyond the client's allowlist.
-    let granted_scope = client.filter_scope(scope);
-
-    // Generate opaque authorization code (stored in Redis, 60s TTL, single-use)
-    let code = match oauth
-        .create_authorization_code(
-            user_id,
-            client_id,
-            &granted_scope,
-            redirect_uri,
-            code_challenge,
-            code_challenge_method,
-            state.redis(),
-        )
-        .await
+    // The person has answered this question before. A loopback address is not
+    // remembered: any program on the machine can listen there and send the
+    // client's own public id (RFC 8252 section 8.6).
+    let ask_again = parameters
+        .get("prompt")
+        .is_some_and(|p| p.split_whitespace().any(|word| word == "consent"));
+    if let Some(consent) = consent
+        && !ask_again
+        && !oauth_client::redirect_is_loopback(&redirect_uri)
+        && let Some(given) = Scope::parse(&consent.scope)
+        && Scope::parse(&consent.requested).is_some_and(|before| request.requested <= before)
     {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to create auth code");
-            return crate::error::AppError::with_status(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to generate code",
-            )
-            .into_response();
+        let scope = given.min(request.requested);
+        if client.may_hold(scope) {
+            return send_code(&state, &user, &request, consent.id, scope).await;
         }
-    };
-
-    // Build redirect URL with proper query parameter handling
-    let separator = if redirect_uri.contains('?') { "&" } else { "?" };
-    let mut redirect = format!(
-        "{}{}code={}",
-        redirect_uri,
-        separator,
-        urlencoding::encode(&code)
-    );
-
-    // Pass through state parameter (RFC 6749 §4.1.2 — REQUIRED if provided by client)
-    if !state_param.is_empty() {
-        redirect = format!("{}&state={}", redirect, urlencoding::encode(state_param));
     }
-
-    // Sanitize redirect to prevent CRLF injection into Location header.
-    let safe_redirect: String = redirect
-        .chars()
-        .filter(|c| *c != '\r' && *c != '\n')
-        .collect();
-
-    (StatusCode::FOUND, [("Location", safe_redirect)]).into_response()
+    show_consent(&state, &session, &user, &client, &request, &[]).await
 }
 
-/// POST /oauth/token — token endpoint.
+fn failed(error: &anyhow::Error) -> Response {
+    tracing::error!(error = %error, "an authorization request failed");
+    helpers::render_server_error("The app's request could not be handled.")
+}
+
+/// Answer the client with a code for `scope` under `consent`.
+async fn send_code(
+    state: &AppState,
+    user: &User,
+    request: &AuthorizationRequest,
+    consent: uuid::Uuid,
+    scope: Scope,
+) -> Response {
+    let code = oauth::issue_code(
+        state,
+        consent,
+        user.id,
+        &request.client_id,
+        scope,
+        request
+            .redirect_named
+            .then_some(request.redirect_uri.as_str()),
+        &request.code_challenge,
+    )
+    .await;
+    match code {
+        Ok(code) => answer(
+            state,
+            &request.redirect_uri,
+            request.state.as_deref(),
+            &[("code", &code)],
+        ),
+        Err(e) => failed(&e),
+    }
+}
+
+/// What a person reads for a scope.
+fn scope_label(scope: Scope) -> &'static str {
+    match scope {
+        Scope::ContentRead => "Read: see and search the content you can see (content:read)",
+        Scope::ContentWrite => {
+            "Read and write: also propose new content, edits and deletions (content:write)"
+        }
+        Scope::Full => "Everything your account can do, administration included (full)",
+    }
+}
+
+/// The form: which of the scopes asked for to give, and yes or no.
+fn consent_form(offered: &[Scope]) -> Form {
+    let options = offered
+        .iter()
+        .map(|scope| (scope.as_str().to_string(), scope_label(*scope).to_string()))
+        .collect();
+    // Whatever was asked for, the narrowest is what a person gives by only
+    // pressing the button.
+    let narrowest = offered.first().map_or("", |scope| scope.as_str());
+    let mut form = Form::new(CONSENT_FORM_ID)
+        .action("/oauth/authorize")
+        .element(
+            "scope",
+            FormElement::radio(options)
+                .title("What may it do?")
+                .default_value(narrowest)
+                .required()
+                .weight(0),
+        );
+    if offered.contains(&Scope::Full) {
+        form = form.element(
+            "confirm_full",
+            FormElement::checkbox()
+                .title("Yes, let it do everything my account can do")
+                .description("Needed only when you choose everything.")
+                .weight(1),
+        );
+    }
+    form.element("allow", FormElement::submit("Allow").weight(10))
+        .element(
+            "deny",
+            FormElement::submit("Do not allow")
+                .attribute("class", "button--secondary")
+                .weight(11),
+        )
+}
+
+/// The consent screen.
+async fn show_consent(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    client: &Client,
+    request: &AuthorizationRequest,
+    errors: &[ValidationError],
+) -> Response {
+    let viewer = helpers::user_context_for(state, user).await;
+    let saved = match serde_json::to_value(request) {
+        Ok(value) => HashMap::from([(REQUEST_KEY.to_string(), value)]),
+        Err(e) => return failed(&e.into()),
+    };
+    let form = consent_form(&request.offered(client));
+    let form = match admin_form::build_with(state, session, &viewer, form, saved).await {
+        Ok(form) => form,
+        Err(response) => return response,
+    };
+    let form = match state.theme().render_form_with_errors(&form, errors) {
+        Ok(html) => html,
+        Err(e) => return failed(&e),
+    };
+    let mut context = tera::Context::new();
+    context.insert("form", &form);
+    context.insert("client_name", &client.name);
+    context.insert("client_kind", &client.kind);
+    context.insert("client_id", &client.client_id);
+    context.insert(
+        "redirect_host",
+        &oauth_client::redirect_host(&request.redirect_uri),
+    );
+    context.insert(
+        "loopback",
+        &oauth_client::redirect_is_loopback(&request.redirect_uri),
+    );
+    context.insert("requested", &request.requested.as_str());
+    context.insert("account_name", &user.name);
+    helpers::inject_site_context_for(state, session, &viewer, &mut context, "/oauth/authorize")
+        .await;
+    match state
+        .theme()
+        .tera()
+        .render("user/oauth-consent.html", &context)
+    {
+        Ok(html) => ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
+        Err(e) => failed(&e.into()),
+    }
+}
+
+/// POST /oauth/authorize: the person's answer.
 ///
-/// Accepts `application/x-www-form-urlencoded` per RFC 6749 §4.1.3.
+/// The one state changing handler here that is not a tool, on purpose: a tool is
+/// what a token can call, and letting a program in is what no token may do
+/// (`tools::surface_allowlist`).
+async fn decide(
+    State(state): State<AppState>,
+    session: Session,
+    Posted(pairs): Posted<Vec<(String, String)>>,
+) -> Response {
+    if state.oauth().is_none() {
+        return not_running();
+    }
+    let user = match helpers::require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let posted = PostedForm(pairs);
+    let viewer = helpers::user_context_for(&state, &user).await;
+    // The CSRF token, and that this person was shown this very form.
+    let form_state =
+        match admin_form::check_as(&state, &session, &viewer, &posted, CONSENT_FORM_ID, vec![])
+            .await
+        {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return admin_form::refused(&errors),
+            Err(Err(response)) => return response,
+        };
+    let Some(request) = form_state
+        .extra
+        .get(REQUEST_KEY)
+        .and_then(|value| AuthorizationRequest::deserialize(value).ok())
+    else {
+        return helpers::render_error("The form has expired. Reload the page and try again.");
+    };
+    // The client may have been revoked, or changed its addresses, while the
+    // screen was open.
+    let client = match oauth_client::find(state.db(), &request.client_id).await {
+        Ok(client) => client.filter(|c| c.redirect_for(Some(&request.redirect_uri)).is_some()),
+        Err(e) => return failed(&e),
+    };
+    let Some(client) = client else {
+        return helpers::render_error(
+            "This site does not know the app that sent you here, or no longer lets it in.",
+        );
+    };
+    if posted.contains("deny") {
+        return answer(
+            &state,
+            &request.redirect_uri,
+            request.state.as_deref(),
+            &[("error", "access_denied")],
+        );
+    }
+    let offered = request.offered(&client);
+    let chosen = posted
+        .get("scope")
+        .and_then(Scope::parse)
+        .filter(|scope| offered.contains(scope));
+    let problem = match chosen {
+        _ if !posted.contains("allow") => Some(("scope", "Choose Allow or Do not allow.")),
+        None => Some(("scope", "Choose one of the options.")),
+        Some(Scope::Full) if !posted.contains("confirm_full") => Some((
+            "confirm_full",
+            "Tick the box to let the app do everything your account can do, or choose less.",
+        )),
+        Some(_) => None,
+    };
+    let (Some(scope), None) = (chosen, problem) else {
+        let errors: Vec<ValidationError> = problem
+            .map(|(field, message)| ValidationError::field(field, message))
+            .into_iter()
+            .collect();
+        return show_consent(&state, &session, &user, &client, &request, &errors).await;
+    };
+    let consent = match oauth::give_consent(
+        &state,
+        user.id,
+        &client.client_id,
+        scope,
+        request.requested,
+        &request.redirect_uri,
+    )
+    .await
+    {
+        Ok(consent) => consent,
+        Err(e) => return failed(&e),
+    };
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    send_code(&state, &user, &request, consent, scope).await
+}
+
+// =============================================================================
+// Tokens
+// =============================================================================
+
+/// What a client sends to `/oauth/token` and `/oauth/revoke`.
+#[derive(Deserialize)]
+struct TokenRequest {
+    #[serde(default)]
+    grant_type: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+    #[serde(default)]
+    code: String,
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    code_verifier: String,
+    #[serde(default)]
+    refresh_token: String,
+    resource: Option<String>,
+}
+
+/// POST /oauth/token
 async fn token(
     State(state): State<AppState>,
-    axum::Form(payload): axum::Form<TokenRequest>,
-) -> impl IntoResponse {
+    body: Result<Posted<TokenRequest>, FormRejection>,
+) -> Response {
     let Some(oauth) = state.oauth() else {
-        return crate::error::AppError::with_status(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "OAuth not enabled",
-        )
-        .into_response();
+        return not_running();
     };
-
-    // Validate scope characters (RFC 6749 §3.3)
-    if !validate_scope(&payload.scope) {
-        return crate::error::AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "Invalid scope characters",
-        )
-        .into_response();
-    }
-
-    let headers = token_response_headers();
-
-    match payload.grant_type.as_str() {
-        "client_credentials" => {
-            // Validate client credentials
-            let client = match oauth
-                .validate_client_credentials(&payload.client_id, &payload.client_secret)
-                .await
-            {
-                Ok(Some(c)) => c,
-                Ok(None) => {
-                    return crate::error::AppError::with_status(
-                        StatusCode::UNAUTHORIZED,
-                        "Invalid client credentials",
-                    )
-                    .into_response();
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "client validation failed");
-                    return crate::error::AppError::with_status(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Internal error",
-                    )
-                    .into_response();
-                }
-            };
-
-            // Validate grant_type is allowed
-            if !client.supports_grant_type("client_credentials") {
-                return crate::error::AppError::with_status(
-                    StatusCode::BAD_REQUEST,
-                    "Grant type not allowed for this client",
-                )
-                .into_response();
-            }
-
-            // Filter scope to only scopes the client is authorized for
-            let granted_scope = client.filter_scope(&payload.scope);
-
-            // Create token for the client (no user context, no refresh token per RFC 6749 §4.4.3).
-            // Uses a dedicated sentinel UUID to avoid colliding with ANONYMOUS_USER_ID.
-            let response = match oauth.create_access_token(
-                CLIENT_CREDENTIALS_USER_ID,
-                &client.client_id,
-                &granted_scope,
-                false,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(error = %e, "token creation failed");
-                    return crate::error::AppError::with_status(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Token creation failed",
-                    )
-                    .into_response();
-                }
-            };
-
-            (headers, axum::Json(response)).into_response()
-        }
+    let Ok(Posted(ask)) = body else {
+        return refused(&OAuthError::InvalidRequest(
+            "the body must be a form (application/x-www-form-urlencoded)",
+        ));
+    };
+    let answered = match ask.grant_type.as_str() {
         "authorization_code" => {
-            // Validate code_verifier length (RFC 7636 §4.1: 43-128 ASCII chars)
-            if payload.code_verifier.len() > MAX_CODE_VERIFIER_LENGTH {
-                return crate::error::AppError::with_status(
-                    StatusCode::BAD_REQUEST,
-                    "code_verifier too long",
-                )
-                .into_response();
-            }
-
-            // Exchange the opaque authorization code
-            // (handles client auth, PKCE verification, grant_type check internally)
-            let response = match oauth
-                .exchange_authorization_code(
-                    &payload.code,
-                    &payload.client_id,
-                    &payload.client_secret,
-                    &payload.redirect_uri,
-                    &payload.code_verifier,
-                    state.redis(),
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::debug!(error = %e, "authorization code exchange failed");
-                    return crate::error::AppError::with_status(
-                        StatusCode::BAD_REQUEST,
-                        "Invalid authorization code",
-                    )
-                    .into_response();
-                }
-            };
-
-            (headers, axum::Json(response)).into_response()
+            oauth::exchange_code(
+                &state,
+                oauth,
+                CodeExchange {
+                    code: &ask.code,
+                    client_id: &ask.client_id,
+                    client_secret: &ask.client_secret,
+                    redirect_uri: ask.redirect_uri.as_deref(),
+                    code_verifier: &ask.code_verifier,
+                    resource: ask.resource.as_deref(),
+                },
+            )
+            .await
         }
         "refresh_token" => {
-            // Verify the refresh token (must be token_type=refresh)
-            let Ok(claims) = oauth.verify_refresh_token(&payload.refresh_token) else {
-                return crate::error::AppError::with_status(
-                    StatusCode::BAD_REQUEST,
-                    "Invalid refresh token",
-                )
-                .into_response();
-            };
-
-            // Authenticate client (must match the client that got the token)
-            let Ok(client) = oauth
-                .authenticate_client(&payload.client_id, &payload.client_secret)
-                .await
-            else {
-                return crate::error::AppError::with_status(
-                    StatusCode::UNAUTHORIZED,
-                    "Client authentication failed",
-                )
-                .into_response();
-            };
-
-            // Verify token was issued to this client
-            if claims.client_id != client.client_id {
-                return crate::error::AppError::with_status(
-                    StatusCode::BAD_REQUEST,
-                    "Token was not issued to this client",
-                )
-                .into_response();
-            }
-
-            // Validate grant_type is allowed
-            if !client.supports_grant_type("refresh_token") {
-                return crate::error::AppError::with_status(
-                    StatusCode::BAD_REQUEST,
-                    "Grant type not allowed for this client",
-                )
-                .into_response();
-            }
-
-            // Check revocation
-            match oauth.is_revoked(&claims.jti, state.redis()).await {
-                Ok(true) => {
-                    return crate::error::AppError::with_status(
-                        StatusCode::BAD_REQUEST,
-                        "Refresh token has been revoked",
-                    )
-                    .into_response();
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to check refresh token revocation");
-                    return crate::error::AppError::with_status(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Unable to verify token status",
-                    )
-                    .into_response();
-                }
-            }
-
-            let Ok(user_id) = claims.sub.parse::<Uuid>() else {
-                return crate::error::AppError::with_status(
-                    StatusCode::BAD_REQUEST,
-                    "Invalid token subject",
-                )
-                .into_response();
-            };
-
-            // Re-filter scope against current client restrictions.
-            // A client's allowed scopes may have been reduced since the
-            // original token was issued; the refreshed token should reflect that.
-            let granted_scope = client.filter_scope(&claims.scope);
-
-            let response =
-                match oauth.create_access_token(user_id, &claims.client_id, &granted_scope, true) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "token creation failed");
-                        return crate::error::AppError::with_status(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Token creation failed",
-                        )
-                        .into_response();
-                    }
-                };
-
-            // Revoke the old refresh token BEFORE returning the new one.
-            // This is single-use enforcement per OAuth 2.1 best practice.
-            // If revocation fails (e.g., Redis unavailable), we must deny the
-            // request to prevent both old and new tokens from being valid.
-            let now = chrono::Utc::now().timestamp();
-            let remaining = (claims.exp - now).max(0) as u64;
-            if let Err(e) = oauth
-                .revoke_token(&claims.jti, remaining, state.redis())
-                .await
-            {
-                tracing::warn!(error = %e, "failed to revoke old refresh token; denying request");
-                return crate::error::AppError::with_status(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Unable to complete token rotation",
-                )
-                .into_response();
-            }
-
-            (headers, axum::Json(response)).into_response()
+            oauth::refresh(
+                &state,
+                oauth,
+                &ask.refresh_token,
+                &ask.client_id,
+                &ask.client_secret,
+                ask.resource.as_deref(),
+            )
+            .await
         }
-        _ => crate::error::AppError::with_status(StatusCode::BAD_REQUEST, "Unsupported grant_type")
-            .into_response(),
+        "" => Err(OAuthError::InvalidRequest("grant_type is required")),
+        _ => {
+            return uncached(
+                StatusCode::BAD_REQUEST,
+                error_body(
+                    "unsupported_grant_type",
+                    "The grant types are authorization_code and refresh_token",
+                ),
+            );
+        }
+    };
+    match answered {
+        Ok(tokens) => uncached(StatusCode::OK, tokens),
+        Err(e) => refused(&e),
     }
 }
 
-/// POST /oauth/revoke — revoke a token (RFC 7009).
-///
-/// Requires client authentication. The client must own the token being revoked.
+/// What a client sends to give a token up.
+#[derive(Deserialize)]
+struct RevokeRequest {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+}
+
+/// POST /oauth/revoke
 async fn revoke(
     State(state): State<AppState>,
-    axum::Form(payload): axum::Form<RevokeRequest>,
-) -> impl IntoResponse {
+    body: Result<Posted<RevokeRequest>, FormRejection>,
+) -> Response {
     let Some(oauth) = state.oauth() else {
-        return crate::error::AppError::with_status(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "OAuth not enabled",
-        )
-        .into_response();
+        return not_running();
     };
-
-    // Decode the token to get JTI and verify ownership
-    let Ok(claims) = oauth.verify_token(&payload.token) else {
-        // Per RFC 7009 §2.2, return 200 even for invalid tokens
-        return StatusCode::OK.into_response();
+    let Ok(Posted(ask)) = body else {
+        return refused(&OAuthError::InvalidRequest(
+            "the body must be a form (application/x-www-form-urlencoded)",
+        ));
     };
-
-    // Verify client identity (RFC 7009 §2.1)
-    if payload.client_id.is_empty() || claims.client_id != payload.client_id {
-        // Per RFC 7009 §2.2, return 200 to avoid leaking token existence
-        return StatusCode::OK.into_response();
+    match give_up(&state, oauth, &ask).await {
+        Ok(()) => uncached(StatusCode::OK, json!({})),
+        Err(e) => refused(&e),
     }
+}
 
-    // Authenticate confidential clients.
-    // Fail-closed: if we can't look up the client (DB error), deny the request
-    // rather than silently skipping authentication.
-    match oauth.find_client(&payload.client_id).await {
-        Ok(Some(client)) if client.is_confidential() => {
-            let valid = oauth
-                .validate_client_credentials(&payload.client_id, &payload.client_secret)
-                .await
-                .ok()
-                .flatten();
-            if valid.is_none() {
-                return crate::error::AppError::with_status(
-                    StatusCode::UNAUTHORIZED,
-                    "Client authentication failed",
-                )
-                .into_response();
-            }
-        }
-        Ok(Some(_)) => {} // Public client — no secret validation needed
-        Ok(None) => {
-            // Per RFC 7009 §2.2, return 200 for unknown clients to avoid leaking info
-            return StatusCode::OK.into_response();
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to look up client for revocation");
-            return crate::error::AppError::with_status(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal error",
-            )
-            .into_response();
-        }
-    }
-
-    // Calculate remaining TTL
-    let now = chrono::Utc::now().timestamp();
-    let remaining = (claims.exp - now).max(0) as u64;
-
-    if let Err(e) = oauth
-        .revoke_token(&claims.jti, remaining, state.redis())
-        .await
-    {
-        tracing::warn!(error = %e, "failed to revoke token");
-        return crate::error::AppError::with_status(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Revocation failed",
-        )
-        .into_response();
-    }
-
-    StatusCode::OK.into_response()
+async fn give_up(
+    state: &AppState,
+    oauth: &OAuthService,
+    ask: &RevokeRequest,
+) -> Result<(), OAuthError> {
+    oauth::revoke(
+        state,
+        oauth,
+        &ask.token,
+        &ask.client_id,
+        &ask.client_secret,
+    )
+    .await
 }
 
 #[cfg(test)]
-// Tests are allowed to use unwrap/expect freely.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn scope_validation_accepts_valid() {
-        assert!(validate_scope(""));
-        assert!(validate_scope("read"));
-        assert!(validate_scope("read write"));
-        assert!(validate_scope("openid profile email"));
+    fn programs_call_every_endpoint_but_the_person_s() {
+        for path in [
+            "/oauth/token",
+            "/oauth/revoke",
+            "/oauth/register",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
+        ] {
+            assert!(is_client_endpoint(path), "{path}");
+        }
+        for path in ["/oauth/authorize", "/oauth", "/oauth/token/x", "/mcp", "/"] {
+            assert!(!is_client_endpoint(path), "{path}");
+        }
     }
 
     #[test]
-    fn scope_validation_rejects_invalid() {
-        assert!(!validate_scope("scope\"injection"));
-        assert!(!validate_scope("scope\\injection"));
-        // Exceeds max length
-        let long = "a".repeat(MAX_SCOPE_LENGTH + 1);
-        assert!(!validate_scope(&long));
-    }
-
-    #[test]
-    fn scope_at_max_length_accepted() {
-        let exactly_max = "a".repeat(MAX_SCOPE_LENGTH);
-        assert!(validate_scope(&exactly_max));
-    }
-
-    #[test]
-    fn scope_rejects_control_characters() {
-        assert!(!validate_scope("read\x00write"));
-        assert!(!validate_scope("read\nwrite"));
-        assert!(!validate_scope("read\twrite"));
-    }
-
-    #[test]
-    fn scope_allows_rfc_printable_ascii() {
-        // All printable ASCII except " and \ should be valid
-        assert!(validate_scope("read+write"));
-        assert!(validate_scope("scope:admin"));
-        assert!(validate_scope("a-b_c.d"));
-    }
-
-    #[test]
-    fn token_response_headers_include_no_store() {
-        let headers = token_response_headers();
-        assert_eq!(headers[0].1, "no-store");
-        assert_eq!(headers[1].1, "no-cache");
-    }
-
-    #[test]
-    fn max_scope_length_bounded() {
-        // Ensure the scope limit is reasonable (prevent memory abuse)
-        let at_limit = "a".repeat(MAX_SCOPE_LENGTH);
-        assert!(validate_scope(&at_limit));
-        let over_limit = "a".repeat(MAX_SCOPE_LENGTH + 1);
-        assert!(!validate_scope(&over_limit));
+    fn full_is_offered_last_and_asks_twice() {
+        let form = consent_form(&SCOPES);
+        assert_eq!(
+            form.elements["scope"].default_value,
+            Some(json!("content:read"))
+        );
+        assert!(form.elements.contains_key("confirm_full"));
+        let narrow = consent_form(&[Scope::ContentRead, Scope::ContentWrite]);
+        assert!(!narrow.elements.contains_key("confirm_full"));
     }
 }

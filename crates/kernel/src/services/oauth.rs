@@ -1,135 +1,204 @@
-//! OAuth2 provider service.
+//! The authorization server: consents, codes and tokens (B419g).
 //!
-//! JWT token signing/verification, client validation, authorization code
-//! generation with PKCE (RFC 7636), and token endpoint grant handling.
+//! A client ([`super::oauth_client`]) asks for a person's consent at
+//! `/oauth/authorize`, gets a code, and exchanges it for an access token and a
+//! refresh token (OAuth 2.1: authorization code with PKCE, `S256` only).
+//!
+//! # What a token is
+//!
+//! A JWT signed with `JWT_SECRET`, minted by one site (`iss`) for one resource
+//! (`aud`, the site's `/mcp`). Its signature is necessary and never sufficient:
+//! every token names its **family** (`fid`), the row of the sign in it descends
+//! from, and [`resolve`] reads that row, its consent, its client and the account
+//! on every request. So ending any of the four ends the token at once, and what
+//! the token may do is what the person's consent says now, not what the token
+//! said when it was signed.
+//!
+//! # Refresh tokens
+//!
+//! One refresh token of a family is good at a time: the one whose id the family
+//! row holds. Using it replaces it. Presenting any other one means a copy is in
+//! someone else's hands, and since nobody can tell whose copy is the client's,
+//! the whole family is deleted.
+//!
+//! # Rights
+//!
+//! [`resolve`] answers with the same [`TokenHolder`] an API token does, holding a
+//! grant of the consented scope and never `apply`, so
+//! [`crate::auth_scope::effective_rights`] decides for both.
 
-use crate::redis_conn::BoundedRedis;
 use anyhow::{Context, Result};
+use chrono::DateTime;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::debug;
 use uuid::Uuid;
 
-/// JWT issuer claim value.
-const ISSUER: &str = "trovato";
+use super::api_token::TokenHolder;
+use super::oauth_client::{self, Client};
+use crate::audit::{SecurityEvent, SecurityEventKind};
+use crate::auth_scope::{Scope, TokenGrant};
+use crate::redis_conn::BoundedRedis;
+use crate::state::AppState;
+use crate::tenant_scope::write_tenant;
+use crate::tools::Credential;
 
-/// Sentinel UUID for client_credentials grant tokens.
-///
-/// Client credentials tokens have no real user context. We use a dedicated
-/// sentinel UUID (not `Uuid::nil()`) to avoid colliding with `ANONYMOUS_USER_ID`
-/// which is `Uuid::nil()`. Downstream code can check `bearer_auth.is_client_credentials`
-/// to distinguish machine-to-machine tokens from user tokens.
-pub const CLIENT_CREDENTIALS_USER_ID: Uuid = Uuid::from_u128(1);
-
-/// JWT token claims.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TokenClaims {
-    /// Issuer.
-    pub iss: String,
-    /// Subject (user ID, or client_id for client_credentials).
-    pub sub: String,
-    /// Audience (client ID).
-    pub aud: String,
-    /// Issued at (Unix timestamp).
-    pub iat: i64,
-    /// Expiration (Unix timestamp).
-    pub exp: i64,
-    /// JWT ID (unique per token, for revocation).
-    pub jti: String,
-    /// Client ID that requested the token.
-    pub client_id: String,
-    /// Scopes granted.
-    pub scope: String,
-    /// Token type: "access" or "refresh".
-    #[serde(default = "default_token_type")]
-    pub token_type: String,
-}
-
-fn default_token_type() -> String {
-    "access".to_string()
-}
-
-/// OAuth2 client record.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
-pub struct OAuthClient {
-    pub id: Uuid,
-    pub client_id: String,
-    pub client_secret_hash: String,
-    pub name: String,
-    pub redirect_uris: serde_json::Value,
-    pub grant_types: serde_json::Value,
-    /// Allowed scopes. Empty array means all scopes are permitted.
-    #[serde(default)]
-    #[sqlx(default)]
-    pub scopes: serde_json::Value,
-    pub created: i64,
-}
-
-impl OAuthClient {
-    /// Check if this client is confidential (has a secret set).
-    pub fn is_confidential(&self) -> bool {
-        !self.client_secret_hash.is_empty()
-    }
-
-    /// Check if this client supports a given grant type.
-    pub fn supports_grant_type(&self, grant_type: &str) -> bool {
-        let grant_types: Vec<String> =
-            serde_json::from_value(self.grant_types.clone()).unwrap_or_default();
-        grant_types.iter().any(|g| g == grant_type)
-    }
-
-    /// Filter a requested scope string to only include scopes this client is allowed.
-    ///
-    /// If the client has no scope restrictions (empty `scopes` array), the
-    /// requested scope is returned as-is. Otherwise, only the intersection of
-    /// requested and allowed scopes is returned.
-    pub fn filter_scope(&self, requested: &str) -> String {
-        let allowed: Vec<String> = serde_json::from_value(self.scopes.clone()).unwrap_or_default();
-        if allowed.is_empty() {
-            return requested.to_string();
-        }
-        requested
-            .split_whitespace()
-            .filter(|s| allowed.iter().any(|a| a == s))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-}
-
-/// Token response for the /oauth/token endpoint.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct TokenResponse {
-    pub access_token: String,
-    pub token_type: String,
-    pub expires_in: i64,
-    pub refresh_token: Option<String>,
-}
-
-/// Default access token lifetime in seconds (1 hour).
+/// How long an access token lives, in seconds. Revoking does not wait for it.
 const ACCESS_TOKEN_LIFETIME: i64 = 3600;
 
-/// Default refresh token lifetime in seconds (30 days).
-const REFRESH_TOKEN_LIFETIME: i64 = 30 * 86400;
+/// How long a sign in lasts without being used, in seconds (30 days). Each
+/// refresh starts it again.
+const REFRESH_TOKEN_LIFETIME: i64 = 30 * 86_400;
 
-/// Authorization code lifetime in seconds (60 seconds per RFC 6749 §4.1.2).
-const AUTH_CODE_LIFETIME: u64 = 60;
+/// How long an authorization code lives, in seconds.
+const CODE_LIFETIME: u64 = 60;
 
-/// Data stored in Redis for an authorization code.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct AuthCodeData {
-    pub user_id: String,
-    pub client_id: String,
-    pub scope: String,
-    pub redirect_uri: String,
-    /// PKCE code challenge (RFC 7636). None if PKCE not used.
-    #[serde(default)]
-    pub code_challenge: Option<String>,
-    /// PKCE code challenge method ("S256" or "plain").
-    #[serde(default)]
-    pub code_challenge_method: Option<String>,
+/// How long a used code is remembered, in seconds, so that a second use of it
+/// ends what the first one gave.
+const USED_CODE_LIFETIME: u64 = 3600;
+
+/// What takes the place of a used code's family once the code is used again.
+const CODE_USED_TWICE: &str = "used twice";
+
+/// Every scope, narrowest first: what both metadata documents list.
+pub const SCOPES: [Scope; 3] = [Scope::ContentRead, Scope::ContentWrite, Scope::Full];
+
+/// The widest scope the space separated `requested` names, ignoring names the
+/// site does not have. `None` when it names none of them.
+pub fn widest_scope(requested: &str) -> Option<Scope> {
+    requested.split_whitespace().filter_map(Scope::parse).max()
 }
 
-/// OAuth2 service.
+/// The resource every token is for: the site's MCP endpoint.
+pub fn resource_of(base_url: &str) -> String {
+    format!("{base_url}{}", crate::routes::mcp::PATH)
+}
+
+/// What kind of token a JWT is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TokenKind {
+    Access,
+    Refresh,
+}
+
+/// The claims of a token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Claims {
+    /// The site that minted it: its base URL.
+    iss: String,
+    /// The account it acts as.
+    sub: Uuid,
+    /// The resource it is for.
+    aud: String,
+    iat: i64,
+    exp: i64,
+    /// The token's own id.
+    jti: Uuid,
+    /// The family it belongs to.
+    fid: Uuid,
+    client_id: String,
+    /// The scope as it was signed, for a client that looks. The site reads the
+    /// family.
+    scope: String,
+    token_type: TokenKind,
+}
+
+/// Why the token endpoint refused, in the words of RFC 6749 section 5.2.
+#[derive(Debug, thiserror::Error)]
+pub enum OAuthError {
+    /// A parameter is missing or malformed.
+    #[error("{0}")]
+    InvalidRequest(&'static str),
+    /// The client is unknown, revoked, or did not prove itself.
+    #[error("unknown client, or the client did not prove itself")]
+    InvalidClient,
+    /// The code or refresh token is no good.
+    #[error("the code or refresh token is invalid, expired, already used or revoked")]
+    InvalidGrant,
+    /// The resource asked for is not this site's.
+    #[error("the resource is not this site's MCP endpoint")]
+    InvalidTarget,
+    /// The client may not use this grant.
+    #[error("the client may not use this grant")]
+    UnauthorizedClient,
+    /// Something broke. The detail is logged, never sent.
+    #[error("internal error")]
+    Internal(#[from] anyhow::Error),
+}
+
+impl OAuthError {
+    /// The error code a client reads.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidGrant => "invalid_grant",
+            Self::InvalidTarget => "invalid_target",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::Internal(_) => "server_error",
+        }
+    }
+}
+
+/// What the token endpoint answers (RFC 6749 section 5.1).
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenResponse {
+    /// The access token.
+    pub access_token: String,
+    /// Always `Bearer`.
+    pub token_type: &'static str,
+    /// The access token's lifetime in seconds.
+    pub expires_in: i64,
+    /// The refresh token that replaces the one just used.
+    pub refresh_token: String,
+    /// What the person gave, which may be less than was asked.
+    pub scope: &'static str,
+}
+
+/// What a code stands for, kept in Redis until it is exchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CodeData {
+    tenant_id: Uuid,
+    consent_id: Uuid,
+    client_id: String,
+    user_id: Uuid,
+    scope: Scope,
+    /// The redirect address the client named, if it named one.
+    redirect_uri: Option<String>,
+    code_challenge: String,
+}
+
+/// A person's consent to one client on one site.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Consent {
+    /// The row.
+    pub id: Uuid,
+    /// The scope given.
+    pub scope: String,
+    /// The widest scope the client had asked for then.
+    pub requested: String,
+    /// Where the code went.
+    pub redirect_uri: String,
+}
+
+/// A consent as the person who gave it sees it.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ConsentSummary {
+    /// The row, which names it on the account page.
+    pub id: Uuid,
+    /// What the client is called.
+    pub name: String,
+    /// The host codes went to, as an address.
+    pub redirect_uri: String,
+    /// The scope given.
+    pub scope: String,
+    /// When it was given or last changed.
+    pub changed: i64,
+}
+
+/// The keys tokens are signed and checked with.
 #[derive(Clone)]
 pub struct OAuthService {
     pool: PgPool,
@@ -137,11 +206,15 @@ pub struct OAuthService {
     decoding_key: DecodingKey,
 }
 
+impl std::fmt::Debug for OAuthService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthService").finish_non_exhaustive()
+    }
+}
+
 impl OAuthService {
-    /// Create a new OAuth service with HMAC-SHA256 signing.
-    ///
-    /// The secret should be loaded from environment configuration
-    /// and must be at least 32 bytes.
+    /// A service signing with HMAC-SHA256 under `jwt_secret`, at least 32 bytes
+    /// from the environment.
     pub fn new(pool: PgPool, jwt_secret: &[u8]) -> Self {
         Self {
             pool,
@@ -150,403 +223,799 @@ impl OAuthService {
         }
     }
 
-    /// Create an access token (and optionally a refresh token) for a user.
+    /// The client `client_id` when `client_secret` is its secret. `None` for an
+    /// unknown client, a public one, or a wrong secret.
     ///
-    /// Set `include_refresh` to `false` for grants that should not receive
-    /// refresh tokens (e.g., `client_credentials` per RFC 6749 §4.4.3).
-    pub fn create_access_token(
-        &self,
-        user_id: Uuid,
-        client_id: &str,
-        scope: &str,
-        include_refresh: bool,
-    ) -> Result<TokenResponse> {
-        let now = chrono::Utc::now().timestamp();
-        let jti = Uuid::now_v7().to_string();
-
-        let claims = TokenClaims {
-            iss: ISSUER.to_string(),
-            sub: user_id.to_string(),
-            aud: client_id.to_string(),
-            iat: now,
-            exp: now + ACCESS_TOKEN_LIFETIME,
-            jti,
-            client_id: client_id.to_string(),
-            scope: scope.to_string(),
-            token_type: "access".to_string(),
-        };
-
-        let header = Header::new(Algorithm::HS256);
-        let access_token = jsonwebtoken::encode(&header, &claims, &self.encoding_key)
-            .context("failed to encode access token")?;
-
-        let refresh_token = if include_refresh {
-            let refresh_jti = Uuid::now_v7().to_string();
-            let refresh_claims = TokenClaims {
-                iss: ISSUER.to_string(),
-                sub: user_id.to_string(),
-                aud: client_id.to_string(),
-                iat: now,
-                exp: now + REFRESH_TOKEN_LIFETIME,
-                jti: refresh_jti,
-                client_id: client_id.to_string(),
-                scope: scope.to_string(),
-                token_type: "refresh".to_string(),
-            };
-
-            Some(
-                jsonwebtoken::encode(&header, &refresh_claims, &self.encoding_key)
-                    .context("failed to encode refresh token")?,
-            )
-        } else {
-            None
-        };
-
-        Ok(TokenResponse {
-            access_token,
-            token_type: "Bearer".to_string(),
-            expires_in: ACCESS_TOKEN_LIFETIME,
-            refresh_token,
-        })
-    }
-
-    /// Verify a JWT token and return claims.
+    /// # Errors
     ///
-    /// Validates the `iss` claim but not `aud` (the generic bearer auth
-    /// middleware doesn't know the expected audience).
-    pub fn verify_token(&self, token: &str) -> Result<TokenClaims> {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[ISSUER]);
-        validation.validate_aud = false;
-
-        let data = jsonwebtoken::decode::<TokenClaims>(token, &self.decoding_key, &validation)
-            .context("invalid token")?;
-
-        Ok(data.claims)
-    }
-
-    /// Verify a JWT and require it to be an access token.
-    pub fn verify_access_token(&self, token: &str) -> Result<TokenClaims> {
-        let claims = self.verify_token(token)?;
-        if claims.token_type != "access" {
-            anyhow::bail!("expected access token, got {}", claims.token_type);
-        }
-        Ok(claims)
-    }
-
-    /// Verify a JWT and require it to be a refresh token.
-    pub fn verify_refresh_token(&self, token: &str) -> Result<TokenClaims> {
-        let claims = self.verify_token(token)?;
-        if claims.token_type != "refresh" {
-            anyhow::bail!("expected refresh token, got {}", claims.token_type);
-        }
-        Ok(claims)
-    }
-
-    /// Find a client by client_id.
-    pub async fn find_client(&self, client_id: &str) -> Result<Option<OAuthClient>> {
-        let client = sqlx::query_as::<_, OAuthClient>(
-            r#"
-            SELECT id, client_id, client_secret_hash, name, redirect_uris, grant_types,
-                   COALESCE(scopes, '[]'::jsonb) AS scopes, created
-            FROM oauth_client
-            WHERE client_id = $1
-            "#,
-        )
-        .bind(client_id)
-        .fetch_optional(&self.pool)
-        .await;
-
-        match client {
-            Ok(c) => Ok(c),
-            Err(e) => {
-                debug!(error = %e, "oauth_client table may not exist yet");
-                Ok(None)
-            }
-        }
-    }
-
-    /// Validate client credentials (for confidential clients).
-    ///
-    /// Returns the client on success, None on authentication failure.
+    /// When a table cannot be read.
     pub async fn validate_client_credentials(
         &self,
         client_id: &str,
         client_secret: &str,
-    ) -> Result<Option<OAuthClient>> {
-        let client = self.find_client(client_id).await?;
-
-        let Some(client) = client else {
-            return Ok(None);
-        };
-
-        // Verify secret using argon2
-        let hash = argon2::PasswordHash::new(&client.client_secret_hash);
-        match hash {
-            Ok(hash) => {
-                use argon2::PasswordVerifier;
-                if argon2::Argon2::default()
-                    .verify_password(client_secret.as_bytes(), &hash)
-                    .is_ok()
-                {
-                    Ok(Some(client))
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(_) => Ok(None),
-        }
-    }
-
-    /// Authenticate a client for the token endpoint.
-    ///
-    /// For confidential clients (those with a secret hash set), the
-    /// `client_secret` must be provided and valid.
-    /// For public clients, authentication is skipped (PKCE provides security).
-    pub async fn authenticate_client(
-        &self,
-        client_id: &str,
-        client_secret: &str,
-    ) -> Result<OAuthClient> {
-        let client = self
-            .find_client(client_id)
+    ) -> Result<Option<Client>> {
+        Ok(oauth_client::find(&self.pool, client_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("unknown client"))?;
-
-        if client.is_confidential() {
-            // Confidential client: must provide valid secret
-            if client_secret.is_empty() {
-                anyhow::bail!("client_secret required for confidential client");
-            }
-            let valid = self
-                .validate_client_credentials(client_id, client_secret)
-                .await?;
-            if valid.is_none() {
-                anyhow::bail!("invalid client credentials");
-            }
-        }
-
-        Ok(client)
+            .filter(|client| client.is_confidential() && client.proves(client_secret)))
     }
 
-    /// Create an opaque authorization code stored in Redis.
-    ///
-    /// Per RFC 6749 §4.1.2, authorization codes are short-lived (60s)
-    /// and MUST be single-use. The code is an opaque random UUID; actual
-    /// grant data is stored server-side in Redis.
-    ///
-    /// PKCE parameters (RFC 7636) are stored alongside the code data
-    /// for verification at exchange time.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_authorization_code(
+    fn sign(&self, claims: &Claims) -> Result<String> {
+        jsonwebtoken::encode(&Header::new(Algorithm::HS256), claims, &self.encoding_key)
+            .context("failed to sign a token")
+    }
+
+    /// The claims of `token`, when this site minted it for its own MCP endpoint
+    /// and it has not expired.
+    fn verify(&self, token: &str, base_url: &str, kind: TokenKind) -> Option<Claims> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.leeway = 0;
+        validation.set_issuer(&[base_url]);
+        validation.set_audience(&[resource_of(base_url)]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        match jsonwebtoken::decode::<Claims>(token, &self.decoding_key, &validation) {
+            Ok(data) if data.claims.token_type == kind => Some(data.claims),
+            Ok(_) => None,
+            Err(e) => {
+                debug!(error = %e, "an OAuth token was not accepted");
+                None
+            }
+        }
+    }
+
+    /// The pair of tokens for the family `fid`, whose refresh token is
+    /// `refresh_id`.
+    fn token_pair(
         &self,
+        base_url: &str,
+        fid: Uuid,
+        refresh_id: Uuid,
         user_id: Uuid,
         client_id: &str,
-        scope: &str,
-        redirect_uri: &str,
-        code_challenge: Option<&str>,
-        code_challenge_method: Option<&str>,
-        redis_client: &redis::Client,
-    ) -> Result<String> {
-        // Use UUID v4 (122 bits of randomness) rather than v7 (which embeds a
-        // predictable timestamp) per RFC 6749 §10.10 guidance on code entropy.
-        let code = Uuid::new_v4().to_string();
-        let data = AuthCodeData {
-            user_id: user_id.to_string(),
-            client_id: client_id.to_string(),
-            scope: scope.to_string(),
-            redirect_uri: redirect_uri.to_string(),
-            code_challenge: code_challenge.map(|s| s.to_string()),
-            code_challenge_method: code_challenge_method.map(|s| s.to_string()),
-        };
-        let json = serde_json::to_string(&data).context("failed to serialize auth code data")?;
-
-        let mut conn = redis_client
-            .bounded_connection()
-            .await
-            .context("failed to get Redis connection")?;
-
-        redis::cmd("SET")
-            .arg(format!("oauth:code:{code}"))
-            .arg(&json)
-            .arg("EX")
-            .arg(AUTH_CODE_LIFETIME)
-            .query_async::<()>(&mut conn)
-            .await
-            .context("failed to store authorization code")?;
-
-        debug!(client_id = %client_id, "authorization code created");
-        Ok(code)
-    }
-
-    /// Exchange an authorization code for an access token.
-    ///
-    /// Per RFC 6749 §4.1.2, the code MUST be used at most once. We use
-    /// Redis GETDEL for atomic single-use: if the key is gone, the code
-    /// was already consumed or expired.
-    ///
-    /// Validates:
-    /// - `client_id` and `redirect_uri` match the original request (RFC 6749 §4.1.3)
-    /// - Confidential clients must authenticate with `client_secret`
-    /// - PKCE `code_verifier` if a challenge was provided (RFC 7636)
-    /// - Public clients MUST have used PKCE
-    pub async fn exchange_authorization_code(
-        &self,
-        code: &str,
-        client_id: &str,
-        client_secret: &str,
-        redirect_uri: &str,
-        code_verifier: &str,
-        redis_client: &redis::Client,
+        scope: Scope,
+        now: i64,
     ) -> Result<TokenResponse> {
-        let mut conn = redis_client
-            .bounded_connection()
-            .await
-            .context("failed to get Redis connection")?;
-
-        // Atomic consume — GETDEL returns the value and deletes the key
-        let json: Option<String> = redis::cmd("GETDEL")
-            .arg(format!("oauth:code:{code}"))
-            .query_async(&mut conn)
-            .await
-            .context("failed to consume authorization code")?;
-
-        let json = json.ok_or_else(|| {
-            anyhow::anyhow!("authorization code is invalid, expired, or already used")
-        })?;
-
-        let data: AuthCodeData =
-            serde_json::from_str(&json).context("failed to parse auth code data")?;
-
-        // Validate client_id matches (RFC 6749 §4.1.3)
-        if data.client_id != client_id {
-            anyhow::bail!("client_id mismatch");
-        }
-
-        // Validate redirect_uri matches if it was provided in the original request
-        if !data.redirect_uri.is_empty() && data.redirect_uri != redirect_uri {
-            anyhow::bail!("redirect_uri mismatch");
-        }
-
-        // Authenticate the client (confidential clients must provide valid secret)
-        let client = self.authenticate_client(client_id, client_secret).await?;
-
-        // PKCE verification (RFC 7636)
-        if let Some(ref challenge) = data.code_challenge {
-            let method = data.code_challenge_method.as_deref().unwrap_or("S256");
-            if code_verifier.is_empty() {
-                anyhow::bail!("code_verifier required when PKCE was used");
-            }
-            if !verify_pkce(challenge, method, code_verifier) {
-                anyhow::bail!("PKCE verification failed");
-            }
-        } else if !client.is_confidential() {
-            // Public clients MUST use PKCE (per OAuth 2.1 / best practice)
-            anyhow::bail!("PKCE required for public clients");
-        }
-
-        // Validate grant_type is allowed for this client
-        if !client.supports_grant_type("authorization_code") {
-            anyhow::bail!("client is not authorized for authorization_code grant");
-        }
-
-        // Filter scope against client's allowed scopes at exchange time.
-        // This prevents scope escalation even if the auth code stored an unfiltered scope.
-        let granted_scope = client.filter_scope(&data.scope);
-
-        let user_id: Uuid = data
-            .user_id
-            .parse()
-            .context("invalid user_id in authorization code")?;
-        self.create_access_token(user_id, &data.client_id, &granted_scope, true)
-    }
-
-    /// Validate that a JTI is a well-formed UUID.
-    ///
-    /// JTIs are generated as `Uuid::now_v7().to_string()`. Validating format
-    /// prevents arbitrary strings from being used as Redis keys.
-    fn validate_jti(jti: &str) -> Result<()> {
-        if jti.parse::<Uuid>().is_err() {
-            anyhow::bail!("malformed JTI: not a valid UUID");
-        }
-        Ok(())
-    }
-
-    /// Check if a token's JTI has been revoked (via Redis blocklist).
-    pub async fn is_revoked(&self, jti: &str, redis: &redis::Client) -> Result<bool> {
-        Self::validate_jti(jti)?;
-
-        let mut conn = redis
-            .bounded_connection()
-            .await
-            .context("failed to get Redis connection")?;
-
-        let exists: bool = redis::cmd("EXISTS")
-            .arg(format!("oauth:revoked:{jti}"))
-            .query_async(&mut conn)
-            .await
-            .context("failed to check revocation")?;
-
-        Ok(exists)
-    }
-
-    /// Revoke a token by adding its JTI to the Redis blocklist.
-    pub async fn revoke_token(
-        &self,
-        jti: &str,
-        ttl_secs: u64,
-        redis: &redis::Client,
-    ) -> Result<()> {
-        Self::validate_jti(jti)?;
-
-        let mut conn = redis
-            .bounded_connection()
-            .await
-            .context("failed to get Redis connection")?;
-
-        redis::cmd("SET")
-            .arg(format!("oauth:revoked:{jti}"))
-            .arg("1")
-            .arg("EX")
-            .arg(ttl_secs)
-            .query_async::<()>(&mut conn)
-            .await
-            .context("failed to revoke token")?;
-
-        debug!(jti = %jti, "token revoked");
-        Ok(())
+        let claims = |jti, lifetime, token_type| Claims {
+            iss: base_url.to_string(),
+            sub: user_id,
+            aud: resource_of(base_url),
+            iat: now,
+            exp: now + lifetime,
+            jti,
+            fid,
+            client_id: client_id.to_string(),
+            scope: scope.as_str().to_string(),
+            token_type,
+        };
+        Ok(TokenResponse {
+            access_token: self.sign(&claims(
+                Uuid::now_v7(),
+                ACCESS_TOKEN_LIFETIME,
+                TokenKind::Access,
+            ))?,
+            token_type: "Bearer",
+            expires_in: ACCESS_TOKEN_LIFETIME,
+            refresh_token: self.sign(&claims(
+                refresh_id,
+                REFRESH_TOKEN_LIFETIME,
+                TokenKind::Refresh,
+            ))?,
+            scope: scope.as_str(),
+        })
     }
 }
 
-/// Verify a PKCE code challenge against a code verifier (RFC 7636).
+/// Whether `value` has the shape of a compact JWS, as every token minted here
+/// does and no API token (64 hex characters) ever does: three dot separated
+/// segments of base64url characters. It decides which kind of token a bearer
+/// value is, and nothing about whether it is good.
+pub fn looks_like_token(value: &str) -> bool {
+    let mut segments = 0;
+    for segment in value.split('.') {
+        segments += 1;
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+        {
+            return false;
+        }
+    }
+    segments == 3
+}
+
+/// A sign in that stands: its family, consent and client are all there.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct LiveRow {
+    user_id: Uuid,
+    client_id: String,
+    family_scope: String,
+    consent_scope: String,
+    expires: i64,
+}
+
+/// The sign in `family`, when nothing it depends on has ended, and what it may
+/// do now.
+struct Live {
+    user_id: Uuid,
+    client_id: String,
+    scope: Scope,
+    expires: i64,
+}
+
+async fn live(pool: &PgPool, family: Uuid) -> Result<Option<Live>> {
+    let row: Option<LiveRow> = sqlx::query_as(
+        "SELECT c.user_id, c.client_id, f.scope AS family_scope, c.scope AS consent_scope, \
+                f.expires \
+         FROM oauth_token_family f JOIN oauth_consent c ON c.id = f.consent_id \
+         WHERE f.id = $1 AND c.tenant_id = $2 AND f.expires > $3 \
+           AND (EXISTS (SELECT 1 FROM oauth_registered_client r \
+                        WHERE r.tenant_id = c.tenant_id AND r.client_id = c.client_id \
+                          AND r.revoked IS NULL) \
+             OR EXISTS (SELECT 1 FROM oauth_client o WHERE o.client_id = c.client_id))",
+    )
+    .bind(family)
+    .bind(write_tenant())
+    .bind(chrono::Utc::now().timestamp())
+    .fetch_optional(pool)
+    .await
+    .context("failed to read an OAuth sign in")?;
+    Ok(row.and_then(|row| {
+        // The narrower of what this sign in got and what the person's consent
+        // says now. A scope that does not parse grants nothing.
+        let scope = Scope::parse(&row.family_scope)?.min(Scope::parse(&row.consent_scope)?);
+        Some(Live {
+            user_id: row.user_id,
+            client_id: row.client_id,
+            scope,
+            expires: row.expires,
+        })
+    }))
+}
+
+/// The grant of the sign in `family` as it stands now, for `user_id` through
+/// `client_id`; `None` when it has ended. For a caller that holds the credential
+/// and not the token (the tool invoker, which asks on every call).
 ///
-/// Only the `S256` method is accepted. The `plain` method is rejected because
-/// it provides no security benefit and leaks length information through
-/// constant-time comparison on variable-length inputs. RFC 7636 §4.2
-/// recommends S256 as the default; we enforce it as the only option.
+/// # Errors
 ///
-/// Uses constant-time comparison to prevent timing side-channel attacks.
-pub fn verify_pkce(code_challenge: &str, method: &str, code_verifier: &str) -> bool {
+/// When the tables cannot be read.
+pub async fn live_grant(
+    state: &AppState,
+    family: Uuid,
+    user_id: Uuid,
+    client_id: &str,
+) -> Result<Option<TokenGrant>> {
+    if state.oauth().is_none() {
+        return Ok(None);
+    }
+    Ok(live(state.db(), family)
+        .await?
+        .filter(|live| live.user_id == user_id && live.client_id == client_id)
+        .map(|live| grant_of(live.scope, live.expires)))
+}
+
+/// What a consented scope allows. Never `apply`: over OAuth a write is a
+/// proposal, whatever the person consented to.
+fn grant_of(scope: Scope, expires: i64) -> TokenGrant {
+    let grant = TokenGrant::new(&[scope]);
+    match DateTime::from_timestamp(expires, 0) {
+        Some(at) => grant.expires_at(at),
+        None => grant,
+    }
+}
+
+/// The account the access token `raw` acts as, or `None` when it does not
+/// authenticate anyone here: not minted by this site for its MCP endpoint,
+/// expired, or its sign in, consent, client or account has ended.
+///
+/// # Errors
+///
+/// When the tables cannot be read.
+pub async fn resolve(state: &AppState, raw: &str) -> Result<Option<TokenHolder>> {
+    let Some(oauth) = state.oauth() else {
+        return Ok(None);
+    };
+    let Some(claims) = oauth.verify(raw, &state.base_url(), TokenKind::Access) else {
+        return Ok(None);
+    };
+    let Some(live) = live(state.db(), claims.fid)
+        .await?
+        .filter(|live| live.user_id == claims.sub && live.client_id == claims.client_id)
+    else {
+        return Ok(None);
+    };
+    let Some(user) = active_user(state, live.user_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(TokenHolder {
+        credential: Credential::OAuth {
+            client_id: live.client_id,
+            id: Some(claims.fid),
+        },
+        user,
+        grant: grant_of(live.scope, claims.exp),
+    }))
+}
+
+async fn active_user(state: &AppState, id: Uuid) -> Result<Option<crate::models::User>> {
+    Ok(state
+        .users()
+        .find_by_id(id)
+        .await
+        .context("failed to load an OAuth token's account")?
+        .filter(crate::models::User::is_active))
+}
+
+/// The consent `user_id` gave `client_id` on this site, if they did.
+///
+/// # Errors
+///
+/// When the table cannot be read.
+pub async fn consent_of(pool: &PgPool, user_id: Uuid, client_id: &str) -> Result<Option<Consent>> {
+    sqlx::query_as(
+        "SELECT id, scope, requested, redirect_uri FROM oauth_consent \
+         WHERE user_id = $1 AND tenant_id = $2 AND client_id = $3",
+    )
+    .bind(user_id)
+    .bind(write_tenant())
+    .bind(client_id)
+    .fetch_optional(pool)
+    .await
+    .context("failed to read a consent")
+}
+
+/// Record that `user_id` gave `client_id` the scope `given`, when it had asked
+/// for `requested`, and answers go to `redirect_uri`. A second consent replaces
+/// the first: a narrower one narrows the sign ins already there.
+///
+/// # Errors
+///
+/// When a write fails; then nothing is recorded.
+pub async fn give_consent(
+    state: &AppState,
+    user_id: Uuid,
+    client_id: &str,
+    given: Scope,
+    requested: Scope,
+    redirect_uri: &str,
+) -> Result<Uuid> {
+    let mut tx = state.db().begin().await?;
+    let id = sqlx::query_scalar(
+        "INSERT INTO oauth_consent \
+           (id, tenant_id, user_id, client_id, scope, requested, redirect_uri, created, changed) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
+         ON CONFLICT (user_id, tenant_id, client_id) DO UPDATE \
+           SET scope = EXCLUDED.scope, requested = EXCLUDED.requested, \
+               redirect_uri = EXCLUDED.redirect_uri, changed = EXCLUDED.changed \
+         RETURNING id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(write_tenant())
+    .bind(user_id)
+    .bind(client_id)
+    .bind(given.as_str())
+    .bind(requested.as_str())
+    .bind(redirect_uri)
+    .bind(chrono::Utc::now().timestamp())
+    .fetch_one(&mut *tx)
+    .await
+    .context("failed to store a consent")?;
+    state
+        .audit_trail()
+        .security_in(
+            &mut tx,
+            SecurityEvent::new(SecurityEventKind::OAuthConsentGranted)
+                .user(user_id)
+                .subject(client_id)
+                .detail("scope", given.as_str()),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// The consents `user_id` gave on this site, by the client's name.
+///
+/// # Errors
+///
+/// When the tables cannot be read.
+pub async fn consents_of(pool: &PgPool, user_id: Uuid) -> Result<Vec<ConsentSummary>> {
+    sqlx::query_as(
+        "SELECT c.id, COALESCE(o.name, r.name, c.client_id) AS name, c.redirect_uri, c.scope, \
+                c.changed \
+         FROM oauth_consent c \
+         LEFT JOIN oauth_client o ON o.client_id = c.client_id \
+         LEFT JOIN oauth_registered_client r \
+           ON r.tenant_id = c.tenant_id AND r.client_id = c.client_id \
+         WHERE c.user_id = $1 AND c.tenant_id = $2 ORDER BY 2, c.id",
+    )
+    .bind(user_id)
+    .bind(write_tenant())
+    .fetch_all(pool)
+    .await
+    .context("failed to list a person's consents")
+}
+
+/// Take back the consent `id` that `user_id` gave: every token under it stops
+/// working now. Whether there was one.
+///
+/// # Errors
+///
+/// When a write fails; then the consent stands.
+pub async fn take_back_consent(state: &AppState, user_id: Uuid, id: Uuid) -> Result<bool> {
+    let mut tx = state.db().begin().await?;
+    let client_id: Option<String> = sqlx::query_scalar(
+        "DELETE FROM oauth_consent WHERE id = $1 AND user_id = $2 AND tenant_id = $3 \
+         RETURNING client_id",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(write_tenant())
+    .fetch_optional(&mut *tx)
+    .await
+    .context("failed to take back a consent")?;
+    if let Some(client_id) = &client_id {
+        state
+            .audit_trail()
+            .security_in(
+                &mut tx,
+                revoked_event(user_id, client_id, None, "self"),
+            )
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(client_id.is_some())
+}
+
+/// The event of a consent that ended.
+pub(super) fn revoked_event(
+    user_id: Uuid,
+    client_id: &str,
+    actor: Option<Uuid>,
+    reason: &str,
+) -> SecurityEvent {
+    SecurityEvent::new(SecurityEventKind::OAuthConsentRevoked)
+        .user(user_id)
+        .subject(client_id)
+        .maybe_actor(actor.filter(|a| *a != user_id))
+        .detail("reason", reason)
+}
+
+/// End every consent `user_id` gave, on `tx`, the caller's transaction: for an
+/// administrator blocking the account. Nothing to do on an install that never
+/// ran the plugin that makes the tables.
+///
+/// # Errors
+///
+/// When a write fails; the caller's transaction must then roll back.
+pub async fn revoke_all_for_user_in(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    actor: Option<Uuid>,
+    reason: &str,
+) -> Result<usize> {
+    if !tables_exist(&mut *tx).await? {
+        return Ok(0);
+    }
+    let clients: Vec<String> =
+        sqlx::query_scalar("DELETE FROM oauth_consent WHERE user_id = $1 RETURNING client_id")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to end an account's consents")?;
+    state
+        .audit_trail()
+        .security_all_in(
+            tx,
+            clients
+                .iter()
+                .map(|client| revoked_event(user_id, client, actor, reason))
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+    Ok(clients.len())
+}
+
+/// Whether the plugin's tables are there. The kernel paths that run on every
+/// install (blocking an account, cron) ask before touching them.
+async fn tables_exist<'e>(executor: impl sqlx::PgExecutor<'e>) -> Result<bool> {
+    sqlx::query_scalar("SELECT to_regclass('oauth_token_family') IS NOT NULL")
+        .fetch_one(executor)
+        .await
+        .context("failed to look for the OAuth tables")
+}
+
+/// Remove, on every site, the sign ins that expired and the clients that
+/// introduced themselves and came to nothing. How many rows went.
+///
+/// # Errors
+///
+/// When a statement fails.
+pub async fn sweep(pool: &PgPool) -> Result<u64> {
+    if !tables_exist(pool).await? {
+        return Ok(0);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let families = sqlx::query("DELETE FROM oauth_token_family WHERE expires <= $1")
+        .bind(now)
+        .execute(pool)
+        .await
+        .context("failed to remove expired OAuth sign ins")?
+        .rows_affected();
+    Ok(families + oauth_client::sweep(pool, now).await?)
+}
+
+/// Make a code for `client_id` under `consent`, to be exchanged within a minute
+/// by whoever holds the verifier of `code_challenge`.
+///
+/// # Errors
+///
+/// When Redis cannot be reached.
+pub async fn issue_code(
+    state: &AppState,
+    consent: Uuid,
+    user_id: Uuid,
+    client_id: &str,
+    scope: Scope,
+    redirect_uri: Option<&str>,
+    code_challenge: &str,
+) -> Result<String> {
+    // Version 4: 122 random bits. A version 7 id would give away its time.
+    let code = Uuid::new_v4().to_string();
+    let data = CodeData {
+        tenant_id: write_tenant(),
+        consent_id: consent,
+        client_id: client_id.to_string(),
+        user_id,
+        scope,
+        redirect_uri: redirect_uri.map(str::to_string),
+        code_challenge: code_challenge.to_string(),
+    };
+    let mut conn = state
+        .redis()
+        .bounded_connection()
+        .await
+        .context("failed to reach Redis")?;
+    redis::cmd("SET")
+        .arg(format!("oauth:code:{code}"))
+        .arg(serde_json::to_string(&data)?)
+        .arg("EX")
+        .arg(CODE_LIFETIME)
+        .query_async::<()>(&mut conn)
+        .await
+        .context("failed to store an authorization code")?;
+    Ok(code)
+}
+
+/// The client that calls the token endpoint, once it has proven what it must.
+async fn calling_client(
+    state: &AppState,
+    client_id: &str,
+    client_secret: &str,
+    grant: &str,
+) -> Result<Client, OAuthError> {
+    let client = oauth_client::find(state.db(), client_id)
+        .await?
+        .filter(|client| client.proves(client_secret))
+        .ok_or(OAuthError::InvalidClient)?;
+    if !client.supports_grant(grant) {
+        return Err(OAuthError::UnauthorizedClient);
+    }
+    Ok(client)
+}
+
+/// `resource`, when the client names one, must be this site's MCP endpoint.
+///
+/// # Errors
+///
+/// [`OAuthError::InvalidTarget`] when it is anything else.
+pub fn check_resource(base_url: &str, resource: Option<&str>) -> Result<(), OAuthError> {
+    match resource.filter(|r| !r.is_empty()) {
+        Some(asked) if asked != resource_of(base_url) => Err(OAuthError::InvalidTarget),
+        _ => Ok(()),
+    }
+}
+
+/// What a client sends to exchange a code.
+pub struct CodeExchange<'a> {
+    /// The code.
+    pub code: &'a str,
+    /// The client's id and secret.
+    pub client_id: &'a str,
+    /// Its secret, empty for a public client.
+    pub client_secret: &'a str,
+    /// The redirect address, when it repeats it.
+    pub redirect_uri: Option<&'a str>,
+    /// The PKCE verifier.
+    pub code_verifier: &'a str,
+    /// The resource, when it names one.
+    pub resource: Option<&'a str>,
+}
+
+/// Exchange a code for the first tokens of a new family.
+///
+/// The code is taken out of Redis before anything about it is judged, so it is
+/// good once whatever the outcome. A second use of a code that did give tokens
+/// ends them.
+///
+/// # Errors
+///
+/// The [`OAuthError`] the client is told.
+pub async fn exchange_code(
+    state: &AppState,
+    oauth: &OAuthService,
+    ask: CodeExchange<'_>,
+) -> Result<TokenResponse, OAuthError> {
+    let base_url = state.base_url();
+    check_resource(&base_url, ask.resource)?;
+    if ask.code.is_empty() || ask.code_verifier.is_empty() {
+        return Err(OAuthError::InvalidRequest(
+            "code and code_verifier are required",
+        ));
+    }
+    let client = calling_client(
+        state,
+        ask.client_id,
+        ask.client_secret,
+        "authorization_code",
+    )
+    .await?;
+    // Every code is a UUID, so nothing else becomes a Redis key.
+    let Ok(code) = ask.code.parse::<Uuid>() else {
+        return Err(OAuthError::InvalidGrant);
+    };
+    let mut conn = state
+        .redis()
+        .bounded_connection()
+        .await
+        .context("failed to reach Redis")?;
+    let stored: Option<String> = redis::cmd("GETDEL")
+        .arg(format!("oauth:code:{code}"))
+        .query_async(&mut conn)
+        .await
+        .context("failed to take an authorization code")?;
+    let Some(stored) = stored else {
+        // Swapped, not only read: the first use may be about to store its
+        // family, and looks again once it has.
+        let used: Option<String> = redis::cmd("SET")
+            .arg(format!("oauth:used:{code}"))
+            .arg(CODE_USED_TWICE)
+            .arg("XX")
+            .arg("GET")
+            .arg("KEEPTTL")
+            .query_async(&mut conn)
+            .await
+            .context("failed to look for a used authorization code")?;
+        if let Some(family) = used.and_then(|f| f.parse::<Uuid>().ok()) {
+            end_reused(state, family, "code").await?;
+        }
+        return Err(OAuthError::InvalidGrant);
+    };
+    let data: CodeData = serde_json::from_str(&stored).context("failed to read a code's data")?;
+    // OAuth 2.1 no longer has the client repeat its redirect address; one that
+    // does must repeat the same.
+    let same_redirect = match (ask.redirect_uri.filter(|u| !u.is_empty()), &data.redirect_uri) {
+        (Some(repeated), Some(asked)) => repeated == asked,
+        _ => true,
+    };
+    if data.client_id != client.client_id
+        || data.tenant_id != write_tenant()
+        || !same_redirect
+        || !verify_pkce(&data.code_challenge, ask.code_verifier)
+        || active_user(state, data.user_id).await?.is_none()
+    {
+        return Err(OAuthError::InvalidGrant);
+    }
+
+    let family = Uuid::now_v7();
+    // Remembered before the tokens exist, and looked at again after, so that a
+    // second use at the same moment is seen by one side or the other.
+    redis::cmd("SET")
+        .arg(format!("oauth:used:{code}"))
+        .arg(family.to_string())
+        .arg("EX")
+        .arg(USED_CODE_LIFETIME)
+        .query_async::<()>(&mut conn)
+        .await
+        .context("failed to remember a used authorization code")?;
+    let refresh_id = Uuid::now_v7();
+    let now = chrono::Utc::now().timestamp();
+    // The consent may have gone in the minute since the code was made.
+    let made = sqlx::query(
+        "INSERT INTO oauth_token_family (id, consent_id, scope, refresh_id, created, expires) \
+         SELECT $1, c.id, $3, $4, $5, $6 FROM oauth_consent c WHERE c.id = $2",
+    )
+    .bind(family)
+    .bind(data.consent_id)
+    .bind(data.scope.as_str())
+    .bind(refresh_id)
+    .bind(now)
+    .bind(now + REFRESH_TOKEN_LIFETIME)
+    .execute(state.db())
+    .await
+    .context("failed to store an OAuth sign in")?
+    .rows_affected();
+    if made == 0 {
+        return Err(OAuthError::InvalidGrant);
+    }
+    let still: Option<String> = redis::cmd("GET")
+        .arg(format!("oauth:used:{code}"))
+        .query_async(&mut conn)
+        .await
+        .context("failed to look at a used authorization code")?;
+    if still.as_deref() == Some(CODE_USED_TWICE) {
+        end_reused(state, family, "code").await?;
+        return Err(OAuthError::InvalidGrant);
+    }
+    note_use(state.db(), &client.client_id, now).await;
+    Ok(oauth.token_pair(
+        &base_url,
+        family,
+        refresh_id,
+        data.user_id,
+        &client.client_id,
+        data.scope,
+        now,
+    )?)
+}
+
+/// Exchange a refresh token for the next pair of its family.
+///
+/// # Errors
+///
+/// The [`OAuthError`] the client is told. A token that was used before ends its
+/// family.
+pub async fn refresh(
+    state: &AppState,
+    oauth: &OAuthService,
+    refresh_token: &str,
+    client_id: &str,
+    client_secret: &str,
+    resource: Option<&str>,
+) -> Result<TokenResponse, OAuthError> {
+    let base_url = state.base_url();
+    check_resource(&base_url, resource)?;
+    let client = calling_client(state, client_id, client_secret, "refresh_token").await?;
+    let claims = oauth
+        .verify(refresh_token, &base_url, TokenKind::Refresh)
+        .filter(|claims| claims.client_id == client.client_id)
+        .ok_or(OAuthError::InvalidGrant)?;
+    let live = live(state.db(), claims.fid)
+        .await?
+        .filter(|live| live.user_id == claims.sub && live.client_id == client.client_id)
+        .ok_or(OAuthError::InvalidGrant)?;
+    if active_user(state, live.user_id).await?.is_none() {
+        return Err(OAuthError::InvalidGrant);
+    }
+    let next = Uuid::now_v7();
+    let now = chrono::Utc::now().timestamp();
+    // One statement decides: of two uses at once, one finds the id it holds and
+    // the other does not.
+    let rotated = sqlx::query(
+        "UPDATE oauth_token_family SET refresh_id = $3, expires = $4 \
+         WHERE id = $1 AND refresh_id = $2",
+    )
+    .bind(claims.fid)
+    .bind(claims.jti)
+    .bind(next)
+    .bind(now + REFRESH_TOKEN_LIFETIME)
+    .execute(state.db())
+    .await
+    .context("failed to rotate a refresh token")?
+    .rows_affected();
+    if rotated == 0 {
+        end_reused(state, claims.fid, "refresh_token").await?;
+        return Err(OAuthError::InvalidGrant);
+    }
+    note_use(state.db(), &client.client_id, now).await;
+    Ok(oauth.token_pair(
+        &base_url,
+        claims.fid,
+        next,
+        live.user_id,
+        &client.client_id,
+        live.scope,
+        now,
+    )?)
+}
+
+/// End the sign in `token` belongs to, at the request of the client it was
+/// issued to (RFC 7009). A token that is not good, or is another client's, is
+/// answered the same way: there is nothing of the caller's to revoke.
+///
+/// # Errors
+///
+/// [`OAuthError::InvalidClient`] when a client that must prove itself did not.
+pub async fn revoke(
+    state: &AppState,
+    oauth: &OAuthService,
+    token: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<(), OAuthError> {
+    let base_url = state.base_url();
+    let Some(claims) = oauth
+        .verify(token, &base_url, TokenKind::Refresh)
+        .or_else(|| oauth.verify(token, &base_url, TokenKind::Access))
+        .filter(|claims| claims.client_id == client_id)
+    else {
+        return Ok(());
+    };
+    let proven = oauth_client::find(state.db(), client_id)
+        .await?
+        .is_none_or(|client| client.proves(client_secret));
+    if !proven {
+        return Err(OAuthError::InvalidClient);
+    }
+    sqlx::query("DELETE FROM oauth_token_family WHERE id = $1")
+        .bind(claims.fid)
+        .execute(state.db())
+        .await
+        .context("failed to end an OAuth sign in")?;
+    Ok(())
+}
+
+/// Delete the family of a refresh token or code used twice, and say so in the
+/// security audit.
+async fn end_reused(state: &AppState, family: Uuid, what: &'static str) -> Result<()> {
+    let ended: Option<(Uuid, String)> = sqlx::query_as(
+        "DELETE FROM oauth_token_family f USING oauth_consent c \
+         WHERE f.id = $1 AND c.id = f.consent_id RETURNING c.user_id, c.client_id",
+    )
+    .bind(family)
+    .fetch_optional(state.db())
+    .await
+    .context("failed to end a reused OAuth sign in")?;
+    if let Some((user_id, client_id)) = ended {
+        tracing::warn!(%family, what, "an OAuth credential was used twice; its sign in was revoked");
+        state
+            .security_audit()
+            .emit(
+                SecurityEvent::failure(SecurityEventKind::OAuthTokenReused)
+                    .user(user_id)
+                    .subject(&client_id)
+                    .detail("what", what),
+            )
+            .await;
+    }
+    Ok(())
+}
+
+/// Record that a client that introduced itself got a token, so the sweep keeps
+/// it. A failure is logged: the token is good without it.
+async fn note_use(pool: &PgPool, client_id: &str, now: i64) {
+    if let Err(e) = sqlx::query(
+        "UPDATE oauth_registered_client SET last_used = $3 WHERE tenant_id = $1 AND client_id = $2",
+    )
+    .bind(write_tenant())
+    .bind(client_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(error = %e, "failed to note an OAuth client's use");
+    }
+}
+
+/// Whether `code_verifier` is what `code_challenge` was made from (RFC 7636,
+/// `S256`, the only method there is here), compared in constant time.
+pub fn verify_pkce(code_challenge: &str, code_verifier: &str) -> bool {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;
 
-    match method {
-        "S256" => {
-            use base64::Engine;
-            use sha2::{Digest, Sha256};
-
-            let digest = Sha256::digest(code_verifier.as_bytes());
-            let computed =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_slice());
-            computed.as_bytes().ct_eq(code_challenge.as_bytes()).into()
-        }
-        _ => false, // Only S256 is accepted
-    }
+    let computed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(code_verifier.as_bytes()));
+    computed.as_bytes().ct_eq(code_challenge.as_bytes()).into()
 }
 
-impl std::fmt::Debug for OAuthService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OAuthService").finish()
-    }
+/// Whether `value` can be an `S256` challenge: 32 bytes in base64url.
+pub fn is_challenge(value: &str) -> bool {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value)
+        .is_ok_and(|bytes| bytes.len() == 32)
 }
 
 #[cfg(test)]
@@ -555,321 +1024,158 @@ impl std::fmt::Debug for OAuthService {
 mod tests {
     use super::*;
 
-    /// Create a JWT and verify it using the jsonwebtoken crate directly,
-    /// avoiding the need for a PgPool instance.
-    fn create_and_verify(
-        secret: &[u8],
-        user_id: Uuid,
-        client_id: &str,
-        scope: &str,
-    ) -> TokenClaims {
-        let encoding_key = EncodingKey::from_secret(secret);
-        let decoding_key = DecodingKey::from_secret(secret);
+    const SECRET: &[u8] = b"test-secret-key-at-least-32-bytes-long!!";
+    const BASE: &str = "https://site.example";
 
+    /// A service with a pool nothing connects through.
+    fn service(secret: &[u8]) -> OAuthService {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        OAuthService::new(pool, secret)
+    }
+
+    fn pair(oauth: &OAuthService) -> TokenResponse {
+        oauth
+            .token_pair(
+                BASE,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                "client",
+                Scope::ContentWrite,
+                chrono::Utc::now().timestamp(),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_token_is_good_on_its_own_site_and_as_its_own_kind() {
+        let oauth = service(SECRET);
+        let tokens = pair(&oauth);
+        let claims = oauth
+            .verify(&tokens.access_token, BASE, TokenKind::Access)
+            .unwrap();
+        assert_eq!(claims.aud, "https://site.example/mcp");
+        assert_eq!(claims.scope, "content:write");
+        assert!(looks_like_token(&tokens.access_token));
+
+        for (what, verified) in [
+            (
+                "another site",
+                oauth.verify(
+                    &tokens.access_token,
+                    "https://other.example",
+                    TokenKind::Access,
+                ),
+            ),
+            (
+                "a refresh token",
+                oauth.verify(&tokens.refresh_token, BASE, TokenKind::Access),
+            ),
+            (
+                "an access token",
+                oauth.verify(&tokens.access_token, BASE, TokenKind::Refresh),
+            ),
+            (
+                "another key",
+                service(b"another-secret-key-at-least-32-bytes!!!!").verify(
+                    &tokens.access_token,
+                    BASE,
+                    TokenKind::Access,
+                ),
+            ),
+            (
+                "not a token",
+                oauth.verify("a.b.c", BASE, TokenKind::Access),
+            ),
+        ] {
+            assert!(verified.is_none(), "{what} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_refused_at_once() {
+        let oauth = service(SECRET);
+        let mut claims = oauth
+            .verify(&pair(&oauth).access_token, BASE, TokenKind::Access)
+            .unwrap();
+        claims.exp = chrono::Utc::now().timestamp() - 1;
+        let token = oauth.sign(&claims).unwrap();
+        assert!(oauth.verify(&token, BASE, TokenKind::Access).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_token_from_before_families_is_refused() {
+        let oauth = service(SECRET);
         let now = chrono::Utc::now().timestamp();
-        let claims = TokenClaims {
-            iss: ISSUER.to_string(),
-            sub: user_id.to_string(),
-            aud: client_id.to_string(),
-            iat: now,
-            exp: now + ACCESS_TOKEN_LIFETIME,
-            jti: Uuid::now_v7().to_string(),
-            client_id: client_id.to_string(),
-            scope: scope.to_string(),
-            token_type: "access".to_string(),
-        };
-
-        let token = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &encoding_key)
-            .expect("encoding failed");
-
-        // Validate with same settings as production verify_token
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[ISSUER]);
-        validation.validate_aud = false;
-
-        let decoded = jsonwebtoken::decode::<TokenClaims>(&token, &decoding_key, &validation)
-            .expect("decoding failed");
-
-        decoded.claims
+        let token = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &serde_json::json!({
+                "iss": BASE, "aud": resource_of(BASE), "sub": Uuid::now_v7(),
+                "iat": now, "exp": now + 60, "jti": Uuid::now_v7(),
+                "client_id": "client", "scope": "full", "token_type": "access",
+            }),
+            &EncodingKey::from_secret(SECRET),
+        )
+        .unwrap();
+        assert!(oauth.verify(&token, BASE, TokenKind::Access).is_none());
     }
 
     #[test]
-    fn token_roundtrip() {
-        let secret = b"test-secret-key-at-least-32-bytes-long!!";
-        let user_id = Uuid::now_v7();
-        let claims = create_and_verify(secret, user_id, "test-client", "read write");
-
-        assert_eq!(claims.sub, user_id.to_string());
-        assert_eq!(claims.iss, ISSUER);
-        assert_eq!(claims.aud, "test-client");
-        assert_eq!(claims.client_id, "test-client");
-        assert_eq!(claims.scope, "read write");
+    fn a_grant_never_applies_its_own_writes() {
+        for scope in SCOPES {
+            let grant = grant_of(scope, chrono::Utc::now().timestamp() + 60);
+            assert!(!grant.apply);
+            assert_eq!(grant.ceiling(), Some(scope));
+        }
     }
 
     #[test]
-    fn client_credentials_user_id_not_anonymous() {
-        // CLIENT_CREDENTIALS_USER_ID must not collide with ANONYMOUS_USER_ID (Uuid::nil)
-        assert_ne!(CLIENT_CREDENTIALS_USER_ID, Uuid::nil());
-    }
-
-    #[test]
-    fn wrong_issuer_rejected() {
-        let secret = b"test-secret-key-at-least-32-bytes-long!!";
-        let encoding_key = EncodingKey::from_secret(secret);
-        let decoding_key = DecodingKey::from_secret(secret);
-
-        let now = chrono::Utc::now().timestamp();
-        let claims = TokenClaims {
-            iss: "wrong-issuer".to_string(),
-            sub: Uuid::nil().to_string(),
-            aud: "test".to_string(),
-            iat: now,
-            exp: now + 3600,
-            jti: "jti".to_string(),
-            client_id: "test".to_string(),
-            scope: "".to_string(),
-            token_type: "access".to_string(),
-        };
-
-        let token =
-            jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &encoding_key).unwrap();
-
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[ISSUER]);
-        validation.validate_aud = false;
-
-        let result = jsonwebtoken::decode::<TokenClaims>(&token, &decoding_key, &validation);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn invalid_token_rejected() {
-        let secret = b"test-secret-key-at-least-32-bytes-long!!";
-        let decoding_key = DecodingKey::from_secret(secret);
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[ISSUER]);
-        validation.validate_aud = false;
-
-        let result =
-            jsonwebtoken::decode::<TokenClaims>("invalid.jwt.token", &decoding_key, &validation);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn token_response_serialization() {
-        let response = TokenResponse {
-            access_token: "abc".to_string(),
-            token_type: "Bearer".to_string(),
-            expires_in: 3600,
-            refresh_token: Some("def".to_string()),
-        };
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("access_token"));
-        assert!(json.contains("Bearer"));
-    }
-
-    #[test]
-    fn pkce_s256_verification() {
-        use base64::Engine;
-        use sha2::{Digest, Sha256};
-
-        // code_verifier is a high-entropy random string
-        let code_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-
-        // code_challenge = BASE64URL(SHA256(code_verifier))
-        let digest = Sha256::digest(code_verifier.as_bytes());
-        let code_challenge =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_slice());
-
-        assert!(verify_pkce(&code_challenge, "S256", code_verifier));
-        assert!(!verify_pkce(&code_challenge, "S256", "wrong-verifier"));
-    }
-
-    #[test]
-    fn pkce_plain_method_rejected() {
-        // plain method is no longer accepted — only S256
-        let verifier = "my-code-verifier";
-        assert!(!verify_pkce(verifier, "plain", verifier));
-    }
-
-    #[test]
-    fn pkce_unknown_method_rejected() {
-        assert!(!verify_pkce("challenge", "unknown", "verifier"));
-    }
-
-    #[test]
-    fn client_scope_filtering() {
-        let restricted = OAuthClient {
-            id: Uuid::nil(),
-            client_id: "test".to_string(),
-            client_secret_hash: "".to_string(),
-            name: "Test".to_string(),
-            redirect_uris: serde_json::json!([]),
-            grant_types: serde_json::json!([]),
-            scopes: serde_json::json!(["read", "write"]),
-            created: 0,
-        };
-        // Intersects requested with allowed
-        assert_eq!(restricted.filter_scope("read write admin"), "read write");
-        assert_eq!(restricted.filter_scope("admin delete"), "");
-        assert_eq!(restricted.filter_scope("read"), "read");
-
-        let unrestricted = OAuthClient {
-            id: Uuid::nil(),
-            client_id: "test".to_string(),
-            client_secret_hash: "".to_string(),
-            name: "Test".to_string(),
-            redirect_uris: serde_json::json!([]),
-            grant_types: serde_json::json!([]),
-            scopes: serde_json::json!([]),
-            created: 0,
-        };
-        // Empty scopes = no restriction
+    fn the_widest_known_scope_is_what_was_asked_for() {
+        assert_eq!(widest_scope("content:read full"), Some(Scope::Full));
         assert_eq!(
-            unrestricted.filter_scope("read write admin"),
-            "read write admin"
+            widest_scope("openid content:write offline_access"),
+            Some(Scope::ContentWrite)
         );
+        assert_eq!(widest_scope("openid profile"), None);
+        assert_eq!(widest_scope(""), None);
     }
 
     #[test]
-    fn jti_validation() {
-        // Valid UUIDs
-        assert!(OAuthService::validate_jti("00000000-0000-0000-0000-000000000000").is_ok());
-        assert!(OAuthService::validate_jti(&Uuid::now_v7().to_string()).is_ok());
-
-        // Invalid JTIs
-        assert!(OAuthService::validate_jti("not-a-uuid").is_err());
-        assert!(OAuthService::validate_jti("").is_err());
-        assert!(OAuthService::validate_jti("../../etc/passwd").is_err());
-        assert!(OAuthService::validate_jti("key\ninjection").is_err());
+    fn pkce_is_s256_and_nothing_else() {
+        // RFC 7636 appendix B.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert!(verify_pkce(challenge, verifier));
+        assert!(!verify_pkce(challenge, "wrong"));
+        assert!(
+            !verify_pkce(verifier, verifier),
+            "a plain challenge is no challenge"
+        );
+        assert!(is_challenge(challenge));
+        assert!(!is_challenge("short"));
+        assert!(!is_challenge(""));
     }
 
     #[test]
-    fn client_grant_type_check() {
-        let client = OAuthClient {
-            id: Uuid::nil(),
-            client_id: "test".to_string(),
-            client_secret_hash: "".to_string(),
-            name: "Test".to_string(),
-            redirect_uris: serde_json::json!([]),
-            grant_types: serde_json::json!(["authorization_code", "refresh_token"]),
-            scopes: serde_json::json!([]),
-            created: 0,
-        };
-
-        assert!(client.supports_grant_type("authorization_code"));
-        assert!(client.supports_grant_type("refresh_token"));
-        assert!(!client.supports_grant_type("client_credentials"));
+    fn a_resource_must_be_this_site_s() {
+        assert!(check_resource(BASE, None).is_ok());
+        assert!(check_resource(BASE, Some("https://site.example/mcp")).is_ok());
+        for other in ["https://site.example", "https://other.example/mcp"] {
+            assert!(matches!(
+                check_resource(BASE, Some(other)),
+                Err(OAuthError::InvalidTarget)
+            ));
+        }
     }
 
     #[test]
-    fn expired_token_rejected() {
-        let secret = b"test-secret-key-at-least-32-bytes-long!!";
-        let encoding_key = EncodingKey::from_secret(secret);
-        let decoding_key = DecodingKey::from_secret(secret);
-
-        let now = chrono::Utc::now().timestamp();
-        let claims = TokenClaims {
-            iss: ISSUER.to_string(),
-            sub: Uuid::nil().to_string(),
-            aud: "test".to_string(),
-            iat: now - 7200,
-            exp: now - 3600, // Expired 1 hour ago
-            jti: Uuid::now_v7().to_string(),
-            client_id: "test".to_string(),
-            scope: "read".to_string(),
-            token_type: "access".to_string(),
-        };
-
-        let token =
-            jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &encoding_key).unwrap();
-
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[ISSUER]);
-        validation.validate_aud = false;
-
-        let result = jsonwebtoken::decode::<TokenClaims>(&token, &decoding_key, &validation);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn wrong_secret_rejected() {
-        let secret1 = b"first-secret-key-at-least-32-bytes-long!";
-        let secret2 = b"second-secret-key-at-least-32-bytes-lon";
-        let encoding_key = EncodingKey::from_secret(secret1);
-        let decoding_key = DecodingKey::from_secret(secret2);
-
-        let now = chrono::Utc::now().timestamp();
-        let claims = TokenClaims {
-            iss: ISSUER.to_string(),
-            sub: Uuid::nil().to_string(),
-            aud: "test".to_string(),
-            iat: now,
-            exp: now + 3600,
-            jti: Uuid::now_v7().to_string(),
-            client_id: "test".to_string(),
-            scope: "read".to_string(),
-            token_type: "access".to_string(),
-        };
-
-        let token =
-            jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &encoding_key).unwrap();
-
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[ISSUER]);
-        validation.validate_aud = false;
-
-        let result = jsonwebtoken::decode::<TokenClaims>(&token, &decoding_key, &validation);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn redirect_uri_deserialization() {
-        let client = OAuthClient {
-            id: Uuid::nil(),
-            client_id: "test".to_string(),
-            client_secret_hash: "".to_string(),
-            name: "Test".to_string(),
-            redirect_uris: serde_json::json!([
-                "https://example.com/callback",
-                "https://other.com/auth"
-            ]),
-            grant_types: serde_json::json!(["authorization_code"]),
-            scopes: serde_json::json!([]),
-            created: 0,
-        };
-
-        // Redirect URIs are stored as JSON array, checked inline in route handlers
-        let uris: Vec<String> = serde_json::from_value(client.redirect_uris).unwrap();
-        assert_eq!(uris.len(), 2);
-        assert!(uris.contains(&"https://example.com/callback".to_string()));
-        assert!(!uris.contains(&"https://evil.com/callback".to_string()));
-    }
-
-    #[test]
-    fn client_confidential_check() {
-        let public = OAuthClient {
-            id: Uuid::nil(),
-            client_id: "pub".to_string(),
-            client_secret_hash: "".to_string(),
-            name: "Public".to_string(),
-            redirect_uris: serde_json::json!([]),
-            grant_types: serde_json::json!([]),
-            scopes: serde_json::json!([]),
-            created: 0,
-        };
-        assert!(!public.is_confidential());
-
-        let confidential = OAuthClient {
-            id: Uuid::nil(),
-            client_id: "conf".to_string(),
-            client_secret_hash: "$argon2id$v=19$...".to_string(),
-            name: "Confidential".to_string(),
-            redirect_uris: serde_json::json!([]),
-            grant_types: serde_json::json!([]),
-            scopes: serde_json::json!([]),
-            created: 0,
-        };
-        assert!(confidential.is_confidential());
+    fn an_api_token_does_not_look_like_an_oauth_one() {
+        assert!(looks_like_token("a.b.c"));
+        assert!(!looks_like_token(&"ab12".repeat(16)));
+        for value in ["", "a.b", "a.b.c.d", "a..c", "a.b c.d"] {
+            assert!(!looks_like_token(value), "{value:?}");
+        }
     }
 }

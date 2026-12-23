@@ -1,10 +1,12 @@
-//! The one API token resolver.
+//! The one bearer token resolver.
 //!
 //! A raw bearer token is turned into the account it acts as here and nowhere
 //! else: the HTTP middleware ([`crate::middleware::api_token`]) and the MCP
 //! server both call [`resolve`], so the two cannot come to disagree about
 //! which tokens are good (expiry, a blocked account, a deleted one) or about
-//! recording a token's use.
+//! recording a token's use. An OAuth access token is resolved here too, by
+//! [`super::oauth::resolve`], into the same [`TokenHolder`]: whatever a caller
+//! does with a holder, it does for both.
 //!
 //! Issuing and revoking a token go through here too ([`create`], [`revoke`],
 //! [`revoke_all_for_user`]), so every path that does either writes the same
@@ -17,16 +19,28 @@ use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::models::User;
 use crate::models::api_token::ApiToken;
 use crate::state::AppState;
+use crate::tools::{Credential, Principal};
 
 /// A token that authenticates someone, and who.
 #[derive(Debug, Clone)]
 pub struct TokenHolder {
-    /// The token's id, for the audit trail; never the token itself.
-    pub token_id: Uuid,
+    /// Which token it is, for the audit trail: an API token's id, or an OAuth
+    /// client and the sign in the token belongs to. Never the token itself.
+    pub credential: Credential,
     /// The active account the token acts as.
     pub user: User,
     /// What the token may do, as the database holds it now.
     pub grant: crate::auth_scope::TokenGrant,
+}
+
+impl TokenHolder {
+    /// Who the tool invoker is told is calling.
+    pub fn principal(&self) -> Principal {
+        Principal {
+            user_id: Some(self.user.id),
+            credential: self.credential.clone(),
+        }
+    }
 }
 
 /// The account `raw_token` acts as, or `None` when it does not authenticate
@@ -40,6 +54,10 @@ pub struct TokenHolder {
 ///
 /// A database failure while looking the token or its account up.
 pub async fn resolve(state: &AppState, raw_token: &str) -> Result<Option<TokenHolder>> {
+    // An API token is 64 hex characters, so the two kinds never look alike.
+    if super::oauth::looks_like_token(raw_token) {
+        return super::oauth::resolve(state, raw_token).await;
+    }
     let Some(token) = ApiToken::find_by_token(state.db(), raw_token)
         .await
         .context("failed to verify API token")?
@@ -68,7 +86,7 @@ pub async fn resolve(state: &AppState, raw_token: &str) -> Result<Option<TokenHo
     });
 
     Ok(Some(TokenHolder {
-        token_id,
+        credential: Credential::ApiToken { id: Some(token_id) },
         user,
         grant,
     }))
@@ -133,7 +151,9 @@ pub async fn revoke(state: &AppState, id: Uuid, user_id: Uuid) -> Result<bool> {
 }
 
 /// Revoke every token `user_id` holds, recording one `api_token.revoked`
-/// per token (`actor` did it, for `reason`). Returns how many went.
+/// per token (`actor` did it, for `reason`). Returns how many went. The OAuth
+/// clients the account let in are shut out with them, each with an event of
+/// its own, and are not counted.
 ///
 /// The deletes and their events commit together.
 ///
@@ -168,6 +188,7 @@ pub async fn revoke_all_for_user_in(
     actor: Option<Uuid>,
     reason: &str,
 ) -> Result<usize> {
+    super::oauth::revoke_all_for_user_in(state, &mut *tx, user_id, actor, reason).await?;
     let ids = ApiToken::delete_all_for_user(&mut *tx, user_id).await?;
     state
         .audit_trail()

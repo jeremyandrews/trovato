@@ -7,10 +7,12 @@
 //!    (DNS rebinding: a page on another origin must not drive a visitor's
 //!    local or private MCP endpoint). A request with no `Origin`, which is what
 //!    every non browser client sends, passes.
-//! 3. Authenticates `Authorization: Bearer <API token>` through the one token
-//!    resolver ([`crate::services::api_token::resolve`]), on every request.
-//!    Without a valid credential the answer is 401 with `WWW-Authenticate:
-//!    Bearer`. The resolved [`TokenHolder`] rides in the request's extensions to
+//! 3. Authenticates `Authorization: Bearer <token>`, an API token or an OAuth
+//!    access token, through the one token resolver
+//!    ([`crate::services::api_token::resolve`]), on every request. Without a
+//!    valid credential the answer is 401 with a `WWW-Authenticate: Bearer` that
+//!    says where the site's authorization is described
+//!    ([`super::oauth::challenge`]). The resolved [`TokenHolder`] rides in the request's extensions to
 //!    the handler, which acts as that user with that token's grant.
 //! 4. Hands the request to rmcp's service, which owns the protocol and the
 //!    sessions (kept in Redis, [`crate::mcp::session_store`]).
@@ -58,11 +60,11 @@ async fn handle(state: AppState, service: Arc<McpService>, mut request: Request)
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     let Some(raw) = bearer_of(&request) else {
-        return unauthorized();
+        return unauthorized(&state, false);
     };
     let holder: TokenHolder = match api_token::resolve(&state, &raw).await {
         Ok(Some(holder)) => holder,
-        Ok(None) => return unauthorized(),
+        Ok(None) => return unauthorized(&state, true),
         Err(e) => {
             tracing::error!(error = %e, "failed to look up an API token for /mcp");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -121,15 +123,19 @@ fn bearer_of(request: &Request) -> Option<String> {
         .then(|| token.trim().to_string())
 }
 
-/// 401, naming the scheme a client must use.
-fn unauthorized() -> Response {
+/// 401, naming the scheme a client must use and where to get authorized.
+/// `presented` when the request did carry a token.
+fn unauthorized(state: &AppState, presented: bool) -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [
-            (header::WWW_AUTHENTICATE, "Bearer"),
-            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::WWW_AUTHENTICATE,
+                super::oauth::challenge(state, presented),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
-        "a valid API token is required",
+        "a valid access token is required",
     )
         .into_response()
 }
