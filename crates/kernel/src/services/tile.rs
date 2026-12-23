@@ -227,7 +227,7 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "user_login" => render_login_tile(tile, render).await?,
         "search_form" => render_search_form_tile(tile, render).await?,
         "chat" if !render.visitor_chat => return None,
-        "chat" => chat_widget(&tile.machine_name),
+        "chat" => chat_widget(&tile.machine_name, render.state.theme()),
         _ => "<p>Unknown tile type</p>".to_string(),
     };
     Some(wrap_tile(tile, &body))
@@ -820,7 +820,7 @@ fn menu_name(tile: &Tile) -> &str {
 /// Emits a `<div>` with data attributes and a `<script src>` for the
 /// external chat-widget.js file. No inline JS — compatible with strict
 /// Content-Security-Policy.
-fn chat_widget(machine_name: &str) -> String {
+fn chat_widget(machine_name: &str, theme: &crate::theme::ThemeEngine) -> String {
     if !crate::routes::helpers::is_valid_machine_name(machine_name) {
         return "<p>Invalid chat widget configuration</p>".to_string();
     }
@@ -833,8 +833,10 @@ fn chat_widget(machine_name: &str) -> String {
     <button type="submit">Send</button>
   </form>
 </div>
-<link rel="stylesheet" href="/static/css/chat-widget.css">
-<script src="/static/js/chat-widget.js"></script>"#
+<link rel="stylesheet" href="{stylesheet}">
+<script src="{script}"></script>"#,
+        stylesheet = theme.asset_address("/static/css/chat-widget.css"),
+        script = theme.asset_address("/static/js/chat-widget.js"),
     )
 }
 
@@ -898,12 +900,15 @@ mod tests {
     #[test]
     fn render_chat_tile() {
         let tile = make_tile("chat", serde_json::json!({}));
-        let html = wrap_tile(&tile, &chat_widget(&tile.machine_name));
+        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let theme = crate::theme::ThemeEngine::new(&[templates], None, Default::default()).unwrap();
+        let html = wrap_tile(&tile, &chat_widget(&tile.machine_name, &theme));
         assert!(html.contains("tile--chat"));
         assert!(html.contains("chat-widget"));
         assert!(html.contains("chat-messages"));
         // JS is now in static/js/chat-widget.js, loaded via script src
-        assert!(html.contains("chat-widget.js"));
+        assert!(html.contains("/static/js/chat-widget.js?v="));
+        assert!(html.contains("/static/css/chat-widget.css?v="));
     }
 
     #[test]

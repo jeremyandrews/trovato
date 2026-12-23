@@ -105,8 +105,8 @@ fn the_login_page_runs_no_script_its_own_csp_blocks() {
         }
 
         assert!(
-            tags.iter()
-                .any(|tag| attribute(tag, "src").as_deref() == Some(PASSKEY_SCRIPT)),
+            tags.iter().any(|tag| attribute(tag, "src")
+                .is_some_and(|src| src.starts_with(&format!("{PASSKEY_SCRIPT}?v=")))),
             "the login page loads {PASSKEY_SCRIPT}; script tags were {tags:?}"
         );
     });

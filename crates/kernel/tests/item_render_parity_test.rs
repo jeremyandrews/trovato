@@ -242,18 +242,24 @@ fn snapshot_text(status: StatusCode, html: &str, files: &[(String, String)]) -> 
     }
     // The stylesheets the page builder fields declared, in the order the
     // page head lists them: the item renderer decides that order too. The
-    // site and theme sheets, which carry the release and a theme hash, are
+    // site and theme sheets are
     // not the renderer's; nor are the sheets a form in the body links, whose
     // number depends on which forms the page carries.
     let head = html.find("</head>").map_or(html, |end| &html[..end]);
-    let sheets: Vec<&str> = head
+    let sheets: Vec<String> = head
         .lines()
         .map(str::trim)
         .filter(|line| line.starts_with("<link rel=\"stylesheet\""))
         .filter(|line| {
-            !line.contains("?v=")
+            !line.contains("/static/css/base.css")
+                && !line.contains("/static/css/theme.css")
                 && !line.contains("&#x2F;_theme&#x2F;")
                 && !line.contains("\"/_theme/")
+        })
+        // Without the version, which changes with the files, not the renderer.
+        .map(|line| match line.split_once("?v=") {
+            Some((address, _)) => format!("{address}\">"),
+            None => line.to_string(),
         })
         .collect();
     let sheets = if sheets.is_empty() {

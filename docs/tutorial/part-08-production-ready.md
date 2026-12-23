@@ -193,7 +193,10 @@ The kernel keeps copies of what it reads often, in two places.
    ([Caching](../plugin-development.md#caching)).
 
 The kernel does not cache rendered pages. Static files go out with
-`Cache-Control: public, max-age=86400`, a day.
+`Cache-Control: public, max-age=86400`, a day. A page links each stylesheet and
+script with a version made from the files' content (`?v=…`), so an upgrade
+shows on the next page load; one asked for without its current version goes out
+`no-cache`.
 
 A plugin's database writes go through the kernel too. When a plugin writes to
 `item`, `item_revision` or `item_translation`, with a structured call or with

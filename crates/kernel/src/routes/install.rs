@@ -69,7 +69,13 @@ async fn count_admin_users(state: &AppState) -> i64 {
 }
 
 /// Render installer template.
-fn render_installer(title: &str, step: u8, total_steps: u8, content: &str) -> Response {
+fn render_installer(
+    state: &AppState,
+    title: &str,
+    step: u8,
+    total_steps: u8,
+    content: &str,
+) -> Response {
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -88,7 +94,7 @@ fn render_installer(title: &str, step: u8, total_steps: u8, content: &str) -> Re
     <!-- BL-68: this page's CSS used to be a <style> block here; it never
          varied per response, so it moved to static/css/install.css rather
          than sitting behind a nonce. -->
-    <link rel="stylesheet" href="/static/css/install.css?v={version}">
+    <link rel="stylesheet" href="{stylesheet}">
 </head>
 <body>
     <div class="installer">
@@ -106,7 +112,7 @@ fn render_installer(title: &str, step: u8, total_steps: u8, content: &str) -> Re
         step = step,
         total_steps = total_steps,
         content = content,
-        version = crate::update_status::running_version(),
+        stylesheet = state.theme().asset_address("/static/css/install.css"),
     );
 
     Html(html).into_response()
@@ -158,7 +164,7 @@ async fn install_welcome(State(state): State<AppState>) -> Response {
         <a href="/install/admin" class="button button--full">Continue</a>
     "#;
 
-    render_installer("Welcome", 1, 4, content)
+    render_installer(&state, "Welcome", 1, 4, content)
 }
 
 /// Build `form` through the form pipeline for nobody signed in (no account
@@ -178,6 +184,7 @@ async fn render_form_page(
     let viewer = UserContext::anonymous();
     match super::admin_form::render_as(state, session, &viewer, form, errors).await {
         Ok(form) => render_installer(
+            state,
             title,
             step,
             4,
@@ -652,7 +659,7 @@ async fn install_complete(State(state): State<AppState>) -> Response {
         html_escape(&site_name)
     );
 
-    render_installer("Installation Complete", 4, 4, &content)
+    render_installer(&state, "Installation Complete", 4, 4, &content)
 }
 
 // =============================================================================

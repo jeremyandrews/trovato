@@ -101,7 +101,7 @@
 </div>
 
 {% if engine == "pagefind" %}
-<link rel="stylesheet" href="/static/css/scolta.css">
+<link rel="stylesheet" href="/static/css/scolta.css?v={{ asset_version() }}">
 
 {# Scolta configuration, rendered from the search settings model
    (crates/kernel/src/search/settings.rs; edited at /admin/config/search).
@@ -111,7 +111,7 @@
 <script id="scolta-config" type="application/json">
 {{ scolta_config | json_encode() | replace(from="<", to="\u003c") | safe }}
 </script>
-<script src="/static/js/scolta.js"></script>
-<script src="/static/js/search-init.js"></script>
+<script src="/static/js/scolta.js?v={{ asset_version() }}"></script>
+<script src="/static/js/search-init.js?v={{ asset_version() }}"></script>
 {% endif %}
 {% endblock %}
