@@ -665,8 +665,8 @@ The production sequence for `trovato.site`, with sites at
    `config/` unchanged.
    `OWNER` is the site's owner: a new account of the site `trovato-rs` (not
    the network's administrator), made with no password. The script imports
-   `deploy/network-site/config`, runs `deploy/hosted/sites/trovato-rs/setup.sh`
-   in one server pod, and prints at the end the two commands that set the
+   `deploy/network-site/config` and the pictures beside it, runs
+   `deploy/hosted/sites/trovato-rs/setup.sh` in one server pod, and prints at the end the two commands that set the
    owner's password (typed, not shown) and restart the servers. Run them. It
    is safe to run again: a rerun changes nothing, and a site loaded before
    trovato.rs became a stock site is brought up to date in place. What the

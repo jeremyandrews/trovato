@@ -790,21 +790,56 @@ request one DNS-01 certificate naming both `trovato.site` and
 `*.trovato.site`. `/_tenant/domain-allowed` answers `404` for the apex, as
 for any name under `BASE_DOMAIN`, so on-demand issuance never covers it.
 
-Load the starting page:
+The page is a Landing page (`landing_page`, from the page builder plugin)
+on the Manuale theme, made of the same blocks and settings any site owner has:
+
+- `deploy/network-site/config/` holds the page (a Hero, two Sections with a
+  Card Grid each, and a Call to Action), its alias `/hosting`,
+  `site_front_page` set to that alias, the theme choice, Manuale's settings
+  with the network's colours as "Your own colours", the footer's contact tile
+  and its "Log in" link, and one hidden link in the main menu, which keeps the
+  plugins' own links (Blog, Media) out of the header.
+- `deploy/network-site/static/` holds the cards' pictures, served under
+  `/static/` on the network's own address only.
+
+Load both, from the repository, once a server of this release has started
+(it adds the Landing page type):
 
 ```sh
-trovato config import deploy/network-site/config
+deploy/aws/scripts/load-network.sh <site>
 ```
 
-It loads one Basic Page item from the repository, its alias `/hosting`, and
-sets `site_front_page` to that alias, so `/` on the network serves it. Before
-importing, check the contact address in
-`deploy/network-site/config/item.0193a5a0-0b44-7000-8000-000000000001.yml`
-(`hosting@trovato.site`, in the "Request an invite" link and the last line):
-it is the one value meant to be changed. Running
-the import again writes the same rows, so it changes nothing; it also puts
-back any edit made since in the item editor, so after the first import edit
-the page there, not the file.
+Or, where you run `trovato` yourself:
+
+```sh
+trovato config import deploy/network-site/config --skip-unchanged
+trovato site static import default deploy/network-site/static
+```
+
+What a load changes:
+
+- It writes the files above that differ from what the network holds, and
+  nothing else. A second load reports `Imported 0 config entities` and
+  `0 stored`, and clears no cache.
+- It puts back any of these the admin has edited since: the page, the theme
+  choice and settings, the footer's contact line. Change the files, not the
+  page in the item editor.
+- `site static import` makes the network's own static files match the
+  directory exactly, so a file the network had there that the directory lacks
+  is removed. Keep every static file of the network's in the directory.
+- The script deletes the front page earlier releases shipped (the Basic Page
+  `0193a5a0-0b44-7000-8000-000000000001`), which nothing shows any more. By
+  hand, delete it with
+  `trovato item delete 0193a5a0-0b44-7000-8000-000000000001`.
+- It touches no hosted site, and no tile or menu link of the network's that
+  is not in the directory. To take one off the page, edit it under
+  **Structure > Tiles** or **Structure > Menus**.
+
+Before the first load, check the contact address, `hosting@trovato.site`. It
+is the one value meant to be changed, and it is in three places: the two
+"Request an invite" buttons in
+`deploy/network-site/config/item.0193a5a0-0b44-7000-8000-000000000003.yml`
+and the footer's `tile.0193a5a0-0b44-7000-8000-000000000004.yml`.
 
 The apex needs no `tenant_domain` row: `NETWORK_HOST` always serves the
 main site, the network itself. No site may take `trovato.site`, and
@@ -819,18 +854,27 @@ site's own `site_front_page` (loaded with `trovato config import --site`),
 and with none, the site's own promoted items; it never tries the network's
 front page (it did before BG52a).
 
-To feature a hosted site, once its owner has opted in, edit the page
-(Content, then "Sites built with Trovato") and replace the line "None yet:
-the first sites are moving in now." in the `featured-sites` list with one
-line per site, each in the same markup: its name linked to its full address
-and one line saying what it is:
+To feature a site, once its owner has agreed:
 
-```html
-<li><a href="https://jibnotes.trovato.site">Jib notes</a>: notes on sailing small boats.</li>
-```
+1. Take a picture of its home page at 1440 by 900, save it as WebP (under
+   300 KB is plenty) and put it in `deploy/network-site/static/sites/`.
+2. Add a card to the first Card Grid (`CardGrid-featured-sites`) of the
+   page's file, beside the others:
 
-The "Want a site here?" section (`id="get-a-site"`) has one link, "Request
-an invite", mailing `hosting@trovato.site`. It is the single place a later
-invite request form at `/invite`, and after 1.0 signup, takes over: change
-that link and nothing else. The body is Full HTML, because Filtered HTML
-removes the ids the list and that section carry.
+   ```yaml
+   - title: Jib notes
+     body: Notes on sailing small boats.
+     image_url: /static/sites/jib-notes.webp
+     image_alt: "The Jib notes home page: a small boat under sail."
+     link_url: https://jibnotes.trovato.site
+     link_text: Visit Jib notes
+   ```
+
+3. Load again, as above.
+
+The grid shows two cards to a row. With an odd number the last one takes a
+row of its own, its words beside its picture, so any number looks finished.
+
+The two "Request an invite" buttons mail `hosting@trovato.site`. They are
+where a later invite request form at `/invite`, and after 1.0 signup, takes
+over: change those two addresses (`ctaUrl` and `buttonUrl`) and nothing else.

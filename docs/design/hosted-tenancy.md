@@ -2106,8 +2106,8 @@ Signup lives on the main site and is by invite. An invite request form at
 `/signup` are kept free on the main site for them: on `main` at BG44
 nothing routes either (the only near names are the groups plugin's
 `/group/{id}/invite` and account registration at `/user/register`). Until
-then the network front page's "Request an invite" link
-(`deploy/network-site/config`) is the single place that later form takes
+then the network front page's two "Request an invite" buttons
+(`deploy/network-site/config`) are the place that later form takes
 over. Nothing for this is built yet: no form, route, table or setting.
 
 ## What this design chose not to build (named explicitly)

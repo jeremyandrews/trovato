@@ -178,6 +178,7 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
             c.database_url = url.clone();
             c.uploads_dir = dir;
             c.themes_dirs = vec![root.join("themes")];
+            c.plugins_dirs = vec![root.join("plugins")];
             c.runtime.tenant_resolution = TenantResolution::Host;
             c.runtime.network_host = Some(NETWORK_HOST.to_string());
             c.runtime.base_domain = Some(NETWORK_HOST.to_string());
@@ -255,7 +256,7 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
         // Loading again changes nothing.
         let looks = look_revisions(&app).await;
         let (config, files) = load(&url, uploads.path()).await;
-        assert!(config.starts_with("Imported 0 config entities"), "{config}");
+        assert!(config.contains("Imported 0 config entities"), "{config}");
         assert!(files.contains("0 stored, 2 unchanged, 0 removed"), "{files}");
         assert_eq!(look_revisions(&app).await, looks);
     });
