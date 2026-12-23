@@ -555,3 +555,111 @@ fn a_label_only_target_is_not_expanded() {
     let generated = ResolvedLens::generated(lens::FULL, &defs);
     assert!(load::targets_of(&generated, &fields, &defs).is_empty());
 }
+
+/// The plan of `item` through `lens` as the page's first spread draws it:
+/// asked to mark the page's first image.
+fn plan_first(item: &ItemData, lens: &ResolvedLens, support: &Support) -> DisplayTree {
+    let visibility = FieldVisibility::of_filtered(&item.fields);
+    let context = Context {
+        eager_first_image: true,
+        ..Context::default()
+    };
+    plan_display(&DisplayInput {
+        item,
+        lens,
+        visibility: &visibility,
+        locale: "en",
+        support,
+        context: &context,
+        path: TraversalPath::starting_at(item.id),
+    })
+}
+
+fn lens_of(fields: serde_json::Value) -> ResolvedLens {
+    ResolvedLens {
+        lens: lens::FULL.into(),
+        config: serde_json::from_value(json!({ "fields": fields })).unwrap(),
+        generated: false,
+        version: 1,
+    }
+}
+
+/// The values of `node`'s field `field`.
+fn values_of_field(node: &LensNode, field: &str) -> Vec<serde_json::Value> {
+    match &node.fields().find(|f| f.field == field).unwrap().values {
+        Prepared::Values { values } => values.clone(),
+        Prepared::Empty => Vec::new(),
+        other => panic!("not values: {other:?}"),
+    }
+}
+
+/// **B478h.** The page's first image is the first image the plan draws,
+/// wherever it is: a gallery's first thumbnail (its others stay lazy), an
+/// image in a lens nested through a reference. An item that draws no image
+/// marks none and says so, so a listing asks its next row.
+#[test]
+fn the_first_image_mark_reaches_galleries_and_nested_lenses() {
+    let image = Uuid::now_v7();
+    let mut support = Support::default();
+    support.files.insert(
+        image,
+        json!({ "id": image.to_string(), "url": "/files/a.jpg", "path": "a.jpg", "mime": "image/jpeg" }),
+    );
+    let pics = vec![FieldDefinition::new("pics", FieldType::File).label("Pictures")];
+
+    // A gallery: its first image only.
+    let gallery = lens_of(json!([{ "field": "pics", "look": "image_gallery" }]));
+    let shown = item(
+        Uuid::now_v7(),
+        "g",
+        json!({ "pics": [image.to_string(), image.to_string()] }),
+        pics.clone(),
+    );
+    let tree = plan_first(&shown, &gallery, &support);
+    assert!(tree.eager_image);
+    let images = values_of_field(&tree.lens, "pics")[0]["images"].clone();
+    assert_eq!(images[0]["eager"], json!(true), "{images}");
+    assert_eq!(images[0]["high_priority"], json!(true));
+    assert_ne!(images[1]["eager"], json!(true), "{images}");
+
+    // No image to draw: nothing marked, and the tree says so.
+    let empty = item(Uuid::now_v7(), "g", json!({ "pics": [] }), pics.clone());
+    assert!(!plan_first(&empty, &gallery, &support).eager_image);
+    let single = lens_of(json!([{ "field": "pics", "look": "image" }]));
+    assert!(!plan_first(&empty, &single, &support).eager_image);
+
+    // An image in the lens a reference draws.
+    let inner = Uuid::now_v7();
+    support.items.insert(
+        inner,
+        item(
+            inner,
+            "node",
+            json!({ "pics": [image.to_string()] }),
+            pics.clone(),
+        ),
+    );
+    support
+        .lenses
+        .insert(("node".into(), lens::FULL.into()), single.clone());
+    let root = item(
+        Uuid::now_v7(),
+        "root",
+        json!({ "next": [inner.to_string()] }),
+        vec![FieldDefinition::new("next", FieldType::RecordReference("node".into())).label("Next")],
+    );
+    let refs = lens_of(json!([{ "field": "next", "look": "reference_lens" }]));
+    let tree = plan_first(&root, &refs, &support);
+    assert!(tree.eager_image);
+    let Target::Lens { node } = &next_or_targets(&tree.lens, "next")[0] else {
+        panic!("the reference is drawn through its lens");
+    };
+    assert_eq!(values_of_field(node, "pics")[0]["eager"], json!(true));
+}
+
+fn next_or_targets(node: &LensNode, field: &str) -> Vec<Target> {
+    match &node.fields().find(|f| f.field == field).unwrap().values {
+        Prepared::Targets { targets } => targets.clone(),
+        other => panic!("not targets: {other:?}"),
+    }
+}

@@ -440,6 +440,7 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
                 exposed_form: String::new(),
                 default_title: false,
                 instance: Some(format!("tile-{}", tile.machine_name)),
+                eager_first_image: false,
             },
             &effective,
         )

@@ -1807,6 +1807,9 @@ impl AppState {
             db.clone(),
         )));
 
+        if enabled_set.contains("trovato_image_styles") {
+            services::image_style::set_serving(true);
+        }
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
@@ -1869,6 +1872,7 @@ impl AppState {
             content_lock.clone().filter(|_| content_lock_enabled),
             audit.clone(),
         );
+        cron.set_image_styles(image_styles.is_some());
         cron.set_email_service(email.clone());
         cron.set_message_service(message.clone());
         cron.set_archive_worker(services::data_export::ArchiveWorker {
@@ -2152,6 +2156,14 @@ impl AppState {
             warn!(error = %e, "failed to load lens configurations; every type draws its default");
         }
 
+        // The image styles and sets (`services::image_style`), which every
+        // derivative address and image look reads synchronously.
+        if state.inner.image_styles.is_some()
+            && let Err(e) = crate::services::image_style::reload(state.db()).await
+        {
+            warn!(error = %e, "failed to load image styles; only synthesised widths resolve");
+        }
+
         // Cache generations (`cache::generation`): writes from here bump, and
         // a bump from any server clears that cache here. A single server runs
         // this too; it then only ever sees its own bumps.
@@ -2286,6 +2298,14 @@ impl AppState {
             CacheKind::Lenses => {
                 if let Err(e) = crate::display::store::reload(self.db()).await {
                     warn!(error = %e, "failed to reload lens configurations after a bump");
+                    return false;
+                }
+            }
+            CacheKind::ImageStyles => {
+                if self.inner.image_styles.is_some()
+                    && let Err(e) = crate::services::image_style::reload(self.db()).await
+                {
+                    warn!(error = %e, "failed to reload image styles after a bump");
                     return false;
                 }
             }

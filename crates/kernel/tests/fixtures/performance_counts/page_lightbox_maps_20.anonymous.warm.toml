@@ -12,9 +12,9 @@ renders = 1
 count = 4
 sql = "commit"
 
-["page_lightbox_maps_20.anonymous.warm".statements."select:file_managed:91b0d142"]
+["page_lightbox_maps_20.anonymous.warm".statements."select:file_managed:e2db8225"]
 count = 3
-sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
 
 ["page_lightbox_maps_20.anonymous.warm".statements."select:select:2fbe8432"]
 count = 4

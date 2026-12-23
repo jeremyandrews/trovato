@@ -1000,6 +1000,7 @@ pub async fn execute_and_render(
                 exposed_form: filter_form.clone(),
                 default_title: true,
                 instance: None,
+                eager_first_image: true,
             };
             page_assets = crate::display::spread_render::render(state, page, &effective).await;
             page_assets.html.clone()

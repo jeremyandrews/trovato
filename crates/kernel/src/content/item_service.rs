@@ -693,6 +693,10 @@ struct ManagedFileRefs {
     filemime: String,
     filesize: i64,
     alt_text: Option<String>,
+    /// Its upright size in pixels, when it is an image whose size is recorded.
+    width: Option<i32>,
+    /// See [`Self::width`].
+    height: Option<i32>,
     /// The site the file belongs to: a file of another site is never served,
     /// listed or attached, and answers as a missing file does.
     tenant_id: Uuid,
@@ -711,7 +715,8 @@ pub struct RowFile {
 
 impl ManagedFileRefs {
     /// The file as a template reads it: `{id, url, path, filename, mime,
-    /// size, alt}`, `size` in bytes. `path` is the file's place in the file
+    /// size, alt, width, height}`, `size` in bytes, `width` and `height` its
+    /// upright size in pixels (null when unknown). `path` is the file's place in the file
     /// store (its URI after `local://`), what `/files/styles/<style>/<path>`
     /// and the `image_style_url` template function name a derivative by.
     fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
@@ -723,13 +728,15 @@ impl ManagedFileRefs {
             "mime": self.filemime,
             "size": self.filesize,
             "alt": self.alt_text,
+            "width": self.width,
+            "height": self.height,
         })
     }
 }
 
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
-const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, \
+const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, \
      COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
      FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) GROUP BY f.id";

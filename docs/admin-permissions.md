@@ -383,6 +383,20 @@ API mirrors this: `GET /api/v1/redirects` and `GET /api/v1/redirect/{id}` take
 `DELETE /api/v1/redirect/{id}` take `administer redirects` and the
 `X-CSRF-Token` header.
 
+## Image styles
+
+| Route | Method | Permission |
+|---|---|---|
+| `/admin/config/image-styles`, the styles and image sets | GET | `administer image styles` |
+| `/admin/config/image-styles/add`, `/{name}/edit` and `/{name}/delete` | GET, POST | `administer image styles` |
+| `/admin/config/image-styles/sets/add`, `/sets/{name}/edit` and `/sets/{name}/delete` | GET, POST | `administer image styles` |
+| `/admin/config/image-styles/preview`, the live preview of a style | GET | `administer image styles` |
+
+The permission is declared by `trovato_image_styles`, so it is not grantable on
+a site where that plugin is disabled, where the routes 404 too (B478h). Every
+write checks the form's CSRF token. The preview draws the newest image the
+viewer may be served, so it shows nothing the viewer could not fetch.
+
 ## Appearance
 
 | Route | Method | Permission |

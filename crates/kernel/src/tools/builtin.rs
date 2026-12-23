@@ -49,6 +49,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     registry.register(proposal_get())?;
     super::item_ops::register(registry)?;
     super::content_type_ops::register(registry)?;
+    super::image_style_ops::register(registry)?;
     Ok(())
 }
 

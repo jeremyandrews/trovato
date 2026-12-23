@@ -3149,3 +3149,41 @@
 .ai-profile-group {
     margin-block: var(--space-4);
 }
+
+/* The image style and image set editors (B478h): the form beside its
+   preview on a wide screen, below it on a narrow one. */
+.image-style-editor {
+    display: grid;
+    gap: 1rem;
+    grid-template-columns: minmax(0, 1fr);
+}
+
+@media (min-width: 64rem) {
+    .image-style-editor {
+        grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+        align-items: start;
+    }
+}
+
+.image-style-preview img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+}
+
+.image-style-preview figure {
+    margin: 0 0 1rem;
+}
+
+.image-set-preview__markup {
+    max-width: 100%;
+    overflow-x: auto;
+    white-space: pre;
+    font-size: 0.8125rem;
+}
+
+.image-style-effect {
+    display: grid;
+    gap: 0 1rem;
+    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+}
