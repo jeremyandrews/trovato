@@ -13,7 +13,7 @@ and `trovato plugin disable <name>`.
 |---|---|---|
 | `trovato_ai` | AI assist on edit forms and AI field rules, through the site's AI providers | [AI](ai.md) |
 | `trovato_audit_log` | A record of who changed content, accounts and permissions | [Audit log](audit-log.md) |
-| `trovato_blog` | A blog content type with tags, and `/blog` | [Blog](blog.md) |
+| `trovato_blog` | A blog content type with tags, and `/blog` | [Blog posts](blog-posts.md) |
 | `trovato_captcha` | Checks a Cloudflare Turnstile token on form submissions (no widget yet) | [CAPTCHA](captcha.md) |
 | `trovato_categories` | Categories and their terms | [Categories](categories.md) |
 | `trovato_comments` | Threaded comments with moderation | [Comments](comments.md) |

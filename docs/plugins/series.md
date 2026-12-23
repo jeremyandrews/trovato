@@ -1,6 +1,6 @@
 # Series navigation
 
-The `trovato_series` plugin links the posts of a blog series together. On a
+The `trovato_series` plugin links a series of blog posts together. On a
 blog post that belongs to a series, it adds a box saying which part of the
 series this is ("Part 2 of 5 in the series ...") with links to the previous and
 the next post. A site with multi part articles wants it so readers can follow
@@ -12,13 +12,13 @@ them in order.
 
 The plugin has no settings and no admin screen. It works from one field:
 
-- Add a text field with the machine name `field_series_title` to the **Blog
-  Post** type (**Structure, Content types**, `/admin/structure/types`, then the
-  type's fields). The `blog` type from the blog plugin does not have this field
+- Add a text field with the machine name `field_series_title` to the
+  **Blog Post** type (**Structure, Content types**, `/admin/structure/types`, then the
+  type's fields). The `blog` type from `trovato_blog` does not have this field
   until you add it.
 - Give every post of one series exactly the same value in that field.
 
-Posts are ordered by when they were created, oldest first. Only blog items are
+Posts are ordered by when they were created, oldest first. Only blog posts are
 looked at, and only published ones.
 
 ## Permissions
@@ -40,4 +40,4 @@ The previous and next links point at `/item/<id>`, not at the posts' aliases.
 
 ## More
 
-- [Blog](blog.md) is the post type this plugin works on.
+- [Blog posts](blog-posts.md) are what this plugin works on.

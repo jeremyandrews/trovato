@@ -1,9 +1,9 @@
-# Blog
+# Blog posts
 
 The `trovato_blog` plugin gives the site a **Blog Post** content type (`blog`)
 with a required **Body** and any number of **Tags**, and a listing of posts at
 `/blog`. Each author and each tag gets a listing too, and every listing has an
-RSS and an Atom feed. A site wants it for news, announcements or a plain blog,
+RSS and an Atom feed. A site wants it for news, announcements or any run of dated blog posts,
 without building the type and the gather by hand.
 
 **On by default:** yes. The default applies only when a site first discovers the plugin; turn it on or off at **Plugins** (`/admin/plugins`) or with `trovato plugin enable trovato_blog` / `trovato plugin disable trovato_blog`.
@@ -38,7 +38,7 @@ included, without these.
 
 It works at once: the type is there to write in, and `/blog` lists published
 posts, showing "No blog posts yet." until there is one. The plugin also
-declares a **Blog** menu link to `/blog` for anyone with `access content`.
+declares a menu link to `/blog` for anyone with `access content`.
 
 ## More
 

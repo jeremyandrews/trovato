@@ -2,7 +2,7 @@
 
 The `trovato_categories` plugin turns on the screens for categories and their
 tags. A category is a named list of tags, flat or in a hierarchy, that items are
-filed under through a tag field, such as the blog's **Tags**. The categories
+filed under through a tag field, such as the **Tags** field of blog posts. The categories
 themselves, and the service that stores them, are the kernel's; this plugin
 switches on the admin screens, the JSON API and the `/topics` page.
 
@@ -51,4 +51,4 @@ the API and `/topics` answer 404.
 ## More
 
 - [Part 2: Ritrovo arrives](../tutorial/part-02-ritrovo-importer.md) shows the topics an importer files conferences under.
-- [Blog](blog.md) files posts under the **Tags** category.
+- [Blog posts](blog-posts.md) are filed under the **Tags** category.
