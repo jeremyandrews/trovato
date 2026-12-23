@@ -333,6 +333,24 @@ pub async fn inject_site_context_for(
     context: &mut tera::Context,
     path: &str,
 ) {
+    inject_site_context_with_sections(state, session, viewer, context, path, None).await;
+}
+
+/// [`inject_site_context_for`] for a route that draws a body of its own (a
+/// gather page, a page a plugin draws) whose headings a section menu tile may
+/// list: `sections` holds the body, anchored only if a tile asks for its
+/// headings. The route then draws its page from
+/// [`crate::content::headings::PageSections::into_parts`] and, when headings
+/// were asked for, passes the finished page through
+/// [`crate::content::headings::settle`].
+pub async fn inject_site_context_with_sections(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    context: &mut tera::Context,
+    path: &str,
+    sections: Option<&crate::content::headings::PageSections>,
+) {
     // Load site name and slogan in a single query: on a site's own host,
     // the site's own name and slogan.
     let all_config = SiteConfig::all_shown_here(state.db()).await;
@@ -643,6 +661,7 @@ pub async fn inject_site_context_for(
         translations: translations.as_deref(),
         current_item: current_item.as_ref(),
         headings: headings.as_deref(),
+        sections,
         route_args: route_args.as_ref(),
         assets: &tile_assets,
         visitor_chat,

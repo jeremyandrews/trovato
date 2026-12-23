@@ -89,6 +89,8 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         // `/tpa/form`, which does not ask: the two together are what proves
         // theming is opt-in rather than the new default.
         MenuRoute::route("GET", "/tpa/themed", "show_themed").title("A themed page"),
+        // A themed page with sections, for a section menu tile (B626).
+        MenuRoute::route("GET", "/tpa/sections", "show_sections").title("A page with sections"),
         // Status messages for the visitor (`ApiResponse::messages`, B85b):
         // a JSON answer whose messages show on the next page, and a themed
         // page that shows its own at once. Public, like the forms above.
@@ -151,6 +153,7 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
         "submit_pipeline_form" => submit_pipeline_form(&request),
         "show_tree" => show_tree(),
         "show_themed" => show_themed(),
+        "show_sections" => show_sections(),
         "send_message" => send_message(),
         "show_themed_message" => show_themed_message(),
         "show_admin_dashboard" => show_admin_dashboard(),
@@ -273,6 +276,18 @@ fn show_themed() -> ApiResponse {
     ApiResponse::themed(
         "A Themed Plugin Page",
         "<p id=\"plugin-content\">content from the plugin</p>",
+    )
+}
+
+/// A themed page with three second level headings and a third level one,
+/// one of them with an id of its own, for a section menu tile (B626).
+fn show_sections() -> ApiResponse {
+    ApiResponse::themed(
+        "A Page With Sections",
+        "<h2>Getting there</h2><p>By train.</p>\
+         <h3>From the station</h3><p>On foot.</p>\
+         <h2 id=\"where-to-stay\">Staying</h2><p>A hotel.</p>\
+         <h2>Going home</h2><p>By train again.</p>",
     )
 }
 

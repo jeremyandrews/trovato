@@ -1043,7 +1043,20 @@ pub async fn execute_and_render(
             crate::middleware::language::text_direction_for_language(lang),
         );
     }
-    super::helpers::inject_site_context(state, session, &mut context, base_path).await;
+    // The page's body goes in with the context, so a section menu tile can
+    // list its headings; it is read, and given ids, only if one does.
+    let viewer = super::helpers::get_user_context(session, state).await;
+    let sections = crate::content::headings::PageSections::new(content_html);
+    super::helpers::inject_site_context_with_sections(
+        state,
+        session,
+        &viewer,
+        &mut context,
+        base_path,
+        Some(&sections),
+    )
+    .await;
+    let (content_html, headings) = sections.into_parts();
     super::helpers::merge_page_assets(
         state.theme(),
         &mut context,
@@ -1087,6 +1100,10 @@ pub async fn execute_and_render(
             tracing::error!(error = %e, "failed to render a gather page");
             GatherPageError::Failed("This page could not be displayed.".to_string())
         })?;
+    let page_html = match headings {
+        Some(headings) => crate::content::headings::settle(page_html, &headings),
+        None => page_html,
+    };
 
     Ok(Html(page_html))
 }

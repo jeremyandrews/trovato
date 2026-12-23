@@ -26,6 +26,7 @@ const TILE_TYPES: &[&str] = &[
     "chat",
     "user_login",
     "search_form",
+    "section_menu",
 ];
 
 /// A stored tile, as a record would describe it.
@@ -86,6 +87,10 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
     }
     if tile_type == "language_switcher" {
         switcher_languages(&config).map_err(|message| anyhow::anyhow!("config.{message}"))?;
+    }
+    if tile_type == "section_menu" {
+        crate::models::tile::section_menu_settings(&config)
+            .map_err(|message| anyhow::anyhow!("config: {message}"))?;
     }
     let visibility = r
         .visibility
