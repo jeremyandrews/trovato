@@ -275,7 +275,13 @@ not fit in a row:
   `crates/kernel/src/state.rs`, `docs/cli-reference.md` and
   `crates/kernel/tests/tenant_isolation_test.rs` conflict because each pull
   request adds a command, a field or a table row next to the last one: keep
-  both, then build.
+  both, then build. `crates/kernel/src/tenant_scope/inventory.rs` keeps
+  `TABLES` sorted by name, so two new tables conflict only when their names
+  are neighbours; keep both in order, and the inventory tests
+  (`the_registry_is_sorted_and_names_each_table_once` and the two that hold it
+  to the migrations) say what is out of place. A design record that a series
+  of pull requests writes in parts (`docs/design/themes.md`,
+  `docs/design/hosted-tenancy.md`) gains a section per part: keep both.
 
 ## Performance tests
 

@@ -104,6 +104,8 @@ never a hand merge. The detail is in
 | `UPGRADING.md` | hand written | Keep both entries, yours first: the newest is at the top. |
 | `docs/admin/inventory.md` | hand written | Keep both sides' rows, then `cargo test -p trovato-kernel --lib admin_design_tests`. |
 | `docs/cli-reference.md`, `crates/kernel/src/main.rs`, `crates/kernel/src/state.rs`, `crates/kernel/tests/tenant_isolation_test.rs` | hand written | Keep both sides: each pull request adds its own command, field or rows. Then `cargo build`. |
+| `crates/kernel/src/tenant_scope/inventory.rs` | hand written | Keep both sides' entries, sorted by name, then `cargo test -p trovato-kernel --lib inventory`. |
+| `docs/design/themes.md`, `docs/design/hosted-tenancy.md` | hand written | Keep both: each part of a series adds its own section or table row. |
 
 `scripts/changelog-check.sh` warns, and never fails, on a pull request that
 changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
