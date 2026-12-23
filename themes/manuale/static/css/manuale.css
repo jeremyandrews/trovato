@@ -788,6 +788,10 @@ a {
     margin-inline-end: 1rem;
 }
 
+.scheme-choice label:last-child {
+    margin-inline-end: 0;
+}
+
 /* Each part of the footer on its own line, evenly apart. */
 .site-footer {
     display: flex;
@@ -799,7 +803,7 @@ a {
     margin-block: 0;
 }
 
-/* From 48rem the footer is one row: each tile, the menu, the site's line,
+/* From 48rem the footer is one row: the menu, each tile, the site's line,
    then the colour scheme at the inline end. */
 @media (min-width: 48rem) {
     .footer {
@@ -827,12 +831,7 @@ a {
         flex: 1 0 100%;
     }
 
-    .site-footer > .region--footer_top {
-        order: -2;
-    }
-
     .site-footer > .region--footer {
-        order: -1;
         max-inline-size: 100%;
     }
 }
@@ -862,7 +861,11 @@ a {
     padding: 0 2.5rem 2rem;
 }
 
+/* One filled button to a card: the other way in is outlined. */
 .login-card__passkey .login-form__submit {
+    color: var(--accent);
+    background: transparent;
+    border: 0.0625rem solid var(--accent);
     border-radius: var(--radius);
 }
 
@@ -1025,11 +1028,28 @@ button.form-submit {
     --pb-note: var(--surface);
     --pb-warn: var(--warn);
     --pb-ok: var(--ok);
-    /* A deep band of the accent's own hue: white on it passes in both
-       modes, whatever the palette (its lightness and chroma are fixed). */
-    --pb-deep: oklch(from var(--accent) 0.32 min(c, 0.08) h);
+    --pb-deep: #2b2b2b;
     --pb-on-deep: white;
     --pb-hero: var(--pb-deep);
+}
+
+/* A deep band of the accent's own hue: white on it passes in both modes,
+   whatever the palette (its lightness and chroma are fixed). */
+@supports (color: oklch(from red l c h)) {
+    :root {
+        --pb-deep: oklch(from var(--accent) 0.32 min(c, 0.08) h);
+    }
+}
+
+/* The focus ring is the accent, which a band of the accent's hue hides. */
+.pb-cta--fullWidth .pb-cta__button:focus-visible,
+.pb-hero--standard .pb-hero__cta:focus-visible,
+.pb-bg--dark > .pb-text-block :focus-visible {
+    outline-color: var(--pb-on-deep);
+}
+
+.pb-bg--brand > .pb-text-block :focus-visible {
+    outline-color: var(--pb-on-accent);
 }
 
 /* A page composed of sections is no post: it carries no date or author. */
@@ -1038,10 +1058,11 @@ button.form-submit {
 }
 
 .pb-hero.pb-hero--minimal {
+    margin-block: clamp(0.5rem, 2.5vw, 2.25rem);
     padding-block: 0.25rem;
     padding-inline: clamp(1rem, 0.5rem + 2vw, 2rem) 0;
     text-align: start;
-    border-inline-start: 0.5rem solid var(--accent);
+    border-inline-start: 0.25rem solid var(--accent);
 }
 
 .pb-hero--minimal .pb-hero__content {
@@ -1062,7 +1083,6 @@ button.form-submit {
     padding-block-start: 0.75rem;
     font-size: clamp(1.125rem, 1rem + 0.6vw, 1.5rem);
     line-height: 1.4;
-    color: var(--text-muted);
     opacity: 1;
 }
 
@@ -1077,6 +1097,15 @@ button.form-submit {
 
 .pb-hero--minimal .pb-hero__cta {
     margin-block-start: 1.5rem;
+    padding: 0.875rem 1.75rem;
+    font-size: 1.125rem;
+}
+
+/* On the deep band the accent would sink: the button is the band's words,
+   reversed. */
+.pb-hero--standard .pb-hero__cta.pb-hero__cta {
+    color: var(--pb-deep);
+    background: var(--pb-on-deep);
 }
 
 :is(.pb-hero__cta, .pb-cta__button):hover {
@@ -1101,6 +1130,15 @@ button.form-submit {
 
 .pb-section.pb-section--pad-large {
     padding: calc(3 * var(--ma-gap)) 0;
+}
+
+/* Two sections on the page's own ground share one space, not two. */
+.pb-section:not([class*="pb-bg--"]) + .pb-section:not([class*="pb-bg--"]) {
+    padding-block-start: 0;
+}
+
+.pb-cta.pb-cta:last-child {
+    margin-block-end: 0;
 }
 
 .pb-section.pb-section--width-wide > * {
@@ -1198,7 +1236,7 @@ button.form-submit {
 .pb-cards--compact .pb-card.pb-card {
     background: none;
     border: 0;
-    border-block-start: 0.125rem solid var(--text);
+    border-block-start: var(--ma-hairline);
     border-radius: 0;
 }
 
@@ -1215,7 +1253,11 @@ button.form-submit {
 }
 
 .pb-cards--compact .pb-card__text {
-    margin: 0;
+    margin-block-end: 0.5rem;
+}
+
+.pb-cards--compact .pb-card__text:last-child {
+    margin-block-end: 0;
 }
 
 /* The full width call to action: a deep band, its button at the end. */

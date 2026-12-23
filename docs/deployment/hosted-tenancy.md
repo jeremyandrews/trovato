@@ -820,7 +820,8 @@ What a load changes:
 
 - It writes the files above that differ from what the network holds, and
   nothing else. A second load reports `Imported 0 config entities` and
-  `0 stored`, and clears no cache.
+  `0 stored`. Like any import, it still tells the servers to drop their cached
+  copies, so the next requests on every site read the database.
 - It puts back any of these the admin has edited since: the page, the theme
   choice and settings, the footer's contact line. Change the files, not the
   page in the item editor.

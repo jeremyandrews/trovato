@@ -160,6 +160,41 @@ async fn other_site(app: &TestApp) -> (String, Uuid) {
     (site.primary_domain.expect("an address"), site.tenant.id)
 }
 
+/// A hosted site that has set nothing, so shows whatever it inherits: its
+/// host.
+async fn plain_site(app: &TestApp) -> String {
+    let owner = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO users (id, name, mail, pass) VALUES ($1, 'plain', 'p@example.invalid', '')",
+    )
+    .bind(owner)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    trovato_kernel::services::tenant_service::create_site(
+        &app.db,
+        "Plain",
+        "plain",
+        owner,
+        Some(NETWORK_HOST),
+        Some(NETWORK_HOST),
+        None,
+    )
+    .await
+    .expect("create a site")
+    .primary_domain
+    .expect("an address")
+}
+
+/// The header, menu included, and the footer of a page.
+fn frame(page: &str) -> [&str; 2] {
+    ["header", "footer"].map(|tag| {
+        let start = page.find(&format!("<{tag}")).expect("the start of it");
+        let end = page.rfind(&format!("</{tag}>")).expect("the end of it");
+        &page[start..end]
+    })
+}
+
 #[test]
 fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
     run_test(async {
@@ -185,8 +220,14 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
         })
         .await;
         let (host, site) = other_site(&app).await;
+        let plain = plain_site(&app).await;
         common::settle_cache_generations().await;
         let site_before = settings(&app, site).await;
+        let (_, plain_before) = get(&app, &plain, "/").await;
+        assert!(
+            frame(&plain_before)[0].contains("blog\""),
+            "a plugin's own link in its menu: {plain_before}"
+        );
 
         let (config, files) = load(&url, uploads.path()).await;
         assert!(!config.contains("warning"), "{config}");
@@ -259,6 +300,13 @@ fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
         assert!(neighbour.contains("/static/themes/foglio/css/foglio.css"));
         assert!(!neighbour.contains("manuale") && !neighbour.contains("Good websites"));
         assert_eq!(settings(&app, site).await, site_before);
+        // So is one that chose nothing, which would show what it inherited.
+        let (status, bare) = get(&app, &plain, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        for network in ["manuale", "Good websites", "hosting@trovato.site"] {
+            assert!(!bare.contains(network), "{network} on another site: {bare}");
+        }
+        assert_eq!(frame(&bare), frame(&plain_before));
 
         // Loading again changes nothing.
         let looks = look_revisions(&app).await;

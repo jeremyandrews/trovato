@@ -38,6 +38,9 @@ msgstr "Trova su OpenStreetMap"
 msgid "Light"
 msgstr "Chiaro"
 
+msgid "Log in"
+msgstr "Accedi"
+
 msgid "Login"
 msgstr "Accedi"
 

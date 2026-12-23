@@ -730,7 +730,7 @@ enum ConfigAction {
         #[arg(long)]
         site: Option<String>,
         /// Leave out every entity already stored as its file says, counted
-        /// as `unchanged` (always so with --site).
+        /// as `unchanged` (always so with --site). A role is always written.
         #[arg(long)]
         skip_unchanged: bool,
     },

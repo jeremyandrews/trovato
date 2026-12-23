@@ -809,7 +809,8 @@ pub async fn import_config(
 
 /// [`import_config`], leaving out every entity already stored exactly as its
 /// file says, as an import into one site always does: a second import of the
-/// same set counts them all as `unchanged` and writes nothing.
+/// same set counts them all as `unchanged` and writes nothing. A role is
+/// always written: it has no exported form here to compare with.
 pub async fn import_changed_config(
     storage: &dyn ConfigStorage,
     pool: &PgPool,
