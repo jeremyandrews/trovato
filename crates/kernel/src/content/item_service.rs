@@ -1147,9 +1147,9 @@ impl ItemService {
             .await
     }
 
-    /// [`Self::create`] for a new group: its counts and creator membership
-    /// are written in the item's own transaction
-    /// ([`crate::group::GroupService::create_group`]).
+    /// [`Self::create`] with a seed the caller made: a new group's
+    /// ([`crate::group::GroupService::create_group`]) or a new item's in a
+    /// group. The seed is written in the item's own transaction.
     pub(crate) async fn create_seeded(
         &self,
         input: CreateItem,
@@ -1160,6 +1160,10 @@ impl ItemService {
             .await
     }
 
+    /// The one create every route ends in. An item whose type is a group type
+    /// this site sees is a new group: when the caller passed no `group` seed,
+    /// it gets the seed of one `user` creates, so whoever creates a group by
+    /// any route becomes its first member (BG128).
     async fn create_inner(
         &self,
         mut input: CreateItem,
@@ -1338,6 +1342,19 @@ impl ItemService {
             }
         }
 
+        // The types are this server's copy, so an ordinary item asks the
+        // database nothing here.
+        let new_group = match group {
+            Some(_) => None,
+            None => match self.inner.groups.types().await?.get(&input.item_type) {
+                Some(t) => {
+                    Some(crate::group::GroupSeed::for_new_group(&self.inner.pool, t, user).await?)
+                }
+                None => None,
+            },
+        };
+        let group = group.or(new_group.as_ref());
+
         // Create the item in the database
         let item = Item::create_with_file_refs(
             &self.inner.pool,
@@ -1350,6 +1367,11 @@ impl ItemService {
             Some(self.adoption(media.as_ref())),
         )
         .await?;
+
+        // Before any tap below reads the new group as its creator.
+        if let Some(group) = group {
+            group.forget_creator(&self.inner.groups).await;
+        }
 
         self.write_alias(&item, true).await;
 
@@ -1372,6 +1394,11 @@ impl ItemService {
         info!(item_id = %item.id, item_type = %item.item_type, "item created");
         self.audit("create", item.id, Some(user), Self::audit_details(&item))
             .await;
+        // After `tap_item_insert`, so a plugin hears of the group before it
+        // hears of its member.
+        if let Some(group) = group {
+            group.announce(self, &item).await;
+        }
         Ok(item)
     }
 
@@ -1521,6 +1548,22 @@ impl ItemService {
             warn!(item_id = %copy.id, error = %e, "failed to remove an unfinished clone's alias");
         }
         self.invalidate(copy.id);
+        self.forget_deleted_group(&copy.item_type).await;
+    }
+
+    /// Drop the grants computed with the group type `item_type` (B298b), after
+    /// an item of that type is deleted: a group item takes its memberships
+    /// with it (the delete trigger).
+    ///
+    /// Whatever site the delete runs on (the CLI, the network host): every
+    /// owner's type of that name, read from this server's copy. Nothing for
+    /// a type that is not a group type.
+    async fn forget_deleted_group(&self, item_type: &str) {
+        if let Ok(owners) = self.inner.groups.owners_of(item_type).await {
+            for owner in owners {
+                self.inner.groups.forget_type(item_type, owner).await;
+            }
+        }
     }
 
     /// `"Copy of {title}"`, in `lang`, through the kernel's translation
@@ -3168,17 +3211,7 @@ impl ItemService {
         if deleted {
             // Invalidate cache
             self.invalidate(id);
-            // A group item takes its memberships with it (the delete
-            // trigger): the grants computed with its type are dropped
-            // (B298b).
-            // Whatever site the delete runs on (the CLI, the network host):
-            // every owner's type of that name, read from this server's copy.
-            // Only the owners of a type of that name are retired.
-            if let Ok(owners) = self.inner.groups.owners_of(&item.item_type).await {
-                for owner in owners {
-                    self.inner.groups.forget_type(&item.item_type, owner).await;
-                }
-            }
+            self.forget_deleted_group(&item.item_type).await;
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))
                 .await;

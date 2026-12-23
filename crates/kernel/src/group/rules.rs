@@ -1231,6 +1231,9 @@ struct Inner {
     /// the application state has built it. Unbound, grants are not cached
     /// and the predicate is built from the types alone, as in B298a.
     cache: std::sync::OnceLock<CacheLayer>,
+    /// Sees every membership event with the tenant scope it ran in; set only
+    /// by tests. Here because both services that send events share it.
+    probe: std::sync::OnceLock<super::EventProbe>,
 }
 
 impl GroupRules {
@@ -1242,6 +1245,7 @@ impl GroupRules {
                 cached: RwLock::new((None, 0)),
                 epoch: AtomicU64::new(0),
                 cache: std::sync::OnceLock::new(),
+                probe: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -1397,6 +1401,19 @@ impl GroupRules {
             type_epochs.first()?,
         );
         serde_json::from_str(&cache.get(&key).await?).ok()
+    }
+
+    /// Watch every membership event: what
+    /// [`super::GroupService::set_event_probe`] sets.
+    pub(super) fn set_event_probe(&self, probe: super::EventProbe) {
+        let _ = self.inner.probe.set(probe);
+    }
+
+    /// Show a membership event to the probe, when a test set one.
+    pub(super) fn probe_event(&self, json: &str) {
+        if let Some(probe) = self.inner.probe.get() {
+            probe(json, crate::tenant_scope::tenant());
+        }
     }
 
     /// Retire `user_id`'s cached grants: their memberships or individual
