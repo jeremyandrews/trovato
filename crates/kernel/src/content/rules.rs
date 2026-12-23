@@ -120,7 +120,14 @@ impl From<Rule> for TypeRule {
 
 impl PartialEq<Rule> for TypeRule {
     fn eq(&self, other: &Rule) -> bool {
-        *self == Self::from(other.clone())
+        match (self, other) {
+            (Self::AtLeastOne(a), Rule::AtLeastOne(b)) => a == b,
+            (Self::Compare(a), Rule::Compare(b)) => a == b,
+            (Self::RequiredWhen(a), Rule::RequiredWhen(b)) => {
+                a.field == b.field && a.when.all() == std::slice::from_ref(&b.when)
+            }
+            _ => false,
+        }
     }
 }
 

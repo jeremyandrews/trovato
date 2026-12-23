@@ -22,7 +22,7 @@
 //!   and no bytes are stored. Images are published with alt text, except one
 //!   in ten published as decorative without it and one in ten unpublished
 //!   without it and not decorative, the rows a "missing alt text" listing
-//!   finds ([`media_sql`]). With `--media 0` (the default) the marker is the
+//!   finds. With `--media 0` (the default) the marker is the
 //!   one a site generated before the option holds;
 //! - the site marked installed, its front page set to `/blog`;
 //! - an `account.created` security event for every account, the
@@ -60,7 +60,7 @@ pub struct GenerateOptions {
     pub tags: u64,
     /// Members (the administrator is extra).
     pub users: u64,
-    /// Media items of the five default media types ([`media_sql`]). Left
+    /// Media items of the five default media types, mostly images. Left
     /// out of the marker when 0, so a site generated before the option keeps
     /// the marker it was written with.
     #[serde(skip_serializing_if = "is_zero")]
