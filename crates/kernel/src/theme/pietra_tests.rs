@@ -404,3 +404,32 @@ fn a_reply_at_depths_one_to_three_says_whom_it_answers_for_a_phone() {
         "{html}"
     );
 }
+
+/// The first replies of a later page have no parent card on it, so the line
+/// that says so shows at every width: only a line naming a comment on this
+/// page is hidden where the reply sits inside that comment's card.
+#[test]
+fn a_reply_whose_parent_is_on_an_earlier_page_says_so_at_every_width() {
+    for depth in 1..=3 {
+        let html = pietra_render(
+            "elements/comments.html",
+            serde_json::json!({
+                "total": 60, "item_id": "i1", "can_reply": false, "comment_outcome": "", "can_comment": false,
+                "comments_open": true, "user_logged_in": true, "comment_page": 2, "comment_pages": 2, "current_path": "/item/i1",
+                "comments": [{ "id": "c1", "depth": depth, "author_name": "Bruno", "created": 1_764_000_000,
+                               "body_html": "<p>Brava.</p>", "in_reply_to_earlier_page": true,
+                               "replies_follow": false, "lists_closed": 0 }],
+            }),
+        );
+        assert!(
+            html.contains(
+                "<p class=\"comment__in-reply-to\">In reply to a comment on an earlier page</p>"
+            ),
+            "depth {depth}: {html}"
+        );
+        assert!(
+            !html.contains("comment__in-reply-to--near"),
+            "depth {depth}: {html}"
+        );
+    }
+}

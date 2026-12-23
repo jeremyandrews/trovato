@@ -620,7 +620,8 @@ th, td {
 }
 
 /* Above 30rem a reply at depths 1 to 3 sits inside its parent's card,
-   which says whom it answers. */
+   which says whom it answers; one whose parent is on an earlier page has no
+   such card, and its line stays. */
 @media (width > 30rem) {
     .comment__in-reply-to--near {
         display: none;
@@ -632,7 +633,10 @@ th, td {
     line-height: var(--leading);
 }
 
+/* A nested card can be narrower than its three links in a row. */
 .comment__links {
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
     font-size: 0.9375rem;
 }
 

@@ -628,6 +628,7 @@ async fn draw_promoted(
             fields: item.fields,
             files: std::collections::HashMap::new(),
             comments: stories.comments.get(&item.id).copied(),
+            comment_mode: item.comment_mode,
         })
         .collect();
     let aside = match &stories.latest {

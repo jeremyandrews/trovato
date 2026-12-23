@@ -3,10 +3,12 @@
 // its parent's card and deeper replies are sibling cards at depth 3's
 // indent; at 30rem and below no card holds another and every reply says whom
 // it answers; at either width no card runs past the screen's edge and a reply
-// from depth 4 says whom it answers. Then the story page itself: its words at
-// the site's measure, and its lead photo kept when list photos are off.
+// from depth 4 says whom it answers; and just above 30rem, where the nested
+// cards are narrowest, a comment's links stay inside its card. Then the story
+// page itself: its words at the site's measure, and its lead photo kept when
+// list photos are off.
 import { expect } from '@playwright/test';
-import { lineage, open, pages, palettes, test, useSettings } from './demo.mjs';
+import { lineage, open, pages, palettes, signIn, test, useSettings } from './demo.mjs';
 
 if (lineage.includes('pietra')) {
   const [, thread, shows] = pages.find(([name]) => name === 'thread');
@@ -59,6 +61,32 @@ if (lineage.includes('pietra')) {
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
       });
     }
+
+    // The narrowest screen that nests cards leaves a depth 3 comment its
+    // least width, and the journal's owner has all three of its links.
+    test("a comment's links stay in its card at 481", async ({ page }) => {
+      await page.setViewportSize({ width: 481, height: 900 });
+      await signIn(page);
+      await open(page, thread, shows);
+      const comments = await page.locator('.comments__item > .comment').evaluateAll((articles) =>
+        articles.map((article) => {
+          const box = article.getBoundingClientRect();
+          const links = [...article.querySelectorAll(':scope > .comment__footer a')].map((a) => a.getBoundingClientRect());
+          return {
+            depth: Number(article.className.match(/comment--depth-(\d+)/)[1]),
+            links: links.length,
+            past: Math.max(...links.map((link) => link.right)) - box.right,
+            overlap: links.some((a, i) => links.slice(i + 1).some((b) =>
+              a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)),
+          };
+        }));
+      expect(comments.some((c) => c.depth >= 3)).toBe(true);
+      for (const c of comments) {
+        expect(c.links, `depth ${c.depth} has Reply, Edit and Delete`).toBe(3);
+        expect(c.past, `depth ${c.depth}: pixels its links run past its card`).toBeLessThanOrEqual(0);
+        expect(c.overlap, `depth ${c.depth}: links overlap`).toBe(false);
+      }
+    });
   });
 
   // The width of the story's first paragraph and of its lead photo.

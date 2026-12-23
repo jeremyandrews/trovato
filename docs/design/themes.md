@@ -4068,7 +4068,7 @@ count published comments and loaded it with the list.
   command uses 1.6 s of debug CPU with five themes, against 2.6 s with
   four before.
 - **Pietra,** `themes/pietra/`: `theme.toml`, `static/css/pietra.css` and
-  six templates. `macros/pietra.html` holds the avatar (the writer's
+  nine template files. `macros/pietra.html` holds the avatar (the writer's
   initials, first and last word, on `--surface-quote` in a 2.5rem circle,
   hidden from assistive technology, which reads the name beside it) and the
   byline (avatar, the name in the body face's semibold, linked when the
@@ -4085,13 +4085,17 @@ count published comments and loaded it with the list.
   page keeps the kernel's read count and log cell hook. A list story with
   published comments ends with "Comments (n)", the thread heading's own
   words, linking to `#comments` on its page; a story with none has no link,
-  since the row does not know whether its type takes comments.
+  since the row does not know whether its type takes comments. Nor has a
+  story whose thread is not shown (comments hidden by the item or its type,
+  or the comments plugin off): the kernel gives such a row no
+  `item.comment_count`, read from the cached type with no statement added.
   `elements/comment-avatar.html` puts the avatar beside each comment,
   `elements/comment-in-reply-to.html` says whom a reply at depths 1 to 3
   answers, and `comment-page.html` is the kernel's comment pages with the reply page's
   heading "Reply to <name>" and the form in a `section` labelled by it.
-- **The front page** keeps the kernel's `full` list: the newest story whole
-  first, older ones whole below, paged as the front page pages. The
+- **The front page** keeps the kernel's `full` list: sticky stories
+  first, then the newest, each whole, up to the listing's limit and with no
+  further pages, as the promoted list is under every theme. The
   `centered` header names the site, so the front page's own `h1` is kept for
   assistive technology but not shown. `photo` draws as `centered` until part
   (j) uploads a header image.
@@ -4115,7 +4119,10 @@ count published comments and loaded it with the list.
   Pietra shows at every width. At 30rem and below no card holds another:
   each comment is its own card, indented 1rem a level up to depth 3, and a
   reply at depths 1 to 3 says "In reply to <name>" above its body too
-  (hidden above 30rem, where the card it sits in says it). This is the
+  (hidden above 30rem, where the card it sits in says it). A reply whose
+  parent is on an earlier page of the thread has no such card, so its "In
+  reply to a comment on an earlier page" shows at every width. A comment's
+  links wrap, so all three stay inside the narrowest nested card. This is the
   kernel's nested list with CSS (`:has()` on the depth classes), so a
   screen reader still hears each reply's level.
 - **No sidebar option.** Tiles placed in `sidebar` or `sidebar_second`
@@ -4132,7 +4139,8 @@ count published comments and loaded it with the list.
 - **Palettes.** Travertino, Cotto and Oliveto carry the design's key values
   (Travertino's own light surface included) and every other token derived
   by the rules under "The seven themes"; `--warn` and `--error` at the
-  lightness giving 5:1 on `--surface-code`, at chroma 0.107 and 0.16.
+  lightness giving 5:1 on `--surface-code`, `--warn` at chroma 0.106 in the
+  light sets (0.105 in Cotto) and 0.12 in the dark, `--error` at 0.16.
   Moved, because a part (d) rule refused the value:
 
   | Palette, mode | Token | By the rule | Shipped | Why |
@@ -4153,8 +4161,8 @@ count published comments and loaded it with the list.
   checks the six deep thread: a reply to depth 3 inside its parent's card
   at 1440, every card a sibling at 390, no card past the screen's edge at
   either width, "In reply to" shown from depth 4 at both and from depth 1
-  at 390; then the story page's words at the narrow and wide measures, and
-  its lead photo kept with `featured_images` off while the front page's are
+  at 390, and the owner's three links inside each card at 481; then the
+  story page's words at the narrow and wide measures, and its lead photo kept with `featured_images` off while the front page's are
   hidden.
 - **Tests.** `theme/pietra_tests.rs` (Pietra loads with its options,
   palettes and font budget; the byline draws the avatar, the writer and the
