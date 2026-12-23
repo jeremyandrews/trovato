@@ -20,9 +20,9 @@ metadata:
     app.kubernetes.io/name: trovato
     app.kubernetes.io/component: migrate
 spec:
-  # `trovato migrate` waits at most one second for a table lock and tries a
-  # statement again, 20 times, before it rolls back and exits nonzero; then
-  # the Job tries again.
+  # `trovato migrate` gives a statement one second to get its table lock; one
+  # that cannot rolls back its transaction and is tried again, up to 20 tries
+  # in all, before the command exits nonzero; then the Job tries again.
   backoffLimit: 3
   activeDeadlineSeconds: 900
   ttlSecondsAfterFinished: 86400

@@ -104,10 +104,11 @@ exits 0, or exits nonzero on any failure.
 - `--lock-attempts <N>` (default 20) and `--retry-backoff-ms <MS>` (default
   100): a statement cancelled on the lock timeout is tried again in a fresh
   transaction, after a random wait up to the backoff, which doubles each try
-  and is capped at 5 seconds. A migration that is out of attempts fails the
-  command, naming the table and the query of the oldest open transaction
-  holding it; the release that is serving is untouched. The server runs its
-  own start time migrations under the same defaults.
+  and is capped at 5 seconds. Each kernel file and each plugin gets its own
+  attempts. A migration that is out of attempts fails the command, naming the
+  table it waited for and the backend and query of the transaction holding
+  it; the release that is serving is untouched. The server runs its own start
+  time migrations under the same defaults.
 - It refuses when a migration is marked failed (dirty), was edited after it
   was applied, or was applied by a newer release and named incompatible. These
   are checked before anything is applied, so a refusal changes nothing. (On a

@@ -15,12 +15,15 @@
 //! is what lets the previous release run on the schema the next one migrated.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rand::Rng;
 use sqlx::migrate::Migrator;
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use tracing::info;
 
@@ -49,8 +52,10 @@ const BACKOFF_CAP: Duration = Duration::from_secs(5);
 /// transaction rolls back; the run then waits a random time up to the backoff
 /// (doubling each attempt, capped at five seconds) and tries again in a
 /// fresh transaction, up to `attempts` tries in all. While it waits for a lock,
-/// a statement queues every later query on its table, so the timeout is the
-/// longest any query can be held up.
+/// a statement queues every later query on its table, so the timeout bounds how
+/// long a query waits behind a migration that has not got its lock yet. Once it
+/// has the lock, the table waits for the rest of its transaction, so the work a
+/// migration does under an exclusive lock must be short.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
     /// Longest one statement waits for a table lock; zero waits without limit.
@@ -85,6 +90,10 @@ pub struct MigrationLock {
     attempts: u32,
     /// First ceiling of the wait between tries.
     backoff: Duration,
+    /// How a [`Watch`] reaches the database beside `conn`.
+    options: PgConnectOptions,
+    /// The backend of `conn`.
+    pid: i32,
 }
 
 impl MigrationLock {
@@ -98,18 +107,21 @@ impl MigrationLock {
             .await
             .context("failed to get a connection for the migration lock")?
             .detach();
-        Self::lock(conn).await
+        Self::lock(conn, (*pool.connect_options()).clone()).await
     }
 
     /// [`acquire`](Self::acquire) on a connection to `database_url`.
     pub async fn connect(database_url: &str) -> Result<Self> {
-        let conn = PgConnection::connect(database_url)
+        let options: PgConnectOptions = database_url
+            .parse()
+            .context("failed to parse the database URL")?;
+        let conn = PgConnection::connect_with(&options)
             .await
             .context("failed to connect to PostgreSQL")?;
-        Self::lock(conn).await
+        Self::lock(conn, options).await
     }
 
-    async fn lock(mut conn: PgConnection) -> Result<Self> {
+    async fn lock(mut conn: PgConnection, options: PgConnectOptions) -> Result<Self> {
         // Polled, not `pg_advisory_lock`: a backend blocked in that call holds
         // a snapshot for the whole wait, and a `CREATE INDEX CONCURRENTLY` in
         // the holder waits for every older snapshot, so the two would deadlock.
@@ -122,11 +134,16 @@ impl MigrationLock {
                 .await
                 .context("failed to take the migration lock")?;
             if locked {
+                let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut conn)
+                    .await?;
                 return Ok(Self {
                     conn,
                     lock_timeout: None,
                     attempts: 1,
                     backoff: Policy::default().backoff,
+                    options,
+                    pid,
                 });
             }
             tokio::time::sleep(LOCK_POLL).await;
@@ -163,9 +180,8 @@ impl MigrationLock {
             return Err(err);
         }
         if attempt >= self.attempts {
-            let blocker = self.blocker().await.unwrap_or_default();
             return Err(err.context(format!(
-                "gave up after {attempt} attempt(s) at lock_timeout{blocker}"
+                "gave up after {attempt} attempt(s) at lock_timeout"
             )));
         }
         let ceiling = (self.backoff.saturating_mul(1 << (attempt - 1).min(16))).min(BACKOFF_CAP);
@@ -180,26 +196,13 @@ impl MigrationLock {
         Ok(())
     }
 
-    /// The table held longest by another open transaction, and its last query,
-    /// as `, likely blocked on <table> by <query>`; Postgres does not say which
-    /// statement of a file it cancelled, so this is the likeliest culprit.
-    async fn blocker(&mut self) -> Result<String> {
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT c.relname::text, a.query \
-             FROM pg_locks l \
-             JOIN pg_class c ON c.oid = l.relation AND c.relkind IN ('r', 'p') \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-              AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-             JOIN pg_stat_activity a ON a.pid = l.pid \
-             WHERE l.locktype = 'relation' AND l.granted AND l.pid <> pg_backend_pid() \
-               AND a.datname = current_database() \
-             ORDER BY a.xact_start NULLS LAST LIMIT 1",
-        )
-        .fetch_optional(&mut self.conn)
-        .await?;
-        Ok(row
-            .map(|(table, query)| format!(", likely blocked on table {table} by: {query}"))
-            .unwrap_or_default())
+    /// A [`Watch`] on this lock's connection, to run one attempt under.
+    pub(crate) fn watch(&self) -> Watch {
+        Watch {
+            options: self.options.clone(),
+            pid: self.pid,
+            timeout: self.lock_timeout.filter(|t| !t.is_zero()),
+        }
     }
 
     /// Put the session's `lock_timeout` to `timeout`, or back to its default.
@@ -229,6 +232,77 @@ impl MigrationLock {
             .context("failed to release the migration lock")?;
         let _ = self.conn.close().await;
         Ok(())
+    }
+}
+
+/// Watches, from a connection of its own, which table a migration statement
+/// waits for and which transaction holds it: Postgres's lock timeout error
+/// names neither, and once the statement is cancelled the wait is gone.
+pub(crate) struct Watch {
+    options: PgConnectOptions,
+    pid: i32,
+    timeout: Option<Duration>,
+}
+
+/// How often a [`Watch`] looks at a waiting migration.
+const WATCH_POLL: Duration = Duration::from_millis(50);
+
+impl Watch {
+    /// Run `attempt`; when it fails on a lock timeout, say what it waited for.
+    ///
+    /// Boxed: the attempt and the watch side by side would otherwise sit
+    /// inline in every caller's future, up to the server's start, and that
+    /// overflowed a thread's stack.
+    pub(crate) fn run<'a, T: Send + 'a>(
+        self,
+        attempt: impl Future<Output = Result<T>> + Send + 'a,
+    ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(timeout) = self.timeout else {
+                return attempt.await;
+            };
+            let mut seen = None;
+            let result = tokio::select! {
+                biased;
+                result = attempt => result,
+                never = self.observe(timeout / 4, &mut seen) => match never {},
+            };
+            match (result, seen) {
+                (Err(e), Some(seen)) if is_lock_timeout(&e) => Err(e.context(seen)),
+                (result, _) => result,
+            }
+        })
+    }
+
+    /// After `delay`, which a statement that gets its lock never reaches, keep
+    /// `seen` at what the migration's backend waits for. Failing to look only
+    /// loses the diagnosis.
+    async fn observe(&self, delay: Duration, seen: &mut Option<String>) -> Infallible {
+        tokio::time::sleep(delay).await;
+        if let Ok(mut conn) = PgConnection::connect_with(&self.options).await {
+            loop {
+                let row: Option<(String, i32, String)> = sqlx::query_as(
+                    "SELECT c.relname::text, a.pid, a.query \
+                     FROM pg_locks w \
+                     JOIN pg_class c ON c.oid = w.relation \
+                     JOIN pg_stat_activity a ON a.pid = ANY (pg_blocking_pids(w.pid)) \
+                     WHERE w.pid = $1 AND NOT w.granted \
+                     ORDER BY a.xact_start NULLS LAST LIMIT 1",
+                )
+                .bind(self.pid)
+                .fetch_optional(&mut conn)
+                .await
+                .ok()
+                .flatten();
+                if let Some((table, pid, query)) = row {
+                    *seen = Some(format!(
+                        "waiting for table {table}, held by backend {pid}: {query}"
+                    ));
+                }
+                tokio::time::sleep(WATCH_POLL).await;
+            }
+        }
+        std::future::pending().await
     }
 }
 
@@ -535,21 +609,9 @@ pub struct Applied {
 /// fix: a dirty or edited migration, or a newer one marked incompatible.
 /// Unknown newer migrations are otherwise accepted.
 ///
-/// A statement that hits `lock_timeout` is tried again as the lock's
-/// [`Policy`] says; each attempt starts from what is applied, so the count
-/// returned is the last attempt's.
+/// Each pending migration runs on its own, and one that hits `lock_timeout` is
+/// tried again as the lock's [`Policy`] says.
 pub async fn run_kernel(lock: &mut MigrationLock, migrator: &Migrator) -> Result<usize> {
-    let mut attempt = 1;
-    loop {
-        match run_kernel_once(lock, migrator).await {
-            Ok(applied) => return Ok(applied),
-            Err(e) => lock.retry_after(e, attempt).await?,
-        }
-        attempt += 1;
-    }
-}
-
-async fn run_kernel_once(lock: &mut MigrationLock, migrator: &Migrator) -> Result<usize> {
     let report = kernel_report(lock.conn(), migrator).await?;
     if !report.problems.is_empty() {
         bail!(
@@ -557,13 +619,9 @@ async fn run_kernel_once(lock: &mut MigrationLock, migrator: &Migrator) -> Resul
             report.problems.join("\n  ")
         );
     }
-    if report.pending.is_empty() {
-        return Ok(0);
-    }
     // A `CREATE INDEX CONCURRENTLY` waits, by design, for every older
     // transaction, and `lock_timeout` would cancel it and leave an INVALID
-    // index. So each pending migration runs on its own, and only a
-    // no-transaction one runs with the timeout cleared.
+    // index, so a no-transaction migration runs with the timeout cleared.
     let no_tx: HashSet<i64> = migrator
         .iter()
         .filter(|m| m.no_tx)
@@ -574,29 +632,46 @@ async fn run_kernel_once(lock: &mut MigrationLock, migrator: &Migrator) -> Resul
     let mut tolerant = Migrator::with_migrations(migrator.iter().cloned().collect());
     tolerant.set_ignore_missing(true);
     for (version, description) in &report.pending {
-        let clear_timeout = no_tx.contains(version);
-        if clear_timeout {
+        if no_tx.contains(version) {
             lock.apply_lock_timeout(Some(Duration::ZERO)).await?;
             info!(
                 version,
                 "a kernel migration runs outside a transaction, without lock_timeout"
             );
-        }
-        // `run_direct` rather than `run`: `run` is generic over `Acquire`, which
-        // on a borrowed connection makes every caller's future fail the `Send`
-        // check (sqlx documents `run_direct` as the way around exactly that).
-        let ran = tolerant
-            .run_direct(Some(*version), lock.conn(), false)
-            .await
-            .context("failed to run kernel migrations");
-        if clear_timeout {
+            let ran = run_kernel_migration(lock, &tolerant, *version).await;
             let configured = lock.lock_timeout;
             lock.apply_lock_timeout(configured).await?;
+            ran?;
+        } else {
+            let mut attempt = 1;
+            while let Err(e) = run_kernel_migration(lock, &tolerant, *version).await {
+                lock.retry_after(e, attempt).await?;
+                attempt += 1;
+            }
         }
-        ran?;
         info!(version, description = %description, "applied kernel migration");
     }
     Ok(report.pending.len())
+}
+
+/// Apply the kernel migrations up to `version`, the next pending one.
+async fn run_kernel_migration(
+    lock: &mut MigrationLock,
+    migrator: &Migrator,
+    version: i64,
+) -> Result<()> {
+    let watch = lock.watch();
+    // `run_direct` rather than `run`: `run` is generic over `Acquire`, which
+    // on a borrowed connection makes every caller's future fail the `Send`
+    // check (sqlx documents `run_direct` as the way around exactly that).
+    watch
+        .run(async {
+            migrator
+                .run_direct(Some(version), lock.conn(), false)
+                .await
+                .context("failed to run kernel migrations")
+        })
+        .await
 }
 
 /// Apply the pending plugin migrations of `plugins` on the lock's connection.
@@ -613,17 +688,9 @@ pub async fn run_plugins(
             .map(|(name, (info, _))| (name.as_str(), info)),
     )
     .await?;
-    let mut attempt = 1;
-    let results = loop {
-        match crate::plugin::migration::run_all_pending_migrations(lock.conn(), plugins).await {
-            Ok(results) => break results,
-            Err(e) => {
-                lock.retry_after(e.context("failed to run plugin migrations"), attempt)
-                    .await?;
-            }
-        }
-        attempt += 1;
-    };
+    let results = crate::plugin::migration::run_all_pending_migrations(lock, plugins)
+        .await
+        .context("failed to run plugin migrations")?;
     for (plugin, files) in &results {
         info!(plugin = %plugin, count = files.len(), "applied plugin migrations");
     }

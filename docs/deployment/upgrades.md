@@ -67,10 +67,10 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    with "already exists" until you run `DROP INDEX CONCURRENTLY <name>;`
    (the name is in the error); then rerun the Job.
    A statement that cannot get its table lock within one second is cancelled
-   and tried again, up to 20 times, so no query on that table waits more than
-   about a second behind it. If a long query still holds the table after the
-   last try, the Job fails naming the likeliest blocking table and query; the
-   Job then runs again by itself (`backoffLimit: 3`).
+   and tried again, up to 20 tries in all, so no query on that table queues
+   more than about a second behind its wait. If a long query still holds the
+   table after the last try, the Job fails naming the table and the
+   transaction holding it; the Job then runs again by itself (`backoffLimit: 3`).
 
 4. Roll out the new image:
 
@@ -156,4 +156,6 @@ in the release that stops reading it, not left until the release that drops it.
 
 While a migration runs, a statement waits at most one second for a table lock
 and is tried again, so a long query cannot hold up the other queries on its
-table (see [Upgrade](#upgrade), step 3).
+table (see [Upgrade](#upgrade), step 3). Once a statement has its lock, the
+table waits until the migration commits, so the work done under an exclusive
+lock stays short and a backfill runs as a batched job.
