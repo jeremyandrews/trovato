@@ -38,7 +38,11 @@ fn app() -> &'static TestApp {
                     .ensure_plugin_enabled("trovato_redirects")
                     .await;
                 let app = TestApp::new().await;
+                // Plugins whose routes sit under `/user` in the definition,
+                // on here so every route it lists is served. OAuth2 is off on
+                // a fresh install, and it owns `/user/connected-apps`.
                 app.state.set_plugin_enabled("trovato_oidc_login", true);
+                app.state.set_plugin_enabled("trovato_oauth2", true);
                 app
             })
         })
