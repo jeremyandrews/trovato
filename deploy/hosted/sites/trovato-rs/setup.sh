@@ -11,7 +11,8 @@
 # The checkout must be trovato-site at PINNED_REV below, with its config and
 # static files unchanged. TROVATO_EXEC is the command prefix that runs a program where the
 # install's `trovato` runs (default `env`: here); TROVATO_BIN the binary
-# there. hosted.env.example has both. Restart the server afterwards, so it
+# there. hosted.env.example has both. The site's look is the theme
+# `trovato_rs` of that install's THEMES_DIR, offered to this site alone. Restart the server afterwards, so it
 # loads a newly enabled plugin and reads the imported gathers and menus.
 set -euo pipefail
 
@@ -27,6 +28,7 @@ read -r -a EXEC <<<"${TROVATO_EXEC:-env}"
 BIN="${TROVATO_BIN:-trovato}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SITE_MACHINE=trovato-rs
+THEME=trovato_rs
 # The in tree plugins the standalone site enables (its scripts/run.sh).
 PLUGINS="trovato_blog trovato_seo trovato_search trovato_contact trovato_scheduled_publishing
 trovato_redirects trovato_comments trovato_spam trovato_media trovato_image_styles"
@@ -201,6 +203,41 @@ for file in "$WORK"/site/url_alias.*.yml "$WORK"/site/docs/url_alias.*.yml; do
     grep -q "^changed:" "$file" || printf "\nchanged: 1785542400\n" >>"$file"
 done
 
+# The `docs` menu, which the theme draws as the tree, the pager and the order
+# of the documentation, and the site has none of: a link for each section, in
+# the order of the documentation, and under it one for each of its pages. A
+# page's link has the page's own id, and a section's its place, so a rerun
+# writes the same links. A section has no page: its address is its place on
+# /learn, which the pager steps over since it is no page of the site.
+docs_link() { # <id> <path> <title> <parent> <weight>
+    printf 'id: %s\nmenu_name: docs\npath: %s\ntitle: %s\nparent_id: %s\nweight: %s\n' "$@"
+    printf 'hidden: false\nplugin: core\nstage_id: 0193a5a0-0000-7000-8000-000000000001\ncreated: 1785542400\nchanged: 1785542400\n'
+}
+awk '
+    FNR == 1 { flush(); id = weight = key = section = title = "" }
+    /^id: / { id = $2; gsub(/\047|"/, "", id) }
+    /^title: / { title = substr($0, 8) }
+    /^  weight: / { weight = $2 }
+    /^  section_key: / { key = $2 }
+    /^  section: / { section = substr($0, 12) }
+    function flush() { if (id != "" && weight != "" && key != "") print weight "\t" id "\t" key "\t" section "\t" title }
+    END { flush() }' "$WORK"/site/docs/item.*.yml | sort -n >"$WORK/docs-order"
+[ "$(wc -l <"$WORK/docs-order")" -eq "$(find "$WORK/site/docs" -name 'item.*.yml' | wc -l)" ] ||
+    { echo "setup.sh: a documentation page has no weight or section" >&2; exit 1; }
+seen=""
+sections=0
+while IFS=$'\t' read -r weight id key section title; do
+    alias=$(awk -v source="/item/$id" '/^alias: / { a = $2 } /^source: / { if ($2 == source) print a }' "$WORK"/site/docs/url_alias.*.yml)
+    [ -n "$alias" ] || { echo "setup.sh: the documentation page $id has no address" >&2; exit 1; }
+    if [ "$key" != "$seen" ]; then
+        seen=$key
+        sections=$((sections + 1))
+        parent=$(printf '0193b000-0005-7000-8000-0000000001%02d' "$sections")
+        docs_link "$parent" "'#$key'" "$section" null "$weight" >"$WORK/site/menu_link.$parent.yml"
+    fi
+    docs_link "$id" "$alias" "$title" "$parent" "$weight" >"$WORK/site/menu_link.$id.yml"
+done <"$WORK/docs-order"
+
 # A site loaded before trovato-site dropped its plugin holds gathers
 # under the plugin's name. One still claims the news feed's path, which
 # refuses the whole import. No command deletes a gather, so each one the site
@@ -237,8 +274,9 @@ plugin: core
 EOF
 done
 
-# The site's static files, those a site can have: its stylesheets, scripts and
-# fonts are its own theme's, and art/inline/ is markup its templates include.
+# The site's static files, those a site can have. Its stylesheets, scripts and
+# fonts stay out: the theme `trovato_rs` has its own. So does art/inline/,
+# markup its templates include.
 mkdir "$WORK/static"
 # A command of its own, so a listing that fails stops here: the import removes
 # what the directory does not hold.
@@ -263,6 +301,16 @@ fi
 # An import that stops on one file is reported at the end; the docs still load.
 run config import "$STAGE/site" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config"
 run config import "$STAGE/site/docs" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config/docs"
+
+echo "== the site's theme"
+# Offered to this site alone, then chosen, which places the theme's tiles the
+# first time. After the config, whose languages and menus those tiles show.
+if run theme offer --help >/dev/null 2>&1; then
+    { run theme offer "$THEME" "$SITE_MACHINE" && run theme set trovato.rs "$THEME"; } || INCOMPLETE="$INCOMPLETE theme"
+else
+    echo "this kernel has no \`trovato theme offer\`: the site keeps the theme it has" >&2
+    INCOMPLETE="$INCOMPLETE theme"
+fi
 
 echo "== the site's static files"
 if run site static --help >/dev/null 2>&1; then

@@ -1,0 +1,20 @@
+{#- A page: title and text. It is not dated, so no date and no author. Five of
+    the site's pages open with a drawing beside their first paragraphs, chosen
+    by the item's id, which the site's config fixes: the body's text format
+    keeps no class to place one by. The drawings are the site's static files. -#}
+{% set banner = "" %}
+{% if item.id == "0193b000-0003-7000-8000-000000000001" %}{% set banner = "diagram-onerow" %}
+{% elif item.id == "0193b000-0003-7000-8000-000000000004" %}{% set banner = "shot-terminal" %}
+{% elif item.id == "0193b000-0003-7000-8000-000000000006" %}{% set banner = "banner-rust" %}
+{% elif item.id == "0193b000-0003-7000-8000-000000000007" %}{% set banner = "banner-community" %}
+{% elif item.id == "0193b000-0003-7000-8000-000000000008" %}{% set banner = "banner-a11y" %}
+{% endif %}
+<article class="item item--page">
+    <h1 class="item__title">{{ item.title }}</h1>
+    {% if banner %}
+    <div class="page-banner"><img src="/static/art/{{ banner }}.svg" alt=""{% if banner == "diagram-onerow" %} width="720" height="400"{% elif banner == "shot-terminal" %} width="800" height="440"{% else %} width="640" height="420"{% endif %}></div>
+    {% endif %}
+    <div class="item__content">
+        {{ children | safe }} {# SAFE: kernel field pipeline and tap output, both sanitized upstream #}
+    </div>
+</article>

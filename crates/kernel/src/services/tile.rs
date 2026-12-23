@@ -543,6 +543,9 @@ fn render_template_for(
     };
     let mut context = context.clone();
     context.insert("page_root", render.page_root);
+    // As the page and item templates have it, for a theme that prints words
+    // of its own.
+    context.insert("active_language", render.language);
     match theme.tera().render(&template, &context) {
         Ok(html) => html,
         Err(e) => {

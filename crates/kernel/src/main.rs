@@ -348,6 +348,15 @@ enum ThemeAction {
         #[arg(long)]
         settings: Option<std::path::PathBuf>,
     },
+    /// Offer a theme to one site, as a network administrator. The only way a
+    /// site may choose a theme marked `extra_only`; no other site is offered
+    /// it. The site keeps the theme it uses.
+    Offer {
+        /// The theme's machine name.
+        theme: String,
+        /// The site's machine name (`trovato site list`).
+        site: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1462,13 +1471,35 @@ async fn run_demo_command(demo: generate::demo::Demo, admin_password: &str) -> R
     Ok(())
 }
 
+/// `trovato theme offer`: one theme for one site
+/// (`theme::choice::offer_to_site`).
+async fn run_theme_offer(theme: &str, site: &str) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let state = AppState::for_inspection(&config)
+        .await
+        .context("failed to initialize application state")?;
+    let added = theme::choice::offer_to_site(state.db(), state.theme(), theme, site)
+        .await
+        .with_context(|| format!("{theme} was not offered to {site}"))?;
+    if !added {
+        println!("{theme} is already offered to {site}; nothing changed.");
+        return Ok(());
+    }
+    println!("{theme} is now offered to {site}.");
+    println!("{}", bump_from_cli(&config, &[CacheKind::Themes]).await);
+    Ok(())
+}
+
 /// `trovato theme`: site themes (`theme::choice::set_for_host`).
 async fn run_theme_command(action: ThemeAction) -> Result<()> {
-    let ThemeAction::Set {
-        host: hosts,
-        machine_name,
-        settings,
-    } = action;
+    let (hosts, machine_name, settings) = match action {
+        ThemeAction::Set {
+            host,
+            machine_name,
+            settings,
+        } => (host, machine_name, settings),
+        ThemeAction::Offer { theme, site } => return run_theme_offer(&theme, &site).await,
+    };
     let settings = settings
         .map(|path| -> Result<serde_json::Value> {
             let text = std::fs::read_to_string(&path)

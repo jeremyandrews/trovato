@@ -1,0 +1,17 @@
+{#- A blog post: its author, who has a page on the site, and its date. The
+    link is a fixed address, since an author's id differs on every install. -#}
+{% set it = active_language | default(value="en") == "it" %}
+<article class="item item--blog">
+    <header class="item__header">
+        <h1 class="item__title">{{ item.title }}</h1>
+        <p class="item__meta"><a rel="author" href="/about">Jeremy Andrews</a> <time datetime="{{ item.created | format_date(format='%Y-%m-%d') }}">{{ item.created | format_date }}</time></p>
+    </header>
+    <div class="item__content">
+        {{ children | safe }} {# SAFE: kernel field pipeline and tap output, both sanitized upstream #}
+    </div>
+    <p class="item__footer">
+        <a href="{% if it %}/it{% endif %}/blog">{% if it %}Tutti gli articoli{% else %}All posts{% endif %}</a>
+        <a href="{% if it %}/it{% endif %}/blog/archive">{% if it %}Archivio{% else %}Archive{% endif %}</a>
+        <a href="/rss/blog.xml">RSS</a>
+    </p>
+</article>

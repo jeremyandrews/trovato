@@ -1,0 +1,77 @@
+name = "Trovato"
+description = "trovato.rs's own theme: Manuale with the site's palette, its wordmark and its front page."
+for = "trovato.rs"
+base = "manuale"
+# Offered to one site by name (`trovato theme offer trovato_rs trovato-rs`).
+extra_only = true
+
+[defaults]
+palette = "argilla"
+
+# A child is given no tile of its base's, so it names them.
+[[tiles]]
+machine_name = "docs_tree"
+label = "Documentation"
+region = "sidebar"
+tile_type = "menu"
+config = { menu_name = "docs", display = "docs_tree" }
+
+[[tiles]]
+machine_name = "docs_contents"
+label = "On this page"
+region = "sidebar_second"
+tile_type = "menu"
+config = { menu_name = "docs", display = "page_contents" }
+
+[[tiles]]
+machine_name = "docs_pager"
+label = "Previous and next page"
+region = "content_bottom"
+tile_type = "menu"
+config = { menu_name = "docs", display = "docs_pager" }
+
+# Shown on a site in more than one language.
+[[tiles]]
+machine_name = "language_switcher"
+label = "Languages"
+region = "header"
+tile_type = "language_switcher"
+
+# The site's colours: cream and ink, with clay for links and buttons.
+[[palettes]]
+id = "argilla"
+name = "Argilla"
+
+[palettes.light]
+page = "oklch(0.972 0.01 73)"
+surface = "oklch(0.935 0.019 75)"
+surface-quote = "oklch(0.935 0.019 75)"
+surface-code = "oklch(0.935 0.019 75)"
+surface-header = "oklch(0.972 0.01 73)"
+text = "oklch(0.229 0.015 57)"
+text-muted = "oklch(0.424 0.032 58)"
+text-faint = "oklch(0.5 0.035 60)"
+border = "oklch(0.87 0.029 74)"
+accent = "oklch(0.484 0.123 42)"
+ok = "oklch(0.338 0.104 145)"
+warn = "oklch(0.48 0.1 75)"
+error = "oklch(0.505 0.16 25)"
+diff-add = "oklch(0.965 0.04 145)"
+diff-del = "oklch(0.875 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.201 0.01 53)"
+surface = "oklch(0.229 0.015 57)"
+surface-quote = "oklch(0.229 0.015 57)"
+surface-code = "oklch(0.229 0.015 57)"
+surface-header = "oklch(0.201 0.01 53)"
+text = "oklch(0.94 0.01 73)"
+text-muted = "oklch(0.782 0.027 67)"
+text-faint = "oklch(0.68 0.03 67)"
+border = "oklch(0.312 0.022 55)"
+accent = "oklch(0.713 0.119 44)"
+ok = "oklch(0.754 0.12 145)"
+warn = "oklch(0.651 0.12 75)"
+error = "oklch(0.665 0.16 25)"
+diff-add = "oklch(0.23 0.04 145)"
+diff-del = "oklch(0.35 0.06 25)"

@@ -1,0 +1,222 @@
+{#- trovato.rs's page: the stock layout with the site's header (lockup, search
+    box, menu) and footer (colophon, menu, credits, licence). A theme cannot
+    extend a template of its own name, so the regions, the sticky bar and the
+    breadcrumb are carried over from the stock page. `it` is set in each block:
+    a set outside one is not run here. -#}
+{% extends "base.html" %}
+{% import "macros/site.html" as site_words %}
+{% import "macros/menu.html" as menu %}
+
+{% block title %}{% set it = active_language | default(value="en") == "it" %}{{ site_words::label(title=title | default(value="Trovato"), it=it) }}{% endblock %}
+
+{% block top_bar %}
+{% if regions is defined and regions.top_bar is defined %}
+<div class="region-band region-band--top_bar">
+{% set region_name = "top_bar" %}{% set region_class = "container" %}
+{% include "elements/region.html" %}
+</div>
+{% endif %}
+{% endblock %}
+
+{% block hero %}
+{% if regions is defined and regions.hero is defined %}
+<div class="region-band region-band--hero">
+{% set region_name = "hero" %}{% set region_class = "container" %}
+{% include "elements/region.html" %}
+</div>
+{% endif %}
+{% endblock %}
+
+{% block header %}
+{% set it = active_language | default(value="en") == "it" %}
+{% set prefix = language_prefix | default(value="") %}
+{% if menus_by_name is defined %}
+{% set main_tree = menus_by_name | get(key="main", default=[]) %}
+{% set user_tree = menus_by_name | get(key="user", default=[]) %}
+{% else %}
+{% set main_tree = [] %}
+{% set user_tree = [] %}
+{% endif %}
+{% if menus_by_parent is defined %}
+{% set account_entries = menus_by_parent | get(key="/user", default=[]) %}
+{% else %}
+{% set account_entries = [] %}
+{% endif %}
+{#- A site with no main menu of its own gets the plugins' links, as in stock. -#}
+{% if not main_menu_owned | default(value=false) and main_menu | default(value=[]) | length == 0 and menus_tree is defined %}
+{% set main_tree = menus_tree %}
+{% endif %}
+<div class="tr-header container">
+    <div class="site-branding">
+        {% include "elements/wordmark.html" %}
+        {% if site_slogan %}
+        <span class="site-branding__slogan">{% if it and site_slogan == "A content management system written in Rust." %}Un sistema di gestione dei contenuti scritto in Rust.{% else %}{{ site_slogan }}{% endif %}</span>
+        {% endif %}
+    </div>
+    <div class="tr-header__tools">
+        {% set region_name = "header" %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        <nav aria-label="{% if it %}Account utente{% else %}{{ t(s='Account') }}{% endif %}">
+            <ul class="tr-account">
+                {% if user_authenticated %}
+                {% if user_can_access_admin %}<li><a href="/admin" class="tr-nav__link">{% if it %}Amministrazione{% else %}{{ t(s="Admin") }}{% endif %}</a></li>{% endif %}
+                <li><a href="{{ prefix }}/user/profile" class="tr-nav__link">{% if it %}Profilo{% else %}{{ t(s="Profile") }}{% endif %}</a></li>
+                {% else %}
+                <li><a href="{{ prefix }}/user/login" class="tr-nav__link">{% if it %}Accedi{% else %}{{ t(s="Log in") }}{% endif %}</a></li>
+                {% endif %}
+                {{ site_words::links(links=account_entries, it=it) }}
+                {{ site_words::links(links=user_tree, it=it) }}
+                {% if user_authenticated %}
+                <li><button type="submit" form="site_logout_form" class="tr-nav__link">{% if it %}Esci{% else %}{{ t(s="Log out") }}{% endif %}</button></li>
+                {% endif %}
+            </ul>
+        </nav>
+    </div>
+    <form class="tr-search" action="{{ prefix }}/search" method="get" role="search" aria-label="{% if it %}Cerca dall’intestazione{% else %}Search from the header{% endif %}">
+        <label class="visually-hidden" for="tr-search-q">{% if it %}Cerca nel sito{% else %}Search this site{% endif %}</label>
+        <input type="search" id="tr-search-q" name="q" placeholder="{% if it %}Cerca{% else %}Search{% endif %}">
+        <button type="submit" class="tr-button">{% if it %}Cerca{% else %}Search{% endif %}</button>
+    </form>
+    {% if main_tree %}
+    {#- One disclosure: opened from the keyboard and with scripts off on a
+        phone, unfolded into a row by the sheet from 48rem. -#}
+    <details class="tr-nav">
+        <summary class="tr-nav__toggle">Menu</summary>
+        <nav aria-label="{% if it %}Principale{% else %}{{ t(s='Main', ctx='navigation') }}{% endif %}">
+            <ul class="tr-nav__list">{{ site_words::links(links=main_tree, it=it) }}</ul>
+        </nav>
+    </details>
+    {% endif %}
+</div>
+{% if regions is defined and regions.navigation is defined %}
+<div class="site-navigation">
+    {% set region_name = "navigation" %}{% set region_class = "container" %}
+    {% include "elements/region.html" %}
+</div>
+{% endif %}
+{% if "theme-sticky-bar" in theme_body_classes() %}
+<div class="sticky-bar" id="sticky-bar" data-sticky-bar hidden>
+    <div class="sticky-bar__inner container">
+        <button type="button" class="sticky-bar__button sticky-bar__menu" aria-expanded="false" aria-controls="sticky-bar-menu">Menu</button>
+        <nav class="sticky-bar__panel" id="sticky-bar-menu" aria-label="Menu" hidden>
+            <ul class="sticky-bar__menu-list container">{{ menu::items(links=main_tree, prefix="sticky-bar") }}</ul>
+        </nav>
+        <div class="sticky-bar__region">
+            {% set region_name = "sticky_bar" %}{% set region_class = "" %}
+            {% include "elements/region.html" %}
+        </div>
+        <button type="button" class="sticky-bar__button sticky-bar__top">{% if it %}Torna su{% else %}{{ t(s="Back to top") }}{% endif %}</button>
+    </div>
+</div>
+<script type="module" src="/static/js/sticky-bar.js?v={{ asset_version() }}"></script>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+{% set it = active_language | default(value="en") == "it" %}
+<div class="page-layout">
+    {%- include "elements/sidebar-before.html" ignore missing %}
+    <div class="page-layout__main">
+        {% if breadcrumbs is defined and breadcrumbs %}
+        <nav class="breadcrumb" aria-label="{% if it %}Percorso{% else %}{{ t(s='Breadcrumb') }}{% endif %}">
+            {% for crumb in breadcrumbs %}
+            {% if loop.last %}
+            <span aria-current="page">{{ site_words::label(title=crumb.title, it=it) }}</span>
+            {% else %}
+            {% if crumb.path %}<a href="{{ crumb.path }}">{{ site_words::label(title=crumb.title, it=it) }}</a>{% else %}<span>{{ site_words::label(title=crumb.title, it=it) }}</span>{% endif %}
+            <span class="breadcrumb__separator" aria-hidden="true">&rsaquo;</span>
+            {% endif %}
+            {% endfor %}
+            {% if regions is defined and regions.breadcrumb is defined %}<div class="region region--breadcrumb">{{ regions.breadcrumb | safe }}{# SAFE: kernel tile render pipeline output #}</div>{% endif %}
+        </nav>
+        {% elif regions is defined and regions.breadcrumb is defined %}
+        {% set region_name = "breadcrumb" %}{% set region_class = "breadcrumb" %}
+        {% include "elements/region.html" %}
+        {% endif %}
+        {% set region_name = "content_top" %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {% if page_heading is defined and page_heading %}<h1 class="page-title">{{ site_words::label(title=page_heading, it=it) }}</h1>{% endif %}
+        {% block page_body %}
+        {{ content | safe }} {# SAFE: kernel render pipeline output, sanitized upstream #}
+        {% endblock page_body %}
+        {% set region_name = "content_bottom" %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {% block extra_regions %}
+        {% for r in extra_regions | default(value=[]) %}
+        {% set region_name = r.name %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {% endfor %}
+        {% endblock extra_regions %}
+    </div>
+    {% include "elements/sidebars.html" %}
+</div>
+{% endblock %}
+
+{% block footer %}
+{% set it = active_language | default(value="en") == "it" %}
+<div class="site-footer">
+    {% set region_name = "footer_top" %}{% set region_class = "" %}
+    {% include "elements/region.html" %}
+    <div class="tr-footer">
+        <div class="tr-footer__about">
+            <svg class="tr-footer__mark" viewBox="0 0 240 240" width="40" height="40" aria-hidden="true" focusable="false">{{ site_words::mark() }}</svg>
+            {% if it %}
+            <p>Il nome <em>Trovato</em> viene dall’italiano. Questo sito gira su una versione pubblicata di Trovato, senza modifiche, e <a href="https://github.com/jeremyandrews/trovato-site">il repository del sito</a> mostra come è costruito.</p>
+            {% else %}
+            <p><em>Trovato</em> is Italian for <em>found</em>. This site runs on a released version of Trovato with no changes to it, and <a href="https://github.com/jeremyandrews/trovato-site">the site’s own repository</a> shows how the site is put together.</p>
+            {% endif %}
+        </div>
+        {% if footer_menu is defined and footer_menu %}
+        <nav class="tr-footer__menu" aria-label="{% if it %}Piè di pagina{% else %}{{ t(s='Footer') }}{% endif %}">
+            <p class="tr-footer__heading">{% if it %}Sito{% else %}Site{% endif %}</p>
+            <ul>
+                {% for link in footer_menu %}{% if not link.hidden %}
+                <li><a href="{{ link.path }}">{{ site_words::label(title=link.title, it=it) }}</a></li>
+                {% endif %}{% endfor %}
+            </ul>
+        </nav>
+        {% endif %}
+        <div class="tr-footer__credits">
+            <p class="tr-footer__heading">{% if it %}Fatto con{% else %}Built with{% endif %}</p>
+            <ul>
+                <li><a href="https://rust-lang.org/">Rust</a></li>
+                <li><a href="https://www.postgresql.org/">PostgreSQL</a></li>
+                <li><a href="https://github.com/tokio-rs/axum">axum</a></li>
+                <li><a href="https://redis.io/">Redis</a></li>
+                <li><a href="https://wasmtime.dev/">Wasmtime</a></li>
+                <li><a href="https://keats.github.io/tera/">Tera</a></li>
+                <li><a href="https://public-sans.digital.gov/">Public Sans</a></li>
+                <li><a href="https://www.jetbrains.com/lp/mono/">JetBrains Mono</a></li>
+                <li><a href="https://github.com/dequelabs/axe-core">axe-core</a></li>
+                <li><a href="https://playwright.dev/">Playwright</a></li>
+            </ul>
+        </div>
+    </div>
+    {% set region_name = "footer" %}{% set region_class = "" %}
+    {% include "elements/region.html" %}
+    <div class="tr-footer__bottom">
+        {#- This page in the other language where the kernel says it has one;
+            on a listing or a plugin page, the other language's front page. -#}
+        {% if available_translations is defined and available_translations | length > 1 %}
+        {% for alt in available_translations %}{% if alt.language != active_language %}
+        <p><a href="{{ alt.path }}" hreflang="{{ alt.language }}" lang="{{ alt.language }}">{% if alt.language == "it" %}Questa pagina in italiano{% elif alt.language == "en" %}This page in English{% else %}{{ alt.language }}{% endif %}</a></p>
+        {% endif %}{% endfor %}
+        {% elif it %}
+        <p><a href="/" hreflang="en" lang="en">This site is also available in English</a></p>
+        {% elif available_languages is defined and "it" in available_languages %}
+        <p><a href="/it/" hreflang="it" lang="it">Questo sito è disponibile anche in italiano</a></p>
+        {% endif %}
+        {% if it %}
+        <p>Trovato ha una doppia licenza, MIT o Apache-2.0. Il codice sorgente è su <a href="https://github.com/jeremyandrews/trovato">GitHub</a>.</p>
+        {% else %}
+        <p>Trovato is dual licensed under MIT or Apache-2.0. The source is on <a href="https://github.com/jeremyandrews/trovato">GitHub</a>.</p>
+        {% endif %}
+    </div>
+    {% set region_name = "footer_bottom" %}{% set region_class = "" %}
+    {% include "elements/region.html" %}
+</div>
+{#- The header's Log out button posts this form, last on the page as in stock. #}
+{%- if logout_form is defined %}
+{{ logout_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::helpers::inject_site_context_for); it holds only its token and build id #}
+{%- endif %}
+{% endblock %}

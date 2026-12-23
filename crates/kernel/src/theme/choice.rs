@@ -796,10 +796,49 @@ pub async fn write(
     Ok(stored)
 }
 
+/// `trovato theme offer`: `theme` is offered to the site named `site`, beside
+/// the themes it was already offered, written by a network administrator
+/// through [`write()`], so a theme that is not installed is refused as it is
+/// there. Returns whether anything was written: a site already offered the
+/// theme by name keeps its row as it is.
+pub async fn offer_to_site(
+    pool: &sqlx::PgPool,
+    engine: &super::ThemeEngine,
+    theme: &str,
+    site: &str,
+) -> Result<bool, WriteError> {
+    let tenant = crate::models::tenant::Tenant::find_by_machine_name(pool, site)
+        .await?
+        .ok_or_else(|| WriteError::Refused(format!("There is no site named {site}.")))?
+        .id;
+    let mut extra = stored_extra(pool, tenant).await?;
+    if extra.iter().any(|name| name == theme) && loaded(&engine.themes(), theme).is_some() {
+        return Ok(false);
+    }
+    // An earlier offer of a theme no longer installed is refused by name
+    // below rather than withdrawn here without a word.
+    if !extra.iter().any(|name| name == theme) {
+        extra.push(theme.to_string());
+    }
+    let value = serde_json::json!(extra);
+    write(
+        pool,
+        engine,
+        tenant,
+        Writer::NetworkAdmin,
+        THEMES_EXTRA_KEY,
+        value,
+    )
+    .await?;
+    Ok(true)
+}
+
 /// `trovato theme set`: the site answering at `host` uses `theme`, with
 /// `settings` when given, written by a network administrator through
 /// [`write()`], so it is refused exactly as a save is. The settings go first,
-/// so a refused setting leaves the site's theme as it was. Returns the site.
+/// so a refused setting leaves the site's theme as it was. A site already on
+/// the theme, with no settings given, keeps its look and gets no new revision
+/// of it. Returns the site.
 pub async fn set_for_host(
     pool: &sqlx::PgPool,
     engine: &super::ThemeEngine,
@@ -816,6 +855,16 @@ pub async fn set_for_host(
     if let Some(settings) = settings {
         let key = format!("{SETTINGS_PREFIX}{theme}");
         write(pool, engine, tenant, Writer::NetworkAdmin, &key, settings).await?;
+    } else if let Some(info) = loaded(&engine.themes(), theme) {
+        let own =
+            crate::models::SiteConfig::get_own_for_tenant(pool, DEFAULT_THEME_KEY, tenant).await?;
+        if own.as_ref().and_then(Value::as_str) == Some(theme) {
+            check_stored_choice(pool, &engine.themes(), tenant, theme).await?;
+            // A first choice may have stopped after the save and before its
+            // tiles; one the site was given is never put back.
+            super::default_tiles::place(pool, tenant, &info.tiles).await?;
+            return Ok(tenant);
+        }
     }
     let name = Value::String(theme.to_string());
     write(
