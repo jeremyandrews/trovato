@@ -102,7 +102,7 @@ never a hand merge. The detail is in
 | `Cargo.lock` | generated | Take `main`'s, then `cargo update --workspace`. |
 | `.config/slow-tests.txt`, `.config/ci-budgets.txt` | append only | Keep both sides' lines; in `.config/ci-budgets.txt` the newest `suite` line stays last. |
 | `UPGRADING.md` | hand written | Keep both entries, yours first: the newest is at the top. |
-| `docs/admin/inventory.md` | hand written | Keep both sides' rows, fix the route counts, then `cargo test -p trovato-kernel --lib admin_design_tests`. |
+| `docs/admin/inventory.md` | hand written | Keep both sides' rows, then `cargo test -p trovato-kernel --lib admin_design_tests`. |
 | `docs/cli-reference.md`, `crates/kernel/src/main.rs`, `crates/kernel/src/state.rs`, `crates/kernel/tests/tenant_isolation_test.rs` | hand written | Keep both sides: each pull request adds its own command, field or rows. Then `cargo build`. |
 
 `scripts/changelog-check.sh` warns, and never fails, on a pull request that

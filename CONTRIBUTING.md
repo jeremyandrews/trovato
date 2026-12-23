@@ -260,19 +260,22 @@ not fit in a row:
   `main`. It never fails the job.
 - **Append only files.** In `.config/slow-tests.txt` keep both sides' lines.
   In `.config/ci-budgets.txt` the last `suite` line is the baseline: keep
-  `main`'s lines, put yours after them. The suite gate reads only the last, and when
-  the merged suite is over it, its message gives the line to add. In `crates/kernel/migrations/` a merge never conflicts, but a
+  `main`'s lines and put yours after them. The suite gate reads only the
+  last, and when the merged suite is over it, its message gives the line to
+  add. In `crates/kernel/migrations/` a merge never conflicts, but a
   migration of yours may no longer sort last; the Version Step job says so,
   and `./scripts/new-migration.sh --renumber` moves it
   ([above](#adding-a-kernel-migration)).
 - **Hand written lists.** `UPGRADING.md` puts the newest entry first, so every
-  branch adds at the same line: keep both, yours above. `docs/admin/inventory.md`
-  holds a row per route and a route count per group: keep both sides' rows and
-  recount the groups you touched (the test checks the rows, not the counts).
-  `crates/kernel/src/main.rs`, `crates/kernel/src/state.rs`,
-  `docs/cli-reference.md` and `crates/kernel/tests/tenant_isolation_test.rs`
-  conflict because each pull request adds a command, a field or a table row
-  next to the last one: keep both.
+  branch adds at the same line: keep both, yours above. In
+  `docs/admin/inventory.md` keep both sides' rows;
+  `the_inventory_lists_every_admin_route_once_in_the_group_the_registry_gives_it`
+  checks the kernel table's rows against the routes (the per group counts
+  above the table are checked by nothing). `crates/kernel/src/main.rs`,
+  `crates/kernel/src/state.rs`, `docs/cli-reference.md` and
+  `crates/kernel/tests/tenant_isolation_test.rs` conflict because each pull
+  request adds a command, a field or a table row next to the last one: keep
+  both, then build.
 
 ## Performance tests
 
