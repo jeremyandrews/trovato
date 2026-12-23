@@ -542,7 +542,7 @@ different shards of the two jobs; in each, it is in exactly one.
 
 Shard 1 has such a line (B219c). It used to run every library unit test under
 instrumentation on top of an equal share of the integration targets, and in
-73 runs of 2026-12-20 to 23 it took a median of 20.6 minutes against 16.0 to
+73 runs of 2026-12-22 and 23 it took a median of 20.6 minutes against 16.0 to
 17.0 for the other five, and was the slowest in 56. The phases, in seconds,
 medians of 40 runs (16 for shards 4 to 6):
 
