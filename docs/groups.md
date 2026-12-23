@@ -299,7 +299,14 @@ that cannot be reached is a miss.
 | `group_stats` | `group_id` (key), `member_count` (active members), `content_count`, `last_activity`; every change moves the counts by what it added or removed, so a write costs the same in a group of any size |
 
 A group is created with its counts and its creator's membership in the
-item's own transaction. Changing a group type and adding content to its
+item's own transaction, whichever way it is created: the item form, the API and
+its tools, a plugin's `save-item`, a clone, or `GroupService::create_group`. The
+creator is the signed in person who creates it, even when they name someone else
+as its author. A group has its counts and no member when its type turns
+`creator_membership` off, and when a background task or another service account
+creates it. An import writes the memberships in its records and adds none. The
+creator's membership is announced to `tap_group_relationship` once, with the
+action `create`, after `tap_item_insert`. Changing a group type and adding content to its
 groups are serialized on the stored type, so a content type cannot be dropped
 while an item of it is being added.
 
@@ -390,7 +397,7 @@ membership as the acting user, and the group's rules decide every call:
 |---|---|
 | `is-member`, `member-roles`, `has-permission` | The user's standing in a group |
 | `my-groups`, `group-members` | Paged lists (at most 100 a page; a reply too large for the caller's buffer is `-103`, never cut short). `group-members` lists active members, and everyone to a user who may administer members |
-| `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join or a request by the group's policy, or, with `op` `accept`, an acceptance; for another user an addition (by `target_id`, or with `op` `add` by `name_or_email`), an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create`. Removing one's own membership with `op` `decline`, `withdraw` or `leave` ends it only while it is an invitation, a request or an active membership, so a stale form cannot end one that changed; without `op` it ends it in any state. A background principal gets `-112` from both calls |
+| `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join or a request by the group's policy, or, with `op` `accept`, an acceptance (joining an `open` group one is already in, as its creator is, changes nothing and answers `join`); for another user an addition (by `target_id`, or with `op` `add` by `name_or_email`), an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create`. Removing one's own membership with `op` `decline`, `withdraw` or `leave` ends it only while it is an invitation, a request or an active membership, so a stale form cannot end one that changed; without `op` it ends it in any state. A background principal gets `-112` from both calls |
 | `group-info` | The group, its policy, the user's standing and what they may do; refused to a user who may not view the group |
 | `group-types`, `save-group-type` | Read and save group types, for a user holding `administer group types` (on a site's own host `administer site group types`, and only the site's own types) |
 
