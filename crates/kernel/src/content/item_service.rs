@@ -889,6 +889,32 @@ impl ItemService {
         }
     }
 
+    /// Whether `user` may create an item of `item_type`, as the routes, the
+    /// tools and the item host API ask before calling [`Self::create`]: for a
+    /// media type, the media rule's create
+    /// ([`crate::access::media::may_create_media`]), which no content grant
+    /// reaches; for any other type, `create {item_type} content`, or
+    /// `also_content` (`create content`, which the tools have always taken)
+    /// when the caller passes it. One statement.
+    ///
+    /// # Errors
+    ///
+    /// The type's kind could not be read.
+    pub async fn may_create_type(
+        &self,
+        item_type: &str,
+        user: &UserContext,
+        also_content: bool,
+    ) -> Result<bool> {
+        if self.is_media_type(item_type).await? {
+            return Ok(crate::access::media::may_create_media(
+                &crate::access::ViewerFacts::of(user),
+            ));
+        }
+        Ok((also_content && user.can("create content"))
+            || user.can(&format!("create {item_type} content")))
+    }
+
     /// Whether `item_type` is a network type of kind media (a site's own
     /// types are content). One statement.
     async fn is_media_type(&self, item_type: &str) -> Result<bool> {
@@ -1308,6 +1334,15 @@ impl ItemService {
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
+        // A media item is created by the media rule's create alone, whatever
+        // the route checked before: no content grant (`create content`,
+        // `create {type} content`) makes one.
+        if media.is_some()
+            && !crate::access::media::may_create_media(&crate::access::ViewerFacts::of(user))
+        {
+            warn!(user_id = %user.id, item_type = %input.item_type, "create refused: no media create permission");
+            anyhow::bail!("access denied");
+        }
         // A media item is made on Live, and its source writes its metadata.
         if let Some(media) = &media {
             match input.stage_id {
@@ -2350,12 +2385,15 @@ impl ItemService {
     /// Whether `user` may write a translation of `item`: `edit` access on it,
     /// or [`TRANSLATE_CONTENT`] and `view` access, the rule the admin
     /// translation screens apply. The background principal is decided the same
-    /// way, from its role's grants.
+    /// way, from its role's grants. A media item's translation is an edit of
+    /// it and nothing else: `translate content` is a content grant, which the
+    /// media rule never lets reach a media item (BG15 part 4).
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
             return true;
         }
-        user.has_permission(TRANSLATE_CONTENT)
+        item.kind != crate::content::kind::MEDIA_CODE
+            && user.has_permission(TRANSLATE_CONTENT)
             && self.check_access(item, "view", user).await.unwrap_or(false)
     }
 
@@ -3965,20 +4003,27 @@ impl ItemService {
     /// ([`crate::access::ItemFacts::used_by_viewable`], BG15 part 4): whether
     /// a content item of the media item's own site, whose own row's values
     /// use it (an `item_reference` row on the source's stage), is one `user`
-    /// may view, by the item check. Read in pages of sources and stopping at
-    /// the first visible one. A source that cannot be read, or whose check
-    /// fails, counts as not visible.
+    /// may view, by the item check. Read in pages of sources, stopping at the
+    /// first page with a visible one. Each page is one statement that reads
+    /// the reference rows and the source rows together, so a source is
+    /// decided as it was when it used the media item, and one batch of item
+    /// checks ([`Self::access_batch`]: the group facts and stages read once
+    /// for the page). A page that cannot be read counts as no visible source.
     async fn media_used_by_viewable(&self, media: &Item, user: &UserContext) -> bool {
         const PAGE: i64 = 100;
         let mut after = Uuid::nil();
         loop {
-            let sources: Vec<Uuid> = match sqlx::query_scalar(
-                "SELECT DISTINCT r.source_id FROM item_reference r \
+            let sources: Vec<Item> = match sqlx::query_as::<_, Item>(
+                "SELECT DISTINCT ON (s.id) s.id, s.current_revision_id, s.type, s.title, \
+                 s.author_id, s.status, s.created, s.changed, s.promote, s.sticky, s.fields, \
+                 s.stage_id, s.language, s.item_group_id, s.retention_days, s.comment_mode, \
+                 s.kind \
+                 FROM item_reference r \
                  JOIN item t ON t.id = r.target_id \
                  JOIN item s ON s.id = r.source_id AND s.stage_id = r.stage_id \
                  WHERE r.target_id = $1 AND r.tenant_id = t.tenant_id \
                    AND s.tenant_id = t.tenant_id AND s.kind = 0 AND r.source_id > $2 \
-                 ORDER BY r.source_id LIMIT $3",
+                 ORDER BY s.id LIMIT $3",
             )
             .bind(media.id)
             .bind(after)
@@ -3986,33 +4031,23 @@ impl ItemService {
             .fetch_all(&self.inner.pool)
             .await
             {
-                Ok(ids) => ids,
+                Ok(rows) => rows,
                 Err(e) => {
                     warn!(item_id = %media.id, error = %e, "media usage could not be read; denying");
                     return false;
                 }
             };
-            for id in &sources {
-                let source = match Item::find_by_id(&self.inner.pool, *id).await {
-                    Ok(Some(source)) => source,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        warn!(item_id = %id, error = %e, "a media item's source could not be read");
-                        continue;
-                    }
-                };
-                // A source is content, so this check never comes back here.
-                match Box::pin(self.check_access(&source, "view", user)).await {
-                    Ok(true) => return true,
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!(item_id = %id, error = %e, "a media item's source could not be checked");
-                    }
-                }
+            // A source is content, so these checks never come back here.
+            if Box::pin(self.access_batch(&sources, "view", user))
+                .await
+                .into_iter()
+                .any(|allowed| allowed)
+            {
+                return true;
             }
             match sources.last() {
                 Some(last) if i64::try_from(sources.len()).is_ok_and(|n| n == PAGE) => {
-                    after = *last;
+                    after = last.id;
                 }
                 _ => return false,
             }

@@ -194,13 +194,13 @@ them in place of the older `view media content`, `create media content`,
 
 | Permission | Grants |
 |---|---|
-| `access media overview` | see every media item of the site, published or not; the media library and the picker list them |
+| `access media overview` | see every media item of the site, published or not (what the media library and the picker will list, when they are built) |
 | `create media` | create media items of any type |
 | `edit own media` | edit the media items you uploaded |
 | `edit any media` | see and edit every media item of the site |
 | `delete own media` | delete the media items you uploaded |
 | `delete any media` | delete any media item of the site |
-| `administer media` | see, edit and delete every media item of the site |
+| `administer media` | create media items, and see, edit and delete every media item of the site |
 | `administer media types` | add and edit media types and their fields |
 
 Without any of them, a signed in person sees the media items they uploaded,

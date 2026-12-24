@@ -2026,7 +2026,13 @@ impl GatherService {
         let page_path = match access_checked {
             Some(items) if tag_page.is_none() && builder.rows_name_their_item() => {
                 let stage_aware = builder.definition().stage_aware;
-                Self::page_path(&mut tx, items, &viewer, stage_aware, stage_ids).await?
+                let lists_media = builder
+                    .definition()
+                    .kinds
+                    .iter()
+                    .any(|k| k == crate::content::kind::MEDIA_KIND);
+                Self::page_path(&mut tx, items, &viewer, stage_aware, lists_media, stage_ids)
+                    .await?
             }
             _ => access::PagePath::Scan,
         };
@@ -2507,6 +2513,7 @@ impl GatherService {
         items: &ItemService,
         viewer: &UserContext,
         stage_aware: bool,
+        lists_media: bool,
         stage_ids: &[Uuid],
     ) -> Result<access::PagePath> {
         let plugins_vote = items.plugins_vote_on_access();
@@ -2522,6 +2529,7 @@ impl GatherService {
         Ok(access::PagePath::choose(
             plugins_vote,
             stage_aware,
+            lists_media,
             viewer,
             stage_ids,
             &known,

@@ -569,9 +569,8 @@ pub async fn may_use_among(
 ) -> Result<Vec<Uuid>> {
     let rule = crate::access::media::may_use_sql(&crate::access::ViewerFacts::of(viewer), "$3");
     let sql = format!(
-        "SELECT item.id FROM item WHERE item.tenant_id = $1 AND item.id = ANY($2) AND {} \
-         AND $3::uuid IS NOT DISTINCT FROM $3 ORDER BY item.id",
-        rule.as_sql()
+        "SELECT item.id FROM item WHERE item.tenant_id = $1 AND item.id = ANY($2) AND {rule} \
+         AND $3::uuid IS NOT DISTINCT FROM $3 ORDER BY item.id"
     );
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(crate::tenant_scope::write_tenant())
@@ -593,9 +592,8 @@ pub async fn may_use_page(
 ) -> Result<Vec<Uuid>> {
     let rule = crate::access::media::may_use_sql(&crate::access::ViewerFacts::of(viewer), "$3");
     let sql = format!(
-        "SELECT item.id FROM item WHERE item.tenant_id = $1 AND item.id > $2 AND {} \
-         AND $3::uuid IS NOT DISTINCT FROM $3 ORDER BY item.id LIMIT $4",
-        rule.as_sql()
+        "SELECT item.id FROM item WHERE item.tenant_id = $1 AND item.id > $2 AND {rule} \
+         AND $3::uuid IS NOT DISTINCT FROM $3 ORDER BY item.id LIMIT $4"
     );
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(crate::tenant_scope::write_tenant())

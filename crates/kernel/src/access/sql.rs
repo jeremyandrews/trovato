@@ -120,6 +120,7 @@ fn render(template: &str, values: Vec<Value>) -> String {
 pub struct SiteRule {
     sql: String,
     content: String,
+    media: Option<String>,
     reads_author: bool,
     content_reads_author: bool,
 }
@@ -136,6 +137,14 @@ impl SiteRule {
     /// searchable) may read this instead.
     pub fn content_sql(&self) -> &str {
         &self.content
+    }
+
+    /// The media part alone: what the rule admits of media rows, `None` when
+    /// it admits none. A listing that decides content rows with more than
+    /// this rule (a gather's group predicate, which governs content alone)
+    /// decides media rows by this part alone, as the item check does.
+    pub fn media_sql(&self) -> Option<&str> {
+        self.media.as_deref()
     }
 
     /// Whether the expression reads the author placeholder, so its caller
@@ -155,7 +164,9 @@ impl SiteRule {
     /// Whether the content part is "published" and nothing else: what a
     /// viewer whose only grant is `access content` gets on stages none of
     /// which is Internal, and the status rule listings used before B401. For
-    /// a listing of content rows alone, which the media part never admits.
+    /// a listing of content rows alone, or for the content part of the rule
+    /// a listing combines with another content predicate: it says nothing of
+    /// the media part, which may admit unpublished media rows.
     pub fn is_published_only(&self) -> bool {
         self.content == PUBLISHED_ONLY
     }
@@ -189,7 +200,9 @@ pub const PUBLISHED_ONLY: &str = "(item.kind = 0 AND item.status = 1)";
 ///   source on Live in no group, by the content rule: a source the item
 ///   check reaches only through a group or a stage other than Live is left
 ///   to the item check, so the SQL never admits a media row the check
-///   refuses.
+///   refuses, and a gather listing media reads its page by the access scan
+///   for a viewer who does not see every media item
+///   (`gather::access::PagePath`).
 pub fn site_rule_sql(
     viewer: &ViewerFacts,
     op: &str,
@@ -214,6 +227,7 @@ pub fn site_rule_sql(
     SiteRule {
         sql,
         content,
+        media,
         reads_author: content_reads_author || media_reads_author,
         content_reads_author,
     }

@@ -59,6 +59,15 @@ pub fn sees_all_media(viewer: &ViewerFacts) -> bool {
     viewer.admin || SEE_ALL_MEDIA.iter().any(|p| has_permission(viewer, p))
 }
 
+/// Whether `viewer` may create a media item: the site administrator, or a
+/// holder of `administer media` or `create media`, the media step's create.
+/// No content grant (`create content`, `create {type} content`) reaches it.
+/// What every create of a media type asks
+/// ([`crate::content::ItemService::may_create_type`]).
+pub fn may_create_media(viewer: &ViewerFacts) -> bool {
+    viewer.admin || has_permission(viewer, ADMINISTER_MEDIA) || has_permission(viewer, CREATE_MEDIA)
+}
+
 /// The media step: what the media rule decides `facts.operation` on a media
 /// item for the viewer. Run in place of the Kind step's deny for kind media,
 /// after the administrator bypass.
@@ -112,27 +121,6 @@ pub fn step_media(facts: &AccessFacts) -> AccessDecision {
     }
 }
 
-/// "The media the viewer may use", as SQL over the `item` row, as
-/// [`may_use_sql`] builds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MayUse {
-    sql: String,
-    reads_author: bool,
-}
-
-impl MayUse {
-    /// The expression.
-    pub fn as_sql(&self) -> &str {
-        &self.sql
-    }
-
-    /// Whether the expression reads the author placeholder, so its caller
-    /// must bind the viewer's id there.
-    pub fn reads_author(&self) -> bool {
-        self.reads_author
-    }
-}
-
 /// The media the viewer may use (the library, the browse API and the
 /// picker): every media item, published or not, for the site administrator
 /// and a holder of `administer media`, `access media overview` or `edit any
@@ -141,25 +129,18 @@ impl MayUse {
 /// media item a viewer may use they may also view.
 ///
 /// Constant text but for the viewer's id at `author_param` (such as `$2`),
-/// which the caller binds when [`MayUse::reads_author`]. The tenant filter
-/// is the caller's, as on every statement over `item`.
-pub fn may_use_sql(viewer: &ViewerFacts, author_param: &str) -> MayUse {
+/// which the expression may or may not read: the caller always binds it,
+/// and types it in its statement, so that statement's parameters are the
+/// same whatever the viewer holds. The tenant filter is the caller's, as on
+/// every statement over `item`.
+pub fn may_use_sql(viewer: &ViewerFacts, author_param: &str) -> String {
     let media = crate::content::kind::media_predicate_qualified();
     if sees_all_media(viewer) {
-        MayUse {
-            sql: media.to_string(),
-            reads_author: false,
-        }
+        media.to_string()
     } else if viewer.signed_in_person() {
-        MayUse {
-            sql: format!("({media} AND item.author_id = {author_param})"),
-            reads_author: true,
-        }
+        format!("({media} AND item.author_id = {author_param})")
     } else {
-        MayUse {
-            sql: "FALSE".to_string(),
-            reads_author: false,
-        }
+        "FALSE".to_string()
     }
 }
 
@@ -182,21 +163,22 @@ mod tests {
     #[test]
     fn the_three_that_see_all_media_see_every_media_item() {
         for p in SEE_ALL_MEDIA {
-            let rule = may_use_sql(&viewer(true, &[p]), "$2");
-            assert_eq!(rule.as_sql(), "item.kind = 5", "{p}");
-            assert!(!rule.reads_author());
+            assert_eq!(
+                may_use_sql(&viewer(true, &[p]), "$2"),
+                "item.kind = 5",
+                "{p}"
+            );
         }
     }
 
     #[test]
     fn anyone_else_signed_in_uses_their_own_and_the_anonymous_none() {
         let own = may_use_sql(&viewer(true, &["view any content"]), "$2");
-        assert_eq!(own.as_sql(), "(item.kind = 5 AND item.author_id = $2)");
-        assert!(own.reads_author());
+        assert_eq!(own, "(item.kind = 5 AND item.author_id = $2)");
         let anonymous = may_use_sql(&viewer(false, &["access content"]), "$2");
-        assert_eq!(anonymous.as_sql(), "FALSE");
+        assert_eq!(anonymous, "FALSE");
         let mut background = viewer(true, &[]);
         background.background = true;
-        assert_eq!(may_use_sql(&background, "$2").as_sql(), "FALSE");
+        assert_eq!(may_use_sql(&background, "$2"), "FALSE");
     }
 }

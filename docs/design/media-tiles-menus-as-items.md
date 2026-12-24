@@ -488,7 +488,7 @@ own/any wording, and two administration permissions:
 | `create media` | create media of any type (and through the picker's upload) |
 | `edit own media`, `edit any media` | edit media; `edit any media` also sees every media item, published or not |
 | `delete own media`, `delete any media` | delete media, subject to the usage refusal |
-| `administer media` | see and edit every media item, force a delete of used media, bulk actions on others' media |
+| `administer media` | create media, see and edit every media item, force a delete of used media, bulk actions on others' media |
 | `administer media types` | add and edit media types and their fields |
 
 The six editor permissions are the first four rows: `access media overview`, `create media`, `edit own media`, `edit any media`, `delete own media` and `delete any media`; edit and delete share a row each. No permission is needed to see a media item
@@ -1055,7 +1055,7 @@ The three rules:
 
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
-| media | `administer media`, `access media overview` or `edit any media`, each for every media item of the site, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
+| media | `administer media`, `access media overview` or `edit any media`, each for every media item of the site, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media`; `administer media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
 | tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): `administer tiles` only, because the role and audience conditions live on the placement, not the item | `administer tiles` | `administer tiles` |
 | menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to `administer menus` | `administer menus` (the item form's menu settings keep their gate) | `administer menus` |
 

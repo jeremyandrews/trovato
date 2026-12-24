@@ -515,8 +515,17 @@ is the answer:
    deleted is the delete's own check); to create one, `administer media` or
    `create media`. "Used by an item the viewer may view" is a fact the caller
    reads (`ItemFacts::used_by_viewable`): the item reference index names the
-   content items of the media item's site whose own values use it, and the
-   item check runs on each, stopping at the first the viewer may view. No
+   content items of the media item's site whose own values use it, read a
+   page at a time together with those items' rows, and the item check runs
+   on each page, stopping at the first page with one the viewer may view.
+   Every create of a media type asks the media rule's create
+   (`ItemService::may_create_type` at the routes, the tools and the item host
+   API, and the create itself), never `create content` or `create {type}
+   content`; a media item's translation is an edit of it, never `translate
+   content`. A gather that lists media is read by the access scan for a
+   viewer who does not see every media item, because the SQL form of "used
+   by" counts only a using item on Live in no group; its narrowing by status
+   and by group rules holds for content rows alone. No
    other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
    each kind's own part replaces the deny with its rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an

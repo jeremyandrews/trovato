@@ -12,6 +12,9 @@
 //! "the media the viewer may use": every media item of the site for a holder
 //! of `access media overview`, `edit any media` or `administer media`, the
 //! viewer's own for anyone else, and never a media item of another site.
+//! Third, the writes the content grants once reached: a media item is created
+//! by `create media` or `administer media` alone, at the create gate and in
+//! the service, and `translate content` writes no media translation.
 //!
 //! Each test owns its content type, its media type, its users, its items, its
 //! reference rows and its second site, and removes them when it ends.
@@ -101,6 +104,7 @@ impl Fixture {
         let items = self.items.lock().unwrap().clone();
         for sql in [
             "DELETE FROM item_reference WHERE target_id = ANY($1) OR source_id = ANY($1)",
+            "DELETE FROM url_alias WHERE source = ANY(SELECT '/item/' || id::text FROM unnest($1::uuid[]) AS t(id))",
             "DELETE FROM stage_item_revision WHERE item_id = ANY($1)",
             "UPDATE item SET current_revision_id = NULL WHERE id = ANY($1)",
             "DELETE FROM item_revision WHERE item_id = ANY($1)",
@@ -410,19 +414,30 @@ fn the_media_the_viewer_may_use() {
         ];
         let first = mine.iter().min().copied().unwrap();
         let before_first = Uuid::from_u128(first.as_u128() - 1);
+        let last_mine = mine.iter().max().copied().unwrap();
         for (label, ctx, expected) in &cases {
             let among = trovato_kernel::content::media::may_use_among(&app.db, ctx, &mine)
                 .await
                 .expect("the media the viewer may use, among some");
             assert_eq!(&set(&among), expected, "{label}: among the test's items");
-            let page =
-                trovato_kernel::content::media::may_use_page(&app.db, ctx, Some(before_first), 500)
-                    .await
-                    .expect("a page of the media the viewer may use");
-            let seen: BTreeSet<Uuid> = page.into_iter().filter(|id| mine.contains(id)).collect();
+            // Page by page from before the test's first item until past its
+            // last: other media rows of the site may sort between them.
+            let mut seen = BTreeSet::new();
+            let mut after = before_first;
+            loop {
+                let page =
+                    trovato_kernel::content::media::may_use_page(&app.db, ctx, Some(after), 50)
+                        .await
+                        .expect("a page of the media the viewer may use");
+                seen.extend(page.iter().copied().filter(|id| mine.contains(id)));
+                match page.last() {
+                    Some(last) if *last < last_mine && page.len() == 50 => after = *last,
+                    _ => break,
+                }
+            }
             assert_eq!(
                 &seen, expected,
-                "{label}: a page from before the test's items"
+                "{label}: the pages from before the test's items"
             );
             // Whatever the viewer may use, they may also view.
             for id in expected {
@@ -461,5 +476,158 @@ fn the_media_the_viewer_may_use() {
         .await
         .expect("administer media on the second site");
         assert_eq!(staff_there, vec![elsewhere]);
+    });
+}
+
+/// A new media item of the test's media type by `author`, unpublished, with
+/// no file yet.
+fn new_media(f: &Fixture, author: Uuid) -> CreateItem {
+    CreateItem {
+        item_type: f.media_type.clone(),
+        title: format!("bg15e new {}", suffix()),
+        author_id: author,
+        status: Some(0),
+        promote: Some(0),
+        sticky: Some(0),
+        fields: Some(json!({})),
+        stage_id: None,
+        language: None,
+        log: None,
+    }
+}
+
+/// A media item is created by `create media` or `administer media` alone: no
+/// content grant makes one, at the gate the routes, the tools and the item
+/// host API ask, nor in the service every create ends in.
+#[test]
+fn a_media_item_is_created_by_the_media_rule_alone() {
+    run_test(async {
+        let app = shared_app().await;
+        let f = Fixture::new(app).await;
+        let u = f.user("creator").await;
+        let items = app.state.items();
+        let own_type = format!("create {} content", f.media_type);
+        let content = reader(
+            u,
+            &[
+                "create content",
+                own_type.as_str(),
+                "edit any content",
+                "publish content",
+            ],
+        );
+        let creator = reader(u, &["create media"]);
+        let administer = reader(u, &["administer media"]);
+
+        assert!(
+            !items
+                .may_create_type(&f.media_type, &content, true)
+                .await
+                .unwrap(),
+            "no content grant passes the create gate of a media type"
+        );
+        for (label, ctx) in [
+            ("create media", &creator),
+            ("administer media", &administer),
+        ] {
+            assert!(
+                items
+                    .may_create_type(&f.media_type, ctx, false)
+                    .await
+                    .unwrap(),
+                "{label} passes the create gate of a media type"
+            );
+        }
+        let post_type_permission = format!("create {} content", f.post_type);
+        assert!(
+            items
+                .may_create_type(
+                    &f.post_type,
+                    &reader(u, &[post_type_permission.as_str()]),
+                    false
+                )
+                .await
+                .unwrap(),
+            "a content type keeps its own create permission"
+        );
+        assert!(
+            !items
+                .may_create_type(&f.post_type, &creator, true)
+                .await
+                .unwrap(),
+            "create media creates no content"
+        );
+
+        let refused = items.create(new_media(&f, u), &content).await;
+        if let Ok(made) = &refused {
+            f.items.lock().unwrap().push(made.id);
+        }
+        assert!(
+            refused.is_err_and(|e| e.to_string().contains("access denied")),
+            "the service refuses a media item to the content grants"
+        );
+        for (label, ctx) in [
+            ("create media", &creator),
+            ("administer media", &administer),
+        ] {
+            let made = items.create(new_media(&f, u), ctx).await;
+            if let Ok(made) = &made {
+                f.items.lock().unwrap().push(made.id);
+            }
+            let made = made.unwrap_or_else(|e| panic!("{label} creates a media item: {e:#}"));
+            assert_eq!(made.kind, 5, "{label}: a media item");
+        }
+    });
+}
+
+/// A media item's translation is an edit of it: `translate content`, a
+/// content grant, writes none, even for a viewer who may see the media item.
+#[test]
+fn translate_content_writes_no_media_translation() {
+    run_test(async {
+        let app = shared_app().await;
+        let f = Fixture::new(app).await;
+        let uploader = f.user("uploader").await;
+        let writer = f.user("writer").await;
+        let translator = f.user("translator").await;
+
+        let post = f.post(writer, true).await;
+        let image = f.media(uploader, true).await;
+        f.uses(post, image).await;
+        let load = |id: Uuid| async move {
+            Item::find_by_id(&app.db, id)
+                .await
+                .expect("load the item")
+                .expect("the item exists")
+        };
+        let image_item = load(image).await;
+        let post_item = load(post).await;
+        let items = app.state.items();
+
+        for extra in [&[][..], &["access media overview"][..]] {
+            let mut permissions = vec!["translate content"];
+            permissions.extend_from_slice(extra);
+            let ctx = reader(translator, &permissions);
+            assert!(
+                f.may(image, "view", &ctx).await,
+                "{permissions:?}: sees the media item"
+            );
+            assert!(
+                !items.may_translate(&image_item, &ctx).await,
+                "{permissions:?}: translate content writes no media translation"
+            );
+        }
+        assert!(
+            items
+                .may_translate(&post_item, &reader(translator, &["translate content"]))
+                .await,
+            "translate content still translates the post it may view"
+        );
+        assert!(
+            items
+                .may_translate(&image_item, &reader(translator, &["edit any media"]))
+                .await,
+            "edit any media translates the media item"
+        );
     });
 }
