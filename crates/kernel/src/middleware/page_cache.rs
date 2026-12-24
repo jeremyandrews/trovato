@@ -138,8 +138,14 @@ async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl
     };
     // A page links the stylesheets and scripts of the build that rendered it,
     // so servers with other files, after an upgrade or during one, keep their
-    // pages apart.
-    let key = format!("{key}:{}", state.theme().all_assets_version());
+    // pages apart; and a page with a map writes the tile server, its
+    // attribution and the map module as the install's settings were, so a
+    // change to them (maps off, another server) keeps pages apart too.
+    let key = format!(
+        "{key}:{}:{}",
+        state.theme().all_assets_version(),
+        crate::display::map::cache_version(state.runtime().map_tiles.as_ref())
+    );
     let head = *request.method() == Method::HEAD;
     let path = STORE_GATE_ACTIVE
         .load(Ordering::Relaxed)
@@ -170,6 +176,12 @@ async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
             headers.insert(PAGE_CACHE_HEADER, HeaderValue::from_static("hit"));
             response.extensions_mut().insert(PageCacheHit);
+            // The page was stored with a map: it may load tiles again.
+            if entry.map {
+                response
+                    .extensions_mut()
+                    .insert(crate::middleware::security_headers::MapPolicy::tiles());
+            }
             response
         }
         Lookup::Miss { purges } => {
@@ -261,6 +273,12 @@ pub(crate) async fn store_after_render(
         gate.proceed.notified().await;
     }
 
+    // Whether the page has a map (`security_headers::scope_map_page`, inside
+    // this layer), kept with it so a hit may load tiles too.
+    let map = response
+        .extensions()
+        .get::<crate::middleware::security_headers::MapPolicy>()
+        .is_some();
     let cache = PageCache::new(state.redis().clone(), state.metrics().clone(), ttl);
     cache
         .store(
@@ -271,6 +289,7 @@ pub(crate) async fn store_after_render(
             language.as_deref(),
             text,
             page_tags.into_iter().collect(),
+            map,
         )
         .await;
     response

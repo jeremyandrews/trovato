@@ -7411,6 +7411,7 @@ dependencies = [
  "jsonwebtoken",
  "lettre",
  "libc",
+ "lol_html",
  "md-5",
  "moka",
  "object_store",
