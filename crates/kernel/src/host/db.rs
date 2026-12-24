@@ -22,7 +22,7 @@ use sqlx::{
 };
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
-use tracing::{debug, warn};
+use tracing::warn;
 use trovato_sdk::host_errors;
 use uuid::Uuid;
 use wasmtime::Linker;
@@ -55,11 +55,10 @@ fn has_semicolons(sql: &str) -> bool {
     sql.contains(';')
 }
 
-/// The type [`bind_json_params`] sends `value` as, a null's left (oid 0) for
-/// Postgres to infer from the statement.
-fn param_type(value: &serde_json::Value) -> PgTypeInfo {
+/// The type [`bind_json_params`] sends `value` as, a null's being `null`.
+fn param_type(value: &serde_json::Value, null: &PgTypeInfo) -> PgTypeInfo {
     match value {
-        serde_json::Value::Null => PgTypeInfo::with_oid(Oid(0)),
+        serde_json::Value::Null => null.clone(),
         serde_json::Value::Bool(_) => <bool as Type<Postgres>>::type_info(),
         serde_json::Value::Number(n) if n.is_i64() => <i64 as Type<Postgres>>::type_info(),
         serde_json::Value::Number(_) => <f64 as Type<Postgres>>::type_info(),
@@ -67,40 +66,93 @@ fn param_type(value: &serde_json::Value) -> PgTypeInfo {
     }
 }
 
-/// Prepare `sql` on `conn` so each null among `params` takes the type its place
-/// in the statement needs, and return the text to run. Call it outside a
-/// transaction, which a refused prepare would abort.
+/// Open the transaction `sql` runs in, its statements bounded by `timeout_ms`,
+/// and return the text to run: `sql`, prepared so that a null among `params`
+/// fits its place in the statement.
+///
+/// A null is text wherever Postgres accepts that, so a statement that always
+/// worked means what it did (`tags || $1` appends a null to a `text[]`). Where
+/// it does not (`flag = $1`), the type is left for Postgres to infer (oid 0).
 ///
 /// The connection caches a statement by its text alone, with the types of its
-/// first run. A null's inferred type must not decide how a later value is read
-/// (`$1::uuid` infers `uuid`, and the next call sends text), so the text names
-/// which parameters are null and each such set is a statement of its own.
-///
-/// Where Postgres can infer no type (`$1 IS NULL`) the prepare fails, and the
-/// run prepares the same text with the text typed null of [`bind_json_params`].
-async fn prepare_nulls<'a>(
+/// first run. A null's type must not decide how a later value is read (`n = $1`
+/// infers `integer`, and the next call sends a `bigint`), so the text names
+/// which parameters are null and each such set is a statement of its own. The
+/// run, and every later call, finds it cached with the type chosen here.
+async fn begin<'a>(
     conn: &mut PgConnection,
     sql: &'a str,
     params: &[serde_json::Value],
-) -> Cow<'a, str> {
+    access: Access,
+    timeout_ms: u32,
+) -> std::result::Result<Cow<'a, str>, i32> {
+    open(conn, access, timeout_ms).await?;
     let nulls: Vec<String> = (1..)
         .zip(params)
         .filter(|(_, value)| value.is_null())
         .map(|(n, _): (usize, _)| n.to_string())
         .collect();
     if nulls.is_empty() {
-        return Cow::Borrowed(sql);
+        return Ok(Cow::Borrowed(sql));
     }
     // On a line of its own: the statement may end in a `--` comment.
-    let sql = [sql, "\n/* null: ", &nulls.join(" "), " */"].concat();
-    let types: Vec<PgTypeInfo> = params.iter().map(param_type).collect();
-    if let Err(e) = conn
-        .prepare_with(AssertSqlSafe(sql.as_str()).into_sql_str(), &types)
-        .await
+    let named = [sql, "\n/* null: ", &nulls.join(" "), " */"].concat();
+    let text = <String as Type<Postgres>>::type_info();
+    let mut prepared = prepare(conn, &named, params, &text).await;
+    // Class 42 refuses the statement as typed; a timeout is not tried twice.
+    if let Err(e) = &prepared
+        && e.as_database_error()
+            .and_then(|e| e.code())
+            .is_some_and(|code| code.starts_with("42"))
     {
-        debug!(error = %e, "no type inferred for a plugin's null parameter; binding it as text");
+        let _ = conn.execute("ROLLBACK").await;
+        open(conn, access, timeout_ms).await?;
+        prepared = prepare(conn, &named, params, &PgTypeInfo::with_oid(Oid(0))).await;
     }
-    Cow::Owned(sql)
+    if let Err(e) = prepared {
+        warn!(error = %e, sql = sql, "plugin statement with a null parameter failed");
+        let _ = conn.execute("ROLLBACK").await;
+        return Err(host_errors::ERR_SQL_FAILED);
+    }
+    Ok(Cow::Owned(named))
+}
+
+/// Prepare `sql` with its null `params` declared as `null`.
+async fn prepare(
+    conn: &mut PgConnection,
+    sql: &str,
+    params: &[serde_json::Value],
+    null: &PgTypeInfo,
+) -> std::result::Result<(), sqlx::Error> {
+    let types: Vec<PgTypeInfo> = params.iter().map(|value| param_type(value, null)).collect();
+    conn.prepare_with(AssertSqlSafe(sql).into_sql_str(), &types)
+        .await
+        .map(drop)
+}
+
+/// Begin a transaction with `SET LOCAL statement_timeout`, which has no effect
+/// outside one. The access mode is set by BEGIN itself, before any other
+/// statement, so there is no window in which a write would be accepted.
+async fn open(
+    conn: &mut PgConnection,
+    access: Access,
+    timeout_ms: u32,
+) -> std::result::Result<(), i32> {
+    conn.execute(access.begin()).await.map_err(|e| {
+        warn!(error = %e, "failed to begin transaction for plugin statement");
+        host_errors::ERR_SQL_FAILED
+    })?;
+    let timeout_result = conn
+        .execute(AssertSqlSafe(format!(
+            "SET LOCAL statement_timeout = '{timeout_ms}'"
+        )))
+        .await;
+    if let Err(e) = timeout_result {
+        warn!(error = %e, "failed to set statement_timeout");
+        let _ = conn.execute("ROLLBACK").await;
+        return Err(host_errors::ERR_SQL_FAILED);
+    }
+    Ok(())
 }
 
 /// Bind JSON parameter values to a sqlx query dynamically.
@@ -309,28 +361,7 @@ async fn fetch_rows_within(
         host_errors::ERR_SQL_FAILED
     })?;
 
-    let prepared = prepare_nulls(&mut conn, sql, params).await;
-
-    // Wrap in explicit transaction so SET LOCAL is properly scoped. The access
-    // mode is set by BEGIN itself, before any other statement in the
-    // transaction, so there is no window in which a write would be accepted.
-    conn.execute(access.begin()).await.map_err(|e| {
-        warn!(error = %e, "failed to begin transaction for plugin query");
-        host_errors::ERR_SQL_FAILED
-    })?;
-
-    // Set statement timeout scoped to this transaction.
-    let timeout_result = conn
-        .execute(AssertSqlSafe(format!(
-            "SET LOCAL statement_timeout = '{timeout_ms}'"
-        )))
-        .await;
-    if let Err(e) = timeout_result {
-        warn!(error = %e, "failed to set statement_timeout");
-        let _ = conn.execute("ROLLBACK").await;
-        return Err(host_errors::ERR_SQL_FAILED);
-    }
-
+    let prepared = begin(&mut conn, sql, params, access, timeout_ms).await?;
     let query = sqlx::query(AssertSqlSafe(prepared.as_ref()));
     let query = bind_json_params(params, query);
 
@@ -408,25 +439,14 @@ async fn run_execute_checked(
         host_errors::ERR_SQL_FAILED
     })?;
 
-    let prepared = prepare_nulls(&mut conn, sql, params).await;
-
-    // Wrap in explicit transaction so SET LOCAL is properly scoped.
-    conn.execute("BEGIN").await.map_err(|e| {
-        warn!(error = %e, "failed to begin transaction for plugin execute");
-        host_errors::ERR_SQL_FAILED
-    })?;
-
-    let timeout_result = conn
-        .execute(AssertSqlSafe(format!(
-            "SET LOCAL statement_timeout = '{PLUGIN_QUERY_TIMEOUT_MS}'"
-        )))
-        .await;
-    if let Err(e) = timeout_result {
-        warn!(error = %e, "failed to set statement_timeout");
-        let _ = conn.execute("ROLLBACK").await;
-        return Err(host_errors::ERR_SQL_FAILED);
-    }
-
+    let prepared = begin(
+        &mut conn,
+        sql,
+        params,
+        Access::ReadWrite,
+        PLUGIN_QUERY_TIMEOUT_MS,
+    )
+    .await?;
     let query = sqlx::query(AssertSqlSafe(prepared.as_ref()));
     let query = bind_json_params(params, query);
 

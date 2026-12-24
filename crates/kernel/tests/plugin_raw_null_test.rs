@@ -19,6 +19,7 @@ use trovato_kernel::host;
 use trovato_kernel::plugin::limits::ResourceLimits;
 use trovato_kernel::plugin::{DbPolicy, PluginInfo, PluginState};
 use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
+use trovato_sdk::host_errors::ERR_SQL_FAILED;
 use wasmtime::{Engine, Instance, Linker, Module, Store};
 
 const WAT: &str = r#"(module
@@ -33,6 +34,17 @@ const WAT: &str = r#"(module
   (func (export "execute") (param i32 i32) (result i64)
     (call $execute (i32.const 0) (local.get 0) (i32.const 4096) (local.get 1))))"#;
 
+async fn pool() -> PgPool {
+    trovato_test_utils::env::load_dotenv();
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string());
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect test DB")
+}
+
 /// The guest, and a table of the test's own holding one row of values.
 struct Guest {
     store: Store<PluginState>,
@@ -43,14 +55,7 @@ struct Guest {
 
 impl Guest {
     async fn new() -> Self {
-        trovato_test_utils::env::load_dotenv();
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string());
-        let db = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .expect("connect test DB");
+        let db = pool().await;
         let table = format!("b504_{}", uuid::Uuid::now_v7().simple());
         sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE TABLE {table} (flag boolean, n integer, at timestamptz, note text); \
@@ -199,17 +204,47 @@ fn an_insert_stores_null_in_a_column_of_any_type_and_then_a_value() {
     });
 }
 
-/// Postgres cannot infer a type for `$1 IS NULL`, so such a null stays text, as
-/// it was before a null could take any other type.
+/// Guards what worked before B504: a null is text wherever text is accepted.
+/// Postgres infers no type for `$1 IS NULL`, and infers `text[]` after an array,
+/// where the null would no longer be appended.
 #[test]
-fn a_null_whose_type_nothing_decides_is_text() {
+fn a_null_stays_text_where_text_is_accepted() {
     run_test(async {
         let mut guest = Guest::new().await;
-        for _ in 0..2 {
-            let found = guest
-                .notes("($1 IS NULL OR note = $1)", json!([null]))
-                .await;
-            assert_eq!(found, json!(["kept"]));
+        for predicate in [
+            "($1 IS NULL OR note = $1)",
+            "cardinality(ARRAY[note] || $1) = 2",
+        ] {
+            for _ in 0..2 {
+                let found = guest.notes(predicate, json!([null])).await;
+                assert_eq!(found, json!(["kept"]), "{predicate}");
+            }
         }
+    });
+}
+
+/// Preparing the statement waits for the table's lock, and must give up at the statement
+/// timeout like any other plugin statement.
+#[test]
+fn a_null_on_a_locked_table_answers_at_the_statement_timeout() {
+    run_test(async {
+        let mut guest = Guest::new().await;
+        let locker = pool().await;
+        let mut held = locker.begin().await.unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+            guest.table
+        )))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+        let params = json!([null]);
+        let blocked = guest.call("query", "SELECT n FROM {t} WHERE n = $1", &params);
+        let code = tokio::time::timeout(std::time::Duration::from_secs(60), blocked)
+            .await
+            .expect("the call gives up on its own");
+        assert_eq!(code, i64::from(ERR_SQL_FAILED));
+        held.rollback().await.unwrap();
+        assert_eq!(guest.notes("n = $1", json!([null])).await, json!([]));
     });
 }
