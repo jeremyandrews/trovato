@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{defer_cleanup, run_test, shared_app};
+use common::{defer_cleanup, run_test, scanning_app};
 use std::collections::{HashMap, HashSet};
 use trovato_kernel::gather::{
     DisplayFormat, FilterOperator, FilterValue, PagerConfig, PagerStyle, QueryContext,
@@ -121,7 +121,7 @@ async fn walk(
 #[test]
 fn tied_rows_appear_on_exactly_one_page() {
     run_test(async {
-        let app = shared_app().await;
+        let app = scanning_app().await;
         app.ensure_conference_type().await;
 
         let marker = format!("PAGETIE-{}", Uuid::now_v7().simple());
@@ -200,7 +200,7 @@ fn tied_rows_appear_on_exactly_one_page() {
 #[test]
 fn a_page_read_while_rows_commit_keeps_its_rows() {
     run_test(async {
-        let app = shared_app().await;
+        let app = scanning_app().await;
         app.ensure_conference_type().await;
 
         let marker = format!("PAGESNAP-{}", Uuid::now_v7().simple());

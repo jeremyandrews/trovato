@@ -1,7 +1,7 @@
 name = "test_site_tables"
 description = "BG54a fixture: a plugin table declared per site, and kernel tables reached by structured calls"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 

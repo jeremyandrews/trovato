@@ -20,9 +20,11 @@
 //! [`ItemService`]: crate::content::ItemService
 //! [`filter_page_for_view`]: crate::content::ItemService::filter_page_for_view
 
+use crate::access::ViewerFacts;
+use crate::access::sql::{SiteRule, id_list, site_rule_sql};
 use crate::gather::types::{GatherQuery, QueryField};
 use crate::models::Item;
-use crate::models::stage::LIVE_STAGE_ID;
+use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::tap::UserContext;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -194,6 +196,64 @@ fn parse_uuid(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Op
     obj.get(key)
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+/// How a wired item gather's page is read (B507).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PagePath {
+    /// One count and one page query: the query's own predicate admits exactly
+    /// the rows `check_access` would. The site rule goes into that predicate;
+    /// `None` for an administrator, who sees every row.
+    Sql(Option<SiteRule>),
+    /// The access scan: a plugin votes, or a stage the read names has a rule
+    /// the predicate does not hold.
+    Scan,
+}
+
+impl PagePath {
+    /// The path for `viewer` reading `stages`, where `plugins_vote` says
+    /// whether an active plugin implements `tap_item_access` and `known`
+    /// holds the stages that exist (not needed to read Live alone).
+    ///
+    /// The gather's item type cannot narrow `plugins_vote`: a manifest's
+    /// `[access]` table names the fields a plugin reads per type, not the
+    /// types it votes on.
+    pub(crate) fn choose(
+        plugins_vote: bool,
+        stage_aware: bool,
+        viewer: &UserContext,
+        stages: &[Uuid],
+        known: &[Stage],
+    ) -> Self {
+        if plugins_vote {
+            return Self::Scan;
+        }
+        if viewer.is_admin() {
+            return Self::Sql(None);
+        }
+        if !stage_aware {
+            return Self::Scan;
+        }
+        let mut internal = Vec::new();
+        for id in stages.iter().filter(|id| **id != LIVE_STAGE_ID) {
+            match known.iter().find(|s| s.id == *id).map(|s| s.visibility) {
+                Some(StageVisibility::Internal) => internal.push(*id),
+                Some(_) => {}
+                None => return Self::Scan,
+            }
+        }
+        // The stage step refuses an anonymous visitor before group rules are
+        // asked, an order the group predicate does not carry.
+        if !internal.is_empty() && !viewer.authenticated {
+            return Self::Scan;
+        }
+        Self::Sql(Some(site_rule_sql(
+            &ViewerFacts::of(viewer),
+            "view",
+            &internal,
+            &id_list(&[viewer.id]),
+        )))
+    }
 }
 
 /// The item access decisions for one window of candidate rows, made as
@@ -448,6 +508,91 @@ pub(crate) fn filter_row_fields(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+
+    /// The path of a read of `stages` as `viewer`, where `known` exist.
+    fn path(viewer: &UserContext, stages: &[Uuid], known: &[Stage]) -> PagePath {
+        PagePath::choose(false, true, viewer, stages, known)
+    }
+
+    fn stage(visibility: StageVisibility) -> Stage {
+        Stage {
+            id: Uuid::now_v7(),
+            label: String::new(),
+            description: None,
+            machine_name: String::new(),
+            visibility,
+            is_default: false,
+            weight: 0,
+            created: 0,
+            changed: 0,
+        }
+    }
+
+    fn reader() -> UserContext {
+        UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()])
+    }
+
+    #[test]
+    fn a_plugin_that_votes_sends_every_viewer_to_the_scan() {
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        for viewer in [UserContext::anonymous(), reader(), admin] {
+            assert_eq!(
+                PagePath::choose(true, true, &viewer, &[LIVE_STAGE_ID], &[]),
+                PagePath::Scan
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_of_live_is_decided_by_sql() {
+        let PagePath::Sql(Some(rule)) = path(&reader(), &[LIVE_STAGE_ID], &[]) else {
+            panic!("a site rule");
+        };
+        assert!(rule.is_published_only());
+    }
+
+    #[test]
+    fn an_administrator_needs_no_rule() {
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        let unknown = [Uuid::now_v7(), LIVE_STAGE_ID];
+        assert_eq!(path(&admin, &unknown, &[]), PagePath::Sql(None));
+    }
+
+    #[test]
+    fn the_viewers_own_items_are_named_by_their_id() {
+        let mut author = reader();
+        author.permissions = vec!["view own content".to_string()];
+        let PagePath::Sql(Some(rule)) = path(&author, &[LIVE_STAGE_ID], &[]) else {
+            panic!("a site rule");
+        };
+        assert!(rule.as_sql().contains(&author.id.to_string()), "{rule:?}");
+    }
+
+    #[test]
+    fn an_internal_stage_is_scanned_for_the_anonymous_only() {
+        let internal = stage(StageVisibility::Internal);
+        let stages = [internal.id, LIVE_STAGE_ID];
+        let known = [internal];
+        assert_eq!(
+            path(&UserContext::anonymous(), &stages, &known),
+            PagePath::Scan
+        );
+        let PagePath::Sql(Some(rule)) = path(&reader(), &stages, &known) else {
+            panic!("a site rule");
+        };
+        assert!(rule.as_sql().contains("item.stage_id NOT IN"), "{rule:?}");
+    }
+
+    #[test]
+    fn a_stage_the_rule_cannot_name_is_scanned() {
+        let missing = [Uuid::now_v7(), LIVE_STAGE_ID];
+        assert_eq!(path(&reader(), &missing, &[]), PagePath::Scan);
+        assert_eq!(
+            PagePath::choose(false, false, &reader(), &[LIVE_STAGE_ID], &[]),
+            PagePath::Scan,
+            "a read of every stage names none"
+        );
+    }
 
     fn protected(permission: &str) -> GatherQuery {
         serde_json::from_value(serde_json::json!({

@@ -190,13 +190,17 @@ next login.
 **Counting what the caller can see.** A gather's `total` was the SQL count,
 which for anyone but an anonymous visitor included rows the post-fetch access
 pass then dropped, and its pages started at raw offsets, so a page could repeat
-or skip visible rows. An Item gather now reads the candidates' access columns in
-rank order, in one query up to the existing scan cap (`max_scan`, 1000 by
+or skip visible rows. Where SQL cannot decide the whole rule (a plugin votes
+on item access, or one of the reads
+[the query engine](Design-Query-Engine.md) lists, an anonymous read of an
+Internal stage among them), an Item gather now reads the candidates' access
+columns in rank order, in one query up to the existing scan cap (`max_scan`, 1000 by
 default), decides each with the same `check_access`, and reports that count;
 page N starts at the raw position of the visible row that opens it. The
 backfill loop and its `access_capped` signal are unchanged. Past the cap the
 count is of what was scanned, so it can under-report but never counts a row the
-caller cannot see. A record gather's published filter is an exact SQL predicate,
+caller cannot see. Any other Item gather keeps its SQL count, which is exact
+there. A record gather's published filter is an exact SQL predicate,
 so it keeps its SQL count. Search keeps its SQL count because its predicate
 is exact: `ItemService::search_visibility` leaves out the rows `check_access`
 would deny (B248), a plugin denying an author their own draft aside, so the

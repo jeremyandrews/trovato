@@ -1,7 +1,7 @@
 name = "trovato_field_kind_ref"
 description = "Reference plugin: a geographic point field kind with validation, normalisation and its own display (a test and documentation aid, not for production)"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 
