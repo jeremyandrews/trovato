@@ -23,14 +23,16 @@ use axum::http::{Request, StatusCode, header};
 use common::TestApp;
 use common::smtp_sink::{Envelope, SmtpSink};
 use trovato_kernel::models::password_reset::PasswordResetToken;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::routes::password_reset::reset_mail_key;
 use uuid::Uuid;
 
 const SITE_FROM: &str = "no-reply@bl07.example.test";
 const OLD_PASSWORD: &str = "bl07-Old-Password-123";
 const NEW_PASSWORD: &str = "bl07-New-Password-456";
 
-/// The one sentence every request gets, whatever was asked for.
-const GENERIC: &str = "If an account with that email exists, a reset link has been sent.";
+/// The answer every request gets, whatever was asked for.
+const GENERIC: &str = "If an account with that email exists, a reset link has been sent. Only a few resets an hour are sent to one address.";
 
 struct Fixture {
     sink: SmtpSink,
@@ -63,7 +65,7 @@ fn fixture() -> &'static Fixture {
 }
 
 fn ip_for(tag: &str) -> String {
-    common::test_ip_for(&format!("bl07-{tag}"))
+    common::test_ip_for(&format!("bl07-{tag}-{}", Uuid::now_v7()))
 }
 
 async fn body_text(response: axum::response::Response) -> String {
@@ -104,7 +106,7 @@ async fn reset_limits(app: &TestApp, ip: &str, email: &str) {
         .await
         .ok();
     limiter
-        .reset("reset_mail", &email.to_lowercase())
+        .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, email))
         .await
         .ok();
 }
@@ -352,7 +354,7 @@ fn every_request_gets_the_same_page_and_only_a_known_address_is_mailed() {
         assert!(
             app.state
                 .rate_limiter()
-                .check("reset_mail", &known.to_lowercase())
+                .check("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, &known))
                 .await
                 .is_err(),
             "the per-address limit (3 an hour) was spent on the page path"

@@ -24,7 +24,9 @@ use trovato_kernel::gather::types::{
 };
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::routes::feed::build_feed_router;
+use trovato_kernel::routes::password_reset::reset_mail_key;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -67,8 +69,10 @@ fn fixture() -> &'static Fixture {
     })
 }
 
+/// A client address of its own for each call: a fixed one spends its rate
+/// limits when the test is run many times in a row.
 fn ip_for(tag: &str) -> String {
-    common::test_ip_for(&format!("b144-{tag}"))
+    common::test_ip_for(&format!("b144-{tag}-{}", Uuid::now_v7()))
 }
 
 async fn body_text(response: axum::response::Response) -> String {
@@ -200,7 +204,7 @@ fn a_reset_mail_carries_the_ip_absolute_link() {
             .await
             .ok();
         limiter
-            .reset("reset_mail", &email.to_lowercase())
+            .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, &email))
             .await
             .ok();
 

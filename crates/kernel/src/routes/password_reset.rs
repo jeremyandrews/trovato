@@ -34,12 +34,13 @@ use crate::routes::helpers::{JsonSuccess, render_server_error, validate_password
 use crate::state::AppState;
 use crate::tap::UserContext;
 
-/// The one sentence every reset request gets.
+/// The answer every reset request gets.
 ///
 /// Known address, unknown address, over a limit or not: the same status and
 /// the same words, so nothing about the answer says whether an account exists
-/// or whether a limit was reached.
-const GENERIC_ANSWER: &str = "If an account with that email exists, a reset link has been sent.";
+/// or whether a limit was reached. Its last sentence is there for the visitor
+/// who did reach one, and is why it is said to everyone.
+const GENERIC_ANSWER: &str = "If an account with that email exists, a reset link has been sent. Only a few resets an hour are sent to one address.";
 
 /// What a request gets when the site cannot send the mail (`crate::site_problems`).
 /// Still the same for every address, so it reveals nothing about accounts.
@@ -52,6 +53,15 @@ fn answer_for(state: &AppState) -> (String, bool) {
     } else {
         (GENERIC_ANSWER.to_string(), true)
     }
+}
+
+/// What the `reset_mail` bucket counts a reset by: the site it was asked on
+/// and the lower-cased address.
+///
+/// The site is part of it because an address may have an account on each site
+/// of a network, and a request on one must not spend another's resets.
+pub fn reset_mail_key(site: uuid::Uuid, email: &str) -> String {
+    format!("{site}:{}", email.trim().to_lowercase())
 }
 
 /// What the login page says after a reset.
@@ -277,15 +287,16 @@ async fn request_reset(
 ///
 /// - per client address, on the `recovery` bucket (5 per 15 minutes), so one
 ///   source cannot send many mails;
-/// - per destination address, on the `reset_mail` bucket (3 an hour), keyed on
-///   the lower-cased address, so many sources cannot flood one inbox.
+/// - per site and destination address, on the `reset_mail` bucket (3 an hour,
+///   [`reset_mail_key`]), so many sources cannot flood one inbox, and requests
+///   on one site of a network leave another site's resets alone.
 ///
 /// Looking the address up, creating a token and sending the mail all happen in
 /// a spawned task. The request itself does the same work for every address
 /// (the two limit checks) and answers, so the response time does not depend on
 /// whether the address has an account.
 async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
-    let address = email.trim().to_lowercase();
+    let address_key = reset_mail_key(crate::tenant_scope::write_tenant(), &email);
 
     if state
         .rate_limiter()
@@ -298,7 +309,7 @@ async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
     }
     if state
         .rate_limiter()
-        .check("reset_mail", &address)
+        .check("reset_mail", &address_key)
         .await
         .is_err()
     {

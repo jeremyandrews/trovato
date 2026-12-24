@@ -29,6 +29,7 @@ use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItem, SiteConfig};
+use trovato_kernel::routes::password_reset::reset_mail_key;
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
@@ -874,7 +875,7 @@ fn mail_from_a_site_request_names_the_site() {
         let app = &fixture.app;
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
-        let (host_one, _, one_name) = seed_site(app, "bg52a-mail1", admin).await;
+        let (host_one, one, one_name) = seed_site(app, "bg52a-mail1", admin).await;
         let m = suffix();
         let name = format!("BG52a Mail {m}");
         import_into(
@@ -909,7 +910,10 @@ fn mail_from_a_site_request_names_the_site() {
             .reset("recovery", &format!("password-reset:{ip}"))
             .await
             .ok();
-        limiter.reset("reset_mail", &email).await.ok();
+        limiter
+            .reset("reset_mail", &reset_mail_key(one, &email))
+            .await
+            .ok();
 
         let response = app
             .request(

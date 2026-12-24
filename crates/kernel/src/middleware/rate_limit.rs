@@ -151,13 +151,13 @@ pub struct RateLimitConfig {
     /// mailbox, the site's own address.
     pub mail: (u32, Duration),
 
-    /// Password reset mails, per destination address.
+    /// Password reset mails, per site and destination address.
     ///
     /// Not a path bucket: `routes::password_reset` checks it with the
-    /// lower-cased address a reset was asked for, alongside a per-client check
-    /// on the `recovery` bucket. The per-client limit stops one source sending
-    /// many mails; this one stops many sources flooding one inbox, which no
-    /// per-client limit can see.
+    /// site and the lower-cased address a reset was asked for, alongside a
+    /// per-client check on the `recovery` bucket. The per-client limit stops
+    /// one source sending many mails; this one stops many sources flooding one
+    /// inbox, which no per-client limit can see.
     pub reset_mail: (u32, Duration),
 
     /// Member mail a plugin sends through `mail.send-to-user`, per plugin.
@@ -395,7 +395,7 @@ impl Default for RateLimitConfig {
             ai_assist: (10, Duration::from_secs(60)),     // 10 per minute
             static_assets: (2000, Duration::from_secs(60)), // 2000 per minute
             mail: (100, Duration::from_secs(3600)),       // 100 per hour, per plugin
-            reset_mail: (3, Duration::from_secs(3600)),   // 3 per hour, per address
+            reset_mail: (3, Duration::from_secs(3600)),   // 3 per hour, per site and address
             mail_users: (1000, Duration::from_secs(3600)), // 1000 per hour, per plugin
             mail_recipient: (10, Duration::from_secs(3600)), // 10 per hour, per plugin and member
             mail_addresses: (200, Duration::from_secs(3600)), // 200 per hour, per plugin
