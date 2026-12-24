@@ -182,6 +182,50 @@ plugin-exists: func(plugin-name: string) -> bool;
 - **Bounds.** A chain may go eight frames deep, and a payload or result may be at most 1 MiB. The call uses the request tap deadline.
 - **Errors.** The error string begins with a stable prefix: `target-not-found`, `permission-denied`, `function-not-exported`, `target-errored`, `payload-too-large` or `recursion-limit-exceeded`. A plugin branches on the prefix and treats the rest as detail.
 
+## Spreads, looks and lenses
+
+A plugin adds spreads, looks, lens presets and lens layouts as data, in
+directories beside its manifest, read once at startup into the registries the
+kernel's own definitions are in ([display.md](display.md), section 8, "Plugins",
+and its "Where it is (B478i)"). This adds directories to the contract, not
+host calls or taps: nothing a plugin declares here runs at render time, so a
+listing of N rows makes no plugin call whatever it draws.
+
+```
+plugins/<name>/
+  spreads/<spread>.spread.toml         templates/spreads/<spread>.html
+  looks/<look>.look.toml               templates/looks/<look>.html
+  lenses/<item_type>.<lens>.toml       (a lens configuration)
+  lens_layouts/<layout>.toml           templates/lens/layouts/<layout>.html
+  static/                              stylesheets, and one ES module per spread
+```
+
+Each file is read with `deny_unknown_fields` by the reader the kernel's own
+definitions use, through the shared settings schema, and each template under
+the plugin rules of the template lint. The walls, and why:
+
+- **No unescaped plugin text.** Autoescape stays on; `safe` only on the plan's
+  own `row.html`, `field.html` and `group.html`; a template pulls in only its
+  plugin's display templates. The lint is the first wall; the second is that
+  a spread's, look's or layout's output passes the display sanitiser
+  (`Policy::Spread`, `Policy::Display`), the kernel's drawn rows put back
+  after it in slots that only text could occupy.
+- **No script but one module.** No inline `<script>` or `on*` attribute; a
+  spread may ship one same origin ES module, which may not import from
+  another origin. Looks and layouts ship none. The Content Security Policy is
+  unchanged.
+- **No free CSS.** No `style` attribute or element; settings are of the
+  kinds that choose (tokens, numbers, flags, options) and reach a class list
+  only as a class the definition declares.
+- **No breakage.** A refused definition disables only itself, logged with
+  its file and reason; a page naming it draws with the kernel default. A
+  plugin may not take a kernel name; two plugins naming one both lose it.
+- **No overwrite.** A lens preset applies only to the declaring plugin's own
+  item types and only until a site builder saves a configuration; it is never
+  written to the table.
+
+`plugins/trovato_display_example/README.md` is the worked example.
+
 ## Declared and not dispatched
 
 The contract names some taps the kernel never calls. A manifest may list them and loads without complaint.

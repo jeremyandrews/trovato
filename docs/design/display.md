@@ -1783,6 +1783,83 @@ would change stored page content, a broken spread only a layout.
 - redefine a kernel spread, look, lens or layout name. A theme may restyle and
   override their templates.
 
+### Where it is (B478i)
+
+Section 8 shipped as written, with these paths and departures:
+
+- **One loader per concept, shared with the kernel.** `display/plugin_defs.rs`
+  reads each enabled plugin's `spreads/*.spread.toml`, `looks/*.look.toml`,
+  `lenses/<item_type>.<lens>.toml` and `lens_layouts/<name>.toml` once, from
+  `AppState::new` after the item types are synced and before the theme engine
+  loads templates. Spreads and looks go through the kernel's own readers into
+  the kernel's own registries (`spread::install`, `looks::install`), which a
+  start replaces whole; renders read them without a lock held across the
+  render. `plugin_defs::refusals` holds what was refused, as logged.
+- **Templates** resolve from the plugin's `templates/` on the search path as
+  before: `templates/spreads/`, `templates/looks/`, and `templates/lens/`
+  (lens templates for its types, and `lens/layouts/<name>.html` for its
+  layouts), the kernel's names. A definition whose template another enabled
+  plugin also ships is refused, as that file would draw in its place.
+- **Duplicates.** A plugin naming a kernel spread, look or layout is refused
+  and the kernel's is kept; two plugins declaring one name both lose it,
+  each refusal naming every file.
+- **Refusals** disable only the definition, with an error naming the plugin,
+  the file and the reason: a parse or validation failure, a setting kind
+  that holds free text (`text`, `rich_text`, `url`, `image`, `link`, `list`,
+  `reference`, `email`, `secret`: a plugin's settings choose, they never say),
+  a missing template, stylesheet or module, a template the lint refuses
+  (with its line), a module that imports from another origin, a preset for a
+  type the plugin does not declare or that does not validate against the
+  type's fields. A gather naming a missing or disabled spread draws as
+  `list` and a lens naming a missing look or layout draws with the type's
+  default look or `stack`, each logged once per server (`plugin_defs::warn_once`).
+- **The plugin lint** is `lint::check_plugin`: every kernel rule, `safe` only
+  on `row.html`, `field.html` and `group.html` reached through a loop over the
+  display tree, `include`, `import` and `extends` only of the plugin's own
+  display templates named literally, and no inline `<script>`, `<style>`,
+  `style` attribute, `on*` attribute or `javascript:` address. The theme
+  engine applies it to every file under a plugin's display directories; the
+  loader applies it to each definition's template and what it includes.
+- **The second wall.** Every spread's template output, kernel and plugin,
+  passes `Policy::Spread`: `Policy::Display` with ids as the spread wrote
+  them (a spread names its rows for its behaviour and pager). The rows and
+  cells it places are put in the context as slot markers and put back after
+  cleaning (`display/walls.rs`), so the plan's markup is not rewritten, and a
+  slot printed inside an attribute loses the attribute. A plugin look's
+  output passes `Policy::Display`; a plugin layout's passes `Policy::Spread`
+  with its fields and groups as slots. Kernel looks are not cleaned again, so
+  `full` stays byte identical.
+- **Classes.** A spread with no class rule of its own draws, from its
+  settings, only the classes it declares: a `select` option's `class`, a true
+  `boolean` as `spread-<name>--<setting>`, a token as
+  `spread-<name>--<setting>-<token>` (`spread_plan::declared_classes`).
+- **Assets.** A spread's stylesheets and module, a look's and a layout's
+  stylesheets (a `stylesheets` key, by addition) are served from
+  `/static/plugins/<name>/` and attached once per page, only where drawn,
+  through the trees (`DisplayTree::stylesheets`, `Listing::stylesheets`).
+  The Content Security Policy is unchanged.
+- **Layouts.** `lens::Layout` gains `Plugin(name)`, stored as its name; one no
+  enabled plugin declares reads as `stack`. A field with no region goes in
+  `body`, or the layout's first region when it has none. Layouts take no
+  constraints or settings in 1.0.
+- **Presets** are read by `store::resolve` after a stored configuration and
+  before the generated default, never written to `lens_config`.
+- **The example** is `plugins/trovato_display_example` (its `README.md` is
+  the author's guide); `plugins/test_display_refusals` holds one definition
+  per refusal; `crates/kernel/tests/plugin_display_test.rs` runs both.
+- **Cost.** `performance_test`,
+  `a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows`: the
+  example's `ribbon` through `card`, and a `list` whose rows each draw the
+  next item through `compact` to depth 3, each pinned in absolute counts
+  with zero plugin calls and the same statements at 5 and 20 rows; the
+  carousel's pinned counts assert zero plugin calls too. A grid of image
+  cards was already measured (B478h). The page builder gather cycle is not
+  measured: page builder references are not yet in the shared traversal
+  budget (B478e, "Not yet"), so there is no cycle path to pin.
+- **Not yet:** plugin setting kinds (after 1.0), a layout's own constraints,
+  and cache lookups on nested references grow with the rows (two per row at
+  depth 3; statements do not).
+
 ---
 
 ## 9. What is proved, and what is not

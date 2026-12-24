@@ -42,6 +42,7 @@ and `trovato plugin disable <name>`.
 | `trovato_cdn_purge_http` | Purges changed pages through a plain HTTP request | [HTTP cache purge](cdn-purge-http.md) |
 | `trovato_contact` | A contact form for visitors | [Contact form](contact.md) |
 | `trovato_doc_ingest` | Turns an uploaded document into a Markdown field | [Document ingest](../doc-ingest.md) |
+| `trovato_display_example` | The worked example of a plugin adding a spread, a look, a lens layout and a lens preset as data; not enabled by default | [README](../../plugins/trovato_display_example/README.md) |
 | `trovato_geo_nominatim` | Geocoding through OpenStreetMap's Nominatim | [Nominatim geocoding](geo-nominatim.md) |
 | `trovato_groups` | Group pages and memberships | [Groups](../groups.md) |
 | `trovato_mail_postmark` | Sends the site's mail through Postmark | [Postmark mail](mail-postmark.md) |
