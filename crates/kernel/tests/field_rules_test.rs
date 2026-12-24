@@ -1185,6 +1185,91 @@ fn an_unchanged_title_written_back_is_judged_under_the_row_lock() {
     });
 }
 
+/// An update that sends back the status it read and nothing else still writes
+/// that status, so it is judged under the row lock too: when a concurrent save
+/// has meanwhile unpublished the item and cleared the body a published item
+/// needs, publishing it again would leave it published without one, and is
+/// refused. Run in both lock orders over the rounds; a published item always
+/// has its body.
+#[test]
+fn an_unchanged_status_written_back_is_judged_under_the_row_lock() {
+    use trovato_kernel::content::item_checks::test_hooks;
+
+    run_test(async {
+        let app = shared_app().await;
+        let note = rules_type(
+            app,
+            "fr_status_back",
+            note_fields(),
+            json!({ "rules": [{ "required_when": { "field": "body",
+                "when": [{ "field": "status", "equals": "1" }] } }] }),
+        )
+        .await;
+
+        let mut refused_rounds = 0;
+        for round in 0..8 {
+            let id = create_ok(
+                app,
+                &note,
+                "Note",
+                json!({ "body": { "value": "Said", "format": "plain_text" } }),
+            )
+            .await;
+            let items = Arc::clone(app.state.items());
+            items.load(id).await.unwrap().expect("the item loads");
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let republish = {
+                let (items, barrier) = (Arc::clone(&items), Arc::clone(&barrier));
+                tokio::spawn(async move {
+                    let user = admin();
+                    let mut input = edit(None, None);
+                    input.status = Some(1);
+                    let save = items.update(id, input, &user);
+                    test_hooks::hold_after_first_check(barrier, save).await
+                })
+            };
+            let unpublish = {
+                let (items, barrier) = (Arc::clone(&items), Arc::clone(&barrier));
+                tokio::spawn(async move {
+                    let user = admin();
+                    let mut input = edit(None, Some(json!({})));
+                    input.status = Some(0);
+                    let save = items.update(id, input, &user);
+                    test_hooks::hold_after_first_check(barrier, save).await
+                })
+            };
+            let results = [republish.await.unwrap(), unpublish.await.unwrap()];
+            items.invalidate(id);
+
+            let (status, fields): (i16, Value) =
+                sqlx::query_as("SELECT status, fields FROM item WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            let body = fields["body"]["value"].as_str().unwrap_or_default();
+            assert!(
+                status != 1 || !body.trim().is_empty(),
+                "round {round}: the item is published without a body"
+            );
+            if let Some(err) = results[0].as_ref().err() {
+                assert_eq!(
+                    refusals(err),
+                    vec![refusal(
+                        "body",
+                        "required_when",
+                        "Body is required when the item is published."
+                    )]
+                );
+                refused_rounds += 1;
+            }
+            assert!(results[1].is_ok(), "round {round}: the unpublish saves");
+        }
+        eprintln!("the written back status was refused in {refused_rounds} of 8 rounds");
+    });
+}
+
 // =============================================================================
 // Config import
 // =============================================================================

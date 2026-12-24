@@ -2934,7 +2934,6 @@ impl ItemService {
             status: Some(input.status.unwrap_or(existing.status)),
             stored_status: Some(existing.status),
         };
-        let status_changes = input.status.is_some_and(|s| s != existing.status);
         let (refs, locked, media) = match input.fields.as_mut() {
             Some(fields) => {
                 let (refs, locked, media) = self
@@ -2965,9 +2964,10 @@ impl ItemService {
             // A save that gives a title writes it, even one equal to the
             // title it read: judged again under the row lock, it cannot put
             // back a title a concurrent save changed and break a rule. A
-            // save that changes the status alone is judged too: publishing
-            // is a change a rule's condition on `status` names.
-            None if input.title.is_some() || status_changes => {
+            // save that gives a status is judged the same way, even one equal
+            // to the status it read: a concurrent unpublish may have cleared
+            // what a published item needs.
+            None if input.title.is_some() || input.status.is_some() => {
                 let mut conn = self.inner.pool.acquire().await?;
                 let (definitions, type_rules, _) =
                     file_refs::load_type_checks(&mut conn, &existing.item_type).await?;
