@@ -61,6 +61,6 @@ variable "scratch" {
 }
 
 variable "nat_public_ip" {
-  description = "The cluster's own outbound address: the failover drill's load reaches the load balancer from it (decision 19)."
+  description = "The cluster's own outbound address: the failover drill's load reaches the load balancer from it (decision 20)."
   type        = string
 }

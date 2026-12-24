@@ -1813,7 +1813,7 @@ async fn set_permission(c: &Cluster, on: On, role: uuid::Uuid, permission: &str,
 }
 
 /// How long after a dependency answers again every kind of request must be
-/// served on both nodes (docs/design/production-hosting.md, decision 19).
+/// served on both nodes (docs/design/production-hosting.md, decision 20).
 const RECOVERED_WITHIN: Duration = Duration::from_secs(15);
 
 /// Requests of one kind made while a dependency was killed and restarted.

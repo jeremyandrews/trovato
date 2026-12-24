@@ -9,7 +9,7 @@
 # reboot of a single instance (to sleep: change the class while Multi-AZ,
 # then drop the standby; to wake: add the standby, then change the class).
 #
-# Awake, any two of the three zones carry the whole launch load (decision 19
+# Awake, any two of the three zones carry the whole launch load (decision 20
 # (part 3)): three servers, one a zone, and four at most, two a node, so that
 # after losing a zone the other two nodes hold them all.
 

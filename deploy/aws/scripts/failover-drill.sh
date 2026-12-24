@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The failover drills (design decision 19 (part 3)): break one part of the
+# The failover drills (design decision 20 (part 3)): break one part of the
 # running platform on purpose, under a steady load of page views, admin pages
 # and writes, and check that it heals by itself within that part's budget.
 #
@@ -55,7 +55,7 @@ export AWS_REGION AWS_PAGER=""
 # Admin pages and writes: the latency SLO (decision 11).
 P95_MS="${P95_MS:-1000}"
 # Budgets, in seconds from the first failed request to the last; stated and
-# justified in the design, decision 19. A test shortens the waits.
+# justified in the design, decision 20. A test shortens the waits.
 budget() {
     case "$1" in
         database) echo "${BUDGET_DATABASE:-150}" ;;
@@ -286,7 +286,7 @@ break_node() {
     fi
     [[ -n "$claim" ]] || { echo "     $node has no NodeClaim"; return 1; }
     # Every server on it at once, with no grace, then the machine: a managed
-    # node's instance cannot be stopped from outside (decision 19).
+    # node's instance cannot be stopped from outside (decision 20).
     change cordon "$node" || return 1
     while read -r pod; do
         change -n "$SITE" delete pod "$pod" --grace-period=0 --force --wait=false || return 1

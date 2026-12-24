@@ -54,7 +54,7 @@ spec:
         # Mode adds nodes in the others. The first rule prefers one apiece. The
         # second refuses three in a zone while another has none, and lets the
         # other two zones take a lost one's servers, which a skew of one would
-        # leave pending (decision 19). Asleep, one server stands anywhere.
+        # leave pending (decision 20). Asleep, one server stands anywhere.
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: ScheduleAnyway

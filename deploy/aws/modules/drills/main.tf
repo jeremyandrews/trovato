@@ -1,4 +1,4 @@
-# The restore and failover drills (decisions 10 and 19 (part 3)): what the two
+# The restore and failover drills (decisions 10 and 20 (part 3)): what the two
 # monthly jobs of the namespace trovato-drill may do (kubernetes/drills), the
 # bucket a restored copy keeps its files in, the experiments that cut a zone
 # off, and the repository of the image the jobs run (deploy/aws/ops).

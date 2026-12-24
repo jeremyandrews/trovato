@@ -1,4 +1,4 @@
-# The monthly drills (decisions 10 and 19 (part 3)): a namespace of their own,
+# The monthly drills (decisions 10 and 20 (part 3)): a namespace of their own,
 # with what the two jobs read and may do in the cluster. What they may do in
 # AWS is their roles' (modules/drills), through Pod Identity.
 # setup-drills.sh renders and applies this directory.

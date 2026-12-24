@@ -84,6 +84,14 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    ready at once, keeps serving through the `preStop` pause and
    `SHUTDOWN_DRAIN_SECS`, finishes its in-flight requests, and exits.
 
+With the pods spread one a zone, as the AWS manifests spread them, the rollout
+empties and refills one zone at a time, and nothing else about it is special:
+it is the way a zone is emptied for a failure. A server leaves only when
+another one is ready to serve, and it finishes what it holds. On
+AWS a new pod also waits for the load balancer to call it healthy before an
+old one goes. So every deploy practises the failover path, and the monthly
+[drills](../../deploy/aws/README.md#14-the-drills) measure it under load.
+
 A pod that starts before step 3 has finished does not crash loop. It answers
 `/health/live` 200 and `/health/ready` 503, notices within two seconds of the
 Job finishing, and becomes ready once it has loaded its plugins.

@@ -48,7 +48,7 @@ misconfigurations:
     paths:
       - kubernetes/drills/00-drills.yaml
     statement: >-
-      Killing a server is the failover drill (decision 19). The role is limited
+      Killing a server is the failover drill (decision 20). The role is limited
       to pods in the one site it drills.
   - id: KSV-0049
     paths:

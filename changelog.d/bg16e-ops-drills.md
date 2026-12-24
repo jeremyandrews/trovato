@@ -1,9 +1,14 @@
-Production on AWS practises its failures. `deploy/aws/scripts/failover-drill.sh`
-fails the database, the cache, a zone, a pod and a node on purpose under load and
-compares the outage with a budget; `restore-drill.sh` restores the database and
-its files into a throwaway copy, tests it and measures the time. Both run monthly,
-and a failed drill is a morning mail.
+Production on AWS practises its failures: `deploy/aws/scripts/failover-drill.sh`
+fails the database, the cache, a zone, a pod and a node on purpose under load, and
+compares each outage with a budget.
+`deploy/aws/scripts/restore-drill.sh` restores the database and its files into a
+throwaway copy, tests it and measures the time.
+Both drills run monthly in the cluster (`setup-drills.sh`, `run-drill.sh`), and a
+failed one is a morning mail, never a page.
+New restore runbook: `docs/deployment/restore-runbook.md`.
 Mail in `deploy/aws` goes through Postmark by default; SES is off unless
-`ses_enabled` is set.
+`ses_enabled` is set, and the next apply removes it.
+Two of the three zones on AWS now carry the whole launch load: four servers at
+most, and a lost zone's servers move after a minute.
 Redis connections, sessions included, now have a maximum lifetime and an idle
 timeout, and one whose server was demoted to a replica is replaced.

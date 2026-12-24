@@ -239,7 +239,7 @@ module "alerts_copy" {
   morning_emails         = var.morning_emails
 }
 
-# The monthly restore and failover drills (decisions 10 and 19 (part 3)).
+# The monthly restore and failover drills (decisions 10 and 20 (part 3)).
 module "drills" {
   source                    = "../drills"
   name                      = var.name
