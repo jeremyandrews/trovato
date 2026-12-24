@@ -336,14 +336,16 @@ impl<'a> ViewAccess<'a> {
 }
 
 /// The item a returned gather row is of: what the field decisions, the row's
-/// address and its files are decided by, whatever the row itself calls `id`
-/// or `type`.
+/// address, its byline and its files are decided by, whatever the row itself
+/// calls `id`, `type` or `author_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowItem {
     /// The item's id.
     pub(crate) id: Uuid,
     /// The item's type.
     pub(crate) item_type: String,
+    /// The item's author.
+    pub(crate) author_id: Uuid,
 }
 
 impl From<&Item> for RowItem {
@@ -351,6 +353,7 @@ impl From<&Item> for RowItem {
         Self {
             id: item.id,
             item_type: item.item_type.clone(),
+            author_id: item.author_id,
         }
     }
 }
@@ -419,7 +422,8 @@ pub(crate) fn row_item_id(row: &serde_json::Value) -> Option<Uuid> {
 /// them); the rest carry harmless defaults. Reads the reserved
 /// [`ACCESS_COLUMNS`] and nothing else of the row. Returns `None` if one is
 /// missing or does not parse: such a row cannot be access-checked, and the
-/// caller must drop it (deny). Nothing the check reads is ever defaulted.
+/// caller must drop it (deny); none of the six is ever defaulted. A row without
+/// [`ACCESS_FIELDS_COLUMN`] has `fields` null, as when no plugin declares any.
 pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
     let obj = row.as_object()?;
     let small_int = |key: &str| {

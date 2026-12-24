@@ -339,9 +339,10 @@ positive value, and with none no window would ever be read):
    `reconstruction_sound`). For every projection list, whatever its fields
    are called and whatever they hold, the item rebuilt from the row has the
    id, type, author, status, kind, stage and access fields of the full item.
-   So it gives the same access facts and the same decision. Nothing is
-   defaulted (`reconstruction_reads`): a row that rebuilds an item holds each
-   column the decision needs, and any other row is dropped.
+   So it gives the same access facts and the same decision. None of the
+   six columns is defaulted (`reconstruction_reads`): a row that rebuilds an
+   item holds each of them, and any other row is dropped. A row without the
+   access fields rebuilds with none, as when no plugin declares any.
 5. **No restricted field escapes.** For every gather's own field list
    (`filter_gather_row` over `QueryField`s): through a `SELECT item.*` row's
    nested `fields` (`gather_star_no_restricted_field`), through every

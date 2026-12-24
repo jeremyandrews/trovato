@@ -662,6 +662,31 @@ fn a_rows_url_is_its_own_items() {
     });
 }
 
+/// The byline the kernel gives a row that shows an `author_id` is its own
+/// item's author, not the account the gather shows there.
+#[test]
+fn a_rows_byline_is_its_own_items_author() {
+    run_test(async {
+        let app = scanning();
+        let site = Site::new(app).await;
+        let (author, other) = (site.user("author").await, site.user("other").await);
+        let title = format!("byline{}", site.sfx);
+        site.pair(&title, (1, author, LIVE_STAGE_ID), other).await;
+        let context = as_viewer(&anonymous());
+        for by in WAYS {
+            let fields = json!([{"field_name": "title"}, taking("author_id", by)]);
+            let result = read(app, &site.gather(&title, true, fields), 10, 1, &context)
+                .await
+                .expect("the gather runs");
+            assert_eq!(
+                result.items[0]["author"]["name"],
+                json!(format!("b631author{}", site.sfx)),
+                "author_id by {by:?}"
+            );
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Page anchors
 // ---------------------------------------------------------------------------

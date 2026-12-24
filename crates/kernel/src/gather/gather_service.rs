@@ -2158,7 +2158,8 @@ impl GatherService {
                 None => {
                     self.resolve_row_urls(&mut rows, &row_items, stage_ids, context)
                         .await;
-                    self.resolve_row_authors(&mut rows, &viewer).await;
+                    self.resolve_row_authors(&mut rows, &row_items, &viewer)
+                        .await;
                     self.resolve_row_files(&mut rows, &row_items, &viewer).await;
                 }
                 Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
@@ -2241,8 +2242,10 @@ impl GatherService {
         }
     }
 
-    /// Give each row that carries an `author_id` an `author`: the display
-    /// name, and a profile link only when `viewer` may see one (B166).
+    /// Give each row that carries an `author_id` an `author`: its own item's
+    /// (`row_items`, one per row), whatever the gather shows as `author_id`,
+    /// as the display name, and a profile link only when `viewer` may see one
+    /// (B166).
     ///
     /// **One query for the whole result set**, through the same `UserService`
     /// lookup the item page and `/api/item` resolve an author through — never
@@ -2254,7 +2257,12 @@ impl GatherService {
     /// A row that already has an `author` key keeps it: a gather may define
     /// an include by that name, and its result is not this byline's to
     /// replace. Such a gather's templates read the include instead.
-    async fn resolve_row_authors(&self, rows: &mut [serde_json::Value], viewer: &UserContext) {
+    async fn resolve_row_authors(
+        &self,
+        rows: &mut [serde_json::Value],
+        row_items: &[access::RowItem],
+        viewer: &UserContext,
+    ) {
         if rows.is_empty() {
             return;
         }
@@ -2262,17 +2270,22 @@ impl GatherService {
             return;
         };
 
-        let ids: Vec<Uuid> = rows.iter().filter_map(row_author_id).collect();
+        let ids: Vec<Uuid> = rows
+            .iter()
+            .zip(row_items)
+            .filter(|(row, _)| shows_author(row))
+            .map(|(_, item)| item.author_id)
+            .collect();
         if ids.is_empty() {
             return;
         }
 
         let views = users.author_views(&ids, viewer).await;
-        for row in rows.iter_mut() {
-            let Some(id) = row_author_id(row) else {
+        for (row, item) in rows.iter_mut().zip(row_items) {
+            if !shows_author(row) {
                 continue;
-            };
-            let Some(view) = views.get(&id) else {
+            }
+            let Some(view) = views.get(&item.author_id) else {
                 continue;
             };
             // A gather's own `author` (an include of that name, which has
@@ -5653,11 +5666,10 @@ fn row_id(row: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// The `author_id` of a gather row, when it carries one and it parses as a
-/// `Uuid`. A gather may project an explicit field list that omits it, same as
-/// [`row_id`] for `id`.
-fn row_author_id(row: &serde_json::Value) -> Option<Uuid> {
-    row.get("author_id")?.as_str()?.parse().ok()
+/// Whether a gather row carries an `author_id`. A gather may project an
+/// explicit field list that omits it, same as [`row_id`] for `id`.
+fn shows_author(row: &serde_json::Value) -> bool {
+    row.get("author_id").is_some_and(|v| !v.is_null())
 }
 
 /// Each File field of a row that names files, with the file ids it names.

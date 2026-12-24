@@ -585,9 +585,10 @@ theorem reconstruction_sound (env : Env) (operation : String) (item : Item)
   rw [reconstruction]
   rfl
 
-/-- **Nothing is defaulted.** A row that rebuilds an item holds each of the
-kernel's columns the decision needs, and the item is what they say. A row
-that lacks one, or holds it in another form, is no item. -/
+/-- **None of the six columns is defaulted.** A row that rebuilds an item
+holds each of them, and the item is what they say. A row that lacks one, or
+holds it in another form, is no item. The seventh, `_access_fields`, is not
+covered: without it the item has no access fields, as when none are declared. -/
 theorem reconstruction_reads (row : GatherRow) (item : Item) (h : Item.rebuild row = some item) :
     row.text "_access_id" = some item.id ∧ row.text "_access_type" = some item.item_type ∧
       row.int "_access_status" = some item.status ∧
