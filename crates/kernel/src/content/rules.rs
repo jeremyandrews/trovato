@@ -14,7 +14,8 @@
 //! | required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` |
 //!
 //! A condition says `equals`, compared as the form posts the value (a
-//! Boolean is `"1"` checked and `""` not, an absent value included), or
+//! Boolean is `"1"` checked and `""` not, every value it takes as unchecked,
+//! absent included, reading as `""`), or
 //! `not_empty`. A `when` list holds only while every one of its conditions
 //! holds; one condition object is the list of that one. The refusal names
 //! each condition in words ("Alternative text is required when Decorative is

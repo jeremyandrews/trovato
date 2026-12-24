@@ -1,4 +1,3 @@
-| required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` | `field` is required while every condition holds; a Boolean compares `"1"` checked and `""` not, an absent value included |
 # Trovato Design: Content Model
 
 Content in Trovato is an item: one row with its fields in a single JSONB
@@ -270,7 +269,7 @@ is judged without the unusable constraint, with a warning.
 | at least one | `{"at_least_one": ["title", "body"]}` | `at_least_one` | at least one named field is not empty |
 | comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `compare` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two fields of one comparable kind: numbers (`Integer`, `Float`), dates (`Date`, `DateTime`, compared by date) or text (`Text`, the title, by Unicode code point of the trimmed values); skipped while either is empty |
 | required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}`, or `"when": {"field": "company", "not_empty": true}` | `required_when` | `field` is required while the condition holds; `equals` compares the value as the form posts it |
-| required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` | `field` is required while every condition holds; a Boolean compares `"1"` checked and `""` not, an absent value included |
+| required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` | `field` is required while every condition holds; a Boolean compares `"1"` checked and `""` not, every unchecked value (`false`, `0`, `"off"`, absent) included |
 
 `title` names the item title in every rule, and
 `settings.title_constraints` gives it `required`, `min_length`, `max_length`

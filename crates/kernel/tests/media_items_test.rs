@@ -1588,10 +1588,9 @@ async fn admin_session(fixture: &Fixture) -> (Uuid, String, String) {
 }
 
 /// The admin item form, the JSON API, MCP (its proposal, when applied) and a
-/// plugin's `save-item` each
-/// refuse a published image without alt text that is not decorative, with
-/// the `required_when` code; the JSON API saves it unpublished and refuses
-/// to publish it.
+/// plugin's `save-item` each refuse a published image without alt text that
+/// is not decorative, with the `required_when` code; the JSON API saves it
+/// unpublished and refuses to publish it.
 #[test]
 fn every_write_path_refuses_a_published_image_without_alt_text() {
     use trovato_kernel::tools::{Channel, Mode, Principal};

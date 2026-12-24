@@ -1110,7 +1110,8 @@ site's own rules live) and judges it on every write path, with the same
 field, code and message as a field constraint. `"title"` names the item
 title in any rule. `"status"` names the item's status in a condition, compared
 as the form posts it: `"1"` published, `"0"` not. A Boolean field's condition
-compares `"1"` when checked and `""` when not, an absent value included.
+compares `"1"` when checked and `""` when not: every value the field takes as
+unchecked (`false`, `0`, `"off"`, an absent value) reads as `""`.
 
 | Rule | Code | Meaning |
 |------|------|---------|
