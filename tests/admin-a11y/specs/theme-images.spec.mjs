@@ -111,10 +111,8 @@ test.afterAll(async ({ browser }, info) => {
 
 test('a refused image says why at its control and keeps what was typed', async ({ page }) => {
   await page.goto(PAGE);
-  await form(page).getByLabel('Logo file', { exact: true }).setInputFiles(upload('logo.png', png(400, 160, [20, 60, 120])));
-  await form(page)
-    .getByLabel('Favicon file')
-    .setInputFiles(upload('icon.png', png(64, 48, [20, 60, 120])));
+  await form(page).locator('#logo').setInputFiles(upload('logo.png', png(400, 160, [20, 60, 120])));
+  await form(page).locator('#favicon').setInputFiles(upload('icon.png', png(64, 48, [20, 60, 120])));
   await form(page).getByLabel('Dark mode logo alternative text').fill('Kept words');
   expect(await save(page)).toBe(422);
   // The summary takes focus and links to each control.
@@ -131,13 +129,13 @@ test('a refused image says why at its control and keeps what was typed', async (
 
 test('all four are uploaded with their words and shown on the page', async ({ page }) => {
   await page.goto(PAGE);
-  await form(page).getByLabel('Logo file', { exact: true }).setInputFiles(upload('logo.png', png(800, 160, [20, 60, 120])));
+  await form(page).locator('#logo').setInputFiles(upload('logo.png', png(800, 160, [20, 60, 120])));
   await form(page).getByLabel('Logo alternative text', { exact: true }).fill('Harbour Books');
-  await form(page).getByLabel('Dark mode logo file').setInputFiles(upload('night.png', png(800, 160, [230, 220, 200])));
+  await form(page).locator('#logo_dark').setInputFiles(upload('night.png', png(800, 160, [230, 220, 200])));
   await form(page).getByLabel('Dark mode logo alternative text').fill('Harbour Books');
-  await form(page).getByLabel('Header image file').setInputFiles(upload('bay.png', png(1500, 700, [90, 130, 160])));
+  await form(page).locator('#header_image').setInputFiles(upload('bay.png', png(1500, 700, [90, 130, 160])));
   await form(page).getByLabel('Header image alternative text').fill('The bay at dusk');
-  await form(page).getByLabel('Favicon file').setInputFiles(upload('icon.png', png(64, 64, [20, 60, 120])));
+  await form(page).locator('#favicon').setInputFiles(upload('icon.png', png(64, 64, [20, 60, 120])));
   expect(await save(page)).toBe(303);
   await expect(page.locator('.messages, [role=status]').filter({ hasText: 'The images were saved.' }).first()).toBeVisible();
   for (const slot of SLOTS) {
