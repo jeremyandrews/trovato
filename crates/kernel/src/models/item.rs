@@ -756,8 +756,10 @@ impl Item {
                     tx,
                     input.fields.as_ref(),
                     input.title.as_deref(),
+                    input.status,
                     &current.fields,
                     &current.title,
+                    current.status,
                 )
                 .await?;
         }
@@ -1197,8 +1199,8 @@ impl Item {
             anyhow::bail!("item not found: {id}");
         }
         let continued = if check.is_some() || title.is_none() || fields.is_none() {
-            let row: (String, serde_json::Value) = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) FROM item i \
+            let row: (String, serde_json::Value, i16) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields), i.status FROM item i \
                  LEFT JOIN LATERAL (SELECT ir.title, ir.fields FROM ({newest}) w \
                  JOIN item_revision ir ON ir.id = w.rid ORDER BY w.at DESC, w.ord DESC LIMIT 1) r \
                  ON true WHERE i.id = $1",
@@ -1212,13 +1214,25 @@ impl Item {
         } else {
             None
         };
-        if let (Some(check), Some((locked_title, locked_fields))) = (check, &continued) {
+        // A forward revision leaves the item's status as it is: the rules
+        // judge it with the item's.
+        if let (Some(check), Some((locked_title, locked_fields, locked_status))) =
+            (check, &continued)
+        {
             check
-                .run(&mut tx, fields.as_ref(), title, locked_fields, locked_title)
+                .run(
+                    &mut tx,
+                    fields.as_ref(),
+                    title,
+                    None,
+                    locked_fields,
+                    locked_title,
+                    *locked_status,
+                )
                 .await?;
         }
         let (title, fields) = match continued {
-            Some((latest_title, latest_fields)) => (
+            Some((latest_title, latest_fields, _)) => (
                 title.map_or(latest_title, str::to_string),
                 fields.unwrap_or(latest_fields),
             ),
@@ -1325,22 +1339,35 @@ impl Item {
         }
         // Always read: the version continued is also what the stage held
         // before, whose unique claims the save may release.
-        let (item_type, pending_title, previous): (String, String, serde_json::Value) =
-            sqlx::query_as(
-                "SELECT i.type, COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) \
+        let (item_type, pending_title, previous, pending_status): (
+            String,
+            String,
+            serde_json::Value,
+            i16,
+        ) = sqlx::query_as(
+            "SELECT i.type, COALESCE(r.title, i.title), COALESCE(r.fields, i.fields), \
+                 COALESCE(r.status, i.status) \
                  FROM item i \
                  LEFT JOIN stage_item_revision p ON p.item_id = i.id AND p.stage_id = $2 \
                  LEFT JOIN item_revision r ON r.id = p.revision_id \
                  WHERE i.id = $1",
-            )
-            .bind(id)
-            .bind(stage)
-            .fetch_one(&mut *tx)
-            .await
-            .context("failed to read the version a stage save continues")?;
+        )
+        .bind(id)
+        .bind(stage)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to read the version a stage save continues")?;
         if let Some(check) = check {
             check
-                .run(&mut tx, fields.as_ref(), title, &previous, &pending_title)
+                .run(
+                    &mut tx,
+                    fields.as_ref(),
+                    title,
+                    Some(status),
+                    &previous,
+                    &pending_title,
+                    pending_status,
+                )
                 .await?;
         }
         let title = title.map_or(pending_title, str::to_string);

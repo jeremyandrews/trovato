@@ -4,20 +4,32 @@
 //! ([`check`]).
 //!
 //! The rules are stored on the type, in `item_type.settings.rules`, a list of
-//! [`Rule`]s (JSON, so a stored type needs no migration):
+//! rules (JSON, so a stored type needs no migration), read as [`TypeRule`]s:
 //!
 //! | Rule | Shape | Code |
 //! |---|---|---|
 //! | at least one | `{"at_least_one": ["title", "body"]}` | `at_least_one` |
 //! | comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `compare` |
 //! | required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}` | `required_when` |
+//! | required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` |
 //!
-//! A plugin anchors a rule on one of its fields (`FieldDefinition::rule`,
-//! stored in the field's `settings.rules`); [`TypeRules::from_settings`]
-//! lifts those into the type's rules, so a rule is judged the same wherever
-//! it was declared. `"title"` names the item title in every rule, and
+//! A condition says `equals`, compared as the form posts the value (a
+//! Boolean is `"1"` checked and `""` not, every value it takes as unchecked,
+//! absent included, reading as `""`), or
+//! `not_empty`. A `when` list holds only while every one of its conditions
+//! holds; one condition object is the list of that one. The refusal names
+//! each condition in words ("Alternative text is required when Decorative is
+//! not checked and the item is published.").
+//!
+//! A plugin anchors a rule on one of its fields (`FieldDefinition::rule`, or
+//! `FieldDefinition::required_when_all` for a `when` list, stored in the
+//! field's `settings.rules`); [`TypeRules::from_settings`] lifts those into
+//! the type's rules, so a rule is judged the same wherever it was declared.
+//! `"title"` names the item title in every rule, and
 //! `settings.title_constraints` gives it `required`, `min_length`,
-//! `max_length` (at most 255, its column's size) and `pattern`.
+//! `max_length` (at most 255, its column's size) and `pattern`. `"status"`
+//! ([`STATUS`]) names the item's status in a condition, and only there:
+//! `"1"` published, `"0"` not.
 //!
 //! `compare` orders numbers (`Integer`, `Float`) as numbers, dates (`Date`,
 //! `DateTime`) by their date, and text (`Text`, the title) by the Unicode code
@@ -26,22 +38,99 @@
 //! demands a field it does not show.
 //!
 //! On an update a rule is judged only when the write changes a field it
-//! names, so an item saved before the rule existed stays editable while the
-//! edit leaves those fields alone. A stored rule the kernel cannot use (one
-//! saved before this check, or naming a field since deleted) is skipped with
-//! a warning, never refused for.
+//! names, its conditions' included (a change of status is one: publishing an
+//! image without alt text is refused), so an item saved before the rule
+//! existed stays editable while the edit leaves those fields alone. A stored
+//! rule the kernel cannot use (one saved before this check, or naming a field
+//! since deleted) is skipped with a warning, never refused for.
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
-use trovato_sdk::types::{CompareOp, FieldDefinition, FieldType, Rule, RuleCondition};
+use trovato_sdk::types::{CompareOp, CompareRule, FieldDefinition, FieldType, Rule, RuleCondition};
 
 use crate::content::constraints::{self, is_empty};
 use crate::content::field_values::FieldValueError;
 
 /// The name every rule uses for the item title.
 pub const TITLE: &str = "title";
+
+/// The name a condition uses for the item's status, compared as the form
+/// posts it: `"1"` published, `"0"` not. Only a condition reads it.
+pub const STATUS: &str = "status";
+
+/// A rule as the kernel reads it from a type: the SDK's [`Rule`], whose
+/// `required_when` condition may also be a list of conditions that must all
+/// hold ([`Conditions`]). Stored and parsed in the same JSON as [`Rule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeRule {
+    /// At least one of the named fields is not empty (code `at_least_one`).
+    AtLeastOne(Vec<String>),
+    /// Two fields of one comparable kind stand in an order (code `compare`).
+    Compare(CompareRule),
+    /// A field is required while its conditions hold (code `required_when`).
+    RequiredWhen(RequiredWhen),
+}
+
+/// The field and conditions of a [`TypeRule::RequiredWhen`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequiredWhen {
+    /// The field that is required while `when` holds.
+    pub field: String,
+    /// One condition, or a list of them that must all hold.
+    pub when: Conditions,
+}
+
+/// A `required_when` rule's `when`: one condition object, or a list of them
+/// that holds only when every one holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Conditions {
+    /// One condition, as the SDK's [`trovato_sdk::types::RequiredWhenRule`]
+    /// holds it.
+    One(RuleCondition),
+    /// Conditions that must all hold.
+    All(Vec<RuleCondition>),
+}
+
+impl Conditions {
+    /// Every condition, in order.
+    pub fn all(&self) -> &[RuleCondition] {
+        match self {
+            Self::One(condition) => std::slice::from_ref(condition),
+            Self::All(conditions) => conditions,
+        }
+    }
+}
+
+impl From<Rule> for TypeRule {
+    fn from(rule: Rule) -> Self {
+        match rule {
+            Rule::AtLeastOne(names) => Self::AtLeastOne(names),
+            Rule::Compare(c) => Self::Compare(c),
+            Rule::RequiredWhen(r) => Self::RequiredWhen(RequiredWhen {
+                field: r.field,
+                when: Conditions::One(r.when),
+            }),
+        }
+    }
+}
+
+impl PartialEq<Rule> for TypeRule {
+    fn eq(&self, other: &Rule) -> bool {
+        match (self, other) {
+            (Self::AtLeastOne(a), Rule::AtLeastOne(b)) => a == b,
+            (Self::Compare(a), Rule::Compare(b)) => a == b,
+            (Self::RequiredWhen(a), Rule::RequiredWhen(b)) => {
+                a.field == b.field && a.when.all() == std::slice::from_ref(&b.when)
+            }
+            _ => false,
+        }
+    }
+}
 
 /// The longest title the item's column holds, in characters.
 pub const TITLE_COLUMN_LENGTH: usize = 255;
@@ -149,7 +238,7 @@ impl TitleConstraints {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TypeRules {
     /// The rules, the type's own first, then those its fields anchor.
-    pub rules: Vec<Rule>,
+    pub rules: Vec<TypeRule>,
     /// The title's constraints.
     pub title: TitleConstraints,
     /// The title's label, which messages name it by.
@@ -207,10 +296,9 @@ impl TypeRules {
     /// constraint requires it.
     pub fn title_optional(&self) -> bool {
         !self.title.required
-            && self
-                .rules
-                .iter()
-                .any(|r| matches!(r, Rule::AtLeastOne(names) if names.iter().any(|n| n == TITLE)))
+            && self.rules.iter().any(
+                |r| matches!(r, TypeRule::AtLeastOne(names) if names.iter().any(|n| n == TITLE)),
+            )
     }
 
     /// Whether the kernel's judgement decides an empty title: a title
@@ -224,14 +312,14 @@ impl TypeRules {
 
 /// Read a list of rules from `raw` (labelled `at` in a problem): the rules
 /// that parse, and a description of each that does not.
-fn read_rules(raw: Option<&Value>, at: &str) -> (Vec<Rule>, Vec<String>) {
+fn read_rules(raw: Option<&Value>, at: &str) -> (Vec<TypeRule>, Vec<String>) {
     match raw {
         None | Some(Value::Null) => (Vec::new(), Vec::new()),
         Some(Value::Array(list)) => {
             let mut rules = Vec::new();
             let mut problems = Vec::new();
             for (n, raw) in list.iter().enumerate() {
-                match serde_json::from_value::<Rule>(raw.clone()) {
+                match serde_json::from_value::<TypeRule>(raw.clone()) {
                     Ok(rule) => rules.push(rule),
                     Err(e) => problems.push(format!("{at}[{n}] is not a rule: {e}")),
                 }
@@ -244,7 +332,7 @@ fn read_rules(raw: Option<&Value>, at: &str) -> (Vec<Rule>, Vec<String>) {
 
 /// The rules `field` anchors in its `settings.rules`, and the problems of
 /// those that do not parse.
-fn anchored(field: &FieldDefinition) -> (Vec<Rule>, Vec<String>) {
+fn anchored(field: &FieldDefinition) -> (Vec<TypeRule>, Vec<String>) {
     if field.settings.get("rules").is_none() {
         return (Vec::new(), Vec::new());
     }
@@ -254,12 +342,25 @@ fn anchored(field: &FieldDefinition) -> (Vec<Rule>, Vec<String>) {
     )
 }
 
-/// The field names `rule` names, in order.
-pub fn names(rule: &Rule) -> Vec<&str> {
+/// The field names `rule` names, in order: a `required_when` names its
+/// field, then the field of each condition.
+pub fn names(rule: &TypeRule) -> Vec<&str> {
     match rule {
-        Rule::AtLeastOne(names) => names.iter().map(String::as_str).collect(),
-        Rule::Compare(c) => vec![c.left.as_str(), c.right.as_str()],
-        Rule::RequiredWhen(r) => vec![r.field.as_str(), r.when.field.as_str()],
+        TypeRule::AtLeastOne(names) => names.iter().map(String::as_str).collect(),
+        TypeRule::Compare(c) => vec![c.left.as_str(), c.right.as_str()],
+        TypeRule::RequiredWhen(r) => std::iter::once(r.field.as_str())
+            .chain(r.when.all().iter().map(|c| c.field.as_str()))
+            .collect(),
+    }
+}
+
+/// Whether `rule` reads [`STATUS`] as a value of its own, which only a
+/// condition may.
+fn status_as_value(rule: &TypeRule) -> bool {
+    match rule {
+        TypeRule::AtLeastOne(names) => names.iter().any(|n| n == STATUS),
+        TypeRule::Compare(c) => c.left == STATUS || c.right == STATUS,
+        TypeRule::RequiredWhen(r) => r.field == STATUS,
     }
 }
 
@@ -297,8 +398,10 @@ impl Comparable {
 /// constraints, each in words: a list that does not parse, a rule naming a
 /// field the type does not have, a `compare` between fields of different or
 /// no comparable kinds, a `required_when` on a field with a `visible_when`
-/// (a form would demand a field it can hide), a condition that does not say
-/// `equals` or `not_empty`, an unusable title constraint. Empty when it can.
+/// (a form would demand a field it can hide), a condition (each of a `when`
+/// list) that does not say `equals` or `not_empty` or reads a field the type
+/// does not have, an empty `when` list, `status` named anywhere but in a
+/// condition, an unusable title constraint. Empty when it can.
 ///
 /// The one check every type save runs: the type registry's create, replace,
 /// update and field edits, a plugin's declaration, a config import.
@@ -326,18 +429,27 @@ pub fn type_problem(fields: &[FieldDefinition], settings: &Value) -> Option<Stri
     (!problems.is_empty()).then(|| format!("rules: {}.", problems.join("; ")))
 }
 
-fn rule_problems(rule: &Rule, fields: &[FieldDefinition], known: &HashSet<&str>) -> Vec<String> {
-    let mut problems: Vec<String> = names(rule)
-        .into_iter()
-        .filter(|name| !known.contains(name))
-        .map(|name| format!("'{name}' is not a field of this type"))
-        .collect();
+fn rule_problems(
+    rule: &TypeRule,
+    fields: &[FieldDefinition],
+    known: &HashSet<&str>,
+) -> Vec<String> {
+    let mut problems: Vec<String> = Vec::new();
+    let mut unknown: HashSet<&str> = HashSet::new();
+    for name in names(rule) {
+        if name != STATUS && !known.contains(name) && unknown.insert(name) {
+            problems.push(format!("'{name}' is not a field of this type"));
+        }
+    }
+    if status_as_value(rule) {
+        problems.push(format!("'{STATUS}' may only be named in a condition"));
+    }
     match rule {
-        Rule::AtLeastOne(names) if names.is_empty() => {
+        TypeRule::AtLeastOne(names) if names.is_empty() => {
             problems.push("at_least_one names no field".to_string());
         }
-        Rule::AtLeastOne(_) => {}
-        Rule::Compare(c) if problems.is_empty() => {
+        TypeRule::AtLeastOne(_) => {}
+        TypeRule::Compare(c) if problems.is_empty() => {
             match (
                 Comparable::of(&c.left, fields),
                 Comparable::of(&c.right, fields),
@@ -358,8 +470,8 @@ fn rule_problems(rule: &Rule, fields: &[FieldDefinition], known: &HashSet<&str>)
                 }
             }
         }
-        Rule::Compare(_) => {}
-        Rule::RequiredWhen(r) => {
+        TypeRule::Compare(_) => {}
+        TypeRule::RequiredWhen(r) => {
             if fields
                 .iter()
                 .any(|f| f.field_name == r.field && f.visible_when_condition().is_some())
@@ -369,30 +481,44 @@ fn rule_problems(rule: &Rule, fields: &[FieldDefinition], known: &HashSet<&str>)
                     r.field
                 ));
             }
-            if r.when.equals.is_some() == r.when.not_empty {
-                problems.push(format!(
-                    "required_when on '{}': the condition needs one of 'equals' or 'not_empty'",
-                    r.field
-                ));
+            if r.when.all().is_empty() {
+                problems.push(format!("required_when on '{}' names no condition", r.field));
+            }
+            for condition in r.when.all() {
+                if condition.equals.is_some() == condition.not_empty {
+                    problems.push(format!(
+                        "required_when on '{}': the condition on '{}' needs one of 'equals' or 'not_empty'",
+                        r.field, condition.field
+                    ));
+                }
             }
         }
     }
     problems
 }
 
-/// One item's title and fields, as a write stores them or as stored.
+/// One item's title, fields and status, as a write stores them or as
+/// stored.
 #[derive(Debug, Clone, Copy)]
 pub struct Values<'a> {
     /// The item title.
     pub title: &'a str,
     /// The field map.
     pub fields: &'a Value,
+    /// The item's status (`1` published, `0` not), which a condition on
+    /// [`STATUS`] reads; `None` where the caller has none to give, and then
+    /// the condition reads it as empty.
+    pub status: Option<i16>,
 }
 
 impl<'a> Values<'a> {
-    /// The value `name` names: the title as text, or the field's value.
+    /// The value `name` names: the title as text, the status as the form
+    /// posts it (`"1"` or `"0"`), or the field's value.
     fn get(&self, name: &str) -> Option<std::borrow::Cow<'a, Value>> {
-        if name == TITLE {
+        if name == STATUS {
+            self.status
+                .map(|s| std::borrow::Cow::Owned(Value::String(s.to_string())))
+        } else if name == TITLE {
             Some(std::borrow::Cow::Owned(Value::String(
                 self.title.to_string(),
             )))
@@ -475,7 +601,18 @@ pub fn check(
     if rules.is_empty() {
         return Vec::new();
     }
-    let changed = |name: &str| stored.is_none_or(|s| s.get(name) != input.get(name));
+    // Compared where they are held, so a lookup builds no value.
+    let changed = |name: &str| {
+        stored.is_none_or(|s| {
+            if name == STATUS {
+                s.status != input.status
+            } else if name == TITLE {
+                s.title != input.title
+            } else {
+                s.fields.get(name) != input.fields.get(name)
+            }
+        })
+    };
     let label = |name: &str| -> String {
         if name == TITLE {
             rules.title_label.clone()
@@ -486,7 +623,9 @@ pub fn check(
                 .map_or_else(|| name.to_string(), |d| d.label.clone())
         }
     };
-    let known = |name: &str| name == TITLE || definitions.iter().any(|d| d.field_name == name);
+    let known = |name: &str| {
+        name == TITLE || name == STATUS || definitions.iter().any(|d| d.field_name == name)
+    };
 
     let mut errors = Vec::new();
     if !rules.title.is_empty() && changed(TITLE) {
@@ -498,11 +637,17 @@ pub fn check(
             warn!(rule = ?rule, "a rule names a field the type does not have; skipping it");
             continue;
         }
+        let unusable = status_as_value(rule)
+            || matches!(rule, TypeRule::RequiredWhen(r) if r.when.all().is_empty());
+        if unusable {
+            warn!(rule = ?rule, "a rule the kernel cannot judge (status outside a condition, or no condition); skipping it");
+            continue;
+        }
         if !named.iter().any(|n| changed(n)) {
             continue;
         }
         match rule {
-            Rule::AtLeastOne(names) => {
+            TypeRule::AtLeastOne(names) => {
                 if names.iter().all(|n| is_empty(input.get(n).as_deref())) {
                     let labels: Vec<String> = names.iter().map(|n| label(n)).collect();
                     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -513,7 +658,7 @@ pub fn check(
                     ));
                 }
             }
-            Rule::Compare(c) => {
+            TypeRule::Compare(c) => {
                 let (Some(kind), Some(right_kind)) = (
                     Comparable::of(&c.left, definitions),
                     Comparable::of(&c.right, definitions),
@@ -542,16 +687,21 @@ pub fn check(
                     ));
                 }
             }
-            Rule::RequiredWhen(r) => {
-                if condition_holds(&r.when, input) && is_empty(input.get(&r.field).as_deref()) {
+            TypeRule::RequiredWhen(r) => {
+                let conditions = r.when.all();
+                if conditions
+                    .iter()
+                    .all(|c| condition_holds(c, input, definitions))
+                    && is_empty(input.get(&r.field).as_deref())
+                {
+                    let phrases: Vec<String> = conditions
+                        .iter()
+                        .map(|c| condition_phrase(c, &label(&c.field), definitions))
+                        .collect();
                     errors.push(FieldValueError::coded(
                         &r.field,
                         constraints::REQUIRED_WHEN,
-                        constraints::required_when_message(
-                            &label(&r.field),
-                            &label(&r.when.field),
-                            r.when.equals.as_deref(),
-                        ),
+                        constraints::required_when_all_message(&label(&r.field), &phrases),
                     ));
                 }
             }
@@ -560,9 +710,56 @@ pub fn check(
     errors
 }
 
-fn condition_holds(when: &RuleCondition, input: Values<'_>) -> bool {
+/// A condition in words, for a refusal: `"the item is published"`,
+/// `"Decorative is not checked"`, `"Topic is other"`, `"Company is filled
+/// in"`. `label` is the label of the field it reads.
+fn condition_phrase(
+    condition: &RuleCondition,
+    label: &str,
+    definitions: &[FieldDefinition],
+) -> String {
+    let equals = condition.equals.as_deref().map(str::trim);
+    if condition.field == STATUS {
+        return match equals {
+            Some("1") => "the item is published".to_string(),
+            Some("0") => "the item is not published".to_string(),
+            Some(other) => format!("the status is {other}"),
+            None => "the item has a status".to_string(),
+        };
+    }
+    let boolean = definitions
+        .iter()
+        .any(|d| d.field_name == condition.field && matches!(d.field_type, FieldType::Boolean));
+    match equals {
+        Some("1") if boolean => format!("{label} is checked"),
+        Some("") if boolean => format!("{label} is not checked"),
+        Some("") => format!("{label} is empty"),
+        Some(value) => format!("{label} is {value}"),
+        None => format!("{label} is filled in"),
+    }
+}
+
+fn condition_holds(
+    when: &RuleCondition,
+    input: Values<'_>,
+    definitions: &[FieldDefinition],
+) -> bool {
     let value = input.get(&when.field);
+    let boolean = definitions
+        .iter()
+        .any(|d| d.field_name == when.field && matches!(d.field_type, FieldType::Boolean));
     match &when.equals {
+        // A Boolean reads as the form reads it: every value the field
+        // accepts as unchecked (`false`, `0`, `"false"`, `"off"`, absent) is
+        // `""`, every checked one `"1"`.
+        Some(equals) if boolean => {
+            let text = if crate::content::field_value::form_checked(first(value.as_deref())) {
+                "1"
+            } else {
+                ""
+            };
+            text == equals.trim()
+        }
         Some(equals) => condition_text(value.as_deref()) == equals.trim(),
         None => when.not_empty && !is_empty(value.as_deref()),
     }
@@ -642,6 +839,7 @@ mod tests {
             Values {
                 title,
                 fields: &fields,
+                status: None,
             },
             None,
         )
@@ -668,14 +866,6 @@ mod tests {
         assert_eq!(
             constraints::compare_message("Min", CompareOp::Lt, "Max", false),
             "Min must be less than Max."
-        );
-        assert_eq!(
-            constraints::required_when_message("Detail", "Topic", Some("other")),
-            "Detail is required when Topic is other."
-        );
-        assert_eq!(
-            constraints::required_when_message("VAT", "Company", None),
-            "VAT is required when Company is filled in."
         );
     }
 
@@ -843,10 +1033,19 @@ mod tests {
             None,
         );
         let judge = |title: &str, f: Value| {
-            check(&rules, &fields, Values { title, fields: &f }, None)
-                .into_iter()
-                .map(|e| e.field)
-                .collect::<Vec<_>>()
+            check(
+                &rules,
+                &fields,
+                Values {
+                    title,
+                    fields: &f,
+                    status: None,
+                },
+                None,
+            )
+            .into_iter()
+            .map(|e| e.field)
+            .collect::<Vec<_>>()
         };
         // 10 is above 9 as numbers, though "10" sorts before "9" as text.
         assert!(judge("a", json!({ "low": 9, "high": 10, "code": "b" })).is_empty());
@@ -872,7 +1071,8 @@ mod tests {
                 &fields,
                 Values {
                     title: "a",
-                    fields: &big
+                    fields: &big,
+                    status: None,
                 },
                 None
             )
@@ -891,6 +1091,7 @@ mod tests {
         let stored = Values {
             title: "Long title",
             fields: &stored_fields,
+            status: None,
         };
         let untouched = json!({ "opens": "2026-05-02", "closes": "2026-05-01", "seats": 2 });
         assert!(
@@ -899,7 +1100,8 @@ mod tests {
                 &defs(),
                 Values {
                     title: "Long title",
-                    fields: &untouched
+                    fields: &untouched,
+                    status: None,
                 },
                 Some(stored)
             )
@@ -912,6 +1114,7 @@ mod tests {
             Values {
                 title: "Longer",
                 fields: &moved,
+                status: None,
             },
             Some(stored),
         )
@@ -944,12 +1147,209 @@ mod tests {
     #[test]
     fn a_rule_naming_a_deleted_field_is_skipped() {
         let rules = TypeRules {
-            rules: vec![Rule::RequiredWhen(RequiredWhenRule {
+            rules: vec![TypeRule::from(Rule::RequiredWhen(RequiredWhenRule {
                 field: "gone".into(),
                 when: RuleCondition::not_empty("body"),
-            })],
+            }))],
             ..TypeRules::default()
         };
         assert!(codes(&rules, "t", json!({ "body": "x" })).is_empty());
+    }
+
+    /// The rule a published image carries: `field` is required while
+    /// `online` is not checked and the item is published.
+    fn listed() -> TypeRules {
+        rules_of(
+            json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "online", "equals": "" },
+            { "field": "status", "equals": "1" }
+        ] } }] }),
+        )
+    }
+
+    fn judged(rules: &TypeRules, status: Option<i16>, fields: Value) -> Vec<FieldValueError> {
+        check(
+            rules,
+            &defs(),
+            Values {
+                title: "t",
+                fields: &fields,
+                status,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn a_when_list_holds_only_when_every_condition_holds() {
+        let rules = listed();
+        assert_eq!(rules.rules.len(), 1, "the list parses: {:?}", rules.rules);
+        let refused = judged(&rules, Some(1), json!({}));
+        assert_eq!(
+            refused
+                .iter()
+                .map(|e| (e.field.as_str(), e.code))
+                .collect::<Vec<_>>(),
+            vec![("body", constraints::REQUIRED_WHEN)]
+        );
+        assert_eq!(
+            refused[0].message,
+            "Body is required when Online is not checked and the item is published."
+        );
+        assert!(judged(&rules, Some(1), json!({ "online": false })).len() == 1);
+        // One condition that does not hold is enough to let it pass.
+        assert!(judged(&rules, Some(1), json!({ "online": true })).is_empty());
+        assert!(judged(&rules, Some(0), json!({})).is_empty());
+        assert!(judged(&rules, Some(1), json!({ "body": "said" })).is_empty());
+        // A one condition list judges as the condition alone.
+        let one = rules_of(
+            json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "seats", "not_empty": true }
+        ] } }] }),
+        );
+        assert_eq!(judged(&one, None, json!({ "seats": 2 })).len(), 1);
+        assert!(judged(&one, None, json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_condition_on_a_boolean_reads_every_value_the_field_accepts() {
+        let rules = listed();
+        for unchecked in [
+            json!(false),
+            json!(0),
+            json!("0"),
+            json!("false"),
+            json!("off"),
+            json!(""),
+            json!({ "value": "false" }),
+            Value::Null,
+        ] {
+            assert_eq!(
+                judged(&rules, Some(1), json!({ "online": unchecked })).len(),
+                1,
+                "{unchecked} reads as not checked"
+            );
+        }
+        for checked in [
+            json!(true),
+            json!(1),
+            json!("1"),
+            json!("true"),
+            json!("on"),
+            json!({ "value": true }),
+        ] {
+            assert!(
+                judged(&rules, Some(1), json!({ "online": checked })).is_empty(),
+                "{checked} reads as checked"
+            );
+        }
+        let when_checked = rules_of(json!({ "rules": [{ "required_when": { "field": "body",
+            "when": { "field": "online", "equals": "1" } } }] }));
+        assert_eq!(
+            judged(&when_checked, None, json!({ "online": "true" })).len(),
+            1
+        );
+        assert!(judged(&when_checked, None, json!({ "online": "off" })).is_empty());
+    }
+
+    #[test]
+    fn a_condition_on_status_reads_the_items_status() {
+        let rules = rules_of(json!({ "rules": [{ "required_when": { "field": "body",
+            "when": { "field": "status", "equals": "1" } } }] }));
+        assert_eq!(judged(&rules, Some(1), json!({})).len(), 1);
+        assert!(judged(&rules, Some(0), json!({})).is_empty());
+        assert!(judged(&rules, None, json!({})).is_empty());
+        assert_eq!(
+            judged(&rules, Some(1), json!({}))[0].message,
+            "Body is required when the item is published."
+        );
+        let unpublished = rules_of(json!({ "rules": [{ "required_when": { "field": "body",
+            "when": { "field": "status", "equals": "0" } } }] }));
+        assert_eq!(judged(&unpublished, Some(0), json!({})).len(), 1);
+
+        // On an update, a change of status alone is a change the rule names.
+        let stored = json!({});
+        let refused = check(
+            &rules,
+            &defs(),
+            Values {
+                title: "t",
+                fields: &stored,
+                status: Some(1),
+            },
+            Some(Values {
+                title: "t",
+                fields: &stored,
+                status: Some(0),
+            }),
+        );
+        assert_eq!(refused.len(), 1, "publishing is judged");
+        let untouched = check(
+            &rules,
+            &defs(),
+            Values {
+                title: "t",
+                fields: &stored,
+                status: Some(1),
+            },
+            Some(Values {
+                title: "t",
+                fields: &stored,
+                status: Some(1),
+            }),
+        );
+        assert!(untouched.is_empty(), "an untouched item stays editable");
+    }
+
+    #[test]
+    fn a_type_save_checks_every_condition_of_a_list() {
+        let problems = |settings: Value| type_problems(&defs(), &settings);
+        assert!(
+            problems(
+                json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "online", "equals": "" }, { "field": "status", "equals": "1" }
+        ] } }] })
+            )
+            .is_empty()
+        );
+        let unknown = problems(
+            json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "online", "equals": "" }, { "field": "nowhere", "equals": "1" }
+        ] } }] }),
+        );
+        assert_eq!(
+            unknown,
+            vec!["'nowhere' is not a field of this type".to_string()]
+        );
+        let neither = problems(
+            json!({ "rules": [{ "required_when": { "field": "body", "when": [
+            { "field": "online", "equals": "" }, { "field": "seats" }
+        ] } }] }),
+        );
+        assert_eq!(
+            neither,
+            vec![
+                "required_when on 'body': the condition on 'seats' needs one of 'equals' or 'not_empty'"
+                    .to_string()
+            ]
+        );
+        let empty =
+            problems(json!({ "rules": [{ "required_when": { "field": "body", "when": [] } }] }));
+        assert_eq!(
+            empty,
+            vec!["required_when on 'body' names no condition".to_string()]
+        );
+        // `status` is read by a condition, and named nowhere else.
+        let required = problems(json!({ "rules": [{ "required_when": { "field": "status",
+            "when": { "field": "online", "equals": "1" } } }] }));
+        assert_eq!(
+            required,
+            vec!["'status' may only be named in a condition".to_string()]
+        );
+        let listed = problems(json!({ "rules": [{ "at_least_one": ["status", "body"] }] }));
+        assert_eq!(
+            listed,
+            vec!["'status' may only be named in a condition".to_string()]
+        );
     }
 }

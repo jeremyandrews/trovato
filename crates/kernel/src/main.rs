@@ -281,7 +281,7 @@ enum Commands {
         #[arg(
             long,
             value_enum,
-            conflicts_with_all = ["items", "comments", "tags", "users", "seed", "batch", "parallel"]
+            conflicts_with_all = ["items", "comments", "tags", "users", "media", "seed", "batch", "parallel"]
         )]
         demo: Option<generate::demo::Demo>,
         /// Comments in total, spread over the newest posts first
@@ -294,6 +294,10 @@ enum Commands {
         /// Members (an administrator, gen_admin, is extra).
         #[arg(long, default_value_t = 1000)]
         users: u64,
+        /// Media items of the five default media types (`trovato_media`),
+        /// mostly images, each owning one file row; no file is stored.
+        #[arg(long, default_value_t = 0)]
+        media: u64,
         /// The seed every value is derived from.
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -1359,6 +1363,7 @@ async fn main() -> Result<()> {
             comments,
             tags,
             users,
+            media,
             seed,
             batch,
             parallel,
@@ -1372,6 +1377,7 @@ async fn main() -> Result<()> {
                 comments: comments.unwrap_or(items),
                 tags,
                 users,
+                media,
                 seed,
                 batch,
                 parallel,
@@ -5167,6 +5173,7 @@ mod generate_cli_tests {
             "--seed",
             "--batch",
             "--parallel",
+            "--media",
         ] {
             let err = Cli::try_parse_from(demo.into_iter().chain([option, "1"]))
                 .err()
