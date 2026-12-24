@@ -402,6 +402,7 @@ viewer may be served, so it shows nothing the viewer could not fetch.
 | Route | Method | Permission |
 |---|---|---|
 | `/admin/appearance` and a theme's screenshot | GET, POST | `administer themes` |
+| `/admin/appearance/images` | POST | `administer themes`, or the site's owner |
 
 The default theme draws every page outside `/admin`, the administration theme
 every page under it. No migration grants `administer themes`; an administrator
