@@ -237,7 +237,10 @@ impl SiteConfig {
     }
 
     /// Get a configuration value by key (default tenant).
-    pub async fn get(pool: &PgPool, key: &str) -> Result<Option<serde_json::Value>> {
+    pub async fn get<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>> {
         Self::get_for_tenant(pool, key, crate::models::tenant::DEFAULT_TENANT_ID).await
     }
 

@@ -74,10 +74,15 @@ fn unique() -> String {
 /// import` from reading a transient state another test's setup or teardown
 /// is still in the middle of committing; holding one lock for the whole test
 /// removes that window instead of chasing it statement by statement.
+///
+/// The lock is held against other processes on the same database too: some
+/// tests store a workflow that is not valid, and an import another process
+/// builds from everything stored would carry it and be refused.
 static SITE_WIDE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn site_wide() {
+async fn site_wide(app: &TestApp) {
     common::hold_until_cleanup(SITE_WIDE.lock().await);
+    common::hold_across_processes(&app.db, "moderation_workflows_test").await;
 }
 
 /// The advisory lock key serializing a read-modify-write of
@@ -492,7 +497,7 @@ fn item_type_yaml(type_name: &str, workflow_id: &str) -> String {
 fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let suffix = unique();
         let workflow_id = format!("review_import_{suffix}");
         let type_name = format!("b301_import_{suffix}");
@@ -546,7 +551,7 @@ fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
 fn permissions_gate_each_transition_and_publishing_makes_it_visible() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "perm").await;
         let submitter = real(
             app,
@@ -613,7 +618,7 @@ fn permissions_gate_each_transition_and_publishing_makes_it_visible() {
 fn a_save_into_in_review_over_a_published_item_is_a_forward_revision() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _wf) = setup(app, "fwd").await;
         let author = real(app, "b301fwd", &[perm(&_wf, "create_draft")]).await;
         let item = create(app, &ty, "Published original", &author, None)
@@ -671,7 +676,7 @@ fn a_save_into_in_review_over_a_published_item_is_a_forward_revision() {
 fn a_background_status_save_publishes_from_approved_and_is_refused_from_draft() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _wf) = setup(app, "bg").await;
         let author = real(app, "b301bg", &[perm(&_wf, "create_draft")]).await;
 
@@ -796,7 +801,7 @@ fn selected_option(html: &str, select_name: &str) -> Option<String> {
 fn the_content_type_form_shows_the_stored_workflow_selected() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "cttype").await;
         let ip = test_ip_for("b301cttype");
         let (_, admin_cookies) =
@@ -822,7 +827,7 @@ fn the_content_type_form_shows_the_stored_workflow_selected() {
 fn the_item_form_offers_exactly_the_reachable_states_by_label() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "form").await;
         let ip = test_ip_for("b301form");
         let author = real(app, "b301formau", &[perm(&wf, "create_draft")]).await;
@@ -856,7 +861,7 @@ fn the_item_form_offers_exactly_the_reachable_states_by_label() {
 fn the_moderated_list_and_revision_list_show_the_workflows_labels() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _wf) = setup(app, "list").await;
         // A second moderated type on the shipped workflow, so two workflows are
         // in use whatever else this database holds.
@@ -1047,7 +1052,7 @@ async fn import_fails(app: &TestApp, dir: &TempConfigDir) -> String {
 fn config_import_refuses_an_unknown_state_in_a_transition() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("bad_transition_{}", unique());
         let dir = TempConfigDir::new("bad_transition");
         let value = json!({
@@ -1076,7 +1081,7 @@ fn config_import_refuses_an_unknown_state_in_a_transition() {
 fn config_import_refuses_a_workflow_with_no_published_state() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("no_published_{}", unique());
         let dir = TempConfigDir::new("no_published");
         let value = json!({
@@ -1102,7 +1107,7 @@ fn config_import_refuses_a_workflow_with_no_published_state() {
 fn config_import_refuses_a_default_state_that_is_not_a_state() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("bad_default_{}", unique());
         let dir = TempConfigDir::new("bad_default");
         let value = json!({
@@ -1129,7 +1134,7 @@ fn config_import_refuses_a_default_state_that_is_not_a_state() {
 fn config_import_refuses_a_state_id_that_is_too_long_or_not_machine_name_shaped() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("bad_state_id_{}", unique());
         let dir = TempConfigDir::new("bad_state_id");
         let too_long = "a".repeat(33);
@@ -1156,7 +1161,7 @@ fn config_import_refuses_a_state_id_that_is_too_long_or_not_machine_name_shaped(
 fn config_import_refuses_a_type_naming_an_unknown_workflow() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let type_name = format!("b301_unknown_wf_{}", unique());
         app.cleanup_content_type_on_exit(&type_name);
         let dir = TempConfigDir::new("unknown_workflow");
@@ -1173,7 +1178,7 @@ fn config_import_refuses_a_type_naming_an_unknown_workflow() {
 fn config_import_refuses_the_same_state_id_with_different_flags_in_two_workflows() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let suffix = unique();
         let dir = TempConfigDir::new("conflicting_flags");
         let value = json!({
@@ -1209,7 +1214,7 @@ fn config_import_refuses_the_same_state_id_with_different_flags_in_two_workflows
 fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "orphan").await;
         let author = real(app, "b301orph", &[perm(&wf, "create_draft")]).await;
         let item = create(app, &ty, "Orphan probe", &author, None)
@@ -1273,7 +1278,7 @@ fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
 fn config_import_of_a_role_granting_a_derived_permission_lists_it_on_the_grid() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (_, wf) = setup(app, "role").await;
         let permission = perm(&wf, "approve");
         let role_name = format!("b301_role_{}", unique());
@@ -1324,7 +1329,7 @@ fn config_import_of_a_role_granting_a_derived_permission_lists_it_on_the_grid() 
 fn a_stage_move_with_a_forward_draft_is_refused_on_the_default_workflow() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let type_name = format!("b301_editorial_{}", unique());
         app.cleanup_content_type_on_exit(&type_name);
         let settings = json!({ "fields": [], "moderation": true });
@@ -1436,7 +1441,7 @@ fn live_workflow_json(id: &str) -> serde_json::Value {
 fn a_status_zero_save_falls_back_to_the_default_state_when_no_archive_is_reachable() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let wf = format!("nr_{}", unique());
         let ty = format!("b301_nr_{}", unique());
         let mut workflow = live_workflow_json(&wf);
@@ -1444,9 +1449,14 @@ fn a_status_zero_save_falls_back_to_the_default_state_when_no_archive_is_reachab
             .as_array_mut()
             .unwrap()
             .push(json!({"id": "archived", "label": "Archived", "published": false, "default_revision": true}));
-        workflow["transitions"].as_array_mut().unwrap().push(
+        let transitions = workflow["transitions"].as_array_mut().unwrap();
+        transitions.push(
             json!({"id": "restore", "label": "Restore", "from": ["archived"], "to": "draft"}),
         );
+        // A state nothing leads to is no valid workflow (B403): this one is
+        // reached from a draft, and still not from Live.
+        transitions
+            .push(json!({"id": "shelve", "label": "Shelve", "from": ["draft"], "to": "archived"}));
         merge_workflow(app, workflow).await;
         make_type(app, &ty, &wf).await;
 
@@ -1477,7 +1487,7 @@ fn a_status_zero_save_falls_back_to_the_default_state_when_no_archive_is_reachab
 fn the_moderated_list_reads_a_legacy_revision_by_its_workflow() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let wf = format!("lv_{}", unique());
         let ty = format!("b301_lv_{}", unique());
         merge_workflow(app, live_workflow_json(&wf)).await;
@@ -1528,7 +1538,7 @@ fn the_moderated_list_reads_a_legacy_revision_by_its_workflow() {
 fn one_import_may_turn_moderation_off_and_drop_the_workflow() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "dropall").await;
         let dir = TempConfigDir::new("dropall");
         with_workflows_lock(&app.db, async {
@@ -1556,5 +1566,576 @@ fn one_import_may_turn_moderation_off_and_drop_the_workflow() {
             .expect("the type no longer depends on the workflow it drops");
         })
         .await;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Only valid workflows, and no way round one (B403)
+// ---------------------------------------------------------------------------
+
+/// The review workflow with a state nothing leads to.
+fn unreachable_workflow_json(id: &str) -> serde_json::Value {
+    let mut workflow = review_workflow_json(id);
+    workflow["states"].as_array_mut().unwrap().push(json!(
+        {"id": "legal_hold", "label": "Legal hold", "published": false, "default_revision": true}
+    ));
+    workflow
+}
+
+#[test]
+fn config_import_refuses_a_state_nothing_leads_to() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let id = format!("unreachable_{}", unique());
+        let dir = TempConfigDir::new("unreachable");
+        dir.write(
+            "variable.unreachable.yml",
+            &serde_yml::to_string(&json!({
+                "key": moderation::WORKFLOWS_KEY,
+                "value": { "workflows": [unreachable_workflow_json(&id)] },
+            }))
+            .unwrap(),
+        );
+        let message = import_fails(app, &dir).await;
+        assert!(
+            message.contains("'legal_hold'") && message.contains(&id),
+            "{message}"
+        );
+    });
+}
+
+/// A type is not given a workflow that is not valid, however it came to be
+/// stored: the form says what is wrong with it, every problem.
+#[test]
+fn the_content_type_form_refuses_an_invalid_workflow_listing_its_problems() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, wf) = setup(app, "badform").await;
+        let bad = format!("bad_{}", unique());
+        let mut workflow = unreachable_workflow_json(&bad);
+        workflow["states"][3]["default_revision"] = json!(false);
+        workflow["states"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["id"] != "archived");
+        // `published` meaning something else in two stored workflows would be a
+        // problem of the value, not of this one: give it a state of its own.
+        workflow["states"][3]["id"] = json!("aired");
+        workflow["transitions"][3]["to"] = json!("aired");
+        workflow["transitions"][1]["from"] = json!(["draft"]);
+        workflow["transitions"][4]["from"] = json!(["aired"]);
+        merge_workflow(app, workflow).await;
+
+        let ip = test_ip_for("b403badform");
+        let (_, cookies) = common::user_holding(app, "b403badform", &["administer site"]).await;
+        let uri = format!("/admin/structure/types/{ty}/edit");
+        let (status, html) = get(app, &cookies, &uri, &ip).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let hidden = |name: &str| {
+            let at = html.find(&format!(r#"name="{name}""#)).expect(name);
+            let start = html[..at].rfind('<').unwrap();
+            let tag = &html[start..at + html[at..].find('>').unwrap()];
+            let value = tag.find(r#"value=""#).unwrap() + 7;
+            tag[value..value + tag[value..].find('"').unwrap()].to_string()
+        };
+        let body = [
+            ("_token", hidden("_token")),
+            ("_form_build_id", hidden("_form_build_id")),
+            ("label", ty.clone()),
+            ("title_label", "Title".to_string()),
+            ("moderation", "1".to_string()),
+            ("moderation_workflow", bad.clone()),
+        ]
+        .iter()
+        .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+        let response = app
+            .request_with_cookies(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let page = body_string(response).await;
+        assert_ne!(status, StatusCode::SEE_OTHER, "the save was accepted");
+        for problem in ["aired", "legal_hold", "archived"] {
+            assert!(
+                page.contains(&format!("&#x27;{problem}&#x27;"))
+                    || page.contains(&format!("&#39;{problem}&#39;"))
+                    || page.contains(&format!("'{problem}'")),
+                "the page names the problem with {problem}: {page}"
+            );
+        }
+        let stored: serde_json::Value =
+            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+                .bind(&ty)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored["moderation_workflow"],
+            json!(wf),
+            "nothing was saved"
+        );
+    });
+}
+
+/// A type whose stored workflow is not valid shows the built-in editorial one
+/// on its pages, and no save of its items is decided by it: the permissions of
+/// one workflow say nothing about another's items.
+#[test]
+fn an_invalid_stored_workflow_moderates_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let bad = format!("stored_{}", unique());
+        let ty = format!("b403_stored_{}", unique());
+        merge_workflow(app, unreachable_workflow_json(&bad)).await;
+        make_type(app, &ty, &bad).await;
+        let used = app.state.items().moderation_workflow(&ty).await;
+        assert_eq!(used, Some(moderation::builtin_editorial()));
+
+        // Valid when the item was made, broken since.
+        merge_workflow(app, review_workflow_json(&bad)).await;
+        let item = create(app, &ty, "Before", &admin(), None).await.unwrap();
+        merge_workflow(app, unreachable_workflow_json(&bad)).await;
+        let editor = real(
+            app,
+            "b403editorial",
+            &[
+                "access content".to_string(),
+                "edit any content".to_string(),
+                format!("create {ty} content"),
+                perm("editorial", "create_new_draft"),
+                perm("editorial", "publish"),
+            ],
+        )
+        .await;
+        let publish = moderate(app, item.id, &editor, Some("Past it"), Some("published")).await;
+        let new = create(app, &ty, "New", &editor, None).await;
+        for refused in [publish, new] {
+            let error = refused.expect_err("nothing says what may be done");
+            assert!(
+                matches!(error.downcast_ref(), Some(WriteDenied::Workflow { id, .. }) if *id == bad),
+                "{error}"
+            );
+            assert!(error.to_string().contains("'legal_hold'"), "{error}");
+        }
+        assert_eq!(row(app, item.id).await, ("Before".to_string(), 0));
+    });
+}
+
+/// An import makes no transition the workflow does not have: a record that
+/// says a draft in review is published does not skip its approval.
+#[test]
+fn an_import_cannot_publish_past_the_review() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, _) = setup(app, "import").await;
+        let author = real(app, "b403review", &[]).await;
+        let mut input = new_item(&ty, "In review", &author);
+        input.author_id = author.id;
+        let item = app
+            .state
+            .items()
+            .create_moderated(input, None, None, &admin())
+            .await
+            .expect("create");
+        forget(app, item.id);
+        moderate(app, item.id, &admin(), None, Some("in_review"))
+            .await
+            .expect("submit");
+
+        let record = json!({
+            "type": "item", "id": item.id, "item_type": ty, "title": "Past the review",
+            "author_id": author.id, "status": 1, "created": item.created,
+            "changed": item.changed + 60, "fields": {}
+        })
+        .to_string();
+        let error = trovato_kernel::import::import(&app.state, record.as_bytes(), false)
+            .await
+            .expect_err("the import must be refused");
+        assert!(format!("{error:#}").contains("in_review"), "{error:#}");
+        assert_eq!(row(app, item.id).await, ("In review".to_string(), 0));
+
+        // The same item in a set of config files.
+        let dir = TempConfigDir::new("item_past_review");
+        dir.write(
+            &format!("item.{}.yml", item.id),
+            &format!(
+                "id: {}\ntype: {ty}\ntitle: Past the review\nstatus: 1\n",
+                item.id
+            ),
+        );
+        let message = import_fails(app, &dir).await;
+        assert!(message.contains("in_review"), "{message}");
+        assert_eq!(row(app, item.id).await, ("In review".to_string(), 0));
+        assert_eq!(latest(app, item.id).await.1.as_deref(), Some("in_review"));
+    });
+}
+
+/// A config import that a workflow allows records the state it reached, on a
+/// revision of its own.
+#[test]
+fn a_config_import_of_an_item_records_its_state() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, _) = setup(app, "cfgitem").await;
+        let id = Uuid::now_v7();
+        forget(app, id);
+        for (title, status, state) in [("Set live", 1, "published"), ("Set aside", 0, "archived")] {
+            let dir = TempConfigDir::new("item_state");
+            dir.write(
+                &format!("item.{id}.yml"),
+                &format!("id: {id}\ntype: {ty}\ntitle: {title}\nstatus: {status}\n"),
+            );
+            trovato_kernel::config_storage::yaml::import_config(
+                app.config_storage().as_ref(),
+                &app.db,
+                dir.path(),
+                false,
+            )
+            .await
+            .expect("import");
+            assert_eq!(row(app, id).await, (title.to_string(), status));
+            assert_eq!(
+                latest(app, id).await,
+                (title.to_string(), Some(state.to_string()))
+            );
+        }
+    });
+}
+
+/// An `item` record of `trovato import`.
+fn record(id: Uuid, ty: &str, title: &str, author: Uuid, status: i16, changed: i64) -> String {
+    json!({
+        "type": "item", "id": id, "item_type": ty, "title": title, "author_id": author,
+        "status": status, "created": 1_388_534_400, "changed": changed, "fields": {}
+    })
+    .to_string()
+}
+
+/// A set with one `item` file, and more lines for it than the usual four.
+fn item_set(id: Uuid, ty: &str, title: &str, status: i16, more: &str) -> TempConfigDir {
+    let dir = TempConfigDir::new("item");
+    dir.write(
+        &format!("item.{id}.yml"),
+        &format!("id: {id}\ntype: {ty}\ntitle: {title}\nstatus: {status}\n{more}"),
+    );
+    dir
+}
+
+async fn import_config(app: &TestApp, dir: &TempConfigDir, dry_run: bool) -> anyhow::Result<()> {
+    trovato_kernel::config_storage::yaml::import_config(
+        app.config_storage().as_ref(),
+        &app.db,
+        dir.path(),
+        dry_run,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// An import run as a person puts a new item only where they could have taken
+/// it themselves; run by the operator, anywhere the workflow leads.
+#[test]
+fn an_import_as_a_person_places_a_new_item_within_their_reach() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, wf) = setup(app, "reach").await;
+        // One that is let through is a dry run: an import that writes waits a
+        // second for the running servers.
+        let import_as = async |transitions: &[&str], dry_run: bool| {
+            let held: Vec<String> = transitions.iter().map(|t| perm(&wf, t)).collect();
+            let person = real(app, "b403reach", &held).await;
+            let user = trovato_kernel::models::User::find_by_id(&app.db, person.id)
+                .await
+                .unwrap()
+                .expect("the person");
+            let id = Uuid::now_v7();
+            forget(app, id);
+            let line = record(id, &ty, "Imported live", person.id, 1, 1_420_070_400);
+            let done = trovato_kernel::import::import_as(
+                &app.state,
+                line.as_bytes(),
+                dry_run,
+                Default::default(),
+                &trovato_kernel::services::operator::Operator::Person(Box::new(user)),
+            )
+            .await;
+            (id, done.map(|_| ()))
+        };
+        let stored = async |id: Uuid| -> Option<i16> {
+            sqlx::query_scalar("SELECT status FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&app.db)
+                .await
+                .unwrap()
+        };
+        // Everything but the approval on the way.
+        let (id, refused) = import_as(&["create_draft", "submit", "publish"], false).await;
+        let error = refused.expect_err("nobody approved it");
+        assert!(format!("{error:#}").contains("'published'"), "{error:#}");
+        assert_eq!(stored(id).await, None);
+
+        let (_, done) = import_as(&["submit", "approve", "publish"], true).await;
+        done.expect("every step is theirs");
+    });
+}
+
+/// A version in review beside the published one is not passed over by an
+/// import of the item, from a file of records or a set of config files.
+#[test]
+fn an_import_leaves_a_waiting_draft_alone() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, _) = setup(app, "waiting").await;
+        let author = real(app, "b403waiting", &[]).await;
+        let id = Uuid::now_v7();
+        forget(app, id);
+        import_config(app, &item_set(id, &ty, "Live", 1, ""), false)
+            .await
+            .expect("a new item");
+        moderate(app, id, &admin(), Some("In review"), Some("in_review"))
+            .await
+            .expect("submit");
+
+        let later = chrono::Utc::now().timestamp() + 60;
+        for status in [0, 1] {
+            let line = record(id, &ty, "Imported", author.id, status, later);
+            let error = trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+                .await
+                .expect_err("a draft waits");
+            assert!(format!("{error:#}").contains("in_review"), "{error:#}");
+            let message = import_fails(app, &item_set(id, &ty, "Imported", status, "")).await;
+            assert!(message.contains("in_review"), "{message}");
+        }
+        assert_eq!(row(app, id).await, ("Live".to_string(), 1));
+        assert_eq!(
+            latest(app, id).await,
+            ("In review".to_string(), Some("in_review".to_string()))
+        );
+    });
+}
+
+/// A record that gives an item another type is still a move of the item it
+/// has: a type nothing moderates is no way round the review.
+#[test]
+fn an_import_cannot_leave_the_review_by_changing_the_type() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, _) = setup(app, "retype").await;
+        let plain = format!("b403_plain_{}", unique());
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, settings) \
+             VALUES ($1, $1, 'b301_test', '{\"fields\": []}')",
+        )
+        .bind(&plain)
+        .execute(&app.db)
+        .await
+        .expect("insert the plain type");
+        app.cleanup_content_type_on_exit(&plain);
+        app.state.content_types().reload_from_db().await.unwrap();
+        let author = real(app, "b403retype", &[]).await;
+        let id = Uuid::now_v7();
+        forget(app, id);
+        import_config(app, &item_set(id, &ty, "Draft", 0, ""), false)
+            .await
+            .expect("a draft");
+        let later = chrono::Utc::now().timestamp() + 60;
+        let import = async |status: i16, dry_run: bool| {
+            let line = record(id, &plain, "Out", author.id, status, later);
+            trovato_kernel::import::import(&app.state, line.as_bytes(), dry_run).await
+        };
+        let error = import(1, false)
+            .await
+            .expect_err("published by leaving the workflow");
+        assert!(format!("{error:#}").contains("'published'"), "{error:#}");
+        assert_eq!(row(app, id).await, ("Draft".to_string(), 0));
+        import(0, true).await.expect("a draft may change its type");
+    });
+}
+
+/// Everything an `item` file writes is a change its workflow decides, not only
+/// the title, the fields and the status. A file that says what is stored asks
+/// nothing.
+#[test]
+fn a_config_import_asks_for_every_change_of_an_item() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, _) = setup(app, "columns").await;
+        let id = Uuid::now_v7();
+        forget(app, id);
+        let live = "created: 1388534400\nchanged: 1420070400\n";
+        import_config(app, &item_set(id, &ty, "Live", 1, live), false)
+            .await
+            .expect("a new item");
+        import_config(app, &item_set(id, &ty, "Live", 1, live), false)
+            .await
+            .expect("the same again");
+        // A published item of this workflow may not be published again.
+        for more in [
+            "promote: true\n",
+            "sticky: true\n",
+            "language: it\n",
+            "comment_mode: closed\n",
+            "created: 1388534401\n",
+            "changed: 1420070401\n",
+        ] {
+            let message = import_fails(app, &item_set(id, &ty, "Live", 1, more)).await;
+            assert!(message.contains("'published'"), "{more}: {message}");
+        }
+        let revisions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM item_revision WHERE item_id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(revisions, 1);
+    });
+}
+
+/// A dry run finds the item its workflow refuses, and an import writes none of
+/// the items before it.
+#[test]
+fn a_refused_item_is_found_before_any_is_written() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, _) = setup(app, "preflight").await;
+        let item = create(app, &ty, "Draft", &admin(), None).await.unwrap();
+        // An id that sorts first, as the files are read by name.
+        let new = Uuid::from_u128(Uuid::now_v7().as_u128() >> 64);
+        forget(app, new);
+        let dir = item_set(item.id, &ty, "Draft", 1, "");
+        dir.write(
+            &format!("item.{new}.yml"),
+            &format!("id: {new}\ntype: {ty}\ntitle: First\nstatus: 0\n"),
+        );
+        for dry_run in [true, false] {
+            let error = import_config(app, &dir, dry_run)
+                .await
+                .expect_err("a draft may not be published at once");
+            assert!(error.to_string().contains("'published'"), "{error}");
+            let stored: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE id = $1)")
+                    .bind(new)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            assert!(!stored, "written, dry run {dry_run}");
+        }
+    });
+}
+
+/// An item's workflow is read on the connection that holds its locks: imports
+/// that together hold every connection of a pool do not wait for one more.
+#[test]
+fn a_config_import_of_an_item_needs_one_connection() {
+    use trovato_kernel::config_storage::{
+        ConfigEntity, ConfigItem, ConfigStorage, DirectConfigStorage,
+    };
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, _) = setup(app, "onepool").await;
+        let id = Uuid::now_v7();
+        forget(app, id);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(app.db.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let item: ConfigItem =
+            serde_json::from_value(json!({"id": id, "type": ty, "title": "One", "fields": {}}))
+                .unwrap();
+        DirectConfigStorage::new(pool.clone())
+            .save(&ConfigEntity::Item(item))
+            .await
+            .expect("no second connection");
+        pool.close().await;
+        assert_eq!(row(app, id).await, ("One".to_string(), 1));
+    });
+}
+
+/// The first edit of an item in a stage leaves the state the item is in, not
+/// one its status is taken to mean, and a Live save that moves the item in the
+/// meantime counts even when the status stays.
+#[test]
+fn a_first_edit_in_a_stage_leaves_the_items_own_state() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        let (ty, wf) = setup(app, "stagefirst").await;
+        let stage = common::create_test_stage(app, "b403stagefirst").await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM stage_item_revision WHERE stage_id = $1",
+                "DELETE FROM stage_config WHERE tag_id = $1",
+                "DELETE FROM category_tag WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(stage).execute(&pool).await;
+            }
+        });
+        let mut held = vec!["access content".to_string(), "edit any content".to_string()];
+        held.extend(["create_draft", "submit"].map(|t| perm(&wf, t)));
+        let writer = real(app, "b403stagefirst", &held).await;
+        let in_stage = |id: Uuid| {
+            app.state.items().invalidate(id);
+            app.state.items().update_moderated_in(
+                id,
+                edit(Some("In the stage")),
+                Some("draft"),
+                Some(stage),
+                &writer,
+            )
+        };
+
+        let item = create(app, &ty, "In review", &admin(), None).await.unwrap();
+        moderate(app, item.id, &admin(), None, Some("in_review"))
+            .await
+            .expect("submit");
+        let taken_back = in_stage(item.id).await;
+        refused(taken_back.map(|i| i.unwrap()), "in_review", "draft");
+        let stored = app.state.items().load(item.id).await.unwrap().unwrap();
+        let (state, _) = app
+            .state
+            .items()
+            .load_for_moderation(&stored, Some(stage))
+            .await
+            .unwrap()
+            .expect("moderated");
+        assert_eq!(state, "in_review", "what the form starts from");
+
+        // Still a draft when the edit is decided, in review when it lands.
+        let item = create(app, &ty, "Draft", &admin(), None).await.unwrap();
+        let submitted = async {
+            moderate(app, item.id, &admin(), None, Some("in_review"))
+                .await
+                .expect("submit");
+        };
+        let late = trovato_kernel::content::item_checks::test_hooks::overtaken(
+            in_stage(item.id),
+            submitted,
+        )
+        .await;
+        refused(late.map(|i| i.unwrap()), "in_review", "draft");
     });
 }

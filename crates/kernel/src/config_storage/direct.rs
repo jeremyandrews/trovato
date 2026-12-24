@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use std::sync::Arc;
@@ -16,12 +16,13 @@ use super::{
     ConfigEntity, ConfigFile, ConfigFilter, ConfigItem, ConfigItemTranslation, ConfigStorage,
     SearchFieldConfig, entity_types, parse_tag_id,
 };
+use crate::content::{ItemService, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{
-    Category, CreateCategory, CreateLanguage, ItemType, Language, Tag, UpdateCategory, UpdateTag,
-    UrlAlias,
+    Category, CreateCategory, CreateLanguage, Item, ItemType, Language, Tag, UpdateCategory,
+    UpdateTag, UrlAlias,
 };
 
 /// Direct database implementation of ConfigStorage.
@@ -58,6 +59,142 @@ pub struct DirectConfigStorage {
 struct Lifecycle {
     config: crate::config::Config,
     state: tokio::sync::Mutex<Option<Result<crate::state::AppState, String>>>,
+}
+
+/// A stored item, for an `item` file to be compared with.
+const STORED_ITEM_SQL: &str = "SELECT id, current_revision_id, type, title, author_id, status, \
+     created, changed, promote, sticky, fields, stage_id, language, item_group_id, \
+     retention_days, comment_mode, kind FROM item WHERE id = $1";
+
+/// Whether saving `item` over `stored` changes nothing but, perhaps, the
+/// fields: every other column the save writes, a date or comment mode the
+/// file leaves out being one it keeps.
+fn says_the_same(stored: &Item, item: &ConfigItem) -> bool {
+    let mode =
+        crate::content::comment_settings::CommentOverride::parse(item.comment_mode.as_deref())
+            .as_stored();
+    stored.title == item.title
+        && stored.status == item.status
+        && stored.language == item.language
+        && stored.promote == i16::from(item.promote)
+        && stored.sticky == i16::from(item.sticky)
+        && (item.created <= 0 || stored.created == item.created)
+        && (item.changed <= 0 || stored.changed == item.changed)
+        && (mode.is_none() || stored.comment_mode.as_deref() == mode)
+}
+
+/// The moderation state saving `item` with `fields` over `stored` leaves, `None` when
+/// the item's type is not moderated or the file says what is stored.
+///
+/// # Errors
+///
+/// When the type's workflow cannot be used, or has no transition from where
+/// the item's latest revision is to the status the file gives. Config import
+/// has no acting user: it holds every transition the workflow has, and gets
+/// none it lacks.
+async fn config_item_state(
+    conn: &mut sqlx::PgConnection,
+    item: &ConfigItem,
+    fields: &serde_json::Value,
+    stored: Option<&Item>,
+) -> Result<Option<String>> {
+    if stored.is_some_and(|stored| says_the_same(stored, item) && stored.fields == *fields) {
+        return Ok(None);
+    }
+    // The upsert keeps a stored item's type.
+    let item_type = stored.map_or(item.item_type.as_str(), |s| s.item_type.as_str());
+    let Some(workflow) = crate::content::ItemService::load_workflow(conn, item_type).await? else {
+        return Ok(None);
+    };
+    decide_config_item(conn, item, item_type, stored, &workflow)
+        .await
+        .map(Some)
+}
+
+/// [`config_item_state`] once the item is known to be moderated and changed.
+async fn decide_config_item(
+    conn: &mut sqlx::PgConnection,
+    item: &ConfigItem,
+    item_type: &str,
+    stored: Option<&Item>,
+    workflow: &moderation::ModerationWorkflow,
+) -> Result<String> {
+    let operator = crate::tap::UserContext::administrator(Uuid::nil(), Vec::new());
+    let decided = match stored {
+        None => moderation::apply_placement(workflow, item.status, &operator),
+        Some(stored) => {
+            let latest = stored.latest_unless_draft_waits(conn).await?;
+            let from = ItemService::moderation_state_of(workflow, stored, latest.as_ref());
+            moderation::apply_record(workflow, &from, stored.status, item.status, &operator)
+        }
+    };
+    decided.map_err(|refused| {
+        anyhow::anyhow!(
+            "the moderation workflow '{}' of type '{item_type}' has no transition from '{}' to \
+             '{}' that leaves the item with status {}",
+            workflow.id,
+            refused.from,
+            refused.to,
+            item.status
+        )
+    })
+}
+
+/// Why the save of `item` would be refused by the workflow its type has once
+/// the import set is stored, `None` when it would not be: what
+/// [`DirectConfigStorage`] finds again, under the item's lock, when it saves.
+///
+/// `workflow` answers for a type name: `None` for a type that is not
+/// moderated, or the problems of a workflow that cannot be used. A media
+/// item whose fields alone differ is left to the save, which fills in the
+/// metadata its file has.
+///
+/// # Errors
+///
+/// When the stored item cannot be read.
+pub(super) async fn item_refusal(
+    pool: &PgPool,
+    item: &ConfigItem,
+    workflow: impl FnOnce(
+        &str,
+    )
+        -> Option<std::result::Result<moderation::ModerationWorkflow, Vec<String>>>,
+) -> Result<Option<String>> {
+    let mut conn = pool.acquire().await?;
+    let stored: Option<Item> = sqlx::query_as(STORED_ITEM_SQL)
+        .bind(item.id)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to read the stored item")?;
+    let item_type = stored
+        .as_ref()
+        .map_or(item.item_type.as_str(), |s| s.item_type.as_str());
+    let Some(workflow) = workflow(item_type) else {
+        return Ok(None);
+    };
+    if let Some(stored) = stored.as_ref().filter(|s| says_the_same(s, item))
+        && (stored.fields == item.fields
+            || crate::content::media::type_settings(&mut conn, item_type)
+                .await?
+                .is_some())
+    {
+        return Ok(None);
+    }
+    let workflow = match workflow {
+        Ok(workflow) => workflow,
+        Err(problems) => {
+            return Ok(Some(format!(
+                "content type '{item_type}' cannot use its moderation workflow: {}",
+                problems.join("; ")
+            )));
+        }
+    };
+    Ok(
+        decide_config_item(&mut conn, item, item_type, stored.as_ref(), &workflow)
+            .await
+            .err()
+            .map(|e| format!("{e:#}")),
+    )
 }
 
 impl DirectConfigStorage {
@@ -1386,12 +1523,15 @@ impl DirectConfigStorage {
         .execute(&mut *tx)
         .await
         .context("failed to lock the item's id")?;
-        let stored: Option<(String, serde_json::Value)> =
-            sqlx::query_as("SELECT type, fields FROM item WHERE id = $1 FOR UPDATE")
+        let row: Option<Item> =
+            sqlx::query_as(AssertSqlSafe(format!("{STORED_ITEM_SQL} FOR UPDATE")))
                 .bind(item.id)
                 .fetch_optional(&mut *tx)
                 .await
                 .context("failed to read the stored item")?;
+        let stored = row
+            .as_ref()
+            .map(|row| (row.item_type.clone(), row.fields.clone()));
         // The upsert keeps the stored item's type, so an import under another
         // type must not carry a different kind's fields into it: an input of
         // the form type naming a content item's id would otherwise publish
@@ -1438,6 +1578,9 @@ impl DirectConfigStorage {
             )
             .await?;
         }
+        // A moderated item is moved by its type's workflow, whose decision a
+        // revision records, as every other write of one does.
+        let state = config_item_state(&mut tx, item, &fields, row.as_ref()).await?;
         let saved = sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1481,6 +1624,23 @@ impl DirectConfigStorage {
         .await
         .context("failed to save item")?;
         held_elsewhere(saved, "item", &item.id.to_string())?;
+        if let Some(state) = &state {
+            sqlx::query(
+                "WITH revision AS (INSERT INTO item_revision (id, item_id, author_id, title, \
+                 status, fields, created, log, moderation_state, tenant_id, retention_days) \
+                 SELECT $2, id, $3, title, status, fields, $4, 'Config import', $5, tenant_id, \
+                 retention_days FROM item WHERE id = $1 RETURNING id) \
+                 UPDATE item SET current_revision_id = $2 WHERE id = $1",
+            )
+            .bind(item.id)
+            .bind(Uuid::now_v7())
+            .bind(author)
+            .bind(chrono::Utc::now().timestamp())
+            .bind(state)
+            .execute(&mut *tx)
+            .await
+            .context("failed to record the item's moderation state")?;
+        }
 
         let refs = crate::content::file_refs::sync_item_file_references_for(
             &mut tx,

@@ -180,6 +180,7 @@ fn theme_images_set() -> Tool {
                 user: ctx.user.id,
                 theme: &theme,
                 may_edit: &may_edit,
+                person: Some(&ctx.user),
             };
             let saved = uploads::save(
                 ctx.state.db(),
