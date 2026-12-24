@@ -11,9 +11,13 @@
 #   SHARD=1 TOTAL_SHARDS=6 ./scripts/ci-test-shard.sh
 #
 # CARGO_TEST is the command that builds and runs them, `cargo test` unless
-# set. The Coverage job runs the same partition with `cargo test` under the
+# set. The Coverage job runs this script with `cargo test` under the
 # environment `cargo llvm-cov show-env` sets, so each of its shards builds
 # only its own share of the instrumented tests (scripts/ci-coverage-shard.sh).
+# It also sets COVERAGE_OFFSETS=1, which adds the weights file's
+# `@coverage_shard` lines to the partition: a Coverage shard that runs unit
+# tests as well gets fewer integration targets (B219c). Every target still
+# lands in exactly one shard.
 #
 # Two more modes (B219), for CI's Test job, which compiles once and runs on
 # shards that compile nothing:
@@ -140,7 +144,9 @@ fi
 # pass also builds the kernel library). It balances the passes alone, which
 # is what the shard budgets count; the unit and doc steps before them are not
 # counted (B488: when they were, the shard with the shortest step got the
-# most pass time and went over its budget). Index modulo three, which this
+# most pass time and went over its budget). The Coverage job has no such
+# budget and runs its unit tests in shards 1 and 2, so there, and only there
+# (COVERAGE_OFFSETS=1), a shard also starts from its `@coverage_shard` line. Index modulo three, which this
 # replaced, put the three slowest targets and the unit tests on one runner
 # and left it ten minutes behind the other two.
 #
@@ -157,7 +163,7 @@ if [ ! -r "$WEIGHTS" ]; then
   exit 1
 fi
 
-PLAN=$(printf '%s\n' "$ALL" | awk -v n="$TOTAL_SHARDS" -v wf="$WEIGHTS" '
+PLAN=$(printf '%s\n' "$ALL" | awk -v n="$TOTAL_SHARDS" -v wf="$WEIGHTS" -v cov="${COVERAGE_OFFSETS:-}" '
   BEGIN {
     dflt = 10; per = 0
     while ((getline line < wf) > 0) {
@@ -167,12 +173,13 @@ PLAN=$(printf '%s\n' "$ALL" | awk -v n="$TOTAL_SHARDS" -v wf="$WEIGHTS" '
       if (f[1] == "@default") dflt = f[2] + 0
       else if (f[1] == "@per_target") per = f[2] + 0
       else if (f[1] ~ /^@shard[0-9]+$/) base[substr(f[1], 7) + 0] = f[2] + 0
+      else if (f[1] ~ /^@coverage_shard[0-9]+$/) { if (cov == "1") extra[substr(f[1], 16) + 0] = f[2] + 0 }
       else w[f[1]] = f[2] + 0
     }
   }
   { pkg[NR] = $1; tgt[NR] = $2; key = $1 "::" $2; cost[NR] = ((key in w) ? w[key] : dflt) + per }
   END {
-    for (s = 1; s <= n; s++) load[s] = base[s] + 0
+    for (s = 1; s <= n; s++) load[s] = base[s] + extra[s]
     for (i = 1; i <= NR; i++) done[i] = 0
     for (k = 1; k <= NR; k++) {
       best = 0

@@ -62,7 +62,8 @@ B371, and so failed on every push to `main` for two days while every pull
 request showed green. Shard 1 runs the library unit tests and shard 2 the
 binary targets' (no doc tests), and every shard its share of the integration
 targets over six shards, through `scripts/ci-test-shard.sh`, once,
-building its own binaries: `SHARD=1 TOTAL_SHARDS=6
+building its own binaries. Shard 1's share is smaller than the others', to
+make room for the unit tests (see [Coverage's split](#coverages-split)): `SHARD=1 TOTAL_SHARDS=6
 ./scripts/ci-coverage-shard.sh` is the whole step. It builds under the
 environment `cargo llvm-cov show-env` sets, so plain `cargo test` and
 `cargo nextest run` build instrumented binaries, and the shard's kernel
@@ -543,6 +544,51 @@ shards cut at the job limit in December 2026
 (`docs/design/ci-flakes-2026-12/b575f-before.md`). `BUNDLE=0` turns the
 bundle off for `scripts/ci-test-shard.sh` run directly; the Coverage shard
 always runs it bundled.
+
+### Coverage's split
+
+The Coverage job has the Test job's shard count and target weights, and one
+thing more: `scripts/ci-coverage-shard.sh` sets `COVERAGE_OFFSETS=1`, under
+which `scripts/ci-test-shard.sh` starts a shard at its `@coverage_shard`
+seconds of `.config/ci-test-weights.txt` instead of at 0. So a target can be in
+different shards of the two jobs; in each, it is in exactly one.
+
+Shard 1 has such a line (B219c). It used to run every library unit test under
+instrumentation on top of an equal share of the integration targets, and in
+73 runs of 2026-12-22 and 23 it took a median of 20.6 minutes against 16.0 to
+17.0 for the other five, and was the slowest in 56. The phases, in seconds,
+medians of 40 runs (16 for shards 4 to 6):
+
+| Shard | Unit build | Unit tests | Integration build | Integration targets | Report |
+| --- | --- | --- | --- | --- | --- |
+| 1 (`--lib`) | 477 | 91 | 45 | 301 | 34 |
+| 2 (`--bins`) | 311 | 7 | 53 | 383 | 2 |
+| 3 to 6 | none | none | 359 to 399 | 350 to 391 | 2 |
+
+Every shard builds the instrumented kernel library once, shards 1 and 2 in
+their unit step and the others in their integration step. What only shard 1
+pays is the kernel's library test binary (about 160 s), the 4,000 odd tests
+in it, and a report over a profile from each of their processes: 286 s in
+all. Shard 2's binary targets cost it about 12 s, so it has no line.
+
+To measure it again, after the unit tests have grown or when shard 1 is off
+the others' time, read a few runs' Coverage logs. Each column above is the
+time from one line to the next:
+
+| Column | From | To |
+| --- | --- | --- |
+| Unit build | the watchdog's `phase: unit tests` | its `nextest run starts` |
+| Unit tests | `nextest run starts` | `phase: integration targets` |
+| Integration build | `phase: integration targets` | `run this shard's targets` |
+| Integration targets | `run this shard's targets` | `phase: report` |
+| Report | `phase: report` | the watchdog's `the command exited 0` |
+
+Shards 3 to 6 have no unit phase and start at `phase: integration targets`.
+Shard 1's time outside its integration targets, less another shard's, is its
+surplus; divide it by what a second of weight takes under instrumentation
+(the `Integration targets` seconds over the shard's planned load less its
+offset, 0.46 in December 2026, as the weights count two passes and Coverage
+runs one).
 
 ### The shared fixture is a library
 
