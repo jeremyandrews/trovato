@@ -1587,13 +1587,14 @@ async fn admin_session(fixture: &Fixture) -> (Uuid, String, String) {
     (id, name, cookies)
 }
 
-/// The admin item form, the JSON API, MCP and a plugin's `save-item` each
+/// The admin item form, the JSON API, MCP (its proposal, when applied) and a
+/// plugin's `save-item` each
 /// refuse a published image without alt text that is not decorative, with
 /// the `required_when` code; the JSON API saves it unpublished and refuses
 /// to publish it.
 #[test]
 fn every_write_path_refuses_a_published_image_without_alt_text() {
-    use trovato_kernel::tools::{Channel, Mode, Principal, ToolError};
+    use trovato_kernel::tools::{Channel, Mode, Principal};
 
     run_test(async {
         let app = shared_app().await;
@@ -1673,25 +1674,39 @@ fn every_write_path_refuses_a_published_image_without_alt_text() {
         assert_eq!(details, no_alt());
         assert_eq!(fixture.images_of(file).await, 0, "the API stored it");
 
-        // MCP `item_create`: a tool error naming the code.
-        let refused = trovato_kernel::tools::invoke(
+        // MCP `item_create`, as `tools/call` runs it: a write on the MCP
+        // channel is a proposal, and the person who applies it is refused
+        // with the code; the proposal stays open.
+        let proposed = trovato_kernel::tools::invoke(
             &app.state,
             &Principal::session(admin_id),
-            Channel::Api,
+            Channel::Mcp,
             "item_create",
             json!({ "content_type": "image", "title": "bg15cb mcp", "status": 1,
                     "fields": { "file": file.to_string() } }),
             Mode::Execute,
         )
         .await
-        .map(|out| out.into_value());
-        match refused {
-            Err(ToolError::InvalidInput { pointer, message }) => {
-                assert_eq!(pointer, "/fields/alt", "{message}");
-                assert!(message.contains("(required_when)"), "{message}");
-                assert!(message.contains(NO_ALT), "{message}");
+        .map(|out| out.into_value())
+        .unwrap_or_else(|e| panic!("an MCP write is proposed: {e:?}"));
+        let proposal: Uuid = proposed["proposal_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .unwrap_or_else(|| panic!("a proposal receipt: {proposed}"));
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tool_proposal WHERE id = $1")
+                .bind(proposal)
+                .execute(&pool)
+                .await;
+        });
+        match trovato_kernel::tools::proposals::apply(&app.state, admin_id, proposal, true).await {
+            Err(trovato_kernel::tools::proposals::DecideError::Refused(words)) => {
+                assert!(words.contains("/fields/alt"), "{words}");
+                assert!(words.contains("(required_when)"), "{words}");
+                assert!(words.contains(NO_ALT), "{words}");
             }
-            other => panic!("MCP must refuse the image: {other:?}"),
+            other => panic!("applying the MCP proposal must be refused: {other:?}"),
         }
         assert_eq!(fixture.images_of(file).await, 0, "MCP stored it");
 

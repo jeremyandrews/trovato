@@ -866,14 +866,6 @@ mod tests {
             constraints::compare_message("Min", CompareOp::Lt, "Max", false),
             "Min must be less than Max."
         );
-        assert_eq!(
-            constraints::required_when_message("Detail", "Topic", Some("other")),
-            "Detail is required when Topic is other."
-        );
-        assert_eq!(
-            constraints::required_when_message("VAT", "Company", None),
-            "VAT is required when Company is filled in."
-        );
     }
 
     #[test]

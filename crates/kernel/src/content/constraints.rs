@@ -171,15 +171,6 @@ pub fn compare_message(
 }
 
 /// The message for an empty `field` a `required_when` rule requires while
-/// `condition` has the value `equals`, or any value when `equals` is `None`.
-pub fn required_when_message(field: &str, condition: &str, equals: Option<&str>) -> String {
-    match equals {
-        Some(value) => format!("{field} is required when {condition} is {value}."),
-        None => format!("{field} is required when {condition} is filled in."),
-    }
-}
-
-/// The message for an empty `field` a `required_when` rule requires while
 /// each of `conditions` holds, each in words (`"Topic is other"`, `"the item
 /// is published"`): `"Alternative text is required when Decorative is not
 /// checked and the item is published."`.
