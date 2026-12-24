@@ -4732,7 +4732,7 @@ of its own.
 sections of the page it is drawn on: one link to each second level heading,
 and to each third level one when set to two levels. It needs no menu of its
 own and draws on any page its visibility shows it on: an item page, a gather
-page, a page a plugin draws.
+page, a page a plugin draws, the stock front page's listing.
 
 - *Adding it, with no code.* Structure, Tiles (`/admin/structure/tiles`),
   Add tile: Type "Section menu", Region "Sticky bar" to keep it in view as
@@ -4744,14 +4744,17 @@ page, a page a plugin draws.
   all). Content types and Show to narrow it like any tile. Stored as
   `config.max_level` (2 or 3) and `config.min_sections` (1 to 50), checked
   the same way by config import, `trovato import` and a theme's `[[tiles]]`.
-- *Headings.* The item route anchors its body as before; a gather page and
-  a plugin's themed page hand their body to
+- *Headings.* The item route anchors its body as before; a gather page, a
+  plugin's themed page and the stock front page hand their body to
   `helpers::inject_site_context_with_sections`, which anchors it
   (`content::headings::PageSections`, the one `anchor_headings` and
   `settle` pair) only when a section menu tile on the page asks. A page
   without one is drawn exactly as before, with no extra work. An id a
   heading already has is kept; an id given that another element of the
   finished page also has is renamed in the heading and in the menu's link.
+  With the theme setting `sticky_bar` off, the `sticky_bar` region's tiles
+  are not rendered at all (`helpers::inject_site_context_for`), so a
+  section menu placed there costs nothing on a page that cannot show it.
 - *What a visitor sees.* A `nav` labelled with the tile's label
   (`elements/tile--section_menu.html`, overridable per tile as
   `tile--section_menu--<machine name>.html`). `static/js/section-menu.js`,
@@ -4759,7 +4762,9 @@ page, a page a plugin draws.
   heading most recently passed under the bar's bottom edge (the top of the
   window on a theme with no bar), the last one at the end of the page, with
   `aria-current="true"` and by weight and an underline as well as colour.
-  It reads heading positions at most once per animation frame. Choosing a
+  It reads heading positions at most once per animation frame, and then only
+  the few a binary search over the headings, which are in page order,
+  needs. Choosing a
   link marks it at once and holds the mark through the scroll, so the
   sections in between never flash by; a scroll the visitor takes over marks
   where the page comes to rest. The heading takes focus and ends just clear
@@ -4768,18 +4773,25 @@ page, a page a plugin draws.
   level heading in a menu of second level ones), the heading it is under. In the bar the menu is one line that scrolls
   sideways when it does not fit, between Menu and Back to top, which stay in
   view at 390 px; the marked link is scrolled into view inside the line, never
-  by moving the page. Without script it is a plain list of links.
+  by moving the page, and again when the window is resized. Without script
+  it is a plain list of links. The bar stays hidden without script, so a
+  bar holding a section menu is drawn a second time in a `<noscript>` under
+  the header (`.sticky-bar-noscript`, `templates/page.html`): a menu placed
+  in the bar alone still gives a visitor without script its list of links.
 - *Styles* are in `static/css/base.css` ("The section menu", and the bar's
   own block), through the colour tokens, so every built in theme and its
   dark scheme draw it with no change.
 - *A theme with its own `page.html`* gets the menu in the bar by copying the
   sticky bar block above: the `sticky_bar` region include inside
-  `.sticky-bar__region` is where the tile is drawn. Anywhere else it needs
+  `.sticky-bar__region` is where the tile is drawn, and the
+  `<noscript>` copy after the bar is what a visitor without script reads.
+  Anywhere else it needs
   only the region the owner places it in. A theme that overrides the tile
   template keeps the `data-section-menu` attribute on its `nav` and plain
   `href="#id"` links, which is all the module reads.
-- *Tests:* `crates/kernel/tests/section_menu_tile_test.rs` (item, gather and
-  plugin pages, fewer sections than the minimum, duplicate ids), the unit
+- *Tests:* `crates/kernel/tests/section_menu_tile_test.rs` (item, gather,
+  plugin and front pages, fewer sections than the minimum, duplicate ids, a
+  bar that is off, the tile form's two settings saved, shown and refused), the unit
   tests in `content::headings`, `models::tile` and `services::tile`, and
   `tests/admin-a11y/specs/b626.spec.mjs` in a browser at 390 and 1440 px over
   the pages `scripts/seed-b626.sh` writes; screenshots in
