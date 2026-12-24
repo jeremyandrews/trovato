@@ -1727,7 +1727,7 @@ impl ItemService {
 
     /// The workflow `item_type` moderates its items with, `None` when the
     /// type is not moderated or cannot be read: what a page shows. A write
-    /// asks [`Self::load_workflow`], which tells the two apart.
+    /// asks `load_workflow`, which tells the two apart.
     pub async fn moderation_workflow(&self, item_type: &str) -> Option<ModerationWorkflow> {
         Self::load_workflow(&self.inner.pool, item_type)
             .await
@@ -2716,7 +2716,7 @@ impl ItemService {
     /// not run, as nothing Live changed. Returned is the stage's version.
     ///
     /// On a moderated type the whole save is decided again, up to
-    /// [`SAVE_ATTEMPTS`] times, when another one moves the item between the
+    /// `SAVE_ATTEMPTS` times, when another one moves the item between the
     /// read its decisions were taken on and its own write: what the first
     /// read allowed says nothing about the state the item is in now.
     pub async fn update_moderated_in(
