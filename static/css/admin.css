@@ -1356,7 +1356,16 @@
         border-inline-start: 4px solid var(--danger);
     }
 
-    .form-item--error :is(.form-text, .form-select, .form-textarea) {
+    /* A file control: the browser's own button and file name, in a box with an
+       edge, which is all that marks it under forced colours. */
+    .form-file {
+        max-inline-size: 100%;
+        padding: var(--space-2);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius);
+    }
+
+    .form-item--error :is(.form-text, .form-select, .form-textarea, .form-file) {
         border-color: var(--danger);
         border-width: 2px;
     }
@@ -2205,8 +2214,9 @@
         max-block-size: 10rem;
     }
 
-    /* Tab scrolls a control no further than the edge; leave room for its ring. */
-    :root:has(.theme-card) {
+    /* Tab scrolls a control no further than the edge; leave room for its ring.
+       A page whose form keeps its buttons in view leaves room for those. */
+    :root:has(.theme-card):not(:has(.form-actions--sticky)) {
         scroll-padding-bottom: var(--space-6);
     }
 
