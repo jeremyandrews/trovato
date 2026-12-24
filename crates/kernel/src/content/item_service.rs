@@ -614,6 +614,15 @@ impl std::fmt::Display for WriteDenied {
 
 impl std::error::Error for WriteDenied {}
 
+impl From<moderation::Refusal> for WriteDenied {
+    fn from(refused: moderation::Refusal) -> Self {
+        Self::Transition {
+            from: refused.from,
+            to: refused.to,
+        }
+    }
+}
+
 /// A write refused because a page builder field holds a page the component
 /// registry does not accept: an unknown component, a value outside its
 /// field's type or limits, an image without alt text.
@@ -1198,18 +1207,11 @@ impl ItemService {
         // input. Both return `WriteDenied`, which every caller maps to 403.
         let moderated_state =
             if let Some(workflow) = self.moderation_workflow(&input.item_type).await {
-                let default_state = workflow.default_state.clone();
-                let requested = match (moderation_state, input.status) {
-                    (Some(name), _) => name.to_string(),
-                    (None, Some(1)) => workflow
-                        .first_published_target(&default_state)
-                        .or_else(|| workflow.first_published_state())
-                        .unwrap_or_else(|| default_state.clone()),
-                    (None, _) => default_state.clone(),
-                };
-                let to = Self::gate_transition(&workflow, user, &default_state, &requested)?;
-                input.status = Some(workflow.status_of(&to));
-                Some(to)
+                let request = Self::moderation_request(moderation_state, input.status);
+                let saved = moderation::apply_create(&workflow, request, user, ())
+                    .map_err(WriteDenied::from)?;
+                input.status = Some(saved.row.status);
+                Some(saved.state)
             } else {
                 input.status = Self::gate_publish(user, input.status, None)?;
                 None
@@ -1869,27 +1871,12 @@ impl ItemService {
             .filter(|r| Some(r.id) != item.current_revision_id))
     }
 
-    /// Decide a moderation transition: `to` must be a state of `workflow`,
-    /// and the user must hold the transition from `from` to it.
-    fn gate_transition(
-        workflow: &ModerationWorkflow,
-        user: &UserContext,
-        from: &str,
-        to: &str,
-    ) -> Result<String, WriteDenied> {
-        let Some(state) = workflow.state(to) else {
-            return Err(WriteDenied::Transition {
-                from: from.to_string(),
-                to: to.to_string(),
-            });
-        };
-        if workflow.may(from, &state.id, user) {
-            Ok(state.id.clone())
-        } else {
-            Err(WriteDenied::Transition {
-                from: from.to_string(),
-                to: to.to_string(),
-            })
+    /// What a save asks a workflow for: the state it names, else its status.
+    fn moderation_request(state: Option<&str>, status: Option<i16>) -> moderation::Request<'_> {
+        match (state, status) {
+            (Some(state), _) => moderation::Request::State(state),
+            (None, Some(status)) => moderation::Request::Status(status),
+            (None, None) => moderation::Request::Unnamed,
         }
     }
 
@@ -2776,24 +2763,18 @@ impl ItemService {
                 None => Item::latest_revision(&self.inner.pool, id).await?,
             };
             let from = Self::moderation_state_of(&workflow, &existing, latest.as_ref());
-            let requested = match (moderation_state, input.status) {
-                (Some(name), _) => Some(name.to_string()),
-                (None, Some(status)) if status != existing.status => Some(if status == 1 {
-                    workflow
-                        .first_published_target(&from)
-                        .or_else(|| workflow.first_published_state())
-                        .unwrap_or_else(|| workflow.default_state.clone())
-                } else if workflow.is_published(&from) {
-                    workflow
-                        .first_archival_target(&from)
-                        .unwrap_or_else(|| workflow.default_state.clone())
-                } else {
-                    workflow.default_state.clone()
-                }),
-                (None, _) => workflow.default_target(&from, user),
-            };
-            let requested = requested.unwrap_or_else(|| from.clone());
-            let to = Self::gate_transition(&workflow, user, &from, &requested)?;
+            let saved = moderation::apply_save(
+                &workflow,
+                &from,
+                Self::moderation_request(moderation_state, input.status),
+                user,
+                moderation::Row {
+                    status: existing.status,
+                    content: (),
+                },
+                (),
+            )
+            .map_err(WriteDenied::from)?;
             // A save starts from the latest revision: a draft ahead of the
             // published one is what the user is working on.
             if let Some(latest) = latest
@@ -2811,23 +2792,18 @@ impl ItemService {
                 draft_fields = Some(latest.fields.clone());
                 prior_title = Some(latest.title.clone());
             }
-            forward =
-                !workflow.state(&to).is_some_and(|s| s.default_revision) && existing.is_published();
+            forward = saved.forward;
             if forward && input.stage_id.is_some() {
                 return Err(WriteDenied::ForwardWithMove.into());
             }
-            input.status = Some(if forward {
-                existing.status
-            } else {
-                workflow.status_of(&to)
-            });
+            input.status = Some(saved.row.status);
             // In a stage, a draft over a published item is the stage's
             // revision, kept published as it is: the stage holds it until
             // it publishes, which is what a forward revision is for.
             if in_stage.is_some() {
                 forward = false;
             }
-            moderated_state = Some(to);
+            moderated_state = Some(saved.state);
         } else {
             input.status = Self::gate_publish(user, input.status, Some(existing.status))?;
         }

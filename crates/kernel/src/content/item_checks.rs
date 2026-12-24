@@ -364,6 +364,7 @@ pub mod test_hooks {
 
     tokio::task_local! {
         static BARRIER: Arc<tokio::sync::Barrier>;
+        static PAUSE: (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
         static NO_LOCKED_RECHECK: ();
     }
 
@@ -376,6 +377,17 @@ pub mod test_hooks {
         BARRIER.scope(barrier, f).await
     }
 
+    /// Run `f` (an item update) and stop it at the same place: it waits at
+    /// `reached`, so the test knows its decisions are taken, then at `go`,
+    /// which the test meets once it has written what `f` has not seen.
+    pub async fn pause_after_first_check<F: Future>(
+        reached: Arc<tokio::sync::Barrier>,
+        go: Arc<tokio::sync::Barrier>,
+        f: F,
+    ) -> F::Output {
+        PAUSE.scope((reached, go), f).await
+    }
+
     /// Run `f` with the judgement under the row lock switched off.
     pub async fn without_locked_recheck<F: Future>(f: F) -> F::Output {
         NO_LOCKED_RECHECK.scope((), f).await
@@ -385,6 +397,10 @@ pub mod test_hooks {
     pub(crate) async fn after_first_check() {
         if let Ok(barrier) = BARRIER.try_with(Arc::clone) {
             barrier.wait().await;
+        }
+        if let Ok((reached, go)) = PAUSE.try_with(Clone::clone) {
+            reached.wait().await;
+            go.wait().await;
         }
     }
 

@@ -1558,3 +1558,222 @@ fn one_import_may_turn_moderation_off_and_drop_the_workflow() {
         .await;
     });
 }
+
+// ---------------------------------------------------------------------------
+// Only valid workflows, and no way round one (B403)
+// ---------------------------------------------------------------------------
+
+/// The review workflow with a state nothing leads to.
+fn unreachable_workflow_json(id: &str) -> serde_json::Value {
+    let mut workflow = review_workflow_json(id);
+    workflow["states"].as_array_mut().unwrap().push(json!(
+        {"id": "legal_hold", "label": "Legal hold", "published": false, "default_revision": true}
+    ));
+    workflow
+}
+
+#[test]
+fn config_import_refuses_a_state_nothing_leads_to() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide().await;
+        let id = format!("unreachable_{}", unique());
+        let dir = TempConfigDir::new("unreachable");
+        dir.write(
+            "variable.unreachable.yml",
+            &serde_yml::to_string(&json!({
+                "key": moderation::WORKFLOWS_KEY,
+                "value": { "workflows": [unreachable_workflow_json(&id)] },
+            }))
+            .unwrap(),
+        );
+        let message = import_fails(app, &dir).await;
+        assert!(
+            message.contains("'legal_hold'") && message.contains(&id),
+            "{message}"
+        );
+    });
+}
+
+/// A type is not given a workflow that is not valid, however it came to be
+/// stored: the form says what is wrong with it, every problem.
+#[test]
+fn the_content_type_form_refuses_an_invalid_workflow_listing_its_problems() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide().await;
+        let (ty, wf) = setup(app, "badform").await;
+        let bad = format!("bad_{}", unique());
+        let mut workflow = unreachable_workflow_json(&bad);
+        workflow["states"][3]["default_revision"] = json!(false);
+        workflow["states"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["id"] != "archived");
+        // `published` meaning something else in two stored workflows would be a
+        // problem of the value, not of this one: give it a state of its own.
+        workflow["states"][3]["id"] = json!("aired");
+        workflow["transitions"][3]["to"] = json!("aired");
+        workflow["transitions"][1]["from"] = json!(["draft"]);
+        workflow["transitions"][4]["from"] = json!(["aired"]);
+        merge_workflow(app, workflow).await;
+
+        let ip = test_ip_for("b403badform");
+        let (_, cookies) = common::user_holding(app, "b403badform", &["administer site"]).await;
+        let uri = format!("/admin/structure/types/{ty}/edit");
+        let (status, html) = get(app, &cookies, &uri, &ip).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let hidden = |name: &str| {
+            let at = html.find(&format!(r#"name="{name}""#)).expect(name);
+            let start = html[..at].rfind('<').unwrap();
+            let tag = &html[start..at + html[at..].find('>').unwrap()];
+            let value = tag.find(r#"value=""#).unwrap() + 7;
+            tag[value..value + tag[value..].find('"').unwrap()].to_string()
+        };
+        let body = [
+            ("_token", hidden("_token")),
+            ("_form_build_id", hidden("_form_build_id")),
+            ("label", ty.clone()),
+            ("title_label", "Title".to_string()),
+            ("moderation", "1".to_string()),
+            ("moderation_workflow", bad.clone()),
+        ]
+        .iter()
+        .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+        let response = app
+            .request_with_cookies(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let page = body_string(response).await;
+        assert_ne!(status, StatusCode::SEE_OTHER, "the save was accepted");
+        for problem in ["aired", "legal_hold", "archived"] {
+            assert!(
+                page.contains(&format!("&#x27;{problem}&#x27;"))
+                    || page.contains(&format!("&#39;{problem}&#39;"))
+                    || page.contains(&format!("'{problem}'")),
+                "the page names the problem with {problem}: {page}"
+            );
+        }
+        let stored: serde_json::Value =
+            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+                .bind(&ty)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored["moderation_workflow"],
+            json!(wf),
+            "nothing was saved"
+        );
+    });
+}
+
+/// A type whose stored workflow is not valid is moderated by the built-in
+/// editorial workflow, whose permissions are its own.
+#[test]
+fn an_invalid_stored_workflow_moderates_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide().await;
+        let bad = format!("stored_{}", unique());
+        let ty = format!("b403_stored_{}", unique());
+        merge_workflow(app, unreachable_workflow_json(&bad)).await;
+        make_type(app, &ty, &bad).await;
+        let used = app.state.items().moderation_workflow(&ty).await;
+        assert_eq!(used, Some(moderation::builtin_editorial()));
+    });
+}
+
+/// An import makes no transition the workflow does not have: a record that
+/// says a draft in review is published does not skip its approval.
+#[test]
+fn an_import_cannot_publish_past_the_review() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide().await;
+        let (ty, _) = setup(app, "import").await;
+        let author = real(app, "b403review", &[]).await;
+        let mut input = new_item(&ty, "In review", &author);
+        input.author_id = author.id;
+        let item = app
+            .state
+            .items()
+            .create_moderated(input, None, None, &admin())
+            .await
+            .expect("create");
+        forget(app, item.id);
+        moderate(app, item.id, &admin(), None, Some("in_review"))
+            .await
+            .expect("submit");
+
+        let record = json!({
+            "type": "item", "id": item.id, "item_type": ty, "title": "Past the review",
+            "author_id": author.id, "status": 1, "created": item.created,
+            "changed": item.changed + 60, "fields": {}
+        })
+        .to_string();
+        let error = trovato_kernel::import::import(&app.state, record.as_bytes(), false)
+            .await
+            .expect_err("the import must be refused");
+        assert!(format!("{error:#}").contains("in_review"), "{error:#}");
+        assert_eq!(row(app, item.id).await, ("In review".to_string(), 0));
+
+        // The same item in a set of config files.
+        let dir = TempConfigDir::new("item_past_review");
+        dir.write(
+            &format!("item.{}.yml", item.id),
+            &format!(
+                "id: {}\ntype: {ty}\ntitle: Past the review\nstatus: 1\n",
+                item.id
+            ),
+        );
+        let message = import_fails(app, &dir).await;
+        assert!(message.contains("in_review"), "{message}");
+        assert_eq!(row(app, item.id).await, ("In review".to_string(), 0));
+        assert_eq!(latest(app, item.id).await.1.as_deref(), Some("in_review"));
+    });
+}
+
+/// A config import that a workflow allows records the state it reached, on a
+/// revision of its own.
+#[test]
+fn a_config_import_of_an_item_records_its_state() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide().await;
+        let (ty, _) = setup(app, "cfgitem").await;
+        let id = Uuid::now_v7();
+        forget(app, id);
+        for (title, status, state) in [("Set live", 1, "published"), ("Set aside", 0, "archived")] {
+            let dir = TempConfigDir::new("item_state");
+            dir.write(
+                &format!("item.{id}.yml"),
+                &format!("id: {id}\ntype: {ty}\ntitle: {title}\nstatus: {status}\n"),
+            );
+            trovato_kernel::config_storage::yaml::import_config(
+                app.config_storage().as_ref(),
+                &app.db,
+                dir.path(),
+                false,
+            )
+            .await
+            .expect("import");
+            assert_eq!(row(app, id).await, (title.to_string(), status));
+            assert_eq!(
+                latest(app, id).await,
+                (title.to_string(), Some(state.to_string()))
+            );
+        }
+    });
+}

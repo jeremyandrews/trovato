@@ -26,7 +26,7 @@
 //! workflow a type uses and applies it on every write path. See
 //! `docs/design/moderation-workflows.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -276,7 +276,7 @@ impl ModerationWorkflow {
     /// The fallback a bare `status: 1` save names when
     /// [`Self::first_published_target`] finds no reachable one: naming the
     /// published state itself, rather than falling back to the state already
-    /// held, is what lets `gate_transition` refuse the save by the pair it
+    /// held, is what lets [`apply_save`] refuse the save by the pair it
     /// actually asked for (`from` -> the published state) instead of quietly
     /// approving a no-op stay a workflow's unrelated self-transition (a
     /// "create" permission, say) happens to allow.
@@ -306,10 +306,164 @@ impl ModerationWorkflow {
         }
     }
 
+    /// The state `request` comes to for an item in state `from` whose row has
+    /// `row_status`: the one it names, or what a bare status or a save that
+    /// names nothing is mapped to. Whether the user may go there is
+    /// [`apply_save`]'s question.
+    fn requested_state(
+        &self,
+        from: &str,
+        request: Request<'_>,
+        user: &UserContext,
+        row_status: i16,
+    ) -> String {
+        match request {
+            Request::State(name) => name.to_string(),
+            Request::Status(status) if status != row_status => if status == 1 {
+                self.first_published_target(from)
+                    .or_else(|| self.first_published_state())
+            } else if self.is_published(from) {
+                self.first_archival_target(from)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| self.default_state.clone()),
+            Request::Status(_) | Request::Unnamed => self
+                .default_target(from, user)
+                .unwrap_or_else(|| from.to_string()),
+        }
+    }
+
     /// The published status an item in state `id` has.
     pub fn status_of(&self, id: &str) -> i16 {
         i16::from(self.is_published(id))
     }
+}
+
+/// What a save asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request<'a> {
+    /// The state it names, as the item form and `moderation_state` in the JSON
+    /// API do.
+    State(&'a str),
+    /// A published status and no state: a publish or unpublish button, an
+    /// import, scheduled publishing.
+    Status(i16),
+    /// Neither: a save of the title or the fields alone.
+    Unnamed,
+}
+
+/// The item row, as far as a workflow is concerned: whether it is published,
+/// and what it holds. `C` is whatever the caller calls content; a property
+/// test uses a number, the write path `()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row<C> {
+    /// `item.status`.
+    pub status: i16,
+    /// What the row holds.
+    pub content: C,
+}
+
+impl<C> Row<C> {
+    /// What visitors see: the content of a published row, else nothing.
+    pub fn visible(&self) -> Option<&C> {
+        (self.status == 1).then_some(&self.content)
+    }
+}
+
+/// What a save that a workflow allows does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved<C> {
+    /// The state of the revision it writes.
+    pub state: String,
+    /// The item row after it.
+    pub row: Row<C>,
+    /// Whether the revision is a forward one: recorded beside the published
+    /// item, whose row is left as it is.
+    pub forward: bool,
+}
+
+/// A save the workflow refuses: it has no transition between the two states,
+/// or the user holds the permission of none it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The state the item is in.
+    pub from: String,
+    /// The state the save asked for.
+    pub to: String,
+}
+
+/// Decide one save of an item: the state it reaches and what the item row
+/// holds after it, or the refusal. The one rule every write path asks.
+///
+/// `current` is the state of the revision the save continues, `row` the item
+/// row it would replace and `content` what it writes.
+///
+/// # Errors
+///
+/// [`Refusal`] when `workflow` gives `user` no transition from `current` to
+/// the state the request comes to. Nothing may be written then.
+pub fn apply_save<C>(
+    workflow: &ModerationWorkflow,
+    current: &str,
+    request: Request<'_>,
+    user: &UserContext,
+    row: Row<C>,
+    content: C,
+) -> Result<Saved<C>, Refusal> {
+    let to = workflow.requested_state(current, request, user, row.status);
+    let refusal = || Refusal {
+        from: current.to_string(),
+        to: to.clone(),
+    };
+    let state = workflow.state(&to).ok_or_else(refusal)?;
+    if !workflow.may(current, &state.id, user) {
+        return Err(refusal());
+    }
+    let forward = !state.default_revision && row.status == 1;
+    Ok(Saved {
+        state: state.id.clone(),
+        row: if forward {
+            row
+        } else {
+            Row {
+                status: workflow.status_of(&state.id),
+                content,
+            }
+        },
+        forward,
+    })
+}
+
+/// [`apply_save`] for a new item: a move from the workflow's default state,
+/// over no row at all. A create that names neither a state nor `status: 1`
+/// asks for the default state itself.
+///
+/// # Errors
+///
+/// As [`apply_save`].
+pub fn apply_create<C: Default>(
+    workflow: &ModerationWorkflow,
+    request: Request<'_>,
+    user: &UserContext,
+    content: C,
+) -> Result<Saved<C>, Refusal> {
+    let request = match request {
+        Request::State(_) | Request::Status(1) => request,
+        Request::Status(_) | Request::Unnamed => Request::State(&workflow.default_state),
+    };
+    let none = Row {
+        status: 0,
+        content: C::default(),
+    };
+    apply_save(
+        workflow,
+        &workflow.default_state,
+        request,
+        user,
+        none,
+        content,
+    )
 }
 
 /// The workflow named `workflow_id`, parsed from the stored
@@ -416,124 +570,282 @@ fn valid_state_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// One thing wrong with a workflow, found by [`validate_workflow`]. Displayed,
+/// it names the workflow and says what to change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// The workflow's own id is not a machine name.
+    WorkflowId {
+        /// The workflow.
+        workflow: String,
+    },
+    /// Two of its states share an id.
+    DuplicateState {
+        /// The workflow.
+        workflow: String,
+        /// The id.
+        state: String,
+    },
+    /// A state's id is not a machine name.
+    StateId {
+        /// The workflow.
+        workflow: String,
+        /// The id.
+        state: String,
+    },
+    /// A state is published and not what the item row holds.
+    PublishedNotDefault {
+        /// The workflow.
+        workflow: String,
+        /// The state.
+        state: String,
+    },
+    /// No state is published.
+    NoPublishedState {
+        /// The workflow.
+        workflow: String,
+    },
+    /// The state a new item starts in does not exist.
+    DefaultState {
+        /// The workflow.
+        workflow: String,
+        /// The state it names.
+        state: String,
+    },
+    /// Two transitions share an id, and so a permission.
+    DuplicateTransition {
+        /// The workflow.
+        workflow: String,
+        /// The id.
+        transition: String,
+    },
+    /// A transition's id is not a machine name, so it names no permission.
+    TransitionId {
+        /// The workflow.
+        workflow: String,
+        /// The id.
+        transition: String,
+    },
+    /// A transition leaves from no state.
+    NoFrom {
+        /// The workflow.
+        workflow: String,
+        /// The transition.
+        transition: String,
+    },
+    /// A transition leaves from a state that does not exist.
+    UnknownFrom {
+        /// The workflow.
+        workflow: String,
+        /// The transition.
+        transition: String,
+        /// The state.
+        state: String,
+    },
+    /// A transition arrives at a state that does not exist.
+    UnknownTo {
+        /// The workflow.
+        workflow: String,
+        /// The transition.
+        transition: String,
+        /// The state.
+        state: String,
+    },
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MACHINE_NAME: &str = "must be at most 32 characters and match ^[a-z][a-z0-9_]*$";
+        match self {
+            Self::WorkflowId { workflow } => write!(
+                f,
+                "workflow id '{workflow}' {MACHINE_NAME} (it is part of every transition \
+                 permission name)"
+            ),
+            Self::DuplicateState { workflow, state } => {
+                write!(f, "workflow '{workflow}': has two states named '{state}'")
+            }
+            Self::StateId { workflow, state } => {
+                write!(
+                    f,
+                    "workflow '{workflow}': state id '{state}' {MACHINE_NAME}"
+                )
+            }
+            Self::PublishedNotDefault { workflow, state } => write!(
+                f,
+                "workflow '{workflow}': state '{state}' is published, so it must also be a \
+                 default-revision state"
+            ),
+            Self::NoPublishedState { workflow } => write!(
+                f,
+                "workflow '{workflow}': must have at least one published state"
+            ),
+            Self::DefaultState { workflow, state } => write!(
+                f,
+                "workflow '{workflow}': default_state '{state}' is not one of its states"
+            ),
+            Self::DuplicateTransition {
+                workflow,
+                transition,
+            } => write!(
+                f,
+                "workflow '{workflow}': has two transitions named '{transition}'"
+            ),
+            Self::TransitionId {
+                workflow,
+                transition,
+            } => write!(
+                f,
+                "workflow '{workflow}': transition id '{transition}' {MACHINE_NAME} (it is part \
+                 of the permission name)"
+            ),
+            Self::NoFrom {
+                workflow,
+                transition,
+            } => write!(
+                f,
+                "workflow '{workflow}': transition '{transition}': from must name at least one \
+                 state"
+            ),
+            Self::UnknownFrom {
+                workflow,
+                transition,
+                state,
+            } => write!(
+                f,
+                "workflow '{workflow}': transition '{transition}': from state '{state}' does not \
+                 exist"
+            ),
+            Self::UnknownTo {
+                workflow,
+                transition,
+                state,
+            } => write!(
+                f,
+                "workflow '{workflow}': transition '{transition}': to state '{state}' does not \
+                 exist"
+            ),
+        }
+    }
+}
+
+/// What is wrong with one workflow, taken by itself; empty when it is valid.
+pub fn validate_workflow(workflow: &ModerationWorkflow) -> Vec<Problem> {
+    let id = || workflow.id.clone();
+    let mut problems = Vec::new();
+    if !valid_state_id(&workflow.id) {
+        problems.push(Problem::WorkflowId { workflow: id() });
+    }
+    let mut states = HashSet::new();
+    for s in &workflow.states {
+        let state = || s.id.clone();
+        if !states.insert(s.id.as_str()) {
+            problems.push(Problem::DuplicateState {
+                workflow: id(),
+                state: state(),
+            });
+        }
+        if !valid_state_id(&s.id) {
+            problems.push(Problem::StateId {
+                workflow: id(),
+                state: state(),
+            });
+        }
+        if s.published && !s.default_revision {
+            problems.push(Problem::PublishedNotDefault {
+                workflow: id(),
+                state: state(),
+            });
+        }
+    }
+    if !workflow.states.iter().any(|s| s.published) {
+        problems.push(Problem::NoPublishedState { workflow: id() });
+    }
+    if !states.contains(workflow.default_state.as_str()) {
+        problems.push(Problem::DefaultState {
+            workflow: id(),
+            state: workflow.default_state.clone(),
+        });
+    }
+    let mut transitions = HashSet::new();
+    for t in &workflow.transitions {
+        let transition = || t.id.clone();
+        if !transitions.insert(t.id.as_str()) {
+            problems.push(Problem::DuplicateTransition {
+                workflow: id(),
+                transition: transition(),
+            });
+        }
+        if !valid_state_id(&t.id) {
+            problems.push(Problem::TransitionId {
+                workflow: id(),
+                transition: transition(),
+            });
+        }
+        if t.from.is_empty() {
+            problems.push(Problem::NoFrom {
+                workflow: id(),
+                transition: transition(),
+            });
+        }
+        for from in t.from.iter().filter(|f| !states.contains(f.as_str())) {
+            problems.push(Problem::UnknownFrom {
+                workflow: id(),
+                transition: transition(),
+                state: from.clone(),
+            });
+        }
+        if !states.contains(t.to.as_str()) {
+            problems.push(Problem::UnknownTo {
+                workflow: id(),
+                transition: transition(),
+                state: t.to.clone(),
+            });
+        }
+    }
+    problems
+}
+
 /// What is wrong with a `moderation.workflows` value `config import` is about
 /// to store, one message per problem; empty when it is valid.
 ///
-/// Checks only what the value says about itself: a transition naming a state
-/// the workflow does not have, a workflow with no published state, a
-/// `default_state` that is not one of its states, a state id that is too long
-/// or not machine-name shaped, a published state that is not a
-/// default-revision state, and the same state id meaning something different
-/// (a different `published` or `default_revision`) in two workflows of the
-/// same value. Whether a type names a workflow that exists, and whether a
-/// removed state is still held by a stored revision, need the database and
-/// the rest of the import set, so `config_storage::yaml` checks those itself.
+/// Checks only what the value says about itself: each workflow by itself
+/// ([`validate_workflow`]), two workflows sharing an id, and the same state id
+/// meaning something different (a different `published` or `default_revision`)
+/// in two workflows of the same value. Whether a type names a workflow that
+/// exists, and whether a removed state is still held by a stored revision, need
+/// the database and the rest of the import set, so `config_storage::yaml`
+/// checks those itself.
 pub fn problems(value: &serde_json::Value) -> Vec<String> {
     let parsed = match parse(value) {
         Ok(parsed) => parsed,
         Err(e) => return vec![e],
     };
     let mut problems = Vec::new();
-    let mut seen_state_flags: HashMap<String, (bool, bool)> = HashMap::new();
-    let mut seen_workflow_ids = std::collections::HashSet::new();
+    let mut flags_of: HashMap<&str, (bool, bool)> = HashMap::new();
+    let mut ids = HashSet::new();
     for workflow in &parsed.workflows {
-        if !valid_state_id(&workflow.id) {
-            problems.push(format!(
-                "workflow id '{}' must be at most 32 characters and match ^[a-z][a-z0-9_]*$ \
-                 (it is part of every transition permission name)",
-                workflow.id
-            ));
-        }
-        if !seen_workflow_ids.insert(workflow.id.as_str()) {
+        problems.extend(validate_workflow(workflow).iter().map(Problem::to_string));
+        if !ids.insert(workflow.id.as_str()) {
             problems.push(format!("has two workflows named '{}'", workflow.id));
         }
-        let mut ids = std::collections::HashSet::new();
         for state in &workflow.states {
-            if !ids.insert(state.id.as_str()) {
+            let flags = (state.published, state.default_revision);
+            if *flags_of.entry(&state.id).or_insert(flags) != flags {
                 problems.push(format!(
-                    "workflow '{}': has two states named '{}'",
-                    workflow.id, state.id
-                ));
-            }
-            if !valid_state_id(&state.id) {
-                problems.push(format!(
-                    "workflow '{}': state id '{}' must be at most 32 characters and match \
-                     ^[a-z][a-z0-9_]*$",
-                    workflow.id, state.id
-                ));
-            }
-            if state.published && !state.default_revision {
-                problems.push(format!(
-                    "workflow '{}': state '{}' is published, so it must also be a \
-                     default-revision state",
-                    workflow.id, state.id
-                ));
-            }
-            match seen_state_flags.get(&state.id) {
-                Some(flags) if *flags != (state.published, state.default_revision) => {
-                    problems.push(format!(
-                        "state id '{}' is published/default_revision differently in two \
-                         workflows of the same value",
-                        state.id
-                    ));
-                }
-                _ => {
-                    seen_state_flags
-                        .insert(state.id.clone(), (state.published, state.default_revision));
-                }
-            }
-        }
-        if !workflow.states.iter().any(|s| s.published) {
-            problems.push(format!(
-                "workflow '{}': must have at least one published state",
-                workflow.id
-            ));
-        }
-        if !ids.contains(workflow.default_state.as_str()) {
-            problems.push(format!(
-                "workflow '{}': default_state '{}' is not one of its states",
-                workflow.id, workflow.default_state
-            ));
-        }
-        let mut transition_ids = std::collections::HashSet::new();
-        for t in &workflow.transitions {
-            if !transition_ids.insert(t.id.as_str()) {
-                problems.push(format!(
-                    "workflow '{}': has two transitions named '{}'",
-                    workflow.id, t.id
-                ));
-            }
-            if !valid_state_id(&t.id) {
-                problems.push(format!(
-                    "workflow '{}': transition id '{}' must be at most 32 characters and match \
-                     ^[a-z][a-z0-9_]*$ (it is part of the permission name)",
-                    workflow.id, t.id
-                ));
-            }
-            if t.from.is_empty() {
-                problems.push(format!(
-                    "workflow '{}': transition '{}': from must name at least one state",
-                    workflow.id, t.id
-                ));
-            }
-            for from in &t.from {
-                if !ids.contains(from.as_str()) {
-                    problems.push(format!(
-                        "workflow '{}': transition '{}': from state '{}' does not exist",
-                        workflow.id, t.id, from
-                    ));
-                }
-            }
-            if !ids.contains(t.to.as_str()) {
-                problems.push(format!(
-                    "workflow '{}': transition '{}': to state '{}' does not exist",
-                    workflow.id, t.id, t.to
+                    "state id '{}' is published/default_revision differently in two workflows \
+                     of the same value",
+                    state.id
                 ));
             }
         }
     }
     problems
 }
+
+#[cfg(test)]
+#[path = "moderation_props.rs"]
+mod props;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
