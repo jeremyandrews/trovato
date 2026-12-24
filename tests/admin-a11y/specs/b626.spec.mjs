@@ -1,8 +1,9 @@
 // B626: the section menu tile (docs/design/themes.md, "The sticky bar") in a
 // browser, over the pages scripts/seed-b626.sh writes: a coast path guide in
 // eight sections (`/b626/coast-path`) with a section menu in the sticky bar
-// and a second one, two levels deep, in the second sidebar; and a garden
-// note (`/b626/garden`) with a two level menu in Content top only.
+// and a second one, two levels deep, in the second sidebar; a garden note
+// (`/b626/garden`) with a two level menu in Content top only; and a harbour
+// walk in four sections (`/b626/harbour`) with a menu in the sticky bar alone.
 //
 // Each check runs at 390 and 1440 pixels wide, in Chromium (the `light`
 // project) and in WebKit (the `webkit` project, `npm run test:webkit`). The
@@ -16,6 +17,7 @@ const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa']
 const WIDTHS = [390, 1440];
 const GUIDE = '/b626/coast-path';
 const GARDEN = '/b626/garden';
+const HARBOUR = '/b626/harbour';
 const SECTIONS = [
   'before-you-set-out',
   'getting-there',
@@ -263,12 +265,30 @@ test.describe('with the sticky bar on', () => {
         const { context, page } = await open(browser, info, GUIDE, { width });
         await scrollHeadingTo(page, 'getting-there', 0, 100);
         await expect(bar(page)).toBeVisible();
+        const start = await page.evaluate(() => window.scrollY);
+        const end = await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
         await barMenu(page).locator('a[href="#coming-home"]').click();
-        // A few frames into the smooth scroll the visitor takes it over with
-        // the keyboard, which stops it where it is and scrolls a line back.
-        await page.waitForTimeout(150);
+        // Once the smooth scroll is seen under way, a frame at a time, the
+        // visitor takes it over with the keyboard, which stops it where it is
+        // and scrolls a line back.
+        const under = await page.evaluate(
+          ({ start, end }) =>
+            new Promise((resolve) => {
+              const look = () => {
+                const y = window.scrollY;
+                if (y > start + 20 && y < end - 200) resolve(y);
+                else if (y >= end - 200) resolve(null);
+                else requestAnimationFrame(look);
+              };
+              requestAnimationFrame(look);
+            }),
+          { start, end },
+        );
+        expect(under, 'the scroll was seen part way').not.toBeNull();
         await page.keyboard.press('ArrowUp');
         await settled(page);
+        // It stopped short of where it was going.
+        expect(await page.evaluate(() => window.scrollY)).toBeLessThan(end - 100);
         // What each menu should mark where the page stopped: its own last link
         // whose heading has passed the line (the bar lists second level
         // headings only, the page menu third level ones too).
@@ -289,20 +309,55 @@ test.describe('with the sticky bar on', () => {
     });
   }
 
-  test('with reduced motion a link jumps, without a smooth scroll', async ({ browser }, info) => {
-    const { context, page } = await open(browser, info, GUIDE, { width: 390, reducedMotion: 'reduce' });
-    const jumped = await pageMenu(page).locator('a[href="#wildlife"]').evaluate((a) => {
-      a.click();
-      const heading = document.getElementById('wildlife').getBoundingClientRect().top;
-      return { y: window.scrollY, heading };
+  for (const width of WIDTHS) {
+    test(`with reduced motion a link jumps, without a smooth scroll, at ${width}`, async ({ browser }, info) => {
+      const { context, page } = await open(browser, info, GUIDE, { width, reducedMotion: 'reduce' });
+      const height = width < 768 ? 44 : 48;
+      const jumped = await pageMenu(page).locator('a[href="#wildlife"]').evaluate((a) => {
+        a.click();
+        const heading = document.getElementById('wildlife').getBoundingClientRect().top;
+        return { y: window.scrollY, heading };
+      });
+      expect(jumped.y).toBeGreaterThan(0);
+      // At once: the heading is already where the scroll ends, clear of the bar.
+      expect(jumped.heading).toBeGreaterThanOrEqual(height);
+      expect(jumped.heading).toBeLessThan(height + 24);
+      await expect(page.locator('#wildlife')).toBeFocused();
+      await context.close();
     });
-    expect(jumped.y).toBeGreaterThan(0);
-    // At once: the heading is already where the scroll ends, clear of the bar.
-    expect(jumped.heading).toBeGreaterThanOrEqual(44);
-    expect(jumped.heading).toBeLessThan(44 + 24);
-    await expect(page.locator('#wildlife')).toBeFocused();
-    await context.close();
-  });
+  }
+
+  for (const width of WIDTHS) {
+    test(`a bar that narrows keeps its marked link in view, at ${width}`, async ({ browser }, info) => {
+      const { context, page, errors } = await open(browser, info, GUIDE, { width });
+      await scrollHeadingTo(page, 'getting-there', 0, 100);
+      await expect(bar(page)).toBeVisible();
+      const line = await barBottom(page);
+      await scrollHeadingTo(page, 'tides-and-timing', line, -4);
+      await expect.poll(() => markedLinks(page)).toEqual([['#tides-and-timing'], ['#tides-and-timing']]);
+      // The window narrows: the bar's line gets narrower with no change to
+      // the section being read. A real resize also reflows the page, which
+      // moves the headings and so the mark, so here the line alone narrows,
+      // to less than the links before the marked one, and the window is told.
+      const inView = () =>
+        barMenu(page).locator('a[aria-current="true"]').evaluate((a) => {
+          const frame = a.closest('.section-menu__list').getBoundingClientRect();
+          const box = a.getBoundingClientRect();
+          return box.left >= frame.left - 1 && box.right <= frame.right + 1;
+        });
+      await barMenu(page).locator('.section-menu__list').evaluate((list) => {
+        list.scrollLeft = 0;
+        const marked = list.querySelector('a[aria-current="true"]');
+        list.style.maxWidth = `${Math.max(80, marked.getBoundingClientRect().left - list.getBoundingClientRect().left - 20)}px`;
+      });
+      expect(await inView(), 'the narrowed line hides the marked link').toBe(false);
+      await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+      await expect.poll(inView).toBe(true);
+      expect(await markedLinks(page)).toEqual([['#tides-and-timing'], ['#tides-and-timing']]);
+      expect(errors).toEqual([]);
+      await context.close();
+    });
+  }
 
   test('a page opened at a section puts it clear of the bar and marks it', async ({ browser }, info) => {
     const { context, page } = await open(browser, info, `${GUIDE}#food-along-the-way`, { width: 1440 });
@@ -326,6 +381,36 @@ test.describe('with the sticky bar on', () => {
       await settled(page);
       const top = await page.evaluate(() => document.getElementById('where-to-sleep').getBoundingClientRect().top);
       expect(Math.abs(top)).toBeLessThan(4);
+      await context.close();
+    });
+
+    test(`without script a menu placed only in the bar is a list of links in the page, at ${width}`, async ({ browser }, info) => {
+      const { context, page } = await open(browser, info, HARBOUR, { width, javaScriptEnabled: false });
+      await expect(bar(page)).toBeHidden();
+      const menu = page.locator('.sticky-bar-noscript [data-section-menu]');
+      await expect(menu).toBeVisible();
+      await expect(menu.locator('li > a')).toHaveText(['The quay', 'The lighthouse', 'The fish market', 'The old ropewalk']);
+      await expect(menu.locator('a[aria-current]')).toHaveCount(0);
+      // From the keyboard: Tab reaches the link, Enter follows it.
+      await menu.locator('a[href="#the-fish-market"]').focus();
+      await expect(menu.locator('a[href="#the-fish-market"]')).toBeFocused();
+      await page.keyboard.press('Enter');
+      await expect(page).toHaveURL(/#the-fish-market$/);
+      await expect.poll(async () => Math.abs((await page.locator('#the-fish-market').boundingBox()).y)).toBeLessThan(4);
+      await context.close();
+    });
+
+    test(`with script a menu placed only in the bar is drawn once, in the bar, at ${width}`, async ({ browser }, info) => {
+      const { context, page, errors } = await open(browser, info, HARBOUR, { width });
+      await expect(page.locator('[data-section-menu]')).toHaveCount(1);
+      await expect(page.locator('.sticky-bar-noscript')).toHaveCount(0);
+      await scrollHeadingTo(page, 'the-quay', 0, 100);
+      await expect(bar(page)).toBeVisible();
+      const line = await barBottom(page);
+      await scrollHeadingTo(page, 'the-fish-market', line, -4);
+      await expect.poll(() => markedLinks(page)).toEqual([['#the-fish-market']]);
+      await expectNoAxeViolations(page, `the harbour bar at ${width}`);
+      expect(errors).toEqual([]);
       await context.close();
     });
 
