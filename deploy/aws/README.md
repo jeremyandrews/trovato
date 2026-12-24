@@ -1472,7 +1472,10 @@ Three things send them:
    line:
 
    ```sh
-   export AWS_PROFILE=trovato-management
+   export AWS_PROFILE=trovato-prod
+   origin="$(kubectl --context trovato -n network get ingress trovato -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+   aws sso login --profile trovato-management
+   export AWS_PROFILE=trovato-management       # its state is kept there
    cd deploy/aws/observability
    export GRAFANA_URL=https://<stack>.grafana.net
    read -rs "GRAFANA_AUTH?Service account token: " && export GRAFANA_AUTH
@@ -1481,7 +1484,7 @@ Three things send them:
    read -rs "TF_VAR_pushover_user_keys?User keys, as [\"first\",\"second\"]: " && export TF_VAR_pushover_user_keys
    cat > observability.auto.tfvars <<EOF
    site_host      = "trovato.site"
-   origin_host    = "$(kubectl --context trovato -n network get ingress trovato -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+   origin_host    = "$origin"
    morning_emails = ["you@example.com"]
    EOF
    tofu init -var-file=../state.tfvars
