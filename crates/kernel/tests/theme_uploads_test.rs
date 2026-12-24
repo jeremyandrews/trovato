@@ -483,13 +483,26 @@ async fn post_images(
     s: &Site,
     parts: Vec<Part<'_>>,
 ) -> (StatusCode, Option<String>, String) {
-    let (status, _, page) = fetch(app, &s.host, &s.cookies, GALLERY).await;
+    post_images_from(app, s, GALLERY, parts).await
+}
+
+/// Open `page` as the owner and post its images form with `parts`.
+async fn post_images_from(
+    app: &TestApp,
+    s: &Site,
+    page: &str,
+    parts: Vec<Part<'_>>,
+) -> (StatusCode, Option<String>, String) {
+    let (status, _, page) = fetch(app, &s.host, &s.cookies, page).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let form = common::form_in(&page, IMAGES_FORM).expect("the images form is on the page");
     let mut all = Vec::new();
     for name in ["_token", "_form_build_id", "theme"] {
         let value = common::input_value_in(form, name).unwrap_or_else(|| panic!("no {name}"));
         all.push((name, None, value.into_bytes()));
+    }
+    if let Some(screen) = common::input_value_in(form, "screen") {
+        all.push(("screen", None, screen.into_bytes()));
     }
     all.extend(parts);
     let boundary = "bg27jboundary7MA4YWxkTrZu0gW";
@@ -1814,6 +1827,66 @@ fn an_owner_uploads_all_four_images_from_the_appearance_page() {
         assert_eq!(
             common::input_value_in(form, "logo_alt").as_deref(),
             Some("Harbour Books")
+        );
+    });
+}
+
+#[test]
+fn an_owner_uploads_from_the_customise_screen_and_returns_to_it() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "screen").await;
+        wear(app, &s, "cronaca").await;
+        let screen = |theme: &str| format!("/admin/appearance/customise?theme={theme}");
+        let images_of = |page: &str| common::form_in(page, IMAGES_FORM).map(str::to_string);
+
+        // Cronaca has no photo header; Bolina does, but is not worn yet.
+        let (_, _, page) = fetch(app, &s.host, &s.cookies, &screen("cronaca")).await;
+        let form = images_of(&page).expect("the images form");
+        assert!(form.contains("name=\"logo\""), "{form}");
+        assert!(!form.contains("name=\"header_image\""), "{form}");
+        let (_, _, page) = fetch(app, &s.host, &s.cookies, &screen("bolina")).await;
+        assert_eq!(images_of(&page), None, "only the worn theme takes images");
+
+        wear(app, &s, "bolina").await;
+        let page = screen("bolina");
+        let (status, _, body) = post_images_from(
+            app,
+            &s,
+            &page,
+            vec![
+                file("logo", "logo.png", png(400, 160)),
+                text("logo_alt", ""),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("The logo needs alternative text."), "{body}");
+        assert!(body.contains("id=\"customise_form\""), "the same screen");
+
+        let (status, location, body) = post_images_from(
+            app,
+            &s,
+            &page,
+            vec![
+                file("logo", "logo.png", png(400, 160)),
+                text("logo_alt", "Harbour Books"),
+                file("header_image", "bay.png", png(1200, 400)),
+                text("header_image_alt", "The bay at dusk"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(
+            location.as_deref(),
+            Some("/admin/appearance/customise?theme=bolina&said=images")
+        );
+        let (_, _, page) = fetch(app, &s.host, &s.cookies, &location.unwrap()).await;
+        let form = images_of(&page).unwrap();
+        assert_eq!(
+            common::input_value_in(&form, "header_image_alt").as_deref(),
+            Some("The bay at dusk")
         );
     });
 }
