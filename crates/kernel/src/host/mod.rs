@@ -29,7 +29,9 @@ pub mod user;
 mod variables;
 pub mod vocabulary;
 
-use anyhow::{Result, anyhow};
+use std::ops::Range;
+
+use anyhow::{Context, Result, anyhow};
 use wasmtime::Linker;
 
 use crate::plugin::PluginState;
@@ -141,30 +143,34 @@ pub fn register_declared(linker: &mut Linker<PluginState>, ifaces: &[String]) ->
     Ok(())
 }
 
-/// Helper to read a string from WASM memory.
+/// The bytes a guest's pointer and length name, checked against a memory of
+/// `mem_len` bytes. Every guest offset the kernel follows goes through here.
 ///
-/// # Safety
-/// Caller must ensure ptr and len are valid within the memory bounds.
+/// A WebAssembly address is an unsigned 32 bit number carried in an `i32`; a
+/// length is never negative.
+pub(crate) fn guest_range(ptr: i32, len: i32, mem_len: usize) -> Result<Range<usize>> {
+    let start = ptr as u32 as usize;
+    usize::try_from(len)
+        .ok()
+        .and_then(|len| start.checked_add(len))
+        .filter(|end| *end <= mem_len)
+        .map(|end| start..end)
+        .ok_or_else(|| {
+            anyhow!("guest range out of bounds: ptr={start}, len={len}, mem_size={mem_len}")
+        })
+}
+
+/// Helper to read a string from WASM memory. A range outside the guest's
+/// memory is an error.
 pub fn read_string_from_memory(
     memory: &wasmtime::Memory,
     store: &impl wasmtime::AsContext,
     ptr: i32,
     len: i32,
 ) -> Result<String> {
-    let ptr = ptr as usize;
-    let len = len as usize;
-
     let data = memory.data(store);
-    if ptr + len > data.len() {
-        anyhow::bail!(
-            "string read out of bounds: ptr={}, len={}, mem_size={}",
-            ptr,
-            len,
-            data.len()
-        );
-    }
-
-    let bytes = &data[ptr..ptr + len];
+    let range = guest_range(ptr, len, data.len()).context("string read")?;
+    let bytes = &data[range];
     String::from_utf8(bytes.to_vec())
         .map_err(|e| anyhow::anyhow!("invalid UTF-8 in WASM string: {e}"))
 }
@@ -195,16 +201,45 @@ pub fn write_bytes_to_memory(
     max_len: i32,
     bytes: &[u8],
 ) -> Result<i32> {
-    let ptr = ptr as usize;
-    let max_len = max_len as usize;
-
-    let write_len = bytes.len().min(max_len);
-
+    // A negative `max_len` stays negative, which `guest_range` refuses.
+    let write_len = i32::try_from(bytes.len()).map_or(max_len, |len| len.min(max_len));
     let data = memory.data_mut(store);
-    if ptr + write_len > data.len() {
-        anyhow::bail!("bytes write out of bounds");
+    let range = guest_range(ptr, write_len, data.len()).context("bytes write")?;
+    let written = range.len();
+    data[range].copy_from_slice(&bytes[..written]);
+    Ok(write_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::guest_range;
+
+    #[test]
+    fn a_guest_range_ends_at_most_where_memory_does() {
+        assert_eq!(guest_range(8, 8, 16).ok(), Some(8..16));
+        assert_eq!(guest_range(16, 0, 16).ok(), Some(16..16));
+        assert!(guest_range(9, 8, 16).is_err());
+        assert!(guest_range(17, 0, 16).is_err());
     }
 
-    data[ptr..ptr + write_len].copy_from_slice(&bytes[..write_len]);
-    Ok(write_len as i32)
+    #[test]
+    fn a_guest_pointer_is_unsigned() {
+        assert!(guest_range(-1, 8, 65536).is_err());
+        let high = 1 << 31;
+        assert_eq!(
+            guest_range(i32::MIN, 8, high + 8).ok(),
+            Some(high..high + 8)
+        );
+    }
+
+    #[test]
+    fn a_guest_range_past_the_32_bit_address_space_does_not_wrap() {
+        assert!(guest_range(-1, i32::MAX, u32::MAX as usize).is_err());
+    }
+
+    #[test]
+    fn a_negative_guest_length_is_refused() {
+        assert!(guest_range(0, -1, 65536).is_err());
+        assert!(guest_range(8, i32::MIN, usize::MAX).is_err());
+    }
 }

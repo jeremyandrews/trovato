@@ -17,7 +17,7 @@ use tracing::warn;
 use wasmtime::Linker;
 
 use super::trace::TracedLinker;
-use super::{read_string_from_memory, write_string_to_memory};
+use super::{guest_range, read_string_from_memory, write_string_to_memory};
 use crate::models::DEFAULT_TENANT_ID;
 use crate::plugin::{PluginState, WasmtimeExt};
 use trovato_sdk::host_errors;
@@ -63,11 +63,8 @@ pub fn register_message_functions(linker: &mut Linker<PluginState>) -> Result<()
                     if !(0..=MAX_BODY_BYTES).contains(&body_len) {
                         return host_errors::ERR_MESSAGE_INVALID_BODY;
                     }
-                    let out_fits = out_ptr >= 0
-                        && out_max_len >= MIN_ID_BUF
-                        && (out_ptr as usize)
-                            .checked_add(out_max_len as usize)
-                            .is_some_and(|end| end <= memory.data_size(&caller));
+                    let out_fits = out_max_len >= MIN_ID_BUF
+                        && guest_range(out_ptr, out_max_len, memory.data_size(&caller)).is_ok();
                     if !out_fits {
                         return host_errors::ERR_PARAM2_OR_OUTPUT;
                     }

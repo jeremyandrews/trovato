@@ -129,9 +129,11 @@ pub fn register_variables_functions(linker: &mut Linker<PluginState>) -> Result<
                         return 0;
                     };
 
-                    let default_value =
+                    let Ok(default_value) =
                         read_string_from_memory(&memory, &caller, default_ptr, default_len)
-                            .unwrap_or_default();
+                    else {
+                        return 0;
+                    };
 
                     // Namespace the key by plugin name
                     let plugin_name = caller.data().plugin_name.clone();
