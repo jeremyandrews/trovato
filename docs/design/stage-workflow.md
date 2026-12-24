@@ -190,7 +190,9 @@ next login.
 **Counting what the caller can see.** A gather's `total` was the SQL count,
 which for anyone but an anonymous visitor included rows the post-fetch access
 pass then dropped, and its pages started at raw offsets, so a page could repeat
-or skip visible rows. An Item gather now reads the candidates' access columns in
+or skip visible rows. Where a plugin votes on item access (elsewhere the SQL
+count is exact, see [the query engine](Design-Query-Engine.md)), an Item gather
+now reads the candidates' access columns in
 rank order, in one query up to the existing scan cap (`max_scan`, 1000 by
 default), decides each with the same `check_access`, and reports that count;
 page N starts at the raw position of the visible row that opens it. The

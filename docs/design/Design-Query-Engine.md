@@ -176,23 +176,24 @@ listing, and `total_is_lower_bound`, `access_capped` and `page_at` never
 appear. Field visibility is applied to the page as below. The proof is
 `a_page_without_an_access_plugin_is_filter_then_paginate` in
 `crates/kernel/tests/gather_counted_page_test.rs`, which compares random
-gathers and viewers with `check_access`. The count reads an index
-entry for every row it counts (`idx_item_listing_count`, unless the gather
-filters on another column), and page N skips the rows before it, so both grow
-with the listing.
+gathers and viewers with `check_access`. The count reads one
+entry of `idx_item_listing_count` for every row it counts, and the rows
+themselves where group rules apply or the gather filters on another column.
+Page N skips the rows before it. Both grow with the listing.
 
 **Otherwise: the access scan.** Any plugin that votes sends every item gather
 of the site to the scan, whatever its type: a manifest's `[access]` table says
 which fields a plugin reads, not which types it votes on. Of the plugins in
-this repository, `trovato_blog` and `trovato_media` vote. Three reads take the
-scan with no such plugin, because the rule in SQL does not cover them: a gather
-that is not `stage_aware` (unless the viewer is an administrator), an anonymous
-read of an Internal stage, and a read naming a stage that does not exist. A tag
-page read by cursor (above) is neither: it counts nothing.
+this repository, `trovato_blog` and `trovato_media` vote. Four reads take the
+scan with no such plugin, because the SQL does not decide them: a gather that
+is not `stage_aware` (unless the viewer is an administrator), an anonymous read
+of an Internal stage, a read naming a stage that does not exist, and a gather
+whose own field takes the row's `id` or `type` key, which field access reads. A
+tag page read by cursor (above) is neither: it counts nothing.
 
 On the scan path the query carries a predicate that is an over approximation of
-what the viewer may see: group rules, and `status = 1` for an anonymous viewer whose roles give
-nothing beyond the published fast path. The rows that come back are then
+what the viewer may see: group rules, and `status = 1` for an anonymous viewer
+whose roles give nothing beyond the published fast path. The rows that come back are then
 decided by `check_access`. Because the check can drop rows, the service reads
 the candidates' access columns in rank order, in one query up to a scan cap
 (`GATHER_ACCESS_MAX_SCAN`, 1000 by default), decides each, and counts the

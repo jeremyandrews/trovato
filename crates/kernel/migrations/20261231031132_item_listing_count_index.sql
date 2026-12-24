@@ -1,5 +1,6 @@
 -- no-transaction
--- The count of an item listing, from an index alone (B507).
+-- The count of an item listing, from an index alone unless group rules or a
+-- filter need the row (B507).
 --
 -- On a site where no plugin votes on item access a gather's total is one SQL
 -- count over the whole listing. No index held every column that count reads

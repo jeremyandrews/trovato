@@ -1997,7 +1997,7 @@ impl GatherService {
             None
         };
         let page_path = match access_checked {
-            Some(items) if tag_page.is_none() => {
+            Some(items) if tag_page.is_none() && builder.rows_name_their_item() => {
                 self.page_path(items, &viewer, builder.definition().stage_aware, stage_ids)
                     .await
             }

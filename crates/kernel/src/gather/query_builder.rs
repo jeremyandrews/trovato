@@ -826,6 +826,27 @@ impl GatherQueryBuilder {
         }
     }
 
+    /// Whether projecting `field` leaves out the base column `col`
+    /// ([`Self::add_access_columns`]).
+    fn replaces_column(field: &crate::gather::types::QueryField, col: &str) -> bool {
+        field.field_name == col
+            || field.label.as_deref() == Some(col)
+            || field.field_name.strip_prefix("fields.") == Some(col)
+    }
+
+    /// Whether every row carries its item's own `id` and `type`. A field of
+    /// the gather can take either key (a joined table's column, a field
+    /// labelled `type`), and then a row does not say whose fields to decide.
+    pub(crate) fn rows_name_their_item(&self) -> bool {
+        let base = self.definition.base_table.as_str();
+        !self.definition.fields.iter().any(|f| {
+            let own = f.table_alias.as_deref().is_none_or(|t| t == base);
+            ["id", "type"]
+                .into_iter()
+                .any(|col| Self::replaces_column(f, col) && !(own && f.field_name == col))
+        })
+    }
+
     /// Append the access-relevant base-table columns not already projected, so
     /// an explicit-field gather's rows can still be item-access-checked. Only
     /// applies to the `item` base table (other tables have no item-access
@@ -836,11 +857,11 @@ impl GatherQueryBuilder {
             return;
         }
         for col in ACCESS_COLUMNS {
-            let already_projected = self.definition.fields.iter().any(|f| {
-                f.field_name == col
-                    || f.label.as_deref() == Some(col)
-                    || f.field_name.strip_prefix("fields.") == Some(col)
-            });
+            let already_projected = self
+                .definition
+                .fields
+                .iter()
+                .any(|f| Self::replaces_column(f, col));
             if !already_projected {
                 query.column((Alias::new(&self.definition.base_table), Alias::new(col)));
             }

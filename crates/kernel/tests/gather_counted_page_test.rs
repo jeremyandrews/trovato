@@ -7,8 +7,8 @@
 //! access scan too: the two paths answer alike, which is what lets the scan
 //! be skipped. Its site is generated from [`SEED`], so a failure reproduces.
 //!
-//! The apps here load no plugin, or one that implements `tap_item_access`;
-//! the shared app loads the stock plugins, two of which do.
+//! The apps here load no plugin, or one that implements `tap_item_access`,
+//! each from a directory of its own.
 //!
 //! Requires Postgres and Redis; runs in CI.
 
@@ -800,6 +800,68 @@ fn a_counted_page_is_one_count_and_one_page_query() {
         }
         let past_the_end = item_statements(app, &definition, 180).await;
         assert_eq!(past_the_end.len(), 1, "only the count: {past_the_end:#?}");
+    });
+}
+
+/// The gather's own field takes the row's `type` key, so the row does not say
+/// which type's limits apply: it is withheld, as the scan withholds it, and
+/// its limited field with it.
+#[test]
+fn a_row_that_hides_its_type_never_shows_a_limited_field() {
+    run_test(async {
+        let app = plain_app();
+        let sfx = suffix();
+        clean_up_after(app, &sfx);
+        let item_type = format!("b507limit{sfx}");
+        make_type(app, &item_type, "content").await;
+        sqlx::query("UPDATE item_type SET settings = $1 WHERE type = $2")
+            .bind(json!({ "fields": [{
+                "field_name": "salary",
+                "field_type": { "Text": { "max_length": null } },
+                "label": "Salary",
+                "settings": { "access": { "view": true } }
+            }] }))
+            .bind(&item_type)
+            .execute(&app.db)
+            .await
+            .expect("limit the field");
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields) \
+             VALUES (gen_random_uuid(), $1, 'limited', $2, 1, 1, 1, '{\"salary\": \"90000\"}')",
+        )
+        .bind(&item_type)
+        .bind(Uuid::nil())
+        .execute(&app.db)
+        .await
+        .expect("seed the item");
+        let listing = |fields: serde_json::Value| -> QueryDefinition {
+            serde_json::from_value(json!({
+                "base_table": "item", "item_type": item_type, "fields": fields
+            }))
+            .expect("the definition")
+        };
+        let context = as_viewer(anonymous(&["access content"]));
+        let plain = listing(json!([{ "field_name": "id" }, { "field_name": "fields.salary" }]));
+        let result = read(app, &plain, 20, 1, &[LIVE_STAGE_ID], &context).await;
+        assert_eq!((result.items.len(), result.total), (1, 1));
+        assert!(
+            result.items[0].get("salary").is_none(),
+            "{:?}",
+            result.items
+        );
+
+        let hiding = listing(json!([
+            { "field_name": "id" },
+            { "field_name": "fields.salary" },
+            { "field_name": "fields.event_kind", "label": "type" }
+        ]));
+        let result = read(app, &hiding, 20, 1, &[LIVE_STAGE_ID], &context).await;
+        assert_eq!(
+            (result.items.len(), result.total),
+            (0, 0),
+            "{:?}",
+            result.items
+        );
     });
 }
 
