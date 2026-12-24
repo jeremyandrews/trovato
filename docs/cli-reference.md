@@ -868,14 +868,13 @@ site runs no plugin migrations and resolves no `env:` value.
   network's), a `variable` that is not one of a site's own settings, and
   the rows of a plugin table with no `tenant_id`. An `env:` value is never
   resolved for a site.
-- A site's own settings are `site_name`, `site_slogan`, `site_front_page`,
-  its theme choice and theme settings, and every `plugin.<plugin>.<key>`
+- A site's own settings are `site_name`, `site_slogan`, `site_mail`,
+  `site_front_page`, `llms_txt`, its theme choice and theme settings, and every `plugin.<plugin>.<key>`
   variable of a plugin the site runs (enabled on the network and on the
   site). A variable of a plugin the site does not run is skipped with a
   warning naming the plugin; enable the plugin on the site first. A
   plugin's secret (a token or key) stays the network's either way. Every
-  other variable (`site_mail`, `user_registration`, `cron_interval_secs`
-  and the rest) is the network's and skipped. An export writes the same
+  other variable (`user_registration`, `cron_interval_secs` and the rest) is the network's and skipped. An export writes the same
   settings, so it imports back unchanged.
 - A file the network holds exactly as the file says (a built in text
   format, say) is what every site inherits: skipped with a warning, so a

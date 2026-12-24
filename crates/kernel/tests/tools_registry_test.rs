@@ -165,6 +165,8 @@ fn the_kernel_registers_every_operation() {
         "search_query",
         "stage_discard",
         "stage_list",
+        "site_settings_get",
+        "site_settings_save",
         "stage_publish",
         "stage_review",
         "theme_images_set",

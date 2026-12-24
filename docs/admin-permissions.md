@@ -360,10 +360,11 @@ administrator property to open these screens.
 | `/admin/structure/aliases` and all its routes | GET, POST | `administer site` |
 | `/admin/gather` and all its routes | GET, POST | `administer site` |
 | `POST /api/v1/gather/query`, the ad hoc gather the builder preview calls | POST | `administer site` |
-| `/admin/config/site` and its test-email route | GET, POST | `administer site` |
+| `/admin/config/site` | GET, POST | `administer site`; on a site's own host `administer site settings`, over that site's own name, slogan, email address for replies, front page and `llms.txt` text only |
+| `/admin/config/site/test-email` | POST | `administer site`; not found on a site's own host |
 | `/admin/config/pathauto` and its regenerate route | GET, POST | `administer site` |
 | `/cron/status` | GET | `administer site` |
-| `/admin/config/site/maintenance`, the maintenance mode toggle | POST | `administer site` |
+| `/admin/config/site/maintenance`, the maintenance mode toggle | POST | `administer site`; not found on a site's own host |
 | `/admin/reports/cron`, the cron report and its Run now button | GET, POST | `administer site` |
 | `/admin/reports/log`, the site log | GET | `administer site` |
 | `/admin/reports/timers`, the timers report | GET | `view timers` or `administer timers` |

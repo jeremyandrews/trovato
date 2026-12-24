@@ -331,14 +331,16 @@ exactly as the file says (a built in text format, say), which the site
 inherits already.
 
 A site's own settings are its name (`site_name`), slogan (`site_slogan`),
-front page (`site_front_page`), theme choice and theme settings, and the
+email address (`site_mail`, where replies to its mail go), front page
+(`site_front_page`), `llms.txt` text (`llms_txt`), theme choice and theme
+settings, and the
 `plugin.<plugin>.<key>` variables of every plugin the site runs: so its
 pages carry its own name and slogan, its `/` serves its own front page, and
 its plugins read their own settings (a field access plugin's field rules,
 say). Enable the site's plugins before the import, or their variables are
 skipped too, each with a warning naming the plugin. Every other setting
-(`site_mail`, registration, cron, AI and the rest) stays the network's and
-is skipped with a warning. A file whose id the network holds, or whose key
+(registration, cron, AI and the rest) stays the network's and is skipped
+with a warning. A file whose id the network holds, or whose key
 is a machine name another site holds (a category, a gather, a tile), stops
 the import with nothing written.
 
@@ -648,6 +650,30 @@ nothing there.
 `member add` answers the same whether or not an account of that name or
 address exists, and a site's member list shows its own members only. Group
 types inside a site map to its roles by name ([groups](../groups.md)).
+
+## A site's own settings
+
+A site's owner changes the site's settings at `/admin/config/site` on the
+site's own host ("Site settings" in the admin menu), or an AI agent proposes
+the change over MCP with the tools `site_settings_get` and
+`site_settings_save`. Both take `administer site settings`, which every site's
+`owner` role holds; give it to another role of the site with `trovato site
+role add <site> <role> --permission "administer site settings"`. There are five:
+
+- **Name and slogan.** Shown on every page. Until the site has its own it
+  shows the network's, and follows it when the network changes it.
+- **Email address.** Where replies to the site's mail go (`Reply-To`). The
+  From address is the network's `SMTP_FROM_EMAIL` on every site. With none of
+  its own, replies go to the network's address.
+- **Front page.** A path of the site itself. One that exists only on another
+  site or on the main site is refused.
+- **`llms.txt` text.** What the site serves at `/llms.txt`; with none it
+  answers 404, whatever the network's says.
+
+A change shows at once and reaches no other site. Registration, SMTP, the
+session cookie, maintenance mode, the update check, audit handling, items per
+page, view counting and `robots.txt` stay the network's, on the main site's
+own settings page.
 
 ## A site's own item types and text formats
 

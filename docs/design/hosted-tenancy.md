@@ -1985,7 +1985,8 @@ with roles and assignments optionally scoped to a site:
   leaving the site without the role.
 - **Seeded roles.** `trovato site create` seeds `owner` (everything on the
   site's content, its categories, comments, redirects and groups, `bypass
-  group access`, `administer site members`, and `administer site group
+  group access`, `administer site members`, `administer site settings` for
+  the site's own settings (BG146), and `administer site group
   types` for the site's own group types (BG65); not `administer group
   types`, which stays network only because a network group type reaches every
   site), `author` (create
@@ -3307,8 +3308,8 @@ here).
 
 **What a site's config holds.** A site holds its own row of:
 
-- `site_name`, `site_slogan` and `site_front_page`
-  (`models::site_config::SITE_CONFIG_KEYS`);
+- `site_name`, `site_slogan`, `site_front_page`, `llms_txt` (BG92) and
+  `site_mail` (BG146) (`models::site_config::SITE_CONFIG_KEYS`);
 - the theme choice and theme settings (what a site role may write,
   `SiteConfig::site_role_may_write`, unchanged);
 - every `plugin.<plugin>.<key>` variable of a plugin the site runs: enabled
@@ -3321,9 +3322,9 @@ warning, and so does a plugin's secret (`SECRET_VARIABLE_KEYS`), even of a
 plugin the site runs: a config set carries a secret only as an `env:`
 reference, never resolved for a site, and the import's secret check reads
 the network's row. `SITE_CONFIG_KEYS` is an import and export rule, not a write right:
-a site role still writes only the theme keys from a screen, because a
-site's name and front page are set by the network for now (a site owner's
-screen for them is a later part). An export writes the same set, so it
+what a site role writes from the theme screens is still the theme keys
+alone, and these keys have their own permission and screen ("What BG146
+built" below). An export writes the same set, so it
 imports back with nothing changed.
 
 **Name and slogan.** Pages already showed a site's own name and slogan
@@ -3418,6 +3419,54 @@ editor should write) is kept.
 | `From` name and `Reply-To` (`services/mail_worker.rs` `sender`) | per site (BG52a) |
 | WebAuthn relying party (`state.rs` `build_webauthn`) | network wide: passkeys, out of scope |
 | Form action origin kept by `full_html` | network wide, see above |
+
+## What BG146 built: site owners change their site's settings
+
+**The problem.** A site's name, slogan, front page and `llms.txt` text were
+the site's own in storage and on every page (BG52a, BG92), and its mail
+worker read a site's own `site_mail`, but only `config import --site` wrote
+the first four and nothing wrote the last. `/admin/config/site` is the
+install's, not found on a site's own host, and takes `administer site`, which
+no site role may hold.
+
+**What changed.**
+
+- **One permission**, `administer site settings`, in every site's seeded
+  `owner` role and given to the owner role of the sites that existed by a
+  migration (`site_owner_settings`). `SITE_ROLE_KEYS` is not wider: it says
+  what the theme screens' writers may set, and this permission alone decides
+  who writes these five keys.
+- **One service**, `services::site_settings`. `save` takes the site's id,
+  checks every value, and in one transaction writes only the rows that change
+  and one `site.settings_changed` event holding the names of the changed keys,
+  never the values. Its checks are the network form's too. A value equal to
+  the inherited one is not stored, and a cleared email address, front page or
+  `llms.txt` text removes the row, so the network's address is back or there
+  is none.
+- **One screen address, two pages.** On a site's own host
+  `/admin/config/site` answers `routes::admin_site_settings`, a form of its
+  own rather than the network's with parts hidden: a posted field it does not
+  have is not read. It saves through the tool `site_settings_save`, sending
+  only the fields that differ from what the form was drawn with, so an
+  inherited value left alone is not stored even when the network's changed
+  while the form was open. `/admin/config/site/test-email` and
+  `/admin/config/site/maintenance` are still not found there.
+- **Two tools**, `site_settings_get` and `site_settings_save`. They act on the
+  site of the request's host and have no input that names one; on the main
+  site and on a single site they answer a conflict.
+- **The front page check asks the right site.** The check sends the path
+  through the whole application, and a request with no `Host` is an unknown
+  host in `host` mode. It now carries the site's own address, or
+  `NETWORK_HOST` for the main site's form.
+- **At once, on every server.** After the commit the front page paths, the
+  gather settings, the view counter and the mail workers' `From` name and
+  `Reply-To` are dropped here, and on the other servers by the `SiteConfig`
+  generation bump; the edge cache is purged. A mail worker otherwise kept a
+  site's old address for up to a minute.
+
+**What stays the network's.** Registration, SMTP and the From address, the
+session cookie, maintenance mode, the update check, audit handling, items per
+page, view counting and `robots.txt`.
 
 ## What BG85h built: a site's own static files
 
