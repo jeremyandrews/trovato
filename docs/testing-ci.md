@@ -559,9 +559,19 @@ in it, and a report over a profile from each of their processes: 286 s in
 all. Shard 2's binary targets cost it about 12 s, so it has no line.
 
 To measure it again, after the unit tests have grown or when shard 1 is off
-the others' time, read a few runs' Coverage logs: the watchdog's `phase:`
-lines and the `run this shard's targets` line give the columns above. Shard
-1's time outside its integration targets, less another shard's, is its
+the others' time, read a few runs' Coverage logs. Each column above is the
+time from one line to the next:
+
+| Column | From | To |
+| --- | --- | --- |
+| Unit build | the watchdog's `phase: unit tests` | its `nextest run starts` |
+| Unit tests | `nextest run starts` | `phase: integration targets` |
+| Integration build | `phase: integration targets` | `run this shard's targets` |
+| Integration targets | `run this shard's targets` | `phase: report` |
+| Report | `phase: report` | the watchdog's `the command exited 0` |
+
+Shards 3 to 6 have no unit phase and start at `phase: integration targets`.
+Shard 1's time outside its integration targets, less another shard's, is its
 surplus; divide it by what a second of weight takes under instrumentation
 (the `Integration targets` seconds over the shard's planned load less its
 offset, 0.46 in December 2026, as the weights count two passes and Coverage
