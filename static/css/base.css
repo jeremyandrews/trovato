@@ -2255,6 +2255,12 @@ main.error-fallback {
 /* section-menu.js measures the hidden bar for a frame's part, unseen. */
 .sticky-bar.section-menu-measure { visibility: hidden; }
 
+/* Without script, a section menu placed in the bar is drawn in the page
+   under the header instead (templates/page.html). */
+.sticky-bar-noscript {
+    padding-block: 0.75rem;
+}
+
 .sticky-bar__inner {
     display: flex;
     align-items: center;

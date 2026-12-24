@@ -672,9 +672,19 @@ pub async fn inject_site_context_with_sections(
     // theme's regions in order, for a template that wants their labels.
     let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
     let theme_regions = state.theme().front_regions(tenant);
+    // The `sticky_bar` region is drawn only inside the bar (templates/
+    // page.html, and a theme's own copy of its block), so with the bar off
+    // its tiles are not rendered at all: a section menu placed there anchors
+    // no headings and loads no module on a page that cannot show it.
+    let sticky_bar = state.theme().current_settings().sticky_bar;
+    let drawn_regions: Vec<crate::theme::regions::Region> = theme_regions
+        .iter()
+        .filter(|region| sticky_bar || region.name != "sticky_bar")
+        .cloned()
+        .collect();
     let rendered = state
         .tiles()
-        .render_regions(&theme_regions, LIVE_STAGE_ID, path, &tile_render)
+        .render_regions(&drawn_regions, LIVE_STAGE_ID, path, &tile_render)
         .await
         .unwrap_or_default();
     // The four variables themes read before regions were declared. They go

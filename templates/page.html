@@ -133,6 +133,15 @@
         <button type="button" class="sticky-bar__button sticky-bar__top">{{ t(s="Back to top") }}</button>
     </div>
 </div>
+{#- Without script the bar stays hidden, so a section menu placed in it is
+    drawn here instead, in the page under the header: a plain list of links
+    to the page's headings. Only a bar holding a section menu adds this. -#}
+{% if regions is defined and regions.sticky_bar is defined and "data-section-menu" in regions.sticky_bar %}
+<noscript><div class="sticky-bar-noscript container">
+    {% set region_name = "sticky_bar" %}{% set region_class = "" %}
+    {% include "elements/region.html" %}
+</div></noscript>
+{% endif %}
 <script type="module" src="/static/js/sticky-bar.js?v={{ asset_version() }}"></script>
 {% endif %}
 {% endblock %}

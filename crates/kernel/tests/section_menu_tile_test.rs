@@ -7,8 +7,9 @@
 //! drawn as before, its headings left as they were written.
 //!
 //! Tiles are shown on every page unless their visibility says otherwise, so
-//! every tile here names the one page it is for in its `paths`, and every
-//! page, gather and tile is the test's own and removed when it ends.
+//! every tile here names the one page it is for in its `paths` (or the one
+//! role it is for), and every item type, page, gather, user and tile is the
+//! test's own and removed when it ends.
 //!
 //! Requires Postgres + Redis, and the `test_plugin_api` plugin built
 //! (`./scripts/ci-build-plugins.sh`); runs in CI.
@@ -25,8 +26,6 @@ use trovato_kernel::tap::UserContext;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
-const ITEM_TYPE: &str = "section_menu_test";
-const TYPE_SEED_LOCK: i64 = 0x_B626_0000_0001;
 const PLUGIN: &str = "test_plugin_api";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -54,61 +53,87 @@ async fn build_app() -> TestApp {
         .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
     pool.close().await;
     let root = common::project_root();
-    let app = TestApp::with_config(|config| {
+    TestApp::with_config(|config| {
         config.templates_dirs = vec![root.join("templates")];
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![root.join("plugins")];
         }
     })
-    .await;
-    ensure_item_type(&app).await;
-    app
+    .await
 }
 
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
-async fn ensure_item_type(app: &TestApp) {
+/// An item type of the test's own with a body field, removed (with its
+/// items) when the test ends: its machine name.
+async fn fresh_type(app: &TestApp) -> String {
+    let name = format!("b626_{}", &Uuid::now_v7().simple().to_string()[20..]);
     let fields = vec![FieldDefinition::new("field_body", FieldType::TextLong).label("Body")];
-    let settings = serde_json::json!({ "fields": fields });
-    let mut tx = app.db.begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(TYPE_SEED_LOCK)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-         VALUES ($1, 'Section menu test', 'Fixture type for section menu tests', true, 'Title', 'core', $2) \
-         ON CONFLICT (type) DO NOTHING",
-    )
-    .bind(ITEM_TYPE)
-    .bind(&settings)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
     app.state
         .content_types()
-        .replace(ITEM_TYPE, "Section menu test", None, settings)
+        .create(
+            &name,
+            "Section menu test",
+            Some("Fixture type for section menu tests"),
+            serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+        )
         .await
-        .ok();
+        .expect("create the fixture type");
+    let pool = app.db.clone();
+    let registry = std::sync::Arc::clone(app.state.content_types());
+    let machine_name = name.clone();
+    // Registered before any item of the type, so it runs after their own
+    // cleanups: anything left is removed with the type.
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("UPDATE item SET current_revision_id = NULL WHERE type = $1")
+            .bind(&machine_name)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query(
+            "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
+        )
+        .bind(&machine_name)
+        .execute(&pool)
+        .await;
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(&machine_name)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&machine_name)
+            .execute(&pool)
+            .await;
+        registry.invalidate(&machine_name);
+    });
+    name
 }
 
-/// A published item whose body is `body`, removed when the test ends: its
-/// `/item/{id}` path.
-async fn item(app: &TestApp, title: &str, body: &str) -> String {
+/// A published item of `item_type` whose body is `body`, removed when the
+/// test ends: its `/item/{id}` path.
+async fn item(app: &TestApp, item_type: &str, title: &str, body: &str) -> String {
+    promoted_item(app, item_type, title, body, false).await
+}
+
+/// [`item`], promoted to the front page when `promote` is set.
+async fn promoted_item(
+    app: &TestApp,
+    item_type: &str,
+    title: &str,
+    body: &str,
+    promote: bool,
+) -> String {
     let id = app
         .state
         .items()
         .create(
             CreateItem {
-                item_type: ITEM_TYPE.to_string(),
+                item_type: item_type.to_string(),
                 title: title.to_string(),
                 author_id: Uuid::nil(),
                 status: Some(1),
-                promote: Some(0),
+                promote: Some(i16::from(promote)),
                 sticky: Some(0),
                 fields: Some(serde_json::json!({
                     "field_body": { "value": body, "format": "full_html" },
@@ -227,7 +252,8 @@ fn an_item_page_gets_a_menu_of_its_sections() {
             "{}<h3>Smaller {m}</h3><p>Detail.</p><h2 id=\"own-{m}\">Kept {m}</h2><p>More.</p>",
             sections(&[&format!("First {m}"), &format!("Second {m}")])
         );
-        let path = item(app, &format!("Guide {m}"), &body).await;
+        let ty = fresh_type(app).await;
+        let path = item(app, &ty, &format!("Guide {m}"), &body).await;
         let bar = section_menu(app, "sidebar", serde_json::json!({}), &path).await;
         let deep = section_menu(
             app,
@@ -283,7 +309,14 @@ fn fewer_sections_than_the_minimum_draw_nothing() {
     run_test(async {
         let app = app();
         let m = &Uuid::now_v7().simple().to_string()[20..];
-        let one = item(app, &format!("One {m}"), &sections(&[&format!("Only {m}")])).await;
+        let ty = fresh_type(app).await;
+        let one = item(
+            app,
+            &ty,
+            &format!("One {m}"),
+            &sections(&[&format!("Only {m}")]),
+        )
+        .await;
         let plain = section_menu(app, "sidebar", serde_json::json!({}), &one).await;
         let html = get(app, &one).await;
         assert_eq!(tile_html(&html, &plain), "", "{html}");
@@ -291,6 +324,7 @@ fn fewer_sections_than_the_minimum_draw_nothing() {
 
         let three = item(
             app,
+            &ty,
             &format!("Three {m}"),
             &sections(&[&format!("A {m}"), &format!("B {m}"), &format!("C {m}")]),
         )
@@ -328,7 +362,8 @@ fn a_duplicate_id_is_made_unique_in_the_heading_and_its_link() {
             &format!("Twice {m}"),
             &format!("Clash {m}"),
         ]);
-        let path = item(app, &format!("Duplicates {m}"), &body).await;
+        let ty = fresh_type(app).await;
+        let path = item(app, &ty, &format!("Duplicates {m}"), &body).await;
         tile_at(
             app,
             "sidebar_second",
@@ -371,6 +406,7 @@ fn a_gather_page_gets_a_menu_of_its_sections_and_only_with_the_tile() {
     run_test(async {
         let app = app();
         let m = &Uuid::now_v7().simple().to_string()[20..];
+        let ty = fresh_type(app).await;
         let query_id = format!("b626_sections_{m}");
         let query: trovato_kernel::gather::GatherQuery =
             serde_json::from_value(serde_json::json!({
@@ -378,7 +414,7 @@ fn a_gather_page_gets_a_menu_of_its_sections_and_only_with_the_tile() {
                 "label": format!("Listing {m}"),
                 "definition": {
                     "base_table": "item",
-                    "item_type": ITEM_TYPE,
+                    "item_type": ty,
                     "filters": [{ "exposed": false, "field": "title", "operator": "contains", "value": m }],
                     "stage_aware": true,
                 },
@@ -456,4 +492,214 @@ fn a_plugin_page_gets_a_menu_of_its_sections() {
             "{html}"
         );
     });
+}
+
+/// A gather page `/gather/{query_id}` whose header holds two second level
+/// headings, `Near {m}` and `Far {m}`, removed when the test ends.
+async fn gather_with_sections(app: &TestApp, ty: &str, m: &str) -> String {
+    let query_id = format!("b626_bar_off_{m}");
+    let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(serde_json::json!({
+        "query_id": query_id,
+        "label": format!("Listing {m}"),
+        "definition": {
+            "base_table": "item",
+            "item_type": ty,
+            "filters": [{ "exposed": false, "field": "title", "operator": "contains", "value": m }],
+            "stage_aware": true,
+        },
+        "display": {
+            "format": "list",
+            "items_per_page": 10,
+            "header": format!("<h2>Near {m}</h2><p>Close by.</p><h2>Far {m}</h2><p>Further.</p>"),
+        },
+        "plugin": "core"
+    }))
+    .expect("gather deserializes");
+    app.state
+        .gather()
+        .register_query(query)
+        .await
+        .expect("register gather");
+    let (state, cleanup_id) = (app.state.clone(), query_id.clone());
+    defer_cleanup(move || async move {
+        let _ = state.gather().delete_query(&cleanup_id).await;
+    });
+    format!("/gather/{query_id}")
+}
+
+/// A section menu placed in the sticky bar while the bar is off (the
+/// default here) is not drawn, so it does no work either: the page's
+/// headings stay as they were written and the module is not loaded.
+#[test]
+fn a_menu_in_a_sticky_bar_that_is_off_does_no_work() {
+    run_test(async {
+        let app = app();
+        let m = &Uuid::now_v7().simple().to_string()[20..];
+        let ty = fresh_type(app).await;
+        let path = gather_with_sections(app, &ty, m).await;
+        let menu = section_menu(app, "sticky_bar", serde_json::json!({}), &path).await;
+        let html = get(app, &path).await;
+        assert!(!html.contains("data-sticky-bar"), "the bar is off: {html}");
+        assert_eq!(tile_html(&html, &menu), "", "{html}");
+        assert!(
+            html.contains(&format!("<h2>Near {m}</h2>")),
+            "headings untouched: {html}"
+        );
+        assert!(!html.contains("/static/js/section-menu.js"), "{html}");
+    });
+}
+
+/// The stock front page, the promoted listing, gets a menu of its sections
+/// too: each post's title is a second level heading under the page's own.
+#[test]
+fn the_front_page_gets_a_menu_of_its_sections() {
+    run_test(async {
+        let app = app();
+        let m = &Uuid::now_v7().simple().to_string()[20..];
+        let ty = fresh_type(app).await;
+        for title in ["One", "Two"] {
+            promoted_item(
+                app,
+                &ty,
+                &format!("Front {m} {title}"),
+                "<p>Text.</p>",
+                true,
+            )
+            .await;
+        }
+        let menu = section_menu(app, "sidebar", serde_json::json!({}), "/").await;
+        let html = get(app, "/").await;
+        let links = hrefs(tile_html(&html, &menu));
+        for id in [format!("#front-{m}-one"), format!("#front-{m}-two")] {
+            assert!(links.contains(&id.as_str()), "{id} in {links:?}: {html}");
+        }
+        assert!(html.contains(&format!("id=\"front-{m}-one\"")), "{html}");
+        assert!(html.contains("/static/js/section-menu.js"), "{html}");
+    });
+}
+
+/// Structure, Tiles, Add tile saves a section menu's two settings, the edit
+/// form shows them again, and a value out of range is refused beside its
+/// field with nothing changed.
+#[test]
+fn the_tile_form_saves_and_reloads_a_section_menu() {
+    run_test(async {
+        let app = app();
+        let m = &Uuid::now_v7().simple().to_string()[20..];
+        let machine_name = format!("b626_form_{m}");
+        let db = app.db.clone();
+        let owned = machine_name.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+                .bind(&owned)
+                .execute(&db)
+                .await;
+        });
+        let (_, cookies) = common::owned_login(app, "b626form", true).await;
+        let page = |path: String| admin_get(app, &cookies, path);
+        let submit =
+            |path: String, fields: String| admin_submit(app, &cookies, &machine_name, path, fields);
+        let stored = || async {
+            sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+                "SELECT id, config FROM tile WHERE machine_name = $1",
+            )
+            .bind(&machine_name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+
+        let add = page("/admin/structure/tiles/add".to_string()).await;
+        let form = common::form_in(&add, "tile_form").unwrap();
+        assert!(form.contains("name=\"section_levels\""), "{form}");
+        assert!(form.contains("name=\"section_min\""), "{form}");
+
+        let (status, html) = submit(
+            "/admin/structure/tiles/add".to_string(),
+            "section_levels=3&section_min=4".to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+        let (id, config) = stored().await;
+        assert_eq!(
+            config,
+            serde_json::json!({ "max_level": 3, "min_sections": 4 })
+        );
+
+        let edit = format!("/admin/structure/tiles/{id}/edit");
+        let html = page(edit.clone()).await;
+        let form = common::form_in(&html, "tile_form").unwrap();
+        let select = &form[form.find("name=\"section_levels\"").unwrap()..];
+        let select = &select[..select.find("</select>").unwrap()];
+        assert!(
+            select.contains("value=\"3\" selected"),
+            "two levels shown again: {select}"
+        );
+        let min = &form[form.find("name=\"section_min\"").unwrap()..];
+        assert!(
+            min[..min.find('>').unwrap()].contains("value=\"4\""),
+            "{min}"
+        );
+
+        for (fields, error) in [
+            ("section_levels=3&section_min=0", "section_min-error"),
+            ("section_levels=3&section_min=51", "section_min-error"),
+            ("section_levels=5&section_min=4", "section_levels-error"),
+        ] {
+            let (status, html) = submit(edit.clone(), fields.to_string()).await;
+            assert_ne!(status, StatusCode::SEE_OTHER, "{fields}");
+            assert!(
+                html.contains(&format!("id=\"{error}\"")),
+                "{fields}: {html}"
+            );
+            assert_eq!(
+                stored().await.1,
+                serde_json::json!({ "max_level": 3, "min_sections": 4 }),
+                "{fields}"
+            );
+        }
+    });
+}
+
+/// The admin page `path`, as the user of `cookies`.
+async fn admin_get(app: &TestApp, cookies: &str, path: String) -> String {
+    let response = app
+        .request_with_cookies(Request::get(&path).body(Body::empty()).unwrap(), cookies)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "GET {path}");
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).replace("&#x2F;", "/")
+}
+
+/// The tile form at `path` sent for a section menu named `machine_name`
+/// with `fields`: the status and page of the answer. Left unticked, the
+/// tile is saved switched off, so it shows on no page while the test runs.
+async fn admin_submit(
+    app: &TestApp,
+    cookies: &str,
+    machine_name: &str,
+    path: String,
+    fields: String,
+) -> (StatusCode, String) {
+    let form = admin_get(app, cookies, path.clone()).await;
+    let body = format!(
+        "{}&machine_name={machine_name}&label=Sections&region=sidebar&tile_type=section_menu&weight=0&{fields}",
+        common::form_fields(&form, "tile_form"),
+    );
+    let response = app
+        .request_with_cookies(
+            Request::post(&path)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
 }

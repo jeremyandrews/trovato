@@ -84,30 +84,35 @@ if (sections.length > 0) {
   // Each menu marks its own link for the section being read or, when it
   // does not list that section (a third level heading in a menu of second
   // level ones), the last of its links before it, so every menu agrees.
+  // Worked out once: for each menu, the link it marks for each section.
   const order = new Map(sections.map((section, at) => [section.id, at]));
+  const menuMarks = menus.map((menu) => {
+    const own = new Array(sections.length).fill(null);
+    for (const link of menu.querySelectorAll('a[href^="#"]')) {
+      const at = order.get(idOf(link));
+      if (at !== undefined && !own[at]) own[at] = link;
+    }
+    for (let at = 1; at < own.length; at += 1) if (!own[at]) own[at] = own[at - 1];
+    return { own, shown: null };
+  });
   const mark = (section) => {
     if (section === marked) return;
     marked = section;
     const at = section ? order.get(section.id) : -1;
-    for (const menu of menus) {
-      let chosen = null;
-      let best = -1;
-      for (const link of menu.querySelectorAll('a[href^="#"]')) {
-        const own = order.get(idOf(link));
-        if (own !== undefined && own <= at && own > best) {
-          best = own;
-          chosen = link;
-        }
-      }
-      for (const link of menu.querySelectorAll('a[href^="#"]')) {
-        if (link === chosen) {
-          link.setAttribute("aria-current", "true");
-          keepInView(link);
-        } else {
-          link.removeAttribute("aria-current");
-        }
+    for (const menu of menuMarks) {
+      const chosen = at >= 0 ? menu.own[at] : null;
+      if (chosen === menu.shown) continue;
+      menu.shown?.removeAttribute("aria-current");
+      menu.shown = chosen;
+      if (chosen) {
+        chosen.setAttribute("aria-current", "true");
+        keepInView(chosen);
       }
     }
+  };
+  /** Every menu's marked link scrolled back into view inside its menu. */
+  const keepAllInView = () => {
+    for (const menu of menuMarks) if (menu.shown) keepInView(menu.shown);
   };
 
   // A link chosen: its section stays marked until the scroll there ends
@@ -126,12 +131,16 @@ if (sections.length > 0) {
       return sections[sections.length - 1];
     }
     const at = line() + GAP + 2;
-    let found = null;
-    for (const section of sections) {
-      if (section.getBoundingClientRect().top <= at) found = section;
-      else break;
+    // The headings are in page order, so their tops rise in order: the last
+    // one at or above the line is found by halving, reading only a few.
+    let low = 0;
+    let high = sections.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (sections[mid].getBoundingClientRect().top <= at) low = mid + 1;
+      else high = mid;
     }
-    return found;
+    return low > 0 ? sections[low - 1] : null;
   };
 
   const update = () => {
@@ -140,9 +149,7 @@ if (sections.length > 0) {
       if (shown !== barShown) {
         barShown = shown;
         // The bar's copy of the marked link was not drawn until now.
-        if (shown && marked) {
-          for (const link of links) if (link.getAttribute("aria-current") === "true") keepInView(link);
-        }
+        if (shown && marked) keepAllInView();
       }
     }
     if (pinned) return;
@@ -160,6 +167,10 @@ if (sections.length > 0) {
     frame = requestAnimationFrame(() => {
       frame = 0;
       update();
+      if (resized) {
+        resized = false;
+        keepAllInView();
+      }
     });
   };
 
@@ -203,8 +214,11 @@ if (sections.length > 0) {
     if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) takeOver();
   });
 
+  // A new width may leave a marked link outside its menu's visible part.
+  let resized = false;
   window.addEventListener("resize", () => {
     measureHidden();
+    resized = true;
     schedule();
   });
 

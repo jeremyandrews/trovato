@@ -268,6 +268,7 @@ impl TileFormData {
                 .unwrap_or(default)
                 .to_string()
         };
+        let section_menu = section_menu_settings(&tile.config).unwrap_or_default();
         Self {
             machine_name: tile.machine_name.clone(),
             label: tile.label.clone(),
@@ -285,14 +286,8 @@ impl TileFormData {
             search_label: config("label", ""),
             search_placeholder: config("placeholder", ""),
             languages: switcher_languages(&tile.config).unwrap_or_default(),
-            section_levels: section_menu_settings(&tile.config)
-                .unwrap_or_default()
-                .max_level
-                .to_string(),
-            section_min: section_menu_settings(&tile.config)
-                .unwrap_or_default()
-                .min_sections
-                .to_string(),
+            section_levels: section_menu.max_level.to_string(),
+            section_min: section_menu.min_sections.to_string(),
             weight: tile.weight.to_string(),
             status: tile.status == 1,
             audience: tile
