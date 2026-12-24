@@ -26,4 +26,7 @@
     {% endif %}
 </section>
 {% endif %}
+{% if editing and on_site %}
+<p><a href="{{ permissions_url }}">{{ t(s="Change what this role may do") }}</a></p>
+{% endif %}
 {% endblock content %}

@@ -58,10 +58,6 @@ POST /admin/network/sites/{site}/plugins/assign admin_network::assign_plugin
 POST /admin/network/sites/{site}/plugins/unassign admin_network::unassign_plugin
 POST /admin/network/sites/{site}/status admin_network::set_status
 POST /admin/people/add admin_user::add_user_submit
-POST /admin/people/permissions admin_user::save_permissions
-POST /admin/people/roles/add admin_user::add_role_submit
-POST /admin/people/roles/{id}/delete admin_user::delete_role
-POST /admin/people/roles/{id}/edit admin_user::edit_role_submit
 POST /admin/people/rules/add admin_access_rules::add_submit
 POST /admin/people/rules/check admin_access_rules::check_submit
 POST /admin/people/rules/{id}/delete admin_access_rules::delete_submit

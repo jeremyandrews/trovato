@@ -402,7 +402,7 @@ async fn run<'r>(
             };
             // 10. In debug builds and tests, hold the output to its schema.
             #[cfg(debug_assertions)]
-            if let Some(validator) = &tool.output_validator
+            if let Some(validator) = tool.output_validator()
                 && let Err(e) = validator.validate(&output)
             {
                 tracing::error!(
@@ -421,7 +421,7 @@ async fn run<'r>(
 /// Validate `input` against the tool's input schema, naming the first
 /// offending value by JSON Pointer.
 fn validate_input(tool: &Tool, input: &Value) -> Result<(), ToolError> {
-    let Some(validator) = &tool.input_validator else {
+    let Some(validator) = tool.input_validator() else {
         return Err(ToolError::Internal);
     };
     match validator.validate(input) {
