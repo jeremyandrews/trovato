@@ -167,12 +167,14 @@ def filterThenPaginate (rows : List Row) (page size : Nat) : List Row :=
 
 /-! ## Rebuilding the item from the access columns of a gather row
 
-`access_item_from_row` (`gather/access.rs`) rebuilds an `Item` from a
-projected row: the columns `ACCESS_COLUMNS` (`id`, `type`, `status`,
-`author_id`, `stage_id`), the kind column (`_access_kind`) and the declared
-access fields column (`_access_fields`), every other field a default. A row
-without a parseable kind is dropped, never defaulted, so a rebuilt item always
-carries the row's kind. `ItemService::gather_access_facts` reads an item
+Every Item gather selects its own fields and then the kernel's: the base
+row's `id`, `type`, `status`, `author_id`, `stage_id` and `kind` under
+reserved names (`_access_id` and so on), and the declared access fields
+(`_access_fields`). `access_item_from_row` (`gather/access.rs`) rebuilds an
+`Item` from those alone, every other field a default, so no name a gather
+gives a field of its own reaches the access check. A row without one of them
+in a form that parses is dropped, never defaulted.
+`ItemService::gather_access_facts` reads an item
 through `item.id`, `item.item_type`, `item.author_id`, `item.status`,
 `item.kind`, `item.stage_id` and `item.fields`. -/
 
@@ -211,67 +213,78 @@ def accessFacts (env : Env) (operation : String) (item : Item) : AccessFacts :=
     groups := env.groups item.id item.item_type
     plugins := env.plugins item.id item.item_type item.access_fields }
 
-/-- The projected columns of a gather row: the access columns (`id`, `type`,
-`status`, `author_id`, `stage_id`), `_access_kind` and `_access_fields`. -/
-structure AccessColumns where
-  id : String
-  item_type : String
-  status : Int
-  kind : Int
-  author_id : String
-  stage_id : String
-  access_fields : List (String × String)
+/-- A value of a gather row, as `row_to_json` writes it: text (an id, a type
+name), a number, the object of declared access fields, or `null`. -/
+inductive Val where
+  | text (s : String)
+  | int (n : Int)
+  | fields (entries : List (String × String))
+  | null
 
-/-- A projected field of the gather (`QueryField`), as `add_access_columns`
-reads it: the name projected, its label and the joined table it is read from
-(the base table when `none`). -/
+/-- A gather row as SQL returns it: its columns in SELECT order. Two may share
+a name. -/
+abbrev GatherRow := List (String × Val)
+
+/-- The value the parsed row holds under `key`: where two columns share a
+name, the last one's, as `serde_json` keeps it. -/
+def GatherRow.get (row : GatherRow) (key : String) : Option Val :=
+  (row.reverse.find? fun c => c.1 == key).map (·.2)
+
+/-- A projected field of the gather (`QueryField`): the name projected, its
+label and the joined table it is read from (the base table when `none`). -/
 structure Projection where
   field_name : String
   label : Option String
   table_alias : Option String
 
-/-- `ACCESS_COLUMNS` (`gather/access.rs`): the base columns the access pass
-reads under their own names. -/
-def ACCESS_COLUMNS : List String := ["id", "type", "status", "author_id", "stage_id"]
+/-- `QueryField::result_key`: a `fields.` path takes its label or the path, a
+plain column its own name. -/
+def Projection.result_key (f : Projection) : String :=
+  if f.field_name.startsWith "fields." then
+    f.label.getD (f.field_name.drop "fields.".length).toString
+  else f.field_name
 
-/-- `add_access_columns`' test for a column a projection already supplies, so
-the base column is not added: the projection's name, its label, or its
-`fields.` path (`strip_prefix("fields.")`) is the column's name. -/
-def Projection.shadows (f : Projection) (col : String) : Bool :=
-  f.field_name == col || f.label == some col || f.field_name == "fields." ++ col
+/-- The columns the kernel adds to every Item gather's SELECT list, after the
+gather's own, read from the base row under reserved names
+(`add_select_fields`). -/
+def Item.accessColumns (item : Item) : GatherRow :=
+  [("_access_id", .text item.id), ("_access_type", .text item.item_type),
+   ("_access_status", .int item.status), ("_access_author_id", .text item.author_id),
+   ("_access_stage_id", .text item.stage_id), ("_access_kind", .int item.kind),
+   ("_access_fields", .fields item.access_fields)]
 
-/-- The projection is the base column `col` itself. A plain column is selected
-under its own name whatever its label (`add_select_fields`), so only the name
-and the table count. -/
-def Projection.isBase (f : Projection) (col : String) : Bool :=
-  f.field_name == col && f.table_alias == none
+/-- The row of a gather that projects `fields`, whatever they are called and
+whatever they hold (`value`: another item's column, a JSONB value, `null`),
+then the kernel's columns. -/
+def Item.gatherRow (item : Item) (fields : List Projection) (value : Projection → Val) :
+    GatherRow :=
+  fields.map (fun f => (f.result_key, value f)) ++ item.accessColumns
 
-/-- The row's column `col` is the item's own: every projection that takes the
-name is the base column itself, or none takes it and `add_access_columns`
-adds the base column. -/
-def ownColumn (fields : List Projection) (col : String) : Bool :=
-  fields.all fun f => !f.shadows col || f.isBase col
+/-- A column read as text. -/
+def GatherRow.text (row : GatherRow) (key : String) : Option String :=
+  match row.get key with
+  | some (.text s) => some s
+  | _ => none
 
-/-- The access columns of a gather row that projects `fields`. Each of
-`ACCESS_COLUMNS` (`id`, `type`, `status`, `author_id`, `stage_id`) is the
-item's own where `ownColumn` holds; otherwise it is whatever the projection
-that took its name holds, as `access_item_from_row` parses it (`stand`). The
-kind and the declared access fields are read under reserved names
-(`_access_kind`, `_access_fields`) and are always the item's own. -/
-def Item.projectedColumns (item : Item) (fields : List Projection) (stand : AccessColumns) :
-    AccessColumns :=
-  { id := if ownColumn fields "id" then item.id else stand.id
-    item_type := if ownColumn fields "type" then item.item_type else stand.item_type
-    status := if ownColumn fields "status" then item.status else stand.status
-    kind := item.kind
-    author_id := if ownColumn fields "author_id" then item.author_id else stand.author_id
-    stage_id := if ownColumn fields "stage_id" then item.stage_id else stand.stage_id
-    access_fields := item.access_fields }
+/-- A column read as a number. -/
+def GatherRow.int (row : GatherRow) (key : String) : Option Int :=
+  match row.get key with
+  | some (.int n) => some n
+  | _ => none
 
-/-- `access_item_from_row`: an item from the columns, the rest defaulted. -/
-def Item.rebuild (c : AccessColumns) : Item :=
-  { id := c.id, item_type := c.item_type, author_id := c.author_id, status := c.status
-    kind := c.kind
-    stage_id := c.stage_id, access_fields := c.access_fields, rest := [] }
+/-- `access_item_from_row`: the item the access check decides, from the
+reserved columns alone, every column it does not read a default. A row with
+one missing or unreadable is no item, and is dropped. -/
+def Item.rebuild (row : GatherRow) : Option Item := do
+  let id ← row.text "_access_id"
+  let item_type ← row.text "_access_type"
+  let status ← row.int "_access_status"
+  let author_id ← row.text "_access_author_id"
+  let stage_id ← row.text "_access_stage_id"
+  let kind ← row.int "_access_kind"
+  let access_fields := match row.get "_access_fields" with
+    | some (.fields entries) => entries
+    | _ => []
+  return { id, item_type, author_id, status, kind, stage_id, access_fields, rest := [] }
 
 end Trovato.GatherPaging

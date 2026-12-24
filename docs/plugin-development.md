@@ -1602,7 +1602,10 @@ let doc = host::query(
 The kernel decides what the query sees, and the plugin cannot change it: an
 item query reads only what the viewer may view, on the request's stages, in its
 language, with the fields they may not see removed, and `stage_aware = false`
-is refused. A query over one of the plugin's own tables (migration-owned or in
+is refused. An item row may show a value under a name like `id` or `author_id`
+(a label, a `fields.` path); what the viewer may see is decided by the item's
+own columns. An output key starting with `_access_` is refused (-80): the
+prefix is the kernel's. A query over one of the plugin's own tables (migration-owned or in
 `db_tables`) reads it as it is. An item query may join the kernel's join tables
 and the plugin's own tables; a query over the plugin's own table may not join
 `item`. A page holds at most 100 rows (`has_next` says whether there is more),

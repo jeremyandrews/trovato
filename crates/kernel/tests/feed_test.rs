@@ -2334,3 +2334,69 @@ fn a_summary_only_feed_draws_only_the_summary() {
         assert!(full.rows[0].tree.lens.html().contains("long body"));
     });
 }
+
+/// An entry is its row's own item, whatever the gather calls `id`: a field
+/// labelled `id` that names a draft does not put the draft's author or
+/// address in the feed (B631).
+#[test]
+fn a_field_labelled_id_does_not_name_a_drafts_author() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+
+        let stamp = Uuid::now_v7().simple().to_string();
+        let path = format!("/rss/feed-own-id-{stamp}.xml");
+        let mut query = feed_query(&format!("feed_own_id_{stamp}"), &path);
+        query.definition.fields = serde_json::from_value(serde_json::json!([
+            {"field_name": "title"},
+            {"field_name": "created"},
+            {"field_name": "fields.other", "label": "id"}
+        ]))
+        .expect("the fields");
+
+        let mut authors = Vec::new();
+        for who in ["open", "secret"] {
+            let (id, name) = (Uuid::now_v7(), format!("{who} author {stamp}"));
+            sqlx::query("INSERT INTO users (id, name, pass, mail) VALUES ($1, $2, '', $3)")
+                .bind(id)
+                .bind(&name)
+                .bind(format!("{who}{stamp}@example.invalid"))
+                .execute(&app.db)
+                .await
+                .expect("insert an author");
+            let db = app.db.clone();
+            common::defer_cleanup(move || async move {
+                for sql in [
+                    "DELETE FROM item WHERE author_id = $1",
+                    "DELETE FROM users WHERE id = $1",
+                ] {
+                    sqlx::query(sql).bind(id).execute(&db).await.expect(sql);
+                }
+            });
+            authors.push((id, name));
+        }
+        let base = chrono::Utc::now().timestamp();
+        let nothing = serde_json::json!({});
+        let title = format!("Draft {stamp}");
+        let draft = create_item_with(app, &title, 0, base, authors[1].0, nothing).await;
+        let title = format!("Open {stamp}");
+        let names_it = serde_json::json!({ "other": draft });
+        let open = create_item_with(app, &title, 1, base, authors[0].0, names_it).await;
+
+        register(app, &query).await;
+        let (status, _, body) = fetch_feed(app, &query, &path).await;
+        unregister(app, &query).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&title), "{body}");
+        assert!(
+            !body.contains(&authors[1].1),
+            "the draft's author is named:\n{body}"
+        );
+        assert!(body.contains(&authors[0].1), "{body}");
+        assert!(
+            body.contains(&open.to_string()) && !body.contains(&draft.to_string()),
+            "the entry is its own item:\n{body}"
+        );
+    });
+}

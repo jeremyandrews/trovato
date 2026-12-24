@@ -569,7 +569,9 @@ fn a_site_with_no_group_types_runs_the_same_gather_sql() {
     assert_eq!(after, before);
     assert_eq!(
         after,
-        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
+        "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+         \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
+         \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
          '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'conference' \
          ORDER BY \"item\".\"id\" ASC LIMIT 10 OFFSET 0"
     );
@@ -754,7 +756,7 @@ fn gather_never_fetches_a_grouped_row_the_viewer_may_not_see() {
         let events = events.lock().unwrap();
         let scans: Vec<u64> = events
             .iter()
-            .filter(|(sql, _)| sql.contains("jsonb_build_object('id'"))
+            .filter(|(sql, _)| sql.contains("jsonb_build_object('_access_id'"))
             .map(|(_, rows)| *rows)
             .collect();
         // The access count scan reads every candidate the query returns: with
