@@ -795,6 +795,128 @@ mod tests {
         }
     }
 
+    /// The row `row_to_json` makes of a gather of `fields`, read from the
+    /// SELECT list the builder writes: a column of the base table comes from
+    /// `own`, one of a joined table from `joined`, and a `fields.` path is
+    /// `stand_in`. A key selected twice keeps its last value, as parsing the
+    /// row does.
+    fn projected_row(
+        fields: serde_json::Value,
+        own: &serde_json::Value,
+        joined: &serde_json::Value,
+        stand_in: &serde_json::Value,
+    ) -> serde_json::Value {
+        let definition = serde_json::from_value(serde_json::json!({
+            "base_table": "item", "fields": fields,
+        }))
+        .unwrap();
+        let sql = crate::gather::GatherQueryBuilder::new(definition, LIVE_STAGE_ID).build(1, 1);
+        let list = sql
+            .strip_prefix("SELECT ")
+            .and_then(|s| s.split_once(" FROM \"item\""))
+            .unwrap()
+            .0;
+        // Split on the commas outside parentheses.
+        let (mut columns, mut depth) = (vec![String::new()], 0);
+        for c in list.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    columns.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+            columns.last_mut().unwrap().push(c);
+        }
+        let mut row = serde_json::Map::new();
+        for column in columns {
+            let column = column.trim();
+            let (expr, alias) = match column.rsplit_once(" AS ") {
+                Some((expr, alias)) => (expr, Some(alias.trim_matches('"'))),
+                None => (column, None),
+            };
+            let (key, value) = if expr.starts_with('"') {
+                let (table, name) = expr.split_once('.').unwrap();
+                let name = name.trim_matches('"');
+                let table = if table == "\"item\"" { own } else { joined };
+                (alias.unwrap_or(name), &table[name])
+            } else {
+                (alias.unwrap(), stand_in)
+            };
+            row.insert(key.to_string(), value.clone());
+        }
+        serde_json::Value::Object(row)
+    }
+
+    /// Whatever takes the name of a column the access check reads, the item
+    /// rebuilt from the row is the item: by a label, by a `fields.` path, by a
+    /// joined table's column, and by the label of a plain column.
+    #[test]
+    fn the_rebuilt_item_is_the_items_own_whatever_a_field_is_called() {
+        let columns = |status: i16| {
+            serde_json::json!({
+                "id": Uuid::now_v7(), "type": format!("type{status}"), "status": status,
+                "author_id": Uuid::now_v7(), "stage_id": Uuid::now_v7(), "kind": status,
+                "title": "a title",
+            })
+        };
+        let (own, joined) = (columns(1), columns(0));
+        let mut wrong = Vec::new();
+        for column in ["id", "type", "status", "author_id", "stage_id"] {
+            for (how, field) in [
+                (
+                    "label",
+                    serde_json::json!({"field_name": "fields.x", "label": column}),
+                ),
+                (
+                    "path",
+                    serde_json::json!({"field_name": format!("fields.{column}")}),
+                ),
+                (
+                    "joined column",
+                    serde_json::json!({"field_name": column, "table_alias": "o"}),
+                ),
+                (
+                    "plain column's label",
+                    serde_json::json!({"field_name": "title", "label": column}),
+                ),
+            ] {
+                let row = projected_row(
+                    serde_json::json!([field]),
+                    &own,
+                    &joined,
+                    &joined[column].as_str().map_or_else(
+                        || serde_json::json!(joined[column].to_string()),
+                        |s| serde_json::json!(s),
+                    ),
+                );
+                let rebuilt = access_item_from_row(&row).map(|item| {
+                    serde_json::json!({
+                        "id": item.id, "type": item.item_type, "status": item.status,
+                        "author_id": item.author_id, "stage_id": item.stage_id,
+                        "kind": item.kind, "title": "a title",
+                    })
+                });
+                match rebuilt {
+                    Some(rebuilt) if rebuilt == own => {}
+                    Some(rebuilt) => wrong.push(format!(
+                        "{column} by {how}: {} for {}",
+                        rebuilt[column], own[column]
+                    )),
+                    None => wrong.push(format!("{column} by {how}: no item")),
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of 20 rebuilt wrong:\n  {}",
+            wrong.len(),
+            wrong.join("\n  ")
+        );
+    }
+
     #[test]
     fn filter_row_star_drops_denied_fields_only() {
         let mut row = serde_json::json!({
