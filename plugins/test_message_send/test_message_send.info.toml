@@ -1,7 +1,7 @@
 name = "test_message_send"
 description = "B318 fixture: queues a text message through the message host interface"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 

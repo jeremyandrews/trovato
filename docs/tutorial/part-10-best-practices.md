@@ -397,7 +397,9 @@ pass data in `<script type="application/json">` elements.
 it from `item.fields`, which gives the same answer without the index
 (`crates/kernel/src/gather/field_index.rs`).
 
-**Narrow a gather by stage and status in its definition.** The kernel checks
+**Narrow a gather by stage and status in its definition.** When a plugin
+implements `tap_item_access` (`trovato_blog` and `trovato_media` do), or the
+gather is not `stage_aware`, the kernel checks
 item access on each row after it fetches it. It fetches candidates in growing
 windows until the page is full, but stops after
 `GATHER_ACCESS_MAX_SCAN` candidates (default 1000) or `GATHER_ACCESS_MAX_ROUNDS`

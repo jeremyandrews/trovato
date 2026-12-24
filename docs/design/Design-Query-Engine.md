@@ -162,11 +162,38 @@ first, on a stage, network wide, several tag filters).
 
 Item access is decided one item at a time by `ItemService::check_access`
 (see [the content model](Design-Content-Model.md#item-access-one-rule)). A
-gather cannot ask it of every row in SQL, so it works in two tiers.
+gather cannot ask it of every row in SQL, so what it does depends on whether
+SQL can hold the whole answer (`PagePath::choose` in
+`crates/kernel/src/gather/access.rs`).
 
-The query carries a predicate that is an over approximation of what the viewer
-may see: group rules, and `status = 1` for an anonymous viewer whose roles give
-nothing beyond the published fast path. The rows that come back are then
+**No plugin votes: one count and one page query.** When no plugin active on
+the site implements `tap_item_access`, which the kernel reads from the tap
+registry in memory, the answer is the site rule (`access::sql::site_rule_sql`)
+and the group predicate, both exact in SQL. The gather puts them in its
+`WHERE`, takes `total` from `build_count` and the rows from one page query in
+the same snapshot, and scans nothing. The total and the pager cover the whole
+listing, and `total_is_lower_bound`, `access_capped` and `page_at` never
+appear. Field visibility is applied to the page as below. The proof is
+`a_page_without_an_access_plugin_is_filter_then_paginate` in
+`crates/kernel/tests/gather_counted_page_test.rs`, which compares random
+gathers and viewers with `check_access`. The count reads one
+entry of `idx_item_listing_count` for every row it counts, and the rows
+themselves where group rules apply or the gather filters on another column.
+Page N skips the rows before it. Both grow with the listing.
+
+**Otherwise: the access scan.** Any plugin that votes sends every item gather
+of the site to the scan, whatever its type: a manifest's `[access]` table says
+which fields a plugin reads, not which types it votes on. Of the plugins in
+this repository, `trovato_blog` and `trovato_media` vote. Four reads take the
+scan with no such plugin, because the SQL does not decide them: a gather that
+is not `stage_aware` (unless the viewer is an administrator), an anonymous read
+of an Internal stage, a read naming a stage that does not exist, and a gather
+whose own field takes the row's `id` or `type` key, which field access reads. A
+tag page read by cursor (above) is neither: it counts nothing.
+
+On the scan path the query carries a predicate that is an over approximation of
+what the viewer may see: group rules, and `status = 1` for an anonymous viewer
+whose roles give nothing beyond the published fast path. The rows that come back are then
 decided by `check_access`. Because the check can drop rows, the service reads
 the candidates' access columns in rank order, in one query up to a scan cap
 (`GATHER_ACCESS_MAX_SCAN`, 1000 by default), decides each, and counts the
@@ -182,6 +209,9 @@ For every viewer, data set, sort and page size, page N of an access checked
 gather holds exactly the rows that page N of "drop every row `check_access`
 denies, then paginate" holds, in the same order, and `total` is that
 visible count; or the page says it could not, by one of two labels.
+
+The rest of this section is about the access scan. A page read by one count
+and one page query meets the guarantee with no bound and no label.
 
 The bounds are `GATHER_ACCESS_MAX_SCAN` (1000), the most candidates one
 request counts, and `GATHER_ACCESS_FETCH_FACTOR` and
