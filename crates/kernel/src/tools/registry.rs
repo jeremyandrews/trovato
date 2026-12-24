@@ -64,7 +64,7 @@ impl Registry {
         if tool.effect() != Effect::Read && !tool.has_describe() {
             return Err(RegistryError::MissingDescribe(tool.name().to_string()));
         }
-        if tool.input_validator.is_none() || tool.output_validator.is_none() {
+        if !tool.schemas_compile() {
             return Err(RegistryError::BadSchema(tool.name().to_string()));
         }
         self.tools.insert(tool.name().to_string(), tool);

@@ -17,8 +17,9 @@
 //!    is decided by the steps below like anyone else, from its role's grants.
 //!    Then [`step_kind`]: an item of any kind but content (a comment, a
 //!    category tag, a form submission, a profile) is decided by its kind's
-//!    rule alone, and no step below ever sees it. No kind has a rule yet, so
-//!    every one is denied; each kind's own part replaces the deny with its
+//!    rule alone, and no step below ever sees it. A media item is decided by
+//!    the media rule ([`super::media`], BG15 part 4); every other kind has no
+//!    rule yet, so is denied, until its own part replaces the deny with its
 //!    rule. The role grants that open content (`view any content`, `edit any
 //!    content`, `{op} any {type}`) never reach another kind.
 //! 2. [`step_stage`]: an item whose stage cannot be found is denied, and an
@@ -129,6 +130,13 @@ pub struct ItemFacts {
     /// items had kinds leaves it out, and it reads as content.
     #[serde(default)]
     pub kind: i16,
+    /// An item the viewer may view uses this one: a row of the item reference
+    /// index names it as its target (BG15 part 4). Read for a media item
+    /// alone, by the media rule's view; the caller fills it only when the
+    /// rule gets that far. Absent from a fact file, and left out of one when
+    /// false, so the facts of every other item read and write as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used_by_viewable: bool,
 }
 
 /// A stage's visibility.
@@ -307,7 +315,7 @@ pub enum AccessStep {
     /// Step 1: the administrator.
     Bypass,
     /// The Kind step, right after step 1: an item of a kind other than
-    /// content, which no kind's rule allows yet.
+    /// content and media, which no kind's rule allows yet.
     KindDeny,
     /// Step 2: the stage could not be found.
     StageMissing,
@@ -335,6 +343,21 @@ pub enum AccessStep {
     RoleOwnUnpublished,
     /// Step 6: nothing granted it.
     NoGrant,
+    /// The media rule: `administer media`.
+    MediaAdminister,
+    /// The media rule: a permission for every media item (`access media
+    /// overview` or `edit any media` to view, `edit any media` to update,
+    /// `delete any media` to delete).
+    MediaAny,
+    /// The media rule: the signed in author, viewing or holding the own
+    /// permission for the operation.
+    MediaOwn,
+    /// The media rule: an item the viewer may view uses it.
+    MediaUsedBy,
+    /// The media rule: `create media`.
+    MediaCreate,
+    /// The media rule: nothing granted it.
+    MediaDeny,
 }
 
 /// The rule's answer.
@@ -347,14 +370,14 @@ pub struct AccessDecision {
 }
 
 impl AccessDecision {
-    const fn allow(step: AccessStep) -> Self {
+    pub(crate) const fn allow(step: AccessStep) -> Self {
         Self {
             allowed: true,
             step,
         }
     }
 
-    const fn deny(step: AccessStep) -> Self {
+    pub(crate) const fn deny(step: AccessStep) -> Self {
         Self {
             allowed: false,
             step,
@@ -400,14 +423,19 @@ pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
 
 /// The Kind step, right after step 1: an item of any kind but content is
 /// decided by its kind's rule alone, and the steps below (stage, groups, the
-/// published fast path, `tap_item_access`, roles) never see it. No kind but
-/// content has a rule yet, so each is denied, to every viewer the bypass does
-/// not admit, the background principal included. Content is known by its code
-/// alone ([`crate::content::kind::CONTENT_CODE`]); every other row of the
+/// published fast path, `tap_item_access`, roles) never see it. A media item
+/// ([`crate::content::kind::MEDIA_CODE`]) is decided by the media rule,
+/// [`super::media::step_media`] (BG15 part 4). No other kind but content has
+/// a rule yet, so each is denied, to every viewer the bypass does not admit,
+/// the background principal included. Content is known by its code alone
+/// ([`crate::content::kind::CONTENT_CODE`]); every other row of the
 /// `item_kind` registry, and any code it does not hold, is denied alike.
 pub fn step_kind(facts: &AccessFacts) -> Option<AccessDecision> {
-    (facts.item.kind != crate::content::kind::CONTENT_CODE)
-        .then_some(AccessDecision::deny(AccessStep::KindDeny))
+    match facts.item.kind {
+        crate::content::kind::CONTENT_CODE => None,
+        crate::content::kind::MEDIA_CODE => Some(super::media::step_media(facts)),
+        _ => Some(AccessDecision::deny(AccessStep::KindDeny)),
+    }
 }
 
 /// Step 2: a stage that cannot be found must not make an item public, and
@@ -1052,6 +1080,7 @@ impl ItemFacts {
             author_id: item.author_id,
             published: item.is_published(),
             kind: item.kind,
+            used_by_viewable: false,
         }
     }
 }
@@ -1117,6 +1146,7 @@ mod tests {
                 author_id: Uuid::from_u128(9),
                 published,
                 kind: 0,
+                used_by_viewable: false,
             },
             stage,
             groups: GroupAccessFacts::none(),

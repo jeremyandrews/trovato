@@ -19,6 +19,8 @@
 //!
 //! Requires Postgres and Redis; runs in CI.
 
+mod common;
+
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -328,9 +330,9 @@ async fn run_with_env(database_url: &str, args: &[&str], stdin: &str, env: &[(&s
     }
 }
 
-/// A scratch database with every kernel migration applied, copied from one
-/// migrated template per test process. Migrating took most of the time a test
-/// spent before it began; Postgres copies the migrated files in a fraction.
+/// A scratch database with every kernel migration applied, copied from the
+/// one template this test process migrates
+/// ([`common::migrated_db::migrated_scratch_db`]).
 ///
 /// It also installs the process TLS provider: these tests run on their own
 /// `#[tokio::test]` runtimes, not `common::run_test` (which installs it), and
@@ -339,19 +341,7 @@ async fn run_with_env(database_url: &str, args: &[&str], stdin: &str, env: &[(&s
 /// starts here, so none depends on another having installed it first.
 async fn migrated(label: &str) -> ScratchDb {
     trovato_kernel::tls::install_crypto_provider();
-    const TEMPLATE: &str = "cli_migrated_template";
-    static NAME: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-    let template = NAME
-        .get_or_init(|| async {
-            ScratchDb::drop_stale(TEMPLATE).await;
-            let db = ScratchDb::create(TEMPLATE).await;
-            trovato_kernel::db::run_migrations(db.pool())
-                .await
-                .expect("migrate the template database");
-            db.keep_as_template().await
-        })
-        .await;
-    ScratchDb::create_from_template(label, template).await
+    common::migrated_db::migrated_scratch_db(label).await
 }
 
 #[derive(sqlx::FromRow)]

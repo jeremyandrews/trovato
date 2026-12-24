@@ -9,7 +9,11 @@
 //! Every test runs against its own scratch database (see [`ScratchDb`]) rather
 //! than the shared fixture, because these tests import a whole config set and
 //! assert on row counts; sharing a database with the rest of the suite would
-//! make both flaky.
+//! make both flaky. The first test of a process migrates one template and each
+//! test copies it ([`common::migrated_db`]), which takes a fraction of the time
+//! the migrations do.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 
@@ -25,19 +29,17 @@ use trovato_kernel::config_storage::{
 /// A database created for one test and dropped when the test ends.
 ///
 /// "Imports clean against a fresh database" is the claim under test, so the test
-/// gets an actually fresh database: created, migrated, used, dropped. The
-/// create-and-drop half is `trovato_test_utils::ScratchDb`, which drops the
+/// gets an actually fresh database: a copy of a template that holds what the
+/// kernel's migrations leave and nothing else, used by this test alone and then
+/// dropped. No test here is about running the migrations, so none runs them
+/// itself. The value inside is `trovato_test_utils::ScratchDb`, which drops the
 /// database in `Drop` rather than on the last line of the test body — this file
 /// used to leave one behind on the server for every test that failed part way.
 struct ScratchDb(trovato_test_utils::ScratchDb);
 
 impl ScratchDb {
     async fn new(label: &str) -> Self {
-        let db = trovato_test_utils::ScratchDb::create(&format!("cfgimport_{label}")).await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("failed to migrate the scratch database");
-        Self(db)
+        Self(common::migrated_db::migrated_scratch_db(label).await)
     }
 
     fn pool(&self) -> &PgPool {

@@ -56,6 +56,105 @@ fn hold_while_running(server_url: &str, name: &str) {
     wait.recv().expect("the template lock was not taken");
 }
 
+/// The scratch databases to drop when this process exits.
+static DROP_AT_EXIT: std::sync::Mutex<Vec<ScratchDb>> = std::sync::Mutex::new(Vec::new());
+
+/// Drop every database in [`DROP_AT_EXIT`]. The C runtime calls it as the
+/// process exits, after a passing run and a failing one alike.
+///
+/// What cannot be dropped is left for the next [`ScratchRun::begin_scratch_run`].
+extern "C" fn drop_databases_at_exit() {
+    // A panic cannot leave an `extern "C"` function.
+    let _ = std::panic::catch_unwind(|| {
+        let databases = std::mem::take(
+            &mut *DROP_AT_EXIT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        drop(databases);
+    });
+}
+
+/// The scratch databases of one test process, told apart from every other
+/// process's by a tag in their names.
+///
+/// While the process lives it holds an advisory lock named for the tag, which
+/// the server releases when the process ends, however it ends. So a database
+/// whose tag nobody holds has no owner left, and the next process can drop it
+/// at once: it need not wait until the database is old enough to be nobody's,
+/// as [`ScratchDb::drop_stale`] must.
+pub struct ScratchRun {
+    tag: String,
+}
+
+/// What a [`ScratchRun`] tag starts with; eight hexadecimal digits follow.
+const RUN_TAG_PREFIX: &str = "run";
+
+/// The most of a label that fits in a [`ScratchRun::scratch_label`]. Postgres cuts a
+/// name at 63 bytes; `trovato_`, the tag, two underscores and the id take 53.
+const RUN_LABEL_MAX: usize = 10;
+
+impl ScratchRun {
+    /// Take this process's tag and its lock, then drop every database of a
+    /// run that has ended without dropping its own.
+    ///
+    /// Call it once per process, before creating the first database.
+    ///
+    /// # Panics
+    ///
+    /// If `DATABASE_URL` is unset or the server cannot be reached.
+    pub async fn begin_scratch_run() -> Self {
+        let id = Uuid::now_v7().simple().to_string();
+        // The end of a version 7 id is random; its start is the time.
+        let tag = format!("{RUN_TAG_PREFIX}{}", &id[id.len() - 8..]);
+
+        let database_url = crate::env::database_url();
+        let without_query = database_url
+            .split_once('?')
+            .map_or(database_url.as_str(), |(base, _)| base);
+        let (server_url, _) = without_query
+            .rsplit_once('/')
+            .expect("DATABASE_URL must include a database name");
+        // Before the first database exists, so that no other process ever
+        // sees one of them without its lock.
+        hold_while_running(server_url, &tag);
+
+        let mut admin = PgConnection::connect(&format!("{server_url}/postgres"))
+            .await
+            .expect("failed to connect to the postgres maintenance database");
+        let ownerless: Vec<String> = sqlx::query_scalar(
+            "SELECT datname FROM pg_database d WHERE datname ~ $1 \
+             AND NOT EXISTS (SELECT 1 FROM pg_locks l WHERE l.locktype = 'advisory' \
+                             AND l.granted AND l.objsubid = 2 \
+                             AND l.classid = $2::int4::oid \
+                             AND l.objid = hashtext(split_part(d.datname, '_', 2))::oid)",
+        )
+        .bind(format!("^trovato_{RUN_TAG_PREFIX}[0-9a-f]{{8}}_"))
+        .bind(TEMPLATE_LOCK_CLASS)
+        .fetch_all(&mut admin)
+        .await
+        .expect("list the databases of ended runs");
+        for name in ownerless {
+            // `IF EXISTS`: another process may be clearing the same ones.
+            let _ = admin
+                .execute(AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                    quote_ident(&name)
+                )))
+                .await;
+        }
+        Self { tag }
+    }
+
+    /// The label to create a database of this run with
+    /// ([`ScratchDb::create`], [`ScratchDb::create_from_template`]): the tag
+    /// and as much of `label` as leaves the name whole.
+    pub fn scratch_label(&self, label: &str) -> String {
+        let cut = label.floor_char_boundary(RUN_LABEL_MAX);
+        format!("{}_{}", self.tag, &label[..cut])
+    }
+}
+
 /// A database created for one test, dropped when this value is.
 pub struct ScratchDb {
     /// Connection URL of the server, without the database name.
@@ -232,6 +331,44 @@ impl ScratchDb {
         std::mem::take(&mut self.name)
     }
 
+    /// Close this database's connections and keep it, for
+    /// [`ScratchDb::create_from_template`], until this process exits; returns
+    /// its name.
+    ///
+    /// Rust drops no `static`, and a test binary has no end of its own to
+    /// clean up at, so the C runtime's `atexit` does it, whether the tests
+    /// passed or failed. A process that was killed runs nothing: create the
+    /// database with a [`ScratchRun`]'s label, and the next run clears it.
+    ///
+    /// # Panics
+    ///
+    /// If `atexit` refuses.
+    pub async fn keep_until_exit(mut self) -> String {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        static EXIT_DROP_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+        if let Some(pool) = self.pool.take() {
+            // Waits for every connection to close: Postgres refuses to copy a
+            // database anybody is connected to.
+            pool.close().await;
+        }
+        EXIT_DROP_REGISTERED.call_once(|| {
+            // SAFETY: `atexit` is the C standard library's, which std links on
+            // every platform, declared here with its own signature; the
+            // callback is a plain function that never unwinds.
+            let refused = unsafe { atexit(drop_databases_at_exit) };
+            assert_eq!(refused, 0, "atexit refused the database cleanup");
+        });
+        let name = self.name.clone();
+        DROP_AT_EXIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(self);
+        name
+    }
+
     /// The pool connected to this database.
     pub fn pool(&self) -> &PgPool {
         self.pool.as_ref().expect("scratch pool was already closed")
@@ -297,5 +434,25 @@ mod tests {
     fn an_identifier_is_quoted_and_its_quotes_doubled() {
         assert_eq!(quote_ident("trovato_x_1"), r#""trovato_x_1""#);
         assert_eq!(quote_ident(r#"a" OR "b"#), r#""a"" OR ""b""#);
+    }
+
+    /// A name Postgres would cut loses the end of its id, and one cut inside a
+    /// character would not be cut at all.
+    #[test]
+    fn a_run_label_always_leaves_the_name_whole() {
+        let run = super::ScratchRun {
+            tag: "run0123abcd".into(),
+        };
+        for (label, expected) in [
+            ("short", "run0123abcd_short"),
+            ("translation_orphan", "run0123abcd_translatio"),
+            ("ninebytesé", "run0123abcd_ninebytes"),
+            ("ééééééé", "run0123abcd_ééééé"),
+        ] {
+            let got = run.scratch_label(label);
+            assert_eq!(got, expected);
+            let name = format!("trovato_{got}_{}", uuid::Uuid::nil().simple());
+            assert!(name.len() <= 63, "{name} is {} bytes", name.len());
+        }
     }
 }

@@ -75,14 +75,26 @@ pub struct Tool {
     permission: String,
     input_schema: Value,
     output_schema: Value,
-    pub(super) input_validator: Option<Arc<jsonschema::Validator>>,
-    pub(super) output_validator: Option<Arc<jsonschema::Validator>>,
+    input_validator: Option<Arc<jsonschema::Validator>>,
+    output_validator: Option<Arc<jsonschema::Validator>>,
     execute: ExecuteFn,
     describe: Option<DescribeFn>,
     pub(super) input_gate: Option<InputGate>,
     /// The permission that takes the place of `permission` on a site's own
     /// host ([`Tool::on_a_site`]).
     site_permission: Option<String>,
+    /// The schemas that take the place of the tool's own on a site's own
+    /// host ([`Tool::without_on_a_site`]).
+    site_schemas: Option<SiteSchemas>,
+}
+
+/// A tool's schemas on a site's own host, and what holds a call to them.
+#[derive(Clone)]
+struct SiteSchemas {
+    input: Value,
+    output: Value,
+    input_validator: Option<Arc<jsonschema::Validator>>,
+    output_validator: Option<Arc<jsonschema::Validator>>,
 }
 
 /// A check of the caller against the input, run after the permission check and
@@ -118,6 +130,29 @@ fn deny_additional_properties(schema: &mut Value) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(deny_additional_properties),
+        _ => {}
+    }
+}
+
+/// Take the properties `names` out of every object schema in `schema`.
+fn remove_properties(schema: &mut Value, names: &[&str]) {
+    match schema {
+        Value::Object(map) => {
+            if let Some(Value::Object(properties)) = map.get_mut("properties") {
+                properties.retain(|name, _| !names.contains(&name.as_str()));
+            }
+            if let Some(Value::Array(required)) = map.get_mut("required") {
+                required.retain(|name| !name.as_str().is_some_and(|n| names.contains(&n)));
+            }
+            for value in map.values_mut() {
+                remove_properties(value, names);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                remove_properties(item, names);
+            }
+        }
         _ => {}
     }
 }
@@ -182,6 +217,7 @@ impl Tool {
             describe: None,
             input_gate: None,
             site_permission: None,
+            site_schemas: None,
         }
     }
 
@@ -200,6 +236,58 @@ impl Tool {
     pub(super) fn on_a_site(mut self, permission: &str) -> Self {
         self.site_permission = Some(permission.to_string());
         self
+    }
+
+    /// On a site's own host the tool neither takes nor names the properties
+    /// `names`: its input refuses them as it refuses any it does not know,
+    /// and its schemas do not list them. For a setting that is the network's
+    /// alone. The handler must not return them there.
+    #[must_use]
+    pub(super) fn without_on_a_site(mut self, names: &[&str]) -> Self {
+        let mut input = self.input_schema.clone();
+        let mut output = self.output_schema.clone();
+        remove_properties(&mut input, names);
+        remove_properties(&mut output, names);
+        self.site_schemas = Some(SiteSchemas {
+            input_validator: compile(&input),
+            output_validator: compile(&output),
+            input,
+            output,
+        });
+        self
+    }
+
+    /// The schemas that hold here, when they are not the tool's own.
+    fn schemas_here(&self) -> Option<&SiteSchemas> {
+        self.site_schemas
+            .as_ref()
+            .filter(|_| crate::services::people::site().is_some())
+    }
+
+    /// Whether every schema of the tool compiled.
+    pub(super) fn schemas_compile(&self) -> bool {
+        self.input_validator.is_some()
+            && self.output_validator.is_some()
+            && self
+                .site_schemas
+                .as_ref()
+                .is_none_or(|s| s.input_validator.is_some() && s.output_validator.is_some())
+    }
+
+    /// What holds the input to [`Self::input_schema`].
+    pub(super) fn input_validator(&self) -> Option<&jsonschema::Validator> {
+        match self.schemas_here() {
+            Some(site) => site.input_validator.as_deref(),
+            None => self.input_validator.as_deref(),
+        }
+    }
+
+    /// What holds the output to [`Self::output_schema`].
+    pub(super) fn output_validator(&self) -> Option<&jsonschema::Validator> {
+        match self.schemas_here() {
+            Some(site) => site.output_validator.as_deref(),
+            None => self.output_validator.as_deref(),
+        }
     }
 
     /// Mark the tool idempotent (or not): calling it twice with the same
@@ -264,17 +352,20 @@ impl Tool {
 
     /// The input schema (JSON Schema 2020-12, an object).
     pub fn input_schema(&self) -> Value {
-        self.input_schema.clone()
+        self.input_schema_ref().clone()
     }
 
     /// The input schema, borrowed.
     pub fn input_schema_ref(&self) -> &Value {
-        &self.input_schema
+        self.schemas_here()
+            .map_or(&self.input_schema, |site| &site.input)
     }
 
     /// The output schema (JSON Schema 2020-12, an object).
     pub fn output_schema(&self) -> Value {
-        self.output_schema.clone()
+        self.schemas_here()
+            .map_or(&self.output_schema, |site| &site.output)
+            .clone()
     }
 
     /// Whether the tool carries a `describe`.
@@ -305,8 +396,8 @@ impl Tool {
             effect: self.effect,
             idempotent: self.idempotent,
             permission: self.permission().to_string(),
-            input_schema: self.input_schema.clone(),
-            output_schema: self.output_schema.clone(),
+            input_schema: self.input_schema(),
+            output_schema: self.output_schema(),
         }
     }
 }
@@ -381,6 +472,7 @@ impl Tool {
             describe,
             input_gate: None,
             site_permission: None,
+            site_schemas: None,
         })
     }
 }

@@ -12,8 +12,9 @@
 //! - **Request-scoped**: any user that is not the background principal,
 //!   anonymous included. `get-item` requires `view` and drops the fields the
 //!   user may not see; `query-items` returns what the user may view;
-//!   `save-item` needs `create {type} content` on a create (checked here, as the
-//!   item routes check it before calling the service) and everything else the
+//!   `save-item` needs `create {type} content` on a create, or for a media type
+//!   the media rule's create (checked here, as the item routes check it before
+//!   calling the service) and everything else the
 //!   service decides: `edit` access on an update, the field and publish write
 //!   gates on both; `delete-item` needs `delete` access, decided by the service.
 //!   A denied read is indistinguishable from a missing item and writes `null`,
@@ -359,15 +360,23 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         // The item routes check the create permission before
                         // calling the service, and the service does not, so
                         // this one decision stays here.
+                        // `create {type} content`, or the media rule's create
+                        // for a media type.
                         if let Acting::As(user) = &acting {
-                            let permission = format!("create {item_type} content");
-                            if !user.can(&permission) {
-                                warn!(
-                                    user_id = %user.id,
-                                    permission = %permission,
-                                    "save-item denied: may not create this type"
-                                );
-                                return host_errors::ERR_ITEM_ACCESS_DENIED;
+                            match items.may_create_type(&item_type, user, false).await {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    warn!(
+                                        user_id = %user.id,
+                                        item_type = %item_type,
+                                        "save-item denied: may not create this type"
+                                    );
+                                    return host_errors::ERR_ITEM_ACCESS_DENIED;
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "save-item type kind lookup failed");
+                                    return host_errors::ERR_SQL_FAILED;
+                                }
                             }
                         }
 

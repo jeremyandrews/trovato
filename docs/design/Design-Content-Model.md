@@ -509,9 +509,32 @@ is the answer:
    row of the `item_kind` registry) is decided by its kind's rule alone, and
    none of the steps below sees it: no stage, no group, no plugin, and no role
    grant for content (`view any content`, `edit any content`, `{op} any
-   {type}`). No kind has its rule yet, so every one is denied
-   (`AccessStep::KindDeny`); each kind's own part replaces the deny with its
-   rule.
+   {type}`). A media item (kind `media`, code 5) is decided by the media rule
+   (BG15 part 4, `crate::access::media`): an item whose stage cannot be found
+   is denied, and one on an Internal stage is denied to the anonymous visitor,
+   as for content; then, to view it, `administer media`, `access media
+   overview` or `edit any media` (each sees every media item of the site,
+   published or not), its signed in author, or an item using it that the
+   viewer may view, whatever the media item's status; to update it,
+   `administer media`, `edit any media`, or `edit own media` for its signed in
+   author; to delete it, `administer media`, `delete any media`, or `delete
+   own media` for its signed in author (whether a used media item may then be
+   deleted is the delete's own check); to create one, `administer media` or
+   `create media`. "Used by an item the viewer may view" is a fact the caller
+   reads (`ItemFacts::used_by_viewable`): the item reference index names the
+   content items of the media item's site whose own values use it, read a
+   page at a time together with those items' rows, and the item check runs
+   on each page, stopping at the first page with one the viewer may view.
+   Every create of a media type asks the media rule's create
+   (`ItemService::may_create_type` at the routes, the tools and the item host
+   API, and the create itself), never `create content` or `create {type}
+   content`; a media item's translation is an edit of it, never `translate
+   content`. A gather that lists media is read by the access scan for a
+   viewer who does not see every media item, because the SQL form of "used
+   by" counts only a using item on Live in no group; its narrowing by status
+   and by group rules holds for content rows alone. No
+   other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
+   each kind's own part replaces the deny with its rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an
    Internal stage is denied to the anonymous visitor.
 3. **Groups.** An item a group type governs for the operation (it is in a
@@ -550,7 +573,17 @@ grants (`ROLE_GRANTS`) step 6 reads; the group predicate
 The Kind step is the literal `item.kind = 0` (never a bound parameter) on every
 allowing branch of the site rule, on the plugin region and on the group
 predicate, which also never counts a row of another kind as governed: no SQL
-form of the rule admits such a row to a viewer the bypass does not admit.
+form of the rule admits such a row to a viewer the bypass does not admit,
+but a media row by the media rule. The site rule's media branch is the literal
+`item.kind = 5` with the media permissions and the author, and, to view, a
+subquery over the item reference index that counts a source on Live in no
+group which the content rule admits: a source the item check reaches only
+through a group or another stage is left to the check, so the SQL never admits
+a media row the check refuses. "The media the viewer may use" (the library,
+the browse API, the picker) is `access::media::may_use_sql`, read through
+`content::media::may_use_among` and `may_use_page`: every media item of the
+site for a holder of `access media overview`, `edit any media` or `administer
+media`, and their own for anyone else signed in.
 
 | Listing | Predicate | Kind |
 |---|---|---|
@@ -600,9 +633,13 @@ an item of each seeded kind.
 A Lean 4 model of the rule (`verification/Trovato/Access.lean`, B400a) mirrors
 `decide_item_access` step for step, and the Lean kernel proves its properties
 (`verification/Trovato/AccessTheorems.lean`): default deny; every item of a
-kind but content is denied to every viewer but the administrator
+kind but content and media is denied to every viewer but the administrator
 (`non_content_denied`), so a form submission is never visible without a grant
-on its form; the anonymous
+on its form; a media item is decided by the media rule alone
+(`media_decided_by_its_rule`), is visible only to the administrator, a holder of
+`administer media`, `edit any media` or `access media overview`, its signed in
+author or a viewer who may view an item using it (`media_visible_only_if`), and
+no content grant reaches it (`no_content_grant_reaches_media`); the anonymous
 visitor never gets an item on an Internal stage; exactly which steps can show an
 unpublished item; a plugin's Deny beats every role grant unless the bypass, the
 stage, group rules or the published fast path decided first; private groups

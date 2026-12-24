@@ -79,13 +79,26 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
     (h0 : canonicalUuid f.id = .ok f.id)
     (h1 : canonicalUuid f.author_id = .ok f.author_id)
     : fromJson? (toJson f) = .ok f := by
-  change (do return {
-    id := ← canonicalUuid f.id
-    item_type := ← fromJson? (toJson f.item_type)
-    author_id := ← canonicalUuid f.author_id
-    published := ← fromJson? (toJson f.published)
-    kind := ← fromJson? (toJson f.kind) } : Except String ItemFacts) = _
-  simp [h0, h1] <;> rfl
+  -- `used_by_viewable` is written only when true, and read as false when absent.
+  cases f with
+  | mk id item_type author_id published kind used =>
+  cases used
+  · change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false } : Except String ItemFacts) = _
+    simp_all <;> rfl
+  · change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+    simp_all <;> rfl
 
 @[simp] private theorem stage_roundtrip (s : StageFacts) : fromJson? (toJson s) = .ok s := by
   cases s with

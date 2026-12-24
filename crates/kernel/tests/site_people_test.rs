@@ -533,8 +533,8 @@ fn an_owner_manages_the_accounts_of_their_own_site() {
             );
         }
         assert!(
-            !form.contains("/admin/people/permissions"),
-            "a page they may not open"
+            form.contains("/admin/people/permissions"),
+            "what each role may do is a page of theirs"
         );
         saved(
             &owner
@@ -787,19 +787,15 @@ fn people_is_offered_to_those_who_may_open_it_and_to_nobody_else() {
         assert!(dashboard.contains("/admin/people/overview"));
         let found = owner.page("/admin/search?q=users").await;
         assert!(found.contains(r#"href="/admin/people""#), "{found}");
-        // The pages about roles and permissions stay the network's.
-        for path in [
-            "/admin/people/roles",
-            "/admin/people/permissions",
-            "/admin/people/who-can",
-        ] {
-            assert_eq!(
-                owner.get(path).await.status,
-                StatusCode::FORBIDDEN,
-                "{path}"
-            );
-            assert!(!dashboard.contains(&format!(r#"href="{path}""#)), "{path}");
+        // So are the pages about the site's roles and permissions; which
+        // permission opens which page stays the network's.
+        for path in ["/admin/people/roles", "/admin/people/permissions"] {
+            assert_eq!(owner.get(path).await.status, StatusCode::OK, "{path}");
+            assert!(dashboard.contains(&format!(r#"href="{path}""#)), "{path}");
         }
+        let who_can = "/admin/people/who-can";
+        assert_eq!(owner.get(who_can).await.status, StatusCode::FORBIDDEN);
+        assert!(!dashboard.contains(&format!(r#"href="{who_can}""#)));
     });
 }
 

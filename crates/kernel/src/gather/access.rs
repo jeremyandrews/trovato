@@ -229,15 +229,22 @@ pub(crate) enum PagePath {
     /// the rows `check_access` would. The site rule goes into that predicate;
     /// `None` for an administrator, who sees every row.
     Sql(Option<SiteRule>),
-    /// The access scan: a plugin votes, or a stage the read names has a rule
-    /// the predicate does not hold.
+    /// The access scan: a plugin votes, a stage the read names has a rule
+    /// the predicate does not hold, or the gather lists media items to a
+    /// viewer who does not see them all.
     Scan,
 }
 
 impl PagePath {
     /// The path for `viewer` reading `stages`, where `plugins_vote` says
     /// whether an active plugin implements `tap_item_access` and `known`
-    /// holds the stages that exist (not needed to read Live alone).
+    /// holds the stages that exist (not needed to read Live alone), and
+    /// `lists_media` whether the gather lists media items. The media rule's
+    /// "used by an item the viewer may view" is exact in SQL only for a
+    /// source on Live in no group ([`crate::access::sql::used_by_viewable_sql`]);
+    /// the item check also counts a source a group or another stage opens, so
+    /// a media listing is read by the scan unless the viewer sees every media
+    /// item, where the media part is the kind alone.
     ///
     /// The gather's item type cannot narrow `plugins_vote`: a manifest's
     /// `[access]` table names the fields a plugin reads per type, not the
@@ -245,6 +252,7 @@ impl PagePath {
     pub(crate) fn choose(
         plugins_vote: bool,
         stage_aware: bool,
+        lists_media: bool,
         viewer: &UserContext,
         stages: &[Uuid],
         known: &[Stage],
@@ -254,6 +262,9 @@ impl PagePath {
         }
         if viewer.is_admin() {
             return Self::Sql(None);
+        }
+        if lists_media && !crate::access::media::sees_all_media(&ViewerFacts::of(viewer)) {
+            return Self::Scan;
         }
         if !stage_aware {
             return Self::Scan;
@@ -610,7 +621,7 @@ mod tests {
 
     /// The path of a read of `stages` as `viewer`, where `known` exist.
     fn path(viewer: &UserContext, stages: &[Uuid], known: &[Stage]) -> PagePath {
-        PagePath::choose(false, true, viewer, stages, known)
+        PagePath::choose(false, true, false, viewer, stages, known)
     }
 
     fn stage(visibility: StageVisibility) -> Stage {
@@ -636,7 +647,7 @@ mod tests {
         let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
         for viewer in [UserContext::anonymous(), reader(), admin] {
             assert_eq!(
-                PagePath::choose(true, true, &viewer, &[LIVE_STAGE_ID], &[]),
+                PagePath::choose(true, true, false, &viewer, &[LIVE_STAGE_ID], &[]),
                 PagePath::Scan
             );
         }
@@ -687,10 +698,40 @@ mod tests {
         let missing = [Uuid::now_v7(), LIVE_STAGE_ID];
         assert_eq!(path(&reader(), &missing, &[]), PagePath::Scan);
         assert_eq!(
-            PagePath::choose(false, false, &reader(), &[LIVE_STAGE_ID], &[]),
+            PagePath::choose(false, false, false, &reader(), &[LIVE_STAGE_ID], &[]),
             PagePath::Scan,
             "a read of every stage names none"
         );
+    }
+
+    /// A gather that lists media is exact in SQL only for a viewer who sees
+    /// every media item; anyone else's media rows are decided by the item
+    /// check, which counts a using item a group or another stage opens.
+    #[test]
+    fn a_media_listing_is_scanned_unless_the_viewer_sees_all_media() {
+        let media = |viewer: &UserContext| {
+            PagePath::choose(false, true, true, viewer, &[LIVE_STAGE_ID], &[])
+        };
+        assert_eq!(media(&reader()), PagePath::Scan);
+        assert_eq!(media(&UserContext::anonymous()), PagePath::Scan);
+        for p in [
+            "access media overview",
+            "edit any media",
+            "administer media",
+        ] {
+            let holder = UserContext::authenticated(Uuid::now_v7(), vec![p.to_string()]);
+            let PagePath::Sql(Some(rule)) = media(&holder) else {
+                panic!("{p}: a site rule");
+            };
+            assert_eq!(rule.media_sql(), Some("item.kind = 5"), "{p}");
+        }
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        assert_eq!(media(&admin), PagePath::Sql(None));
+        // A listing of content alone is decided by SQL as before.
+        assert!(matches!(
+            path(&reader(), &[LIVE_STAGE_ID], &[]),
+            PagePath::Sql(Some(_))
+        ));
     }
 
     fn protected(permission: &str) -> GatherQuery {

@@ -35,6 +35,10 @@
 //!
 //! The usage of a media item is the item reference index: a `File` value maps
 //! through `media_id` to its media item ([`crate::content::references`]).
+//!
+//! Who may see and change a media item is the media rule
+//! ([`crate::access::media`], BG15 part 4); "the media the viewer may use" is
+//! [`may_use_among`] and [`may_use_page`] over its one predicate.
 
 use std::collections::BTreeSet;
 
@@ -549,6 +553,56 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
         })
         .map(|(_, t)| t)
         .or_else(|| types.iter().find(|t| t.name == FALLBACK_TYPE))
+}
+
+/// Which of `ids` are media items of the current site `viewer` may use
+/// (BG15 part 4): [`crate::access::media::may_use_sql`] over the rows, in the
+/// order of their ids. The library, the browse API and the picker read the
+/// media a viewer may use through this or [`may_use_page`]. The site is the
+/// request's site, or the default tenant outside one
+/// ([`crate::tenant_scope::write_tenant`]), so a media item of another site
+/// is never among them.
+pub async fn may_use_among(
+    pool: &sqlx::PgPool,
+    viewer: &crate::tap::UserContext,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let rule = crate::access::media::may_use_sql(&crate::access::ViewerFacts::of(viewer), "$3");
+    let sql = format!(
+        "SELECT item.id FROM item WHERE item.tenant_id = $1 AND item.id = ANY($2) AND {rule} \
+         AND $3::uuid IS NOT DISTINCT FROM $3 ORDER BY item.id"
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(crate::tenant_scope::write_tenant())
+        .bind(ids)
+        .bind(viewer.id)
+        .fetch_all(pool)
+        .await
+        .context("list the media the viewer may use")
+}
+
+/// Up to `limit` of the media items of the current site `viewer` may use,
+/// in the order of their ids, starting after `after` (the last id of the
+/// page before, or `None` for the first page). See [`may_use_among`].
+pub async fn may_use_page(
+    pool: &sqlx::PgPool,
+    viewer: &crate::tap::UserContext,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<Uuid>> {
+    let rule = crate::access::media::may_use_sql(&crate::access::ViewerFacts::of(viewer), "$3");
+    let sql = format!(
+        "SELECT item.id FROM item WHERE item.tenant_id = $1 AND item.id > $2 AND {rule} \
+         AND $3::uuid IS NOT DISTINCT FROM $3 ORDER BY item.id LIMIT $4"
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(crate::tenant_scope::write_tenant())
+        .bind(after.unwrap_or_else(Uuid::nil))
+        .bind(viewer.id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("page through the media the viewer may use")
 }
 
 /// Give every file of `file_ids` that `item` attaches through a `File` value,
