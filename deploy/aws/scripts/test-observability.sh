@@ -39,6 +39,7 @@ check() { # check <name> <command...>
     fi
 }
 is() { # is <name> <got> <want>
+    # shellcheck disable=SC2016 # the inner shell expands them
     check "$1" bash -c '[[ "$0" == "$1" ]] || { printf "got:  %s\nwant: %s\n" "$0" "$1"; exit 1; }' "$2" "$3"
 }
 
