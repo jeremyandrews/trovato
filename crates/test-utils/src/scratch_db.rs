@@ -289,13 +289,13 @@ impl ScratchDb {
         unsafe extern "C" {
             fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
         }
-        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        static EXIT_DROP_REGISTERED: std::sync::Once = std::sync::Once::new();
 
         DROP_AT_EXIT
             .lock()
             .expect("the list of templates to drop")
             .push((self.server_url.clone(), self.name.clone()));
-        REGISTERED.call_once(|| {
+        EXIT_DROP_REGISTERED.call_once(|| {
             // SAFETY: `atexit` is the C standard library's, which std links on
             // every platform, declared here with its own signature; the
             // callback is a plain function that never unwinds.
