@@ -336,7 +336,7 @@ unpublished item in the workflow's default state.
 
 The model is `apply_save`, `apply_create` and `validate_workflow` in
 `crates/kernel/src/content/moderation.rs`: pure functions that every write path
-calls. The properties are in `crates/kernel/src/content/moderation_props.rs`,
+calls. The properties are in the same file, in `mod props`,
 over random workflows of 2 to 8 states, permission sets and sequences of saves,
 with the shipped workflow compared in every case with the rules it had before
 the model was written:
