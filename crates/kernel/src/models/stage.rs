@@ -360,7 +360,7 @@ impl Stage {
     }
 
     /// List all stages ordered by weight.
-    pub async fn list_all(pool: &PgPool) -> Result<Vec<Self>> {
+    pub async fn list_all(db: impl sqlx::PgExecutor<'_>) -> Result<Vec<Self>> {
         let rows = sqlx::query_as::<_, StageRow>(
             r#"
             SELECT ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed,
@@ -371,7 +371,7 @@ impl Stage {
             ORDER BY ct.weight ASC, ct.label ASC
             "#,
         )
-        .fetch_all(pool)
+        .fetch_all(db)
         .await
         .context("failed to list stages")?;
 
