@@ -1852,3 +1852,67 @@ fn a_raw_plugin_document_is_sandboxed_and_a_raw_script_refused() {
         }
     });
 }
+
+/// B364: `test_plugin_api` ships `page--admin--people.html`. The loader
+/// refuses it, so `/admin/people` renders the kernel's page, both the screen
+/// itself and the access denied page an anonymous visitor gets there, which
+/// is drawn with the path's page suggestions.
+#[test]
+fn a_plugin_page_template_never_draws_an_admin_page() {
+    common::run_test(async {
+        PLUGIN_API.hold().await;
+        let app = app();
+        const MARKER: &str = "b364-plugin-page";
+        assert!(
+            app.state
+                .theme()
+                .tera()
+                .get_template("page--admin--people.html")
+                .is_err(),
+            "the plugin's page template was loaded"
+        );
+
+        let denied = app
+            .request(
+                Request::get("/admin/people")
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        let body = text_body(denied).await;
+        assert!(!body.contains(MARKER), "{body}");
+
+        let name = "b364_people_admin";
+        let cookies = app
+            .create_and_login_admin(
+                name,
+                "correct-horse-battery-staple",
+                "b364_people@test.local",
+            )
+            .await;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(name)
+                .execute(&db)
+                .await;
+        });
+        let response = app
+            .request_with_cookies(
+                Request::get("/admin/people")
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = text_body(response).await;
+        assert!(!body.contains(MARKER), "{body}");
+        assert!(
+            body.contains("/edit\"") && body.contains("/admin/people/"),
+            "the kernel's people screen: {body}"
+        );
+    });
+}
