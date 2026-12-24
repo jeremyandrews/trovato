@@ -20,7 +20,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{TestApp, run_test, shared_app, test_ip_for};
+use common::{TestApp, run_test, scanning_app, shared_app, test_ip_for};
 use std::collections::HashMap;
 use trovato_kernel::gather::{
     DisplayFormat, FilterOperator, FilterValue, JoinType, PagerConfig, PagerStyle, QueryContext,
@@ -212,7 +212,7 @@ fn gather_shows_all_and_keeps_fields_for_admin() {
 #[test]
 fn gather_backfills_past_invisible_for_authenticated_viewer() {
     run_test(async {
-        let app = shared_app().await;
+        let app = scanning_app().await;
         app.ensure_conference_type().await;
         let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
 
@@ -258,7 +258,7 @@ fn gather_backfills_past_invisible_for_authenticated_viewer() {
 #[test]
 fn gather_access_capped_signal_when_starved() {
     run_test(async {
-        let app = shared_app().await;
+        let app = scanning_app().await;
         app.ensure_conference_type().await;
 
         // Bulk-insert 1010 unpublished conferences under a unique title
