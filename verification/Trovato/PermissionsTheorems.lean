@@ -116,7 +116,12 @@ theorem token_holder_never_exceeds_roles_and_scope (p : Principal) (g : RoleGran
     ∧ (may p g perm = true →
         (perm ∈ roleUnion p g ∧ p.inScope perm = true) ∨ namedBypass p perm) := by
   have _ := token
-  refine ⟨mem_effective.mp, fun h => ?_⟩
+  refine ⟨fun h => ?_, fun h => ?_⟩
+  · -- From the definitions, not through `mem_effective`, so a change that
+    -- lets a token keep a permission fails here by name.
+    simp only [effectivePermissions, Principal.effectivePermissions, roleUnion,
+      List.mem_filter] at h ⊢
+    exact h
   cases hk : p.isAdminKind
   · exact Or.inl ((may_of_not_adminKind hk).mp h)
   · cases ha : p.isAdmin
