@@ -34,12 +34,13 @@ use crate::routes::helpers::{JsonSuccess, render_server_error, validate_password
 use crate::state::AppState;
 use crate::tap::UserContext;
 
-/// The one sentence every reset request gets.
+/// The answer every reset request gets.
 ///
 /// Known address, unknown address, over a limit or not: the same status and
 /// the same words, so nothing about the answer says whether an account exists
-/// or whether a limit was reached.
-const GENERIC_ANSWER: &str = "If an account with that email exists, a reset link has been sent.";
+/// or whether a limit was reached. Its last sentence is there for the visitor
+/// who did reach one, and is why it is said to everyone.
+const GENERIC_ANSWER: &str = "If an account with that email exists, a reset link has been sent. Only a few resets an hour are sent to one address.";
 
 /// What a request gets when the site cannot send the mail (`crate::site_problems`).
 /// Still the same for every address, so it reveals nothing about accounts.
@@ -52,6 +53,15 @@ fn answer_for(state: &AppState) -> (String, bool) {
     } else {
         (GENERIC_ANSWER.to_string(), true)
     }
+}
+
+/// What the `reset_mail` bucket counts a reset by: the site it was asked on
+/// and the lower-cased address.
+///
+/// The site is part of it because an address may have an account on each site
+/// of a network, and a request on one must not spend another's resets.
+pub fn reset_mail_key(site: uuid::Uuid, email: &str) -> String {
+    format!("{site}:{}", email.trim().to_lowercase())
 }
 
 /// What the login page says after a reset.
@@ -277,15 +287,16 @@ async fn request_reset(
 ///
 /// - per client address, on the `recovery` bucket (5 per 15 minutes), so one
 ///   source cannot send many mails;
-/// - per destination address, on the `reset_mail` bucket (3 an hour), keyed on
-///   the lower-cased address, so many sources cannot flood one inbox.
+/// - per site and destination address, on the `reset_mail` bucket (3 an hour,
+///   [`reset_mail_key`]), so many sources cannot flood one inbox, and requests
+///   on one site of a network leave another site's resets alone.
 ///
 /// Looking the address up, creating a token and sending the mail all happen in
 /// a spawned task. The request itself does the same work for every address
 /// (the two limit checks) and answers, so the response time does not depend on
 /// whether the address has an account.
 async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
-    let address = email.trim().to_lowercase();
+    let address_key = reset_mail_key(crate::tenant_scope::write_tenant(), &email);
 
     if state
         .rate_limiter()
@@ -298,7 +309,7 @@ async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
     }
     if state
         .rate_limiter()
-        .check("reset_mail", &address)
+        .check("reset_mail", &address_key)
         .await
         .is_err()
     {
@@ -328,65 +339,8 @@ async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
 async fn send_reset_mail(state: AppState, email: String, client_id: String) {
     match state.users().find_by_mail(&email).await {
         Ok(Some(user)) => {
-            let Some(email_service) = state.email() else {
-                // SMTP not configured — log the token for development
-                match PasswordResetToken::create(state.db(), user.id).await {
-                    Ok((_, plain_token)) => {
-                        tracing::debug!(
-                            user_id = %user.id,
-                            token = %plain_token,
-                            "Password reset requested (SMTP not configured, token logged)"
-                        );
-                        tracing::debug!(
-                            reset_url = format!("/user/password-reset/{}", plain_token),
-                            "Reset URL for testing"
-                        );
-                    }
-                    Err(e) => tracing::error!(error = %e, "failed to create reset token"),
-                }
-                return;
-            };
-            let site_name = crate::models::SiteConfig::site_name_here(state.db())
-                .await
-                .unwrap_or_else(|_| "Trovato".to_string());
-            let reset_url = format!(
-                "{}/user/password-reset/{}",
-                state.mail_base_url(),
-                crate::services::email::SECRET_MARKER
-            );
-            let subject = format!("Password reset for {site_name}");
-            let mut context = tera::Context::new();
-            context.insert("site_name", &site_name);
-            context.insert("action_url", &reset_url);
-            context.insert("subject", &subject);
-            let (html, text) = match crate::services::email_templates::render(
-                state.theme().tera(),
-                "password_reset",
-                &context,
-            ) {
-                Ok(parts) => parts,
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to render the password reset email");
-                    return;
-                }
-            };
-            let window = chrono::Utc::now().timestamp() / 600;
-            let message = crate::services::email::NewMail::account(
-                "password_reset",
-                &user.mail,
-                &subject,
-                &text,
-            )
-            .html(html)
-            .secret(crate::services::email::MailSecret::PasswordReset { user_id: user.id })
-            .dedupe(format!("password-reset:{}:{window}", user.id));
-            match email_service.queue_now(message).await {
-                Ok(Some(_)) => info!(user_id = %user.id, "password reset email queued"),
-                Ok(None) => info!(
-                    user_id = %user.id,
-                    "password reset email already queued in this window; not queued again"
-                ),
-                Err(e) => tracing::error!(error = %e, "failed to queue the password reset email"),
+            if let Err(e) = mail_reset_link(&state, &user).await {
+                tracing::error!(error = %e, user_id = %user.id, "failed to queue the password reset email");
             }
         }
         Ok(None) => {
@@ -397,6 +351,64 @@ async fn send_reset_mail(state: AppState, email: String, client_id: String) {
             tracing::error!(error = %e, "database error during password reset request");
         }
     }
+}
+
+/// Queue `user` the mail with the link that sets a new password. Returns
+/// whether this queued one: `false` when one was queued in the last ten
+/// minutes. Without a mail transport the link is only logged at debug level.
+///
+/// # Errors
+///
+/// When the mail cannot be rendered or queued, or the link not made.
+pub(crate) async fn mail_reset_link(
+    state: &AppState,
+    user: &crate::models::User,
+) -> anyhow::Result<bool> {
+    let Some(email_service) = state.email() else {
+        // SMTP not configured: log the token for development.
+        let (_, plain_token) = PasswordResetToken::create(state.db(), user.id).await?;
+        tracing::debug!(
+            user_id = %user.id,
+            token = %plain_token,
+            "Password reset requested (SMTP not configured, token logged)"
+        );
+        tracing::debug!(
+            reset_url = format!("/user/password-reset/{}", plain_token),
+            "Reset URL for testing"
+        );
+        return Ok(true);
+    };
+    let site_name = crate::models::SiteConfig::site_name_here(state.db())
+        .await
+        .unwrap_or_else(|_| "Trovato".to_string());
+    let reset_url = format!(
+        "{}/user/password-reset/{}",
+        state.mail_base_url(),
+        crate::services::email::SECRET_MARKER
+    );
+    let subject = format!("Password reset for {site_name}");
+    let mut context = tera::Context::new();
+    context.insert("site_name", &site_name);
+    context.insert("action_url", &reset_url);
+    context.insert("subject", &subject);
+    let (html, text) =
+        crate::services::email_templates::render(state.theme().tera(), "password_reset", &context)?;
+    let window = chrono::Utc::now().timestamp() / 600;
+    let message =
+        crate::services::email::NewMail::account("password_reset", &user.mail, &subject, &text)
+            .html(html)
+            .secret(crate::services::email::MailSecret::PasswordReset { user_id: user.id })
+            .dedupe(format!("password-reset:{}:{window}", user.id));
+    let queued = email_service.queue_now(message).await?.is_some();
+    if queued {
+        info!(user_id = %user.id, "password reset email queued");
+    } else {
+        info!(
+            user_id = %user.id,
+            "password reset email already queued in this window; not queued again"
+        );
+    }
+    Ok(queued)
 }
 
 /// Render the set-password page: the form (with its `errors`), or the page

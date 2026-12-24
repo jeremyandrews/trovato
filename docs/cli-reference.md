@@ -36,7 +36,8 @@ account; the content importer keeps each record's own author.
 | `trovato config import [<dir>] [--dry-run] [--skip-unchanged] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. With `--skip-unchanged`, a file the site already holds exactly is left alone and counted as `unchanged` (an import with `--site` always does this); a role is always written. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
-| `trovato user reset-password <user> [<password>] [--site <name>]` | Set a password (read from stdin if omitted) and end the user's sessions. With `--site`, the account of that site; without it, the network's. |
+| `trovato user reset-password <user> [<password>] [--site <name>]` | Set a password (read from stdin if omitted), end the user's sessions and clear a sign in lock. With `--site`, the account of that site; without it, the network's. |
+| `trovato user unlock <user> [--site <name>]` | Clear the lock too many wrong passwords put on an account's sign in, typed as its username or its email address, from every address; says whether there was one. The password is not changed. With `--site`, the account of that site; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` (alias `grant-role`) / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. `role-add <user> <role>` with a role that has the every permission setting (`administrator` unless an ordinary role already held the name) is the way back in when no active user holds an administrator role; it needs shell access. `role-remove` refuses to take the last administrator role from the last active holder. |
 | `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles, and create the owner as an account of the site (no password) holding `owner`. |
@@ -609,7 +610,7 @@ next request. How the strings are used:
 
 ```
 trovato generate --items <N> [--comments <N>] [--tags <N>] [--users <N>]
-                 [--seed <N>] [--batch <ROWS>] [--parallel <N>]
+                 [--media <N>] [--seed <N>] [--batch <ROWS>] [--parallel <N>]
                  --admin-password <PASSWORD>
 ```
 
@@ -626,7 +627,13 @@ dates, authors and tags all come from the seed and the row number. It writes:
   `topic-<n>`), two to a post;
 - `--items` published blog posts with one revision each;
 - `--comments` comments, spread over the newest posts first (default one per
-  post).
+  post);
+- `--media` media items (default 0) of the five default media types, six
+  images in ten and one each of document, video, audio and remote video,
+  each with one revision. Each item of a file source owns one file row; no
+  file is written to storage. Images are published with alt text, except one
+  in ten published as decorative without it and one in ten unpublished
+  without it. It needs `trovato_media` installed and enabled.
 
 It then sets the front page to `/blog` and analyses the tables. Every
 generated account has the `--admin-password` password, at least 12 characters.
@@ -647,6 +654,7 @@ Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
 `trovato_blog` must be on the plugin path: the posts are its `blog` type.
+`--demo` refuses every size option, `--media` included.
 
 ### Demo content
 

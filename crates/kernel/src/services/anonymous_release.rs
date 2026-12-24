@@ -226,16 +226,25 @@ impl ReleaseCounts {
 /// Decide, and when `apply` write, the release of `user`'s items, comments
 /// and the files attached to released items. With `apply` false nothing is
 /// written: the confirmation screen's counts.
+///
+/// `None` when there is no account `user`, as for a confirmation screen
+/// reached for an account deleted meanwhile; a database failure stays an
+/// error. A deletion calls this with the account's row locked, so it always
+/// finds one.
 pub(crate) async fn release(
     conn: &mut sqlx::PgConnection,
     user: uuid::Uuid,
     policies: &AnonymousReleasePolicies,
     apply: bool,
-) -> anyhow::Result<ReleaseCounts> {
-    let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
-        .bind(user)
-        .fetch_one(&mut *conn)
-        .await?;
+) -> anyhow::Result<Option<ReleaseCounts>> {
+    let tenant: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(tenant) = tenant else {
+        return Ok(None);
+    };
     let deleted = crate::models::user::User::service_account_id(
         conn,
         tenant,
@@ -334,5 +343,5 @@ pub(crate) async fn release(
             .await?;
         }
     }
-    Ok(counts)
+    Ok(Some(counts))
 }

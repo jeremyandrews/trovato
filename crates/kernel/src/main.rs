@@ -22,6 +22,7 @@ use tracing::{info, warn};
 use tracing_subscriber::util::SubscriberInitExt;
 use uuid::Uuid;
 
+use trovato_kernel::audit::{SecurityEvent, SecurityEventKind};
 use trovato_kernel::cache::generation::CacheKind;
 use trovato_kernel::config::Config;
 use trovato_kernel::routes::health::WaitingServer;
@@ -281,7 +282,7 @@ enum Commands {
         #[arg(
             long,
             value_enum,
-            conflicts_with_all = ["items", "comments", "tags", "users", "seed", "batch", "parallel"]
+            conflicts_with_all = ["items", "comments", "tags", "users", "media", "seed", "batch", "parallel"]
         )]
         demo: Option<generate::demo::Demo>,
         /// Comments in total, spread over the newest posts first
@@ -294,6 +295,10 @@ enum Commands {
         /// Members (an administrator, gen_admin, is extra).
         #[arg(long, default_value_t = 1000)]
         users: u64,
+        /// Media items of the five default media types (`trovato_media`),
+        /// mostly images, each owning one file row; no file is stored.
+        #[arg(long, default_value_t = 0)]
+        media: u64,
         /// The seed every value is derived from.
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -1016,6 +1021,16 @@ enum UserAction {
         #[arg(long)]
         site: Option<String>,
     },
+    /// Clear the lock that too many wrong passwords put on an account's sign
+    /// in, typed as its username or its email address, from every address.
+    /// Says whether there was one. The password is not changed.
+    Unlock {
+        /// Username.
+        username: String,
+        /// The account of this site (its machine name), not the network's.
+        #[arg(long)]
+        site: Option<String>,
+    },
     /// Give a user a role: the operator's way back in when no active user
     /// holds an administrator role (`trovato user grant-role <user> administrator`).
     /// It needs shell access to the server, and nothing else grants it.
@@ -1359,6 +1374,7 @@ async fn main() -> Result<()> {
             comments,
             tags,
             users,
+            media,
             seed,
             batch,
             parallel,
@@ -1372,6 +1388,7 @@ async fn main() -> Result<()> {
                 comments: comments.unwrap_or(items),
                 tags,
                 users,
+                media,
                 seed,
                 batch,
                 parallel,
@@ -2774,6 +2791,15 @@ async fn end_sessions_from_cli(config: &Config, user_id: uuid::Uuid) -> String {
     }
 }
 
+/// Clear the sign in lock of `user` in Redis, as Unlock on the site does.
+/// Returns whether there was one.
+async fn clear_lock_from_cli(config: &Config, user: &models::User) -> Result<bool> {
+    let redis = redis::Client::open(config.redis_url.as_str()).context("invalid REDIS_URL")?;
+    trovato_kernel::lockout::LockoutService::new(redis)
+        .clear_account(user)
+        .await
+}
+
 /// Run a user CLI command with a minimal context (pool only).
 async fn run_user_command(action: UserAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
@@ -2844,7 +2870,44 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             // password is already changed either way, so a Redis that cannot
             // be reached is reported rather than turned into a failure.
             println!("{}", end_sessions_from_cli(&config, user.id).await);
+            // And clears the sign in lock wrong guesses at the old one made.
+            match clear_lock_from_cli(&config, &user).await {
+                Ok(true) => println!("Cleared the account's sign in lock."),
+                Ok(false) => {}
+                Err(e) => println!(
+                    "A sign in lock, if there is one, was NOT cleared: Redis could not be \
+                     reached ({e:#}). It ends by itself within 15 minutes."
+                ),
+            }
             println!("{}", bump_from_cli(&config, &[CacheKind::Users]).await);
+        }
+        UserAction::Unlock { username, site } => {
+            let scope = export_scope(&pool, site.as_deref()).await?;
+            let user = tenant_scope::scope(scope, models::User::find_by_name(&pool, &username))
+                .await?
+                .context(format!("User '{username}' not found."))?;
+            if clear_lock_from_cli(&config, &user).await? {
+                let audit = services::audit::AuditTrail::offline(pool.clone()).await;
+                audit
+                    .security(
+                        SecurityEvent::new(SecurityEventKind::UserUnlocked)
+                            .user(user.id)
+                            .detail("via", "cli"),
+                    )
+                    .await;
+                audit
+                    .record(
+                        "unlock",
+                        "user",
+                        user.id,
+                        None,
+                        serde_json::json!({ "via": "cli" }),
+                    )
+                    .await;
+                println!("Unlocked sign in for user '{username}'.");
+            } else {
+                println!("Sign in for user '{username}' was not locked: nothing to clear.");
+            }
         }
         UserAction::RoleAdd { username, role } => {
             let (user, role) = find_user_and_role(&pool, &username, &role).await?;
@@ -5166,6 +5229,7 @@ mod generate_cli_tests {
             "--seed",
             "--batch",
             "--parallel",
+            "--media",
         ] {
             let err = Cli::try_parse_from(demo.into_iter().chain([option, "1"]))
                 .err()

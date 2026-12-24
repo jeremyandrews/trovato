@@ -210,10 +210,24 @@ async fn cleanup(app: &TestApp, account: &Account) {
         .bind(account.item_id)
         .execute(&app.db)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(account.id)
-        .execute(&app.db)
-        .await;
+    let _ = remove_account_row(app, account.id).await;
+}
+
+/// Remove the account `id` under the last administrator guard's lock (the
+/// advisory lock `AdminGuard::begin` takes). A bare delete of an
+/// administrator could land between another deletion's two counts, in a
+/// second copy of this file on the same database: that deletion would see
+/// the last administrator gone and refuse.
+async fn remove_account_row(app: &TestApp, id: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(9401)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Re-authenticate with a password and return the refreshed cookies.
@@ -1259,5 +1273,100 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
                 "historic title".to_owned()
             )
         );
+    });
+}
+
+// =============================================================================
+// An account deleted while its holder is on the confirmation screen
+// =============================================================================
+
+/// A stepped up account with no content, signed in and loaded, whose row is
+/// then removed, as a deletion from another session leaves it. The account
+/// cache still holds it, so the session still reaches the confirm handlers
+/// and only their later steps find it missing.
+async fn stepped_up_then_gone(app: &TestApp, label: &str) -> (Account, String) {
+    let username = common::username(label);
+    app.create_test_user(&username, PASSWORD, &format!("{username}@example.com"))
+        .await;
+    let (db, owned) = (app.db.clone(), username.clone());
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(&owned)
+            .execute(&db)
+            .await;
+    });
+    let cookies = app.login(&username, PASSWORD).await;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+        .bind(&username)
+        .fetch_one(&app.db)
+        .await
+        .expect("the account must exist");
+    let account = Account {
+        id,
+        cookies,
+        item_id: Uuid::nil(),
+        comment_id: Uuid::nil(),
+    };
+    let cookies = step_up_with_password(app, &account).await;
+    // This process's own writes (accounts made, a sign in) clear the account
+    // cache on the next poll: wait for that first, so the load below stays
+    // cached. A write from another process can still clear it; the page then
+    // finds the account missing at its first load, and answers the same.
+    assert!(
+        trovato_kernel::cache::generation::settled(std::time::Duration::from_secs(120)).await,
+        "the cache generation watcher did not act on this process's writes"
+    );
+    assert!(
+        app.state.users().find_by_id(id).await.unwrap().is_some(),
+        "the account loads before its row is removed"
+    );
+    (account, cookies)
+}
+
+/// The confirmation screen of an account deleted meanwhile answers as a
+/// session whose account is gone is answered, not with a server error.
+#[test]
+fn the_confirmation_screen_of_an_account_deleted_meanwhile_asks_to_sign_in() {
+    run_test(async {
+        let app = shared_app().await;
+        let (account, cookies) = stepped_up_then_gone(app, "delgone_view").await;
+        remove_account_row(app, account.id)
+            .await
+            .expect("remove the account's row");
+        let response = app
+            .request_with_cookies(
+                Request::get("/user/delete/confirm")
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    });
+}
+
+/// Confirming the deletion of an account deleted meanwhile answers the same
+/// way: there is nothing left to delete, and nothing failed.
+#[test]
+fn confirming_the_deletion_of_an_account_deleted_meanwhile_asks_to_sign_in() {
+    run_test(async {
+        let app = shared_app().await;
+        let (account, cookies) = stepped_up_then_gone(app, "delgone_post").await;
+        let (cookies, token, build) = form_token(app, &cookies, "/user/delete/confirm").await;
+        remove_account_row(app, account.id)
+            .await
+            .expect("remove the account's row");
+        let response = post_form(
+            app,
+            &cookies,
+            "/user/delete/confirm",
+            &[("_token", &token), ("_form_build_id", &build)],
+        )
+        .await;
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     });
 }

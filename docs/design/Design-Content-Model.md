@@ -260,24 +260,31 @@ type declaration and config import share. One stored before that gate existed
 is judged without the unusable constraint, with a warning.
 
 **Rules across fields.** A type's rules are stored on the type, in
-`item_type.settings.rules`, a list of `trovato_sdk::types::Rule`:
+`item_type.settings.rules`, a list of `trovato_sdk::types::Rule`, whose
+`required_when` may also take a list of conditions (the kernel reads them as
+`content::rules::TypeRule`):
 
 | Rule | Shape | Code | Meaning |
 |---|---|---|---|
 | at least one | `{"at_least_one": ["title", "body"]}` | `at_least_one` | at least one named field is not empty |
 | comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `compare` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two fields of one comparable kind: numbers (`Integer`, `Float`), dates (`Date`, `DateTime`, compared by date) or text (`Text`, the title, by Unicode code point of the trimmed values); skipped while either is empty |
 | required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}`, or `"when": {"field": "company", "not_empty": true}` | `required_when` | `field` is required while the condition holds; `equals` compares the value as the form posts it |
+| required when, every condition of a list | `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}` | `required_when` | `field` is required while every condition holds; a Boolean compares `"1"` checked and `""` not, every unchecked value (`false`, `0`, `"off"`, absent) included |
 
 `title` names the item title in every rule, and
 `settings.title_constraints` gives it `required`, `min_length`, `max_length`
-(at most 255, its column's size) and `pattern`, judged as a field's are. A
+(at most 255, its column's size) and `pattern`, judged as a field's are.
+`status` names the item's status in a condition, and nowhere else: `"1"`
+published, `"0"` not; a change of status is a change the rule names. A
 plugin anchors a rule on one of its fields (`FieldDefinition::rule`, stored in
 the field's `settings.rules`); the type registry lifts those into the type's
 rules (`ContentTypeRegistry::rules_of`), so a rule is judged the same wherever
 it was declared. A type save refuses a rule naming a field the type does not
 have, a `compare` across kinds or on a field of no comparable kind, a
 `required_when` on a field with a `visible_when` (a form would demand a field
-it can hide) and an unusable title constraint (`rules::type_problems`): the
+it can hide), an empty `when` list or a condition that says neither `equals`
+nor `not_empty`, `status` outside a condition and an unusable title
+constraint (`rules::type_problems`): the
 registry's create, replace, update and field edit, a plugin's declaration
 (refused at boot, logged with the plugin) and config import. Deleting a field
 a rule names is refused until the rule is changed. A type whose
@@ -551,7 +558,7 @@ form of the rule admits such a row to a viewer the bypass does not admit.
 | MCP `trovato://recent-items` | `ItemService::recent_published_for` | exact over published Live items: the group predicate in the query, which is the whole answer for a caller holding `access content` (the resource requires it); any other caller's rows go through `check_access` |
 | Sitemap | `routes::sitemap::sitemap_item_rows` | exact over published Live items when the anonymous role holds `access content`; otherwise an over approximation, then `check_access` |
 | Pagefind static index | `cron::indexable_documents_for` | over approximation (published Live, group predicate), then `check_access` |
-| Gather | `GatherQueryBuilder::add_access_predicate`, `add_access_columns` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
+| Gather | `GatherQueryBuilder::add_access_predicate`, `add_select_fields` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
 | `GET /api/v1/items`, MCP `list_items` | `ItemService::list_filtered` | over approximation of the published items (group predicate), then `check_access` |
 | `GET /api/v1/items/{type}` | `Item::list_of_type` | over approximation (group predicate), then `check_access` |
 | `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |

@@ -16,6 +16,7 @@ use crate::models::Role;
 use crate::models::role::{AdminGuard, GrantDiff};
 use crate::permissions::PermissionService;
 use crate::services::audit::AuditTrail;
+use crate::services::{people, site_roles};
 
 /// Service for role CRUD and permission management.
 ///
@@ -56,17 +57,29 @@ pub async fn membership_event_in(
         .await?
         .map(|r| r.name)
         .unwrap_or_default();
+    named_membership_event_in(audit, conn, user_id, role_id, &name, change).await?;
+    Ok(name)
+}
+
+/// [`membership_event_in`] for a role whose name is known.
+async fn named_membership_event_in(
+    audit: &AuditTrail,
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    role_id: Uuid,
+    name: &str,
+    change: &str,
+) -> Result<()> {
     audit
         .security_in(
             conn,
             SecurityEvent::new(SecurityEventKind::UserRolesChanged)
                 .user(user_id)
                 .detail("change", change)
-                .detail("role", &name)
+                .detail("role", name)
                 .detail("role_id", role_id),
         )
-        .await?;
-    Ok(name)
+        .await
 }
 
 /// Record a committed membership change (see [`membership_event_in`]) as a
@@ -538,6 +551,109 @@ impl RoleService {
         tx.commit().await?;
         self.membership_committed(user_id, change.as_ref()).await;
         Ok(())
+    }
+
+    /// The roles the People screens offer here: the network's, or on a
+    /// site's own host the ones that site may give
+    /// ([`site_roles::assignable_roles`]).
+    ///
+    /// # Errors
+    ///
+    /// When the roles cannot be read.
+    pub async fn offered(&self) -> Result<Vec<Role>> {
+        match people::site() {
+            Some(site) => site_roles::assignable_roles(&self.inner.pool, site).await,
+            None => self.list().await,
+        }
+    }
+
+    /// The ids of the roles `user_id` holds, of those [`Self::offered`]
+    /// here.
+    ///
+    /// # Errors
+    ///
+    /// When the roles cannot be read.
+    pub async fn held(&self, user_id: Uuid) -> Result<std::collections::HashSet<Uuid>> {
+        Ok(match people::site() {
+            Some(site) => site_roles::held_roles(&self.inner.pool, site, &[user_id])
+                .await?
+                .into_iter()
+                .map(|(_, role)| role)
+                .collect(),
+            None => self
+                .get_user_roles(user_id)
+                .await?
+                .into_iter()
+                .map(|r| r.id)
+                .collect(),
+        })
+    }
+
+    /// The label of every role each of `users` holds here, as `(account,
+    /// label)` by label, in one query for a page of the people list.
+    ///
+    /// # Errors
+    ///
+    /// When the roles cannot be read.
+    pub async fn labels_for(
+        &self,
+        users: &[Uuid],
+        offered: &[Role],
+    ) -> Result<Vec<(Uuid, String)>> {
+        let Some(site) = people::site() else {
+            return Role::names_for_users(&self.inner.pool, users).await;
+        };
+        let held = site_roles::held_roles(&self.inner.pool, site, users).await?;
+        // By the offered roles' order, which is by label.
+        Ok(offered
+            .iter()
+            .flat_map(|role| {
+                held.iter()
+                    .filter(|(_, id)| *id == role.id)
+                    .map(|(user, _)| (*user, role.name.clone()))
+            })
+            .collect())
+    }
+
+    /// Give or take `role`, one [`Self::offered`] here, on `tx`: the
+    /// network's role through [`Self::assign_in`] or [`Self::remove_in`], a
+    /// site's own through its membership, with the same event. The last
+    /// administrator and the last owner of a site are refused.
+    ///
+    /// # Errors
+    ///
+    /// When a statement fails or the change is refused; the caller's
+    /// transaction must then roll back.
+    pub async fn set_membership_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        user_id: Uuid,
+        role: &Role,
+        wanted: bool,
+    ) -> Result<Option<MembershipChange>> {
+        let Some(site) = people::site() else {
+            return if wanted {
+                self.assign_in(tx, user_id, role.id).await
+            } else {
+                self.remove_in(tx, user_id, role.id).await
+            };
+        };
+        let changed = if wanted {
+            site_roles::give_role_in(&mut *tx, site, user_id, role.id).await?
+        } else {
+            site_roles::take_role_in(&mut *tx, site, user_id, role.id).await?
+        };
+        if !changed {
+            return Ok(None);
+        }
+        let change = if wanted { "added" } else { "removed" };
+        named_membership_event_in(&self.inner.audit, tx, user_id, role.id, &role.name, change)
+            .await?;
+        Ok(Some(MembershipChange {
+            role_id: role.id,
+            name: role.name.clone(),
+            change,
+        }))
     }
 
     /// Assign a role to a user on `tx`, the caller's transaction, writing

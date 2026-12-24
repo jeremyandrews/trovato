@@ -76,7 +76,9 @@ use crate::form::ValidationError;
 use crate::services::webauthn::{PendingAuthentication, ceremony_expiry, ceremony_is_live};
 use crate::state::AppState;
 
-use super::helpers::{render_server_error, require_csrf_header, require_login};
+use super::helpers::{
+    render_login_required, render_server_error, require_csrf_header, require_login,
+};
 
 /// Session key holding when the deletion step-up completed.
 pub const SESSION_DELETE_REAUTH_AT: &str = "delete_reauth_at";
@@ -509,8 +511,12 @@ async fn render_confirm(
     status: StatusCode,
     errors: &[ValidationError],
 ) -> Response {
-    let Ok(counts) = crate::services::user_erasure::preview(state.db(), user.id).await else {
-        return render_server_error("Could not count the content affected by deletion.");
+    let counts = match crate::services::user_erasure::preview(state.db(), user.id).await {
+        Ok(counts) => counts,
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to count the content affected by deletion");
+            return render_server_error("Could not count the content affected by deletion.");
+        }
     };
     let is_admin = state.permissions().is_administrator(user).await;
     let last_admin = state
@@ -532,8 +538,15 @@ async fn render_confirm(
     }
     context.insert("username", &user.name);
     context.insert("email", &user.mail);
-    let Ok(release) = state.users().release_preview(user.id).await else {
-        return render_server_error("Could not count the content that could be released.");
+    // An account deleted since `require_login` loaded it is answered as
+    // `require_login` answers a session whose account is gone.
+    let release = match state.users().release_preview(user.id).await {
+        Ok(Some(release)) => release,
+        Ok(None) => return render_login_required(),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to count the content that could be released");
+            return render_server_error("Could not count the content that could be released.");
+        }
     };
     context.insert("release", &release);
     context.insert("impact", &counts);
@@ -641,12 +654,17 @@ async fn delete_confirm_submit(
             // row. A failure here does not undo the deletion.
             send_farewell(&state, &user).await;
         }
-        Ok(false) => return render_server_error("That account no longer exists."),
+        // Gone already (deleted from another session meanwhile): not a
+        // failure, answered as `require_login` answers an account that is gone.
+        Ok(false) => return render_login_required(),
         Err(e) => {
             if e.downcast_ref::<crate::models::role::LastAdministrator>()
                 .is_some()
             {
                 return last_admin_refused_response();
+            }
+            if let Some(refusal) = super::helpers::last_administrator_refusal(&e) {
+                return refusal;
             }
             tracing::error!(error = %e, user_id = %user.id, "self-service account deletion failed");
             return render_server_error("Could not delete the account.");

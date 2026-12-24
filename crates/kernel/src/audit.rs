@@ -237,6 +237,8 @@ pub enum SecurityEventKind {
     /// An account's roles changed: a role assigned or removed, or the
     /// administrator flag set or cleared. `details` names what changed.
     UserRolesChanged,
+    /// An account's sign in lock was cleared by somebody else, before it ended.
+    UserUnlocked,
     /// An account was blocked or unblocked. `details.from` and `details.to`
     /// are the status before and after (`0` blocked, `1` active).
     UserStatusChanged,
@@ -321,6 +323,7 @@ impl SecurityEventKind {
             Self::UserNameChanged => "user.name_changed",
             Self::UserMailChanged => "user.mail_changed",
             Self::UserRolesChanged => "user.roles_changed",
+            Self::UserUnlocked => "user.unlocked",
             Self::UserStatusChanged => "user.status_changed",
             Self::RoleCreated => "role.created",
             Self::RoleChanged => "role.changed",
@@ -937,6 +940,7 @@ mod tests {
             SecurityEventKind::UserNameChanged,
             SecurityEventKind::UserMailChanged,
             SecurityEventKind::UserRolesChanged,
+            SecurityEventKind::UserUnlocked,
             SecurityEventKind::UserStatusChanged,
             SecurityEventKind::RoleCreated,
             SecurityEventKind::RoleChanged,

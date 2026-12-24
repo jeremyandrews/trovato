@@ -74,6 +74,8 @@ struct UserServiceInner {
     metrics: Arc<Metrics>,
     audit: AuditTrail,
     release_policies: Arc<super::anonymous_release::AnonymousReleasePolicies>,
+    /// Bound once the state has one ([`UserService::set_lockout`]).
+    lockout: std::sync::OnceLock<crate::lockout::LockoutService>,
 }
 
 /// Set `user_id`'s password from the command line, where no site is running,
@@ -281,8 +283,15 @@ impl UserService {
                 metrics,
                 audit,
                 release_policies: Arc::default(),
+                lockout: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Bind the sign in locks a new password clears
+    /// (`password_updated`). The first binding stands.
+    pub fn set_lockout(&self, lockout: crate::lockout::LockoutService) {
+        let _ = self.inner.lockout.set(lockout);
     }
 
     /// Find a user by ID (cached).
@@ -293,9 +302,15 @@ impl UserService {
             .metrics
             .cache_lookup(CacheName::User, self.inner.cache.get(&id))
         {
+            if user.in_scope() {
+                return Ok(Some(user));
+            }
             // One cache serves every tenant: an account of another site is
-            // nobody here, whatever cookie brought the session.
-            return Ok(user.in_scope().then_some(user));
+            // nobody here, whatever cookie brought the session. It is asked
+            // for all the same, so it takes as long as an id nobody has.
+            if id.is_nil() {
+                return Ok(None);
+            }
         }
 
         let user = User::find_by_id(&self.inner.pool, id).await?;
@@ -716,11 +731,16 @@ impl UserService {
         Ok(true)
     }
 
-    /// What follows a committed [`Self::update_password_in`]: the cache,
-    /// `tap_user_update`, the content audit row.
+    /// What follows a committed [`Self::update_password_in`]: the cache, the
+    /// account's sign in locks, `tap_user_update`, the content audit row.
+    ///
+    /// Every way a running site sets a password ends here (the reset link,
+    /// recovery, the account's own page, the admin form), so this is where a
+    /// new password lifts the lock wrong guesses at the old one made.
     pub(crate) async fn password_updated(&self, id: Uuid, acting_user: &UserContext, via: &str) {
         let actor = actor_of(acting_user);
         self.invalidate(id);
+        self.clear_sign_in_lock(id).await;
         self.dispatch_tap("tap_user_update", id, acting_user).await;
         info!(user_id = %id, "user password updated");
         self.inner
@@ -733,6 +753,22 @@ impl UserService {
                 serde_json::json!({ "via": via }),
             )
             .await;
+    }
+
+    /// Clear the account's sign in locks. The password is stored by now, so a
+    /// Redis that cannot be reached is logged: the lock then ends by itself.
+    async fn clear_sign_in_lock(&self, id: Uuid) {
+        let Some(lockout) = self.inner.lockout.get() else {
+            return;
+        };
+        let cleared = match User::find_by_id(&self.inner.pool, id).await {
+            Ok(Some(user)) => lockout.clear_account(&user).await.map(|_| ()),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = cleared {
+            tracing::warn!(error = %e, user_id = %id, "a new password did not clear the sign in lock");
+        }
     }
 
     /// Remove a user's password with `tap_user_update` invocation, as
@@ -831,10 +867,13 @@ impl UserService {
 
     /// What releasing `id`'s content as anonymous would keep and what it would
     /// still delete, for the confirmation screens. Writes nothing.
+    ///
+    /// `None` when there is no account `id` (deleted since the page loaded
+    /// it); an error only when the database fails.
     pub async fn release_preview(
         &self,
         id: Uuid,
-    ) -> Result<super::anonymous_release::ReleaseCounts> {
+    ) -> Result<Option<super::anonymous_release::ReleaseCounts>> {
         let mut conn = self.inner.pool.acquire().await?;
         super::anonymous_release::release(&mut conn, id, &self.inner.release_policies, false).await
     }
@@ -848,6 +887,12 @@ impl UserService {
         release: bool,
     ) -> Result<bool> {
         let mut tx = self.inner.pool.begin().await?;
+        // A site's last owner is refused first: once the plugins have been
+        // told and the sessions ended, a refusal would be too late.
+        super::site_roles::OwnerGuard::begin(&mut tx)
+            .await?
+            .refuse_losing(&mut tx, id, "deleting this account")
+            .await?;
         // A service account (`system`, `deleted user`, the anonymous marker) is
         // refused by what it is, read with the lock, never by its id.
         let found: Option<Option<String>> =
@@ -892,8 +937,10 @@ impl UserService {
             User::reattribute_content(&mut tx, id).await?;
         }
         let released = if release && !reassign {
+            // The row is locked above (`FOR UPDATE`), so the account is there.
             super::anonymous_release::release(&mut tx, id, &self.inner.release_policies, true)
                 .await?
+                .ok_or_else(|| anyhow::anyhow!("account {id} vanished under its row lock"))?
         } else {
             Default::default()
         };

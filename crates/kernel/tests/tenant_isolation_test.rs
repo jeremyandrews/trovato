@@ -7916,7 +7916,8 @@ fn membership_never_reveals_the_networks_accounts() {
             failures.push(format!("a deleted account kept {left} site roles"));
         }
 
-        // The network's account list stays the network's, on A's host,
+        // The network's accounts stay the network's on A's host, whose People
+        // list is of A's accounts only,
         // even when A's owner role is given the permission behind the
         // service's back.
         let owner_role: Uuid = sqlx::query_scalar(
@@ -7938,13 +7939,19 @@ fn membership_never_reveals_the_networks_accounts() {
         let cookies = login_as(app, &host_a, &owner.name).await;
         for path in [
             "/admin/people".to_string(),
-            format!("/admin/people?name={}", stranger.name),
+            format!("/admin/people?q={}", stranger.name),
             format!("/user/{}", stranger.id),
         ] {
             let (status, body) = send(app, &host_a, &cookies, Method::GET, &path, None).await;
-            if status == StatusCode::OK
+            // The owner's own People list is open to them (BG138): it lists
+            // A's accounts, and a search for the stranger finds nobody. It
+            // shows the words searched for in its filter, so the stranger is
+            // looked for by the address.
+            let people = path.starts_with("/admin/people");
+            if (status == StatusCode::OK) != people
                 || body.contains(&stranger.mail)
-                || body.contains(&stranger.name)
+                || body.contains(&stranger.id.to_string())
+                || (!people && body.contains(&stranger.name))
             {
                 failures.push(format!("A's owner read {path}: {status}"));
             }
@@ -11099,6 +11106,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/people/{none}/cancel"),
     ("POST", "/admin/people/{none}/delete"),
     ("POST", "/admin/people/{none}/edit"),
+    ("POST", "/admin/people/{none}/password-reset"),
+    ("POST", "/admin/people/{none}/unlock"),
     ("POST", "/admin/preferences"),
     ("POST", "/admin/recovery"),
     ("POST", "/admin/reports/cron"),
@@ -13751,17 +13760,20 @@ async fn open_link_on(app: &TestApp, host: &str, path: &str) -> (StatusCode, Str
     (status, text_of(response).await)
 }
 
-/// Ask for a password reset for `address` on `host`.
+/// Ask for a password reset for `address` on `host`, as a client of its own.
+/// Each caller asks once for an address of its own, so its count starts at
+/// nothing.
 async fn ask_reset_on(app: &TestApp, host: &str, address: &str) {
-    let ip = common::test_ip_for(address);
+    post_reset_on(app, host, address, &common::test_ip_for(address)).await;
+}
+
+/// Ask for a password reset for `address` on `host` from `ip`, whose own limits
+/// are cleared first, and return the answer.
+async fn post_reset_on(app: &TestApp, host: &str, address: &str, ip: &str) -> String {
     let limiter = app.state.rate_limiter();
-    limiter.reset("recovery", &ip).await.ok();
+    limiter.reset("recovery", ip).await.ok();
     limiter
         .reset("recovery", &format!("password-reset:{ip}"))
-        .await
-        .ok();
-    limiter
-        .reset("reset_mail", &address.to_lowercase())
         .await
         .ok();
     let response = app
@@ -13769,12 +13781,47 @@ async fn ask_reset_on(app: &TestApp, host: &str, address: &str) {
             Request::post("/user/password-reset")
                 .header(header::HOST, host)
                 .header("content-type", "application/json")
-                .header("x-forwarded-for", &ip)
+                .header("x-forwarded-for", ip)
                 .body(Body::from(json!({ "email": address }).to_string()))
                 .unwrap(),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK, "ask a reset on {host}");
+    text_of(response).await
+}
+
+/// Wait until `count` reset mails for `address` are queued on `site`, then
+/// forget their dedupe keys.
+///
+/// One account gets one reset mail per ten minutes whatever the limit says, so
+/// a test of the limit lets every request that passes it queue a mail.
+async fn resets_queued(app: &TestApp, site: Uuid, address: &str, count: i64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while resets_on(app, site, address).await < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reset mail {count} for {address} was not queued"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    sqlx::query("UPDATE mail_outbox SET dedupe_key = NULL WHERE recipient = $1")
+        .bind(address)
+        .execute(&app.db)
+        .await
+        .unwrap();
+}
+
+/// The reset mails queued for `address` on `site`, sent or not.
+async fn resets_on(app: &TestApp, site: Uuid, address: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mail_outbox \
+         WHERE tenant_id = $1 AND recipient = $2 AND category = 'password_reset'",
+    )
+    .bind(site)
+    .bind(address)
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
 }
 
 /// Two blogs, the first one's owner being a network administrator.
@@ -13846,6 +13893,66 @@ fn a_password_reset_asked_on_a_blog_mails_a_link_that_works_there() {
             "the link works on {}: {page}",
             a.host
         );
+    });
+}
+
+/// The three resets an hour an address gets are counted per site: spending them
+/// on one site leaves the other site's alone, and no answer says a limit was
+/// reached or that an account exists.
+#[test]
+fn resets_asked_on_one_site_leave_another_sites_alone() {
+    run_test(async {
+        let f = mail_fixture();
+        let app = &f.app;
+        let (a, b) = two_mail_blogs(f, "bg115rl").await;
+        // The same person, with an account on each site.
+        let (_, _, address) = mail_member(app, &a, "bg115reset").await;
+        let other = common::username("bg115resetb");
+        {
+            let (db, who) = (app.db.clone(), other.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                    .bind(&who)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        app.create_test_user(&other, PASSWORD, &address).await;
+        app.put_account_on_host(&other, &b.host).await;
+        // A client of its own per request, so only the address's count is met.
+        let ip = |n: &str| common::test_ip_for(&format!("{address}-{n}"));
+
+        let first = post_reset_on(app, &a.host, &address, &ip("a1")).await;
+        assert!(
+            first.contains("Only a few resets an hour are sent to one address."),
+            "the answer says there is a limit: {first}"
+        );
+        resets_queued(app, a.tenant, &address, 1).await;
+        for n in 2..=3 {
+            let answer = post_reset_on(app, &a.host, &address, &ip(&format!("a{n}"))).await;
+            assert_eq!(answer, first, "request {n}");
+            resets_queued(app, a.tenant, &address, n).await;
+        }
+
+        let fourth = post_reset_on(app, &a.host, &address, &ip("a4")).await;
+        assert_eq!(fourth, first, "over the limit, the same answer");
+
+        let elsewhere = post_reset_on(app, &b.host, &address, &ip("b1")).await;
+        assert_eq!(elsewhere, first, "the other site, the same answer");
+        resets_queued(app, b.tenant, &address, 1).await;
+
+        // Asked before the other site's, which is queued by now. A mail is
+        // queued after the answer, so give a wrong one time to show.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            resets_on(app, a.tenant, &address).await,
+            3,
+            "the fourth request on one site sends nothing"
+        );
+
+        let nobody = format!("nobody-{address}");
+        let unknown = post_reset_on(app, &a.host, &nobody, &ip("unknown")).await;
+        assert_eq!(unknown, first, "no account, the same answer");
     });
 }
 

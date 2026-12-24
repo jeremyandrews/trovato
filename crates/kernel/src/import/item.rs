@@ -185,6 +185,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         crate::content::item_checks::Titles {
             input: &r.title,
             stored: same_type.map(|s| s.title.as_str()),
+            status: Some(status),
+            stored_status: same_type.map(|s| s.status),
         },
     )
     .await?;
@@ -660,6 +662,10 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) ->
         crate::content::item_checks::Titles {
             input: &r.title,
             stored: None,
+            // A past revision is history, not what the item shows: a rule's
+            // condition on the status does not judge it.
+            status: None,
+            stored_status: None,
         },
     )
     .await?;
