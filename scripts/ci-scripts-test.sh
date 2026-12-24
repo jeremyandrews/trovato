@@ -2518,6 +2518,76 @@ cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^
   "rust-toolchain.toml's channel is \`1.0.0\`"
 expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
 
+# ── rotate-postmark-token.sh and run-drill.sh (BG16e) ────────────────────────
+# Against stand-ins that keep the shared mail secret in a file, and give each
+# site's Secret the stored token once it was told to sync.
+
+mkdir -p "$WORK/pm/bin" "$WORK/pm/sites"/{trovato-rs,network,third}
+cat > "$WORK/pm/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "aws $*" >> "$PM/calls"
+case "$1 $2" in
+  "secretsmanager describe-secret") echo 1 ;;
+  "secretsmanager get-secret-value") cat "$PM/secret" ;;
+  "secretsmanager put-secret-value") all="$*"; f="${all##*file://}"; cat "${f%% *}" > "$PM/secret" ;;
+  *) echo "unexpected aws $*" >&2; exit 1 ;;
+esac
+STUB
+cat > "$WORK/pm/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$PM/calls"
+case "$*" in
+  *"get deployment trovato -o name") [ "$4" != third ] || { echo "Error from server (NotFound): not found" >&2; exit 1; } ;;
+  *"get deployment trovato -o jsonpath"*) printf 'repo/%s@sha256:%064d' "$4" 0 ;;
+  *annotate*) echo "log: sync $4" >> "$PM/log" ;;
+  *"get secret trovato"*) if [ -e "$PM/stale" ]; then printf old; else jq -j .postmark_server_token "$PM/secret"; fi | openssl base64 -A ;;
+  *"apply -f -") cat >> "$PM/applied"; echo "log: mail job" >> "$PM/log" ;;
+  *"get job mail-"*) if [ -e "$PM/job-fails" ]; then printf 'Failed '; else printf 'Complete '; fi ;;
+  *"get jobs -o json") cat "$PM/jobs" ;;
+  *"create job"*) echo '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"FORCE","value":"no"},{"name":"DRILL","value":"all"}]}]}}}}' ;;
+  *"get job "*) printf '%s ' "$(cat "$PM/drill-ends")" ;;
+esac
+STUB
+printf '#!/bin/sh\n' > "$WORK/pm/bin/sleep"
+chmod +x "$WORK/pm/bin"/*
+for site in trovato-rs network; do printf 'image: ${IMAGE}\nname: mail-${RUN}\n' > "$WORK/pm/sites/$site/mail-job.yaml.template"; done
+cp "$WORK/pm/sites/network/mail-job.yaml.template" "$WORK/pm/sites/third/"
+NEW_TOKEN=11111111-2222-3333-4444-555555555555
+pm() { # pm <flag file or -> <script> <args>
+  local flag="$1" script="$2"; shift 2
+  rm -rf "$WORK/pm/state" && mkdir "$WORK/pm/state"
+  export PM="$WORK/pm/state"
+  echo '{"postmark_server_token":"old","smtp_username":"KEPT"}' > "$PM/secret"
+  echo '{"items":[]}' > "$PM/jobs"; echo Complete > "$PM/drill-ends"; : > "$PM/log"; : > "$PM/calls"
+  [ "$flag" = - ] || touch "$PM/$flag"
+  [ "$flag" != busy ] || echo '{"items":[{"metadata":{"name":"all-1"},"status":{"active":1}}]}' > "$PM/jobs"
+  [ "$flag" != fails ] || echo Failed > "$PM/drill-ends"
+  PATH="$WORK/pm/bin:$PATH" TMPDIR="$WORK" SITES_DIR="$WORK/pm/sites" \
+    INSTALL_JSON="$(jq '.sites.third = .sites["trovato-rs"] | .sites.fourth = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/$script" "$@"
+}
+echo "$NEW_TOKEN" > "$WORK/pm/token"
+expect "postmark: a new token goes to every site" 0 pm - rotate-postmark-token.sh --postmark-token-file "$WORK/pm/token"
+expect "postmark: it is stored beside the other mail credentials" 0 \
+  jq -e --arg t "$NEW_TOKEN" '. == {postmark_server_token: $t, smtp_username: "KEPT"}' "$WORK/pm/state/secret"
+expect "postmark: a site takes it before its mail job runs" 0 before "$WORK/pm/state/log" "log: sync network" "log: mail job"
+expect "postmark: with the image the site runs" 0 grep -q "image: repo/trovato-rs@sha256:" "$WORK/pm/state/applied"
+expect "postmark: a site not added yet is skipped" 1 grep -q "sync third" "$WORK/pm/state/log"
+expect "postmark: a site that takes no shared token is skipped" 1 grep -q "sync fourth" "$WORK/pm/state/log"
+expect "postmark: the token is on no command line" 1 grep -q "$NEW_TOKEN" "$WORK/pm/state/calls"
+expect "postmark: a token given as an argument is refused" 1 pm - rotate-postmark-token.sh "$NEW_TOKEN"
+expect "postmark: and nothing is stored" 0 grep -q '"old"' "$WORK/pm/state/secret"
+expect "postmark: a site whose secret never takes the token fails" 1 pm stale rotate-postmark-token.sh --postmark-token-file "$WORK/pm/token"
+expect "postmark: a failed mail job fails" 1 pm job-fails rotate-postmark-token.sh --postmark-token-file "$WORK/pm/token"
+
+expect "run-drill: one part, now" 0 pm - run-drill.sh cache
+expect "run-drill: it is told which, on any day" 0 jq -e '[.spec.template.spec.containers[0].env[].value] == ["yes", "cache"]' "$WORK/pm/state/applied"
+expect "run-drill: a drill that failed fails" 1 pm fails run-drill.sh restore
+expect "run-drill: never beside another" 1 pm busy run-drill.sh pod
+expect "run-drill: and starts nothing" 1 grep -q "create job" "$WORK/pm/state/calls"
+expect "run-drill: an unknown part is refused" 1 pm - run-drill.sh everything
+
 # ── ci-check-site-manifests ──────────────────────────────────────────────────
 # ci.yml skips deploy/aws/sites/ and nothing else but Markdown, and
 # site-manifests.yml covers it, so no change falls between the two. The cases
