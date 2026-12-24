@@ -11,6 +11,15 @@
 # used to stop at the first failure under `set -e`. The shard fails if either
 # part failed, and the report is written only when both passed.
 #
+# THE SPLIT. Shard 1 takes about five minutes more than the others before and
+# after its integration targets: it builds the kernel's library a second time
+# as an instrumented test binary, runs the 4,000 odd library tests, and merges
+# a profile from each of their processes into its report. So it gets fewer
+# integration targets: COVERAGE_OFFSETS=1 has scripts/ci-test-shard.sh start
+# it at the `@coverage_shard1` seconds of .config/ci-test-weights.txt. The unit
+# tests are not split over the shards, as each shard would then build that
+# binary (B219c). Shard 2's binary targets cost it only seconds, no offset.
+#
 # THE INSTRUMENTED BUILD. `cargo llvm-cov show-env` sets the environment
 # under which a plain `cargo test` or `cargo nextest run` builds instrumented
 # binaries and every test process writes its profile where `cargo llvm-cov
@@ -75,7 +84,7 @@ profiles() { find "$CARGO_LLVM_COV_TARGET_DIR" -maxdepth 1 -name '*.profraw' -ty
 integration=0
 echo "ci-coverage-shard: integration targets"
 before=$(profiles)
-CARGO_TEST="cargo test" BUNDLE=1 KEEP_BUNDLE=1 "$RUN_SHARD" || integration=$?
+CARGO_TEST="cargo test" COVERAGE_OFFSETS=1 BUNDLE=1 KEEP_BUNDLE=1 "$RUN_SHARD" || integration=$?
 if [ "$integration" -eq 0 ] && [ "$(profiles)" -le "$before" ]; then
   echo "::error::the integration targets wrote no coverage profile to $CARGO_LLVM_COV_TARGET_DIR (see THE INSTRUMENTED BUILD above)"
   integration=1
