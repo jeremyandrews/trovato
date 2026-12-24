@@ -51,9 +51,10 @@
                         <input type="hidden" form="{{ form_id }}" name="permname_{{ i }}" value="{{ box.name }}">
                         {% endif %}
                         <input type="checkbox"{% if box.locked %} disabled{% if not read_only %} aria-describedby="why-{{ i }}"{% endif %}{% else %} form="{{ form_id }}" name="perm_{{ i }}_{{ role.id }}" value="1"{% endif %}{% if box.held %} checked{% endif %} id="perm-{{ i }}">
+                        <label class="visually-hidden" for="perm-{{ i }}">{{ box.name }}</label>
                     </td>
                     <th scope="row" class="permissions-table__name">
-                        <label for="perm-{{ i }}">{{ box.name }}</label>
+                        {{ box.name }}
                         {% if box.description %}
                         <span class="permissions-table__description">{{ box.description }}</span>
                         {% endif %}

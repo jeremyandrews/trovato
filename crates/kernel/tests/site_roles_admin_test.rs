@@ -431,7 +431,10 @@ fn attribute(tag: &str, attribute: &str) -> Option<String> {
 
 /// The permission the checkbox `tag` is for: the words of its label.
 fn permission_of(html: &str, tag: &str) -> Option<String> {
-    let label = format!("<label for=\"{}\">", attribute(tag, "id")?);
+    let label = format!(
+        "<label class=\"visually-hidden\" for=\"{}\">",
+        attribute(tag, "id")?
+    );
     let at = html.find(&label)? + label.len();
     let end = html[at..].find('<')? + at;
     Some(html[at..end].to_string())
