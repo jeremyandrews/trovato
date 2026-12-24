@@ -225,6 +225,11 @@ mod tests {
             super::should_replace(&response, 3),
             "a refused SELECT on reconnect is kept by the manager"
         );
+        let demoted: RedisError = (ErrorKind::ReadOnly, "READONLY").into();
+        assert!(
+            super::should_replace(&demoted, 0),
+            "after a failover the old primary takes no write"
+        );
         let timed_out: RedisError = std::io::Error::new(std::io::ErrorKind::TimedOut, "t").into();
         assert!(super::should_replace(&timed_out, 0));
     }

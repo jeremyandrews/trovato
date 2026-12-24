@@ -977,7 +977,7 @@ rotate() {
   : > "$WORK/rot/state/log"
   [ -z "${3:-}" ] || touch "$WORK/rot/state/$3"
   PATH="$WORK/rot/bin:$PATH" ROT_STATE="$WORK/rot/state" TMPDIR="$WORK" \
-    INSTALL_JSON="$(jq '.sites.second = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    INSTALL_JSON="$(jq '.smtp_user_name = "trovato-ses-smtp" | .sites.second = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
     "$ROOT/deploy/aws/scripts/rotate-smtp-key.sh"
 }
 rot_state() { # rot_state <name>: keys, the key in the secret, what was deleted
@@ -1064,7 +1064,8 @@ case "$1 $2" in
   "apply -f")
     if [ "$3" = - ]; then
       name=$(sed -nE 's/^  name: //p' | head -n 1)
-      if [ -e "$s/fail" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
+      case "$name" in mail-*) broken="$s/fail-mail" ;; *) broken="$s/fail" ;; esac
+      if [ -e "$broken" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
       log "applied job $name"
     else
       sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
@@ -1198,6 +1199,25 @@ expect "deploy: ends that rollback" 1 test -e "$WORK/dep/state/from"
 expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh site registry.example/trovato:latest
 expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh site registry.example/trovato:latest
 
+# A site on Postmark (BG16e): its first release enables the plugin after the
+# migrations and before any server starts, for a server refuses to start on a
+# mail transport that is not enabled. Later releases do not run the job again.
+printf 'kind: Job\nmetadata:\n  name: mail-${RUN}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/site/mail-job.yaml.template"
+rm -rf "$WORK/dep/state" && mkdir "$WORK/dep/state"
+expect "deploy: the first release of a site on Postmark" 0 dep deploy.sh site "$V1"
+dep_state mail
+sed -E 's/(applied job mail)-[0-9a-z]+$/\1/' "$WORK/dep/mail" > "$WORK/dep/mail-named"
+expect "deploy: the plugin is enabled after the migrations" 0 before "$WORK/dep/mail-named" "log: applied job migrate-111111111111" "log: applied job mail"
+expect "deploy: and before any server starts" 0 before "$WORK/dep/mail-named" "log: applied job mail" "log: applied deployment"
+expect "deploy: a second release of it" 0 dep deploy.sh site "$V2"
+dep_state mail2
+expect "deploy: does not run the mail job again" 1 grep -q "applied job mail" "$WORK/dep/mail2"
+rm -rf "$WORK/dep/state" && mkdir "$WORK/dep/state" && touch "$WORK/dep/state/fail-mail"
+expect "deploy: a site whose mail job fails fails" 1 dep deploy.sh site "$V1"
+dep_state mail3
+expect "deploy: and starts no server" 1 grep -q "applied deployment" "$WORK/dep/mail3"
+rm -f "$WORK/dep/sites/site/mail-job.yaml.template"
+
 # ── deploy/aws/scripts/lib.sh check_site (BG16b) ────────────────────────────
 site_name() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
 scratch_site() { ( export TROVATO_ENV=scratch TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
@@ -1316,18 +1336,20 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$WORK/init/bin/aws"
-# init <auth: none|optional|required> <redis secret JSON or ""> <keys> [mail]:
-# one run from that state; "mail" means the mail secret has a value.
+# init <auth: none|optional|required> <redis secret JSON or ""> <keys> [mail
+# secret JSON]: one run from that state with SES on, given a Postmark token.
+POSTMARK_TOKEN=11111111-2222-3333-4444-555555555555
 init() {
   local st="$WORK/init/state"
   rm -rf "$st" && mkdir "$st" && : > "$st/log"
   echo "$1" > "$st/auth"
   [ -z "$2" ] || printf '%s' "$2" > "$st/secret-trovato_shared_redis"
   printf '%s' "$3" > "$st/keys"
-  [ -z "${4:-}" ] || printf '{"smtp_username":"OLDKEY","smtp_password":"p"}' > "$st/secret-trovato_shared_mail"
+  [ -z "${4:-}" ] || printf '%s' "$4" > "$st/secret-trovato_shared_mail"
+  printf '%s\n' "$POSTMARK_TOKEN" > "$WORK/init/token"
   PATH="$WORK/init/bin:$PATH" INIT_STATE="$st" TMPDIR="$WORK" \
-    INSTALL_JSON="$(cat "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
-    "$ROOT/deploy/aws/scripts/init-secrets.sh"
+    INSTALL_JSON="$(jq "${INIT_JQ:-.smtp_user_name = \"trovato-ses-smtp\"}" "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/init-secrets.sh" ${INIT_ARGS---postmark-token-file "$WORK/init/token"} < /dev/null
 }
 # sent_is_stored <file> <n>: n tokens went to the cluster, each the stored one.
 sent_is_stored() {
@@ -1348,7 +1370,7 @@ expect "init: the token is stored before the cluster is touched" 0 before "$WORK
 has "init: the secret records that the token is required" "$WORK/init/new" "required: true"
 has "init: an SMTP key is made" "$WORK/init/new" "log: create key"
 expect "init: the cluster gets the stored token, at ROTATE and at SET" 0 sent_is_stored "$WORK/init/new" 2
-expect "init: a run again changes nothing" 0 init required "{\"token\":\"T1\",\"required\":true}" "OLDKEY" mail
+expect "init: a run again changes nothing" 0 init required "{\"token\":\"T1\",\"required\":true}" "OLDKEY" '{"smtp_username":"OLDKEY","smtp_password":"p","postmark_server_token":"kept"}'
 init_state again
 expect "init: and sends no SET to a token already required" 1 grep -q modify "$WORK/init/again"
 expect "init: and makes no key" 1 grep -q "create key" "$WORK/init/again"
@@ -1368,6 +1390,30 @@ has "init: and SET too" "$WORK/init/stored" "log: sent SET T1"
 expect "init: a key made by a run that never stored it" 0 init required "{\"token\":\"T1\",\"required\":true}" "STRAYKEY"
 init_state stray
 expect "init: is deleted before the new one is made" 0 before "$WORK/init/stray" "log: deleted STRAYKEY" "log: create key"
+
+# Postmark's server token (BG16e): from a file or a prompt, never an argument.
+mail_field() { jq -r --arg k "$1" '.[$k] // ""' "$WORK/init/state/secret-trovato_shared_mail" > "$WORK/init/field"; }
+SES_OFF='.smtp_user_name = null'
+INIT_JQ="$SES_OFF" expect "init: with SES off" 0 init none "" ""
+init_state noses
+mail_field postmark_server_token
+has "init: the Postmark token is stored" "$WORK/init/field" "$POSTMARK_TOKEN"
+expect "init: and no SMTP key is made" 1 grep -q "create key" "$WORK/init/noses"
+INIT_JQ="$SES_OFF" init none "" "" > "$WORK/init/printed" 2>&1 || true
+expect "init: the token is never printed" 1 grep -q "$POSTMARK_TOKEN" "$WORK/init/printed"
+INIT_JQ="$SES_OFF" expect "init: a token stored already is kept" 0 init required '{"token":"T1","required":true}' "" '{"smtp_username":"U","smtp_password":"P","postmark_server_token":"kept"}'
+mail_field postmark_server_token
+has "init: unchanged" "$WORK/init/field" "kept"
+INIT_JQ="$SES_OFF" expect "init: a mail secret with SES's keys only takes the token" 0 init required '{"token":"T1","required":true}' "" '{"smtp_username":"U","smtp_password":"P"}'
+mail_field smtp_username
+has "init: beside them" "$WORK/init/field" "U"
+mail_field postmark_server_token
+has "init: and has it" "$WORK/init/field" "$POSTMARK_TOKEN"
+INIT_JQ="$SES_OFF" INIT_ARGS="" expect "init: no file and no terminal to ask on fails" 1 init none "" ""
+INIT_JQ="$SES_OFF" INIT_ARGS="$POSTMARK_TOKEN" expect "init: a token as an argument is refused" 1 init none "" ""
+INIT_JQ="$SES_OFF" INIT_ARGS="$POSTMARK_TOKEN" init none "" "" > "$WORK/init/printed" 2>&1 || true
+expect "init: and is not repeated in the error" 1 grep -q "$POSTMARK_TOKEN" "$WORK/init/printed"
+POSTMARK_TOKEN="not a token" INIT_JQ="$SES_OFF" expect "init: a file that holds no token fails" 1 init none "" ""
 
 # ── ci-check-host-ports.sh (B371) ───────────────────────────────────────────
 # A published host port in Linux's ephemeral range can be held by an outgoing

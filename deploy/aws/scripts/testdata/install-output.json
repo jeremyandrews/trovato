@@ -22,7 +22,7 @@
     "mail": "trovato/shared/mail",
     "redis": "trovato/shared/redis"
   },
-  "smtp_user_name": "trovato-ses-smtp",
+  "smtp_user_name": null,
   "sites": {
     "trovato-rs": {
       "hostnames": [

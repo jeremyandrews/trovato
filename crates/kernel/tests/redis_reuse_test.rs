@@ -251,3 +251,98 @@ fn the_connection_is_replaced_after_redis_drops_it() {
         app.state.cache().invalidate(&key).await;
     });
 }
+
+/// The id Redis gave the connection `conn` sends its commands over.
+async fn client_id(conn: &mut impl redis::aio::ConnectionLike) -> i64 {
+    redis::cmd("CLIENT")
+        .arg("ID")
+        .query_async(conn)
+        .await
+        .unwrap()
+}
+
+/// The shared connection is replaced at its maximum lifetime and after the
+/// idle timeout, for a caller that asks for it again and for one that has held
+/// its handle all along (the cache generation watcher does), with no command
+/// lost; a connection in use and young is kept.
+#[test]
+fn an_old_or_idle_shared_connection_is_replaced() {
+    use trovato_kernel::redis_conn::{REDIS_IDLE_TIMEOUT, REDIS_MAX_LIFETIME, test_hooks};
+    run_test(async {
+        TURN.hold().await;
+        // Its own client setting, so its own shared connection: no other test's
+        // request marks it used.
+        let mut info = redis::Client::open(trovato_test_utils::env::redis_url())
+            .unwrap()
+            .get_connection_info()
+            .clone();
+        info.redis.db = 0;
+        info.redis.protocol = redis::ProtocolVersion::RESP3;
+        let client = redis::Client::open(info).unwrap();
+        let minute = std::time::Duration::from_secs(60);
+
+        let mut held = client.bounded_connection().await.unwrap();
+        let first = client_id(&mut held).await;
+        test_hooks::age(&client, REDIS_IDLE_TIMEOUT - minute);
+        assert_eq!(client_id(&mut held).await, first, "still young and in use");
+
+        test_hooks::age(&client, REDIS_IDLE_TIMEOUT + minute);
+        let second = client_id(&mut held).await;
+        assert_ne!(second, first, "an idle connection was used again");
+
+        // In use every few minutes, so never idle, up to its lifetime.
+        let step = REDIS_IDLE_TIMEOUT - minute;
+        let mut lived = std::time::Duration::ZERO;
+        while lived + step < REDIS_MAX_LIFETIME {
+            test_hooks::age(&client, step);
+            lived += step;
+            assert_eq!(client_id(&mut held).await, second, "kept at {lived:?}");
+        }
+        test_hooks::age(&client, step);
+        let third = client_id(&mut held).await;
+        assert_ne!(third, second, "a connection outlived its maximum lifetime");
+        let mut again = client.bounded_connection().await.unwrap();
+        assert_eq!(client_id(&mut again).await, third, "both share the new one");
+    });
+}
+
+/// The session pool's connection is replaced on a schedule too, and commands
+/// sent while it is being replaced are answered.
+#[test]
+fn the_session_connection_is_renewed_without_losing_a_command() {
+    use fred::prelude::*;
+    run_test(async {
+        TURN.hold().await;
+        let pool =
+            trovato_kernel::session::create_session_pool(&trovato_test_utils::env::redis_url())
+                .await
+                .unwrap();
+        let before: i64 = pool.client_id().await.unwrap();
+        let renewing = tokio::spawn(trovato_kernel::session::renew_connections(
+            pool.clone(),
+            std::time::Duration::from_millis(200),
+        ));
+        let key = format!("bg16e:renew:{}", Uuid::new_v4());
+        let mut ids = std::collections::BTreeSet::from([before]);
+        // Until the connection has been replaced twice, up to a bound.
+        for n in 0..2000_i64 {
+            let _: () = pool
+                .set(&key, n, Some(Expiration::EX(60)), None, false)
+                .await
+                .expect("a write failed while the connection was renewed");
+            let got: i64 = pool
+                .get(&key)
+                .await
+                .expect("a read failed while the connection was renewed");
+            assert_eq!(got, n);
+            ids.insert(pool.client_id().await.unwrap());
+            if ids.len() > 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        renewing.abort();
+        let _: i64 = pool.del(&key).await.unwrap();
+        assert!(ids.len() > 2, "the session connection was never replaced");
+    });
+}
