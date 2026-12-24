@@ -437,6 +437,8 @@ fn is_path_word(word: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "_.-/".contains(c))
         && !word.starts_with('-')
         && !word.starts_with('/')
+        // A remote branch (`origin/main`), not a path.
+        && !word.starts_with("origin/")
         && !word.contains("//")
         && word.chars().any(|c| c.is_ascii_alphabetic())
         && !PATH_EXTENSIONS.contains(&word)
@@ -605,6 +607,16 @@ mod tests {
 
     const SKILL: &str = ".agents/skills/writing-trovato-plugins/SKILL.md";
 
+    /// Help printed in colour, as under CI's `CARGO_TERM_COLOR=always`,
+    /// still names its flags.
+    #[test]
+    fn a_coloured_help_text_still_names_its_flags() {
+        let help = "\u{1b}[1m\u{1b}[36m--test\u{1b}[0m <NAME>  Test only the specified test target";
+        let plain = strip_escapes(help);
+        assert_eq!(unknown_flag(&["--test"], &plain), None, "{plain:?}");
+        assert_eq!(unknown_flag(&["--tset"], &plain), Some("--tset"));
+    }
+
     #[test]
     fn a_misspelled_host_function_is_named_with_its_file_and_line() {
         let text =
@@ -690,4 +702,360 @@ mod tests {
             );
         }
     }
+}
+
+/// The heading of the section [`check_merge_section`] reads.
+pub const MERGE_SECTION: &str = "## When you merge `main`";
+
+/// A Cargo package as `cargo metadata` describes it.
+struct Package {
+    /// The directory its `Cargo.toml` is in.
+    dir: PathBuf,
+    /// Its `test` targets: name to source file.
+    tests: BTreeMap<String, PathBuf>,
+}
+
+/// The workspace's packages by name, from `cargo metadata`, read once.
+fn workspace_packages(root: &Path) -> &'static BTreeMap<String, Package> {
+    static PACKAGES: std::sync::OnceLock<BTreeMap<String, Package>> = std::sync::OnceLock::new();
+    PACKAGES.get_or_init(|| {
+        let out = cargo(root)
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .output()
+            .expect("cargo metadata runs");
+        assert!(out.status.success(), "cargo metadata: {out:?}");
+        let meta: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("cargo metadata prints JSON");
+        let path = |v: &serde_json::Value| PathBuf::from(v.as_str().unwrap_or_default());
+        meta["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let manifest = path(&p["manifest_path"]);
+                let tests = p["targets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| {
+                        t["kind"]
+                            .as_array()
+                            .is_some_and(|k| k.iter().any(|k| k == "test"))
+                    })
+                    .map(|t| {
+                        (
+                            t["name"].as_str().unwrap_or_default().to_string(),
+                            path(&t["src_path"]),
+                        )
+                    })
+                    .collect();
+                let dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+                (
+                    p["name"].as_str().unwrap_or_default().to_string(),
+                    Package { dir, tests },
+                )
+            })
+            .collect()
+    })
+}
+
+/// The Cargo this test runs under, in `root`.
+fn cargo(root: &Path) -> std::process::Command {
+    let mut cmd =
+        std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(root);
+    cmd
+}
+
+/// What `program args --help` (or `-h`) prints, stdout and stderr together,
+/// whatever its exit code: git prints its usage and exits 129.
+fn help_text(root: &Path, program: &str, args: &[&str]) -> String {
+    let mut cmd = if program == "cargo" {
+        cargo(root)
+    } else {
+        let mut cmd = std::process::Command::new(program);
+        cmd.current_dir(root);
+        cmd
+    };
+    // Colour off: CI sets `CARGO_TERM_COLOR=always`, which wraps every flag
+    // in escape codes; any that still come through are removed.
+    let out = cmd
+        .args(args)
+        .env("CARGO_TERM_COLOR", "never")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("the help command runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    strip_escapes(&text)
+}
+
+/// `text` without its ANSI escape sequences (`ESC [ ... letter`).
+fn strip_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The `--flag` in `args` that `help` does not name, if one is not. A flag
+/// with a value (`--flag=value`) is looked up by its name; `--` alone is the
+/// separator, not a flag.
+fn unknown_flag<'a>(args: &[&'a str], help: &str) -> Option<&'a str> {
+    args.iter()
+        .copied()
+        .filter(|a| a.starts_with("--") && *a != "--")
+        .find(|a| {
+            let name = a.split('=').next().unwrap_or(a);
+            !help
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .any(|w| w == name)
+        })
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(rust_files(&path));
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Why the command `span` would not do what the guide says, if it would
+/// not: `None` for a span that is not a command, or a command that is whole.
+///
+/// A command is a span whose first word, after any `NAME=value`
+/// assignments, is `cargo`, `git` or a script under `scripts/`:
+///
+/// * `cargo test -p <package> --test <target>`: the package exists, the
+///   target is one of its `test` targets (`cargo metadata`), and each
+///   variable set before it is read, as a string literal, by that target's
+///   file or by the shared fixture (`crates/kernel-test-common/src/`);
+/// * `cargo test -p <package> --lib <filter>`: the package exists and a
+///   source file of it is named for the filter or declares it as a module;
+/// * any other `cargo` command is one of the subcommands Cargo ships, with
+///   `-p` naming a package if given;
+/// * each `--flag` of a `cargo` command is one `cargo <subcommand> --help`
+///   lists, and each after ` -- ` one the test harness's `--help` lists
+///   (this binary's own: every test target here uses the standard harness);
+/// * `git <subcommand>` is one the guide has reason to name, and each
+///   `--flag` is one `git <subcommand> -h` lists;
+/// * a script exists, is executable, and names every `--flag` it is given.
+fn check_command(root: &Path, span: &str) -> Option<String> {
+    let words: Vec<&str> = span.split_whitespace().collect();
+    let mut vars = Vec::new();
+    let mut rest = &words[..];
+    while let Some((first, tail)) = rest.split_first() {
+        match first.split_once('=') {
+            Some((name, _))
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') =>
+            {
+                vars.push(name);
+                rest = tail;
+            }
+            _ => break,
+        }
+    }
+    let (&program, args) = rest.split_first()?;
+    let script = program.trim_start_matches("./");
+    if script.starts_with("scripts/") {
+        let path = root.join(script);
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Some("names a script that does not exist".to_string());
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0);
+            if mode & 0o111 == 0 {
+                return Some("names a script that is not executable".to_string());
+            }
+        }
+        return args
+            .iter()
+            .filter(|a| a.starts_with("--"))
+            .find(|flag| !text.contains(**flag))
+            .map(|flag| format!("passes `{flag}`, which the script does not take"));
+    }
+    match program {
+        "git" => return check_git(root, args),
+        "cargo" => {}
+        _ => return None,
+    }
+    let Some(&sub) = args.first() else {
+        return Some("is `cargo` with no subcommand".to_string());
+    };
+    const CARGO: &[&str] = &["build", "check", "clippy", "fmt", "test", "update"];
+    if !CARGO.contains(&sub) {
+        return Some(format!(
+            "uses `cargo {sub}`, which this check does not know"
+        ));
+    }
+    let (cargo_args, runner_args) = match args.iter().position(|a| *a == "--") {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[][..]),
+    };
+    if let Some(flag) = unknown_flag(cargo_args, &help_text(root, "cargo", &[sub, "--help"])) {
+        return Some(format!(
+            "passes `{flag}`, which `cargo {sub}` does not take"
+        ));
+    }
+    if !runner_args.is_empty() {
+        let exe = std::env::current_exe().expect("a test knows its own binary");
+        let help = help_text(root, &exe.to_string_lossy(), &["--help"]);
+        if let Some(flag) = unknown_flag(runner_args, &help) {
+            return Some(format!(
+                "passes `{flag}` to the test harness, which does not take it"
+            ));
+        }
+    }
+    let after = |flag: &str| {
+        cargo_args
+            .iter()
+            .position(|a| *a == flag)
+            .and_then(|i| cargo_args.get(i + 1))
+            .copied()
+    };
+    let package = match after("-p") {
+        Some(name) => match workspace_packages(root).get(name) {
+            Some(package) => Some(package),
+            None => {
+                return Some(format!("names the package `{name}`, which does not exist"));
+            }
+        },
+        None => None,
+    };
+    if sub != "test" {
+        return (!vars.is_empty()).then(|| "sets a variable no test reads".to_string());
+    }
+    let Some(package) = package else {
+        return Some("is a `cargo test` without `-p <package>`".to_string());
+    };
+    let mut readers = rust_files(&root.join("crates/kernel-test-common/src"));
+    if let Some(target) = after("--test") {
+        let Some(file) = package.tests.get(target) else {
+            return Some(format!(
+                "names the test target `{target}`, which does not exist"
+            ));
+        };
+        readers.push(file.clone());
+    } else if let Some(filter) = after("--lib") {
+        let sources = rust_files(&package.dir.join("src"));
+        let declared = sources.iter().any(|f| {
+            f.file_stem().is_some_and(|s| s == filter)
+                || fs::read_to_string(f).is_ok_and(|t| {
+                    t.lines().any(|l| {
+                        let l = l.trim();
+                        l.starts_with("mod ") && l.contains(&format!("mod {filter};"))
+                    })
+                })
+        });
+        if !declared {
+            return Some(format!(
+                "filters on `{filter}`, which no module of the package is"
+            ));
+        }
+        readers.extend(sources);
+    } else {
+        return Some("is a `cargo test` with neither `--test` nor `--lib`".to_string());
+    }
+    vars.iter()
+        .find(|var| {
+            !readers
+                .iter()
+                .any(|f| fs::read_to_string(f).is_ok_and(|t| t.contains(&format!("\"{var}\""))))
+        })
+        .map(|var| format!("sets `{var}`, which the test does not read"))
+}
+
+/// Why `git args` would not run as written, if it would not.
+fn check_git(root: &Path, args: &[&str]) -> Option<String> {
+    let Some(&sub) = args.first() else {
+        return Some("is `git` with no subcommand".to_string());
+    };
+    const GIT: &[&str] = &["checkout", "fetch", "merge"];
+    if !GIT.contains(&sub) {
+        return Some(format!("uses `git {sub}`, which this check does not know"));
+    }
+    let options = match args.iter().position(|a| *a == "--") {
+        Some(i) => &args[..i],
+        None => args,
+    };
+    unknown_flag(options, &help_text(root, "git", &[sub, "-h"]))
+        .map(|flag| format!("passes `{flag}`, which `git {sub}` does not take"))
+}
+
+/// Checks the section "When you merge `main`" of `AGENTS.md`: it exists,
+/// its table has rows, each `generated` row names a command, every command
+/// it names would run as written ([`check_command`]), and every path it names
+/// exists.
+pub fn check_merge_section(root: &Path, text: &str) -> Vec<String> {
+    let Some(start) = text.find(MERGE_SECTION) else {
+        return vec![format!("AGENTS.md has no `{MERGE_SECTION}` section")];
+    };
+    let body = &text[start + MERGE_SECTION.len()..];
+    let body = &body[..body.find("\n## ").unwrap_or(body.len())];
+    let first_line = text[..start].lines().count() + 1;
+    let mut problems = Vec::new();
+    let mut rows = 0;
+    for (n, line) in body.lines().enumerate() {
+        let at = |token: &str, why: &str| format!("AGENTS.md:{}: `{token}` {why}", first_line + n);
+        let (spans, _) = split_code(line);
+        let is_command = |s: &&String| {
+            let w = s.split_whitespace().find(|w| !w.contains('='));
+            w.is_some_and(|w| w == "cargo" || w.trim_start_matches("./").starts_with("scripts/"))
+        };
+        if line.starts_with("| `") {
+            rows += 1;
+            let kind = line.split('|').nth(2).unwrap_or("").trim();
+            if kind == "generated" && !spans.iter().any(|s| is_command(&s)) {
+                problems.push(at(line, "is a generated row that names no command"));
+            }
+        }
+        for span in &spans {
+            if let Some(why) = check_command(root, span) {
+                problems.push(at(span, &why));
+            }
+            for word in span.split_whitespace() {
+                if is_path_word(word) && !path_exists(&[root], Path::new(""), word) {
+                    problems.push(at(word, "is not a path in the repository"));
+                }
+            }
+        }
+    }
+    if rows < 5 {
+        problems.push(format!(
+            "AGENTS.md's `{MERGE_SECTION}` table has {rows} rows; it lists the shared files"
+        ));
+    }
+    problems
 }

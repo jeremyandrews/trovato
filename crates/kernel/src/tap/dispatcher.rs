@@ -12,6 +12,7 @@ use tracing::{Instrument, debug, error, warn};
 use wasmtime::{Instance, Store, TypedFunc, UpdateDeadline};
 
 use super::{RequestState, TapHandler, TapRegistry};
+use crate::host::guest_range;
 use crate::plugin::{CompiledPlugin, PluginRuntime, PluginState, WasmtimeExt};
 
 /// Background tap names that may make many network or DB calls.
@@ -727,12 +728,9 @@ async fn call_export_function(
     // Write input to memory, into whichever region was reserved for it above.
     {
         let data = memory.data_mut(&mut *store);
-        let start = input_offset as usize;
-        let end = start + input_bytes.len();
-        if end > data.len() {
-            anyhow::bail!("plugin memory too small for input: {end} > {}", data.len());
-        }
-        data[start..end].copy_from_slice(input_bytes);
+        let range = guest_range(input_offset, input_bytes.len() as i32, data.len())
+            .context("plugin memory too small for input")?;
+        data[range].copy_from_slice(input_bytes);
     }
 
     // Call the function
@@ -775,12 +773,8 @@ async fn call_export_function(
     // Read output from memory
     let output = {
         let data = memory.data(&*store);
-        let start = output_ptr as u32 as usize;
-        let end = start.saturating_add(output_len);
-        if end > data.len() {
-            anyhow::bail!("output out of bounds: {start}..{end}");
-        }
-        String::from_utf8(data[start..end].to_vec()).context("invalid UTF-8 in tap output")?
+        let range = guest_range(output_ptr, output_len as i32, data.len()).context("tap output")?;
+        String::from_utf8(data[range].to_vec()).context("invalid UTF-8 in tap output")?
     };
 
     if failed {
@@ -911,6 +905,16 @@ mod tests {
     /// `runtime`, returning the compiled handle. The fixture imports no host
     /// interfaces, so it loads under deny-all (`capabilities: None`).
     fn load_wat_plugin(runtime: &mut PluginRuntime, name: &str, wat: &str) -> Arc<CompiledPlugin> {
+        load_wat_plugin_with(runtime, name, wat, "")
+    }
+
+    /// [`load_wat_plugin`] with `capabilities` appended to the manifest.
+    fn load_wat_plugin_with(
+        runtime: &mut PluginRuntime,
+        name: &str,
+        wat: &str,
+        capabilities: &str,
+    ) -> Arc<CompiledPlugin> {
         let scratch = tempfile::Builder::new()
             .prefix(&format!("trovato_wasm4_{name}_"))
             .tempdir()
@@ -919,7 +923,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(format!("{name}.info.toml")),
-            format!("name = \"{name}\"\ndescription = \"wasm4 fixture\"\nversion = \"1.0.0\"\n"),
+            format!(
+                "name = \"{name}\"\ndescription = \"wasm4 fixture\"\nversion = \"1.0.0\"\n\
+                 {capabilities}"
+            ),
         )
         .unwrap();
         std::fs::write(dir.join(format!("{name}.wasm")), wat).unwrap();
@@ -1338,6 +1345,101 @@ mod tests {
                 );
             }
             other => panic!("expected a clean Failed error, got {other:?}"),
+        }
+    }
+
+    // --- B504: guest pointers outside guest memory ----------------------------
+
+    #[tokio::test]
+    async fn an_allocator_returning_a_bad_pointer_fails_the_call_and_not_the_kernel() {
+        let mut runtime = echo_runtime();
+        let hostile = load_wat_plugin(
+            &mut runtime,
+            "hostile_alloc",
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "__trovato_alloc") (param i32) (result i32) (i32.const -1))
+                 (func (export "run") (param i32 i32) (result i64) (i64.const 0)))"#,
+        );
+        let benign = load_wat_plugin(&mut runtime, "benign_after_alloc", BENIGN_WAT);
+
+        let refused = call_echo(&runtime, &hostile, "{}").await;
+        assert!(
+            matches!(refused, Err(ExportCallError::Failed(_))),
+            "got {refused:?}"
+        );
+        assert_eq!(
+            call_echo(&runtime, &benign, "{}").await.unwrap(),
+            "{\"ok\":true}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_function_refuses_a_pointer_or_length_outside_guest_memory() {
+        let mut runtime = echo_runtime();
+        let benign = load_wat_plugin(&mut runtime, "benign_after_pointers", BENIGN_WAT);
+        for (name, call, answer) in [
+            (
+                "read_pointer",
+                "$sha256 (i32.const -1) (i32.const 8) (i32.const 0) (i32.const 64)",
+                -1,
+            ),
+            (
+                "read_length",
+                "$sha256 (i32.const 8) (i32.const -1) (i32.const 0) (i32.const 64)",
+                -1,
+            ),
+            (
+                "write_pointer",
+                "$sha256 (i32.const 0) (i32.const 8) (i32.const -1) (i32.const 64)",
+                -1,
+            ),
+            (
+                "write_length",
+                "$sha256 (i32.const 0) (i32.const 8) (i32.const 0) (i32.const -1)",
+                -1,
+            ),
+            ("random_get", "$random (i32.const -1) (i32.const 8)", 21),
+            ("environ_count", "$environ (i32.const -1) (i32.const 0)", 21),
+            ("environ_size", "$environ (i32.const 0) (i32.const -1)", 21),
+            (
+                "clock_time_get",
+                "$clock (i32.const 0) (i64.const 0) (i32.const -1)",
+                21,
+            ),
+        ] {
+            // Traps unless the host function answers `answer`.
+            let wat = format!(
+                r#"(module
+                     (import "trovato:kernel/crypto-api" "sha256"
+                       (func $sha256 (param i32 i32 i32 i32) (result i32)))
+                     (import "wasi_snapshot_preview1" "random_get"
+                       (func $random (param i32 i32) (result i32)))
+                     (import "wasi_snapshot_preview1" "environ_sizes_get"
+                       (func $environ (param i32 i32) (result i32)))
+                     (import "wasi_snapshot_preview1" "clock_time_get"
+                       (func $clock (param i32 i64 i32) (result i32)))
+                     (memory (export "memory") 1)
+                     (func (export "run") (param i32 i32) (result i64)
+                       (if (i32.ne (call {call}) (i32.const {answer})) (then unreachable))
+                       (i64.const 0)))"#
+            );
+            let hostile = load_wat_plugin_with(
+                &mut runtime,
+                &format!("hostile_{name}"),
+                &wat,
+                "[capabilities]\nhost_interfaces = [\"crypto-api\"]\n",
+            );
+            let refused = call_echo(&runtime, &hostile, "{}").await;
+            assert!(
+                refused.is_ok(),
+                "{name} did not answer {answer}: {refused:?}"
+            );
+            assert_eq!(
+                call_echo(&runtime, &benign, "{}").await.unwrap(),
+                "{\"ok\":true}",
+                "after {name}"
+            );
         }
     }
 }

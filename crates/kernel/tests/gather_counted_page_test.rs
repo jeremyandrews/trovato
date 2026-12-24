@@ -81,7 +81,11 @@ fn plain_app() -> &'static TestApp {
     app_once(&APP, async {
         let empty = tempfile::tempdir().expect("an empty plugins directory");
         let dir = empty.path().to_path_buf();
-        TestApp::with_config(move |config| config.plugins_dirs = vec![dir]).await
+        TestApp::with_config(move |config| {
+            config.plugins_dirs = vec![dir];
+            common::without_jit(config);
+        })
+        .await
     })
 }
 
