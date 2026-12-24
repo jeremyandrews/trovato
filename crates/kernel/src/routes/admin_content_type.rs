@@ -389,6 +389,27 @@ fn sitemap_field_error(
     })
 }
 
+/// The refusals of the moderation workflow a submission names, one for each of
+/// its problems, when the type is moderated: a workflow that is not valid, or
+/// that the site does not have, moderates nothing.
+async fn workflow_errors(state: &AppState, form: &ContentTypeFormData) -> Vec<ValidationError> {
+    if !form.switch(crate::content::moderation::SETTING) {
+        return Vec::new();
+    }
+    let id = form.moderation_workflow();
+    let problems = match state.items().moderation_workflow_problems(&id).await {
+        Ok(problems) => problems,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the moderation workflows");
+            vec!["The moderation workflows could not be read. Try again.".to_string()]
+        }
+    };
+    problems
+        .into_iter()
+        .map(|problem| ValidationError::field("moderation_workflow", problem))
+        .collect()
+}
+
 /// The content type add and edit form, showing `values`. On the edit form
 /// the machine name is read only. `cancel` is the Cancel link beside the
 /// button.
@@ -779,6 +800,7 @@ async fn add_content_type_submit(
         errors.push(ValidationError::field("label", "Name is required."));
     }
     errors.extend(sitemap_field_error(&state, None, form.exclude_field()));
+    errors.extend(workflow_errors(&state, &form).await);
 
     if form.machine_name.trim().is_empty() {
         errors.push(ValidationError::field(
@@ -988,6 +1010,7 @@ async fn edit_content_type_submit(
         Some(&type_name),
         form.exclude_field(),
     ));
+    errors.extend(workflow_errors(&state, &form).await);
 
     let form_state = match admin_form::check(
         &state,

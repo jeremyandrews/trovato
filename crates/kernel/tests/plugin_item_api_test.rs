@@ -1402,6 +1402,76 @@ async fn a_revert_fires_presave_and_reindexes() {
     );
 }
 
+/// A save decided again because another one landed first asks the presave taps
+/// again only when what they are given has changed: a plugin's presave may pay
+/// for a service.
+#[tokio::test]
+async fn a_save_decided_again_runs_an_unchanged_presave_once() {
+    use trovato_kernel::models::{CreateItem, UpdateItem};
+    let pool = probe_pool().await;
+    let machine = format!(
+        "b403_presave_{}",
+        &Uuid::now_v7().simple().to_string()[20..]
+    );
+    ensure_type(&pool, &machine).await;
+    sqlx::query("UPDATE item_type SET settings = '{\"moderation\": true}' WHERE type = $1")
+        .bind(&machine)
+        .execute(&pool)
+        .await
+        .unwrap();
+    ensure_tiw_log(&pool).await;
+    let w = witnessed(&pool);
+    let [first, other, last] = ["first", "other", "last"].map(|t| unique(&format!("b403 {t}")));
+    let input = CreateItem {
+        item_type: machine.clone(),
+        title: first.clone(),
+        author_id: Uuid::nil(),
+        status: None,
+        promote: None,
+        sticky: None,
+        fields: Some(json!({})),
+        stage_id: None,
+        language: None,
+        log: None,
+    };
+    let item = w.items.create(input, &admin()).await.expect("create");
+    let save = |title: &str| {
+        let input = UpdateItem {
+            author_id: None,
+            created: None,
+            stage_id: None,
+            title: Some(title.to_string()),
+            status: None,
+            promote: None,
+            sticky: None,
+            fields: Some(json!({})),
+            log: None,
+        };
+        let items = Arc::clone(&w.items);
+        async move {
+            let by = admin();
+            items
+                .update_moderated(item.id, input, Some("draft"), &by)
+                .await
+        }
+    };
+    let saved = trovato_kernel::content::item_checks::test_hooks::overtaken(save(&last), async {
+        save(&other).await.expect("the other save");
+    })
+    .await;
+    let taps = taps_titled(&pool, &last).await;
+    for title in [&first, &other, &last] {
+        forget(&pool, item.id, title).await;
+    }
+    sqlx::query("DELETE FROM item_type WHERE type = $1")
+        .bind(&machine)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(saved.expect("saved").expect("the item").title, last);
+    assert_eq!(taps, vec!["presave", "update", "update_index"]);
+}
+
 // =============================================================================
 // Field values (B72)
 // =============================================================================

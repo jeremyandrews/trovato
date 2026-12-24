@@ -161,7 +161,10 @@ const FIND_VISIBLE_SQL: &str = "SELECT * FROM (\
 impl ItemType {
     /// Find a content type by machine name: the request's site's own, else the
     /// network's.
-    pub async fn find_by_type(pool: &PgPool, type_name: &str) -> Result<Option<Self>> {
+    pub async fn find_by_type<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
+        type_name: &str,
+    ) -> Result<Option<Self>> {
         Ok(Self::find_visible(pool, type_name)
             .await?
             .map(|(_owner, row)| row))
@@ -169,8 +172,8 @@ impl ItemType {
 
     /// [`Self::find_by_type`], with the site that owns the type found (`None`
     /// for a network type).
-    pub async fn find_visible(
-        pool: &PgPool,
+    pub async fn find_visible<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
         type_name: &str,
     ) -> Result<Option<(Option<Uuid>, Self)>> {
         let Some(site) = crate::tenant_scope::site_host_tenant() else {
@@ -190,7 +193,10 @@ impl ItemType {
     }
 
     /// The network type with this machine name, whatever the request's site.
-    pub async fn find_network(pool: &PgPool, type_name: &str) -> Result<Option<Self>> {
+    pub async fn find_network<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
+        type_name: &str,
+    ) -> Result<Option<Self>> {
         let sql = format!("SELECT {NETWORK_COLS} FROM item_type WHERE type = $1");
         sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(type_name)

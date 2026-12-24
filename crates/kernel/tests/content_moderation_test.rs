@@ -676,3 +676,180 @@ fn the_moderation_control_list_and_latest_version_pages() {
         assert_eq!(moderation_options(&html), vec!["published"]);
     });
 }
+
+// ---------------------------------------------------------------------------
+// Saves decided before another save lands (B403)
+// ---------------------------------------------------------------------------
+
+/// Save `title` over item `id` as a draft, by `by` and in `stage`, and run
+/// `meanwhile` once that save has read the item and taken its decisions but
+/// not yet written.
+async fn draft_overtaken_by(
+    app: &TestApp,
+    id: Uuid,
+    by: &UserContext,
+    stage: Option<Uuid>,
+    title: &str,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<Option<Item>> {
+    app.state.items().invalidate(id);
+    let save =
+        app.state
+            .items()
+            .update_moderated_in(id, edit(Some(title)), Some("draft"), stage, by);
+    trovato_kernel::content::item_checks::test_hooks::overtaken(save, meanwhile).await
+}
+
+/// A save refused before it is held is answered with its refusal, so none of
+/// the tests here can wait for ever on one that broke earlier.
+#[test]
+fn a_save_refused_early_is_not_waited_for() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_types(app).await;
+        let author = real(app, "b403earlyauthor", AUTHOR).await;
+        let other = real(app, "b403earlyother", AUTHOR).await;
+        let item = create(app, "Early", &author, None).await.unwrap();
+        let error = draft_overtaken_by(app, item.id, &other, None, "Not theirs", async {
+            panic!("the save never got as far as being overtaken");
+        })
+        .await
+        .expect_err("another author's item");
+        assert!(error.to_string().contains("access denied"), "{error}");
+    });
+}
+
+/// An author's draft that was decided while the item was a draft, and lands
+/// after an editor published it, waits beside the published version. It never
+/// takes the page down or replaces it.
+#[test]
+fn a_draft_overtaken_by_a_publish_leaves_the_published_version_live() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_types(app).await;
+        let author = real(app, "b403raceauthor", AUTHOR).await;
+        let editor = real(app, "b403raceeditor", EDITOR).await;
+        let item = create(app, "Race live", &author, None).await.unwrap();
+        draft_overtaken_by(app, item.id, &author, None, "Race draft", async {
+            moderate(app, item.id, &editor, None, Some("published"))
+                .await
+                .expect("the editor publishes");
+        })
+        .await
+        .expect("an author may draft over a published item");
+        assert_eq!(row(app, item.id).await, ("Race live".to_string(), 1));
+        assert!(visible_to_anonymous(app, item.id).await);
+        assert_eq!(
+            latest(app, item.id).await,
+            ("Race draft".to_string(), Some("draft".to_string()))
+        );
+    });
+}
+
+/// The state a save leaves is the one the item is in when the save lands: an
+/// author who may not restore an archived item does not do it by having
+/// started to type before it was archived.
+#[test]
+fn a_draft_overtaken_by_an_archive_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_types(app).await;
+        let author = real(app, "b403archauthor", AUTHOR).await;
+        let editor = real(app, "b403archeditor", EDITOR).await;
+        let item = create(app, "Archive race", &author, None).await.unwrap();
+        let result = draft_overtaken_by(app, item.id, &author, None, "Too late", async {
+            for state in ["published", "archived"] {
+                moderate(app, item.id, &editor, None, Some(state))
+                    .await
+                    .expect("the editor's transition");
+            }
+        })
+        .await;
+        refused(result.map(|i| i.unwrap()), "archived", "draft");
+        assert_eq!(row(app, item.id).await, ("Archive race".to_string(), 0));
+        assert_eq!(latest(app, item.id).await.1.as_deref(), Some("archived"));
+    });
+}
+
+/// The same in a stage, whose pending revision is what its saves continue.
+#[test]
+fn a_draft_in_a_stage_overtaken_by_an_archive_there_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_types(app).await;
+        let stage = common::create_test_stage(app, "b403stagerace").await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM stage_item_revision WHERE stage_id = $1",
+                "DELETE FROM stage_config WHERE tag_id = $1",
+                "DELETE FROM category_tag WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(stage).execute(&pool).await;
+            }
+        });
+        let author = real(app, "b403stageauthor", AUTHOR).await;
+        let editor = real(app, "b403stageeditor", EDITOR).await;
+        let item = create(app, "Stage race", &author, None).await.unwrap();
+        moderate(app, item.id, &editor, None, Some("published"))
+            .await
+            .unwrap();
+        let archive = async {
+            app.state
+                .items()
+                .update_moderated_in(item.id, edit(None), Some("archived"), Some(stage), &editor)
+                .await
+                .expect("the editor archives it in the stage");
+        };
+        let result =
+            draft_overtaken_by(app, item.id, &author, Some(stage), "Too late", archive).await;
+        refused(result.map(|i| i.unwrap()), "archived", "draft");
+        let pending = Item::pending_revision(&app.db, stage, item.id)
+            .await
+            .unwrap()
+            .expect("the stage's revision");
+        assert_eq!(pending.moderation_state.as_deref(), Some("archived"));
+        assert_eq!(row(app, item.id).await, ("Stage race".to_string(), 1));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Import (B403)
+// ---------------------------------------------------------------------------
+
+/// `trovato import` moves a moderated item by the workflow: a new item is
+/// placed in the state its status names, and a record that unpublishes a
+/// published one archives it, each recorded on the revision.
+#[test]
+fn an_import_records_the_state_it_moves_an_item_to() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_types(app).await;
+        let author = real(app, "b403import", AUTHOR).await;
+        let id = Uuid::now_v7();
+        forget(app, id);
+        let record = |title: &str, status: i16, changed: i64| {
+            serde_json::json!({
+                "type": "item", "id": id, "item_type": TYPE, "title": title,
+                "author_id": author.id, "status": status,
+                "created": 1_388_534_400, "changed": changed, "fields": {}
+            })
+            .to_string()
+        };
+        for (title, status, changed, state) in [
+            ("Imported", 1, 1_420_070_400, "published"),
+            ("Imported again", 1, 1_430_000_000, "published"),
+            ("Withdrawn", 0, 1_451_606_400, "archived"),
+        ] {
+            let line = record(title, status, changed);
+            trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+                .await
+                .expect("import");
+            assert_eq!(row(app, id).await, (title.to_string(), status));
+            assert_eq!(
+                latest(app, id).await,
+                (title.to_string(), Some(state.to_string()))
+            );
+        }
+    });
+}

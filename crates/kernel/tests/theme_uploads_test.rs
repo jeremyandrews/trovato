@@ -1941,6 +1941,161 @@ fn an_owner_who_may_not_edit_anothers_image_cannot_describe_it() {
     });
 }
 
+/// The text of a moderated image is described by its workflow's rules, as on
+/// every other write: never past a transition the person lacks, never over a
+/// draft that waits, and the state is recorded.
+#[test]
+fn a_moderated_image_is_described_only_by_a_permitted_transition() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "moderated").await;
+        let kind = format!("zz_b403_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let (db, name) = (app.db.clone(), kind.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("UPDATE item SET current_revision_id = NULL WHERE type = $1")
+                .bind(&name)
+                .execute(&db)
+                .await;
+            for sql in [
+                "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&name).execute(&db).await;
+            }
+            let _ = app.state.content_types().reload_from_db().await;
+        });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, kind, settings) \
+             SELECT $1, 'Moderated image', 'core', kind, settings || '{\"moderation\": true}' \
+             FROM item_type WHERE type = 'image'",
+        )
+        .bind(&kind)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.content_types().reload_from_db().await.unwrap();
+
+        let (file, _) = upload(app, &s, s.owner, "m.png", &png(64, 64)).await;
+        let admin = UserContext::administrator(s.owner, vec!["administer site".to_string()]);
+        let image = scope(
+            at(s.tenant),
+            app.state.items().create(
+                CreateItem {
+                    item_type: kind.clone(),
+                    title: "m.png".to_string(),
+                    author_id: s.owner,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({ "file": file.to_string(), "alt": "Reviewed" })),
+                    stage_id: None,
+                    language: None,
+                    log: None,
+                },
+                &admin,
+            ),
+        )
+        .await
+        .expect("create the published image");
+        choice::write(
+            &app.db,
+            app.state.theme(),
+            s.tenant,
+            Writer::NetworkAdmin,
+            "theme_settings.stock",
+            json!({ "logo": image.id }),
+        )
+        .await
+        .unwrap();
+
+        let describe = async |alt: &str, transitions: &[&str]| {
+            let held = transitions
+                .iter()
+                .map(|t| format!("use editorial transition {t}"))
+                .collect();
+            let user = UserContext::authenticated(s.owner, held);
+            let theme = registry::ThemeInfo::stock();
+            let saving = Saving {
+                tenant: s.tenant,
+                writer: Writer::SiteRole,
+                user: s.owner,
+                theme: &theme,
+                may_edit: &[],
+                person: Some(&user),
+            };
+            let change = Change::Describe {
+                alt: alt.to_string(),
+                decorative: false,
+            };
+            let storage = app.state.files().storage().clone();
+            scope(
+                at(s.tenant),
+                uploads::save(
+                    &app.db,
+                    app.state.theme(),
+                    storage.as_ref(),
+                    saving,
+                    &[(Slot::Logo, change)],
+                ),
+            )
+            .await
+        };
+        // What the item row says, and its newest revision's state.
+        let now = async || -> (String, i16, Option<String>) {
+            sqlx::query_as(
+                "SELECT i.fields->>'alt', i.status, (SELECT r.moderation_state \
+                 FROM item_revision r WHERE r.item_id = i.id \
+                 ORDER BY r.created DESC, r.id DESC LIMIT 1) FROM item i WHERE i.id = $1",
+            )
+            .bind(image.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        let live = |alt: &str| (alt.to_string(), 1, Some("published".to_string()));
+        assert_eq!(now().await, live("Reviewed"));
+
+        // No transition at all, then one that only starts a draft.
+        for held in [&[][..], &["create_new_draft"][..]] {
+            let refused = describe("Unreviewed", held).await.unwrap_err();
+            assert!(refused.to_string().contains("moderated"), "{refused}");
+            assert_eq!(now().await, live("Reviewed"), "with {held:?}");
+        }
+        describe("Published again", &["publish"]).await.unwrap();
+        assert_eq!(now().await, live("Published again"));
+
+        // A draft waits: writing the row would put it behind the new text.
+        scope(
+            at(s.tenant),
+            app.state.items().update_moderated(
+                image.id,
+                UpdateItem {
+                    title: Some("Draft".to_string()),
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    log: None,
+                    stage_id: None,
+                    author_id: None,
+                    created: None,
+                },
+                Some("draft"),
+                &admin,
+            ),
+        )
+        .await
+        .expect("save a draft");
+        let refused = describe("Over the draft", &["publish"]).await.unwrap_err();
+        assert!(refused.to_string().contains("moderated"), "{refused}");
+        let (alt, status, newest) = now().await;
+        assert_eq!((alt.as_str(), status), ("Published again", 1));
+        assert_eq!(newest.as_deref(), Some("draft"), "the draft still waits");
+    });
+}
+
 /// A logo that lost its words is out of the settings with the next save, and
 /// still in the site's media: nobody asked for it to go.
 #[test]
@@ -2088,6 +2243,7 @@ fn a_slow_file_store_does_not_hold_up_another_sites_theme() {
                 user,
                 theme: &theme,
                 may_edit: &[],
+                person: None,
             };
             let change = Change::Upload {
                 file: upload,
