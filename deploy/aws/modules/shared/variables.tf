@@ -59,3 +59,8 @@ variable "scratch" {
   type        = bool
   default     = false
 }
+
+variable "nat_public_ip" {
+  description = "The cluster's own outbound address: the failover drill's load reaches the load balancer from it (decision 20)."
+  type        = string
+}

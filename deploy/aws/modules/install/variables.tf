@@ -50,6 +50,12 @@ variable "sites" {
   }
 }
 
+variable "ses_enabled" {
+  description = "Also set up mail over SES: its identities, its SMTP user and the page on that user's key. Off: sites mail through Postmark (README, Mail)."
+  type        = bool
+  default     = false
+}
+
 variable "admin_permission_set" {
   description = "The Identity Center permission set the admins use here (envs/management)."
   type        = string

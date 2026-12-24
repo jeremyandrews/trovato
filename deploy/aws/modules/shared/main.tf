@@ -120,7 +120,7 @@ resource "aws_efs_mount_target" "pagefind" {
   security_groups = [aws_security_group.efs.id]
 }
 
-# ---- The load balancer accepts Cloudflare and the external checker only ----
+# ---- The load balancer accepts Cloudflare, the external checker and the drills ----
 # The Ingress names this group (alb.ingress.kubernetes.io/security-groups),
 # and the controller adds the rule from it to the nodes. Cloudflare's ranges
 # are https://www.cloudflare.com/ips/ ; README, Updating Cloudflare's ranges.
@@ -146,6 +146,17 @@ resource "aws_vpc_security_group_ingress_rule" "alb_v6" {
   security_group_id = aws_security_group.alb.id
   description       = "HTTPS from Cloudflare"
   cidr_ipv6         = each.value
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+}
+
+# The failover drill loads the site at the load balancer, past Cloudflare's
+# cache, from a pod: it arrives from the NAT gateway.
+resource "aws_vpc_security_group_ingress_rule" "alb_drill" {
+  security_group_id = aws_security_group.alb.id
+  description       = "HTTPS from the cluster's own drills"
+  cidr_ipv4         = "${var.nat_public_ip}/32"
   ip_protocol       = "tcp"
   from_port         = 443
   to_port           = 443

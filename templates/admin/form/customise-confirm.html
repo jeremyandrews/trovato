@@ -1,7 +1,7 @@
 <section class="admin-card customise-confirm" aria-labelledby="reset-heading">
     <input type="hidden" name="theme" value="{{ theme.machine_name }}">
     <h3 id="reset-heading">{{ t(s="Reset to theme defaults?") }}</h3>
-    <p>{{ t(s="This puts every colour and setting of {name} back to how the theme ships.", name=theme.name) }}</p>
+    <p>{{ t(s="This puts every colour and setting of {name} back to how the theme ships. Your logo and other images stay.", name=theme.name) }}</p>
     <button class="button button--danger" type="submit" name="op" value="reset">{{ t(s="Yes, reset") }}</button>
     <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}">{{ t(s="Cancel") }}</a>
 </section>

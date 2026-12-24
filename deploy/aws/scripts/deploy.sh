@@ -9,7 +9,7 @@
 # break-glass one (part 3) does not.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
-need kubectl awk
+need kubectl awk jq
 
 site="${1:-}"
 image="${2:-}"
@@ -51,11 +51,15 @@ if site_has "$site" deployment; then
     previous="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
     if [[ "$previous" != "$image" ]]; then
         kubectl -n "$site" annotate deployment/trovato "trovato.io/previous-image=$previous" --overwrite >/dev/null
+        zone_by_zone "$site"
     fi
     kubectl -n "$site" set image deployment/trovato "trovato=$image"
 else
     # The first release of a site (add-site.sh): the servers start only now,
-    # on a migrated schema.
+    # on a migrated schema, and with the mail plugin their settings name.
+    if [[ -f "$dir/mail-job.yaml.template" ]]; then
+        "$AWS_DIR/scripts/mail-setup.sh" "$site" "$image"
+    fi
     kubectl apply -f "$dir/50-deployment.yaml"
 fi
 # A new release ends any rollback that stopped half way (rollback.sh).
@@ -64,4 +68,5 @@ kubectl -n "$site" rollout status deployment/trovato --timeout=15m
 if [[ -f "$dir/85-cron.yaml" ]]; then
     kubectl apply -f "$dir/85-cron.yaml"
 fi
+drill_follows "$site" "$image"
 echo "deployed $image to $site; commit $dir/50-deployment.yaml$([[ -f "$dir/85-cron.yaml" ]] && echo " and $dir/85-cron.yaml")"

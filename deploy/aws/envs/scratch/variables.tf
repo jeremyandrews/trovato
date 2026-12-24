@@ -38,6 +38,12 @@ variable "sites" {
   }))
 }
 
+variable "ses_enabled" {
+  description = "Also set up mail over SES (README, Mail over SES). Off: sites mail through Postmark."
+  type        = bool
+  default     = false
+}
+
 variable "admin_cidrs" {
   type = list(string)
 }

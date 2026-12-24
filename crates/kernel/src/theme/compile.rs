@@ -28,8 +28,8 @@ use super::colour::{Oklch, contrast};
 use super::derive::derive;
 use super::palette::{Mode, Palette, Tokens};
 use super::settings::{
-    Density, FontId, LineLength, MAX_WEB_FAMILIES, Scheme, TextSize, ThemeSchema, ThemeSettings,
-    first_time, web_families,
+    Density, FontId, LineLength, Scheme, TextSize, ThemeSchema, ThemeSettings, first_time,
+    over_web_families,
 };
 use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 
@@ -576,10 +576,11 @@ pub fn compile(
     code: Option<FontId>,
 ) -> String {
     let colours = palette.map(|palette| Colours::new(settings, palette));
-    // The theme's web monospace loads only where the page then loads at
-    // most two web families.
+    // The theme's web monospace loads only where the owner's fonts leave
+    // it, and the page then loads at most two web families.
     let code = code.filter(|code| {
-        web_families(&[settings.font_heading, settings.font_body, *code]) <= MAX_WEB_FAMILIES
+        !settings.system_code_font
+            && !over_web_families(settings.font_heading, settings.font_body, *code)
     });
     let mut css = String::with_capacity(if colours.is_some() { 6144 } else { 512 });
     for rule in webfont::rules(settings.font_heading, settings.font_body, code) {

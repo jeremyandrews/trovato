@@ -18,11 +18,11 @@ spec:
         - port: 3000
 ---
 # Out of the site's pods, only what Trovato uses: DNS, Postgres, Valkey,
-# HTTPS (S3, Secrets Manager's API, Stripe, Cloudflare), SES SMTP, and the
-# node's Pod Identity agent. Not NFS: the Pagefind volume is mounted by the
-# node, so a pod never needs the EFS file system's port, and a compromised
-# one cannot speak NFS to it past its access point into another site's
-# directory.
+# HTTPS (S3, Secrets Manager's API, Postmark, Stripe, Cloudflare), and the
+# node's Pod Identity agent. SMTP only for a site that mails over SES. Not
+# NFS: the Pagefind volume is mounted by the node, so a pod never needs the
+# EFS file system's port, and a compromised one cannot speak NFS to it past
+# its access point into another site's directory.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -40,7 +40,9 @@ spec:
         - port: 5432
         - port: 6379
         - port: 443
+        # @if ses
         - port: 587
+        # @end
     - to:
         - ipBlock:
             cidr: 169.254.170.23/32

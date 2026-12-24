@@ -1681,3 +1681,328 @@ async fn emergency_ai_off_reaches_the_other_node() {
     );
     println!("node B refused after {elapsed:?}");
 }
+
+/// 14. Everything else an administrator changes on A is in use on B: a new
+/// content type (its form, an item of it), a permission granted to a role and
+/// then taken away, and a new account signing in. Scenarios 1, 2 and 4 cover a
+/// role taken away, a blocked account, and items, fields and terms edited.
+///
+/// Each change asks B first, so B holds the old answer in memory.
+#[tokio::test]
+async fn s14_type_permission_and_account_made_on_a_work_on_b() {
+    let _serial = SERIAL.lock().await;
+    let Some(c) = cluster().await else { return };
+    let tag = unique();
+
+    // Content type.
+    let machine = format!("ct_{tag}");
+    let add_form = format!("/item/add/{machine}");
+    assert_ne!(
+        c.admin.get(On::B, &add_form).await.status,
+        StatusCode::OK,
+        "the type does not exist yet"
+    );
+    let made = c
+        .admin
+        .submit_form(
+            On::A,
+            "/admin/structure/types/add",
+            "content_type_form",
+            &[
+                ("label", format!("Cluster type {tag}")),
+                ("machine_name", machine.clone()),
+            ],
+        )
+        .await;
+    assert!(made.status.is_redirection(), "add type: {}", made.body);
+    let current = eventually(CURRENT_WITHIN, || async {
+        c.admin.get(On::B, &add_form).await.status == StatusCode::OK
+    })
+    .await;
+    assert!(current, "a type made on A had no form on B within 1 s");
+    let csrf = c.admin.csrf(On::B).await;
+    let item = c
+        .admin
+        .send_json(
+            On::B,
+            Method::POST,
+            &add_form,
+            &json!({"title": format!("Made on B {tag}"), "status": 1, "fields": {}}),
+            &csrf,
+        )
+        .await;
+    assert_eq!(item.status, StatusCode::OK, "item on B: {}", item.body);
+    let id = item.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        c.admin.get(On::A, &format!("/item/{id}")).await.status,
+        StatusCode::OK,
+        "an item made on B was not served by A at once"
+    );
+
+    // Account: made on A, signs in on B at once. Its role grants nothing yet.
+    let role = create_role_with(&c, &format!("cluster reader {tag}"), "access content").await;
+    let name = format!("reader_{tag}");
+    let password = "cluster-user-password";
+    create_user(
+        &c,
+        &name,
+        password,
+        &[(&format!("role_{role}"), "1".to_string())],
+    )
+    .await;
+    let user = Client::new(&c.url);
+    assert_eq!(
+        user.login(On::B, &name, password).await.status,
+        StatusCode::OK,
+        "an account made on A could not sign in on B"
+    );
+
+    // Permission: granted to the role on A, then taken away on A.
+    let permission = "access administration pages";
+    assert_eq!(
+        user.get(On::B, "/admin").await.status,
+        StatusCode::FORBIDDEN,
+        "not granted yet"
+    );
+    for (granted, expected) in [(true, StatusCode::OK), (false, StatusCode::FORBIDDEN)] {
+        set_permission(&c, On::A, role, permission, granted).await;
+        let current = eventually(CURRENT_WITHIN, || async {
+            user.get(On::B, "/admin").await.status == expected
+        })
+        .await;
+        assert!(
+            current,
+            "granted = {granted} set on A was not in force on B within 1 s"
+        );
+    }
+}
+
+/// Post the permissions page on `on` with `permission` granted to `role`, or
+/// not, and every other role's grant of it as it was.
+async fn set_permission(c: &Cluster, on: On, role: uuid::Uuid, permission: &str, granted: bool) {
+    let page = "/admin/people/permissions";
+    let grid = c.admin.get(on, page).await;
+    let index = Regex::new(&format!(
+        r#"name="permname_(\d+)" value="{}""#,
+        regex::escape(permission)
+    ))
+    .unwrap()
+    .captures(&grid.body)
+    .expect("permission row")[1]
+        .to_string();
+    let mut holders: BTreeSet<String> = Regex::new(&format!(
+        r#"name="perm_{index}_([0-9a-f-]{{36}})"\s*value="1"\s*checked"#
+    ))
+    .unwrap()
+    .captures_iter(&grid.body)
+    .map(|c| c[1].to_string())
+    .collect();
+    if granted {
+        holders.insert(role.to_string());
+    } else {
+        holders.remove(&role.to_string());
+    }
+    let keys: Vec<String> = holders.iter().map(|id| format!("perm_0_{id}")).collect();
+    let mut fields = vec![("permname_0", permission.to_string())];
+    fields.extend(keys.iter().map(|k| (k.as_str(), "1".to_string())));
+    let saved = c
+        .admin
+        .submit_form(on, page, "permissions_form", &fields)
+        .await;
+    assert!(saved.status.is_redirection(), "permission: {}", saved.body);
+}
+
+/// How long after a dependency answers again every kind of request must be
+/// served on both nodes (docs/design/production-hosting.md, decision 20).
+const RECOVERED_WITHIN: Duration = Duration::from_secs(15);
+
+/// Requests of one kind made while a dependency was killed and restarted.
+#[derive(Default)]
+struct Tally {
+    sent: u32,
+    failed: u32,
+}
+
+/// The kernels' process starts, as Docker records them.
+fn node_starts() -> String {
+    let ids = compose(&["ps", "-q", "node-a", "node-b"]);
+    let mut command = Command::new("docker");
+    command.args(["inspect", "-f", "{{.State.StartedAt}} {{.RestartCount}}"]);
+    command.args(ids.split_whitespace());
+    let out = command.output().expect("docker inspect");
+    assert!(out.status.success(), "docker inspect: {out:?}");
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// A personal token of the administrator's: the rows are in Postgres, so it
+/// outlives Redis, as a browser's session does not.
+async fn admin_token(c: &Cluster) -> String {
+    let csrf = c.admin.csrf(On::A).await;
+    let made = c
+        .admin
+        .send_json(
+            On::A,
+            Method::POST,
+            "/api/v1/tokens",
+            &json!({"name": format!("load {}", unique()), "scopes": ["full"], "expires_in_days": 1}),
+            &csrf,
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "token: {}", made.body);
+    made.json()["token"].as_str().unwrap().to_string()
+}
+
+/// One request of `kind` on `on`: whether it was served.
+async fn load_request(http: &reqwest::Client, url: &str, token: &str, kind: &str, on: On) -> bool {
+    let pinned = |request: reqwest::RequestBuilder| {
+        request.header("x-trovato-node", on.header().unwrap_or("a"))
+    };
+    let ok = |sent: Result<reqwest::Response, reqwest::Error>, want: StatusCode| {
+        sent.ok().filter(|r| r.status() == want)
+    };
+    match kind {
+        "read" => {
+            let sent = pinned(http.get(format!("{url}/"))).send().await;
+            ok(sent, StatusCode::OK).is_some()
+        }
+        "admin" => {
+            let page = http.get(format!("{url}/admin/people")).bearer_auth(token);
+            ok(pinned(page).send().await, StatusCode::OK).is_some()
+        }
+        _ => {
+            // A write that leaves nothing behind: make a token, revoke it.
+            let body =
+                json!({"name": "load write", "scopes": ["content:read"], "expires_in_days": 1});
+            let make = http
+                .post(format!("{url}/api/v1/tokens"))
+                .bearer_auth(token)
+                .json(&body);
+            let Some(made) = ok(pinned(make).send().await, StatusCode::CREATED) else {
+                return false;
+            };
+            let Ok(made) = made.json::<Value>().await else {
+                return false;
+            };
+            let id = made["id"].as_str().unwrap_or_default().to_string();
+            let revoke = http
+                .delete(format!("{url}/api/v1/tokens/{id}"))
+                .bearer_auth(token);
+            pinned(revoke)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        }
+    }
+}
+
+/// 15. Postgres, then Redis, is killed and started again under a steady load
+/// of reads, admin pages and writes on both nodes: every kind is served again
+/// within [`RECOVERED_WITHIN`] of the dependency answering, by the same
+/// processes, and the failed requests are counted.
+#[tokio::test]
+async fn s15_connections_survive_postgres_and_redis_restarting() {
+    let _serial = SERIAL.lock().await;
+    let Some(c) = cluster().await else { return };
+    let token = admin_token(&c).await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for kind in ["read", "admin", "write"] {
+        for on in [On::A, On::B] {
+            assert!(
+                load_request(&http, &c.url, &token, kind, on).await,
+                "the {kind} load is not served by {on:?} before anything is killed"
+            );
+        }
+    }
+    let starts = node_starts();
+
+    for (service, ready) in [
+        (
+            "postgres",
+            vec!["pg_isready", "-U", "trovato", "-h", "127.0.0.1"],
+        ),
+        ("redis", vec!["redis-cli", "ping"]),
+    ] {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut load = tokio::task::JoinSet::new();
+        for kind in ["read", "admin", "write"] {
+            for on in [On::A, On::B] {
+                let (http, url, token) = (http.clone(), c.url.clone(), token.clone());
+                let stop = stop.clone();
+                load.spawn(async move {
+                    let mut tally = Tally::default();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        tally.sent += 1;
+                        if !load_request(&http, &url, &token, kind, on).await {
+                            tally.failed += 1;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    (kind, tally)
+                });
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        compose(&["kill", service]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        compose(&["start", service]);
+        let answering = eventually(Duration::from_secs(60), || async {
+            Command::new("docker")
+                .args(["compose", "-f", &compose_file(), "exec", "-T", service])
+                .args(&ready)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .await;
+        assert!(answering, "{service} did not start again");
+
+        let back = Instant::now();
+        for kind in ["read", "admin", "write"] {
+            for on in [On::A, On::B] {
+                let served = eventually(RECOVERED_WITHIN, || {
+                    load_request(&http, &c.url, &token, kind, on)
+                })
+                .await;
+                assert!(
+                    served,
+                    "{on:?} did not serve a {kind} within {RECOVERED_WITHIN:?} of {service} answering"
+                );
+            }
+        }
+        let recovered = back.elapsed();
+        // The load goes on after recovery: nothing may fail from here on.
+        assert!(
+            recovered <= RECOVERED_WITHIN,
+            "{service}: every kind served again only after {recovered:?}"
+        );
+        for kind in ["read", "admin", "write"] {
+            for on in [On::A, On::B] {
+                for _ in 0..10 {
+                    assert!(
+                        load_request(&http, &c.url, &token, kind, on).await,
+                        "a {kind} on {on:?} failed after {service} had recovered"
+                    );
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut totals: BTreeMap<&str, Tally> = BTreeMap::new();
+        while let Some(done) = load.join_next().await {
+            let (kind, tally) = done.unwrap();
+            let total = totals.entry(kind).or_default();
+            total.sent += tally.sent;
+            total.failed += tally.failed;
+        }
+        for (kind, t) in &totals {
+            println!(
+                "{service} killed 5 s: {kind}: {} of {} requests failed",
+                t.failed, t.sent
+            );
+        }
+        println!("{service} killed 5 s: served again {recovered:?} after it answered");
+    }
+    assert_eq!(starts, node_starts(), "a kernel process was restarted");
+}

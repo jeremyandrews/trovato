@@ -437,30 +437,31 @@ img {
     display: none;
 }
 
-/* ═══ Page layout: the main column, and the sidebars after it. The second
-   sidebar stacks under the first on a wide screen; on a phone both follow
-   the content. With neither, the main column fills the width. ═══ */
+/* ═══ Page layout: the main column, and the sidebars after it at its full
+   width. With `right`, from 48rem, they stand beside it, the second under
+   the first. With neither, the main column fills the width. ═══ */
+.page-layout__sidebar {
+    inline-size: 100%;
+}
+
 @media (min-width: 48rem) {
-    .page-layout:has(> .page-layout__sidebar) {
+    .theme-sidebar--right .page-layout:has(> .page-layout__sidebar) {
         display: grid;
         grid-template-columns: minmax(0, 1fr) 17rem;
         grid-template-rows: min-content 1fr;
         column-gap: calc(2 * var(--rv-gap));
     }
 
-    .page-layout:has(> .page-layout__sidebar) > .page-layout__main {
+    .theme-sidebar--right .page-layout > .page-layout__main {
         grid-row: 1 / span 2;
     }
 
-    .page-layout > .page-layout__sidebar {
+    .theme-sidebar--right .page-layout > .page-layout__sidebar {
         grid-column: 2;
         inline-size: auto;
+        padding-inline-start: var(--rv-gap);
+        border-inline-start: var(--rv-rule);
     }
-}
-
-.page-layout__sidebar {
-    padding-inline-start: var(--rv-gap);
-    border-inline-start: var(--rv-rule);
 }
 
 .region--sidebar_second {

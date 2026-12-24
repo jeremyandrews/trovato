@@ -26,8 +26,8 @@
 # a console session (root has no access keys, so that is a stranger); a
 # read-only call from a console session pages nothing, the sign-in having
 # announced the session, and the trail keeps every call; any use at all of the
-# SES SMTP user's key against an AWS API (it is for SMTP only), read-only calls
-# included; any change by
+# SES SMTP user's key against an AWS API (it is for SMTP only, and there is one
+# only with ses_enabled), read-only calls included; any change by
 # anyone but an operator (the admins' Identity Center role, the bootstrap
 # role, Identity Center's own provisioning) or a service linked role, to IAM, cluster access, Identity
 # Center, the organization's policies, CloudTrail, a backup vault, a KMS key
@@ -50,9 +50,15 @@ locals {
   scopes                = concat(["any"], var.global ? ["global"] : ["regional"], var.guardduty ? ["guardduty"] : [])
   service_role_patterns = coalesce(var.aws_service_role_patterns, ["arn:${local.partition}:sts::${var.account_id}:assumed-role/AWSServiceRoleFor*/*"])
   # A page rule for a change is for anyone who is neither an operator nor an
-  # AWS service linked role.
-  paged_principals = [{ "anything-but" = { wildcard = concat(var.operator_role_patterns, local.service_role_patterns) } }]
-  an_operator      = [for p in var.operator_role_patterns : { wildcard = p }]
+  # AWS service linked role. The restore drill's one expected change, deleting
+  # its own copy of the database, has a rule of its own that lets it by
+  # (restore-drill-*, below); whatever else that role tries pages.
+  expected = concat(var.operator_role_patterns, local.service_role_patterns)
+  paged_principals = {
+    for k, w in local.watched : k => [{ "anything-but" = { wildcard = concat(local.expected, k == "audit-or-backup" ? var.drill_role_patterns : []) } }]
+  }
+  an_operator       = [for p in var.operator_role_patterns : { wildcard = p }]
+  the_restore_drill = [for p in var.drill_role_patterns : { wildcard = p }]
 
   # Changes watched by service, each paged when made by anyone but an
   # operator and a morning item when an operator makes it. scope: global
@@ -160,16 +166,6 @@ locals {
           }
         })
       }
-      smtp-key-used-on-an-api = {
-        scope       = "any"
-        all_events  = true
-        kind        = "smtp"
-        description = "The SES SMTP user's key was used against an AWS API"
-        pattern = jsonencode({
-          detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
-          detail      = { userIdentity = { userName = [var.smtp_user_name] } }
-        })
-      }
       access-role-changed = {
         scope       = "global"
         all_events  = false
@@ -207,6 +203,19 @@ locals {
         })
       }
     },
+    # Only where SES is on (ses_enabled): nothing else has such a user.
+    { for k, r in {
+      smtp-key-used-on-an-api = {
+        scope       = "any"
+        all_events  = true
+        kind        = "smtp"
+        description = "The SES SMTP user's key was used against an AWS API"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
+          detail      = { userIdentity = { userName = [var.smtp_user_name] } }
+        })
+      }
+    } : k => r if var.smtp_user_name != null },
     {
       for k, w in local.watched : "${k}-by-other" => {
         scope       = w.scope
@@ -215,7 +224,39 @@ locals {
         description = "${w.description} by a principal that is neither an operator nor an AWS service linked role"
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail"]
-          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.paged_principals } }
+          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.paged_principals[k] } }
+        })
+      }
+    },
+    # Only where the drills are (modules/install).
+    length(var.drill_role_patterns) == 0 ? {} : {
+      restore-drill-changed-more = {
+        scope       = "regional"
+        all_events  = false
+        kind        = "api"
+        description = "The restore drill's role changed what it never should"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventSource  = local.watched.audit-or-backup.sources
+            eventName    = [for e in local.watched.audit-or-backup.events : e if e != "DeleteDBInstance"]
+            userIdentity = { arn = local.the_restore_drill }
+          }
+        })
+      }
+      restore-drill-deleted-other = {
+        scope       = "regional"
+        all_events  = false
+        kind        = "api"
+        description = "The restore drill's role asked to delete a database that is not its copy"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventSource       = ["rds.amazonaws.com"]
+            eventName         = ["DeleteDBInstance"]
+            userIdentity      = { arn = local.the_restore_drill }
+            requestParameters = { dBInstanceIdentifier = [{ exists = false }, { "anything-but" = { prefix = "drill-" } }] }
+          }
         })
       }
     },
