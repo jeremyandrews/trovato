@@ -4,7 +4,7 @@
 //! A scratch database is migrated to the release before it and filled with
 //! roles whose labels collide once slugged, a role named like a built in one,
 //! a site with its own roles, and every stored reference to a role by its
-//! label. After the migration each role has a machine name, the duplicate
+//! label. After the migrations up to the files move each role has a machine name, the duplicate
 //! built in role is merged, each reference names a machine name, and no
 //! account holds a permission it did not hold before.
 //!
@@ -22,6 +22,10 @@ use uuid::Uuid;
 
 /// The version of the migration under test.
 const MINE: i64 = 20261231003401;
+/// The files move (BG15f), which grants media permissions to the roles that
+/// write content. The comparison stops before it: those grants are its own
+/// test's (`media_move_test`).
+const FILES_MOVE: i64 = 20261231032146;
 const SITE: &str = "11111111-0000-7000-8000-0000000000b1";
 const ACCOUNT: &str = "0193a5a0-0001-7000-8000-000000000001";
 
@@ -29,18 +33,16 @@ fn migrations_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")
 }
 
-async fn migrator(limit: Option<i64>) -> Migrator {
+async fn migrator(limit: i64) -> Migrator {
     let mut migrator = Migrator::new(migrations_dir().as_path()).await.unwrap();
-    if let Some(limit) = limit {
-        migrator.migrations = Cow::Owned(
-            migrator
-                .migrations
-                .iter()
-                .filter(|m| m.version < limit)
-                .cloned()
-                .collect(),
-        );
-    }
+    migrator.migrations = Cow::Owned(
+        migrator
+            .migrations
+            .iter()
+            .filter(|m| m.version < limit)
+            .cloned()
+            .collect(),
+    );
     migrator
 }
 
@@ -107,7 +109,7 @@ async fn run(database: &str) {
         .connect(&url_for(database))
         .await
         .expect("connect to the scratch database");
-    migrator(Some(MINE))
+    migrator(MINE)
         .await
         .run(&pool)
         .await
@@ -175,7 +177,7 @@ async fn run(database: &str) {
     }
     let before = permissions(&pool).await;
 
-    migrator(None)
+    migrator(FILES_MOVE)
         .await
         .run(&pool)
         .await
