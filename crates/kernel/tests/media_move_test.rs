@@ -341,6 +341,7 @@ async fn references(pool: &PgPool) -> BTreeSet<ReferenceRow> {
 
 /// The server's state on `db`, with no plugins loaded.
 async fn state_on(db: &ScratchDb, plugins: &tempfile::TempDir) -> AppState {
+    trovato_kernel::tls::install_crypto_provider();
     let mut config = Config::from_env().expect("load the config");
     config.database_url = db.url();
     config.plugins_dirs = vec![plugins.path().to_path_buf()];
@@ -390,6 +391,7 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
     let staged = file(pool, seed("staged.pdf", "application/pdf", None)).await;
     let first_cut = file(pool, seed("first-cut.jpg", "image/jpeg", None)).await;
     let final_cut = file(pool, seed("final-cut.jpg", "image/jpeg", None)).await;
+    let hidden_cut = file(pool, seed("hidden-cut.jpg", "image/jpeg", None)).await;
     let temporary = file(
         pool,
         Seed {
@@ -460,6 +462,28 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
         1,
         std::slice::from_ref(&page_fields),
         &[described, document, embedded, video],
+    )
+    .await;
+    // A published page shows a media item that is still a draft: its file was
+    // not the visitor's to read, and must not become so.
+    let hidden = item(
+        pool,
+        "media",
+        ann,
+        NETWORK,
+        0,
+        &[json!({ "field_file": hidden_cut.to_string() })],
+        &[hidden_cut],
+    )
+    .await;
+    let teaser = item(
+        pool,
+        "bg15f_page",
+        ann,
+        NETWORK,
+        1,
+        &[json!({ "field_media": hidden.to_string() })],
+        &[],
     )
     .await;
     // A draft's use is a use, and not a published one.
@@ -661,6 +685,7 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
         (page, of(embedded).await, "field_body", LIVE, true),
         (page, of(video).await, "undeclared", LIVE, true),
         (page, media, "field_media", LIVE, true),
+        (teaser, hidden, "field_media", LIVE, true),
         (draft, of(undescribed).await, "field_files", LIVE, false),
         (page, of(staged).await, "field_files", stage, false),
     ]
@@ -827,6 +852,7 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
         ("inline.png", true),
         ("tour.mp4", true),
         ("final-cut.jpg", true),
+        ("hidden-cut.jpg", false),
         ("img_0042.webp", false),
         ("swirl.png", false),
         ("staged.pdf", false),
@@ -841,6 +867,15 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
             "{name} to a visitor"
         );
     }
+    let uploader = UserContext::authenticated(ann, vec!["access content".to_string()]);
+    assert!(
+        state
+            .items()
+            .can_serve_file(&uri("swirl.png"), &uploader)
+            .await
+            .unwrap(),
+        "an uploader keeps reading a file no item uses"
+    );
 
     // The rows are the ones the kernel itself writes: a rebuild changes none,
     // and a later save keeps the embedded one.

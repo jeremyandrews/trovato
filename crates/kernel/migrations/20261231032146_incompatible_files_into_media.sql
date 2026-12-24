@@ -390,8 +390,10 @@ BEGIN
     END LOOP;
 
     -- Every other permanent file gets a media item of its own, with one
-    -- revision, its `file_reference` row and the file's owner, as
-    -- `content::media::adopt_files` makes one. The author is the uploader, or
+    -- revision and the file's owner, as `content::media::adopt_files` makes
+    -- one; and its `file_reference` row when an item uses the file already. A
+    -- file no item references is served to its uploader alone, and one more
+    -- row would take that from them until serving reads `media_id`. The author is the uploader, or
     -- the site's `system` account when the uploader is not an account of the
     -- site (an item's author must be). The search queue's rows for them go:
     -- media are never in the index.
@@ -447,6 +449,7 @@ BEGIN
         ), referenced AS (
             INSERT INTO file_reference (file_id, item_id, tenant_id)
             SELECT file_id, id, tenant_id FROM src
+            WHERE EXISTS (SELECT 1 FROM file_reference r WHERE r.file_id = src.file_id)
             ON CONFLICT DO NOTHING
         )
         UPDATE file_managed f SET media_id = src.id FROM src WHERE f.id = src.file_id;
@@ -526,6 +529,24 @@ BEGIN
             SET source_live_published = EXCLUDED.source_live_published
             WHERE item_reference.source_live_published
                   IS DISTINCT FROM EXCLUDED.source_live_published;
+
+        -- A file is served by the content that references it, and a media item
+        -- vouches for none. The old `media` items did, as content: the content
+        -- using one now references its file too, so a page keeps its picture.
+        -- Only where the media item was open to every reader: published, on
+        -- Live and in no group.
+        INSERT INTO file_reference (file_id, item_id, tenant_id)
+        SELECT DISTINCT held.file_id, s.id, s.tenant_id
+        FROM item s
+        JOIN item_reference r ON r.source_id = s.id AND r.stage_id = s.stage_id
+                             AND r.tenant_id = s.tenant_id
+        JOIN item m ON m.id = r.target_id AND m.tenant_id = s.tenant_id
+        JOIN file_reference held ON held.item_id = m.id AND held.tenant_id = m.tenant_id
+        WHERE s.id > after AND s.id <= last AND s.kind = 0
+          AND m.type = 'media' AND m.kind = media_code AND m.status = 1 AND m.stage_id = live
+          AND NOT EXISTS (SELECT 1 FROM group_relationship g
+                          WHERE g.target_type = 'item' AND g.target_id = m.id AND g.kind = 'content')
+        ON CONFLICT DO NOTHING;
         COMMIT;
         after := last;
     END LOOP;
