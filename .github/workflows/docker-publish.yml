@@ -287,8 +287,4 @@ jobs:
             exit 0
           fi
           # arm64 alone: what the cluster runs.
-          docker buildx build --platform linux/arm64 --provenance=false --target offline-builder --load -t offline-builder .
-          # It has everything the lock file names, or it is not pushed.
-          docker run --rm --network none -v "$PWD":/usr/src/trovato:ro offline-builder cargo metadata --locked --offline --format-version 1 >/dev/null
-          docker tag offline-builder "${ECR}/builder:${tag}"
-          docker push "${ECR}/builder:${tag}"
+          docker buildx build --platform linux/arm64 --provenance=false --target offline-builder --push -t "${ECR}/builder:${tag}" .

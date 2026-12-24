@@ -85,6 +85,9 @@ RUN cargo fetch --locked
 FROM chef AS offline-builder
 COPY --from=fetch /usr/local/cargo/registry /usr/local/cargo/registry
 ENV CARGO_NET_OFFLINE=true
+# It has everything the lock file names, or it is not made.
+RUN --network=none --mount=type=bind,source=.,target=/usr/src/trovato \
+    cd /usr/src/trovato && cargo metadata --locked --offline --format-version 1 >/dev/null
 
 # The dependencies alone, as their own target: the Cluster job in ci.yml
 # builds and caches this stage by name.
