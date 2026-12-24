@@ -27,6 +27,8 @@ use crate::state::AppState;
 use crate::theme::uploads::{self, Slot};
 use crate::tools::theme_ops::{ImageSlot, THEME_IMAGES_SET, ThemeImageChange, ThemeImagesSetInput};
 
+/// The page the form is on.
+const APPEARANCE: &str = "/admin/appearance";
 const PATH: &str = "/admin/appearance/images";
 const FORM_ID: &str = "theme_images_form";
 
@@ -364,7 +366,7 @@ async fn submit(
     }
     admin_form::submitted(&state, &who.user, &form_state, &posted).await;
     flash::set(&session, flash::Level::Status, "The images were saved.").await;
-    Redirect::to(admin_appearance::BASE).into_response()
+    Redirect::to(APPEARANCE).into_response()
 }
 
 /// The appearance page again, with the submission and its errors.

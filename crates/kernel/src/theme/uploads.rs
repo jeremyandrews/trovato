@@ -449,8 +449,9 @@ pub async fn retain_valid(
     Ok(())
 }
 
-/// The settings that only name `settings`' images, every other option left to
-/// the theme: what putting a theme's own settings back keeps.
+/// The settings that only name `settings`' images, and the header style that
+/// shows a header image; every other option is left to the theme. What putting
+/// a theme's own settings back keeps.
 pub fn images_only(settings: &ThemeSettings) -> Value {
     let mut out = serde_json::Map::new();
     for (slot, id) in filled(settings) {
@@ -458,6 +459,9 @@ pub fn images_only(settings: &ThemeSettings) -> Value {
     }
     if settings.header_image_decorative {
         out.insert(HEADER_IMAGE_DECORATIVE.to_string(), json!(true));
+    }
+    if settings.header_image.is_some() && settings.header_style == Some(HeaderStyle::Photo) {
+        out.insert("header_style".to_string(), json!("photo"));
     }
     Value::Object(out)
 }
@@ -865,6 +869,8 @@ async fn apply(
             saved.written.push(id);
             settings.set_image(slot, Some(id));
             if header {
+                // Only the photo header shows it, and no screen sets the style.
+                settings.header_style = Some(HeaderStyle::Photo);
                 settings.header_image_decorative = *decorative;
             }
         }

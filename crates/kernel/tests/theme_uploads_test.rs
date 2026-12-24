@@ -881,8 +881,8 @@ fn a_customise_save_keeps_the_images() {
             .await
             .unwrap();
         for op in ["save", "reset"] {
-            let url = format!("/admin/appearance/customise?theme=bolina&confirm=1");
-            let (status, _, page) = fetch(app, &s.host, &s.cookies, &url).await;
+            let url = "/admin/appearance/customise?theme=bolina&confirm=1";
+            let (status, _, page) = fetch(app, &s.host, &s.cookies, url).await;
             assert_eq!(status, StatusCode::OK, "{page}");
             let form = if op == "reset" {
                 "customise_reset_form"
@@ -1395,6 +1395,65 @@ fn a_changed_alt_text_and_a_deleted_media_item_reach_the_page() {
 // =============================================================================
 // The upload form
 // =============================================================================
+
+/// Bolina's own header style is `plain`, which prints no header image, and no
+/// screen offers the style: the upload has to choose the one that shows it.
+#[test]
+fn an_uploaded_header_image_shows_with_no_other_setting_and_survives_a_reset() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "photo").await;
+        wear(app, &s, "bolina").await;
+        let (status, _, body) = post_images(
+            app,
+            &s,
+            vec![
+                file("header_image", "bay.png", png(1200, 400)),
+                text("header_image_decorative", "1"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let shown = |html: &str| {
+            let tags: Vec<&str> = html
+                .split("<img")
+                .filter(|t| t.contains("site-header-image__photo"))
+                .collect();
+            assert!(tags.len() < 2, "{html}");
+            tags.first().map(|t| t.contains("alt=\"\""))
+        };
+        assert_eq!(
+            shown(&front(app, &s).await),
+            Some(true),
+            "and is decorative"
+        );
+
+        let url = "/admin/appearance/customise?theme=bolina&confirm=1";
+        let (_, _, page) = fetch(app, &s.host, &s.cookies, url).await;
+        let body = format!(
+            "{}&theme=bolina&op=reset",
+            common::form_fields(&page, "customise_reset_form")
+        );
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/appearance/customise")
+                    .header(header::HOST, &s.host)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &s.cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(shown(&front(app, &s).await), Some(true), "after a reset");
+
+        let (status, _, body) = post_images(app, &s, vec![text("header_image_remove", "1")]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(shown(&front(app, &s).await), None, "taken out");
+        assert_eq!(slot_id(app, &s, "bolina", "header_image").await, None);
+    });
+}
 
 #[test]
 fn an_owner_uploads_all_four_images_from_the_appearance_page() {

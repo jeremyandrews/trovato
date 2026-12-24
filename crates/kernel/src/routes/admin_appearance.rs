@@ -34,8 +34,7 @@ use super::{admin_form, admin_theme_images};
 /// The permission every route here takes.
 pub const PERMISSION: &str = "administer themes";
 
-/// The appearance page.
-pub(super) const BASE: &str = "/admin/appearance";
+const BASE: &str = "/admin/appearance";
 const FORM_ID: &str = "appearance_form";
 
 pub fn router() -> Router<AppState> {
