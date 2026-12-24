@@ -663,6 +663,9 @@ async fn delete_confirm_submit(
             {
                 return last_admin_refused_response();
             }
+            if let Some(refusal) = super::helpers::last_administrator_refusal(&e) {
+                return refusal;
+            }
             tracing::error!(error = %e, user_id = %user.id, "self-service account deletion failed");
             return render_server_error("Could not delete the account.");
         }

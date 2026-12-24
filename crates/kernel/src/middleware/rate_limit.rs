@@ -766,7 +766,7 @@ impl RateLimiter {
     /// that cannot be undone (mail to an address a plugin supplies).
     pub async fn check_closed(&self, category: &str, identifier: &str) -> Result<(), u64> {
         let (limit, window) = self.get_limit(category);
-        let key = format!("rate:{category}:{identifier}");
+        let key = counter_key(category, identifier);
         let window_secs = window.as_secs();
         match self.increment(&key, window_secs).await {
             Ok(count) if count <= limit as i64 => Ok(()),
@@ -836,7 +836,7 @@ impl RateLimiter {
         let (_, site_window) = self.config.site;
         let (_, writes_window) = self.config.site_writes;
         let keys = [
-            format!("rate:{category}:{identifier}"),
+            counter_key(category, identifier),
             format!("rate:site:{}", site.site),
             format!("rate:site_writes:{}", site.site),
         ];
@@ -904,7 +904,7 @@ impl RateLimiter {
         limit: u32,
         window: Duration,
     ) -> Result<(), u64> {
-        let key = format!("rate:{category}:{identifier}");
+        let key = counter_key(category, identifier);
         let window_secs = window.as_secs();
 
         let count = match self.increment(&key, window_secs).await {
@@ -968,7 +968,7 @@ impl RateLimiter {
         category: &str,
         identifier: &str,
     ) -> Result<i64, redis::RedisError> {
-        let key = format!("rate:{category}:{identifier}");
+        let key = counter_key(category, identifier);
         let mut conn = self.redis.bounded_connection().await?;
         let count: Option<i64> = conn.get(&key).await?;
         Ok(count.unwrap_or(0))
@@ -991,11 +991,16 @@ impl RateLimiter {
 
     /// Reset the counter for a key (for testing).
     pub async fn reset(&self, category: &str, identifier: &str) -> Result<(), redis::RedisError> {
-        let key = format!("rate:{category}:{identifier}");
+        let key = counter_key(category, identifier);
         let mut conn = self.redis.bounded_connection().await?;
         let _: () = conn.del(&key).await?;
         Ok(())
     }
+}
+
+/// The Redis key counting `identifier` in the bucket `category`.
+pub(crate) fn counter_key(category: &str, identifier: &str) -> String {
+    format!("rate:{category}:{identifier}")
 }
 
 /// The per-IP (or per-user) bucket and a site's budgets in one atomic call:

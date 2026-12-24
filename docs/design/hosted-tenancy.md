@@ -2008,8 +2008,24 @@ with roles and assignments optionally scoped to a site:
   exact username or email with one or more of the site's roles; it answers
   the same, from the same statements, whether or not the account exists.
   `list_members` reads the site's `user_tenant` rows, never the network's
-  account list. A site role cannot reach `/admin/people` or any account
-  search (`administer users` and `access user profiles` are network only).
+  account list.
+- **People (BG138).** On a site's own host `/admin/people` is the site's, for
+  holders of `administer site members`
+  (`services::people::permission_here`): the same screens and services as the
+  network's, scoped to the site's accounts and offering the site's own roles
+  (`RoleService::offered`, never `anonymous`, `authenticated` or `system`).
+  `administer users` and `access user profiles` stay network only, so no site
+  role reaches the network's accounts or another site's: each answers as an
+  account that does not exist. There a site always keeps one active holder of
+  `owner` (`site_roles::OwnerGuard`), taken under an advisory lock so two
+  owners cannot remove each other at once. The network host, the CLI, an
+  import and an erasure replay are not held to that, as they are how a site
+  with no owner is repaired.
+- **Sign in locks.** A lock is on what was typed, in the site it was typed on.
+  `LockoutService::clear_account` clears an account's locks by its username
+  and its address in the account's own site: for Unlock on the People screens,
+  `trovato user unlock --site`, and every way of setting a password. The same
+  name on another site keeps its lock.
 
 ### Startup-only routers
 
