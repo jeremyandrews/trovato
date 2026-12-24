@@ -55,7 +55,10 @@ if site_has "$site" deployment; then
     kubectl -n "$site" set image deployment/trovato "trovato=$image"
 else
     # The first release of a site (add-site.sh): the servers start only now,
-    # on a migrated schema.
+    # on a migrated schema, and with the mail plugin their settings name.
+    if [[ -f "$dir/mail-job.yaml.template" ]]; then
+        "$AWS_DIR/scripts/mail-setup.sh" "$site" "$image"
+    fi
     kubectl apply -f "$dir/50-deployment.yaml"
 fi
 # A new release ends any rollback that stopped half way (rollback.sh).

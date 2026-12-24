@@ -9,15 +9,17 @@ misconfigurations:
     paths:
       - kubernetes/site/50-deployment.yaml
       - kubernetes/site/migrate-job.yaml
+      - kubernetes/site/mail-job.yaml
       - kubernetes/site/85-cron.yaml
     statement: >-
-      The image is the ${IMAGE} placeholder, which render-site.sh and deploy.sh
+      The image is the ${IMAGE} placeholder, which render-site.sh, deploy.sh and mail-setup.sh
       fill only with repository@sha256:digest (they refuse a tag): pinned harder
       than any tag.
   - id: KSV-0011
     paths:
       - kubernetes/site/50-deployment.yaml
       - kubernetes/site/migrate-job.yaml
+      - kubernetes/site/mail-job.yaml
       - kubernetes/site/85-cron.yaml
       - sites/network/50-deployment.yaml
       - sites/network/85-cron.yaml

@@ -177,3 +177,61 @@ smtp_password() {
     [[ "$out" =~ ^[A-Za-z0-9+/]{44}$ ]] || die "could not derive the SMTP password (perl with Digest::SHA is needed)"
     printf '%s' "$out"
 }
+
+# Read the Postmark server token into POSTMARK_TOKEN: from the file after
+# --postmark-token-file, or typed at a prompt that does not show it. An
+# argument is refused without being repeated: it would be in the shell's
+# history and every process list, and an error is often pasted somewhere.
+read_postmark_token() {
+    POSTMARK_TOKEN=""
+    if [[ $# -eq 2 && "$1" == --postmark-token-file ]]; then
+        [[ -r "$2" ]] || die "cannot read the file after --postmark-token-file"
+        POSTMARK_TOKEN="$(tr -d '[:space:]' <"$2")"
+    elif [[ $# -ne 0 ]]; then
+        die "usage: $(basename "$0") [--postmark-token-file <file>] (never the token itself: it would stay in the shell's history)"
+    elif [[ -t 0 ]]; then
+        read -rsp "Postmark server token (Postmark, the server's API Tokens page): " POSTMARK_TOKEN
+        echo >&2
+    else
+        die "no terminal to ask for the Postmark server token: give --postmark-token-file <file>"
+    fi
+    [[ "$POSTMARK_TOKEN" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] ||
+        die "that is not a Postmark server token (8-4-4-4-12 hexadecimal digits)"
+}
+
+# Print a JSON object with fields set and its others kept:
+# with_fields <json> <field> <value> [<field> <value>...]. The values reach jq
+# through its environment, never a command line.
+with_fields() {
+    local json="$1"
+    shift
+    while [[ $# -gt 0 ]]; do
+        json="$(FIELD="$1" VALUE="$2" jq -c '. + {(env.FIELD): env.VALUE}' <<<"$json")" || return 1
+        shift 2
+    done
+    printf '%s' "$json"
+}
+
+# Set fields of a Secrets Manager secret that holds a JSON object, keeping its
+# others: merge_secret <name> <field> <value> [<field> <value>...].
+merge_secret() {
+    local name="$1" old='{}' merged
+    shift
+    if has_value "$name"; then
+        old="$(aws secretsmanager get-secret-value --secret-id "$name" --query SecretString --output text)" ||
+            die "could not read $name (nothing is written over it)"
+    fi
+    merged="$(with_fields "$old" "$@")" || die "$name does not hold a JSON object"
+    put_secret "$name" "$merged"
+}
+
+# A site's mail route (README, Mail), as SLOT_MAIL_TRANSPORT takes it:
+# Postmark, unless the committed deploy/aws/mail-transport.json has another
+# chain of providers for the site. `builtin` in one is SES over SMTP.
+mail_route() {
+    local routes="${MAIL_ROUTES:-$AWS_DIR/mail-transport.json}" route
+    route="$(jq -r --arg s "$1" '.[$s] // "plugin:trovato_mail_postmark"' "$routes")" || die "could not read $routes"
+    [[ "$route" =~ ^(builtin|plugin:[a-z0-9_]+)(,(builtin|plugin:[a-z0-9_]+))*$ ]] ||
+        die "$1 in $routes must be a chain of providers, such as plugin:trovato_mail_postmark"
+    printf '%s' "$route"
+}

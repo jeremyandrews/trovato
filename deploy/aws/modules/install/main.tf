@@ -136,13 +136,21 @@ module "backup" {
   scratch       = var.scratch
 }
 
+# SES, only when a site mails over it (ses_enabled, off by default): mail goes
+# through Postmark (decision 6 (part 3)).
 module "mail" {
   source          = "../mail"
+  count           = var.ses_enabled ? 1 : 0
   name            = var.name
   sending_domains = distinct([for s in values(var.sites) : s.mail_domain])
   nat_public_ip   = module.network.nat_public_ip
   smtp_user_name  = "${var.name}-ses-smtp"
   scratch         = var.scratch
+}
+
+moved {
+  from = module.mail
+  to   = module.mail[0]
 }
 
 module "github_oidc" {
@@ -188,7 +196,7 @@ module "alerts_home" {
   global                 = false
   guardduty              = true
   operator_role_patterns = local.operator_session_patterns
-  smtp_user_name         = module.mail.smtp_user_name
+  smtp_user_name         = one(module.mail[*].smtp_user_name)
   page_emails            = var.page_emails
   morning_emails         = var.morning_emails
 }
@@ -202,7 +210,7 @@ module "alerts_global" {
   account_id             = local.account_id
   global                 = true
   operator_role_patterns = local.operator_session_patterns
-  smtp_user_name         = module.mail.smtp_user_name
+  smtp_user_name         = one(module.mail[*].smtp_user_name)
   page_emails            = var.page_emails
   morning_emails         = var.morning_emails
 }
@@ -218,7 +226,7 @@ module "alerts_copy" {
   account_id             = local.account_id
   global                 = false
   operator_role_patterns = local.operator_session_patterns
-  smtp_user_name         = module.mail.smtp_user_name
+  smtp_user_name         = one(module.mail[*].smtp_user_name)
   page_emails            = var.page_emails
   morning_emails         = var.morning_emails
 }

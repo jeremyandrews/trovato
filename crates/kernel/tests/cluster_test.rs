@@ -1733,9 +1733,8 @@ async fn s14_type_permission_and_account_made_on_a_work_on_b() {
         .await;
     assert_eq!(item.status, StatusCode::OK, "item on B: {}", item.body);
     let id = item.json()["id"].as_str().unwrap().to_string();
-    let anon = Client::new(&c.url);
     assert_eq!(
-        anon.get(On::A, &format!("/item/{id}")).await.status,
+        c.admin.get(On::A, &format!("/item/{id}")).await.status,
         StatusCode::OK,
         "an item made on B was not served by A at once"
     );

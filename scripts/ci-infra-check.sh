@@ -136,6 +136,8 @@ site="$WORK/sites/trovato-rs"
 # What deploy.sh and add-site.sh fill in at run time, with fixture values.
 IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))" \
     RELEASE=000000000000 bash -c "source '$AWS/scripts/lib.sh'; render '$site/migrate-job.yaml.template'" >"$site/migrate-job.yaml"
+IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))" \
+    RUN=20261129000000 bash -c "source '$AWS/scripts/lib.sh'; render '$site/mail-job.yaml.template'" >"$site/mail-job.yaml"
 export AWS_REGION=eu-south-1 DBA_READER_ROLE=arn:aws:iam::111122223333:role/trovato-dba-reader \
     DB_HOST=trovato.abcdefghijkl.eu-south-1.rds.amazonaws.com DB_MASTER_SECRET_ARN=arn:aws:secretsmanager:eu-south-1:111122223333:secret:rds-db \
     DB_NAME=trovato_rs RUN=20261129000000 SECRET_PREFIX=trovato/trovato-rs SITE=trovato-rs

@@ -46,6 +46,7 @@ module "global" {
   global                 = true
   guardduty              = true
   operator_role_patterns = local.operators
+  smtp_user_name         = "trovato-ses-smtp"
 }
 
 module "regional" {
@@ -145,6 +146,10 @@ check "f) the service role event matches no morning rule" eks "-morning-" ""
 check "f) a service role's IAM change matches no rule" iamsvc "-" ""
 check "b) AWSServiceRoleForSSO provisioning stays a morning item" ssoprov "-morning-" "g-morning-iam-by-operator"
 check "b) ...and pages nobody" ssoprov "-page-" ""
+
+# BG16e: the SMTP user's rule is only where SES is on.
+event smtpapi aws.s3 "$API" s3.amazonaws.com ListBuckets IAMUser "arn:aws:iam::$ACCT:user/smtp" "" '{readOnly: true, userIdentity: {userName: "trovato-ses-smtp"}}'
+check "g) the SMTP key against an API pages where SES is on, and has no rule where it is off" smtpapi "-page-" "g-page-smtp-key-used-on-an-api"
 
 # BG107: root pages on what matters, once per console visit.
 ROOT_ARN="arn:aws:iam::953326304502:root"

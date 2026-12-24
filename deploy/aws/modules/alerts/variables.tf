@@ -23,9 +23,9 @@ variable "operator_role_patterns" {
 }
 
 variable "smtp_user_name" {
-  description = "The SES SMTP user: any AWS API use of its key pages."
+  description = "The SES SMTP user, any AWS API use of whose key pages. Null: SES is off here and there is no such rule."
   type        = string
-  default     = "trovato-ses-smtp"
+  default     = null
 }
 
 variable "page_emails" {

@@ -51,11 +51,12 @@ output "shared_secret_names" {
 }
 
 output "smtp_user_name" {
-  value = module.mail.smtp_user_name
+  description = "Null while SES is off (ses_enabled)."
+  value       = one(module.mail[*].smtp_user_name)
 }
 
 output "dkim_records" {
-  value = module.mail.dkim_records
+  value = flatten(module.mail[*].dkim_records)
 }
 
 output "ci_push_role_arns" {

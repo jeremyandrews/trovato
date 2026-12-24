@@ -306,6 +306,12 @@ fn an_old_or_idle_shared_connection_is_replaced() {
     });
 }
 
+/// The id Redis gave the session pool's connection.
+async fn session_client_id(pool: &fred::clients::Pool) -> i64 {
+    use fred::prelude::*;
+    pool.custom(fred::cmd!("CLIENT"), vec!["ID"]).await.unwrap()
+}
+
 /// The session pool's connection is replaced on a schedule too, and commands
 /// sent while it is being replaced are answered.
 #[test]
@@ -317,7 +323,7 @@ fn the_session_connection_is_renewed_without_losing_a_command() {
             trovato_kernel::session::create_session_pool(&trovato_test_utils::env::redis_url())
                 .await
                 .unwrap();
-        let before: i64 = pool.client_id().await.unwrap();
+        let before: i64 = session_client_id(&pool).await;
         let renewing = tokio::spawn(trovato_kernel::session::renew_connections(
             pool.clone(),
             std::time::Duration::from_millis(200),
@@ -335,7 +341,7 @@ fn the_session_connection_is_renewed_without_losing_a_command() {
                 .await
                 .expect("a read failed while the connection was renewed");
             assert_eq!(got, n);
-            ids.insert(pool.client_id().await.unwrap());
+            ids.insert(session_client_id(&pool).await);
             if ids.len() > 2 {
                 break;
             }

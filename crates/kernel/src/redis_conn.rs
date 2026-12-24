@@ -18,8 +18,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
 use redis::{Client, ErrorKind, RedisError, RedisFuture, RedisResult};
@@ -41,6 +42,21 @@ pub const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// the session pool already uses (`default_command_timeout`), so a Redis that
 /// has stopped answering fails every caller in the same way at the same time.
 pub const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long one Redis connection may be used before a new one replaces it
+/// (BG16e), the Postgres pool's own maximum.
+///
+/// A connection outlives what it was opened to: after a failover it can still
+/// lead to the old primary, now a replica, and nothing closes it. A lifetime
+/// bounds how long any such leftover can last.
+pub const REDIS_MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// How long a Redis connection may go unused before it is replaced rather than
+/// trusted (BG16e), the Postgres pool's own idle timeout.
+///
+/// A firewall or NAT forgets a silent connection without telling either end,
+/// and the next command on it would wait out [`REDIS_RESPONSE_TIMEOUT`].
+pub const REDIS_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Hands out the shared, bounded Redis connection. Implemented for
 /// [`redis::Client`].
@@ -70,7 +86,34 @@ pub trait BoundedRedis {
 /// running server has one runtime; each test runtime gets its own connection.
 type Key = (u64, Option<tokio::runtime::Id>);
 
-type Cell = Arc<OnceCell<ConnectionManager>>;
+type Cell = Arc<OnceCell<Opened>>;
+
+/// A connection and its age, which decide together when it is replaced.
+struct Opened {
+    manager: ConnectionManager,
+    /// When it was opened and when a command was last sent over it, both in
+    /// milliseconds on [`now_ms`]'s clock.
+    opened: AtomicI64,
+    used: AtomicI64,
+}
+
+impl Opened {
+    /// Whether it is past [`REDIS_MAX_LIFETIME`] or [`REDIS_IDLE_TIMEOUT`].
+    fn is_spent(&self) -> bool {
+        let now = now_ms();
+        let past = |since: &AtomicI64, limit: Duration| {
+            u128::try_from(now - since.load(Ordering::Relaxed))
+                .is_ok_and(|age| age >= limit.as_millis())
+        };
+        past(&self.opened, REDIS_MAX_LIFETIME) || past(&self.used, REDIS_IDLE_TIMEOUT)
+    }
+}
+
+/// Milliseconds since this process first asked: a clock that never goes back.
+fn now_ms() -> i64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    i64::try_from(START.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
 
 static SHARED: LazyLock<Mutex<HashMap<Key, Cell>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -90,8 +133,14 @@ fn shared() -> std::sync::MutexGuard<'static, HashMap<Key, Cell>> {
 /// because the manager could not set a new connection up (authentication, a
 /// server still loading), therefore removes the shared connection, and the next
 /// [`BoundedRedis::bounded_connection`] builds a new one.
+///
+/// A handle held for long (the cache generation watcher's) moves to a new
+/// connection by itself at [`REDIS_MAX_LIFETIME`] and after
+/// [`REDIS_IDLE_TIMEOUT`]. The old one closes once the last command on it has
+/// its answer, so replacing it fails nothing.
 #[derive(Clone)]
 pub struct SharedConnection {
+    client: Client,
     manager: ConnectionManager,
     key: Key,
     cell: Cell,
@@ -101,14 +150,35 @@ impl SharedConnection {
     /// Drop the shared connection if it is still the one this handle came from.
     fn note(&self, error: &RedisError) {
         if should_replace(error, self.manager.get_db()) {
-            let mut map = shared();
-            if map
-                .get(&self.key)
-                .is_some_and(|cell| Arc::ptr_eq(cell, &self.cell))
-            {
-                map.remove(&self.key);
+            retire(&self.key, &self.cell);
+        }
+    }
+
+    /// Move to a new connection if this one is spent, and mark it used. When a
+    /// new one cannot be had the old one is used: it may still work, and if it
+    /// does not its own error says so.
+    async fn renew(&mut self) {
+        if self.cell.get().is_some_and(Opened::is_spent) {
+            retire(&self.key, &self.cell);
+            if let Ok(fresh) = self.client.bounded_connection().await {
+                *self = fresh;
             }
         }
+        if let Some(opened) = self.cell.get() {
+            opened.used.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Take `cell` out of the registry if it is still the one registered under
+/// `key`, so the next caller connects afresh.
+fn retire(key: &Key, cell: &Cell) {
+    let mut map = shared();
+    if map
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, cell))
+    {
+        map.remove(key);
     }
 }
 
@@ -123,7 +193,9 @@ fn config_hash(client: &Client) -> u64 {
 
 /// Whether a failed command means the shared connection should be rebuilt.
 ///
-/// A timeout, and a failed set up (authentication, a server still loading).
+/// A timeout, a failed set up (authentication, a server still loading), and a
+/// write refused as read only: the server was the primary and a failover made it
+/// a replica, while the address already names the new primary.
 /// Against a database other than 0 the manager's reconnect sends `SELECT`, and
 /// a refusal comes back as a response error that the manager keeps for every
 /// later command, so there a response error rebuilds it too.
@@ -131,7 +203,7 @@ fn should_replace(error: &RedisError, db: i64) -> bool {
     error.is_timeout()
         || matches!(
             error.kind(),
-            ErrorKind::AuthenticationFailed | ErrorKind::BusyLoadingError
+            ErrorKind::AuthenticationFailed | ErrorKind::BusyLoadingError | ErrorKind::ReadOnly
         )
         || (db != 0 && error.kind() == ErrorKind::ResponseError)
 }
@@ -139,6 +211,7 @@ fn should_replace(error: &RedisError, db: i64) -> bool {
 impl ConnectionLike for SharedConnection {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a redis::Cmd) -> RedisFuture<'a, redis::Value> {
         Box::pin(async move {
+            self.renew().await;
             let result = self.manager.req_packed_command(cmd).await;
             if let Err(e) = &result {
                 self.note(e);
@@ -154,6 +227,7 @@ impl ConnectionLike for SharedConnection {
         count: usize,
     ) -> RedisFuture<'a, Vec<redis::Value>> {
         Box::pin(async move {
+            self.renew().await;
             let result = self.manager.req_packed_commands(cmd, offset, count).await;
             if let Err(e) = &result {
                 self.note(e);
@@ -173,7 +247,14 @@ impl BoundedRedis for Client {
             config_hash(self),
             tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
         );
-        let cell = shared().entry(key).or_default().clone();
+        let cell = {
+            let mut map = shared();
+            let cell = map.entry(key).or_default();
+            if cell.get().is_some_and(Opened::is_spent) {
+                *cell = Cell::default();
+            }
+            cell.clone()
+        };
         let client = self.clone();
         // Boxed so the callers' async bodies stay shallow to lay out.
         Box::pin(async move {
@@ -182,7 +263,14 @@ impl BoundedRedis for Client {
             // own turn.
             let manager = tokio::time::timeout(
                 REDIS_CONNECT_TIMEOUT,
-                cell.get_or_try_init(|| connect(client)),
+                cell.get_or_try_init(|| async {
+                    let manager = connect(client.clone()).await?;
+                    Ok::<_, RedisError>(Opened {
+                        manager,
+                        opened: AtomicI64::new(now_ms()),
+                        used: AtomicI64::new(now_ms()),
+                    })
+                }),
             )
             .await
             .map_err(|_| {
@@ -191,8 +279,14 @@ impl BoundedRedis for Client {
                     "timed out waiting for the shared Redis connection",
                 ))
             })??
+            .manager
             .clone();
-            Ok(SharedConnection { manager, key, cell })
+            Ok(SharedConnection {
+                client,
+                manager,
+                key,
+                cell,
+            })
         })
     }
 }
@@ -206,6 +300,28 @@ async fn connect(client: Client) -> RedisResult<ConnectionManager> {
         .set_response_timeout(REDIS_RESPONSE_TIMEOUT)
         .set_number_of_retries(0);
     ConnectionManager::new_with_config(client, config).await
+}
+
+/// Lets an integration test make the shared connection old without waiting.
+/// Compiled only for the kernel's own tests.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use super::{Client, Duration, Ordering, config_hash, shared};
+
+    /// Make every shared connection of `client` older, and longer unused, by
+    /// `by`.
+    pub fn age(client: &Client, by: Duration) {
+        let by = i64::try_from(by.as_millis()).unwrap_or(i64::MAX);
+        for (_, cell) in shared()
+            .iter()
+            .filter(|((hash, _), _)| *hash == config_hash(client))
+        {
+            if let Some(opened) = cell.get() {
+                opened.opened.fetch_sub(by, Ordering::Relaxed);
+                opened.used.fetch_sub(by, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

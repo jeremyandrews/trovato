@@ -26,8 +26,8 @@
 # a console session (root has no access keys, so that is a stranger); a
 # read-only call from a console session pages nothing, the sign-in having
 # announced the session, and the trail keeps every call; any use at all of the
-# SES SMTP user's key against an AWS API (it is for SMTP only), read-only calls
-# included; any change by
+# SES SMTP user's key against an AWS API (it is for SMTP only, and there is one
+# only with ses_enabled), read-only calls included; any change by
 # anyone but an operator (the admins' Identity Center role, the bootstrap
 # role, Identity Center's own provisioning) or a service linked role, to IAM, cluster access, Identity
 # Center, the organization's policies, CloudTrail, a backup vault, a KMS key
@@ -160,16 +160,6 @@ locals {
           }
         })
       }
-      smtp-key-used-on-an-api = {
-        scope       = "any"
-        all_events  = true
-        kind        = "smtp"
-        description = "The SES SMTP user's key was used against an AWS API"
-        pattern = jsonencode({
-          detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
-          detail      = { userIdentity = { userName = [var.smtp_user_name] } }
-        })
-      }
       access-role-changed = {
         scope       = "global"
         all_events  = false
@@ -207,6 +197,19 @@ locals {
         })
       }
     },
+    # Only where SES is on (ses_enabled): nothing else has such a user.
+    { for k, r in {
+      smtp-key-used-on-an-api = {
+        scope       = "any"
+        all_events  = true
+        kind        = "smtp"
+        description = "The SES SMTP user's key was used against an AWS API"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
+          detail      = { userIdentity = { userName = [var.smtp_user_name] } }
+        })
+      }
+    } : k => r if var.smtp_user_name != null },
     {
       for k, w in local.watched : "${k}-by-other" => {
         scope       = w.scope
