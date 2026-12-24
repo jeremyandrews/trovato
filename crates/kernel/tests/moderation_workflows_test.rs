@@ -74,10 +74,15 @@ fn unique() -> String {
 /// import` from reading a transient state another test's setup or teardown
 /// is still in the middle of committing; holding one lock for the whole test
 /// removes that window instead of chasing it statement by statement.
+///
+/// The lock is held against other processes on the same database too: some
+/// tests store a workflow that is not valid, and an import another process
+/// builds from everything stored would carry it and be refused.
 static SITE_WIDE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn site_wide() {
+async fn site_wide(app: &TestApp) {
     common::hold_until_cleanup(SITE_WIDE.lock().await);
+    common::hold_across_processes(&app.db, "moderation_workflows_test").await;
 }
 
 /// The advisory lock key serializing a read-modify-write of
@@ -492,7 +497,7 @@ fn item_type_yaml(type_name: &str, workflow_id: &str) -> String {
 fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let suffix = unique();
         let workflow_id = format!("review_import_{suffix}");
         let type_name = format!("b301_import_{suffix}");
@@ -546,7 +551,7 @@ fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
 fn permissions_gate_each_transition_and_publishing_makes_it_visible() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "perm").await;
         let submitter = real(
             app,
@@ -613,7 +618,7 @@ fn permissions_gate_each_transition_and_publishing_makes_it_visible() {
 fn a_save_into_in_review_over_a_published_item_is_a_forward_revision() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _wf) = setup(app, "fwd").await;
         let author = real(app, "b301fwd", &[perm(&_wf, "create_draft")]).await;
         let item = create(app, &ty, "Published original", &author, None)
@@ -671,7 +676,7 @@ fn a_save_into_in_review_over_a_published_item_is_a_forward_revision() {
 fn a_background_status_save_publishes_from_approved_and_is_refused_from_draft() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _wf) = setup(app, "bg").await;
         let author = real(app, "b301bg", &[perm(&_wf, "create_draft")]).await;
 
@@ -796,7 +801,7 @@ fn selected_option(html: &str, select_name: &str) -> Option<String> {
 fn the_content_type_form_shows_the_stored_workflow_selected() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "cttype").await;
         let ip = test_ip_for("b301cttype");
         let (_, admin_cookies) =
@@ -822,7 +827,7 @@ fn the_content_type_form_shows_the_stored_workflow_selected() {
 fn the_item_form_offers_exactly_the_reachable_states_by_label() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "form").await;
         let ip = test_ip_for("b301form");
         let author = real(app, "b301formau", &[perm(&wf, "create_draft")]).await;
@@ -856,7 +861,7 @@ fn the_item_form_offers_exactly_the_reachable_states_by_label() {
 fn the_moderated_list_and_revision_list_show_the_workflows_labels() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _wf) = setup(app, "list").await;
         // A second moderated type on the shipped workflow, so two workflows are
         // in use whatever else this database holds.
@@ -1047,7 +1052,7 @@ async fn import_fails(app: &TestApp, dir: &TempConfigDir) -> String {
 fn config_import_refuses_an_unknown_state_in_a_transition() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("bad_transition_{}", unique());
         let dir = TempConfigDir::new("bad_transition");
         let value = json!({
@@ -1076,7 +1081,7 @@ fn config_import_refuses_an_unknown_state_in_a_transition() {
 fn config_import_refuses_a_workflow_with_no_published_state() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("no_published_{}", unique());
         let dir = TempConfigDir::new("no_published");
         let value = json!({
@@ -1102,7 +1107,7 @@ fn config_import_refuses_a_workflow_with_no_published_state() {
 fn config_import_refuses_a_default_state_that_is_not_a_state() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("bad_default_{}", unique());
         let dir = TempConfigDir::new("bad_default");
         let value = json!({
@@ -1129,7 +1134,7 @@ fn config_import_refuses_a_default_state_that_is_not_a_state() {
 fn config_import_refuses_a_state_id_that_is_too_long_or_not_machine_name_shaped() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("bad_state_id_{}", unique());
         let dir = TempConfigDir::new("bad_state_id");
         let too_long = "a".repeat(33);
@@ -1156,7 +1161,7 @@ fn config_import_refuses_a_state_id_that_is_too_long_or_not_machine_name_shaped(
 fn config_import_refuses_a_type_naming_an_unknown_workflow() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let type_name = format!("b301_unknown_wf_{}", unique());
         app.cleanup_content_type_on_exit(&type_name);
         let dir = TempConfigDir::new("unknown_workflow");
@@ -1173,7 +1178,7 @@ fn config_import_refuses_a_type_naming_an_unknown_workflow() {
 fn config_import_refuses_the_same_state_id_with_different_flags_in_two_workflows() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let suffix = unique();
         let dir = TempConfigDir::new("conflicting_flags");
         let value = json!({
@@ -1209,7 +1214,7 @@ fn config_import_refuses_the_same_state_id_with_different_flags_in_two_workflows
 fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "orphan").await;
         let author = real(app, "b301orph", &[perm(&wf, "create_draft")]).await;
         let item = create(app, &ty, "Orphan probe", &author, None)
@@ -1273,7 +1278,7 @@ fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
 fn config_import_of_a_role_granting_a_derived_permission_lists_it_on_the_grid() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (_, wf) = setup(app, "role").await;
         let permission = perm(&wf, "approve");
         let role_name = format!("b301_role_{}", unique());
@@ -1324,7 +1329,7 @@ fn config_import_of_a_role_granting_a_derived_permission_lists_it_on_the_grid() 
 fn a_stage_move_with_a_forward_draft_is_refused_on_the_default_workflow() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let type_name = format!("b301_editorial_{}", unique());
         app.cleanup_content_type_on_exit(&type_name);
         let settings = json!({ "fields": [], "moderation": true });
@@ -1436,7 +1441,7 @@ fn live_workflow_json(id: &str) -> serde_json::Value {
 fn a_status_zero_save_falls_back_to_the_default_state_when_no_archive_is_reachable() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let wf = format!("nr_{}", unique());
         let ty = format!("b301_nr_{}", unique());
         let mut workflow = live_workflow_json(&wf);
@@ -1482,7 +1487,7 @@ fn a_status_zero_save_falls_back_to_the_default_state_when_no_archive_is_reachab
 fn the_moderated_list_reads_a_legacy_revision_by_its_workflow() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let wf = format!("lv_{}", unique());
         let ty = format!("b301_lv_{}", unique());
         merge_workflow(app, live_workflow_json(&wf)).await;
@@ -1533,7 +1538,7 @@ fn the_moderated_list_reads_a_legacy_revision_by_its_workflow() {
 fn one_import_may_turn_moderation_off_and_drop_the_workflow() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "dropall").await;
         let dir = TempConfigDir::new("dropall");
         with_workflows_lock(&app.db, async {
@@ -1581,7 +1586,7 @@ fn unreachable_workflow_json(id: &str) -> serde_json::Value {
 fn config_import_refuses_a_state_nothing_leads_to() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let id = format!("unreachable_{}", unique());
         let dir = TempConfigDir::new("unreachable");
         dir.write(
@@ -1606,7 +1611,7 @@ fn config_import_refuses_a_state_nothing_leads_to() {
 fn the_content_type_form_refuses_an_invalid_workflow_listing_its_problems() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "badform").await;
         let bad = format!("bad_{}", unique());
         let mut workflow = unreachable_workflow_json(&bad);
@@ -1691,7 +1696,7 @@ fn the_content_type_form_refuses_an_invalid_workflow_listing_its_problems() {
 fn an_invalid_stored_workflow_moderates_nothing() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let bad = format!("stored_{}", unique());
         let ty = format!("b403_stored_{}", unique());
         merge_workflow(app, unreachable_workflow_json(&bad)).await;
@@ -1735,7 +1740,7 @@ fn an_invalid_stored_workflow_moderates_nothing() {
 fn an_import_cannot_publish_past_the_review() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _) = setup(app, "import").await;
         let author = real(app, "b403review", &[]).await;
         let mut input = new_item(&ty, "In review", &author);
@@ -1785,7 +1790,7 @@ fn an_import_cannot_publish_past_the_review() {
 fn a_config_import_of_an_item_records_its_state() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _) = setup(app, "cfgitem").await;
         let id = Uuid::now_v7();
         forget(app, id);
@@ -1848,7 +1853,7 @@ async fn import_config(app: &TestApp, dir: &TempConfigDir, dry_run: bool) -> any
 fn an_import_as_a_person_places_a_new_item_within_their_reach() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "reach").await;
         let import_as = async |transitions: &[&str]| {
             let held: Vec<String> = transitions.iter().map(|t| perm(&wf, t)).collect();
@@ -1896,7 +1901,7 @@ fn an_import_as_a_person_places_a_new_item_within_their_reach() {
 fn an_import_leaves_a_waiting_draft_alone() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _) = setup(app, "waiting").await;
         let author = real(app, "b403waiting", &[]).await;
         let id = Uuid::now_v7();
@@ -1933,7 +1938,7 @@ fn an_import_leaves_a_waiting_draft_alone() {
 fn an_import_cannot_leave_the_review_by_changing_the_type() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _) = setup(app, "retype").await;
         let plain = format!("b403_plain_{}", unique());
         sqlx::query(
@@ -1975,7 +1980,7 @@ fn an_import_cannot_leave_the_review_by_changing_the_type() {
 fn a_config_import_asks_for_every_change_of_an_item() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _) = setup(app, "columns").await;
         let id = Uuid::now_v7();
         forget(app, id);
@@ -2014,7 +2019,7 @@ fn a_config_import_asks_for_every_change_of_an_item() {
 fn a_refused_item_is_found_before_any_is_written() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _) = setup(app, "preflight").await;
         let item = create(app, &ty, "Draft", &admin(), None).await.unwrap();
         // An id that sorts first, as the files are read by name.
@@ -2050,7 +2055,7 @@ fn a_config_import_of_an_item_needs_one_connection() {
     };
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, _) = setup(app, "onepool").await;
         let id = Uuid::now_v7();
         forget(app, id);
@@ -2079,7 +2084,7 @@ fn a_config_import_of_an_item_needs_one_connection() {
 fn a_first_edit_in_a_stage_leaves_the_items_own_state() {
     run_test(async {
         let app = shared_app().await;
-        site_wide().await;
+        site_wide(app).await;
         let (ty, wf) = setup(app, "stagefirst").await;
         let stage = common::create_test_stage(app, "b403stagefirst").await;
         let pool = app.db.clone();
