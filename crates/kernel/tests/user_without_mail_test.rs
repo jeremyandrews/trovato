@@ -16,7 +16,9 @@ use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app, test_ip_for};
 use serde_json::json;
 use trovato_kernel::import::import;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{RegistrationMode, SiteConfig, User};
+use trovato_kernel::routes::password_reset::reset_mail_key;
 use uuid::Uuid;
 
 const BROWSER: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
@@ -320,14 +322,20 @@ fn password_reset_for_no_address_sends_nothing_and_answers_like_an_unknown_addre
             .reset("recovery", &format!("password-reset:{ip_blank}"))
             .await
             .ok();
-        limiter.reset("reset_mail", "").await.ok();
+        limiter
+            .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, ""))
+            .await
+            .ok();
         limiter.reset("recovery", &ip_unknown).await.ok();
         limiter
             .reset("recovery", &format!("password-reset:{ip_unknown}"))
             .await
             .ok();
         let unknown = format!("nobody-b309-{}@example.com", Uuid::now_v7().simple());
-        limiter.reset("reset_mail", &unknown).await.ok();
+        limiter
+            .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, &unknown))
+            .await
+            .ok();
 
         let blank_answer = app
             .request(
