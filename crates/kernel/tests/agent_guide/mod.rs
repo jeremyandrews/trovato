@@ -607,6 +607,16 @@ mod tests {
 
     const SKILL: &str = ".agents/skills/writing-trovato-plugins/SKILL.md";
 
+    /// Help printed in colour, as under CI's `CARGO_TERM_COLOR=always`,
+    /// still names its flags.
+    #[test]
+    fn a_coloured_help_text_still_names_its_flags() {
+        let help = "\u{1b}[1m\u{1b}[36m--test\u{1b}[0m <NAME>  Test only the specified test target";
+        let plain = strip_escapes(help);
+        assert_eq!(unknown_flag(&["--test"], &plain), None, "{plain:?}");
+        assert_eq!(unknown_flag(&["--tset"], &plain), Some("--tset"));
+    }
+
     #[test]
     fn a_misspelled_host_function_is_named_with_its_file_and_line() {
         let text =
@@ -767,12 +777,40 @@ fn help_text(root: &Path, program: &str, args: &[&str]) -> String {
         cmd.current_dir(root);
         cmd
     };
-    let out = cmd.args(args).output().expect("the help command runs");
-    format!(
+    // Colour off: CI sets `CARGO_TERM_COLOR=always`, which wraps every flag
+    // in escape codes; any that still come through are removed.
+    let out = cmd
+        .args(args)
+        .env("CARGO_TERM_COLOR", "never")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("the help command runs");
+    let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    )
+    );
+    strip_escapes(&text)
+}
+
+/// `text` without its ANSI escape sequences (`ESC [ ... letter`).
+fn strip_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The `--flag` in `args` that `help` does not name, if one is not. A flag
