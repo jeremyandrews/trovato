@@ -40,6 +40,17 @@
 @shard5 0
 @shard6 0
 
+# The same for the Coverage job alone (COVERAGE_OFFSETS=1, which
+# scripts/ci-coverage-shard.sh sets; the Test shards ignore these lines).
+# Shard 1 also builds and runs the library unit tests under instrumentation:
+# 647 s besides its integration targets, against 361 s for a shard without
+# unit tests (medians of 40 runs, 2026-12-22 and 23), so 286 s more. A Coverage
+# shard runs its targets once, in 0.46 s for each second here (2127 s for
+# 4596), so that is about 600 here. Shard 2's binary targets cost it 12 s
+# more, too little for a line. docs/testing-ci.md, "Coverage's split", says how
+# to measure it again.
+@coverage_shard1 600
+
 trovato-doc-convert::convert_test 3.0
 trovato-doc-convert::pdf_test 1.4
 trovato-kernel::access_administration_pages_test 5.9 0.0
