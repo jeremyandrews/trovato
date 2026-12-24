@@ -237,6 +237,7 @@ pub const KERNEL_LOOK_FILES: &[(&str, &str)] = kernel_looks![
     "list_chips",
     "list_key",
     "list_label",
+    "map",
     "media_figure",
     "media_player",
     "number",

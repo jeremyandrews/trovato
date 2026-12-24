@@ -110,6 +110,11 @@ pub struct Entry {
     /// The epoch of the version hash at store time.
     #[serde(default)]
     pub epoch: String,
+    /// The page has a map, so a hit may load tiles from the tile server
+    /// (`middleware::security_headers::MapPolicy`). An entry stored before
+    /// maps reads as none.
+    #[serde(default)]
+    pub map: bool,
 }
 
 /// What a lookup found.
@@ -244,6 +249,7 @@ impl PageCache {
         content_language: Option<&str>,
         body: String,
         tags: Vec<String>,
+        map: bool,
     ) -> bool {
         if body.len() > MAX_BODY_BYTES || tags.is_empty() || tags.len() > MAX_TAGS {
             return false;
@@ -293,6 +299,7 @@ impl PageCache {
                 .collect(),
             epoch,
             tags,
+            map,
         };
         let Ok(json) = serde_json::to_string(&entry) else {
             return false;
@@ -425,8 +432,18 @@ mod tests {
             tags: vec!["site".into(), "item:1".into()],
             versions: vec![0, 3],
             epoch: "e".into(),
+            map: true,
         };
         let json = serde_json::to_string(&entry).unwrap();
         assert_eq!(serde_json::from_str::<Entry>(&json).unwrap(), entry);
+    }
+
+    /// An entry stored before maps has no `map`, and reads as a page without
+    /// one.
+    #[test]
+    fn an_entry_from_before_maps_reads_as_no_map() {
+        let json = r#"{"status":200,"content_type":"text/html","content_language":null,"body":"<p>x</p>","tags":["site"],"versions":[0],"epoch":"e"}"#;
+        let entry: Entry = serde_json::from_str(json).unwrap();
+        assert!(!entry.map);
     }
 }

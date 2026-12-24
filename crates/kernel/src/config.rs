@@ -377,6 +377,13 @@ pub struct RuntimeConfig {
     /// than two environment reads and a string concatenation.
     pub security_headers: crate::middleware::SecurityHeaders,
 
+    /// The tile server maps are drawn on (`MAP_TILE_URL`,
+    /// `MAP_TILE_ATTRIBUTION`, `MAP_TILE_ATTRIBUTION_URL`): OpenStreetMap's
+    /// own when unset, `None` when `MAP_TILE_URL` is empty and maps are off
+    /// for the install. Its origin is the one a map page's `img-src`
+    /// gains (`security_headers`).
+    pub map_tiles: Option<crate::display::map::MapTiles>,
+
     /// Tenant resolution strategy for each request.
     pub tenant_resolution: crate::middleware::TenantResolution,
 
@@ -1330,11 +1337,22 @@ impl Config {
             );
         }
 
+        // A bad tile address stops startup, as a bad proxy list does: a map
+        // that silently loads nothing is harder to find than a refusal.
+        let map_tiles =
+            crate::display::map::MapTiles::from_lookup(get).map_err(|e| anyhow::anyhow!(e))?;
+
         let runtime = RuntimeConfig {
             static_dirs,
             pagefind_output_dir,
             cron_key: resolve_cron_key(get("CRON_KEY")),
-            security_headers: crate::middleware::SecurityHeaders::from_lookup(get),
+            security_headers: crate::middleware::SecurityHeaders::from_lookup(get)
+                .with_tile_origin(
+                    map_tiles
+                        .as_ref()
+                        .map(crate::display::map::MapTiles::origin),
+                ),
+            map_tiles,
             tenant_resolution: crate::middleware::TenantResolution::from_lookup(get),
             // Normalised exactly as a request's `Host` is, so the two compare
             // equal; a value that is not a hostname at all (an IP literal,
@@ -1707,6 +1725,43 @@ mod config_tests {
         );
         assert_eq!(c.sender.as_deref(), Some("MyBlog"));
         assert_eq!(with_db(&[("MESSAGE_SENDER", "a\nb")]).message.sender, None);
+    }
+
+    /// The tile server: OpenStreetMap's unset, off when empty, and a bad
+    /// address stops startup naming the setting. The policy a map page gets
+    /// carries the origin of the server in use.
+    #[test]
+    fn map_tiles_are_read_once_and_a_bad_address_stops_startup() {
+        let default = with_db(&[]);
+        let tiles = default
+            .runtime
+            .map_tiles
+            .as_ref()
+            .expect("maps on by default");
+        assert_eq!(tiles.origin(), "https://tile.openstreetmap.org");
+        assert!(with_db(&[("MAP_TILE_URL", "")]).runtime.map_tiles.is_none());
+        let mine = with_db(&[
+            ("MAP_TILE_URL", "https://tiles.example.org/{z}/{x}/{y}.png"),
+            ("MAP_TILE_ATTRIBUTION", "Example"),
+        ]);
+        assert_eq!(
+            mine.runtime
+                .map_tiles
+                .as_ref()
+                .map(crate::display::map::MapTiles::origin),
+            Some("https://tiles.example.org")
+        );
+        for bad in [
+            "http://tile.openstreetmap.org/{z}/{x}/{y}.png",
+            "https://tile.openstreetmap.org/{z}/{x}.png",
+        ] {
+            let err = config_from(&[
+                ("DATABASE_URL", "postgres://localhost/x"),
+                ("MAP_TILE_URL", bad),
+            ])
+            .expect_err("a bad tile address is refused");
+            assert!(err.to_string().contains("MAP_TILE_URL"), "{err:#}");
+        }
     }
 
     /// `TROVATO_AI`: unset is on; a value that is set but not Unicode fails

@@ -1,0 +1,115 @@
+# The `map` look (docs/design/display.md, section 2, and "Maps"): a place,
+# or every place a field holds, as a movable, zoomable map with a marker for
+# each. A marker opens a popup with the place's name and the `open_in_maps`
+# menu (the same links that look draws), so the map works as a list of links
+# even where it is not drawn.
+#
+# It reads places as `open_in_maps` does: a plugin field kind's values with
+# `lat` and `lon` parts (and an optional `label` part), or a Float field
+# holding the latitude, with `longitude_field` naming the Float field beside
+# it. The markup is the list of places with their menus; the `map` behaviour
+# turns it into the map when it comes near the window. Without script, or
+# with maps switched off for the install (`MAP_TILE_URL` empty), the list is
+# what the visitor sees. Only a page with a map loads tiles, from the one
+# server the operator names.
+label = "Map"
+accepts = ["plugin", "float"]
+behaviour = "map"
+
+[[settings]]
+name = "height"
+label = "Height"
+type = "select"
+default = "medium"
+options = [
+  { value = "small", label = "Small" },
+  { value = "medium", label = "Medium" },
+  { value = "large", label = "Large" },
+]
+
+[[settings]]
+name = "zoom"
+label = "Zoom for one place"
+help = "How close a map of one place opens, from 1 (the world) to 19 (a building). A map of several places opens showing them all."
+type = "integer"
+min = 1
+max = 19
+default = 15
+
+[[settings]]
+name = "menu"
+label = "Show the map apps menu"
+help = "Each place's popup and the list without script offer links to the place in maps apps."
+type = "boolean"
+default = true
+
+[[settings]]
+name = "numbered"
+label = "Number the places"
+help = "Each marker shows its place's number, in the order the field holds them."
+type = "boolean"
+default = false
+
+[[settings]]
+name = "latitude_field"
+label = "Latitude field"
+help = "Empty is this field: its `lat` part, or its value when it is a number. A named field that is empty draws no place."
+type = "field"
+types = ["float"]
+default = ""
+
+[[settings]]
+name = "longitude_field"
+label = "Longitude field"
+help = "Empty is this field's `lon` part. Needed when this field is a number."
+type = "field"
+types = ["float"]
+default = ""
+
+[[settings]]
+name = "label_field"
+label = "Place name field"
+help = "Empty is the point's own name, else the item's title."
+type = "field"
+types = ["text"]
+default = ""
+
+[[settings]]
+name = "apple"
+label = "Link to Apple Maps"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "google"
+label = "Link to Google Maps"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "openstreetmap"
+label = "Link to OpenStreetMap"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "origin_latitude"
+label = "Directions start: latitude"
+help = "Where directions start (the house, the station). Empty: the visitor's own place."
+type = "number"
+min = -90
+max = 90
+
+[[settings]]
+name = "origin_longitude"
+label = "Directions start: longitude"
+type = "number"
+min = -180
+max = 180
+
+[[settings]]
+name = "origin_label"
+label = "Directions start: name"
+type = "text"
+max_length = 120
+default = ""
