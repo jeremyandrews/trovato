@@ -476,14 +476,19 @@ modeled: only the step from scope to permissions.
   and item facts, when `decide` allows, either the step was the
   administrator bypass and the principal's bypass is in force, or a group
   role granted it (`GroupAllow`), or a plugin granted it (`PluginGrant`), or
-  the step that allowed read a site permission (`stepReads`: `access content`
-  for the published fast path, a `ROLE_GRANTS` permission for the role steps,
-  `view own unpublished content` for its step) that one of the principal's
+  the media rule granted the signed in author a view of their own media item
+  (`MediaOwn` on a view) or a view of a media item that an item the viewer may
+  view uses (`MediaUsedBy`), or the step that allowed read a site permission
+  (`stepReads`: `access content` for the published fast path, a `ROLE_GRANTS`
+  permission for the role steps, `view own unpublished content` for its step,
+  and the media rule's `administer media`, `access media overview`, `create
+  media` and its any and own edit and delete permissions) that one of the principal's
   roles grants, that its token's scope allows, and that `may` allows. The
   anonymous visitor has no bypass, so its site permission is always one the
-  site configured for the anonymous role (`anonymous_access_only_by_configured`).
-  Group role grants and plugin grants are configured outside the site role
-  table and are not narrowed by a token's scope inside the access rule; the
+  site configured for the anonymous role, and it is nobody's author
+  (`anonymous_access_only_by_configured`).
+  Group role grants, plugin grants and the media rule's use by a viewable
+  item are configured outside the site role table and are not narrowed by a token's scope inside the access rule; the
   tool invoker refuses writes to a token without `content:write`
   (`tools::invoke`), which is not modeled here.
 
