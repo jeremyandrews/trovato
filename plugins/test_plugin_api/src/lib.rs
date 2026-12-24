@@ -91,6 +91,9 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         MenuRoute::route("GET", "/tpa/themed", "show_themed").title("A themed page"),
         // A themed page with sections, for a section menu tile (B626).
         MenuRoute::route("GET", "/tpa/sections", "show_sections").title("A page with sections"),
+        // A themed page holding the kernel's map markup (B627): the kernel
+        // attaches the map behaviour and lets this page load tiles.
+        MenuRoute::route("GET", "/tpa/map", "show_map").title("Places to visit"),
         // Status messages for the visitor (`ApiResponse::messages`, B85b):
         // a JSON answer whose messages show on the next page, and a themed
         // page that shows its own at once. Public, like the forms above.
@@ -154,9 +157,10 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
         "show_tree" => show_tree(),
         "show_themed" => show_themed(),
         "show_sections" => show_sections(),
+        "show_map" => show_map(&request),
         "send_message" => send_message(),
         "show_themed_message" => show_themed_message(),
-        "show_admin_dashboard" => show_admin_dashboard(),
+        "show_admin_dashboard" => show_admin_dashboard(&request),
         "upload_attachment" => upload_attachment(&request),
         "echo_upload" => echo_upload(&request),
         "echo_headers" => ApiResponse::json(&request.headers)
@@ -291,6 +295,90 @@ fn show_sections() -> ApiResponse {
     )
 }
 
+/// The places the map page draws: a name (one with markup and quotes in
+/// it), a latitude and a longitude.
+const PLACES: &[(&str, f64, f64)] = &[
+    ("Mercato & Duomo, San Gimignano", 43.4677, 11.0432),
+    ("Torre \"Grossa\" <b>viewpoint</b>", 43.5480, 11.0410),
+    ("Monteriggioni", 43.3896, 11.2235),
+    ("Volterra", 43.4022, 10.8609),
+];
+
+/// Escape text for HTML, as a plugin writing the map markup must.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// The map of four places at `height`, each with its "open in maps" menu, written to
+/// the kernel's markup contract (B627, `docs/design/display.md`, "Maps"). It
+/// names no tile server: it cannot.
+fn map_markup(height: &str) -> String {
+    let mut places = String::new();
+    for (n, (name, lat, lon)) in PLACES.iter().enumerate() {
+        let name = escape(name);
+        let number = n + 1;
+        places.push_str(&format!(
+            "<li class=\"map__place\" data-lat=\"{lat}\" data-lon=\"{lon}\" data-number=\"{number}\">\
+             <span class=\"map__name\">{name}</span>\
+             <details class=\"look-maps\" data-behaviour=\"open_in_maps\">\
+             <summary class=\"look-maps__button\"><span class=\"look-maps__label\">{name}</span></summary>\
+             <div class=\"look-maps__menu\"><ul class=\"look-maps__links\">\
+             <li><a class=\"look-maps__link look-maps__link--apple\" \
+             href=\"https://maps.apple.com/directions?destination={lat},{lon}&amp;mode=driving\" \
+             rel=\"noopener\">Apple Maps</a></li>\
+             <li><a class=\"look-maps__link look-maps__link--google\" \
+             href=\"https://www.google.com/maps/dir/?api=1&amp;destination={lat},{lon}&amp;travelmode=driving\" \
+             rel=\"noopener\">Google Maps</a></li>\
+             </ul></div></details></li>"
+        ));
+    }
+    format!(
+        "<div class=\"map map--{height}\" data-behaviour=\"map\" role=\"region\" \
+         aria-label=\"Map: places to visit\"><ol class=\"map__places\">{places}</ol></div>"
+    )
+}
+
+/// Markup that only looks like a map to a pattern over text: the map in a
+/// comment, inside another attribute's value and in a template's inert
+/// content. A browser builds no map from any of it.
+const NOT_A_MAP: &str = "<!-- <div data-behaviour=\"map\"></div> -->\
+     <p title='<div data-behaviour=\"map\">'>A title with markup in it.</p>\
+     <template><div data-behaviour=\"map\"></div></template>";
+
+/// A themed page with a map of four places ([`map_markup`]). With
+/// `?missing` the same page answers 404; with `?not-a-map` it holds only
+/// [`NOT_A_MAP`]; with `?far` the map comes after many paragraphs, well
+/// below the window; with `?small` it is drawn at the small height.
+fn show_map(request: &ApiRequest) -> ApiResponse {
+    let height = if request.query.contains_key("small") {
+        "small"
+    } else {
+        "large"
+    };
+    let map = if request.query.contains_key("not-a-map") {
+        NOT_A_MAP.to_string()
+    } else {
+        map_markup(height)
+    };
+    let far = if request.query.contains_key("far") {
+        (1..=80)
+            .map(|n| format!("<p>Paragraph {n} before the map.</p>"))
+            .collect::<String>()
+    } else {
+        String::new()
+    };
+    let body = format!("<p id=\"plugin-content\">Four places near the house.</p>{far}{map}");
+    let mut response = ApiResponse::themed("Places to visit", &body);
+    if request.query.contains_key("missing") {
+        response.status = 404;
+    }
+    response
+}
+
 /// A JSON answer carrying two status messages, shown on the visitor's next
 /// page. The second has a brace in it, which is text, not a placeholder.
 fn send_message() -> ApiResponse {
@@ -309,11 +397,15 @@ fn show_themed_message() -> ApiResponse {
 /// `page--admin.html` with the kernel's sidebar (BL-162) — the route itself
 /// still checks [`PERM_WRITE`] before this is ever called, exactly as the
 /// sidebar link's permission says to expect.
-fn show_admin_dashboard() -> ApiResponse {
-    ApiResponse::themed(
-        "TPA Dashboard",
-        "<p id=\"tpa-admin-content\">Notes written through the test plugin API.</p>",
-    )
+fn show_admin_dashboard(request: &ApiRequest) -> ApiResponse {
+    let mut body =
+        String::from("<p id=\"tpa-admin-content\">Notes written through the test plugin API.</p>");
+    // With `?map`, the map markup of `/tpa/map` (B627): an admin page
+    // draws no page behaviours, so it stays a list and loads no tiles.
+    if request.query.contains_key("map") {
+        body.push_str(&map_markup("large"));
+    }
+    ApiResponse::themed("TPA Dashboard", &body)
 }
 
 /// Attach an uploaded file to a `conference` item's `field_logo` (B182).
@@ -714,8 +806,10 @@ mod tests {
     fn the_menu_declares_its_page_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "route").collect();
-        assert_eq!(api.len(), 19);
+        // 18, and the map page (B627).
+        assert_eq!(api.len(), 20);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
+        assert!(api.iter().any(|m| m.callback == "show_map"));
         assert_eq!(
             api.iter()
                 .find(|m| m.callback == "upload_attachment")

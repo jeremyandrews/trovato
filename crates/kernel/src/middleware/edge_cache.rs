@@ -812,7 +812,14 @@ pub async fn set_cache_headers(
     let (method_is_get_or_head, has_session_cookie, has_authorization) = request_facts(&request);
 
     let collected: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
-    let mut response = crate::edge_cache::tags::scope(collected.clone(), next.run(request)).await;
+    // Whether the page drew a map rides on the response as an extension
+    // (`security_headers::MapPolicy`), made here, inside the page cache's
+    // store below and the security headers outside.
+    let mut response = crate::edge_cache::tags::scope(
+        collected.clone(),
+        crate::middleware::security_headers::scope_map_page(next.run(request)),
+    )
+    .await;
 
     let settings = &state.runtime().edge_cache;
     let facts = layer_facts(

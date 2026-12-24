@@ -61,8 +61,9 @@ impl Point {
     }
 }
 
-/// One coordinate as a link writes it.
-fn degrees(value: f64) -> String {
+/// One coordinate as a link or a map writes it: at most six decimals, no
+/// trailing zeros.
+pub(super) fn degrees(value: f64) -> String {
     let text = format!("{value:.6}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     if text == "-0" {
@@ -168,25 +169,14 @@ fn part_point(value: &Value) -> Option<(Point, Option<String>)> {
     Some((point, label))
 }
 
-/// The values the template draws, one per point: `{label, button, lat,
-/// lon, origin_label, links: [{kind, href}]}`. A value that holds no point
-/// in range is left out.
-pub fn prepare(
+/// The places a value list holds, each with the name it is shown by
+/// (`label_field`, else the point's own `label`, else the item's title). A
+/// value that holds no point in range is left out.
+pub fn located(
     input: &DisplayInput<'_>,
     settings: &Map<String, Value>,
     values: &[Value],
-) -> Vec<Value> {
-    let text = |key: &str| settings.get(key).and_then(Value::as_str).unwrap_or("");
-    let flag = |key: &str, fallback: bool| {
-        settings
-            .get(key)
-            .and_then(Value::as_bool)
-            .unwrap_or(fallback)
-    };
-    let from = origin(settings);
-    let origin_label = from
-        .map(|_| text("origin_label").trim().to_string())
-        .filter(|l| !l.is_empty());
+) -> Vec<(Point, String)> {
     let label_field = sibling(input, settings, "label_field")
         .and_then(stored_text)
         .map(|l| l.trim().to_string())
@@ -200,16 +190,6 @@ pub fn prepare(
         .is_some_and(|name| !name.trim().is_empty());
     let latitude = sibling(input, settings, "latitude_field").and_then(number);
     let longitude = sibling(input, settings, "longitude_field").and_then(number);
-    let shown_number = (text("button") == "number")
-        .then(|| sibling(input, settings, "number_field").and_then(number))
-        .flatten()
-        .map(|n| {
-            if n.fract() == 0.0 && n.abs() < 1e15 {
-                format!("{}", n as i64)
-            } else {
-                degrees(n)
-            }
-        });
 
     let points: Vec<(Point, Option<String>)> = if names_latitude || !values.iter().any(is_point) {
         // Numbers (`43.1`, or `{"value": 43.1}` as a Float may be stored):
@@ -230,7 +210,6 @@ pub fn prepare(
     } else {
         values.iter().filter_map(part_point).collect()
     };
-
     points
         .into_iter()
         .map(|(point, own_label)| {
@@ -238,18 +217,61 @@ pub fn prepare(
                 .clone()
                 .or(own_label)
                 .unwrap_or_else(|| input.item.title.clone());
-            let mut links = Vec::new();
-            if flag("apple", true) {
-                links.push(json!({ "kind": "apple", "href": apple_url(point, from) }));
-            }
-            if flag("google", true) {
-                links.push(json!({ "kind": "google", "href": google_url(point, from) }));
-            }
-            if flag("openstreetmap", false) {
-                links.push(
-                    json!({ "kind": "openstreetmap", "href": openstreetmap_url(point, from) }),
-                );
-            }
+            (point, label)
+        })
+        .collect()
+}
+
+/// The menu's links to `point`, `[{kind, href}]`, as the `apple`, `google`
+/// and `openstreetmap` settings ask, with directions from the builder's
+/// start when one is set.
+pub fn links(point: Point, settings: &Map<String, Value>) -> Vec<Value> {
+    let flag = |key: &str, fallback: bool| {
+        settings
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(fallback)
+    };
+    let from = origin(settings);
+    let mut links = Vec::new();
+    if flag("apple", true) {
+        links.push(json!({ "kind": "apple", "href": apple_url(point, from) }));
+    }
+    if flag("google", true) {
+        links.push(json!({ "kind": "google", "href": google_url(point, from) }));
+    }
+    if flag("openstreetmap", false) {
+        links.push(json!({ "kind": "openstreetmap", "href": openstreetmap_url(point, from) }));
+    }
+    links
+}
+
+/// The name of the builder's start, when a start is set and named.
+pub fn origin_label(settings: &Map<String, Value>) -> Option<String> {
+    origin(settings)
+        .and_then(|_| settings.get("origin_label").and_then(Value::as_str))
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+}
+
+/// The values the template draws, one per point: `{label, button, lat,
+/// lon, origin_label, links: [{kind, href}]}`. A value that holds no point
+/// in range is left out.
+pub fn prepare(
+    input: &DisplayInput<'_>,
+    settings: &Map<String, Value>,
+    values: &[Value],
+) -> Vec<Value> {
+    let text = |key: &str| settings.get(key).and_then(Value::as_str).unwrap_or("");
+    let origin_label = origin_label(settings);
+    let shown_number = (text("button") == "number")
+        .then(|| sibling(input, settings, "number_field").and_then(number))
+        .flatten()
+        .map(shown);
+
+    located(input, settings, values)
+        .into_iter()
+        .map(|(point, label)| {
             json!({
                 "label": label,
                 "button": shown_number.clone().unwrap_or_else(|| label.clone()),
@@ -257,11 +279,21 @@ pub fn prepare(
                 "lat": degrees(point.lat),
                 "lon": degrees(point.lon),
                 "origin_label": origin_label,
-                "links": links,
+                "links": links(point, settings),
             })
         })
         .filter(|v| v["links"].as_array().is_some_and(|l| !l.is_empty()))
         .collect()
+}
+
+/// A number as a button shows it: a whole number without decimals, else to
+/// at most six.
+fn shown(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        degrees(n)
+    }
 }
 
 #[cfg(test)]

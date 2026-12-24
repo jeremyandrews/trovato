@@ -45,7 +45,7 @@ Three real blogs are the reference readers for every decision here:
 | (g) | Cronaca | (f) |
 | (h) | Pietra and Bolina | (f) |
 | (i) | Rivista and Pellicola | (f) |
-| (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); uploads on sites other than the default tenant's wait for BG4e |
+| (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c), and media items (BG15ca) |
 | (k) | Theme gallery and customise screen controls | (d), (e), (j) |
 | (l) | Owner only preview route, preview stylesheet, the one frame header override | (k) |
 | (m) | Manuale, in three runs: BG46a (this design and palette aware code highlighting), BG46b (the theme, its docs navigation and in page contents), BG46c (the demo site and the palettes' final numbers); lands before (k) | (f), (g) |
@@ -457,13 +457,11 @@ only where a theme lists them.
 | `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser; the teaser carries the list image only in `log`, `cards`, `sections` and `grid`, never in `dense` or `titles`, and only in a theme that lists `featured_images` with it set to `on`, so Cronaca's `cards` have no image) and the grouping (`sections` by the four categories with the most recent posts, `titles` by year with an `h2` per year, otherwise none); never a template per value |
 | `featured_images` | structural | at most `on`, `off`; a theme may list only `on` (Pellicola does); Bolina, Pietra and Rivista list `on`, `off` (default `on`); Manuale lists `on`, `off` (default `off`); Cronaca and Foglio do not list it and show no list images | a class on `<body>`; `off` hides the item's image in lists and signatures, never on the post page |
 
-**Uploads and alt text are part (j)'s, not part (b)'s.** `logo`, `logo_dark`,
-`header_image`, `favicon`, `logo_alt`, `header_image_alt` and
-`header_image_decorative` are not in part (b)'s schema, validator or
-`theme.toml` parsing: files and media are about to become items with fields,
-and alt text lives on the media item. Part (j) designs them again after that
-move (see "Uploaded images"); until then a settings write naming one is
-refused as an unknown key, and a stored one is ignored on read.
+**The four images.** `logo`, `logo_dark`, `header_image` and `favicon` each
+hold the id of a media item of the site, or are absent, and
+`header_image_decorative` is a yes or no. A theme cannot set one in its
+`[defaults]`. There is no key for alternative text: it is the media item's
+own field. See "Uploaded images (part (j))" for what an id must be.
 
 **Content fields themes read.** By machine name, when the item's type has
 them: `field_image` (the featured image; otherwise, in teaser shapes and
@@ -652,31 +650,40 @@ scheduled theme changes, settings import and export (BL candidates later).
 ### Uploaded images (part (j))
 
 - Logo (with an optional dark mode logo), header image and favicon are the
-  only settings that hold an uploaded file. Each is uploaded through the
-  tenant scoped `FileService` path with the existing MIME allowlist
-  unchanged: SVG stays refused; favicon is PNG only, square, 32 to 512 pixels.
-  Caps: logo and dark logo at most 512 KB and 2000 by 1000 pixels; header
-  image at most 4 MB and 4000 by 2000 pixels; favicon at most 256 KB. Pixel
-  caps are checked from the decoded header before the whole image is decoded.
-- The setting stores the file id. On write and on read the file must belong
-  to the same site (`file_managed.tenant_id == site`, never the URI prefix),
-  have `filemime` in `image/jpeg`, `image/png`, `image/gif`, `image/webp`
-  (favicon `image/png` only), meet its slot's size and pixel caps (so a reused
-  file id cannot skip them), and not be deleted; otherwise the field falls
-  back to none. On write the file's `owner_id` must also be the acting user or
-  a network administrator, so an owner cannot publish another author's
-  unattached upload. The upload is stored `Permanent`, so temporary file
-  cleanup never removes it; a reused `Temporary` file id is promoted to
-  `Permanent` in the same transaction as the settings write. A replaced logo
-  or image is deleted when no other setting or item references it.
+  only settings that name an upload. The setting stores the id of a **media
+  item** of the site (an item of kind `media` whose type's source is
+  `image`), whose file and alternative text are the image's.
+- An upload on the appearance page goes through the tenant scoped
+  `FileService` with the existing MIME allowlist unchanged: SVG stays
+  refused; the favicon is PNG only, square, 32 to 512 pixels. Caps: logo and
+  dark logo at most 512 KB and 2000 by 1000 pixels; header image at most 4 MB
+  and 4000 by 2000 pixels; favicon at most 256 KB. Pixel caps are read from
+  the image's header, before anything decodes the whole of it.
+- The file then becomes an unpublished media item of the default image type
+  (`image`), owned by the acting user, through the same adoption every media
+  item's file goes through, which also makes it `Permanent`, in the same
+  transaction as the settings write.
+- On write and on read the media item must be live and belong to the same
+  site, hold its own permanent file, and meet its slot's type, size and pixel
+  caps and its rule for alternative text (so an id reused from another slot
+  cannot skip them). A write that fails is refused; a stored id that stops
+  passing reads as no image, never as an error page. On write the media item
+  must also be the acting user's own, be the one already stored there, or the
+  writer be a network administrator, so an owner cannot publish another
+  person's unpublished upload by its id.
+- A replaced or removed media item is deleted, with its file, when it is
+  unpublished and no item, and no other theme's saved settings on the site,
+  uses it. A revision of the site theme kept as history is not counted: see
+  "Part (j): what this run built".
 - **Serving.** `ItemService::servable_files` keeps its rule unchanged for
   every other file (today a managed file with no item reference is served
-  only to its signed in owner or an administrator). The one addition: a file is servable to
-  anyone when it is, at that moment, the validated value of an upload setting
-  of the site that owns it (`file_managed.tenant_id`), saved for that site's current theme (`theme_settings.<resolved theme>`, not a theme saved for later), read from the per
-  tenant theme map, and the request's tenant is that site. `Permanent` status
-  alone never makes a file public. When a setting changes or the theme map
-  drops the file, the grant ends with it. A granted file is sent with
+  only to its signed in owner or an administrator), and still decides which files a person
+  may attach to an item or sees in one. The one addition is where a file's bytes
+  are asked for (`ItemService::file_access`): anyone may fetch a file that is,
+  at that moment, the validated value of an upload setting
+  of the site that owns it (`file_managed.tenant_id`), saved for that site's current theme (`theme_settings.<resolved theme>`, not a theme saved for later), and the request's tenant is that site. `Permanent` status
+  alone never makes a file public. When a setting or the site's theme
+  changes, the grant ends with it. A granted file is sent with
   `Cache-Control: private, max-age=300`, not the `public` week other files
   get, so no shared cache keeps a replaced logo or serves one site's logo
   under another site's host. Theme images are linked only by their original
@@ -684,27 +691,15 @@ scheduled theme changes, settings import and export (BL candidates later).
   granted file. Test (j): an unreferenced
   `Permanent` file stays 404 to anonymous; the current logo is 200 on its own
   site's host and 404 on another site's host.
-- **Known gap on `b5356190`:** `FileService::store`'s INSERT does not write
-  `tenant_id`, so every `file_managed` row carries the column default, the
-  default tenant, whatever site uploaded it. Cross site file isolation in
-  storage is BG4e's work, and part (j) does not take it on: it does not
-  touch that INSERT or the existing upload routes. Part (j) never trusts the
-  column as it is today. Until BG4e merges, upload settings are accepted
-  only on the default tenant's site (a single site or self hosted install,
-  where every file is that site's anyway, and where the `owner_id` check
-  still means an owner can name only their own uploads); on any other site the screen
-  hides the four upload controls and a write that names a file is refused,
-  so no site can name a file it cannot be shown to own. Once BG4e merges,
-  the same ownership check (`file_managed.tenant_id == site`) holds for
-  every site, the gate comes off, and part (j) adds its cross site upload
-  test then (site A's owner cannot set site B's file id, by id guess or by
-  replay).
+- There is no gate on which sites may upload. The one this section once had,
+  for file rows that did not record their site, went with the work that made
+  every upload carry its own (`FileService::upload` stores
+  `tenant_scope::write_tenant()`).
 - Uploaded images are served from the site's own origin. When file storage
   is S3 with a `base_url` on another host, the theme images are still linked
   through the origin's file route, and no CSP source is added for them.
 - When no dark logo is given, dark mode shows the site name as text instead
-  of the logo image (a light logo on a dark page is the common failure). The
-  customise screen's dark toggle shows this before saving.
+  of the logo image (a light logo on a dark page is the common failure).
 - Logo alt text is required. The header image takes alt text or the
   "decorative" checkbox, which renders `alt=""`; the screen asks for one or
   the other and refuses to save with neither. Alt text is bounded plain text,
@@ -2477,7 +2472,7 @@ assertion is shown failing in the pull request, then restored).
 | (d) | Owner scheme against reader choice (none stored, light, dark, device) and device mode (3 × 4 × 2): "Device" follows the device even on a site fixed to the other mode, and with none stored the page follows the owner's setting; every colour property `base.css` reads (every `var(--x)` except `--radius*`, `--shadow*`, `--transition*`) is set by every palette in both modes, and every pair it draws meets its threshold. |
 | (e) | The licence check script fails on each fixture; the two family cap is refused on write. |
 | (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
-| (j) | Upload ownership: before BG4e merges, an upload setting written on any site but the default tenant's is refused; a deleted file, an SVG, an oversized image and another user's unattached upload are each refused; once BG4e merges, a file id from another site (by id guess or by replay) is refused, added in part (j) then; a dark mode without a dark logo renders the name as text. |
+| (j) | Upload ownership: a deleted media item, an SVG, an oversized image, another person's unpublished media and a media item of another site (by id guess and by replay) are each refused; a dark mode without a dark logo renders the name as text. |
 | (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own site's host and 404 on another site's host; a replaced logo stops being served. |
 | (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, own colours moved or refused, a code font switch, and Save, Discard or Reset, axe clean. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
@@ -4209,8 +4204,8 @@ count published comments and loaded it with the list.
   first, then the newest, each whole, up to the listing's limit and with no
   further pages, as the promoted list is under every theme. The
   `centered` header names the site, so the front page's own `h1` is kept for
-  assistive technology but not shown. `photo` draws as `centered` until part
-  (j) uploads a header image.
+  assistive technology but not shown. `photo` draws as `centered` until the
+  site uploads a header image (part (j)).
 - **The lead photo** keeps its own ratio and is never cropped: it is fitted
   (`object-fit: contain`) inside a box the width of the text and 3:2, at
   most 70vh tall. The kernel stores no image size, so a box the photo's own
@@ -4369,7 +4364,7 @@ seed now gives it three.
   main column (a container query, so a sidebar narrows them too), captions
   under them in muted text at the measure. The header is the site's name
   and navigation on the page colour over one rule; `photo` draws the same
-  until part (j) uploads a header image. The sidebar option places the
+  until the site uploads a header image (part (j)). The sidebar option places the
   `sidebar` region: `right` sets it beside the main column from 48rem, the
   second sidebar under the first, and `none` (and every phone) puts both
   after the content at full width; a page with no sidebar tile has no
@@ -4435,6 +4430,64 @@ seed now gives it three.
   image rule takes a File field only, for every theme, so that fallback
   changes Foglio's and stock's cards as well and belongs to the change
   that builds it for all of them.
+
+## Part (j): what this run built
+
+BG27j. The logo, the dark mode logo, the header image and the favicon, from
+the appearance page to every theme's header. Tests:
+`crates/kernel/tests/theme_uploads_test.rs` and
+`tests/admin-a11y/specs/theme-images.spec.mjs`.
+
+- **One check.** `crates/kernel/src/theme/uploads.rs` holds the rules for a
+  slot (`judge`). Every write runs it inside its own transaction, under the
+  site's theme lock, and every read runs it again: the theme map resolves each
+  site's images when it is built, so a page shows only images that pass. Whose
+  media item it is, beyond being the site's, is asked on a write only.
+- **The write paths**, each of which goes through that check: the images form
+  (`uploads::save`, by the tool `theme_images_set`); the customise screen's
+  Save, Save and use, and Reset; `trovato theme set --settings` (all through
+  `choice::write_by`); and a configuration import, for the default site and
+  for `--site`, which saves settings that name images after the items they
+  may name, and checks only the image settings: the rest is read leniently, as
+  before, and a theme not installed yet is not known to lack the header image.
+  The customise screen does not show the images yet, so its saves
+  and its Reset keep them.
+- **The form** is a section of `/admin/appearance`, "Logo and images", for the
+  theme the site wears. It posts to `/admin/appearance/images`. The header
+  image is there only in a theme that lists `photo`. Uploading one
+  also sets the theme's header style to `photo`, the one that shows it, since
+  no screen offers the style yet; Reset keeps the style with the image.
+  Changing only the words describes the same media item again, as a revision, which for an image someone
+  else added takes the right to edit it. With the Media plugin
+  off there is no type to make an image of, and the section says so.
+- **Serving.** A theme image is granted in `ItemService::file_access`, which
+  the file route and the image style route ask: the theme map says which files
+  may be one, and the rows at that moment say which theme the site wears and
+  whether its settings still name the file. The answer also says that the file
+  is a theme image, so a download already let through keeps its private
+  `Cache-Control` when the logo is replaced meanwhile. So a replaced logo, or
+  one of a theme no longer worn, stops at once on every server, and a new one starts on
+  another server when that server's map is rebuilt, moments later. A header
+  image is served while it is stored for the current theme, also when another
+  header style is chosen and no page prints it.
+- **Templates.** `elements/site-logo.html` is what the link to the front page
+  holds and `elements/header-image.html` is the photo, below the header's own
+  rows and its `header` tiles, above `navigation`. A template asks
+  `site_images()` for them: `logo`, `logo_dark`, `header_image` and
+  `favicon`, each null or `src`, `mime`, `width`, `height` and `alt`. It is
+  empty in the administration, which keeps its own mark and favicon. Which of
+  the two logos shows is CSS alone, on the same selectors a palette's dark
+  colours use.
+- **Locanda's front page** leads with a photo of its own, on a ground that is
+  dark in both modes. When it has one, the header image is left to the other
+  pages, and the header shows the dark mode logo or the name.
+- **For part (o).** Its plan counts every retained revision of a site theme as
+  a use of an image. This part does not: a replaced media item goes when
+  nothing live uses it, and an earlier revision brought back shows no image in
+  its place. Part (o)'s editor has to keep what its revisions name before it
+  offers a restore.
+- **Not built here:** choosing an image the site already has, and the
+  customise screen's Header and images group.
 
 ## Locanda: a base theme for local venues
 

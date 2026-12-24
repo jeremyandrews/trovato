@@ -93,6 +93,8 @@
     </div>
     {% set region_name = "header" %}{% set region_class = "container" %}
     {% include "elements/region.html" %}
+    {#- The front page leads with a photo of its own, when it has one. -#}
+    {% if front_hero is not defined %}{% include "elements/header-image.html" %}{% endif %}
 </div>
 
 {# ═══ Navigation Slot ═══ #}

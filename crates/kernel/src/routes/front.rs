@@ -87,7 +87,13 @@ pub(crate) async fn render_front_page(
     let content = listing.html;
 
     let mut context = tera::Context::new();
-    super::helpers::merge_page_assets(state.theme(), &mut context, &[], &listing.scripts);
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &[],
+        &listing.scripts,
+        state.runtime().map_tiles.as_ref(),
+    );
     // The newest post, for a theme that draws a signature from it.
     if let Some(latest) = &listing.latest {
         context.insert("latest", latest);

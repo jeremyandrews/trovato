@@ -2687,6 +2687,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     let storage = config_storage::DirectConfigStorage::new(pool.clone())
         .with_files(files)
         .with_plugins(plugins)
+        .with_themes(config.themes_dirs.clone())
         // Feed paths are compared per site only where sites are served apart.
         .with_host_mode(matches!(
             config.runtime.tenant_resolution,

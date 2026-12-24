@@ -709,7 +709,13 @@ pub async fn inject_site_context_with_sections(
     // The stylesheets and modules the tiles' spreads need, beside the
     // page's own.
     let (stylesheets, scripts) = tile_assets.take();
-    merge_page_assets(state.theme(), context, &stylesheets, &scripts);
+    merge_page_assets(
+        state.theme(),
+        context,
+        &stylesheets,
+        &scripts,
+        state.runtime().map_tiles.as_ref(),
+    );
     context.insert("current_path", &path);
 
     // The status messages waiting for this session (`routes::flash`), shown
@@ -728,32 +734,92 @@ pub async fn inject_site_context_with_sections(
 /// `page_stylesheets` (`<link rel="stylesheet">`) and `display_behaviours`
 /// (`<script type="module">`, same origin, as the Content Security Policy
 /// allows), each once and after what the page already holds. The one way a
-/// look, a spread, a page builder component or a tile attaches an asset: only
-/// on a page that uses it, each address with its version.
+/// look, a spread, a page builder component, a tile, a page a plugin draws
+/// or the page itself attaches an asset: only on a page that uses it, each
+/// address with its version.
+///
+/// A page whose modules hold the `map` behaviour's is a page with a map
+/// (`docs/design/display.md`, "Maps"). With `tiles`, the install's tile
+/// server, it gains Leaflet's stylesheet and `map_tiles`, what the map
+/// module draws on, and the response is marked so the page may load tiles
+/// from that server and no other
+/// (`middleware::security_headers::record_map_page`). With maps off
+/// (`None`) the map module is not attached at all: the page shows the list
+/// of places and their links, as it does without script.
 pub fn merge_page_assets(
     theme: &crate::theme::ThemeEngine,
     context: &mut tera::Context,
     stylesheets: &[String],
     scripts: &[String],
+    tiles: Option<&crate::display::map::MapTiles>,
 ) {
-    for (key, add) in [
-        ("page_stylesheets", stylesheets),
-        ("display_behaviours", scripts),
-    ] {
-        if add.is_empty() {
-            continue;
+    merge_assets_with(context, stylesheets, scripts, tiles, &|address| {
+        theme.asset_address(address)
+    });
+}
+
+/// [`merge_page_assets`] with the versioning given: what the unit tests drive.
+fn merge_assets_with(
+    context: &mut tera::Context,
+    stylesheets: &[String],
+    scripts: &[String],
+    tiles: Option<&crate::display::map::MapTiles>,
+    versioned: &dyn Fn(&str) -> String,
+) {
+    use crate::display::behaviour::{Behaviour, MAP_LEAFLET, MAP_SCRIPT};
+    if stylesheets.is_empty() && scripts.is_empty() {
+        return;
+    }
+    // A module address, its version `?v=…` aside, that is the map's.
+    let is_map = |address: &String| address.split('?').next() == Some(MAP_SCRIPT.as_str());
+    let current = |context: &mut tera::Context, key: &str| -> Vec<String> {
+        context
+            .remove(key)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    };
+    let had_sheets = context.contains_key("page_stylesheets");
+    let had_modules = context.contains_key("display_behaviours");
+    let mut sheets = current(context, "page_stylesheets");
+    let mut modules = current(context, "display_behaviours");
+    let add = |list: &mut Vec<String>, item: &str| {
+        let address = versioned(item);
+        if !list.contains(&address) {
+            list.push(address);
         }
-        let mut list: Vec<String> = context
-            .get(key)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        for item in add {
-            let address = theme.asset_address(item);
-            if !list.contains(&address) {
-                list.push(address);
+    };
+    for item in scripts {
+        add(&mut modules, item);
+    }
+    for item in stylesheets {
+        add(&mut sheets, item);
+    }
+    if modules.iter().any(is_map) {
+        match tiles {
+            Some(tiles) => {
+                let used = [Behaviour::Map].into_iter().collect();
+                for item in crate::display::behaviour::stylesheets(&used) {
+                    add(&mut sheets, &item);
+                }
+                context.insert(
+                    "map_tiles",
+                    &serde_json::json!({
+                        "url": tiles.url(),
+                        "attribution": tiles.attribution(),
+                        "attribution_url": tiles.attribution_url(),
+                        "leaflet": versioned(MAP_LEAFLET),
+                    }),
+                );
+                crate::middleware::security_headers::record_map_page();
             }
+            None => modules.retain(|m| !is_map(m)),
         }
-        context.insert(key, &list);
+    }
+    if !sheets.is_empty() || had_sheets {
+        context.insert("page_stylesheets", &sheets);
+    }
+    if !modules.is_empty() || had_modules {
+        context.insert("display_behaviours", &modules);
     }
 }
 
@@ -2394,6 +2460,111 @@ fn is_local_path(url: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// A version on every address, as the theme engine writes one.
+    fn versioned(address: &str) -> String {
+        format!("{address}?v=1")
+    }
+
+    fn list(context: &tera::Context, key: &str) -> Vec<String> {
+        context
+            .get(key)
+            .map(|v| serde_json::from_value(v.clone()).unwrap())
+            .unwrap_or_default()
+    }
+
+    /// A page whose modules hold the map's gains Leaflet's stylesheet and
+    /// the tile server, and is marked as a map page; one without gains
+    /// neither, and is not.
+    #[tokio::test]
+    async fn only_a_page_with_a_map_gains_its_stylesheet_tiles_and_policy() {
+        use crate::display::behaviour::{Behaviour, scripts};
+        let tiles = crate::display::map::MapTiles::default();
+        let map: std::collections::BTreeSet<_> = [Behaviour::Map].into_iter().collect();
+        let response = crate::middleware::security_headers::scope_map_page(async {
+            let mut context = tera::Context::new();
+            merge_assets_with(&mut context, &[], &scripts(&map), Some(&tiles), &versioned);
+            assert_eq!(
+                list(&context, "display_behaviours"),
+                [
+                    "/static/js/behaviours/open-in-maps.js?v=1",
+                    "/static/js/behaviours/map.js?v=1"
+                ]
+            );
+            assert_eq!(
+                list(&context, "page_stylesheets"),
+                ["/static/vendor/leaflet/leaflet.css?v=1"]
+            );
+            let written = context.get("map_tiles").unwrap();
+            assert_eq!(
+                written["url"],
+                "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+            );
+            assert_eq!(written["attribution"], "© OpenStreetMap contributors");
+            assert_eq!(written["leaflet"], "/static/vendor/leaflet/leaflet.js?v=1");
+            axum::response::Response::new(axum::body::Body::empty())
+        })
+        .await;
+        assert!(
+            response
+                .extensions()
+                .get::<crate::middleware::security_headers::MapPolicy>()
+                .is_some()
+        );
+
+        let lightbox: std::collections::BTreeSet<_> = [Behaviour::Lightbox].into_iter().collect();
+        let response = crate::middleware::security_headers::scope_map_page(async {
+            let mut context = tera::Context::new();
+            merge_assets_with(
+                &mut context,
+                &[],
+                &scripts(&lightbox),
+                Some(&tiles),
+                &versioned,
+            );
+            assert_eq!(
+                list(&context, "display_behaviours"),
+                ["/static/js/behaviours/lightbox.js?v=1"]
+            );
+            assert!(context.get("page_stylesheets").is_none());
+            assert!(context.get("map_tiles").is_none());
+            axum::response::Response::new(axum::body::Body::empty())
+        })
+        .await;
+        assert!(
+            response
+                .extensions()
+                .get::<crate::middleware::security_headers::MapPolicy>()
+                .is_none()
+        );
+    }
+
+    /// Maps off for the install: the map module is not attached (the list of
+    /// places and their menus stays, as without script), and the page is no
+    /// map page.
+    #[tokio::test]
+    async fn with_maps_off_a_map_page_attaches_no_map() {
+        use crate::display::behaviour::{Behaviour, scripts};
+        let map: std::collections::BTreeSet<_> = [Behaviour::Map].into_iter().collect();
+        let response = crate::middleware::security_headers::scope_map_page(async {
+            let mut context = tera::Context::new();
+            merge_assets_with(&mut context, &[], &scripts(&map), None, &versioned);
+            assert_eq!(
+                list(&context, "display_behaviours"),
+                ["/static/js/behaviours/open-in-maps.js?v=1"]
+            );
+            assert!(context.get("page_stylesheets").is_none());
+            assert!(context.get("map_tiles").is_none());
+            axum::response::Response::new(axum::body::Body::empty())
+        })
+        .await;
+        assert!(
+            response
+                .extensions()
+                .get::<crate::middleware::security_headers::MapPolicy>()
+                .is_none()
+        );
+    }
 
     /// Site settings that could not be read refuse every AI feature; read
     /// settings with no switch row allow them.

@@ -200,6 +200,16 @@ body:has(.locanda-hero__photo) .site-branding__slogan {
     color: var(--locanda-on-ground-muted);
 }
 
+/* The ground is dark in both modes, so the dark mode logo stands on it, or
+   the name in type when there is none. */
+body:has(.locanda-hero__photo) .header .site-logo--light {
+    display: none;
+}
+
+body:has(.locanda-hero__photo) .header .site-logo--dark {
+    display: inline-block;
+}
+
 body:has(.locanda-hero__photo) .header :focus-visible {
     outline-color: var(--locanda-on-ground);
 }

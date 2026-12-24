@@ -138,7 +138,7 @@ trovato-kernel::comment_subject_test 4.6
 trovato-kernel::comment_thread_settings_test 6.2
 trovato-kernel::comment_trust_ladder_test 6.5
 trovato-kernel::config_admin_coverage_test 8.0
-trovato-kernel::config_import_test 58.0
+trovato-kernel::config_import_test 27.1
 trovato-kernel::config_storage_test 4.2
 trovato-kernel::contact_form_test 13.3
 trovato-kernel::content_lock_test 5.2
@@ -477,6 +477,7 @@ trovato-kernel::theme_choice_test 35.0 0.2
 trovato-kernel::theme_gallery_test 25.2 0.7
 trovato-kernel::theme_sheet_test 27.1 0.3
 trovato-kernel::theme_test 0.0
+trovato-kernel::theme_uploads_test 25.0
 trovato-kernel::tile_audience_test 4.7
 trovato-kernel::tile_search_form_test 4.3
 trovato-kernel::timer_bench_test 0.0

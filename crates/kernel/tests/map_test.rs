@@ -1,0 +1,493 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Maps (B627, `docs/design/display.md`, "Maps"): only a page that has a map
+//! may load tiles from the tile server, and that stays true when the page
+//! comes from the page cache.
+//!
+//! A page has a map when it draws the `map` look (an item page here) or when
+//! a plugin's page writes the map markup (`plugins/test_plugin_api`,
+//! `/tpa/map`). Such a page attaches the map module, Leaflet's stylesheet and
+//! the tile server the kernel names, and its policy's `img-src` gains the
+//! tile server's origin; every other page gains none of them.
+//!
+//! Requires Postgres + Redis and the fixture `.wasm` built into
+//! `plugins/test_plugin_api/` (`./scripts/ci-build-plugins.sh`).
+
+mod common;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use axum::response::Response;
+use common::{TestApp, run_test};
+use trovato_kernel::models::CreateItem;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::tap::UserContext;
+use trovato_sdk::types::{FieldDefinition, FieldType};
+use uuid::Uuid;
+
+const PLUGIN: &str = "test_plugin_api";
+const PLACE_TYPE: &str = "b627_map_place";
+const PLAIN_TYPE: &str = "b627_map_plain";
+const HOST: &str = "map-test.test";
+const TILES: &str = "https://tile.openstreetmap.org";
+const IMG_SRC_MAP: &str = "img-src 'self' data: https://tile.openstreetmap.org;";
+const IMG_SRC_PLAIN: &str = "img-src 'self' data:;";
+
+/// Maintenance mode answers every page 503: held shared, as the page cache
+/// tests do.
+static MAINTENANCE: common::SiteLock = common::SiteLock::new("maintenance_mode");
+
+/// The fixture plugin's status, which every target using it turns on and
+/// off again: one test at a time across them all (`plugin_api_test`).
+static PLUGIN_API: common::SiteLock = common::SiteLock::new("plugin_api");
+
+fn admin() -> UserContext {
+    UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
+}
+
+/// An app with the page cache on, the fixture plugin enabled (and disabled
+/// again when the test ends), and `customize` applied. Holds the plugin's
+/// turn and maintenance mode shared until the test's cleanups have run.
+async fn app(customize: impl FnOnce(&mut trovato_kernel::config::Config)) -> TestApp {
+    PLUGIN_API.hold().await;
+    MAINTENANCE.hold_shared().await;
+    trovato_test_utils::env::load_dotenv();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    common::ensure_database_migrated(&database_url).await;
+    // Enabled before the app is built, which lists the enabled plugins'
+    // routes.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("failed to connect for fixture setup");
+    trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "1.0.0")
+        .await
+        .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
+    sqlx::query("UPDATE plugin_status SET status = 1 WHERE name = $1")
+        .bind(PLUGIN)
+        .execute(&pool)
+        .await
+        .unwrap();
+    common::defer_cleanup(move || async move {
+        sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
+            .bind(PLUGIN)
+            .execute(&pool)
+            .await
+            .ok();
+        pool.close().await;
+    });
+    build(customize).await
+}
+
+/// An app over the shared database and Redis with the page cache on and
+/// `customize` applied: [`app`]'s, once the plugin is enabled, and a second
+/// app with other settings beside it.
+async fn build(customize: impl FnOnce(&mut trovato_kernel::config::Config)) -> TestApp {
+    let app = TestApp::with_config(|config| {
+        config.database_max_connections = 4;
+        config.runtime.page_cache.ttl_secs = 300;
+        config.runtime.edge_cache.max_age = 60;
+        config.runtime.edge_cache.s_maxage = 600;
+        if std::env::var_os("PLUGINS_DIR").is_none() {
+            config.plugins_dirs = vec![common::project_root().join("plugins")];
+        }
+        customize(config);
+    })
+    .await;
+    // The app keeps background tasks holding its pool: closed at the end.
+    let app_pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        app_pool.close().await;
+    });
+    app
+}
+
+/// Two types this target owns: places drawn with the `map` look in `full`,
+/// and a type with no map, removed with their items when the test ends.
+async fn types(app: &TestApp) {
+    let fields = vec![
+        FieldDefinition::new("field_lat", FieldType::Float),
+        FieldDefinition::new("field_lon", FieldType::Float),
+    ];
+    for (item_type, label, fields) in [
+        (PLACE_TYPE, "Map place probe", fields.clone()),
+        (PLAIN_TYPE, "Map plain probe", Vec::new()),
+    ] {
+        app.cleanup_content_type_on_exit(item_type);
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                .bind(item_type)
+                .execute(&pool)
+                .await;
+        });
+        app.state
+            .content_types()
+            .replace(
+                item_type,
+                label,
+                None,
+                serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+            )
+            .await
+            .unwrap();
+    }
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = trovato_kernel::display::store::delete(&pool, PLACE_TYPE, "full").await;
+    });
+    let lens: trovato_kernel::display::lens::LensConfig =
+        serde_json::from_value(serde_json::json!({
+            "fields": [
+                { "field": "title" },
+                { "field": "field_lat", "look": "map", "label": "hidden", "settings": {
+                    "longitude_field": "field_lon", "zoom": 16,
+                } },
+            ],
+        }))
+        .expect("the places' lens");
+    trovato_kernel::display::store::save(&app.db, PLACE_TYPE, "full", &lens, &fields)
+        .await
+        .unwrap()
+        .expect("a valid lens");
+}
+
+async fn item(app: &TestApp, item_type: &str, title: &str, fields: serde_json::Value) -> Uuid {
+    let id = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: item_type.to_string(),
+                title: title.to_string(),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(fields),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &admin(),
+        )
+        .await
+        .expect("create item")
+        .id;
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+            .bind(format!("/item/{id}"))
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    id
+}
+
+/// An anonymous GET with the target's host; a fresh query string on an item
+/// page so no earlier run's cache entry answers.
+async fn get(app: &TestApp, path: &str) -> Response {
+    app.request(
+        Request::get(path)
+            .header(header::HOST, HOST)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+fn unique(path: &str) -> String {
+    format!("{path}?map={}", Uuid::now_v7().simple())
+}
+
+fn policy(response: &Response) -> String {
+    response
+        .headers()
+        .get("content-security-policy")
+        .expect("every page has a policy")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+fn cache_marker(response: &Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-trovato-page-cache")
+        .map(|v| v.to_str().unwrap().to_string())
+}
+
+/// The page's HTML, a slash Tera wrote as `&#x2F;` read back as `/`, as a
+/// browser reads it, so an address is found however it was escaped.
+async fn body(response: Response) -> String {
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).replace("&#x2F;", "/")
+}
+
+/// What a page with a map carries and a page without one does not.
+fn assert_map_page(policy: &str, html: &str, what: &str) {
+    assert!(policy.contains(IMG_SRC_MAP), "{what}: {policy}");
+    for needle in [
+        "<script type=\"module\" src=\"/static/js/behaviours/map.js?v=",
+        "<script type=\"module\" src=\"/static/js/behaviours/open-in-maps.js?v=",
+        "<link rel=\"stylesheet\" href=\"/static/vendor/leaflet/leaflet.css?v=",
+        "data-trovato-map-tiles data-leaflet=\"/static/vendor/leaflet/leaflet.js?v=",
+        "data-behaviour=\"map\"",
+    ] {
+        assert!(html.contains(needle), "{what}: {needle} missing");
+    }
+}
+
+fn assert_no_map(policy: &str, html: &str, what: &str) {
+    assert!(policy.contains(IMG_SRC_PLAIN), "{what}: {policy}");
+    assert!(!policy.contains(TILES), "{what}: {policy}");
+    for needle in [
+        "behaviours/map.js",
+        "leaflet",
+        "data-trovato-map-tiles",
+        "tile.openstreetmap.org",
+    ] {
+        assert!(!html.contains(needle), "{what}: {needle} present");
+    }
+}
+
+/// An item page drawing the `map` look may load tiles, rendered and from the
+/// page cache alike; the same site's page without a map, and its front page,
+/// may not.
+#[test]
+fn a_map_page_loads_tiles_rendered_and_from_the_page_cache() {
+    run_test(async {
+        let app = app(|_| {}).await;
+        types(&app).await;
+        let place = item(
+            &app,
+            PLACE_TYPE,
+            "Torre \"Grossa\" <b>& co</b>",
+            serde_json::json!({ "field_lat": 43.4672, "field_lon": 11.0425 }),
+        )
+        .await;
+        let plain = item(&app, PLAIN_TYPE, "No map here", serde_json::json!({})).await;
+
+        let path = unique(&format!("/it/item/{place}"));
+        let first = get(&app, &path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(cache_marker(&first).as_deref(), Some("miss"));
+        let first_policy = policy(&first);
+        let first_body = body(first).await;
+        assert_map_page(&first_policy, &first_body, "rendered");
+        // The place's name is text: its markup and quotes are escaped.
+        assert!(
+            first_body.contains(
+                "<span class=\"map__name\">Torre &quot;Grossa&quot; &lt;b&gt;&amp; co&lt;/b&gt;</span>"
+            ),
+            "the escaped name"
+        );
+        assert!(!first_body.contains("<b>& co</b>"));
+        assert!(first_body.contains("data-lat=\"43.4672\" data-lon=\"11.0425\""));
+        assert!(first_body.contains("data-zoom=\"16\""));
+
+        let second = get(&app, &path).await;
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(cache_marker(&second).as_deref(), Some("hit"));
+        let second_policy = policy(&second);
+        assert_eq!(second_policy, first_policy);
+        let second_body = body(second).await;
+        assert_eq!(second_body, first_body);
+        assert_map_page(&second_policy, &second_body, "from the page cache");
+
+        let path = unique(&format!("/it/item/{plain}"));
+        for round in ["rendered", "from the page cache"] {
+            let response = get(&app, &path).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let p = policy(&response);
+            assert_no_map(
+                &p,
+                &body(response).await,
+                &format!("a page without a map, {round}"),
+            );
+        }
+
+        let front = get(&app, "/").await;
+        let p = policy(&front);
+        assert_no_map(&p, &body(front).await, "the front page");
+    });
+}
+
+/// A plugin's page holding the map markup gets the map behaviour, Leaflet's
+/// stylesheet, the kernel's tile server and the tile origin; one without the
+/// markup gets none of them, and neither does the map page answered as an
+/// error.
+#[test]
+fn a_plugin_page_with_the_map_markup_loads_tiles_and_no_other_does() {
+    run_test(async {
+        let app = app(|_| {}).await;
+
+        let map = get(&app, "/tpa/map").await;
+        assert_eq!(map.status(), StatusCode::OK);
+        let p = policy(&map);
+        let html = body(map).await;
+        assert_map_page(&p, &html, "the plugin's map page");
+        // The kernel's tile server, never one from the page.
+        assert!(
+            html.contains("data-url=\"https://tile.openstreetmap.org/{z}/{x}/{y}.png\""),
+            "the tile server"
+        );
+        assert!(html.contains("Torre &quot;Grossa&quot; &lt;b&gt;viewpoint&lt;/b&gt;"));
+
+        let plain = get(&app, "/tpa/themed").await;
+        assert_eq!(plain.status(), StatusCode::OK);
+        let p = policy(&plain);
+        assert_no_map(&p, &body(plain).await, "the plugin's page without a map");
+
+        let missing = get(&app, "/tpa/map?missing").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let p = policy(&missing);
+        assert!(
+            p.contains(IMG_SRC_PLAIN),
+            "an error page loads no tiles: {p}"
+        );
+        assert!(!p.contains(TILES), "{p}");
+    });
+}
+
+/// Markup that only looks like a map (in a comment, a script's text, another
+/// attribute's value) makes no page with a map: no module, no stylesheet, no
+/// tile server and no tile origin. Nor does the map markup on a plugin's
+/// admin page, which draws no page behaviours: there it stays its list.
+#[test]
+fn text_that_only_looks_like_a_map_and_an_admin_page_load_no_tiles() {
+    run_test(async {
+        let app = app(|_| {}).await;
+
+        let decoy = get(
+            &app,
+            &unique("/tpa/map").replace("?map=", "?not-a-map&map="),
+        )
+        .await;
+        assert_eq!(decoy.status(), StatusCode::OK);
+        let p = policy(&decoy);
+        let html = body(decoy).await;
+        assert!(
+            html.contains("A title with markup in it."),
+            "the decoy page"
+        );
+        assert_no_map(&p, &html, "a plugin's page naming a map only in text");
+
+        let (_id, cookies) = common::user_holding(
+            &app,
+            "b627admin",
+            &["access administration pages", "write test notes"],
+        )
+        .await;
+        let response = app
+            .request_with_cookies(
+                Request::get("/admin/tpa/dashboard?map")
+                    .header(header::HOST, HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let p = policy(&response);
+        let html = body(response).await;
+        assert!(
+            html.contains("tpa-admin-content"),
+            "the plugin's admin page"
+        );
+        assert!(
+            html.contains("<span class=\"map__name\">Monteriggioni</span>"),
+            "the list of places"
+        );
+        assert_no_map(&p, &html, "a plugin's admin page with the map markup");
+    });
+}
+
+/// An item page cached with a map is not served once the tile settings
+/// change: with maps turned off, the same address renders again, as a list
+/// with no map module and no tile origin; with another server, it names that
+/// one.
+#[test]
+fn a_cached_map_page_is_not_served_after_the_tile_settings_change() {
+    run_test(async {
+        let app = app(|_| {}).await;
+        types(&app).await;
+        let place = item(
+            &app,
+            PLACE_TYPE,
+            "Monteriggioni",
+            serde_json::json!({ "field_lat": 43.3896, "field_lon": 11.2235 }),
+        )
+        .await;
+        let path = unique(&format!("/it/item/{place}"));
+        let first = get(&app, &path).await;
+        assert_eq!(cache_marker(&first).as_deref(), Some("miss"));
+        let second = get(&app, &path).await;
+        assert_eq!(cache_marker(&second).as_deref(), Some("hit"));
+        let p = policy(&second);
+        assert_map_page(&p, &body(second).await, "cached with maps on");
+
+        let off = build(|config| config.runtime.map_tiles = None).await;
+        let response = get(&off, &path).await;
+        assert_ne!(cache_marker(&response).as_deref(), Some("hit"));
+        let p = policy(&response);
+        let html = body(response).await;
+        assert!(!p.contains(TILES), "{p}");
+        assert!(!html.contains("behaviours/map.js"), "maps off");
+        assert!(!html.contains("data-trovato-map-tiles"), "maps off");
+
+        let other = build(|config| {
+            let tiles = trovato_kernel::display::map::MapTiles::from_lookup(&|name| match name {
+                "MAP_TILE_URL" => Some("https://tiles.example.org/{z}/{x}/{y}.png".to_string()),
+                "MAP_TILE_ATTRIBUTION" => Some("Example tiles".to_string()),
+                _ => None,
+            })
+            .unwrap();
+            config.runtime.security_headers = config
+                .runtime
+                .security_headers
+                .clone()
+                .with_tile_origin(tiles.as_ref().map(|t| t.origin()));
+            config.runtime.map_tiles = tiles;
+        })
+        .await;
+        let response = get(&other, &path).await;
+        assert_ne!(cache_marker(&response).as_deref(), Some("hit"));
+        let p = policy(&response);
+        let html = body(response).await;
+        assert!(p.contains("https://tiles.example.org"), "{p}");
+        assert!(!p.contains(TILES), "{p}");
+        assert!(html.contains("data-url=\"https://tiles.example.org/{z}/{x}/{y}.png\""));
+        assert!(html.contains("Example tiles"));
+        assert!(!html.contains("tile.openstreetmap.org"));
+    });
+}
+
+/// Maps switched off for the install: a page with a map shows its places
+/// and their links, attaches no map module, stylesheet or tile server, and
+/// loads no tiles.
+#[test]
+fn with_maps_off_a_map_page_shows_its_places_and_loads_no_tiles() {
+    run_test(async {
+        let app = app(|config| config.runtime.map_tiles = None).await;
+        let map = get(&app, "/tpa/map").await;
+        assert_eq!(map.status(), StatusCode::OK);
+        let p = policy(&map);
+        let html = body(map).await;
+        assert!(p.contains(IMG_SRC_PLAIN), "{p}");
+        assert!(!p.contains(TILES), "{p}");
+        assert!(!html.contains("behaviours/map.js"));
+        assert!(!html.contains("leaflet"));
+        assert!(!html.contains("data-trovato-map-tiles"));
+        // The list and its menus are the page.
+        assert!(html.contains("<span class=\"map__name\">Monteriggioni</span>"));
+        assert!(html.contains("behaviours/open-in-maps.js"));
+        assert!(html.contains("https://maps.apple.com/directions?destination=43.3896,11.2235"));
+    });
+}

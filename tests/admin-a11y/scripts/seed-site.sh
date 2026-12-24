@@ -34,6 +34,10 @@ TROVATO="$TROVATO" "$(dirname "$0")/seed-stories.sh"
 # checks draw (specs/b547.spec.mjs).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-b547.sh"
 
+# The maps the B627 checks draw (specs/b627.spec.mjs): the places' item
+# pages and a plugin's page with a map.
+TROVATO="$TROVATO" "$(dirname "$0")/seed-b627.sh"
+
 # The stages the stage review and publish screens show (B430).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-stages.sh"
 

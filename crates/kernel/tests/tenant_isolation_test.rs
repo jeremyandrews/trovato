@@ -11046,6 +11046,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     // administrator too (`b_form_rows`).
     ("POST", "/admin/appearance"),
     ("POST", "/admin/appearance/customise"),
+    ("POST", "/admin/appearance/images"),
     ("POST", "/admin/appearance/preview"),
     ("POST", "/admin/appearance/use"),
     ("POST", "/admin/config/formats/add"),
