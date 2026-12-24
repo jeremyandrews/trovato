@@ -28,9 +28,9 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["category.anonymous.cold".statements."select:select:48589de9"]
+["category.anonymous.cold".statements."select:select:07676dd0"]
 count = 1
-sql = 'select k.created, k.item_id, row_to_json(t) from (select created, item_id from item_tag_index where tenant_id = $? and tag_id = $? and (created, item_id) < ($?) order by created desc, item_id desc limit $?) k left join lateral (select "item".*, "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? and (item.id = k.item_id)) t on true order by k.created desc, k.item_id desc'
+sql = 'select k.created, k.item_id, row_to_json(t) from (select created, item_id from item_tag_index where tenant_id = $? and tag_id = $? and (created, item_id) < ($?) order by created desc, item_id desc limit $?) k left join lateral (select "item".*, "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? and (item.id = k.item_id)) t on true order by k.created desc, k.item_id desc'
 
 ["category.anonymous.cold".statements."select:select:ac99c3d0"]
 count = 1

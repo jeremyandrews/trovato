@@ -276,6 +276,8 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/cancel` | `admin_user::cancel_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/delete` | `admin_user::delete_user` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/edit` | `admin_user::edit_user_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/password-reset` | `admin_user::send_password_reset` | `user_password_reset_send` |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/unlock` | `admin_user::unlock_user` | `user_unlock` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/users/{user_id}/sessions/{device_id}/revoke` | `sessions::admin_revoke_session` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/connected-apps` | `oauth_pages::disconnect` | `oauth_consent_revoke` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/data-export` | `user_data_export::request` | pending |

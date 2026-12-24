@@ -169,6 +169,8 @@ fn the_kernel_registers_every_operation() {
         "stage_review",
         "undo_stage_publish",
         "undo_stage_publish_review",
+        "user_password_reset_send",
+        "user_unlock",
     ];
     expected.sort();
     assert_eq!(names, expected);

@@ -186,7 +186,8 @@ implicitly, like every permission here.
 
 | Route | Method | Permission |
 |---|---|---|
-| `/admin/people` and all add, edit and delete routes | GET, POST | `administer users`; a non-administrator may edit, reset, block or delete only an account whose permissions they all hold, and never an administrator's |
+| `/admin/people`, all add, edit, cancel and delete routes, and `/admin/people/{id}/unlock` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's accounts only; a non-administrator may edit, unlock, reset, block or delete only an account whose permissions they all hold, and never an administrator's |
+| `/admin/people/{id}/password-reset` | POST | `administer site members`, on a site's own host only; the same accounts |
 | `/admin/people/roles` and all add, edit and delete routes | GET, POST | `administer users`; a non-administrator may delete only a role whose permissions they all hold |
 | `/admin/people/permissions` | GET, POST | `administer users`; a non-administrator may grant or revoke only a permission they hold |
 | `/admin/users/{id}/sessions` and its revoke route | GET, POST | `administer users` |
@@ -198,6 +199,36 @@ rules decide who may register and sign in at all, which is a policy over every
 account rather than the management of any one. No migration grants it; an
 administrator holds it implicitly. A user administrator creating an account a
 rule blocks is warned on `/admin/people`, not refused.
+
+### People on a site's own host
+
+On a hosted site's own host, `/admin/people` is the site's: it opens to a
+holder of `administer site members`, which the seeded `owner` role has, and it
+lists and changes the accounts of that site alone. `administer users` stays
+with the network and no site role can hold it. An account of the network or of
+another site answers there exactly as one that does not exist.
+
+- The roles offered are the site's own. `anonymous` and `authenticated` are held
+  by everybody, a service account's `system` role by no person, and none of the
+  three is offered or accepted; a service account cannot be changed at all.
+- The rule below holds: an owner acts only on accounts and roles whose
+  permissions they all hold.
+- A site always keeps at least one active account with the `owner` role.
+  Blocking or deleting the last one, or taking the role from it, is refused
+  with the reason.
+- The edit page has **Send password reset**, which mails the account the link
+  the "Forgot your password?" page sends; the two share its limit of three an
+  hour for one address.
+- Roles, the permission grid and access rules stay the network's.
+
+### Unlocking a sign in
+
+Too many wrong passwords lock an account for up to 15 minutes. The People list
+and the account's edit page then say until when, with an **Unlock** button for
+whoever may edit the account. It clears the lock for the username and the email
+address, from every address, and is recorded in the audit trail as
+`user.unlocked`. Setting a new password clears the lock too, by every way there
+is to set one. From a shell: `trovato user unlock <username> [--site <site>]`.
 
 ### Roles: machine name and label
 
@@ -260,7 +291,7 @@ permissions they hold.** The role checkboxes above were the first place it was
 applied, and it applies to the rest of `/admin/people` the same way. A holder of
 `administer users` who is not an administrator:
 
-- may edit, reset the password of, block or delete an account only when every
+- may edit, unlock, reset the password of, block or delete an account only when every
   permission that account holds is one they hold too. A administrator's account is
   never within reach, since an administrator's authority is not a set of permissions.
   The edit form is refused with a 403 rather than shown, and so is the submit,

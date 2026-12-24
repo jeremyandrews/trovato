@@ -25,6 +25,8 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use trovato_kernel::config::MailConfig;
 use trovato_kernel::models::CreateUser;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::routes::password_reset::reset_mail_key;
 use trovato_kernel::services::email::{EmailService, MailSecret, NewMail, SECRET_MARKER};
 use trovato_kernel::services::mail_transport::SmtpTransport;
 use trovato_kernel::services::mail_worker::{self, DrainScope, Lane, MailWorker};
@@ -130,7 +132,7 @@ async fn reset_limits(app: &TestApp, ip: &str, email: &str) {
         .await
         .ok();
     limiter
-        .reset("reset_mail", &email.to_lowercase())
+        .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, email))
         .await
         .ok();
 }

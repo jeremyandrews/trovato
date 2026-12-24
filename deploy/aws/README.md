@@ -357,6 +357,41 @@ aws sesv2 put-account-details --production-access-enabled --mail-type TRANSACTIO
   --use-case-description "Account and password mail for the Trovato sites' own users; no lists, no marketing."
 ```
 
+SES does not offer SMTP in `eu-south-1`: `email-smtp.eu-south-1.amazonaws.com`
+does not resolve, so a site there with the default mail settings sends
+nothing. Each site there mails through a plugin instead, as `network` does
+through Postmark ([Mail through a plugin](../../docs/deployment/mail-slot.md)).
+The order matters: a server refuses to start on a plugin that is not enabled.
+
+1. Start the site as usual (step 9). It runs; its mail is retried, and fails
+   for good after 12 attempts, so finish these steps the same day.
+2. Verify the site's domain in Postmark, and add the server API token to the
+   site's `app-keys` secret as
+   `TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_MAIL_POSTMARK_SERVER_TOKEN_VALUE`,
+   keeping its other keys. Sync the secret and restart, as in Adding a site,
+   step 6.
+3. In a server pod, enable the plugin and import its token. The file holds the
+   reference, never the token; import stores the token in the database, because
+   a plugin reads a variable as it is stored. A reference typed anywhere else
+   would be sent to Postmark as the token.
+
+   ```sh
+   kubectl -n network exec deploy/trovato -- ./trovato plugin enable trovato_mail_postmark
+   kubectl -n network exec -i deploy/trovato -- sh -c '
+     d=$(mktemp -d) && cat >"$d/variable.plugin.trovato_mail_postmark.server_token.yml" &&
+     ./trovato config import "$d"; s=$?; rm -rf "$d"; exit $s' <<'EOF'
+   key: plugin.trovato_mail_postmark.server_token
+   value: env:TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_MAIL_POSTMARK_SERVER_TOKEN_VALUE
+   EOF
+   ```
+
+   On a hosted network this covers every site: the mail worker sends for all of
+   them with the network's own variable.
+4. Only now, add the site to `deploy/aws/mail-transport.json`
+   (`"network": "plugin:trovato_mail_postmark"`), which `render-site.sh` reads,
+   render the site, apply its `30-config.yaml`, and restart the servers. A site
+   without an entry keeps the SES settings, so a new site always starts.
+
 ### Step 8. The platform inside the cluster
 
 ```sh
@@ -526,7 +561,7 @@ and for any site's own domain listed in the site's `hostnames`. Without
 `render-site.sh` adds `TENANT_RESOLUTION_METHOD=host`, `NETWORK_HOST` and
 `BASE_DOMAIN` to the site's ConfigMap, makes `SITE_URL` `https://<network_host>`
 and the mail's From address `network@<network_host>` (set `mail_from` on the
-site to change it), and renders `85-cron.yaml`: a CronJob that posts to the
+site to change it; how it is sent is step 7's mail part), and renders `85-cron.yaml`: a CronJob that posts to the
 site's `/cron/<key>` every minute with `Host: <network_host>`, one run at a
 time, with the network policies it needs. The key is the site's `CRON_KEY` in
 its `app-keys` secret (`add-site.sh` adds one to a secret that lacks it).
@@ -704,13 +739,21 @@ repository holds it, with the catalogue's site plugins when there are any.
 2026-12-22): the plugins `agp_booking` and `agp_site` in `/app/plugins-extra`,
 the theme Castagno in `/app/themes-extra`, and the site's area map and house
 painting in `/app/static-extra/agp`, on `PLUGINS_DIR`, `THEMES_DIR` and
-`STATIC_DIR`. Every later image of `network` must therefore be built by running
-that repository's `deploy/hosted/aws-image.sh <base image@sha256:digest>` over
-the new base, and the digest it prints is the one to give `deploy.sh`. Deploy
-the base itself and `agriturismopuro.trovato.site` loses its pages and its
+`STATIC_DIR`. Every later image of `network` must therefore start with that
+repository's `deploy/hosted/aws-image.sh <base image@sha256:digest>` over the
+new base. Deploy the base itself and `agriturismopuro.trovato.site` loses its pages and its
 look. The repository is on the Studio only
 (`/Users/jandrews/jesse-runs/local/agriturismopuro.git`); its
 `docs/hosted/AWS.md` has the steps.
+
+**It carries the travel site's plugins too** (since 2026-12-24):
+`trovato_groups`, `travel_access` and `travel_audiences` in
+`/app/plugins-extra`, which keep the private details of `travel.trovato.site`
+private. Every later image of `network` needs both layers: AgriturismoPuro's
+over the new base first, then travel's `deploy/hosted/aws-image.sh` over the
+image that prints, and the last digest is the one to give `deploy.sh`. That
+repository is on the Studio only too
+(`/Users/jandrews/jesse-runs/local/travel.git`, `docs/hosted/AWS.md`).
 
 `deploy.sh` runs the release's migrations as a Job first; if they fail, the
 running release is untouched. Then it rolls the servers one at a time.

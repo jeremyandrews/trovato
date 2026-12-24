@@ -412,10 +412,14 @@ impl User {
             .begin()
             .await
             .context("failed to begin the account update")?;
+        // And a site keeps an active owner, when it is the site's own host
+        // that blocks one.
+        let owners = crate::services::site_roles::OwnerGuard::begin(&mut tx).await?;
         let guard = crate::models::role::AdminGuard::begin(&mut tx).await?;
         let updated = Self::update_unguarded(&mut tx, id, input).await?;
         if updated.is_some() {
             guard.finish(&mut tx, "blocking this user").await?;
+            owners.finish(&mut tx, "blocking this account").await?;
         }
         tx.commit()
             .await
@@ -652,9 +656,20 @@ impl User {
         }
         if role.is_some() {
             n += 1;
-            condition.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM user_roles ur WHERE ur.user_id = users.id AND ur.role_id = ${n})"
-            ));
+            // On a site's own host the roles are the site's own, held through
+            // an active membership.
+            condition.push_str(&if crate::services::people::site().is_some() {
+                format!(
+                    " AND EXISTS (SELECT 1 FROM user_tenant_role utr JOIN user_tenant ut \
+                     ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id AND ut.is_active \
+                     WHERE utr.user_id = users.id AND utr.tenant_id = users.tenant_id \
+                     AND utr.role_id = ${n})"
+                )
+            } else {
+                format!(
+                    " AND EXISTS (SELECT 1 FROM user_roles ur WHERE ur.user_id = users.id AND ur.role_id = ${n})"
+                )
+            });
         }
         if status.is_some() {
             n += 1;

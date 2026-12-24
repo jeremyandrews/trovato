@@ -1528,7 +1528,13 @@ fn write_stage_of(
 pub fn last_administrator_refusal(error: &anyhow::Error) -> Option<Response> {
     error
         .downcast_ref::<crate::models::role::LastAdministrator>()
-        .map(|refusal| render_forbidden(&refusal.to_string()))
+        .map(ToString::to_string)
+        .or_else(|| {
+            error
+                .downcast_ref::<crate::services::site_roles::LastOwner>()
+                .map(ToString::to_string)
+        })
+        .map(|reason| render_forbidden(&reason))
 }
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

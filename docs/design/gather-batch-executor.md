@@ -77,8 +77,9 @@ own unpublished item follows whatever rule the page applies to them.
   (JSON field values, nulls, joins) is later work.
 - Read as Live, in the site's default language, with the stored definition as it
   is: no exposed filter values, contextual values resolved with the requester as
-  the current user. A definition with includes, or with a field named like an
-  item column (`id`, `type`, `status`, `author_id`, `stage_id`), is refused.
+  the current user. A definition with includes is refused. A field
+  named like an item column (`id`, `author_id`) shows its own value; the
+  cursor and the access check read the item's.
   An export reads Live whatever the definition says about stages.
 - Refused with a `422`: a definition over a table other than `item`, a record
   type, an entity table or a plugin's own table; one with aggregation (group by,
