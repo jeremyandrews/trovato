@@ -1226,6 +1226,22 @@ impl ThemeEngine {
                 _ => String::new(),
             }))
         }
+        // The site's uploaded images (`theme::uploads`), each slot null on an
+        // `/admin` page and for a site without one.
+        let image_map = map.clone();
+        tera.register_function(
+            "site_images",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                Ok(match current_render_scope() {
+                    Some(scope) if !scope.admin => {
+                        with_site(&read_map(&image_map), scope.tenant, |entry| {
+                            entry.images.printed(&entry.settings)
+                        })
+                    }
+                    _ => tera::Value::Object(tera::Map::new()),
+                })
+            },
+        );
         let sheet_map = map.clone();
         tera.register_function(
             "site_stylesheet",

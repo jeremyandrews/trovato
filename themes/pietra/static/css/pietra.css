@@ -66,8 +66,8 @@ a {
 }
 
 /* The header: the site's name and slogan centred over a thin rule, the
-   navigation centred under them. `photo` draws the same until a header
-   image can be uploaded. */
+   navigation centred under them. `photo` adds the header image
+   across the page, under both. */
 .site-header {
     background: var(--page);
     border-block-end: var(--pietra-rule);

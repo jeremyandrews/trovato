@@ -1,0 +1,7 @@
+{#- The site's header image, in a theme whose header style is `photo`: across
+    the page under the header's own rows, with nothing laid over it. Prints
+    nothing in any other header style or with no image. -#}
+{%- set header_photo = site_images() -%}
+{%- if header_photo.header_image -%}
+<div class="site-header-image"><img class="site-header-image__photo" src="{{ header_photo.header_image.src }}" width="{{ header_photo.header_image.width }}" height="{{ header_photo.header_image.height }}" alt="{{ header_photo.header_image.alt }}"></div>
+{%- endif -%}

@@ -1,0 +1,58 @@
+{%- import "admin/macros/form.html" as f -%}
+{#- The images form's controls (routes::admin_theme_images): one group per
+    image the site's theme shows. The labels are fixed words here, so they are
+    translated; `slots` says which groups to draw and what each holds. -#}
+<input type="hidden" name="theme" value="{{ theme }}">
+{% for slot in slots %}
+{% if slot.key == "logo" %}
+{% set legend = t(s="Logo") %}
+{% set choose = t(s="Logo file") %}
+{% set hint = t(s="Shown in the header in place of the site's name. PNG, JPEG, GIF or WebP, at most 512 KB and 2000 by 1000 pixels.") %}
+{% set describe = t(s="Logo alternative text") %}
+{% set describe_hint = t(s="What the logo says, usually the site's name.") %}
+{% set take_out = t(s="Remove the logo") %}
+{% elif slot.key == "logo_dark" %}
+{% set legend = t(s="Dark mode logo") %}
+{% set choose = t(s="Dark mode logo file") %}
+{% set hint = t(s="Shown in dark mode. Without one, dark mode shows the site's name as text. Same limits as the logo.") %}
+{% set describe = t(s="Dark mode logo alternative text") %}
+{% set describe_hint = t(s="What the logo says, usually the site's name.") %}
+{% set take_out = t(s="Remove the dark mode logo") %}
+{% elif slot.key == "header_image" %}
+{% set legend = t(s="Header image") %}
+{% set choose = t(s="Header image file") %}
+{% set hint = t(s="A wide photo across the page under the header, cropped to three times as wide as it is tall. PNG, JPEG, GIF or WebP, at most 4 MB and 4000 by 2000 pixels.") %}
+{% set describe = t(s="Header image alternative text") %}
+{% set describe_hint = t(s="What the photo shows, for people who cannot see it.") %}
+{% set take_out = t(s="Remove the header image") %}
+{% else %}
+{% set legend = t(s="Favicon") %}
+{% set choose = t(s="Favicon file") %}
+{% set hint = t(s="The small icon browsers show for the site. A square PNG, 32 to 512 pixels, at most 256 KB.") %}
+{% set describe = t(s="Favicon description") %}
+{% set describe_hint = t(s="Kept with the image for you to find it by. It is not shown to visitors.") %}
+{% set take_out = t(s="Remove the favicon") %}
+{% endif %}
+{{ f::fieldset_start(legend=legend, id=slot.key ~ "_group") }}
+{% if slot.current %}
+<div class="theme-image{% if slot.key == 'logo_dark' %} theme-image--dark{% endif %}">
+    <img class="theme-image__shown theme-image__shown--{{ slot.key }}" src="{{ slot.current.0 }}" width="{{ slot.current.1 }}" height="{{ slot.current.2 }}" alt="{% if slot.alt %}{{ slot.alt }}{% else %}{{ legend }}{% endif %}">
+</div>
+{% endif %}
+{{ f::field(name=slot.key, label=choose, type="file", hint=hint, optional=true, errors=errors, attrs='accept="' ~ slot.accept ~ '"') }}
+{% if slot.key == "favicon" %}
+{{ f::field(name=slot.key ~ "_alt", label=describe, value=slot.alt, hint=describe_hint, optional=true, errors=errors) }}
+{% else %}
+{{ f::field(name=slot.key ~ "_alt", label=describe, value=slot.alt, hint=describe_hint, errors=errors) }}
+{% endif %}
+{% if slot.key == "header_image" %}
+{{ f::checkbox(name="header_image_decorative", label=t(s="The header image is decorative and needs no description"), checked=slot.decorative) }}
+{% endif %}
+{% if slot.current %}
+{{ f::checkbox(name=slot.key ~ "_remove", label=take_out, checked=slot.remove) }}
+{% endif %}
+{{ f::fieldset_end() }}
+{% endfor %}
+<div class="form-actions">
+    <button class="button button--primary" type="submit">{{ t(s="Save images") }}</button>
+</div>

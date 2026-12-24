@@ -546,8 +546,11 @@ impl AppState {
                 .with_upload_ceiling(config.runtime.upload_max_file_size),
         );
 
-        let direct_storage =
-            Arc::new(DirectConfigStorage::new(db.clone()).with_files(files.clone()));
+        let direct_storage = Arc::new(
+            DirectConfigStorage::new(db.clone())
+                .with_files(files.clone())
+                .with_themes(config.themes_dirs.clone()),
+        );
         let config_storage: Arc<dyn ConfigStorage> = direct_storage.clone();
 
         // Create metrics first: every service that owns a cache counts its
@@ -1530,6 +1533,8 @@ impl AppState {
         items.set_content_types((*content_types).clone());
         // A media item's source reads an image's dimensions from the store.
         items.set_file_storage(files.storage().clone());
+        // A site's uploaded logo is served because its theme prints it.
+        items.set_theme(theme.clone());
         // The viewers' group grants are cached in the shared tier (B298b).
         items.group_rules().set_cache(cache.clone());
 
