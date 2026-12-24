@@ -1202,9 +1202,16 @@ pub async fn run_gather(
         .skip(start as usize)
         .take(size as usize)
         .collect();
+    let item_ids = result
+        .item_ids
+        .into_iter()
+        .skip(start as usize)
+        .take(size as usize)
+        .collect();
     let lower_bound = result.total_is_lower_bound;
-    let mut paged =
-        crate::gather::GatherResult::new(items, total, page, size).with_access_capped(capped);
+    let mut paged = crate::gather::GatherResult::new(items, total, page, size)
+        .with_access_capped(capped)
+        .with_item_ids(item_ids);
     if lower_bound {
         // The window's count stopped at the scan cap, so rows past it may
         // exist, but an offset gather never pages past the engine's largest

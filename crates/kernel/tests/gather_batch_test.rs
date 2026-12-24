@@ -1264,9 +1264,11 @@ fn a_cancelled_export_stays_cancelled_when_its_tracker_is_deleted() {
     });
 }
 
-/// Definitions an export cannot honour are refused before anything is queued.
+/// A gather with fields named like item columns is exported: every item once,
+/// in the order of its own id, with the values the gather asked for under the
+/// names it gave them.
 #[test]
-fn a_definition_that_would_lose_part_of_itself_is_refused() {
+fn a_gather_with_fields_named_like_item_columns_is_exported() {
     run_test(async {
         let app = field_app();
         let item_type = format!("gbx_ref_{}", suffix());
@@ -1274,16 +1276,47 @@ fn a_definition_that_would_lose_part_of_itself_is_refused() {
         let (user, cookies, ip) = requester(app, "gbxref").await;
         seed_items(app, &item_type, 3, user, None).await;
 
+        sqlx::query(
+            "UPDATE item SET fields = jsonb_build_object('kept', title, 'type', 'mine') \
+             WHERE type = $1",
+        )
+        .bind(&item_type)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let titles: Vec<String> =
+            sqlx::query_scalar("SELECT title FROM item WHERE type = $1 ORDER BY id")
+                .bind(&item_type)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(titles.len(), 3);
         let mut shadowing = type_definition(&item_type);
-        shadowing.fields = vec![
-            serde_json::from_value(json!({"field_name": "fields.title", "label": "type"})).unwrap(),
-        ];
+        shadowing.fields = serde_json::from_value(json!([
+            {"field_name": "fields.kept", "label": "id"},
+            {"field_name": "fields.type"},
+            {"field_name": "fields.none", "label": "author_id"}
+        ]))
+        .unwrap();
         let query_id = format!("gbx_shadow_{}", suffix());
         register(app, gather_over(&query_id, shadowing)).await;
         clean_exports_of(app, &query_id);
         let _serial = serial(app).await;
-        let (status, _) = request_export(app, None, &cookies, &ip, &query_id).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, body) = request_export(app, None, &cookies, &ip, &query_id).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let export_id = body["export_id"].as_str().expect("an id").to_string();
+        run_to_ready(app, &export_id).await;
+        let (status, _, body) = download(app, None, &cookies, &ip, &export_id).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows: Vec<Value> = body
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
+            .collect();
+        let want: Vec<Value> = titles
+            .iter()
+            .map(|title| json!({"id": title, "type": "mine", "author_id": null}))
+            .collect();
+        assert_eq!(rows, want);
     });
 }
 

@@ -558,7 +558,7 @@ form of the rule admits such a row to a viewer the bypass does not admit.
 | MCP `trovato://recent-items` | `ItemService::recent_published_for` | exact over published Live items: the group predicate in the query, which is the whole answer for a caller holding `access content` (the resource requires it); any other caller's rows go through `check_access` |
 | Sitemap | `routes::sitemap::sitemap_item_rows` | exact over published Live items when the anonymous role holds `access content`; otherwise an over approximation, then `check_access` |
 | Pagefind static index | `cron::indexable_documents_for` | over approximation (published Live, group predicate), then `check_access` |
-| Gather | `GatherQueryBuilder::add_access_predicate`, `add_access_columns` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
+| Gather | `GatherQueryBuilder::add_access_predicate`, `add_select_fields` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
 | `GET /api/v1/items`, MCP `list_items` | `ItemService::list_filtered` | over approximation of the published items (group predicate), then `check_access` |
 | `GET /api/v1/items/{type}` | `Item::list_of_type` | over approximation (group predicate), then `check_access` |
 | `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |

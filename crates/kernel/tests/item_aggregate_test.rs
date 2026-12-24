@@ -1192,6 +1192,63 @@ fn a_tag_page_past_the_scan_cap_names_no_hidden_post() {
     });
 }
 
+/// A tag page whose field takes the name `id` or `author_id` still walks its
+/// own posts: each link names the post shown, not the id the row shows.
+#[test]
+fn a_tag_page_with_its_own_id_field_walks_its_own_posts() {
+    run_test(async {
+        let app = shared_app().await;
+        let category = vocabulary(app).await;
+        let types = post_type(app, &category).await;
+        let t = tag(app, &category, &format!("own-{}", suffix())).await;
+        seed_tagged(app, &types, t, 3).await;
+        let other = Uuid::now_v7();
+        sqlx::query("UPDATE item SET fields = fields || $1 WHERE type = $2")
+            .bind(json!({ "stand": other }))
+            .bind(&types)
+            .execute(&app.db)
+            .await
+            .expect("give each post another id to show");
+        let own: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM item WHERE type = $1 ORDER BY created DESC")
+                .bind(&types)
+                .fetch_all(&app.db)
+                .await
+                .expect("the posts, newest first");
+        let mut definition = tag_definition(&types, t);
+        definition.fields = serde_json::from_value(json!([
+            { "field_name": "fields.stand", "label": "id" },
+            { "field_name": "fields.stand", "label": "author_id" }
+        ]))
+        .expect("the fields");
+        let mut context = as_viewer(admin());
+        for (n, id) in own.iter().enumerate() {
+            let result = app
+                .state
+                .gather()
+                .execute_definition(
+                    &definition,
+                    &per_page(1),
+                    1,
+                    Default::default(),
+                    trovato_kernel::models::stage::LIVE_STAGE_ID,
+                    &context,
+                )
+                .await
+                .expect("the page");
+            assert_eq!(result.items.len(), 1, "post {n}");
+            assert_eq!(result.items[0]["id"], json!(other), "the value asked for");
+            assert_eq!(result.items[0]["url"], json!(format!("/item/{id}")));
+            let next = result.cursor.expect("read by cursor").next;
+            assert_eq!(next.is_some(), n + 1 < own.len(), "post {n}");
+            if let Some(next) = next {
+                assert!(next.ends_with(&id.simple().to_string()), "{next}: {id}");
+                context.page_at = Some(next);
+            }
+        }
+    });
+}
+
 /// A plugin's query pages by number and a gather offset past another
 /// spread's rows reads the counted way: neither gets a cursor read, which
 /// would ignore its page and its offset.
