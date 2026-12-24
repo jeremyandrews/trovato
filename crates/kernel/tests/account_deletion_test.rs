@@ -1294,6 +1294,14 @@ async fn stepped_up_then_gone(app: &TestApp, label: &str) -> (Account, String) {
         comment_id: Uuid::nil(),
     };
     let cookies = step_up_with_password(app, &account).await;
+    // This process's own writes (accounts made, a sign in) clear the account
+    // cache on the next poll: wait for that first, so the load below stays
+    // cached. A write from another process can still clear it; the page then
+    // finds the account missing at its first load, and answers the same.
+    assert!(
+        trovato_kernel::cache::generation::settled(std::time::Duration::from_secs(120)).await,
+        "the cache generation watcher did not act on this process's writes"
+    );
     assert!(
         app.state.users().find_by_id(id).await.unwrap().is_some(),
         "the account loads before its row is removed"
