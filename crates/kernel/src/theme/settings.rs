@@ -16,8 +16,11 @@
 //! validates is replaced by the theme's default on its own, so one bad field
 //! never drops the rest.
 //!
-//! Uploads (logo, header image, favicon) and their alt text are not here:
-//! they belong to part (j), once files are items with fields.
+//! Uploads (`logo`, `logo_dark`, `header_image`, `favicon`, themes part (j))
+//! are the ids of media items of the site. Here only their shape is checked,
+//! and that the theme has the slot; whether an id names a usable image of the
+//! site needs the database, and is [`super::uploads`]' check, made by every
+//! write path and again on every read. Alt text is the media item's own.
 //!
 //! This part stores and validates settings only. Compiling them into a
 //! stylesheet is part (c), palettes and contrast part (d), the font files
@@ -27,6 +30,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
+
+use super::uploads::Slot;
 
 /// The version of the stored `{ "v": 1, "values": {…} }` envelope.
 pub const SETTINGS_VERSION: u64 = 1;
@@ -298,6 +304,30 @@ pub struct SettingsInput {
     /// The slim bar with Menu and Back to top once the header has
     /// scrolled away (`sticky_bar`); off unless a theme or owner turns it on.
     pub sticky_bar: Option<bool>,
+    /// The media item of the site's logo; an owner's to set, never a theme's
+    /// (`theme::uploads`), as are the four below.
+    pub logo: Option<String>,
+    /// The media item of the logo for dark mode.
+    pub logo_dark: Option<String>,
+    /// The media item of the header image, in a theme with a `photo` header.
+    pub header_image: Option<String>,
+    /// The media item of the favicon.
+    pub favicon: Option<String>,
+    /// The header image says nothing the page does not: it prints `alt=""`.
+    pub header_image_decorative: Option<bool>,
+}
+
+impl SettingsInput {
+    /// The value given for `slot`.
+    fn image(&self, slot: Slot) -> Option<&str> {
+        match slot {
+            Slot::Logo => &self.logo,
+            Slot::LogoDark => &self.logo_dark,
+            Slot::HeaderImage => &self.header_image,
+            Slot::Favicon => &self.favicon,
+        }
+        .as_deref()
+    }
 }
 
 /// The options a theme offers once its manifest and its base are combined.
@@ -456,6 +486,22 @@ pub struct ThemeSettings {
     /// over a theme whose default is on.
     #[serde(default)]
     pub sticky_bar: bool,
+    /// The media item of the logo, `None` for the site's name in type. That
+    /// it is usable is `theme::uploads`' check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<Uuid>,
+    /// The media item of the logo for dark mode, `None` for the site's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo_dark: Option<Uuid>,
+    /// The media item of the header image, which the `photo` header prints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_image: Option<Uuid>,
+    /// The media item of the favicon, `None` for the kernel's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favicon: Option<Uuid>,
+    /// The header image prints `alt=""`; stored only when on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub header_image_decorative: bool,
 }
 
 fn accent_or_empty<S: serde::Serializer>(
@@ -495,7 +541,7 @@ pub struct SettingsError {
 }
 
 impl SettingsError {
-    fn field(field: &str, message: impl Into<String>) -> Self {
+    pub(super) fn field(field: &str, message: impl Into<String>) -> Self {
         Self {
             field: Some(field.to_string()),
             message: message.into(),
@@ -535,7 +581,15 @@ pub const FIELDS: &[&str] = &[
     "post_list",
     "featured_images",
     "sticky_bar",
+    "logo",
+    "logo_dark",
+    "header_image",
+    "favicon",
+    HEADER_IMAGE_DECORATIVE,
 ];
+
+/// The setting that says the header image is decoration.
+pub const HEADER_IMAGE_DECORATIVE: &str = "header_image_decorative";
 
 /// `#rrggbb`, lowercased.
 pub(crate) fn parse_accent(value: &str) -> Option<String> {
@@ -713,6 +767,19 @@ fn check_custom_palette(
     }))
 }
 
+/// An upload setting's value as the id it must be, on a theme with the slot.
+fn check_image(schema: &ThemeSchema, slot: Slot, value: &str) -> Result<Uuid, SettingsError> {
+    if !slot.offered(&schema.options) {
+        return Err(SettingsError::field(slot.key(), slot.not_offered()));
+    }
+    value.parse().map_err(|_| {
+        SettingsError::field(
+            slot.key(),
+            format!("{} must be the id of a media item.", slot.label()),
+        )
+    })
+}
+
 fn check_font(schema: &ThemeSchema, field: &str, font: FontId) -> Result<FontId, SettingsError> {
     if font.face().monospace {
         return Err(SettingsError::field(
@@ -744,6 +811,11 @@ impl ThemeSettings {
             post_list: None,
             featured_images: None,
             sticky_bar: false,
+            logo: None,
+            logo_dark: None,
+            header_image: None,
+            favicon: None,
+            header_image_decorative: false,
         }
     }
 
@@ -845,7 +917,41 @@ impl ThemeSettings {
                 FeaturedImages::as_str,
             )?);
         }
+        for slot in Slot::ALL {
+            if let Some(value) = input.image(slot) {
+                out.set_image(slot, Some(check_image(schema, slot, value)?));
+            }
+        }
+        if let Some(v) = input.header_image_decorative {
+            if v && !Slot::HeaderImage.offered(o) {
+                return Err(SettingsError::field(
+                    HEADER_IMAGE_DECORATIVE,
+                    Slot::HeaderImage.not_offered(),
+                ));
+            }
+            out.header_image_decorative = v;
+        }
         Ok(out)
+    }
+
+    /// The media item stored for `slot`, checked for shape only.
+    pub fn image(&self, slot: Slot) -> Option<Uuid> {
+        match slot {
+            Slot::Logo => self.logo,
+            Slot::LogoDark => self.logo_dark,
+            Slot::HeaderImage => self.header_image,
+            Slot::Favicon => self.favicon,
+        }
+    }
+
+    /// Put `id` in `slot`.
+    pub(super) fn set_image(&mut self, slot: Slot, id: Option<Uuid>) {
+        *match slot {
+            Slot::Logo => &mut self.logo,
+            Slot::LogoDark => &mut self.logo_dark,
+            Slot::HeaderImage => &mut self.header_image,
+            Slot::Favicon => &mut self.favicon,
+        } = id;
     }
 
     /// The value to store: `{ "v": 1, "values": {…} }`.
@@ -1040,6 +1146,12 @@ impl ManifestSettings {
             return Err(
                 "[defaults] custom_palette is the owner's to set; a theme offers palettes".into(),
             );
+        }
+        // A theme ships its own files; an upload is the site's.
+        if Slot::ALL.iter().any(|s| self.defaults.image(*s).is_some())
+            || self.defaults.header_image_decorative.is_some()
+        {
+            return Err("[defaults] may not name an uploaded image; those are the owner's".into());
         }
         for (name, list) in structural_lists(&self.options) {
             if list.is_empty() {

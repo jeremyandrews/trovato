@@ -180,22 +180,35 @@ pub struct FileInfoResponse {
 pub(crate) const PRIVATE_NO_STORE: &str = "private, no-store";
 
 /// Pick the `Cache-Control` value for serving the file at `uri` to `viewer`,
-/// who has already been allowed to fetch it.
+/// who has already been allowed to fetch it, as an image of the site's theme
+/// when `theme_image` ([`FileAccess::Allowed`]): the decision that let the
+/// request through, not a second one, which a save in between could answer
+/// otherwise.
 ///
 /// A shared cache (CDN, reverse proxy) hands a stored response to whoever asks
 /// next, so the long public value is only safe when an anonymous visitor would
 /// be allowed the same URI. Anything else, including a failed check, is
-/// `private, no-store`.
+/// `private, no-store`. An uploaded image of the site's theme is
+/// [`crate::theme::uploads::CACHE_CONTROL`].
 pub(crate) async fn served_file_cache_control(
     state: &AppState,
     uri: &str,
     viewer: &crate::tap::UserContext,
+    theme_image: bool,
     public_max_age: u32,
 ) -> String {
+    // A site's logo, header image or favicon may be replaced at any moment,
+    // and is one site's alone: short, and in the browser only, whoever asks.
+    if theme_image {
+        return crate::theme::uploads::CACHE_CONTROL.to_string();
+    }
     let public = if viewer.authenticated {
         let anonymous = crate::routes::helpers::anonymous_user_context(state).await;
-        match state.items().can_serve_file(uri, &anonymous).await {
-            Ok(allowed) => allowed,
+        match state.items().file_access(uri, &anonymous).await {
+            // Public only as an image that became the theme's just now.
+            Ok(FileAccess::Allowed { theme_image, .. }) => !theme_image,
+            Ok(FileAccess::Unmanaged) => true,
+            Ok(FileAccess::Denied) => false,
             Err(e) => {
                 warn!(error = %e, uri = %uri, "failed to check anonymous file access");
                 false
@@ -400,8 +413,15 @@ async fn serve_uploaded_file(
     // The served type is the managed row's stored `filemime`, validated at
     // upload; only an unmanaged path falls back to the extension table.
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
+    let mut is_theme_image = false;
     let content_type = match state.items().file_access(&uri, &viewer).await {
-        Ok(FileAccess::Allowed { filemime }) => filemime,
+        Ok(FileAccess::Allowed {
+            filemime,
+            theme_image,
+        }) => {
+            is_theme_image = theme_image;
+            filemime
+        }
         Ok(FileAccess::Unmanaged) => {
             // BG16 follow-up: a ported or hosted site that cannot promise
             // every stored object has a `file_managed` row sets
@@ -431,7 +451,8 @@ async fn serve_uploaded_file(
     let range = requested_range(&headers);
     match state.files().storage().read_stream(&uri, range).await {
         Ok(stream) => {
-            let cache_control = served_file_cache_control(&state, &uri, &viewer, 604_800).await;
+            let cache_control =
+                served_file_cache_control(&state, &uri, &viewer, is_theme_image, 604_800).await;
 
             // Use inline disposition for images/PDFs, attachment for everything else
             // to prevent browsers from executing downloaded content.

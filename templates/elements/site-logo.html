@@ -1,0 +1,19 @@
+{#- What the link to the front page holds: the site's own logo, else its
+    name. A page in dark mode shows the dark mode logo, and without one the
+    name as text, since most logos are drawn for a light page; with only a
+    dark mode logo, light mode shows the name. static/css/base.css hides the
+    one that does not apply. A theme's wordmark that draws the name its own
+    way includes this only when `site_images()` has a logo. -#}
+{%- set site_logo = site_images() -%}
+{%- if site_logo.logo -%}
+<img class="site-logo site-logo--light" src="{{ site_logo.logo.src }}" width="{{ site_logo.logo.width }}" height="{{ site_logo.logo.height }}" alt="{{ site_logo.logo.alt }}">
+{%- elif site_logo.logo_dark -%}
+<span class="site-logo__text site-logo--light">{{ site_name | default(value="Trovato") }}</span>
+{%- endif -%}
+{%- if site_logo.logo_dark -%}
+<img class="site-logo site-logo--dark" src="{{ site_logo.logo_dark.src }}" width="{{ site_logo.logo_dark.width }}" height="{{ site_logo.logo_dark.height }}" alt="{{ site_logo.logo_dark.alt }}" loading="lazy">
+{%- elif site_logo.logo -%}
+<span class="site-logo__text site-logo--dark">{{ site_name | default(value="Trovato") }}</span>
+{%- else -%}
+{{ site_name | default(value="Trovato") }}
+{%- endif -%}

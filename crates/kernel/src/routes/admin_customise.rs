@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tower_sessions::Session;
 use uuid::Uuid;
 
-use crate::form::FormElement;
+use crate::form::{FormElement, ValidationError};
 use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext};
 use crate::models::{SiteConfig, User};
 use crate::state::AppState;
@@ -29,6 +29,7 @@ use crate::theme::derive;
 use crate::theme::palette::Mode;
 use crate::theme::registry::{DEFAULT_THEME_KEY, ThemeInfo};
 use crate::theme::settings::{CustomPalette, Scheme, ThemeSettings};
+use crate::theme::uploads;
 
 use super::admin_appearance::PERMISSION;
 use super::admin_form;
@@ -168,11 +169,12 @@ async fn try_write(
     key: &str,
     value: Value,
 ) -> Result<(), WriteError> {
-    choice::write(
+    choice::write_by(
         state.db(),
         state.theme(),
         who.tenant,
         who.writer,
+        Some(who.user.id),
         key,
         value,
     )
@@ -309,17 +311,27 @@ impl Fields {
     }
 }
 
-/// The saved settings. A failed read is an error, never the defaults, so a
-/// save cannot overwrite what it could not see.
+/// The saved settings, without an uploaded image that stopped being usable,
+/// which a save would be refused for. A failed read is an error, never the
+/// defaults, so a save cannot overwrite what it could not see.
 async fn saved_settings(
     state: &AppState,
     tenant: Uuid,
     theme: &ThemeInfo,
 ) -> Result<ThemeSettings, Response> {
     let key = format!("{SETTINGS_PREFIX}{}", theme.machine_name);
-    match SiteConfig::get_own_for_tenant(state.db(), &key, tenant).await {
-        Ok(Some(stored)) => Ok(ThemeSettings::read(&theme.schema, &stored).0),
-        Ok(None) => Ok(theme.schema.defaults.clone()),
+    let read = async {
+        match SiteConfig::get_own_for_tenant(state.db(), &key, tenant).await? {
+            Some(stored) => {
+                let mut settings = ThemeSettings::read(&theme.schema, &stored).0;
+                uploads::retain_valid(state.db(), tenant, &mut settings).await?;
+                anyhow::Ok(settings)
+            }
+            None => Ok(theme.schema.defaults.clone()),
+        }
+    };
+    match read.await {
+        Ok(settings) => Ok(settings),
         Err(e) => {
             tracing::error!(error = %e, key, "failed to read theme settings");
             Err(render_server_error("The theme settings could not be read."))
@@ -597,6 +609,7 @@ async fn render(
         &context,
         "admin/form/customise-body.html",
         customise_form,
+        &[],
     )
     .await
     {
@@ -612,6 +625,7 @@ async fn render(
             &context,
             "admin/form/customise-confirm.html",
             reset_form,
+            &[],
         )
         .await
         {
@@ -625,13 +639,14 @@ async fn render(
 
 /// `partial` as the one markup element of `form`, drawn by the form renderer
 /// so the token, build id and CSRF check are the pipeline's.
-async fn draw(
+pub(super) async fn draw(
     state: &AppState,
     session: &Session,
     who: &Themer,
     context: &tera::Context,
     partial: &str,
     form: crate::form::Form,
+    errors: &[ValidationError],
 ) -> Result<String, Response> {
     let viewer = super::helpers::user_context_for(state, &who.user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
@@ -642,7 +657,7 @@ async fn draw(
             render_server_error("This page could not be displayed.")
         })?;
     let form = form.element("body", FormElement::markup(html));
-    admin_form::render(state, session, &who.user, form, &[]).await
+    admin_form::render(state, session, &who.user, form, errors).await
 }
 
 struct Submit {
@@ -686,7 +701,13 @@ async fn customise_submit(
     let outcome = match form.op.as_str() {
         "discard" => "discarded",
         "reset" => {
-            if let Err(refusal) = write(&state, &who, &key, json!({})).await {
+            // This screen does not show the uploaded images, so putting the
+            // theme's own settings back leaves them.
+            let saved = match saved_settings(&state, who.tenant, &theme).await {
+                Ok(saved) => saved,
+                Err(refusal) => return refusal,
+            };
+            if let Err(refusal) = write(&state, &who, &key, uploads::images_only(&saved)).await {
                 return refusal;
             }
             "reset"
@@ -819,11 +840,19 @@ pub(super) async fn previewed_theme(
         .ok()
         .flatten();
     match unsaved.and_then(|u| Some((state.theme().theme(&u.theme)?, u.settings))) {
-        Some((theme, stored)) => SiteTheme::unlinked(
-            theme.machine_name,
-            Arc::new(ThemeSettings::read(&theme.schema, &stored).0),
-            &theme.schema,
-        ),
+        Some((theme, stored)) => {
+            let settings = ThemeSettings::read(&theme.schema, &stored).0;
+            let images = uploads::resolve(state.db(), tenant, &settings)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "failed to look up a previewed theme's images");
+                    uploads::ThemeImages::default()
+                });
+            let mut site =
+                SiteTheme::unlinked(theme.machine_name, Arc::new(settings), &theme.schema);
+            site.images = Arc::new(images);
+            site
+        }
         None => state.theme().site_theme(tenant),
     }
 }

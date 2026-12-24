@@ -103,6 +103,10 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     entity_types::MENU_LINK,
 ];
 
+/// Where an import keeps the variables it saves after the items: a name no
+/// entity type and no plugin table has.
+const THEME_IMAGE_VARIABLES: &str = "variable (theme images)";
+
 /// Maximum config file size (10 MB). Files exceeding this are skipped during import
 /// to prevent unbounded memory allocation from malicious or accidental large files.
 const MAX_CONFIG_FILE_SIZE: u64 = 10 * 1024 * 1024;
@@ -940,9 +944,24 @@ async fn import_set(
     let mut saved_tags: Vec<(Uuid, bool)> = Vec::new();
     let mut role_grants: Vec<(String, Uuid, Vec<String>)> = Vec::new();
 
+    // Theme settings naming uploaded images are checked against the media
+    // items they name, which the same set may hold: they are saved after ITEM.
+    if let Some(variables) = parsed.get_mut(entity_types::VARIABLE) {
+        let (images, others): (Vec<_>, Vec<_>) = std::mem::take(variables).into_iter().partition(
+            |pe| matches!(&pe.entity, ConfigEntity::Variable { key, value } if crate::theme::uploads::names_images(key, value)),
+        );
+        *variables = others;
+        if !images.is_empty() {
+            parsed.insert(THEME_IMAGE_VARIABLES.to_string(), images);
+        }
+    }
     let order: Vec<&str> = ENTITY_TYPE_ORDER
         .iter()
-        .copied()
+        .flat_map(|entity_type| {
+            let then = (*entity_type == entity_types::ITEM).then_some(THEME_IMAGE_VARIABLES);
+            [Some(*entity_type), then]
+        })
+        .flatten()
         .chain(table_names.iter().map(String::as_str))
         .collect();
     let mut migrated = false;
@@ -1087,7 +1106,12 @@ async fn import_set(
 
         if count > 0 {
             debug!(entity_type, count, "Imported entity type");
-            result.counts.insert(entity_type.to_string(), count);
+            let counted = if entity_type == THEME_IMAGE_VARIABLES {
+                entity_types::VARIABLE
+            } else {
+                entity_type
+            };
+            *result.counts.entry(counted.to_string()).or_default() += count;
         }
     }
 

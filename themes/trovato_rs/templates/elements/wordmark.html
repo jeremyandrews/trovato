@@ -1,4 +1,5 @@
 {#- The lockup in place of the site's name in type. The link's name is text,
     not the drawing's. -#}
 {% import "macros/site.html" as site_words %}
-<div><a href="{% if active_language | default(value='en') == 'it' %}/it/{% else %}{{ language_prefix | default(value='') }}/{% endif %}" class="site-branding__name"><span class="visually-hidden">{{ site_name | default(value="Trovato") }}</span><svg class="tr-lockup" viewBox="30 44 896 180" width="149" height="30" aria-hidden="true" focusable="false"><g transform="translate(-34 8)">{{ site_words::mark() }}</g><g transform="translate(230 0)">{{ site_words::word() }}</g></svg></a></div>
+{% set images = site_images() %}
+<div><a href="{% if active_language | default(value='en') == 'it' %}/it/{% else %}{{ language_prefix | default(value='') }}/{% endif %}" class="site-branding__name">{% if images.logo or images.logo_dark %}{% include "elements/site-logo.html" %}{% else %}<span class="visually-hidden">{{ site_name | default(value="Trovato") }}</span><svg class="tr-lockup" viewBox="30 44 896 180" width="149" height="30" aria-hidden="true" focusable="false"><g transform="translate(-34 8)">{{ site_words::mark() }}</g><g transform="translate(230 0)">{{ site_words::word() }}</g></svg>{% endif %}</a></div>

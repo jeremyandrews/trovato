@@ -1356,7 +1356,16 @@
         border-inline-start: 4px solid var(--danger);
     }
 
-    .form-item--error :is(.form-text, .form-select, .form-textarea) {
+    /* A file control: the browser's own button and file name, in a box with an
+       edge, which is all that marks it under forced colours. */
+    .form-file {
+        max-inline-size: 100%;
+        padding: var(--space-2);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius);
+    }
+
+    .form-item--error :is(.form-text, .form-select, .form-textarea, .form-file) {
         border-color: var(--danger);
         border-width: 2px;
     }
@@ -2176,8 +2185,38 @@
         color: var(--text-muted);
     }
 
-    /* Tab scrolls a control no further than the edge; leave room for its ring. */
-    :root:has(.theme-card) {
+    /* The images form of the Appearance page: each image as it is now, a dark
+       mode logo on a dark ground. */
+    .theme-image {
+        display: inline-block;
+        margin-block-end: var(--space-4);
+        padding: var(--space-3);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: #ffffff;
+        max-inline-size: 100%;
+    }
+
+    .theme-image--dark {
+        background: var(--night-900);
+    }
+
+    .theme-image__shown {
+        display: block;
+        inline-size: auto;
+        block-size: auto;
+        max-inline-size: min(16rem, 100%);
+        max-block-size: 4rem;
+    }
+
+    .theme-image__shown--header_image {
+        max-inline-size: 100%;
+        max-block-size: 10rem;
+    }
+
+    /* Tab scrolls a control no further than the edge; leave room for its ring.
+       A page whose form keeps its buttons in view leaves room for those. */
+    :root:has(.theme-card):not(:has(.form-actions--sticky)) {
         scroll-padding-bottom: var(--space-6);
     }
 
@@ -3186,4 +3225,14 @@
     display: grid;
     gap: 0 1rem;
     grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+}
+
+/* An account's page: the password reset sits apart from Unlock above it, and
+   what was just done from the card below it. */
+.sign-in-card > p {
+    margin-block-start: var(--space-5);
+}
+
+.notice--status + .admin-card {
+    margin-block-start: var(--space-5);
 }
