@@ -25,6 +25,11 @@ kubectl -n trovato-drill create job "$name" --from="cronjob/$job" --dry-run=clie
     jq --arg what "$what" '(.spec.template.spec.containers[0].env[] | select(.name == "FORCE") | .value) = "yes"
         | (.spec.template.spec.containers[0].env[] | select(.name == "DRILL") | .value) = $what' |
     kubectl apply -f -
+# `kubectl wait` fails at once when there is no pod yet.
+for _ in $(seq 60); do
+    [[ -z "$(kubectl -n trovato-drill get pods -l "batch.kubernetes.io/job-name=$name" -o name)" ]] || break
+    sleep 1
+done
 kubectl -n trovato-drill wait --for=condition=PodReadyToStartContainers pod -l "batch.kubernetes.io/job-name=$name" --timeout=10m
 until kubectl -n trovato-drill logs -f "job/$name" -c drill 2>/dev/null; do sleep 3; done
 wait_job trovato-drill "$name" 300

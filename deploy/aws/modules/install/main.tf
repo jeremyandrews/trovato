@@ -28,7 +28,7 @@ locals {
   # The drills' roles (modules/drills), by name: the module needs the sites,
   # and the sites' buckets need the role.
   drill_restore_role_arn = "arn:${local.partition}:iam::${local.account_id}:role/${var.name}-drill-restore"
-  drill_session_patterns = ["arn:${local.partition}:sts::${local.account_id}:assumed-role/${var.name}-drill-*/*"]
+  drill_session_patterns = ["arn:${local.partition}:sts::${local.account_id}:assumed-role/${var.name}-drill-restore/*"]
 }
 
 # The admins' Identity Center role in this account, for cluster access. It

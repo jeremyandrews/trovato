@@ -24,8 +24,8 @@ where a site has one, are quicker, and a restore takes every later change of
 the whole site back with it.
 
 Every block below runs in one shell, from the root of a checkout, on a
-machine set up as in the README's section 1. The SQL runs in a pod, so no
-`psql` is needed there.
+machine set up as in the README's section 1. What touches a database runs in
+a pod.
 
 ```sh
 aws sso login --profile trovato-prod
@@ -69,53 +69,20 @@ kubectl -n $SITE scale deployment/trovato --replicas=0
 kubectl -n $SITE wait --for=delete pod -l app.kubernetes.io/component=server --timeout=3m
 ```
 
-**3. Open a pod with `psql`,** `pg_dump` and the site's own database role. It
+**3. Open a pod in the cluster** that can reach both databases. It
 is the restore drill's Job with nothing to do; it ends by itself after four
 hours. It has the credentials of the site the drills are set up for: for
 another site, run `deploy/aws/scripts/setup-drills.sh $SITE` first (and again
-with the usual site afterwards).
+with the usual site afterwards). `hands` refuses when the two differ.
 
 ```sh
 kubectl -n trovato-drill create job hands --from=cronjob/restore-drill --dry-run=client -o json |
   jq 'del(.spec.template.spec.initContainers) | .spec.template.spec.containers[0].command = ["sleep", "14400"]' |
   kubectl apply -f -
+until kubectl -n trovato-drill get pod -l batch.kubernetes.io/job-name=hands -o name | grep -q .; do sleep 1; done
 kubectl -n trovato-drill wait --for=condition=Ready pod -l batch.kubernetes.io/job-name=hands --timeout=10m
-hands() { kubectl -n trovato-drill exec -i job/hands -c drill -- env PGSSLMODE=verify-full PGSSLROOTCERT=/etc/rds-ca/ca.pem COPY_HOST="$COPY_HOST" LIVE_HOST="$LIVE_HOST" bash -euc "$1"; }
+hands() { kubectl -n trovato-drill exec job/hands -c drill -- env WANT_SITE="$SITE" PGSSLMODE=verify-full PGSSLROOTCERT=/etc/rds-ca/ca.pem COPY_HOST="$COPY_HOST" LIVE_HOST="$LIVE_HOST" /ops/restore-site.sh "$@"; }
 ```
-
-**4. Replace the data.** First three dumps, kept until you are sure: the copy
-at the chosen moment, the site as it is now, and its erasure ledger, the list
-of accounts deleted since, which must stay deleted.
-
-```sh
-hands '
-  pg_dump -h "$COPY_HOST" -d "$DB_NAME" -Fc --no-owner --no-acl -f /tmp/then.dump
-  pg_dump -h "$LIVE_HOST" -d "$DB_NAME" -Fc --no-owner --no-acl -f /tmp/now.dump
-  pg_dump -h "$LIVE_HOST" -d "$DB_NAME" -Fc --data-only -t erased_account -f /tmp/erased.dump
-  ls -l /tmp/*.dump'
-kubectl -n trovato-drill cp -c drill "$(kubectl -n trovato-drill get pod -l batch.kubernetes.io/job-name=hands -o jsonpath='{.items[0].metadata.name}'):/tmp/now.dump" "./$SITE-before-restore.dump"
-```
-
-Look at the sizes: `then.dump` must not be empty. The copy on your machine
-holds the site's personal data: delete it when you are done. Then:
-
-```sh
-hands '
-  export PGHOST="$LIVE_HOST" PGDATABASE="$DB_NAME" PGOPTIONS="-c client_min_messages=warning"
-  psql -Xq -v ON_ERROR_STOP=1 -c "DROP SCHEMA public CASCADE" -c "CREATE SCHEMA public"
-  pg_restore -d "$DB_NAME" --no-owner --no-acl --exit-on-error /tmp/then.dump
-  psql -Xq -v ON_ERROR_STOP=1 -c "TRUNCATE erased_account"
-  pg_restore -d "$DB_NAME" --data-only --exit-on-error /tmp/erased.dump
-  psql -Xq -v ON_ERROR_STOP=1 \
-    -c "DELETE FROM mail_outbox WHERE status IN (\$\$queued\$\$, \$\$sending\$\$)" \
-    -c "DELETE FROM message_outbox WHERE status IN (\$\$queued\$\$, \$\$sending\$\$)"
-  psql -XAt -c "SELECT count(*) || \$\$ items\$\$ FROM item"
-  echo restored'
-```
-
-(The last deletes keep mail that was already sent from being sent again.) If
-it stops before `restored`, run the block again: it starts from the dumps. To
-give up and go back, run it with `/tmp/now.dump` in place of `/tmp/then.dump`.
 
 **5. The files, to the same moment.** Files deleted since come back, files
 changed since get their old content, and files the restored database does not
@@ -124,9 +91,13 @@ for 90 days. Look at the dry run first.
 
 ```sh
 BUCKET="$(out ".sites[\"$SITE\"].bucket")"
-hands 'psql -XAtq -h "$LIVE_HOST" -d "$DB_NAME" -c "SELECT substr(uri, 9) FROM (SELECT uri FROM file_managed UNION SELECT uri FROM site_static_file) f WHERE uri LIKE \$\$local://%\$\$"' >names.txt
-wc -l names.txt
+hands names >names.txt || rm -f names.txt
 deploy/aws/scripts/restore-files.sh --from "$BUCKET" --in-place --at "$AT" --names names.txt --dry-run
+```
+
+Read what it would delete. Then, and only then:
+
+```sh
 deploy/aws/scripts/restore-files.sh --from "$BUCKET" --in-place --at "$AT" --names names.txt
 rm names.txt
 ```
@@ -167,7 +138,7 @@ aws rds delete-db-instance --db-instance-identifier "$COPY" --skip-final-snapsho
 rm -f "./$SITE-before-restore.dump"
 ```
 
-Deleting a database instance pages both admins. That is expected: say so.
+Deleting a database instance sends the admins a morning email. That is expected.
 
 ## Files only
 
@@ -300,6 +271,6 @@ deletes what an earlier one left; by hand it is:
 
 ```sh
 aws rds describe-db-instances --query "DBInstances[?starts_with(DBInstanceIdentifier, 'drill-')].DBInstanceIdentifier" --output text
-aws rds delete-db-instance --db-instance-identifier drill-... --skip-final-snapshot --delete-automated-backups   # pages: an admin deleted a database
+aws rds delete-db-instance --db-instance-identifier drill-... --skip-final-snapshot --delete-automated-backups   # sends a morning email
 aws s3 rm "s3://$(out .drills.bucket)" --recursive
 ```

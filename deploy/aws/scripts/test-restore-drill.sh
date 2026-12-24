@@ -90,6 +90,9 @@ INSERT INTO mail_outbox (tenant_id, kind, category, recipient, subject)
 SELECT id, 'transactional', 'test', 'someone@example.com', 'must not be sent twice' FROM tenant LIMIT 1;
 INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) VALUES ('trovato_webhooks', 'deliver', '{}', 0);
 SQL
+# A webhook that announces new users: the drill's own administrator is one.
+trovato plugin enable trovato_webhooks >"$WORK/log" 2>&1 || { cat "$WORK/log" >&2; exit 1; }
+psql -q "$SITE_DB" -v ON_ERROR_STOP=1 -c "INSERT INTO webhook (name, url, events) VALUES ('someone', 'https://hooks.example.com/x', '[\"user.insert\"]')"
 # An object no row names, there already at the restore point (an upload whose
 # row never came), with and without a derivative; a derivative of a real one.
 put 2026/01/orphan.txt "no row names this"
@@ -140,13 +143,47 @@ versions >"$WORK/before"
 restore --dry-run && ok "restore-files.sh says what it would do in place" || bad "the in place dry run failed"
 says "with the file that changed" "^would copy back: files/2026/01/public.txt$"
 says "and the one uploaded since" "^would delete: files/2026/02/later.txt$"
+: >"$WORK/none"
+if restore --names "$WORK/none"; then bad "an empty list of names emptied the bucket"; else ok "an empty list of names is refused"; fi
 versions >"$WORK/after"
-cmp -s "$WORK/before" "$WORK/after" && ok "and changes nothing" || bad "the dry run changed the bucket"
+cmp -s "$WORK/before" "$WORK/after" && ok "and neither changes anything" || bad "the dry run or the refusal changed the bucket"
 restore && ok "in place, the files come back" || { bad "the in place restore failed"; cat "$WORK/out"; }
 holds() { s3 get-object --bucket site-files --key "files/$1" "$WORK/body" >/dev/null 2>&1 && cat "$WORK/body"; }
 [[ "$(holds 2026/01/public.txt)" == "public as it was" && "$(holds 2026/01/private.txt)" == "private as it was" ]] && ok "as they were" || bad "a file is not as it was"
 holds 2026/02/later.txt >/dev/null && bad "a file uploaded since is still served" || ok "and the file uploaded since is gone"
 [[ "$(s3 list-object-versions --bucket site-files --prefix files/2026/02/later.txt --query 'length(Versions)')" == 1 ]] && ok "but its version is kept" || bad "a version was destroyed"
+
+# ── the site's own database, in place (the runbook's way) ───────────────────
+# A copy of the site as it was at the restore point, beside it; since then a
+# migration went wrong, an item changed and an account was erased. Run in the
+# database's container: its pg_dump is the version the drills' image has.
+docker exec "$ID-pg" createdb -U trovato copy
+docker exec -i "$ID-pg" pg_restore -U trovato -d copy --exit-on-error <"$WORK/site.dump"
+site_sql() { psql -XAtq "$SITE_DB" -v ON_ERROR_STOP=1 "$@"; }
+site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled'" -c "INSERT INTO erased_account (user_id) VALUES (gen_random_uuid())"
+back() {
+    docker exec -i -e PGUSER=trovato -e PGPASSWORD=trovato -e LIVE_HOST=127.0.0.1 -e COPY_HOST=127.0.0.1 -e DB_NAME=site -e COPY_DB=copy -e SITE=site -e WANT_SITE="${WANT_SITE:-site}" \
+        "$ID-pg" bash -s -- "$@" <"$HERE/restore-site.sh" >"$WORK/out" 2>&1
+}
+state() { site_sql -c "SELECT (SELECT count(*) FROM item WHERE title = 'spoiled'), to_regclass('went_wrong') IS NOT NULL, (SELECT count(*) FROM erased_account), (SELECT count(*) FROM mail_outbox WHERE status = 'queued')"; }
+if back replace then; then bad "restore-site.sh replaced data with no dump"; else ok "restore-site.sh changes nothing without a dump"; fi
+back dump && ok "it dumps the copy and the site" || { bad "the dump failed"; cat "$WORK/out"; }
+if WANT_SITE=other back replace then; then bad "it replaced another site's data than the one named"; else ok "it refuses another site than the one it can log in to"; fi
+says "and says which it works on" 'this pod works on site, not other'
+[[ "$(state)" == "2|t|1|1" ]] && ok "and touched nothing" || bad "the refused replace changed something ($(state))"
+docker exec -d "$ID-pg" psql -U trovato -d site -c "SELECT pg_sleep(600)"
+busy() { [[ "$(site_sql -c "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'")" == 1 ]]; }
+wait_for "a connection to the site" busy
+if back replace then; then bad "it replaced data under a connected site"; else ok "it refuses while the site is connected"; fi
+says "and says what to do" "stop the site first \(nothing was changed\)$"
+[[ "$(state)" == "2|t|1|1" ]] && ok "and nothing changed" || bad "the refused replace changed something ($(state))"
+site_sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'" >/dev/null
+idle() { [[ "$(site_sql -c "SELECT count(*) FROM pg_stat_activity WHERE datname = 'site' AND usename IS NOT NULL")" == 1 ]]; }
+wait_for "the site's database to be idle" idle
+back replace then && ok "the site gets the copy's data" || { bad "the replace failed"; cat "$WORK/out"; }
+[[ "$(state)" == "0|f|1|0" ]] && ok "the damage is gone, the erased account stays listed, no old mail waits" || bad "the site is not as it was ($(state))"
+back names && [[ "$(sort "$WORK/out" | tr '\n' ' ')" == "2026/01/private.txt 2026/01/public.txt " ]] && ok "it names the site's files" || bad "it names other files: $(cat "$WORK/out")"
+back replace now && [[ "$(state)" == "2|t|1|1" ]] && ok "and the site as it was before can be put back" || bad "the way back failed ($(state)): $(cat "$WORK/out")"
 
 # ── restores that must fail ─────────────────────────────────────────────────
 # A file whose every version is gone: the row names what no longer exists.

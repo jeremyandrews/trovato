@@ -1060,6 +1060,7 @@ case "$1 $2" in
       *jsonpath*) echo "$state " ;;
     esac ;;
   "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
+  "get secret") printf token | openssl base64 -A ;;
   "logs job/"*) echo "migration error" ;;
   "apply -f")
     if [ "$3" = - ]; then
@@ -2545,6 +2546,9 @@ case "$*" in
   *"apply -f -") cat >> "$PM/applied"; echo "log: mail job" >> "$PM/log" ;;
   *"get job mail-"*) if [ -e "$PM/job-fails" ]; then printf 'Failed '; else printf 'Complete '; fi ;;
   *"get jobs -o json") cat "$PM/jobs" ;;
+  *"get pods -l "*) echo pod/drill ;;
+  *"get deployment trovato -o json") jq -n --argjson skew "$([ -e "$PM/before-drills" ] && echo 1 || echo 2)" '{spec: {template: {spec: {topologySpreadConstraints: [{maxSkew: $skew, whenUnsatisfiable: "DoNotSchedule"}]}}}}' ;;
+  *"get namespace "*) if [ -e "$PM/no-gate" ]; then echo '{"metadata":{"labels":{}}}'; else echo '{"metadata":{"labels":{"eks.amazonaws.com/pod-readiness-gate-inject":"enabled"}}}'; fi ;;
   *"create job"*) echo '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"FORCE","value":"no"},{"name":"DRILL","value":"all"}]}]}}}}' ;;
   *"get job "*) printf '%s ' "$(cat "$PM/drill-ends")" ;;
 esac
@@ -2564,7 +2568,7 @@ pm() { # pm <flag file or -> <script> <args>
   [ "$flag" != busy ] || echo '{"items":[{"metadata":{"name":"all-1"},"status":{"active":1}}]}' > "$PM/jobs"
   [ "$flag" != fails ] || echo Failed > "$PM/drill-ends"
   PATH="$WORK/pm/bin:$PATH" TMPDIR="$WORK" SITES_DIR="$WORK/pm/sites" \
-    INSTALL_JSON="$(jq '.sites.third = .sites["trovato-rs"] | .sites.fourth = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    INSTALL_JSON="$(jq '.sites.third = .sites["trovato-rs"] | .sites.fourth = .sites["trovato-rs"] | .profiles = {launch: {}}' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
     "$ROOT/deploy/aws/scripts/$script" "$@"
 }
 echo "$NEW_TOKEN" > "$WORK/pm/token"
@@ -2587,6 +2591,17 @@ expect "run-drill: a drill that failed fails" 1 pm fails run-drill.sh restore
 expect "run-drill: never beside another" 1 pm busy run-drill.sh pod
 expect "run-drill: and starts nothing" 1 grep -q "create job" "$WORK/pm/state/calls"
 expect "run-drill: an unknown part is refused" 1 pm - run-drill.sh everything
+
+# setup-drills.sh, up to the token it stores first: a site whose zones would
+# fail their drills is refused before that.
+echo "load_token_0123456789" > "$WORK/pm/load-token"
+printf 'metadata:\n  name: trovato\n  namespace: network\n' > "$WORK/pm/sites/network/30-config.yaml"
+stores() { pm "$1" setup-drills.sh network --load-token-file "$WORK/pm/load-token" >"$WORK/pm/out" 2>&1; grep -q load_token_0123456789 "$WORK/pm/state/secret"; }
+expect "setup-drills: a site rendered for the drills gets on" 0 stores -
+expect "setup-drills: one that keeps a lost zone's servers waiting is refused" 1 stores before-drills
+expect "setup-drills: and told what to do" 0 grep -q "render and apply it first" "$WORK/pm/out"
+expect "setup-drills: one without the load balancer's readiness gate too" 1 stores no-gate
+expect "setup-drills: the token is on no command line" 1 grep -q load_token_0123456789 "$WORK/pm/state/calls"
 
 # ── ci-check-site-manifests ──────────────────────────────────────────────────
 # ci.yml skips deploy/aws/sites/ and nothing else but Markdown, and

@@ -41,7 +41,7 @@ variable "morning_emails" {
 }
 
 variable "drill_role_patterns" {
-  description = "Session ARN patterns of the monthly drills' roles (modules/drills). The restore drill deletes the database it restored (IAM lets it delete no other), which is neither a page nor a morning item."
+  description = "Session ARN patterns of the restore drill's role (modules/drills). It deletes the database copy it made, drill-*, which alerts nobody; anything else it changes or tries to pages."
   type        = list(string)
   default     = []
 }

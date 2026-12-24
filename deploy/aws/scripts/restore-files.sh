@@ -52,6 +52,12 @@ else
     psql -XAtq -v ON_ERROR_STOP=1 ${DATABASE_URL:+"$DATABASE_URL"} -c "SELECT substr(uri, 9) FROM (SELECT uri FROM file_managed UNION SELECT uri FROM site_static_file) f WHERE uri LIKE 'local://%'" >"$work/names"
 fi
 
+# In place, whatever no row names is deleted: an empty list is a query that
+# failed, not a site without files.
+if [[ "$place" == yes ]] && ! grep -q . "$work/names"; then
+    die "no file names were read: in place that would delete every file (nothing was changed)"
+fi
+
 # Every version and delete marker, then for each key the newest entry not
 # after the moment. S3 lists a key's versions newest first and to the second,
 # so the first of two in one second wins; a file wins over its deletion in the

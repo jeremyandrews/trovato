@@ -250,8 +250,8 @@ The proxy listens on port 8095 and Postgres on 25432 (`CLUSTER_PROXY_PORT` and
 or `b` goes to that server, and every response names the server that answered
 in `X-Trovato-Served-By`. Without `TROVATO_CLUSTER_URL` the cluster tests skip
 themselves, so `cargo test --all` does not need the harness. CI runs it in the
-`cluster` job. Two of the tests stop Postgres, then Redis, for five seconds
-under load and check that both servers serve again without a restart; another
+`cluster` job. One test stops Postgres, then Redis, for five seconds
+under load and checks that both servers serve again without a restart; another
 checks that users, roles, items and content types changed on one server are
 seen on the other at once.
 

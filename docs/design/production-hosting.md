@@ -826,9 +826,10 @@ advisory. (Part 3) Also a failed failover drill (decision 20): it has undone
 what it did, and the site was watched while it ran. Everything here
 heals itself or can wait. The failed drills reach the morning SNS topic of
 `modules/alerts` directly, so they need no Grafana. The restore drill deletes
-an RDS instance a month, which is otherwise a page: that call is a morning
-item when one of the two drill roles makes it, and only then. Nothing else
-those roles do is exempt.
+an RDS instance a month, which would otherwise page: its role deleting an
+instance named `drill-*` alerts nobody (the trail keeps the call). Anything
+else that role changes or tries to, another instance's deletion included,
+pages, and the failover drill's role is exempt from nothing.
 
 **Where.** Grafana Cloud's free tier (10,000 metric series, alerting, 3 IRM
 users, 100,000 synthetic checks a month; $19 a month Pro if outgrown,
@@ -1243,7 +1244,8 @@ page. Asleep it changes nothing and says so.
   with `READONLY`) is replaced at once, which the lifetime alone would leave
   for half an hour. `cluster_test` kills Postgres and Redis for five seconds
   each under two serving nodes, and asserts that both serve again with no
-  restart; `redis_reuse_test` proves the lifetime and the demoted primary.
+  restart; `redis_reuse_test` proves the lifetime, and the demoted primary
+  against a stand-in that answers `READONLY`.
 - **Schedule.** The restore drill on the first Wednesday of the month and the
   failover drills on the first Thursday, both at 10:00 in Italy, as CronJobs
   in the namespace `trovato-drill` (`deploy/aws/scripts/setup-drills.sh`).
@@ -1405,7 +1407,12 @@ argument is worth rechecking then.
   and delete servers. That is what it is for; it can read no secret but the
   load's token and no data. That token is an administrator's API token of the
   drilled site, valid a year at most, stored in Secrets Manager and named in no
-  log. Only the platform's admins can start a pod in that namespace.
+  log. Only the platform's admins can start a pod in that namespace. Two
+  limits are accepted: the drills' reader role may read every site's database
+  secrets and the restore role every site's file versions, though one site is
+  drilled; and the load balancer now also takes HTTPS from the cluster's own
+  outbound address, so a pod in the cluster can reach the sites past
+  Cloudflare's rules, as another Cloudflare customer already can (above).
 - (Part 2) One critical trivy finding is accepted: the EKS API endpoint is
   public, limited to the admins' networks (decision 13). The README's "Making
   the API private" turns it off if Jeremy prefers a VPN.

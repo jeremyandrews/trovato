@@ -22,6 +22,14 @@ template="$SITES_DIR/$site/mail-job.yaml.template"
 [[ -n "$image" ]] || image="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
 [[ "$image" == *@sha256:* ]] || die "name the image by digest (repository@sha256:...), never by a tag"
 
+# External Secrets may not have brought the token over yet.
+variable=TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_MAIL_POSTMARK_SERVER_TOKEN_VALUE
+for n in $(seq 60); do
+    [[ -z "$(kubectl -n "$site" get secret trovato -o jsonpath="{.data.$variable}")" ]] || break
+    [[ "$n" -lt 60 ]] || die "$site's Secret has no Postmark token after 5 minutes: run init-secrets.sh, then this again"
+    sleep 5
+done
+
 RUN="$(date +%Y%m%d%H%M%S)"
 export IMAGE="$image" RUN
 echo "== setting up mail through Postmark"

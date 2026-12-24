@@ -87,6 +87,19 @@ ask() { # ask <example> <aws arguments>
     if [[ "$dry" == yes ]]; then show aws "$@" >&2; printf '%s\n' "$example"; else aws "$@"; fi
 }
 pause() { [[ "$dry" == yes ]] || sleep "$1"; }
+# Bash runs a trap only once the command it waits for has ended, and this
+# script is stopped by a signal to itself alone (a deleted Job): a drain, which
+# may take longer than the grace period, runs beside it.
+child=""
+slow_change() {
+    local rc=0
+    if [[ "$dry" == yes ]]; then change "$@"; return; fi
+    kubectl ${KUBE_CONTEXT:+--context "$KUBE_CONTEXT"} "$@" &
+    child=$!
+    wait "$child" || rc=$?
+    child=""
+    return "$rc"
+}
 
 # ── the load ────────────────────────────────────────────────────────────────
 # Straight to the load balancer, past Cloudflare's cache: "<second> <kind>
@@ -191,7 +204,8 @@ until_ok() {
 # Each returns once the platform is whole, or fails.
 break_database() {
     local before
-    before="$(database | jq -r .AvailabilityZone)"
+    before="$(database | jq -r '.AvailabilityZone // empty')"
+    [[ -n "$before" ]] || { echo "     where the database is could not be read"; return 1; }
     cloud rds reboot-db-instance --db-instance-identifier "$SOURCE_DB" --force-failover >/dev/null || return 1
     [[ "$dry" == no ]] || show aws rds reboot-db-instance --db-instance-identifier "$SOURCE_DB" --force-failover
     moved() { database | jq -e --arg b "$before" '.DBInstanceStatus == "available" and .AvailabilityZone != $b' >/dev/null; }
@@ -200,6 +214,7 @@ break_database() {
 break_cache() {
     local before
     before="$(cache | cache_primary)"
+    [[ -n "$before" ]] || { echo "     which Valkey node is the primary could not be read"; return 1; }
     [[ "$dry" == no ]] || show aws elasticache test-failover --replication-group-id "$CACHE_GROUP" --node-group-id 0001
     cloud elasticache test-failover --replication-group-id "$CACHE_GROUP" --node-group-id 0001 >/dev/null || return 1
     moved() { cache | jq -e --arg b "$before" '.Status == "available" and ([.NodeGroups[0].NodeGroupMembers[] | select(.CurrentRole == "primary") | .CacheClusterId] | length == 1 and .[0] != $b)' >/dev/null; }
@@ -224,14 +239,17 @@ break_zone_planned() {
     done <<<"$(nodes_in "$zone")"
     # One at a time: the disruption budget lets one server of a site go at once.
     for node in ${cordoned[@]+"${cordoned[@]}"}; do
-        change drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=10m || return 1
+        slow_change drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=10m || { two_zones; return 1; }
     done
     [[ "$dry" == no ]] || return 0
-    until_ok 600 "every server ready in the other two zones" all_ready || return 1
-    [[ "$(pending)" == 0 ]] || { echo "     a server is left pending: two zones do not carry the load"; return 1; }
+    until_ok "${REPLACE_SECS:-600}" "every server ready in the other two zones" all_ready || { two_zones; return 1; }
+}
+# Why a zone's servers are not back: nowhere to stand is a matter of size.
+two_zones() {
+    [[ "$(pending)" == 0 ]] || echo "     a server is left pending: two zones do not carry the load"
 }
 break_zone_unplanned() {
-    local own db vk zone="" z template state
+    local own db vk zone="" z template state want
     own="$(own_zone)"
     db="$(database | jq -r .AvailabilityZone)"
     vk="$(cache | jq -r '.NodeGroups[0].NodeGroupMembers[] | select(.CurrentRole == "primary") | .PreferredAvailabilityZone')"
@@ -245,6 +263,8 @@ break_zone_unplanned() {
     template="$(jq -r --arg z "$zone" '.[$z] // empty' <<<"$FIS_TEMPLATES")"
     [[ -n "$template" || "$dry" == no ]] || template="<template>"
     [[ -n "$template" ]] || { echo "     no experiment template for $zone"; return 1; }
+    [[ "$dry" == yes ]] || want="$(k -n "$SITE" get deployment trovato -o json | jq '.spec.replicas // 1')"
+    [[ "$dry" == yes || "$want" =~ ^[0-9]+$ ]] || { echo "     how many servers there are could not be read"; return 1; }
     echo "     cutting $zone off"
     if [[ "$dry" == yes ]]; then
         cloud fis start-experiment --experiment-template-id "$template"
@@ -255,7 +275,7 @@ break_zone_unplanned() {
     experiment="$(aws fis start-experiment --experiment-template-id "$template" --query experiment.id --output text)" || return 1
     # While the zone is still away, its servers must be back in the others.
     elsewhere() { [[ "$(servers | awk -v z="$zone" '$3 != z' | wc -l)" -ge "$1" ]] && [[ "$(ready_outside "$zone")" -ge "$1" ]]; }
-    until_ok 330 "every server replaced in the other two zones while $zone is away" elsewhere "$(k -n "$SITE" get deployment trovato -o json | jq '.spec.replicas // 1')" || return 1
+    until_ok 330 "every server replaced in the other two zones while $zone is away" elsewhere "$want" || { two_zones; return 1; }
     ended() { state="$(aws fis get-experiment --id "$experiment" --query experiment.state.status --output text)"; [[ "$state" =~ ^(completed|failed|stopped|cancelled)$ ]]; }
     until_ok 900 "the experiment ends" ended || return 1
     experiment=""
@@ -312,10 +332,12 @@ heal() {
 }
 finish() {
     local rc=$?
-    trap - EXIT
+    trap - EXIT TERM INT
     set +e
-    load_stop
+    [[ -z "$child" ]] || kill "$child" 2>/dev/null
+    # What it broke first: the load's own clean up can wait.
     heal
+    load_stop
     rm -rf "$work"
     if [[ "$dry" == yes ]]; then echo "on a failure, also:"; fi
     if [[ "$rc" -ne 0 || "$dry" == yes ]]; then

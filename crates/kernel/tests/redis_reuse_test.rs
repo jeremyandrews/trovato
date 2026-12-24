@@ -352,3 +352,114 @@ fn the_session_connection_is_renewed_without_losing_a_command() {
         assert!(ids.len() > 2, "the session connection was never replaced");
     });
 }
+
+/// A stand-in for a primary that a failover made a replica while its
+/// connections stayed open: the first connection it takes answers every `SET`
+/// with `READONLY`, any later one (the address now leads to the new primary)
+/// takes it. Returns its address and how many connections it took.
+async fn a_demoted_primary() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("redis://{}/", listener.local_addr().unwrap());
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = taken.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let demoted = count.fetch_add(1, Ordering::SeqCst) == 0;
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = [0_u8; 4096];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    // One reply for each whole command that has arrived.
+                    while let Some((name, used)) = one_command(&seen) {
+                        seen.drain(..used);
+                        let reply: &[u8] = if name == "SET" && demoted {
+                            b"-READONLY You can't write against a read only replica.\r\n"
+                        } else {
+                            b"+OK\r\n"
+                        };
+                        if socket.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (address, taken)
+}
+
+/// The name of the first command in `bytes` (an array of bulk strings) and its
+/// length, once all of it is there.
+fn one_command(bytes: &[u8]) -> Option<(String, usize)> {
+    fn line(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+        let end = from + bytes.get(from..)?.windows(2).position(|w| w == b"\r\n")?;
+        let number = std::str::from_utf8(&bytes[from + 1..end])
+            .unwrap()
+            .parse()
+            .unwrap();
+        Some((number, end + 2))
+    }
+    let (parts, mut at) = line(bytes, 0)?;
+    let mut name = None;
+    for _ in 0..parts {
+        let (length, start) = line(bytes, at)?;
+        let word = bytes.get(start..start + length + 2)?;
+        name.get_or_insert_with(|| String::from_utf8_lossy(&word[..length]).into_owned());
+        at = start + length + 2;
+    }
+    Some((name?, at))
+}
+
+/// After a failover the old primary, now a replica, refuses writes over
+/// connections that stay open. The first refusal replaces the connection, for
+/// new callers and for a handle held since before, by command and by pipeline.
+#[test]
+fn a_connection_to_a_demoted_primary_is_replaced_on_the_first_refused_write() {
+    use std::sync::atomic::Ordering;
+    run_test(async {
+        for pipelined in [false, true] {
+            let (address, taken) = a_demoted_primary().await;
+            let client = redis::Client::open(address).unwrap();
+            let mut held = client.bounded_connection().await.unwrap();
+            let refused: redis::RedisResult<()> = if pipelined {
+                redis::pipe()
+                    .set("a", 1)
+                    .set("b", 2)
+                    .query_async(&mut held)
+                    .await
+            } else {
+                redis::cmd("SET")
+                    .arg("a")
+                    .arg(1)
+                    .query_async(&mut held)
+                    .await
+            };
+            assert_eq!(
+                refused.expect_err("a replica takes no write").kind(),
+                redis::ErrorKind::ReadOnly,
+                "pipelined: {pipelined}"
+            );
+            let mut fresh = client.bounded_connection().await.unwrap();
+            for conn in [&mut fresh, &mut held] {
+                let () = redis::cmd("SET")
+                    .arg("a")
+                    .arg(1)
+                    .query_async(conn)
+                    .await
+                    .expect("the next write goes to the new primary");
+            }
+            assert_eq!(
+                taken.load(Ordering::SeqCst),
+                2,
+                "one replacement, shared (pipelined: {pipelined})"
+            );
+        }
+    });
+}

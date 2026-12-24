@@ -1,5 +1,5 @@
 # The failover drills (failover-drill.sh): the first Thursday of the month,
-# 10:00 in Italy, the day after the restore drill, one part after another. As
+# 10:00 in Italy, never the day of the restore drill, one part after another. As
 # with that one, the job starts every Thursday and does nothing after the 7th;
 # asleep it says so and does nothing.
 apiVersion: batch/v1

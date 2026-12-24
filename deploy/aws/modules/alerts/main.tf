@@ -50,12 +50,15 @@ locals {
   scopes                = concat(["any"], var.global ? ["global"] : ["regional"], var.guardduty ? ["guardduty"] : [])
   service_role_patterns = coalesce(var.aws_service_role_patterns, ["arn:${local.partition}:sts::${var.account_id}:assumed-role/AWSServiceRoleFor*/*"])
   # A page rule for a change is for anyone who is neither an operator nor an
-  # AWS service linked role; for the database's settings, nor the restore drill.
+  # AWS service linked role. The restore drill's one expected change, deleting
+  # its own copy of the database, has a rule of its own that lets it by
+  # (restore-drill-*, below); whatever else that role tries pages.
   expected = concat(var.operator_role_patterns, local.service_role_patterns)
   paged_principals = {
     for k, w in local.watched : k => [{ "anything-but" = { wildcard = concat(local.expected, k == "audit-or-backup" ? var.drill_role_patterns : []) } }]
   }
-  an_operator = [for p in var.operator_role_patterns : { wildcard = p }]
+  an_operator       = [for p in var.operator_role_patterns : { wildcard = p }]
+  the_restore_drill = [for p in var.drill_role_patterns : { wildcard = p }]
 
   # Changes watched by service, each paged when made by anyone but an
   # operator and a morning item when an operator makes it. scope: global
@@ -222,6 +225,38 @@ locals {
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail"]
           detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.paged_principals[k] } }
+        })
+      }
+    },
+    # Only where the drills are (modules/install).
+    length(var.drill_role_patterns) == 0 ? {} : {
+      restore-drill-changed-more = {
+        scope       = "regional"
+        all_events  = false
+        kind        = "api"
+        description = "The restore drill's role changed what it never should"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventSource  = local.watched.audit-or-backup.sources
+            eventName    = [for e in local.watched.audit-or-backup.events : e if e != "DeleteDBInstance"]
+            userIdentity = { arn = local.the_restore_drill }
+          }
+        })
+      }
+      restore-drill-deleted-other = {
+        scope       = "regional"
+        all_events  = false
+        kind        = "api"
+        description = "The restore drill's role asked to delete a database that is not its copy"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventSource       = ["rds.amazonaws.com"]
+            eventName         = ["DeleteDBInstance"]
+            userIdentity      = { arn = local.the_restore_drill }
+            requestParameters = { dBInstanceIdentifier = [{ exists = false }, { "anything-but" = { prefix = "drill-" } }] }
+          }
         })
       }
     },

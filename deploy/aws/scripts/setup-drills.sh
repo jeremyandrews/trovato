@@ -75,6 +75,13 @@ need aws kubectl curl docker shasum
 [[ "$(jq -r '.profiles | length' <<<"$json")" -gt 0 ]] || die "the install is not applied"
 IMAGE="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
 export IMAGE
+# Manifests from before the drills keep a lost zone's servers waiting for it,
+# and let a drained node take the last server that is served: both zone drills
+# would fail.
+kubectl -n "$site" get deployment trovato -o json |
+    jq -e 'any(.spec.template.spec.topologySpreadConstraints[]?; .maxSkew == 2 and .whenUnsatisfiable == "DoNotSchedule")' >/dev/null &&
+    [[ "$(kubectl get namespace "$site" -o json | jq -r '.metadata.labels["eks.amazonaws.com/pod-readiness-gate-inject"] // empty')" == enabled ]] ||
+    die "$site runs with manifests from before the drills: render and apply it first (README, The drills)"
 
 # The token first: without it nothing else is worth starting.
 if [[ -z "$token" ]] && ! has_value "$LOAD_TOKEN_SECRET"; then
@@ -88,7 +95,7 @@ fi
 
 # The image, by a tag that names what is in it: the same files are not built
 # again.
-inputs=("$AWS_DIR/ops/Dockerfile" "$AWS_DIR"/scripts/{restore-drill,restore-files,failover-drill}.sh)
+inputs=("$AWS_DIR/ops/Dockerfile" "$AWS_DIR"/scripts/{restore-drill,restore-files,restore-site,failover-drill}.sh)
 tag="ops-$(cat "${inputs[@]}" | shasum -a 256 | cut -c1-12)"
 digest() {
     aws ecr describe-images --region "$AWS_REGION" --repository-name "${repo#*/}" --image-ids imageTag="$tag" \

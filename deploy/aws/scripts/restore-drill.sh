@@ -52,6 +52,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 need aws jq curl openssl awk
+# The copy is named by libpq's variables: an address the caller has must not win.
+unset DATABASE_URL
 [[ "$dry" == yes ]] || need psql
 # A dry run's calls go to stdout, in their order among the steps.
 [[ "$dry" == no ]] || exec 2>&1
@@ -63,6 +65,19 @@ export AWS_PAGER=""
 FAILS=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
+# Bash runs a trap only once the command it waits for has ended, and this
+# script is stopped by a signal to itself alone (a deleted Job): what may take
+# longer than the grace period runs beside it, so that the trap runs at once.
+child=""
+slow() {
+    local rc=0
+    if [[ "$dry" == yes && "$1" == aws ]]; then shift; cloud "$@"; return; fi
+    "$@" &
+    child=$!
+    wait "$child" || rc=$?
+    child=""
+    return "$rc"
+}
 # In a dry run every AWS call is printed instead of made.
 cloud() {
     if [[ "$dry" == yes ]]; then
@@ -102,18 +117,24 @@ fi
 # ── deleting it, whatever happened ──────────────────────────────────────────
 # RDS instances named drill-*: this run's, and any an earlier run left.
 drop_instances() {
-    local left id
+    local left id status n
     left="$(cloud rds describe-db-instances --query "DBInstances[?starts_with(DBInstanceIdentifier, 'drill-')].[DBInstanceIdentifier,DBInstanceStatus]" --output text)" || return 1
     while read -r id status; do
         [[ -n "$id" && "$status" != deleting ]] || continue
-        cloud rds delete-db-instance --db-instance-identifier "$id" --skip-final-snapshot --delete-automated-backups >/dev/null || return 1
+        # One that is still being made may refuse for a while.
+        for n in 1 2 3 4; do
+            cloud rds delete-db-instance --db-instance-identifier "$id" --skip-final-snapshot --delete-automated-backups >/dev/null && break
+            [[ "$n" -lt 4 ]] || return 1
+            sleep "${RETRY_SECS:-15}"
+        done
     done <<<"$left"
 }
 empty_bucket() { cloud s3 rm "s3://$target_bucket" --recursive --only-show-errors; }
 cleanup() {
     local rc=$? clean=yes
-    trap - EXIT
+    trap - EXIT TERM INT
     set +e
+    [[ -z "$child" ]] || kill "$child" 2>/dev/null
     if [[ "$mode" == local ]]; then
         docker ps -aq --filter "label=$label=$ID" | xargs docker rm -fv >/dev/null 2>&1
         [[ -z "$(docker ps -aq --filter "label=$label=$ID")" ]] || clean=no
@@ -128,7 +149,9 @@ cleanup() {
         fi
     fi
     rm -rf "$work"
+    left_behind=""
     if [[ "$clean" == no ]]; then
+        left_behind=" A database it made, drill-*, could not be deleted yet and costs money until you or the next drill delete it."
         echo "FAIL something the drill made is still there: delete it by hand (docs/deployment/restore-runbook.md)"
         [[ "$rc" -ne 0 ]] || rc=1
     fi
@@ -137,7 +160,7 @@ cleanup() {
     fi
     if [[ "$mode" == aws && ("$rc" -ne 0 || "$dry" == yes) ]]; then
         cloud sns publish --topic-arn "$MORNING_TOPIC_ARN" --subject "Trovato: the restore drill failed" \
-            --message "The monthly restore drill of ${SITE_NAME:-the site} failed. The site itself is not affected. What failed: kubectl -n trovato-drill logs job/${JOB_NAME:-restore-drill} -c drill. What to do: docs/deployment/restore-runbook.md, When the drill fails." >/dev/null ||
+            --message "The monthly restore drill of ${SITE_NAME:-the site} failed. The site itself is not affected. What failed: kubectl -n trovato-drill logs job/${JOB_NAME:-restore-drill} -c drill.$left_behind What to do: docs/deployment/restore-runbook.md, When the drill fails." >/dev/null ||
             echo "FAIL the morning message was not sent"
     fi
     exit "$rc"
@@ -210,7 +233,7 @@ else
         --tags Key=trovato:drill,Value=restore >/dev/null
     # The waiter gives up after 30 minutes; a large database may take two.
     for n in 1 2 3; do
-        cloud rds wait db-instance-available --db-instance-identifier "$ID" && break
+        slow aws rds wait db-instance-available --db-instance-identifier "$ID" && break
         [[ "$n" -lt 3 ]] || die "the restored instance is not available"
     done
     PGHOST="$(cloud rds describe-db-instances --db-instance-identifier "$ID" --query 'DBInstances[0].Endpoint.Address' --output text)"
@@ -240,12 +263,15 @@ DELETE FROM message_outbox WHERE status IN ('queued', 'sending');
 DELETE FROM plugin_queue;
 DELETE FROM scheduled_timer;
 SQL
+# Nor may what the checks do reach anyone: the drill's own administrator is a
+# new user, which a webhook may announce.
+[[ "$(sql -c "SELECT to_regclass('webhook') IS NOT NULL")" == f ]] || sql -c "UPDATE webhook SET active = false"
 
 # ── the files ───────────────────────────────────────────────────────────────
 echo "== the files, as they were at $at"
 [[ "$mode" == aws ]] || aws s3api create-bucket --bucket "$target_bucket" >/dev/null
 files_rc=0
-"$HERE/restore-files.sh" --from "$source_bucket" --to "$target_bucket" --at "$at" || files_rc=$?
+slow "$HERE/restore-files.sh" --from "$source_bucket" --to "$target_bucket" --at "$at" || files_rc=$?
 if [[ "$files_rc" -ne 0 ]]; then bad "every file the database names is back"; else ok "every file the database names is back"; fi
 
 # ── the site ────────────────────────────────────────────────────────────────
@@ -274,6 +300,8 @@ if [ ! -e /drill/admin.rc ]; then
     echo $? >/drill/admin.rc
 fi
 unset OWNER_DATABASE_URL
+# The drill drops what making that account queued before anything could run it.
+until [ -e /drill/serve ]; do sleep 1; done
 exec ./trovato serve
 SH
 # No SMTP host and no mail plugin named: a mail the copy makes goes nowhere.
@@ -297,6 +325,9 @@ else
     bad "an administrator for the checks"
     sed 's/^/     /' "$share/admin.log" 2>/dev/null || true
 fi
+
+sql -c "DELETE FROM plugin_queue"
+touch "$share/serve"
 
 # get <file> <path> [curl options]: the status; the body in <file>. A hosted
 # site answers by its host name.

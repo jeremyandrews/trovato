@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -95,17 +95,37 @@ struct Opened {
     /// milliseconds on [`now_ms`]'s clock.
     opened: AtomicI64,
     used: AtomicI64,
+    /// Its server refused a write as read only: a failover made it a replica.
+    demoted: AtomicBool,
 }
 
+/// How long a spent connection is used on when a new one cannot be had, before
+/// the next try: a Redis that is away must not cost every command a connect.
+const REDIS_RENEW_RETRY: Duration = Duration::from_secs(30);
+
 impl Opened {
-    /// Whether it is past [`REDIS_MAX_LIFETIME`] or [`REDIS_IDLE_TIMEOUT`].
+    /// Whether it leads to a demoted server, or is past [`REDIS_MAX_LIFETIME`]
+    /// or [`REDIS_IDLE_TIMEOUT`].
     fn is_spent(&self) -> bool {
+        if self.demoted.load(Ordering::Relaxed) {
+            return true;
+        }
         let now = now_ms();
         let past = |since: &AtomicI64, limit: Duration| {
             u128::try_from(now - since.load(Ordering::Relaxed))
                 .is_ok_and(|age| age >= limit.as_millis())
         };
         past(&self.opened, REDIS_MAX_LIFETIME) || past(&self.used, REDIS_IDLE_TIMEOUT)
+    }
+
+    /// Keep using it for [`REDIS_RENEW_RETRY`], whatever its age.
+    fn postpone(&self) {
+        let ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+        self.demoted.store(false, Ordering::Relaxed);
+        self.opened.store(
+            now_ms() - ms(REDIS_MAX_LIFETIME) + ms(REDIS_RENEW_RETRY),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -135,8 +155,9 @@ fn shared() -> std::sync::MutexGuard<'static, HashMap<Key, Cell>> {
 /// [`BoundedRedis::bounded_connection`] builds a new one.
 ///
 /// A handle held for long (the cache generation watcher's) moves to a new
-/// connection by itself at [`REDIS_MAX_LIFETIME`] and after
-/// [`REDIS_IDLE_TIMEOUT`]. The old one closes once the last command on it has
+/// connection by itself at [`REDIS_MAX_LIFETIME`], after
+/// [`REDIS_IDLE_TIMEOUT`], and once any handle on the connection was refused a
+/// write as read only. The old one closes once the last command on it has
 /// its answer, so replacing it fails nothing.
 #[derive(Clone)]
 pub struct SharedConnection {
@@ -150,7 +171,29 @@ impl SharedConnection {
     /// Drop the shared connection if it is still the one this handle came from.
     fn note(&self, error: &RedisError) {
         if should_replace(error, self.manager.get_db()) {
+            if error.kind() == ErrorKind::ReadOnly
+                && let Some(opened) = self.cell.get()
+            {
+                opened.demoted.store(true, Ordering::Relaxed);
+            }
             retire(&self.key, &self.cell);
+        }
+    }
+
+    /// [`Self::note`] for a command's reply. The crate hands an error the server
+    /// answered with (`READONLY`, `LOADING`) back as a value here, and makes an
+    /// `Err` of it only when the caller converts the reply. What a command is
+    /// refused for in itself says nothing about the connection, on any database.
+    fn note_reply(&self, reply: &redis::Value) {
+        match reply {
+            redis::Value::ServerError(error) => {
+                let error = RedisError::from(error.clone());
+                if should_replace(&error, 0) {
+                    self.note(&error);
+                }
+            }
+            redis::Value::Array(replies) => replies.iter().for_each(|r| self.note_reply(r)),
+            _ => {}
         }
     }
 
@@ -162,6 +205,8 @@ impl SharedConnection {
             retire(&self.key, &self.cell);
             if let Ok(fresh) = self.client.bounded_connection().await {
                 *self = fresh;
+            } else if let Some(opened) = self.cell.get() {
+                opened.postpone();
             }
         }
         if let Some(opened) = self.cell.get() {
@@ -213,8 +258,9 @@ impl ConnectionLike for SharedConnection {
         Box::pin(async move {
             self.renew().await;
             let result = self.manager.req_packed_command(cmd).await;
-            if let Err(e) = &result {
-                self.note(e);
+            match &result {
+                Ok(reply) => self.note_reply(reply),
+                Err(e) => self.note(e),
             }
             result
         })
@@ -229,8 +275,9 @@ impl ConnectionLike for SharedConnection {
         Box::pin(async move {
             self.renew().await;
             let result = self.manager.req_packed_commands(cmd, offset, count).await;
-            if let Err(e) = &result {
-                self.note(e);
+            match &result {
+                Ok(replies) => replies.iter().for_each(|reply| self.note_reply(reply)),
+                Err(e) => self.note(e),
             }
             result
         })
@@ -269,6 +316,7 @@ impl BoundedRedis for Client {
                         manager,
                         opened: AtomicI64::new(now_ms()),
                         used: AtomicI64::new(now_ms()),
+                        demoted: AtomicBool::new(false),
                     })
                 }),
             )

@@ -1256,12 +1256,25 @@ budgets, and why each is what it is, are in the design's decision 20.
 ### Setting them up, once
 
 After an apply that has the drills (the plan adds `module.drills`), and once
-the site runs:
+the site runs. If that apply stops because the account already has the role
+`AWSServiceRoleForFIS`, import it and apply again:
+`tofu -chdir=deploy/aws/envs/eu-south-1-prod import -var-file=../../state.tfvars module.install.module.drills.aws_iam_service_linked_role.fis arn:aws:iam::PROD_ACCOUNT_ID:role/aws-service-role/fis.amazonaws.com/AWSServiceRoleForFIS`.
 
-1. Make the load's token: sign in to the site as an administrator, open your
+1. Bring the site's manifests up to date, if they were rendered before the
+   drills existed (`setup-drills.sh` refuses the site otherwise: the old ones
+   keep a lost zone's servers waiting for the zone). For `network` do this with
+   the mail move in section 7, which renders and applies all of them:
+
+   ```sh
+   deploy/aws/scripts/render-site.sh network "$(kubectl --context trovato -n network get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
+   git diff deploy/aws/sites/network          # read it
+   kubectl --context trovato apply -f deploy/aws/sites/network/
+   ```
+
+2. Make the load's token: sign in to the site as an administrator, open your
    account page, API tokens, and create one named `drills` with the scope
    **full** and an expiry of a year. Copy it.
-2. Put the drills on the cluster, for one site:
+3. Put the drills on the cluster, for one site:
 
    ```sh
    aws sso login --profile trovato-prod
@@ -1275,7 +1288,7 @@ the site runs:
    `--load-token-file` once a year when the token runs out: an expired one
    fails every drill with "not run: ... requests failed before anything was
    broken".
-3. Try each once, in daytime, before the first month's run:
+4. Try each once, in daytime, before the first month's run:
 
    ```sh
    deploy/aws/scripts/run-drill.sh restore

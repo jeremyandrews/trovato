@@ -39,17 +39,28 @@ case "$*" in
     "get nodes -l topology.kubernetes.io/zone="*) all="$*"; z="${all#*zone=z}"; echo "node/n${z%% *}" ;;
     *"get pods"*"status.phase=Pending"*) cat "$ST/pending" ;;
     *"get pods"*) jq -n --slurpfile on "$ST/pods" '{items: [$on[0][] | {metadata: {name: .[0]}, spec: {nodeName: .[1]}, status: {conditions: [{type: "Ready", status: "True"}]}}]}' ;;
-    *"get deployment"*) echo '{"metadata":{"generation":1},"spec":{"replicas":3},"status":{"observedGeneration":1,"replicas":3,"readyReplicas":3}}' ;;
+    *"get deployment"*)
+        ready=3
+        [[ ! -s "$ST/pending" ]] || ! grep -q "^drain " "$ST/calls.drained" 2>/dev/null || ready=2
+        jq -n --argjson ready "$ready" '{metadata: {generation: 1}, spec: {replicas: 3}, status: {observedGeneration: 1, replicas: 3, readyReplicas: $ready, unavailableReplicas: (3 - $ready)}}'
+        ;;
     *"get ingress"*) printf 'alb.example' ;;
     "get nodeclaims"*) echo '{"items":[{"metadata":{"name":"claim-2"},"status":{"nodeName":"n2"}}]}' ;;
-    *"delete pod"* | "drain "*) "$ST/break" ;;
+    "drain "*)
+        echo "drain $*" >>"$ST/calls.drained"
+        "$ST/break"
+        # One whose pods will not leave: ended only by the drill.
+        if [[ -e "$ST/hangs" ]]; then echo $$ >"$ST/hangs"; exec sleep 300; fi
+        ;;
+    *"delete pod"*) "$ST/break" ;;
 esac
 SH
 # Fails while $ST/down holds a time that has not come.
 cat >"$WORK/bin/curl" <<'SH'
 #!/usr/bin/env bash
 echo "curl $*" >>"$ST/curl"
-[[ "$*" == *"-o "* ]] && { out="${*#*-o }"; out="${out%% *}"; }
+all="$*"
+[[ "$all" == *"-o "* ]] && { out="${all#*-o }"; out="${out%% *}"; }
 if [[ -s "$ST/down" ]] && (($(date +%s) < $(cat "$ST/down"))); then printf '503 0.010'; exit 0; fi
 case "$*" in
     *"-X POST"*) echo '{"id":"t1"}' >"$out"; printf '201 0.020' ;;
@@ -75,10 +86,12 @@ state() {
 }
 drill() { # drill <args>: rc in $RC, output in $ST/out
     RC=0
-    PATH="$WORK/bin:$PATH" STEADY_SECS=2 POLL_SECS=1 PACE_SECS=0.2 WRITE_PACE_SECS=0.2 NODE_NAME=n1 \
+    PATH="$WORK/bin:$PATH" STEADY_SECS=2 POLL_SECS=1 PACE_SECS=0.2 WRITE_PACE_SECS=0.2 REPLACE_SECS=3 NODE_NAME=n1 \
         AWS_REGION=eu-south-1 SOURCE_DB=trovato CACHE_GROUP=trovato SITE=site CLUSTER_ARN=arn:cluster MORNING_TOPIC_ARN=arn:morning \
         FIS_TEMPLATES='{"z1":"tpl-1","z2":"tpl-2","z3":"tpl-3"}' LOAD_HOST=site.example LOAD_TOKEN="$TOKEN" RESULTS_CONFIGMAP=results \
-        "$HERE/failover-drill.sh" "$@" >"$ST/out" 2>&1 || RC=$?
+        "$HERE/failover-drill.sh" "$@" >"$ST/out" 2>&1 &
+    echo $! >"$ST/pid"
+    wait $! || RC=$?
 }
 TOKEN=secret-drill-token
 called() { if grep -qF -- "$2" "$ST/calls"; then ok "$1"; else bad "$1: no call '$2'"; sed 's/^/     /' "$ST/calls"; fi; }
@@ -102,14 +115,20 @@ state 0; lagging="$ST"; echo 1.500 >"$ST/took"; one "$lagging" zone-planned
 state 0; full="$ST"; echo pod/p9 >"$ST/pending"; one "$full" zone-planned
 state 1; cut="$ST"; one "$cut" zone-unplanned
 state 1; stuck="$ST"; echo failed >"$ST/experiment"; one "$stuck" zone-unplanned
+state 0; stopped="$ST"; : >"$ST/hangs"; one "$stopped" zone-planned
 state 0; asleep="$ST"; echo false >"$ST/multi_az"; one "$asleep" all
 state 0; broken="$ST"; echo 99999999999 >"$ST/down"; one "$broken" pod
+# Stopped as Kubernetes stops it, by a signal to the script alone, while a
+# drain hangs. Left to the drain it would end five minutes later.
+until [[ -s "$stopped/hangs" ]]; do sleep 0.2; done
+kill -TERM "$(cat "$stopped/pid")"
 wait
 
 use "$pod"
 passed "a killed server that is back within the budget passes"
 called "the server is killed with no grace" "kubectl -n site delete pod p1 --grace-period=0 --force"
-said "failed requests of each kind are counted" 'pod passed: failed page views [0-9]+/[0-9]+, admin pages [0-9]+/[0-9]+, writes [0-9]+/[0-9]+; recovered in [1-4] s \(budget 15 s\)'
+said "failed requests of each kind are counted" 'pod passed: failed page views [0-9]+/[0-9]+, admin pages [0-9]+/[0-9]+, writes [0-9]+/[0-9]+; recovered in [0-9]+ s \(budget 15 s\)'
+grep -q -- "-X DELETE https://site.example/api/v1/tokens/t1" "$ST/curl" && ok "a token the load makes is revoked" || bad "the load leaves its tokens behind"
 called "the result is stored" "patch configmap results"
 not_called "a drill that passes sends no message" "sns publish"
 if grep -q "$TOKEN" "$ST/calls" "$ST/curl" "$ST/out"; then bad "the token is on a command line or in the output"; else ok "the token is on no command line and not in the output"; fi
@@ -143,6 +162,12 @@ failed "two zones slower than the latency SLO fail"
 use "$full"
 failed "a server left pending fails"
 said "and it says two zones do not carry the load" 'two zones do not carry the load'
+use "$stopped"
+failed "a drill stopped half way fails"
+called "a stopped drill uncordons its nodes" "kubectl uncordon n2"
+called "and cancels the shift" "cancel-zonal-shift --zonal-shift-id shift-1"
+called "and says so in the morning" "aws sns publish"
+if kill -0 "$(cat "$ST/hangs")" 2>/dev/null; then bad "the drain it waited for goes on"; else ok "and ends the drain it waited for"; fi
 use "$cut"
 passed "a zone cut off passes once its servers are replaced"
 called "the zone holds neither the database's primary nor the drill" "start-experiment --experiment-template-id tpl-2"
@@ -181,6 +206,49 @@ for call in 'aws rds restore-db-instance-to-point-in-time .*--target-db-instance
 done
 [[ ! -s "$ST/calls" ]] && ok "and calls nothing" || bad "the restore drill's dry run called something"
 if grep -q "secret" "$ST/out"; then bad "the restore drill's dry run shows a password"; else ok "and shows no password"; fi
+
+# The restore drill, stopped while the copy is still being made: the copy goes.
+state 0
+mkdir "$ST/bin"
+cat >"$ST/bin/aws" <<'SH'
+#!/usr/bin/env bash
+echo "aws $*" >>"$ST/calls"
+case "$1 $2" in
+    "rds describe-db-instances")
+        case "$*" in
+            *starts_with*) [[ ! -s "$ST/copy" ]] || echo "$(cat "$ST/copy") creating" ;;
+            *) jq -n --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{DBInstanceClass: "db.t4g.small", LatestRestorableTime: $at}' ;;
+        esac ;;
+    "rds restore-db-instance-to-point-in-time") all="$*"; id="${all#*--target-db-instance-identifier }"; echo "${id%% *}" >"$ST/copy" ;;
+    "rds wait") echo $$ >"$ST/hangs"; exec sleep 300 ;;
+    "rds delete-db-instance")
+        # Refused once, as one that is still being made may be.
+        if [[ ! -e "$ST/refused" ]]; then : >"$ST/refused"; exit 254; fi
+        : >"$ST/copy" ;;
+esac
+SH
+# GNU date's -d, which the drill's image has.
+cat >"$ST/bin/date" <<'SH'
+#!/bin/sh
+case "$*" in *" -d "*) exec /bin/date +%s ;; *) exec /bin/date "$@" ;; esac
+SH
+printf '#!/bin/sh\n' >"$ST/bin/psql"
+chmod +x "$ST/bin"/*
+RC=0
+PATH="$ST/bin:$PATH" RETRY_SECS=0 SHARE="$ST" AWS_REGION=eu-south-1 SOURCE_DB=trovato SOURCE_BUCKET=files DRILL_BUCKET=drill-files DB_SUBNET_GROUP=g \
+    DB_SECURITY_GROUP=sg DB_PARAMETER_GROUP=pg DB_NAME=site PGUSER=o PGPASSWORD=p APP_USER=a APP_PASSWORD=p MORNING_TOPIC_ARN=arn:morning \
+    "$HERE/restore-drill.sh" >"$ST/out" 2>&1 &
+pid=$!
+for _ in $(seq 150); do
+    if [[ -s "$ST/hangs" ]] || ! kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep 0.2
+done
+kill -TERM "$pid" 2>/dev/null || true
+wait "$pid" || RC=$?
+failed "a restore drill stopped half way fails"
+[[ -e "$ST/copy" && ! -s "$ST/copy" ]] && ok "and deletes the copy it was making, asking again when refused" || { bad "it left the copy"; sed 's/^/     /' "$ST/out"; }
+called "and says so in the morning" "aws sns publish"
+if kill -0 "$(cat "$ST/hangs")" 2>/dev/null; then bad "what it waited for goes on"; else ok "and ends what it waited for"; fi
 
 echo
 if [[ "$FAILS" -ne 0 ]]; then echo "$FAILS check(s) failed"; exit 1; fi

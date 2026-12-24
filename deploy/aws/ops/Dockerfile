@@ -18,7 +18,7 @@ RUN apt-get update \
 COPY --from=aws /usr/local/aws-cli /usr/local/aws-cli
 RUN ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws
 COPY --from=kubectl /bin/kubectl /usr/local/bin/kubectl
-COPY scripts/restore-drill.sh scripts/restore-files.sh scripts/failover-drill.sh /ops/
+COPY scripts/restore-drill.sh scripts/restore-files.sh scripts/restore-site.sh scripts/failover-drill.sh /ops/
 USER 10001:10001
 WORKDIR /tmp
 HEALTHCHECK NONE
