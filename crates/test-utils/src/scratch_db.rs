@@ -56,6 +56,48 @@ fn hold_while_running(server_url: &str, name: &str) {
     wait.recv().expect("the template lock was not taken");
 }
 
+/// The templates to drop when this process exits: server URL and name.
+static DROP_AT_EXIT: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Drop every database in [`DROP_AT_EXIT`]. The C runtime calls it as the
+/// process exits, after a passing run and a failing one alike.
+///
+/// Nothing here may panic, for a panic cannot leave an `extern "C"` function;
+/// what cannot be dropped is left for the next run's [`ScratchDb::drop_stale`].
+extern "C" fn drop_templates_at_exit() {
+    let templates = DROP_AT_EXIT
+        .lock()
+        .map(|mut list| std::mem::take(&mut *list))
+        .unwrap_or_default();
+    // A thread of its own: the exiting thread's thread locals, which a tokio
+    // runtime needs, may be gone. A panic in it ends there.
+    let dropper = std::thread::Builder::new().spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        rt.block_on(async move {
+            for (server_url, name) in templates {
+                if let Ok(mut admin) =
+                    PgConnection::connect(&format!("{server_url}/postgres")).await
+                {
+                    let _ = admin
+                        .execute(AssertSqlSafe(format!(
+                            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                            quote_ident(&name)
+                        )))
+                        .await;
+                }
+            }
+        });
+    });
+    if let Ok(dropper) = dropper {
+        let _ = dropper.join();
+    }
+}
+
 /// A database created for one test, dropped when this value is.
 pub struct ScratchDb {
     /// Connection URL of the server, without the database name.
@@ -230,6 +272,37 @@ impl ScratchDb {
         }
         // `Drop` does nothing for a database whose name has been taken.
         std::mem::take(&mut self.name)
+    }
+
+    /// [`ScratchDb::keep_as_template`], and drop the database when this
+    /// process exits.
+    ///
+    /// Rust drops no `static`, and a test binary has no end of its own to
+    /// clean up at, so the C runtime's `atexit` does it, whether the tests
+    /// passed or failed. A process that was killed runs nothing: call
+    /// [`ScratchDb::drop_stale`] first here too.
+    ///
+    /// # Panics
+    ///
+    /// If the template lock cannot be taken, or `atexit` refuses.
+    pub async fn keep_as_template_until_exit(self) -> String {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+
+        DROP_AT_EXIT
+            .lock()
+            .expect("the list of templates to drop")
+            .push((self.server_url.clone(), self.name.clone()));
+        REGISTERED.call_once(|| {
+            // SAFETY: `atexit` is the C standard library's, which std links on
+            // every platform, declared here with its own signature; the
+            // callback is a plain function that never unwinds.
+            let refused = unsafe { atexit(drop_templates_at_exit) };
+            assert_eq!(refused, 0, "atexit refused the template cleanup");
+        });
+        self.keep_as_template().await
     }
 
     /// The pool connected to this database.
