@@ -2024,7 +2024,7 @@ impl GatherService {
         .context("failed to set statement timeout")?;
 
         let page_path = match access_checked {
-            Some(items) if tag_page.is_none() && builder.rows_name_their_item() => {
+            Some(items) if tag_page.is_none() => {
                 let stage_aware = builder.definition().stage_aware;
                 Self::page_path(&mut tx, items, &viewer, stage_aware, stage_ids).await?
             }
@@ -2057,7 +2057,7 @@ impl GatherService {
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
         let mut cursor_links = None;
-        let (mut rows, access_capped, visible_total, access_paging) = if plain_rows {
+        let (page_rows, access_capped, visible_total, access_paging) = if plain_rows {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
@@ -2074,7 +2074,7 @@ impl GatherService {
             let (rows, capped) = self
                 .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc)
                 .await?;
-            (rows, capped, None, None)
+            (access::ItemRows::not_items(rows), capped, None, None)
         } else if let Some(tag) = tag_page {
             // Boxed for the same reason as the access pass below.
             let (rows, capped, links) = Box::pin(self.fetch_tag_cursor(
@@ -2099,22 +2099,13 @@ impl GatherService {
             let mut rows = if start < sql_total.unwrap_or(0) {
                 Self::fetch_window(&builder, page, per_page, &mut tx).await?
             } else {
-                Vec::new()
+                access::ItemRows::default()
             };
-            // The field decisions need each row's item; a row without a
-            // readable id is dropped, as the scan drops it.
-            let mut ids = Vec::with_capacity(rows.len());
-            rows.retain(|row| {
-                let id = row_uuid(row);
-                ids.extend(id);
-                id.is_some()
-            });
             Box::pin(self.apply_field_filtering(
                 &mut tx,
                 items,
                 &viewer,
                 &mut rows,
-                &ids,
                 is_star,
                 &field_map,
                 &whole_fields_keys,
@@ -2142,6 +2133,11 @@ impl GatherService {
             .await?
         };
 
+        let access::ItemRows {
+            mut rows,
+            items: row_items,
+        } = page_rows;
+
         // Commit transaction (SET LOCAL resets automatically)
         tx.commit()
             .await
@@ -2160,10 +2156,10 @@ impl GatherService {
         if !plain_rows {
             match &record_ctx {
                 None => {
-                    self.resolve_row_urls(&mut rows, stage_ids, context).await;
-                    self.resolve_row_authors(&mut rows, &viewer).await;
-                    self.resolve_row_files(&mut rows, definition.item_type.as_deref(), &viewer)
+                    self.resolve_row_urls(&mut rows, &row_items, stage_ids, context)
                         .await;
+                    self.resolve_row_authors(&mut rows, &viewer).await;
+                    self.resolve_row_files(&mut rows, &row_items, &viewer).await;
                 }
                 Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
                     self.resolve_term_row_urls(&mut rows, &term_projection, stage_ids, context)
@@ -2173,14 +2169,16 @@ impl GatherService {
             }
         }
 
+        let item_ids: Vec<Uuid> = row_items.iter().map(|item| item.id).collect();
         if let Some(links) = cursor_links {
-            return Ok(
-                GatherResult::by_cursor(rows, per_page, links).with_access_capped(access_capped)
-            );
+            return Ok(GatherResult::by_cursor(rows, per_page, links)
+                .with_access_capped(access_capped)
+                .with_item_ids(item_ids));
         }
         let total = visible_total.or(sql_total).unwrap_or(0);
-        let mut result =
-            GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped);
+        let mut result = GatherResult::new(rows, total, page, per_page)
+            .with_access_capped(access_capped)
+            .with_item_ids(item_ids);
         if let Some(paging) = access_paging {
             result = result.with_access_paging(
                 paging.total_is_lower_bound,
@@ -2203,23 +2201,26 @@ impl GatherService {
     /// that on its own: resolving an alias is a database lookup, and a template
     /// doing one per row is the shape this exists to avoid.
     ///
-    /// A row with no usable `id` — an explicit-field gather that did not select
-    /// one — gets no `url` rather than a wrong one, and its template falls back
-    /// to whatever it did before.
+    /// The address is that of the row's own item (`row_items`, one per row),
+    /// whatever the gather shows as `id`. A row without an `id` — an
+    /// explicit-field gather that did not select one — gets no `url`, and its
+    /// template falls back to whatever it did before.
     ///
     /// A failed lookup is not fatal: `/item/{id}` links are worth more than a
     /// failed page, and are exactly what the listing rendered before.
     async fn resolve_row_urls(
         &self,
         rows: &mut [serde_json::Value],
+        row_items: &[access::RowItem],
         stage_ids: &[Uuid],
         context: &QueryContext,
     ) {
-        if rows.is_empty() {
-            return;
-        }
-
-        let ids: Vec<String> = rows.iter().filter_map(row_id).collect();
+        let ids: Vec<String> = rows
+            .iter()
+            .zip(row_items)
+            .filter(|(row, _)| row_id(row).is_some())
+            .map(|(_, item)| item.id.to_string())
+            .collect();
         if ids.is_empty() {
             return;
         }
@@ -2227,9 +2228,13 @@ impl GatherService {
         let language = context.language.as_deref().unwrap_or("en");
         let urls = UrlAlias::canonical_urls_for_ids(&self.pool, &ids, stage_ids, language).await;
 
-        for row in rows.iter_mut() {
-            let Some(id) = row_id(row) else { continue };
-            let Some(url) = urls.get(&id) else { continue };
+        for (row, item) in rows.iter_mut().zip(row_items) {
+            if row_id(row).is_none() {
+                continue;
+            }
+            let Some(url) = urls.get(&item.id.to_string()) else {
+                continue;
+            };
             if let Some(object) = row.as_object_mut() {
                 object.insert("url".to_string(), serde_json::Value::String(url.clone()));
             }
@@ -2288,11 +2293,11 @@ impl GatherService {
     /// `referenced_files`, so a teaser list prints an image and its alt text.
     ///
     /// **One query for the whole result set**, for every file every row names.
-    /// A row's File fields are its type's (the row's `type`, else the gather's
-    /// `item_type`), read from `fields.<name>`, or from `<name>` when the
+    /// A row's File fields are those of its own item's type (`row_items`, one
+    /// per row), read from `fields.<name>`, or from `<name>` when the
     /// gather projected the field on its own; a row without an `id` gets
-    /// nothing. A file is given to a row only when that row's item references
-    /// it, or to an administrator. The row already passed item access, so this
+    /// nothing. A file is given to a row only when that row's own item
+    /// references it, whatever the row shows as `id`, or to an administrator. The row already passed item access, so this
     /// is a stricter form of the rule `/files/{path}` serves a file by (any
     /// viewable referencing item, or the uploader of an orphan), never a way
     /// round it. A row with no such file gets no `files` key, and a gather's
@@ -2303,7 +2308,7 @@ impl GatherService {
     async fn resolve_row_files(
         &self,
         rows: &mut [serde_json::Value],
-        item_type: Option<&str>,
+        row_items: &[access::RowItem],
         viewer: &UserContext,
     ) {
         let (Some(items), Some(files), Some(types)) = (
@@ -2317,17 +2322,11 @@ impl GatherService {
         // Each row's item, and the file ids each of its File fields names.
         let mut file_fields: HashMap<String, Vec<String>> = HashMap::new();
         let mut wanted: Vec<(usize, Uuid, NamedFiles)> = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            let Some(item_id) = row_id(row).and_then(|id| id.parse::<Uuid>().ok()) else {
+        for (index, (row, item)) in rows.iter().zip(row_items).enumerate() {
+            if row_id(row).is_none() {
                 continue;
-            };
-            let Some(row_type) = row
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .or(item_type)
-            else {
-                continue;
-            };
+            }
+            let row_type = item.item_type.as_str();
             if !file_fields.contains_key(row_type) {
                 let names = types
                     .get_or_load(row_type)
@@ -2356,7 +2355,7 @@ impl GatherService {
                 })
                 .collect();
             if !named.is_empty() {
-                wanted.push((index, item_id, named));
+                wanted.push((index, item.id, named));
             }
         }
         if wanted.is_empty() {
@@ -2536,7 +2535,7 @@ impl GatherService {
         page: u32,
         per_page: u32,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    ) -> Result<Vec<serde_json::Value>> {
+    ) -> Result<access::ItemRows> {
         let main_sql = builder.build(page, per_page);
         let mut rows: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT row_to_json(t) FROM ({main_sql}) t"
@@ -2544,8 +2543,13 @@ impl GatherService {
         .fetch_all(&mut **tx)
         .await
         .context("failed to execute main query")?;
-        strip_copy_column(&mut rows);
-        Ok(rows)
+        if builder.is_item_table() {
+            return Ok(access::ItemRows::from_projected(rows));
+        }
+        for object in rows.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            object.remove(field_sql::COPY_COLUMN);
+        }
+        Ok(access::ItemRows::not_items(rows))
     }
 
     /// Replace each `url` filter with the items its paths name
@@ -2734,12 +2738,7 @@ impl GatherService {
         whole_fields_keys: &[String],
         output_keys: &[String],
         page_at: Option<&str>,
-    ) -> Result<(
-        Vec<serde_json::Value>,
-        bool,
-        Option<u64>,
-        Option<AccessPaging>,
-    )> {
+    ) -> Result<(access::ItemRows, bool, Option<u64>, Option<AccessPaging>)> {
         let Some(items) = self.item_access.get() else {
             // Unwired test harness: no enforcement, single window.
             return Ok((
@@ -2773,24 +2772,27 @@ impl GatherService {
         let mut planner = paging::PagePlanner::new(&request, per_page, self.access);
         let page_size = per_page.max(1) as usize;
 
-        // The scan names the five columns it reads rather than turning each
+        // The scan names the columns it reads rather than turning each
         // whole row into JSON: `to_jsonb` of the row would decompress every
         // candidate's field document, up to `max_scan` of them a request.
         //
         // When a plugin declared item fields it decides access from (B411),
         // the scan also reads those keys, and only for the declared types,
         // from the column the builder projects them in.
-        let access_fields = if builder.projects_access_fields() {
-            format!(", '{c}', to_jsonb(t.{c})", c = access::ACCESS_FIELDS_COLUMN)
-        } else {
-            String::new()
-        };
-        let access_object = format!(
-            "jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
-             'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
-             'status', to_jsonb(t.status), '{k}', to_jsonb(t.{k}){access_fields})",
-            k = access::ACCESS_KIND_COLUMN
-        );
+        //
+        // They are the kernel's own (`access::ACCESS_COLUMNS`), so nothing the
+        // gather calls its fields is read here.
+        let pairs: Vec<String> = access::ACCESS_COLUMNS
+            .iter()
+            .map(|(reserved, _)| *reserved)
+            .chain(
+                builder
+                    .projects_access_fields()
+                    .then_some(access::ACCESS_FIELDS_COLUMN),
+            )
+            .map(|column| format!("'{column}', to_jsonb(t.{column})"))
+            .collect();
+        let access_object = format!("jsonb_build_object({})", pairs.join(", "));
 
         if let Some(guard) = planner.guard_lookup() {
             let found = Box::pin(Self::locate_guard(
@@ -2820,7 +2822,7 @@ impl GatherService {
         .await?;
         planner.record_count_scan(scanned_candidates);
 
-        let (mut visible, visible_ids) = Box::pin(Self::read_windows(
+        let mut visible = Box::pin(Self::read_windows(
             builder,
             items,
             viewer,
@@ -2862,7 +2864,6 @@ impl GatherService {
             items,
             viewer,
             &mut visible,
-            &visible_ids,
             is_star,
             field_map,
             whole_fields_keys,
@@ -2906,7 +2907,7 @@ impl GatherService {
         whole_fields_keys: &[String],
         output_keys: &[String],
         page_at: Option<&str>,
-    ) -> Result<(Vec<serde_json::Value>, bool, super::types::CursorLinks)> {
+    ) -> Result<(access::ItemRows, bool, super::types::CursorLinks)> {
         use super::tag_cursor::{Cursor, Direction};
         use crate::aggregate::tag_index::{KEYSET_BEFORE_SQL, KEYSET_SQL};
 
@@ -2929,8 +2930,8 @@ impl GatherService {
             None => false,
         };
 
-        // Visible rows in read order, with their index position.
-        let mut kept: Vec<(i64, Uuid, serde_json::Value)> = Vec::with_capacity(want);
+        // Visible rows in read order, with their index position and their item.
+        let mut kept: Vec<(i64, access::RowItem, serde_json::Value)> = Vec::with_capacity(want);
         let mut boundary = (cursor.created, cursor.item);
         let mut scanned = 0usize;
         let mut ended = false;
@@ -2949,8 +2950,6 @@ impl GatherService {
                     .await
                     .context("failed to read a tag page")?;
             let got = batch.len();
-            // Rebuilt before the internal columns are stripped: the declared
-            // access fields ride in one of them.
             let batch_items: Vec<Option<crate::models::Item>> = batch
                 .iter()
                 .map(|(_, _, row)| row.as_ref().and_then(access::access_item_from_row))
@@ -2977,9 +2976,9 @@ impl GatherService {
                     (None, Some(_), _) => true,
                     (_, None, _) => false,
                 };
-                if let (true, Some(mut row)) = (allowed, row) {
-                    strip_copy_column(std::slice::from_mut(&mut row));
-                    kept.push((created, id, row));
+                if let (true, Some(mut row), Some(item)) = (allowed, row, item) {
+                    access::strip_reserved_columns(&mut row);
+                    kept.push((created, item.into(), row));
                     if kept.len() >= want {
                         break 'scan;
                     }
@@ -3007,16 +3006,17 @@ impl GatherService {
                 .to_token(),
             )
         };
-        let position = |row: Option<&(i64, Uuid, serde_json::Value)>| {
-            row.map_or((cursor.created, cursor.item), |(c, i, _)| (*c, *i))
+        let position = |row: Option<&(i64, access::RowItem, serde_json::Value)>| {
+            row.map_or((cursor.created, cursor.item), |(c, i, _)| (*c, i.id))
         };
         // On past the page: from its last row, when more rows follow or the
         // scan cap stopped it short. A capped page with no row has nowhere to
         // link on from that the viewer may know.
-        let further = |last: Option<&(i64, Uuid, serde_json::Value)>, direction| match last {
-            Some(row) if more || capped => at(direction, position(Some(row))),
-            _ => None,
-        };
+        let further =
+            |last: Option<&(i64, access::RowItem, serde_json::Value)>, direction| match last {
+                Some(row) if more || capped => at(direction, position(Some(row))),
+                _ => None,
+            };
         let links = match cursor.direction {
             Direction::After => super::types::CursorLinks {
                 prev: given.and_then(|_| at(Direction::Before, position(kept.first()))),
@@ -3032,15 +3032,16 @@ impl GatherService {
             }
         };
 
-        let visible_ids: Vec<Uuid> = kept.iter().map(|(_, id, _)| *id).collect();
-        let mut visible: Vec<serde_json::Value> = kept.into_iter().map(|(_, _, row)| row).collect();
+        let mut visible = access::ItemRows::default();
+        for (_, item, row) in kept {
+            visible.push(row, item);
+        }
         if let Some(items) = items {
             self.apply_field_filtering(
                 tx,
                 items,
                 viewer,
                 &mut visible,
-                &visible_ids,
                 is_star,
                 field_map,
                 whole_fields_keys,
@@ -3069,7 +3070,8 @@ impl GatherService {
         let row: Option<(i64, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT t._page_position, {access_object} FROM \
              (SELECT s.*, row_number() OVER () - 1 AS _page_position FROM ({all_sql}) s) t \
-             WHERE t.id = $1 LIMIT 1"
+             WHERE t.{id} = $1 LIMIT 1",
+            id = access::ACCESS_ID_COLUMN
         )))
         .bind(guard)
         .fetch_optional(&mut **tx)
@@ -3155,7 +3157,7 @@ impl GatherService {
     }
 
     /// Read the windows `planner` names and offer it each row (B399),
-    /// returning the rows the page keeps and their item ids.
+    /// returning the rows the page keeps, each with its item.
     async fn read_windows(
         builder: &GatherQueryBuilder,
         items: &ItemService,
@@ -3164,25 +3166,24 @@ impl GatherService {
         planner: &mut paging::PagePlanner,
         page_size: usize,
         group_aware: bool,
-    ) -> Result<(Vec<serde_json::Value>, Vec<Uuid>)> {
-        let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
-        // The item id of each visible row, whether or not the projection keeps
-        // an `id` column: the field decisions need the item's group context.
-        let mut visible_ids: Vec<Uuid> = Vec::with_capacity(page_size);
+    ) -> Result<access::ItemRows> {
+        // The item of each visible row is kept beside it, whatever the
+        // projection shows as `id` or `type`: the field decisions need both.
+        let mut visible = access::ItemRows {
+            rows: Vec::with_capacity(page_size),
+            items: Vec::with_capacity(page_size),
+        };
 
         while let Some(window) = planner.next_window() {
             let main_sql = builder.build_window(window.offset, window.limit);
-            let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT row_to_json(t) FROM ({main_sql}) t"
             )))
             .fetch_all(&mut **tx)
             .await
             .context("failed to execute main query window")?;
-            // Rebuilt before the internal columns are stripped: the declared
-            // access fields ride in one of them.
             let batch_items: Vec<Option<crate::models::Item>> =
                 batch.iter().map(access::access_item_from_row).collect();
-            strip_copy_column(&mut batch);
             let got = batch.len() as u64;
 
             // A row we cannot reconstruct cannot be access-checked → drop
@@ -3191,20 +3192,20 @@ impl GatherService {
             // rules again, as defence in depth.
             let access =
                 access::ViewAccess::prepare(items, viewer, tx, &batch_items, group_aware).await;
-            for (row, item) in batch.into_iter().zip(&batch_items) {
+            for (mut row, item) in batch.into_iter().zip(&batch_items) {
                 if planner.page_full() {
                     break;
                 }
                 let allowed = access.allows(item.as_ref()).await;
                 let kept = planner.offer(item.as_ref().map_or(Uuid::nil(), |i| i.id), allowed);
                 if kept && let Some(item) = item {
-                    visible.push(row);
-                    visible_ids.push(item.id);
+                    access::strip_reserved_columns(&mut row);
+                    visible.push(row, item.into());
                 }
             }
             planner.end_window(window.limit, got);
         }
-        Ok((visible, visible_ids))
+        Ok(visible)
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
@@ -3213,12 +3214,11 @@ impl GatherService {
     /// once per **distinct (type, group context)** (B485b), never once per row
     /// when rows share a context ([`ItemService::field_access_decisions_page`]):
     /// a viewer who holds different roles in the groups of two rows gets a
-    /// different decision on each. `item_ids` is the item id of each row of
-    /// `rows`, in order.
+    /// different decision on each. Both are the row's own item's, which `page`
+    /// holds beside each row, never what the row shows as `id` or `type`.
     /// For `SELECT item.*` rows, denied keys are dropped from the row's `fields`
     /// object. For explicit-field gathers, each row is rebuilt to only its
-    /// originally-requested output keys minus denied dynamic fields — which also
-    /// strips the access columns injected for the item-access pass. A
+    /// originally-requested output keys minus denied dynamic fields. A
     /// projection of the whole `fields` column is filtered like `item.*`: its
     /// nested object loses the denied keys.
     #[allow(clippy::too_many_arguments)] // Threaded query state; a struct would only obscure it.
@@ -3227,44 +3227,41 @@ impl GatherService {
         db: &mut sqlx::PgConnection,
         items: &ItemService,
         viewer: &UserContext,
-        rows: &mut [serde_json::Value],
-        item_ids: &[Uuid],
+        page: &mut access::ItemRows,
         is_star: bool,
         field_map: &[(String, String)],
         whole_fields_keys: &[String],
         output_keys: &[String],
     ) {
-        if rows.is_empty() {
+        if page.rows.is_empty() {
             return;
         }
 
-        // The field names to decide for each row. A row with no `type` has
-        // nothing to decide and is left as the projection made it.
-        let mut asked: Vec<(Uuid, String, Vec<String>)> = Vec::with_capacity(rows.len());
-        let mut asked_at: Vec<Option<usize>> = Vec::with_capacity(rows.len());
-        for (row, id) in rows.iter().zip(item_ids) {
-            let Some(item_type) = row.get("type").and_then(|v| v.as_str()) else {
-                asked_at.push(None);
-                continue;
-            };
-            let names = access::field_names_to_decide(row, is_star, field_map, whole_fields_keys);
-            asked_at.push(Some(asked.len()));
-            asked.push((*id, item_type.to_string(), names));
-        }
+        // The field names to decide for each row.
+        let asked: Vec<(Uuid, String, Vec<String>)> = page
+            .rows
+            .iter()
+            .zip(&page.items)
+            .map(|(row, item)| {
+                let names =
+                    access::field_names_to_decide(row, is_star, field_map, whole_fields_keys);
+                (item.id, item.item_type.clone(), names)
+            })
+            .collect();
 
         // A `false` decision means "drop this field".
         let decisions = items
             .field_access_decisions_page_on(db, viewer, &asked, "view")
             .await;
 
-        for (row, at) in rows.iter_mut().zip(asked_at) {
+        for (row, decisions) in page.rows.iter_mut().zip(&decisions) {
             access::filter_row_fields(
                 row,
                 is_star,
                 field_map,
                 whole_fields_keys,
                 output_keys,
-                at.map(|at| &decisions[at]),
+                Some(decisions),
             );
         }
     }
@@ -4620,6 +4617,23 @@ impl GatherService {
             }
         }
 
+        // The columns the kernel adds to an item gather's rows for the access
+        // check are named under one prefix, which no key of the row may take.
+        if definition.base_table == "item" && definition.record_type.is_none() {
+            let keys = definition
+                .fields
+                .iter()
+                .map(super::types::QueryField::result_key);
+            for key in keys.chain(definition.includes.keys().map(String::as_str)) {
+                if key.starts_with(access::RESERVED_PREFIX) {
+                    errors.push(format!(
+                        "Output key '{key}' may not start with '{}': the prefix is the kernel's",
+                        access::RESERVED_PREFIX
+                    ));
+                }
+            }
+        }
+
         // Validate filter field names, grouped ones too
         for filter in definition.all_filters() {
             if !is_valid_field_name(&filter.field) {
@@ -5639,11 +5653,6 @@ fn row_id(row: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// The `id` of a gather row as the `Uuid` it is, when it carries one.
-fn row_uuid(row: &serde_json::Value) -> Option<Uuid> {
-    row.get("id")?.as_str()?.parse().ok()
-}
-
 /// The `author_id` of a gather row, when it carries one and it parses as a
 /// `Uuid`. A gather may project an explicit field list that omits it, same as
 /// [`row_id`] for `id`.
@@ -5653,20 +5662,6 @@ fn row_author_id(row: &serde_json::Value) -> Option<Uuid> {
 
 /// Each File field of a row that names files, with the file ids it names.
 type NamedFiles = Vec<(String, Vec<Uuid>)>;
-
-/// Remove the copy column (`item.filter_values`, B207) from rows selected
-/// as `item.*`: it repeats some of `fields` for the indexes, and is not part
-/// of an item. Also removes the access fields column (B411) and the access kind
-/// column, which only the access pass reads.
-fn strip_copy_column(rows: &mut [serde_json::Value]) {
-    for row in rows {
-        if let Some(obj) = row.as_object_mut() {
-            obj.remove(field_sql::COPY_COLUMN);
-            obj.remove(access::ACCESS_FIELDS_COLUMN);
-            obj.remove(access::ACCESS_KIND_COLUMN);
-        }
-    }
-}
 
 /// Whether `query` is served on the current request's host: everywhere,
 /// except a network wide gather on a site's own host in `host` mode (see

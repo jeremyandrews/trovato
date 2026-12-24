@@ -6,9 +6,9 @@
 //!
 //! - [`access_item_from_row`] reconstructs the *access-relevant* slice of an
 //!   `Item` (id / type / status / author_id / stage_id / kind) from a projected row so
-//!   the authoritative post-fetch `check_access` pass can run on candidates. The
-//!   query builder guarantees those columns are always projected (see
-//!   `add_access_columns`).
+//!   the authoritative post-fetch `check_access` pass can run on candidates. It reads
+//!   only the columns the query builder projects under the reserved names of
+//!   [`ACCESS_COLUMNS`], which no field of a gather can take.
 //! - [`field_projection_map`] maps a gather's explicit `fields.*` projections
 //!   back to the item field name the field-access decision is keyed on, so
 //!   restricted fields can be dropped from the projected columns, and
@@ -29,17 +29,41 @@ use crate::tap::UserContext;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-/// Columns the query builder always projects so the item-access pass can run on
-/// candidate rows, even for gathers that otherwise project an explicit field
-/// list. `type` is the item-type column (`Item`'s `#[sqlx(rename = "type")]`).
-pub(crate) const ACCESS_COLUMNS: [&str; 5] = ["id", "type", "status", "author_id", "stage_id"];
+/// The prefix of every column the kernel adds to an item gather's rows. It
+/// belongs to the kernel: an item gather with an output key that starts with
+/// it is refused when saved and when run.
+pub(crate) const RESERVED_PREFIX: &str = "_access_";
 
-/// The column every item gather row carries the base item's kind code in
-/// (`item.kind`), which the access rule's Kind step reads. It has a name of
-/// its own, projected whatever else the gather selects, so a projection
-/// called `kind` (a joined item's kind, or a field of that name) can never
-/// stand in for it. Removed from every row before the row is returned.
-pub(crate) const ACCESS_KIND_COLUMN: &str = "_access_kind";
+/// The base item's id, in every item gather row (see [`ACCESS_COLUMNS`]).
+pub(crate) const ACCESS_ID_COLUMN: &str = "_access_id";
+/// The base item's type.
+const ACCESS_TYPE_COLUMN: &str = "_access_type";
+/// The base item's status.
+const ACCESS_STATUS_COLUMN: &str = "_access_status";
+/// The base item's author.
+const ACCESS_AUTHOR_COLUMN: &str = "_access_author_id";
+/// The base item's stage.
+const ACCESS_STAGE_COLUMN: &str = "_access_stage_id";
+/// The base item's kind code (`item.kind`), which the access rule's Kind
+/// step reads.
+const ACCESS_KIND_COLUMN: &str = "_access_kind";
+
+/// The columns of the base item every item gather row carries for the access
+/// pass: each reserved name, and the `item` column it holds. They are
+/// projected whatever else the gather selects, after the gather's own fields,
+/// and they are all the access check, the page scan, the page anchor lookup,
+/// the field decisions and the export read. So a field of the gather called
+/// `author_id` (by its label, its `fields.` path or a joined table's column)
+/// is only a value it shows. Removed from every row before the row is
+/// returned ([`strip_reserved_columns`]).
+pub(crate) const ACCESS_COLUMNS: [(&str, &str); 6] = [
+    (ACCESS_ID_COLUMN, "id"),
+    (ACCESS_TYPE_COLUMN, "type"),
+    (ACCESS_STATUS_COLUMN, "status"),
+    (ACCESS_AUTHOR_COLUMN, "author_id"),
+    (ACCESS_STAGE_COLUMN, "stage_id"),
+    (ACCESS_KIND_COLUMN, "kind"),
+];
 
 /// The column an item row carries the fields `tap_item_access` plugins
 /// declared in, when any are declared (B411): the declared keys of the
@@ -311,32 +335,98 @@ impl<'a> ViewAccess<'a> {
     }
 }
 
+/// The item a returned gather row is of: what the field decisions, the row's
+/// address and its files are decided by, whatever the row itself calls `id`
+/// or `type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowItem {
+    /// The item's id.
+    pub(crate) id: Uuid,
+    /// The item's type.
+    pub(crate) item_type: String,
+}
+
+impl From<&Item> for RowItem {
+    fn from(item: &Item) -> Self {
+        Self {
+            id: item.id,
+            item_type: item.item_type.clone(),
+        }
+    }
+}
+
+/// Remove the kernel's columns from an item gather row, and the copy column
+/// (`item.filter_values`, B207) a row selected as `item.*` carries: it repeats
+/// some of `fields` for the indexes, and is not part of an item.
+pub(crate) fn strip_reserved_columns(row: &mut serde_json::Value) {
+    if let Some(obj) = row.as_object_mut() {
+        obj.remove(crate::gather::field_sql::COPY_COLUMN);
+        obj.retain(|key, _| !key.starts_with(RESERVED_PREFIX));
+    }
+}
+
+/// Item gather rows on their way out, without the kernel's columns, and beside
+/// each the item it is of.
+#[derive(Debug, Default)]
+pub(crate) struct ItemRows {
+    /// The rows, as the gather projected them.
+    pub(crate) rows: Vec<serde_json::Value>,
+    /// The item of each of `rows`, in order. Empty for rows that are not
+    /// items (a plugin's own table, a record type).
+    pub(crate) items: Vec<RowItem>,
+}
+
+impl ItemRows {
+    /// The rows SQL returned: the item of each is read from its reserved
+    /// columns and those are removed. A row that does not say which item it
+    /// is is dropped, never guessed at.
+    pub(crate) fn from_projected(projected: Vec<serde_json::Value>) -> Self {
+        let mut page = Self::default();
+        for mut row in projected {
+            if let Some(item) = access_item_from_row(&row) {
+                strip_reserved_columns(&mut row);
+                page.push(row, RowItem::from(&item));
+            }
+        }
+        page
+    }
+
+    /// Rows that are not items.
+    pub(crate) fn not_items(rows: Vec<serde_json::Value>) -> Self {
+        Self {
+            rows,
+            items: Vec::new(),
+        }
+    }
+
+    /// Add `row`, of `item`.
+    pub(crate) fn push(&mut self, row: serde_json::Value, item: RowItem) {
+        self.rows.push(row);
+        self.items.push(item);
+    }
+}
+
 /// Reconstruct the access-relevant slice of an [`Item`] from a projected gather
 /// row (`row_to_json` output). Only the fields [`crate::content::ItemService::check_access`]
 /// reads are populated (id, type, author_id, status, stage_id, kind, and the
 /// declared access fields from [`ACCESS_FIELDS_COLUMN`] when the row carries
-/// them); the rest carry harmless defaults. Returns `None` if the row lacks a
-/// parseable `id`, `type` or `kind`
-/// — such a row cannot be access-checked and the caller must drop it (deny).
+/// them); the rest carry harmless defaults. Reads the reserved
+/// [`ACCESS_COLUMNS`] and nothing else of the row. Returns `None` if one is
+/// missing or does not parse: such a row cannot be access-checked, and the
+/// caller must drop it (deny). Nothing the check reads is ever defaulted.
 pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
     let obj = row.as_object()?;
-    let id = parse_uuid(obj, "id")?;
-    let item_type = obj.get("type").and_then(|v| v.as_str())?.to_string();
-    // The kind decides before any other fact (the Kind step): a row without
-    // one cannot be told from content, so it is dropped, never defaulted.
-    let kind = obj
-        .get(ACCESS_KIND_COLUMN)
-        .and_then(serde_json::Value::as_i64)
-        .and_then(|k| i16::try_from(k).ok())?;
-    // author_id / stage_id / status should always be present (always projected);
-    // fall back conservatively if a custom base table omits them.
-    let author_id = parse_uuid(obj, "author_id").unwrap_or_else(Uuid::nil);
-    let stage_id = parse_uuid(obj, "stage_id").unwrap_or(LIVE_STAGE_ID);
-    let status = obj
-        .get("status")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0)
-        .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+    let small_int = |key: &str| {
+        obj.get(key)
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|n| i16::try_from(n).ok())
+    };
+    let id = parse_uuid(obj, ACCESS_ID_COLUMN)?;
+    let item_type = obj.get(ACCESS_TYPE_COLUMN)?.as_str()?.to_string();
+    let status = small_int(ACCESS_STATUS_COLUMN)?;
+    let author_id = parse_uuid(obj, ACCESS_AUTHOR_COLUMN)?;
+    let stage_id = parse_uuid(obj, ACCESS_STAGE_COLUMN)?;
+    let kind = small_int(ACCESS_KIND_COLUMN)?;
 
     Some(Item {
         id,
@@ -464,8 +554,7 @@ pub(crate) fn field_names_to_decide(
 ///   nested `fields` object; every other key is untouched.
 /// - Explicit-field rows: the row is rebuilt to only its originally-requested
 ///   `output_keys`, minus any whose backing dynamic field was denied — which
-///   also strips the access columns injected for the item-access pass. A
-///   projection of the whole `fields` column (its output key in
+///   also strips any column the gather did not ask for. A projection of the whole `fields` column (its output key in
 ///   `whole_fields_keys`, see [`whole_fields_projection_keys`]) is filtered
 ///   exactly like the star case: denied keys are removed from its object.
 pub(crate) fn filter_row_fields(
@@ -708,83 +797,90 @@ mod tests {
         }
     }
 
-    #[test]
-    fn access_item_reconstructs_from_full_row() {
-        let id = Uuid::now_v7();
-        let author = Uuid::now_v7();
-        let stage = Uuid::now_v7();
-        let row = serde_json::json!({
-            "id": id.to_string(),
-            "type": "conference",
-            "title": "X",
-            "author_id": author.to_string(),
-            "status": 1,
-            "stage_id": stage.to_string(),
+    /// The columns the kernel projects, of one item.
+    fn reserved_row() -> serde_json::Value {
+        serde_json::json!({
+            "_access_id": Uuid::now_v7(),
+            "_access_type": "conference",
+            "_access_status": 1,
+            "_access_author_id": Uuid::now_v7(),
+            "_access_stage_id": Uuid::now_v7(),
             "_access_kind": 3,
-            "fields": { "field_city": { "value": "Barga" } },
-        });
-        let item = access_item_from_row(&row).unwrap();
-        assert_eq!(item.id, id);
-        assert_eq!(item.item_type, "conference");
-        assert_eq!(item.author_id, author);
-        assert_eq!(item.status, 1);
-        assert_eq!(item.stage_id, stage);
-        assert!(item.is_published());
-        assert_eq!(item.kind, 3);
+        })
     }
 
     #[test]
-    fn access_item_none_without_id_or_type() {
-        // Each row lacks exactly one required column, so each assertion
-        // rests on that column's check alone.
-        assert!(
-            access_item_from_row(&serde_json::json!({ "type": "x", "_access_kind": 0 })).is_none()
-        );
-        assert!(
-            access_item_from_row(&serde_json::json!({
-                "id": Uuid::now_v7().to_string(),
-                "_access_kind": 0,
-            }))
-            .is_none()
-        );
+    fn access_item_reconstructs_from_the_reserved_columns() {
+        let mut row = reserved_row();
+        row["title"] = "X".into();
+        row["fields"] = serde_json::json!({ "field_city": { "value": "Barga" } });
+        let item = access_item_from_row(&row).unwrap();
+        assert_eq!(row["_access_id"], item.id.to_string());
+        assert_eq!(item.item_type, "conference");
+        assert_eq!(row["_access_author_id"], item.author_id.to_string());
+        assert_eq!(item.status, 1);
+        assert_eq!(row["_access_stage_id"], item.stage_id.to_string());
+        assert!(item.is_published());
+        assert_eq!(item.kind, 3);
         assert!(access_item_from_row(&serde_json::json!("not an object")).is_none());
     }
 
-    /// A row without its kind cannot be told from content: it is dropped
-    /// (the Kind step decides first), never read as content.
+    /// A row that lacks one of the reserved columns, or holds it in a form
+    /// that does not read, is no item: never a nil author, the Live stage,
+    /// status 0 or content. The row's own column of that name does not stand
+    /// in for it.
     #[test]
-    fn access_item_none_without_kind() {
-        let id = Uuid::now_v7().to_string();
-        assert!(access_item_from_row(&serde_json::json!({ "id": id, "type": "page" })).is_none());
-        // A column merely called `kind` (a joined item's, or a field of that
-        // name) is not the base row's kind.
-        assert!(
-            access_item_from_row(&serde_json::json!({ "id": id, "type": "page", "kind": 0 }))
-                .is_none()
-        );
-        assert!(
-            access_item_from_row(
-                &serde_json::json!({ "id": id, "type": "page", "_access_kind": "3" })
-            )
-            .is_none()
-        );
-        assert!(
-            access_item_from_row(
-                &serde_json::json!({ "id": id, "type": "page", "_access_kind": 70000 })
-            )
-            .is_none()
-        );
+    fn access_item_none_when_a_reserved_column_is_missing_or_unreadable() {
+        for (reserved, column) in ACCESS_COLUMNS {
+            let whole = reserved_row();
+            let mut missing = whole.clone();
+            missing.as_object_mut().unwrap().remove(reserved);
+            assert!(access_item_from_row(&missing).is_none(), "no {reserved}");
+            missing[column] = whole[reserved].clone();
+            assert!(access_item_from_row(&missing).is_none(), "only {column}");
+            for bad in [
+                serde_json::Value::Null,
+                serde_json::json!(70_000),
+                serde_json::json!(1.5),
+                serde_json::json!(["x"]),
+            ] {
+                let mut unreadable = whole.clone();
+                unreadable[reserved] = bad.clone();
+                assert!(
+                    access_item_from_row(&unreadable).is_none(),
+                    "{reserved} {bad}"
+                );
+            }
+        }
+        for reserved in [
+            ACCESS_ID_COLUMN,
+            ACCESS_AUTHOR_COLUMN,
+            ACCESS_STAGE_COLUMN,
+            ACCESS_STATUS_COLUMN,
+            ACCESS_KIND_COLUMN,
+        ] {
+            let mut unreadable = reserved_row();
+            unreadable[reserved] = "3".into();
+            assert!(access_item_from_row(&unreadable).is_none(), "{reserved}");
+        }
     }
 
+    /// Rows leave with the item of each beside them and no kernel column; a
+    /// row that is no item does not leave.
     #[test]
-    fn access_item_defaults_missing_access_columns() {
-        // A custom base table may omit author_id/stage_id/status.
-        let row = serde_json::json!({ "id": Uuid::now_v7().to_string(), "type": "page", "_access_kind": 0 });
-        let item = access_item_from_row(&row).unwrap();
-        assert_eq!(item.author_id, Uuid::nil());
-        assert_eq!(item.stage_id, LIVE_STAGE_ID);
-        assert_eq!(item.status, 0);
-        assert!(!item.is_published());
+    fn rows_leave_with_their_items_and_without_the_kernels_columns() {
+        let mut row = reserved_row();
+        row[ACCESS_FIELDS_COLUMN] = serde_json::json!({"secret": 1});
+        row[crate::gather::field_sql::COPY_COLUMN] = serde_json::json!({});
+        row["id"] = "shown".into();
+        let id = row["_access_id"].clone();
+        let mut broken = row.clone();
+        broken["_access_author_id"] = serde_json::Value::Null;
+        let page = ItemRows::from_projected(vec![broken, row]);
+        assert_eq!(page.rows, [serde_json::json!({"id": "shown"})]);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(id, page.items[0].id.to_string());
+        assert_eq!(page.items[0].item_type, "conference");
     }
 
     fn field(name: &str, label: Option<&str>) -> QueryField {
@@ -940,9 +1036,9 @@ mod tests {
     }
 
     #[test]
-    fn filter_row_explicit_drops_denied_and_strips_access_columns() {
-        // Row as projected: requested "title" + "ssn" (from fields.ssn) plus the
-        // injected access columns (id/type/status/author_id/stage_id/_access_kind).
+    fn filter_row_explicit_drops_denied_and_strips_unrequested_columns() {
+        // Requested "title" + "ssn" (from fields.ssn), and a row that also
+        // carries columns nobody asked for.
         let mut row = serde_json::json!({
             "title": "T",
             "ssn": "123",
@@ -964,7 +1060,7 @@ mod tests {
         let obj = row.as_object().unwrap();
         assert!(obj.contains_key("title"), "requested non-field column kept");
         assert!(!obj.contains_key("ssn"), "denied projected field dropped");
-        // Injected access columns are stripped from the output.
+        // Columns the gather did not ask for are stripped from the output.
         for col in [
             "id",
             "type",
@@ -973,10 +1069,7 @@ mod tests {
             "stage_id",
             "_access_kind",
         ] {
-            assert!(
-                !obj.contains_key(col),
-                "access column {col} must be stripped"
-            );
+            assert!(!obj.contains_key(col), "column {col} must be stripped");
         }
     }
 

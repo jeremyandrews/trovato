@@ -1708,6 +1708,12 @@ pub struct GatherResult {
     /// bound, and no pager lists pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<CursorLinks>,
+
+    /// The item each of `items` is of, in order, whatever the gather shows as
+    /// `id`. Empty for a gather that is not over content items. For the
+    /// kernel's own use, never serialized.
+    #[serde(skip)]
+    pub(crate) item_ids: Vec<uuid::Uuid>,
 }
 
 /// The links of a page read by cursor ([`GatherResult::cursor`]): the
@@ -1744,7 +1750,15 @@ impl GatherResult {
             page_at: std::collections::BTreeMap::new(),
             retry_at: None,
             cursor: None,
+            item_ids: Vec::new(),
         }
+    }
+
+    /// Say which item each row is of ([`Self::item_ids`]).
+    #[must_use]
+    pub(crate) fn with_item_ids(mut self, item_ids: Vec<uuid::Uuid>) -> Self {
+        self.item_ids = item_ids;
+        self
     }
 
     /// Set what the access pass learned about paging (B399): whether the
@@ -1807,6 +1821,7 @@ impl GatherResult {
             page_at: std::collections::BTreeMap::new(),
             retry_at: None,
             cursor: None,
+            item_ids: Vec::new(),
         }
     }
 }

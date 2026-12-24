@@ -984,7 +984,7 @@ async fn serve_feed(
     };
 
     let params = ExecuteParams::new(1, LIVE_STAGE_ID.to_string(), url_args);
-    let result = match crate::routes::gather::execute_query_only(
+    let mut result = match crate::routes::gather::execute_query_only(
         &state,
         &config.query_id,
         params,
@@ -1028,6 +1028,14 @@ async fn serve_feed(
     // The site's own address (hosted tenancy part 5), `SITE_URL` on a single
     // site; never the request's `Host`.
     let site_url = state.base_url().into_owned();
+    // An entry is its row's own item: its link, guid, author, dates and text are
+    // read by this id, with no access check of their own, so a gather field
+    // called `id` must not name another.
+    for (row, id) in result.items.iter_mut().zip(&result.item_ids) {
+        if let Some(shown) = row.get_mut("id") {
+            *shown = serde_json::Value::String(id.to_string());
+        }
+    }
     let rows: Vec<&serde_json::Value> = result.items.iter().take(config.items as usize).collect();
     let item_ids: Vec<Uuid> = rows.iter().filter_map(|row| row_uuid(row)).collect();
     let meta = load_entry_meta(&state, &item_ids).await;
