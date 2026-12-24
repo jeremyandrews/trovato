@@ -1,3 +1,0 @@
-# A plugin may not redefine a kernel lens layout.
-label = "My stack"
-regions = ["body"]

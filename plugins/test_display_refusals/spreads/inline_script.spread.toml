@@ -1,5 +1,0 @@
-# Its template carries an inline script.
-label = "Inline script"
-rows = "items"
-row_mode = "lens"
-cell_width = "100vw"

@@ -6,7 +6,7 @@
 {%- for region in display.lens.regions -%}
 <div class="lens-layout-badge__{{ region.name }}">
 {%- for part in region.items -%}
-{%- if part.kind == "group" -%}{{ part.group.html | safe }}{%- else -%}{{ part.field.html | safe }}{%- endif -%}
+{%- if part.kind == "group" -%}{{ part.group.html | safe }}{%- else -%}{{ part.field.html | safe }}{%- endif -%}{# SAFE: the plan's drawn fields and groups (their looks, text through its format) #}
 {%- endfor -%}
 </div>
 {%- endfor -%}

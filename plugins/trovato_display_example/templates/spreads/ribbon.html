@@ -14,7 +14,7 @@
     <ul class="spread-ribbon__items" id="{{ display.rows_id }}" role="list" tabindex="0" aria-label="{{ t(s="Items") }}">
     {% for section in display.sections %}
         {% for row in section.rows %}
-        <li class="spread-ribbon__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li>
+        <li class="spread-ribbon__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li> {# SAFE: the plan's drawn row (its lens template and looks) #}
         {% endfor %}
     {% endfor %}
     </ul>

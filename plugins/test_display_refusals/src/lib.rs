@@ -1,12 +1,15 @@
-//! B478i fixture: display definitions the kernel must refuse at startup.
+//! B478i fixture: the plugin whose display definitions the kernel refuses.
 //!
-//! The spreads, looks and lens layouts in this plugin's directories each
-//! break one rule of `docs/design/display.md`, section 8 (a kernel name, an
-//! unknown key, a setting kind outside the closed set, a free text setting,
-//! a `safe` misuse, an inline script, an event handler attribute, a module
-//! from another origin), beside one, `kept`, that loads. The test checks each
-//! is refused with its reason and that pages still render. This module
-//! declares nothing; it exists because every plugin is a WASM module.
+//! `crates/kernel/tests/plugin_display_test.rs` writes this plugin's manifest
+//! and module into a temporary plugin directory beside spreads, looks and
+//! lens layouts that each break one rule of `docs/design/display.md`, section
+//! 8 (a kernel name, an unknown key, a setting kind outside the closed set, a
+//! free text setting, a `safe` misuse, an inline script, an event handler
+//! attribute, a module from another origin, a foreign include, a missing
+//! template), and one, `kept`, that loads. They are written by the test, not
+//! kept here, because the repository's template guards rightly fail on a
+//! template with an inline script. This module declares nothing; it exists
+//! because every plugin is a WASM module.
 
 use trovato_sdk::prelude::*;
 

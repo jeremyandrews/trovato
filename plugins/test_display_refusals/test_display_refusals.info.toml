@@ -1,5 +1,5 @@
 name = "test_display_refusals"
-description = "B478i fixture: display definitions the kernel refuses at startup, one reason each, beside one it keeps"
+description = "B478i fixture: the plugin whose display definitions the kernel refuses at startup, one reason each, beside one it keeps"
 version = "0.108.0"
 api_version = "0.108"
 default_enabled = false
@@ -9,8 +9,11 @@ dependencies = []
 implements = ["tap_item_info"]
 weight = 0
 
-# Each spreads/, looks/ and lens_layouts/ file but `kept` breaks one rule
-# (crates/kernel/tests/plugin_display_test.rs names them). The WASM declares
-# nothing; `logging` because the #[plugin_tap] macro references it.
+# The display definitions are not in this directory: a template that breaks
+# the rules (an inline script, an event handler) would fail the repository's
+# own template guards. crates/kernel/tests/plugin_display_test.rs writes them,
+# with this manifest and module, into a temporary plugin directory of the
+# same name. The WASM declares nothing; `logging` because the #[plugin_tap]
+# macro references it.
 [capabilities]
 host_interfaces = ["logging"]

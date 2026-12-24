@@ -1,6 +1,0 @@
-# `colour` is not a spread key.
-label = "Unknown key"
-rows = "items"
-row_mode = "lens"
-cell_width = "100vw"
-colour = "red"

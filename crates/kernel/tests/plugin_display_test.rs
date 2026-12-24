@@ -45,9 +45,222 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// The refusal fixture's display definitions, by path under its plugin
+/// directory: each breaks one rule but `kept`. Written by the test into a
+/// temporary plugin directory, never kept under `plugins/`, where the
+/// repository's template guards would rightly fail on the inline script and
+/// the event handler.
+const REFUSAL_FILES: &[(&str, &str)] = &[
+    (
+        "lens_layouts/stack.toml",
+        r##"# A plugin may not redefine a kernel lens layout.
+label = "My stack"
+regions = ["body"]
+"##,
+    ),
+    (
+        "looks/borrowed.look.toml",
+        r##"# Its template includes a template that is not its own.
+label = "Borrowed"
+accepts = ["text"]
+"##,
+    ),
+    (
+        "looks/title.look.toml",
+        r##"# A plugin may not redefine a kernel look.
+label = "My title"
+accepts = ["title"]
+"##,
+    ),
+    (
+        "spreads/bad_kind.spread.toml",
+        r##"# `css` is not a setting kind.
+label = "Bad kind"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+
+[[settings]]
+name = "rule"
+type = "css"
+default = "color: red"
+"##,
+    ),
+    (
+        "spreads/free_text.spread.toml",
+        r##"# A text setting could reach a class list or an attribute as written.
+label = "Free text"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+
+[[settings]]
+name = "extra_class"
+type = "text"
+default = ""
+"##,
+    ),
+    (
+        "spreads/grid.spread.toml",
+        r##"# A plugin may not redefine a kernel spread.
+label = "My grid"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+"##,
+    ),
+    (
+        "spreads/handler.spread.toml",
+        r##"# Its template carries an event handler attribute.
+label = "Handler"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+"##,
+    ),
+    (
+        "spreads/inline_script.spread.toml",
+        r##"# Its template carries an inline script.
+label = "Inline script"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+"##,
+    ),
+    (
+        "spreads/kept.spread.toml",
+        r##"label = "Kept"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+"##,
+    ),
+    (
+        "spreads/no_template.spread.toml",
+        r##"# Its template is missing.
+label = "No template"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+"##,
+    ),
+    (
+        "spreads/remote_module.spread.toml",
+        r##"# Its module imports from another origin.
+label = "Remote module"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+module = "js/remote.js"
+"##,
+    ),
+    (
+        "spreads/unknown_key.spread.toml",
+        r##"# `colour` is not a spread key.
+label = "Unknown key"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+colour = "red"
+"##,
+    ),
+    (
+        "spreads/unsafe_print.spread.toml",
+        r##"# Its template prints a setting unescaped.
+label = "Unsafe"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+"##,
+    ),
+    (
+        "static/js/remote.js",
+        r##"import { go } from "https://cdn.example.com/go.js";
+go();
+"##,
+    ),
+    (
+        "templates/looks/borrowed.html",
+        r##"{% include "base.html" %}
+"##,
+    ),
+    (
+        "templates/spreads/bad_kind.html",
+        r##"<ul class="{{ display.classes | join(sep=" ") }}">{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+    (
+        "templates/spreads/free_text.html",
+        r##"<ul class="{{ display.classes | join(sep=" ") }}">{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+    (
+        "templates/spreads/handler.html",
+        r##"<ul>
+  <li onclick="alert(1)">x</li>{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+    (
+        "templates/spreads/inline_script.html",
+        r##"<ul>{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+
+<script>document.title = "taken";</script>
+"##,
+    ),
+    (
+        "templates/spreads/kept.html",
+        r##"<ul class="{{ display.classes | join(sep=" ") }}">{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+    (
+        "templates/spreads/remote_module.html",
+        r##"<ul class="{{ display.classes | join(sep=" ") }}">{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+    (
+        "templates/spreads/unknown_key.html",
+        r##"<ul class="{{ display.classes | join(sep=" ") }}">{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+    (
+        "templates/spreads/unsafe_print.html",
+        r##"<ul>
+{{ display.title.label | safe }}
+{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+];
+
+/// A temporary plugin directory holding `test_display_refusals`: its
+/// manifest and module from `plugins/`, and [`REFUSAL_FILES`]. Kept for the
+/// life of the process, as the app reads it at start.
+fn refusal_plugins_dir() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("display-refusals-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("a temporary plugin directory");
+        let plugin = dir.path().join(REFUSALS);
+        let source = common::project_root().join("plugins").join(REFUSALS);
+        std::fs::create_dir_all(&plugin).unwrap();
+        for file in [format!("{REFUSALS}.info.toml"), format!("{REFUSALS}.wasm")] {
+            std::fs::copy(source.join(&file), plugin.join(&file)).unwrap_or_else(|e| {
+                panic!("{file}: {e}: build the fixture as scripts/ci-build-plugins.sh does")
+            });
+        }
+        for (path, contents) in REFUSAL_FILES {
+            let path = plugin.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        dir
+    });
+    dir.path().to_path_buf()
+}
+
 /// An app with both fixtures loaded at startup, which are then disabled
-/// again so no app built later loads them, and whose content type is
-/// removed when the binary is done.
+/// again so no app built later loads them.
 async fn build_app() -> TestApp {
     trovato_test_utils::env::load_dotenv();
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -66,10 +279,14 @@ async fn build_app() -> TestApp {
             .await
             .expect("enable the fixture");
     }
+    let refusals = refusal_plugins_dir();
     let app = TestApp::with_config(|config| {
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
+        // Later on the search path wins: the temporary directory's copy of
+        // the refusal fixture, with its definitions, is the one loaded.
+        config.plugins_dirs.push(refusals);
     })
     .await;
     for plugin in [EXAMPLE, REFUSALS] {
@@ -80,8 +297,60 @@ async fn build_app() -> TestApp {
             .expect("disable the fixture");
     }
     pool.close().await;
-    app.cleanup_content_type_on_exit(PERSON);
     app
+}
+
+/// Begin a test that uses the person type: take [`LENS_LOCK`], then put the
+/// type in place (the app declared it at start; a test before this one may
+/// have removed it since).
+async fn begin(app: &TestApp) -> sqlx::PgConnection {
+    let lock = lens_lock().await;
+    let fields = vec![
+        trovato_sdk::types::FieldDefinition::new(
+            "field_role",
+            trovato_sdk::types::FieldType::Text {
+                max_length: Some(120),
+            },
+        )
+        .label("Role"),
+    ];
+    app.state
+        .content_types()
+        .replace(
+            PERSON,
+            "Person (display example)",
+            None,
+            serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() }),
+        )
+        .await
+        .expect("put the person type in place");
+    lock
+}
+
+/// End a test that began with [`begin`]: remove the people, the type and
+/// any lens configuration of it, while the lock is still held, so the next
+/// test (in this copy of the target or another) starts from nothing.
+async fn end(app: &TestApp, lock: sqlx::PgConnection) {
+    sqlx::query("DELETE FROM item WHERE type = $1")
+        .bind(PERSON)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM lens_config WHERE item_type = $1")
+        .bind(PERSON)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    trovato_kernel::display::store::reload(&app.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM item_type WHERE type = $1")
+        .bind(PERSON)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.state.content_types().invalidate(PERSON);
+    drop(lock);
 }
 
 /// The advisory lock the tests that read or write the person type's lens
@@ -352,7 +621,7 @@ fn each_refused_definition_is_logged_with_its_reason_and_disabled_alone() {
 fn a_ribbon_of_people_draws_through_the_card_preset_the_look_and_the_layout() {
     run_test(async {
         let app = app();
-        let _lock = lens_lock().await;
+        let lock = begin(app).await;
         // A copy of the target that started later saved the card for
         // itself: read the configurations as stored now.
         trovato_kernel::display::store::reload(&app.db)
@@ -443,6 +712,7 @@ fn a_ribbon_of_people_draws_through_the_card_preset_the_look_and_the_layout() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(body_string(response).await.contains("spread-ribbon__items"));
+        end(app, lock).await;
     });
 }
 
@@ -450,6 +720,7 @@ fn a_ribbon_of_people_draws_through_the_card_preset_the_look_and_the_layout() {
 fn a_gather_naming_a_refused_spread_draws_as_a_list() {
     run_test(async {
         let app = app();
+        let lock = begin(app).await;
         let team = team();
         people(app, &team, &["Katherine Johnson"]).await;
         for (id, name) in [
@@ -484,6 +755,7 @@ fn a_gather_naming_a_refused_spread_draws_as_a_list() {
         let (status, _, page) = get(app, &format!("/gather/{kept}")).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(page.contains("spread--kept"), "{page}");
+        end(app, lock).await;
     });
 }
 
@@ -491,7 +763,7 @@ fn a_gather_naming_a_refused_spread_draws_as_a_list() {
 fn a_saved_lens_configuration_wins_over_the_preset() {
     run_test(async {
         let app = app();
-        let _lock = lens_lock().await;
+        let lock = begin(app).await;
         let team = team();
         let ids = people(app, &team, &["Mary Somerville"]).await;
         let saved = gather(
@@ -582,5 +854,6 @@ fn a_saved_lens_configuration_wins_over_the_preset() {
         trovato_kernel::display::store::reload(&app.db)
             .await
             .unwrap();
+        end(app, lock).await;
     });
 }
