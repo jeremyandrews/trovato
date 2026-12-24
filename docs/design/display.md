@@ -428,7 +428,7 @@ look implements them:
 | File (image), several values | `image_carousel`, `image_gallery` | The `carousel` and `gallery` spreads drawn over one field's values, with their settings and behaviours. |
 | File (media) | `media_figure` | An image as a `<figure>` whose `<figcaption>` holds a caption field (through its text format) and a credit field, with an alt text field for the `alt`; any other file as a link with its size. |
 | File (image) | `image`, `image_background`, `image_url` | Image set; link to the item, the file or a lightbox; with a lightbox, the `sequence` (this image, or the page) and `group_label` (none, or the group heading the image sits under); `loading` lazy or eager; `fetchpriority`; caption from a chosen field; as a background (with the image's alt text as a visually hidden caption when not decorative); the URL only. |
-| A place: a plugin kind with `lat` and `lon` parts, or a Float latitude beside a Float longitude | `open_in_maps` | A disclosure button (the place name, or a number from the row) opening plain links to the place in Apple Maps and Google Maps (each can be switched off) and optionally OpenStreetMap, each with driving directions from an optional start (`origin_latitude`, `origin_longitude`, `origin_label`); `latitude_field`, `longitude_field` and `label_field` name the fields. B547. |
+| A place: a plugin kind with `lat` and `lon` parts, or a Float latitude beside a Float longitude | `open_in_maps`, `map` | A disclosure button (the place name, or a number from the row) opening plain links to the place in Apple Maps and Google Maps (each can be switched off) and optionally OpenStreetMap, each with driving directions from an optional start (`origin_latitude`, `origin_longitude`, `origin_label`); `latitude_field`, `longitude_field` and `label_field` name the fields. B547. `map` draws the places on a movable map whose markers open the same menu, with `height`, `zoom`, `menu` and `numbered` ("Maps", B627). |
 | RecordReference | `reference_label`, `reference_lens`, `reference_id`, `reference_chips` | Linked or plain label; rendered through a chosen lens; the id; chips. |
 | CategoryReference | `category_label`, `category_link`, `category_chip`, `category_trail` | Label, linked label, chip, the hierarchy trail from the root. |
 | Compound, Blocks, PageBuilder | `compound`, `blocks`, `page_builder` | Today's renderers (in `render_item_fields` and `render_page_builder_field`, `crates/kernel/src/routes/helpers.rs:1697`), wrapped as looks with no settings in 1.0. |
@@ -436,8 +436,8 @@ look implements them:
 **Behaviours.** A look or a lens group that needs script (the image lightbox,
 `tabs` and `accordion` groups, `image_carousel`) names a kernel behaviour, one
 of a closed set of same origin ES modules the kernel ships: `lightbox`,
-`tabs`, `accordion`, `carousel`, `load_more`, `show_more` and (B547)
-`open_in_maps`. Looks and lens
+`tabs`, `accordion`, `carousel`, `load_more`, `show_more`, (B547)
+`open_in_maps` and (B627) `map`, which brings `open_in_maps` with it. Looks and lens
 layouts ship no module of their own; a spread may ship one (section 4). Each
 behaviour is attached once per page, only where used.
 
@@ -1168,7 +1168,9 @@ one heading per room, the photos under each, a page of places to visit):
   handling with `L.DomEvent.disableClickPropagation(content)` (and
   `L.DomEvent.disableScrollPropagation`), and the plugin must not call
   `preventDefault` on a click inside the popup. Stopping propagation at the
-  popup is fine: the module never needs a click from inside a menu.
+  popup is fine: the module never needs a click from inside a menu. The
+  kernel's own `map` behaviour (B627, "Maps" below) does exactly this, so
+  a plugin that only needs a map of places writes the map markup instead.
 - **Browser checks.** `tests/admin-a11y/specs/b547.spec.mjs` over the house
   `scripts/seed-b547.sh` writes (21 photos of three rooms in two gallery
   spreads, a `self` gallery, six places), in Chromium (`light`) and WebKit
@@ -1182,6 +1184,163 @@ one heading per room, the photos under each, a page of places to visit):
   (`page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows`)
   holds three `page` galleries and a maps list to the same statements and
   no plugin call at 5 and 20 rows.
+
+### Maps (B627)
+
+The kernel draws a movable, zoomable map of one or more places, through the
+`map` look on an item's place fields and from markup a plugin's page writes.
+Leaflet 1.9.4 draws it, served from the site (`static/vendor/leaflet/`, its
+files, licence and hashes in `SOURCE.md`), over tiles from one tile server
+the operator names. Only a page that has a map may load tiles, and that holds
+when the page comes from the page cache.
+
+**The tile server.** Three settings, read once at start
+([docs/deployment/maps.md](../deployment/maps.md), and `.env.example`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MAP_TILE_URL` | `https://tile.openstreetmap.org/{z}/{x}/{y}.png` | The tile address. Empty turns maps off for the install. Anything but an `https` address holding `{z}`, `{x}` and `{y}` (and no other placeholder, space, quote or `;`) stops startup with a message naming the setting. |
+| `MAP_TILE_ATTRIBUTION` | `© OpenStreetMap contributors` | The words every map shows in its corner, plain text, one line. Required when `MAP_TILE_URL` names another server. |
+| `MAP_TILE_ATTRIBUTION_URL` | `https://www.openstreetmap.org/copyright` with the default server, else none | Where the attribution links. |
+
+The tile address's origin (`https://host[:port]`) is the one source a map
+page's policy gains, in `img-src` only (`middleware::security_headers`,
+`MapPolicy`). The visitor's browser asks the tile server for tiles directly;
+what that sends is in
+[privacy-and-consent.md](privacy-and-consent.md), "Maps and the tile server".
+
+**The markup contract.** What the `map` look writes (`templates/looks/map.html`)
+and what a plugin's page may write; every value escaped by whoever writes it:
+
+```html
+<div class="map map--medium" data-behaviour="map" role="region"
+     aria-label="Map: places to visit" data-zoom="15"
+     data-label-zoom-in="Zoom in" data-label-zoom-out="Zoom out"
+     data-label-close="Close"
+     data-label-tiles-failed="The map's background could not be loaded. …">
+  <ul class="map__places">                 <!-- an ol when the places are numbered -->
+    <li class="map__place" data-lat="43.4677" data-lon="11.0432" data-number="1">
+      <span class="map__name">Mercato &amp; Duomo</span>
+      <details class="look-maps" data-behaviour="open_in_maps">…</details>
+    </li>
+  </ul>
+</div>
+```
+
+- The region's `aria-label` is the map's name for screen readers.
+- Each place is a `.map__place` with `data-lat` and `data-lon` (degrees, in
+  range; a place out of range is left off the map), its name in
+  `.map__name`, an optional `data-number` the marker shows, and optionally
+  the place's "open in maps" menu, the markup of "Open in maps" above
+  (`templates/looks/_maps_menu.html`, which both looks include).
+- `data-zoom` is the zoom a map of one place opens at (1 to 19, 15 by
+  default, a street). A map of several places opens showing them all.
+- `map--small`, `map--medium` and `map--large` set the height. No `style`
+  attribute is needed or allowed.
+- The words are the `data-label-*` attributes, written from the locale
+  strings by the look; a plugin may leave them out, and the module then
+  reads the same words from the page's translated table
+  (`templates/script-text.html`).
+- The markup carries no tile address. The kernel writes the install's in a
+  `template[data-trovato-map-tiles]` on a page with a map, and the module
+  reads only that, so a plugin cannot name another server (and the policy
+  would refuse its images if it tried).
+- Later parts extend it by addition: a list of results beside a map, "Show
+  on map" and routes are new attributes and children, and a module that
+  knows none of them draws what is described here.
+
+**The behaviour.** `map` joins the closed set
+(`crates/kernel/src/display/behaviour.rs`, `static/js/behaviours/map.js`)
+and brings `open_in_maps` with it for its popups. The module waits until the
+map comes within 300 px of the window, then loads Leaflet, draws the map and
+hides the list:
+
+- It opens on all its places (`fitBounds`), or on one place at `data-zoom`.
+- Zoom buttons, double click, pinch and the keyboard move it (Tab to the
+  map, then the arrow keys, `+` and `-`). The mouse wheel scrolls the page
+  and does not zoom (`scrollWheelZoom: false`).
+- The attribution is always shown, inside the map at every width.
+- A marker is a `button` named for its place (its number shown when it has
+  one). It opens a popup holding the place's menu, a copy of the list's made
+  when the popup first opens, open, with the same links. With the menu open
+  the popup is measured again: no taller than the map (it scrolls inside
+  when it must) and moved into view. The popup's content is excluded from Leaflet's
+  click and scroll handling (`L.DomEvent.disableClickPropagation` and
+  `disableScrollPropagation`) and nothing calls `preventDefault` on a click
+  in it, so its links navigate. Escape in the popup closes it and puts focus
+  back on the marker; a popup opened from the keyboard takes focus.
+- With reduced motion asked for, nothing animates: zooms, pans (the
+  keyboard's and a popup's, which Leaflet would animate) and the glide after
+  a drag.
+- Maps in rows a pager appends in place (`load-more.js`,
+  `display:rows-added`) are watched as the page's first ones are; they draw
+  when the page attached the map module and the tile server, as the first
+  page of a gather drawing the look has.
+- When a tile fails the map says so once, under the map; markers, popups
+  and links keep working.
+- Without script, with maps switched off (the module is then not attached),
+  or when Leaflet cannot load, the list is the page: each place's name and
+  its menu of links. There is never an empty box.
+
+**What a page with a map attaches.** The map module, `open-in-maps.js`,
+Leaflet's stylesheet and the tile server, each once, through
+`routes::helpers::merge_page_assets`, the one way a page attaches an asset.
+That call records that the page has a map; `middleware::edge_cache` turns
+the record into the `MapPolicy` response extension, the page cache stores it
+with the entry (`cache::page::Entry::map`; an entry stored before reads as no
+map) and restores it on a hit (its key carries a digest of the tile settings,
+`display::map::cache_version`, so a page written under other settings is
+never served), and `middleware::security_headers` adds the
+tile origin to `img-src` on a success only, beside the frame exception when
+both apply, keeping report only mode and the report address. An error page
+that replaced a map page's body, and a `304`, get the plain policy. Leaflet's
+own script is loaded by the module from the site; the map's rules, with and
+without script, are in `static/css/base.css`. A page without a map gains no
+source, script or stylesheet.
+
+**Plugin pages.** A themed page a plugin answers with
+(`routes::plugin_api`, `themed_response`) gets every kernel behaviour its
+markup names in a `data-behaviour` attribute (`behaviour::named_in`), not
+only `map`: each module once, as a lens's are. No plugin call is added: the
+markup is read in the kernel, by an HTML tokenizer (`lol_html`), so a
+comment, a script's text, a template's inert content or words inside
+another attribute name nothing. A plugin's admin page (`page--admin.html`)
+attaches no behaviours and gains no tile server, as before, so a map there
+stays its list. A plugin
+names no tile server; it has none to name.
+
+**The look.** `map` (`looks/map.look.toml`, values in `display/map.rs`)
+takes the place values `open_in_maps` takes: a plugin kind's `lat` and `lon`
+parts (every value a field holds, each a place, named by its `label` part)
+or a Float latitude beside a Float longitude, with `latitude_field`,
+`longitude_field` and `label_field` as there. Its own settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `height` | `medium` | `small`, `medium` or `large`. |
+| `zoom` | 15 | The zoom a map of one place opens at, 1 to 19. |
+| `menu` | on | Whether each place's popup and the list carry the map apps menu. |
+| `numbered` | off | The markers show 1, 2, 3 in the field's order, and the list is an `ol`. |
+
+`apple`, `google`, `openstreetmap` and the directions start
+(`origin_latitude`, `origin_longitude`, `origin_label`) build the menu's
+links exactly as in "Open in maps".
+
+**Checks.** `crates/kernel/tests/map_test.rs`: the policy with and without a
+map on a rendered item page, a page cache hit, a plugin's page with and
+without the markup (and with text that only looks like it), a plugin's admin
+page, an error page, maps off, a cached map page after the tile settings
+change, and a place name with markup and quotes; unit tests in `security_headers` (a `304`, report only, the frame
+exception), `display::map` (bad settings, Leaflet's hashes),
+`display::behaviour`, `routes::helpers` and the look catalogue.
+`tests/admin-a11y/specs/b627.spec.mjs` in Chromium (and WebKit with `npm run
+test:webkit`) at 390 and 1440 pixels, the tile server answered by the test:
+markers, the popup and its links, the keyboard, no script and refused tiles,
+with axe on each page; and a map below the window that loads nothing until
+scrolled near, a small map's popup, a map in appended rows and reduced
+motion. Every request to another origin is answered or refused by the test. `performance_test`
+(`a_page_of_maps_costs_the_same_at_5_and_20_places`) holds a page of 5 and 20
+maps to the same statements and plugin calls.
 
 ---
 
@@ -1601,6 +1760,8 @@ would change stored page content, a broken spread only a layout.
 - add spreads, looks, lens presets for its own types, and lens layouts;
 - declare settings with the core kinds;
 - ship stylesheets and one same origin ES module per spread;
+- write the markup of a kernel behaviour on a page it draws (the map markup,
+  "Maps"), which attaches that behaviour's module to the page (B627);
 - declare the classes its templates and settings may emit.
 
 **A plugin may not:**
