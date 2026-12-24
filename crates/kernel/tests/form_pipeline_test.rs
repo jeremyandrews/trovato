@@ -591,7 +591,8 @@ fn json_item_api_shares_the_one_validate_function() {
 }
 
 /// **Item 8.** `/item/{id}/edit` for a type with a Blocks field carries the
-/// editor's scripts, pinned with SRI, and its glue script.
+/// editor's scripts, served by the site (B364) and pinned with SRI, and its
+/// glue script.
 #[test]
 fn an_item_form_with_a_blocks_field_carries_the_editor() {
     run(|app| async move {
@@ -603,7 +604,7 @@ fn an_item_form_with_a_blocks_field_carries_the_editor() {
         ] {
             let html = get_page(app, &cookies, &path).await;
             let editor = html
-                .find("@editorjs/editorjs@2.31.5")
+                .find("/static/js/vendor/editorjs/editorjs-2.31.5.umd.js")
                 .unwrap_or_else(|| panic!("{path}: no editor script"));
             let tag_start = html[..editor].rfind("<script").unwrap();
             let tag = &html[tag_start..editor + html[editor..].find('>').unwrap()];

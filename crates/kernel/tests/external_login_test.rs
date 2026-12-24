@@ -413,3 +413,81 @@ fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
         }
     });
 }
+
+/// Linking a provider is a form post whose answer goes to the provider. A
+/// browser holds the redirect that answers a post to the page's
+/// `form-action 'self'` (B364), so the answer is a page that moves on to the
+/// provider by itself, and the linked accounts page keeps the site's own
+/// `form-action`.
+#[test]
+fn linking_a_provider_answers_with_a_page_that_moves_on() {
+    run_test(async {
+        let app = TestApp::new().await;
+        app.state.set_plugin_enabled("trovato_oidc_login", true);
+        common::ensure_plugin_tables(&app, "trovato_oidc_login");
+        let provider = format!("link{:020x}", Uuid::new_v4().as_u128() >> 48);
+        let config_key = format!("plugin.trovato_oidc_login.provider_{provider}");
+        let config = json!({"kind":"oauth2","enabled":true,"label":"Example","client_id":"test","scopes":"profile","authorize_url":"https://provider.example/auth","token_url":"https://provider.example/token","userinfo_url":"https://provider.example/user"});
+        SiteConfig::set(&app.db, &config_key, json!(config.to_string()))
+            .await
+            .expect("configure provider");
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM site_config WHERE key=$1 AND tenant_id=$2")
+                .bind(config_key)
+                .bind(DEFAULT_TENANT_ID)
+                .execute(&db)
+                .await
+                .expect("remove provider");
+        });
+        let name = common::username("extlink");
+        let ip = common::test_ip_for(&name);
+        let cookie = app
+            .create_and_login_user(&name, "test-login-password", &format!("{name}@example.org"))
+            .await;
+        let user = common::user_id_of(&app, &name).await;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE id=$1")
+                .bind(user)
+                .execute(&db)
+                .await
+                .expect("remove user");
+        });
+
+        let path = "/user/linked-accounts";
+        let response = app
+            .request_with_cookies(
+                Request::get(path)
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::empty())
+                    .expect("GET"),
+                &cookie,
+            )
+            .await;
+        let policy = response.headers()["content-security-policy"]
+            .to_str()
+            .expect("a policy")
+            .to_string();
+        assert!(policy.contains("form-action 'self';"), "{policy}");
+        let page = html(response).await;
+        let fields = common::form_fields(&page, "external_link");
+        let post = Request::post(path)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("x-forwarded-for", &ip)
+            .body(Body::from(format!(
+                "{fields}&action=link&choice={provider}"
+            )))
+            .expect("link");
+        let response = app.request_with_cookies(post, &cookie).await;
+        assert!(
+            response.headers().get(header::LOCATION).is_none(),
+            "a redirect off the site answers the post"
+        );
+        let body = html(response).await.replace("&#x2F;", "/");
+        assert!(
+            body.contains(r#"http-equiv="refresh" content="0;url=https://provider.example/auth?"#),
+            "{body}"
+        );
+    });
+}

@@ -75,7 +75,6 @@ No `sessionStorage`, IndexedDB, Cache API or service worker anywhere in
 
 | Destination | What triggers it | Who | What it sends |
 |---|---|---|---|
-| `cdn.jsdelivr.net` | Eight pinned Editor.js scripts in the `block_editor` library (`crates/kernel/src/form/assets.rs`) | Editors on a form with a Blocks field | IP address, user agent |
 | `www.youtube-nocookie.com` | The page builder's YouTube component (`templates/pb/you-tube-embed.html`), an iframe with no click to load | Visitors of a page using that component | Today nothing: the CSP has no `frame-src`, so the frame is blocked |
 | `youtube.com`, `player.vimeo.com` | Block editor embed blocks (`crates/kernel/src/content/block_render.rs`), an iframe of the URL as given | Visitors of an item with an embed block | Today nothing, blocked by the same CSP |
 | `challenges.cloudflare.com` | `trovato_captcha` verifies a Turnstile token **from the server** | Nobody's browser: the widget script is not loaded by any code yet | n/a |
@@ -98,9 +97,9 @@ update check is one server side request to GitHub with no site data.
 
 The Content-Security-Policy is one fixed string built at startup
 (`crates/kernel/src/middleware/security_headers.rs`):
-`default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'`.
-It is the reason no third party frame can load today and no third party
-script other than the pinned Editor.js files on jsDelivr. One response
+`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`.
+It is the reason no third party frame or script can load today. The Editor.js
+files are served by the site itself (`static/js/vendor/editorjs/`, B364). One response
 extension adds a source: a page with a map gets the tile server's origin in
 `img-src` (`MapPolicy`), and no other page does, a page cache hit included;
 Leaflet itself is served from the site (`static/vendor/leaflet/`). Two settings change that: `CSP_REPORT_ONLY`

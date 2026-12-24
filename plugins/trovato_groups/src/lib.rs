@@ -209,16 +209,10 @@ fn not_found() -> ApiResponse {
 }
 
 fn redirect(location: &str) -> ApiResponse {
-    ApiResponse::with_status(
-        303,
-        format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\">\
-             <meta http-equiv=\"refresh\" content=\"0;url={loc}\"></head>\
-             <body><p><a href=\"{loc}\">Continue</a></p></body></html>",
-            loc = esc(location)
-        ),
-    )
-    .content_type("text/html; charset=utf-8")
+    // A real `303` the kernel checks and sends. It was a page that refreshed
+    // to `location`, which a raw HTML answer can no longer do: the kernel
+    // serves one sandboxed, and a sandboxed page does not refresh (B364).
+    ApiResponse::redirect(location)
 }
 
 /// A refusal shown on a page of its own, with the reason a person can act on.

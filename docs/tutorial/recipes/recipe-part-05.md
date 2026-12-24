@@ -99,7 +99,7 @@ Open the submission's address in the private window, then `/cfps`.
 
 `[UI]` Open any conference's edit form.
 
-**Verify:** The Description field is an editor with "Start writing or click + to add a block...". Its scripts load from `cdn.jsdelivr.net`.
+**Verify:** The Description field is an editor with "Start writing or click + to add a block...". Its scripts load from the site itself, under `/static/js/vendor/editorjs/`.
 
 ### 3.2 Enable trovato_block_editor
 

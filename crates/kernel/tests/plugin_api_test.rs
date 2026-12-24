@@ -1798,3 +1798,57 @@ fn a_plugin_upload_route_enforces_the_uploaders_limit() {
         disable_plugin(app).await;
     });
 }
+
+/// A plugin's raw answer (B364): a document is served under a second policy,
+/// `sandbox`, beside the site's; a script is refused with 500; every raw
+/// answer is `nosniff`; and a themed page keeps the site's policy alone, so
+/// its forms post.
+#[test]
+fn a_raw_plugin_document_is_sandboxed_and_a_raw_script_refused() {
+    common::run_test(async {
+        PLUGIN_API.hold().await;
+        let app = app();
+        let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+        let policies = |response: &axum::response::Response| -> Vec<String> {
+            response
+                .headers()
+                .get_all("content-security-policy")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+
+        for path in ["/tpa/form", "/tpa/svg"] {
+            let response = app.request(get(path)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let policies = policies(&response);
+            assert!(
+                policies.iter().any(|p| p == "sandbox"),
+                "{path}: {policies:?}"
+            );
+            assert!(
+                policies.iter().any(|p| p.contains("default-src 'self'")),
+                "{path} keeps the site's policy too: {policies:?}"
+            );
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        }
+
+        let response = app.request(get("/tpa/script")).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let content_type = response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(!content_type.contains("javascript"), "{content_type}");
+        let body = text_body(response).await;
+        assert!(!body.contains("from a plugin"), "{body}");
+
+        for path in ["/tpa/themed", "/tpa/headers/none"] {
+            let response = app.request(get(path)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let policies = policies(&response);
+            assert_eq!(policies.len(), 1, "{path}: {policies:?}");
+            assert!(policies[0].contains("form-action 'self'"), "{path}");
+        }
+    });
+}

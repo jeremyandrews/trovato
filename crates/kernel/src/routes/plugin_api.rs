@@ -2077,7 +2077,60 @@ fn parse_api_response(raw: &str) -> Option<ApiResponse> {
     serde_json::from_value(value).ok()
 }
 
-/// Serve a plugin's body verbatim. The default, and unchanged behaviour.
+/// What a plugin's raw response is, by its content type (B364).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawKind {
+    /// A script: refused, as `script-src 'self'` would run it.
+    Script,
+    /// A document that could hold a script (HTML, SVG, XML): sandboxed.
+    Document,
+    /// Anything else (JSON, text, an image, a download).
+    Other,
+}
+
+/// The kind of a raw response served as `content_type`. Its essence (before
+/// any `;` parameter) is compared without case. Every JavaScript type a
+/// browser runs is a script; HTML, XHTML, XML and every `+xml` type are
+/// documents.
+fn raw_kind(content_type: &str) -> RawKind {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return RawKind::Other;
+    };
+    if subtype.contains("javascript")
+        || subtype.contains("ecmascript")
+        || matches!(subtype, "jscript" | "livescript")
+    {
+        return RawKind::Script;
+    }
+    let document = matches!(
+        (kind, subtype),
+        ("text", "html" | "xml" | "xsl") | ("application", "xml" | "xhtml+xml")
+    ) || subtype.ends_with("+xml");
+    if document {
+        RawKind::Document
+    } else {
+        RawKind::Other
+    }
+}
+
+/// Serve a plugin's body verbatim, with its status and content type.
+///
+/// Since B364 a raw response may not be a script: `script-src 'self'` would
+/// run a plugin's route as a script on any page that loads it, so a
+/// JavaScript content type is refused with 500 and a log line. A document
+/// type is served under `Content-Security-Policy: sandbox`
+/// ([`crate::middleware::security_headers::SandboxedDocument`]), so a
+/// plugin's raw HTML runs no script and posts no form. Every raw response
+/// carries `X-Content-Type-Options: nosniff`, so a browser never reads one as
+/// another type. A plugin page that needs a form or the site's scripts
+/// renders in the site theme (`ApiResponse::themed`), under the site's own
+/// policy.
 fn raw_response(plugin: &str, parsed: ApiResponse) -> Response {
     // A status outside the valid range is a plugin saying something
     // meaningless; serve 500 rather than silently clamping it to a code the
@@ -2085,11 +2138,32 @@ fn raw_response(plugin: &str, parsed: ApiResponse) -> Response {
     let status = status_or_500(parsed.status);
     let content_type = HeaderValue::from_str(&parsed.content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/json"));
+    let kind = raw_kind(content_type.to_str().unwrap_or_default());
+    if kind == RawKind::Script {
+        tracing::warn!(
+            plugin = %plugin,
+            content_type = %parsed.content_type,
+            "refused a plugin's raw response: a script content type is never served"
+        );
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Plugin returned a script, which is not served",
+        );
+    }
 
     let mut response = (status, parsed.body).into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, content_type);
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if kind == RawKind::Document {
+        response
+            .extensions_mut()
+            .insert(crate::middleware::security_headers::SandboxedDocument);
+    }
     apply_plugin_headers(plugin, &parsed.headers, false, &mut response);
     // The plugin's own body, whatever its status: never rewritten into an
     // error page.
@@ -3434,5 +3508,75 @@ mod tests {
         assert!(parsed.theme);
         assert_eq!(parsed.status, 422);
         assert_eq!(parsed.title, "Try again");
+    }
+
+    fn raw(content_type: &str) -> Response {
+        raw_response(
+            "p",
+            parse_api_response(
+                &serde_json::json!({"status": 200, "body": "x", "content_type": content_type})
+                    .to_string(),
+            )
+            .expect("parses"),
+        )
+    }
+
+    #[test]
+    fn a_raw_script_is_refused() {
+        for content_type in [
+            "application/javascript",
+            "text/javascript; charset=utf-8",
+            "TEXT/JavaScript",
+            "application/x-javascript",
+            "text/ecmascript",
+            "text/jscript",
+        ] {
+            let response = raw(content_type);
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{content_type}"
+            );
+            assert_ne!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                content_type,
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raw_document_is_sandboxed_and_every_raw_response_is_nosniff() {
+        for content_type in [
+            "text/html; charset=utf-8",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "text/xml",
+            "application/xml",
+            "application/atom+xml",
+        ] {
+            let response = raw(content_type);
+            assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::middleware::security_headers::SandboxedDocument>()
+                    .is_some(),
+                "{content_type}"
+            );
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        }
+        for content_type in ["application/json", "text/plain", "image/png", "text/csv"] {
+            let response = raw(content_type);
+            assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::middleware::security_headers::SandboxedDocument>()
+                    .is_none(),
+                "{content_type}"
+            );
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        }
     }
 }
