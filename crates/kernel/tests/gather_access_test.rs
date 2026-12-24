@@ -51,6 +51,24 @@ fn display(items_per_page: u32) -> QueryDisplay {
     }
 }
 
+/// An app where a plugin votes on item access, so a gather's page is read by
+/// the access scan: with none it is one count and one page query (B507). The
+/// fixture votes on types of its own only.
+async fn scanning_app() -> &'static TestApp {
+    let app = Box::pin(common::boot_with_plugins_enabled(
+        &["test_item_grant"],
+        |config| {
+            config.plugins_dirs = vec![common::project_root().join("plugins")];
+        },
+    ))
+    .await;
+    assert!(
+        app.state.tap_registry().has_tap("tap_item_access"),
+        "build the plugins first: ./scripts/ci-build-plugins.sh"
+    );
+    Box::leak(Box::new(app))
+}
+
 /// Ad-hoc conference gather, optionally title-filtered, run as `viewer`.
 async fn gather_conferences(
     app: &common::TestApp,
@@ -212,7 +230,7 @@ fn gather_shows_all_and_keeps_fields_for_admin() {
 #[test]
 fn gather_backfills_past_invisible_for_authenticated_viewer() {
     run_test(async {
-        let app = shared_app().await;
+        let app = scanning_app().await;
         app.ensure_conference_type().await;
         let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
 
@@ -258,7 +276,7 @@ fn gather_backfills_past_invisible_for_authenticated_viewer() {
 #[test]
 fn gather_access_capped_signal_when_starved() {
     run_test(async {
-        let app = shared_app().await;
+        let app = scanning_app().await;
         app.ensure_conference_type().await;
 
         // Bulk-insert 1010 unpublished conferences under a unique title

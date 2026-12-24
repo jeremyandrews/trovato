@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{defer_cleanup, run_test, shared_app};
+use common::{TestApp, defer_cleanup, run_test};
 use std::collections::{HashMap, HashSet};
 use trovato_kernel::gather::{
     DisplayFormat, FilterOperator, FilterValue, PagerConfig, PagerStyle, QueryContext,
@@ -44,6 +44,24 @@ fn display(per_page: u32) -> QueryDisplay {
         feed: None,
         layout: Default::default(),
     }
+}
+
+/// An app where a plugin votes on item access, so a gather's page is read by
+/// the access scan: with none it is one count and one page query (B507). The
+/// fixture votes on types of its own only.
+async fn scanning_app() -> &'static TestApp {
+    let app = Box::pin(common::boot_with_plugins_enabled(
+        &["test_item_grant"],
+        |config| {
+            config.plugins_dirs = vec![common::project_root().join("plugins")];
+        },
+    ))
+    .await;
+    assert!(
+        app.state.tap_registry().has_tap("tap_item_access"),
+        "build the plugins first: ./scripts/ci-build-plugins.sh"
+    );
+    Box::leak(Box::new(app))
 }
 
 /// This test's conferences, every one in the same city, sorted by city.
@@ -121,7 +139,7 @@ async fn walk(
 #[test]
 fn tied_rows_appear_on_exactly_one_page() {
     run_test(async {
-        let app = shared_app().await;
+        let app = scanning_app().await;
         app.ensure_conference_type().await;
 
         let marker = format!("PAGETIE-{}", Uuid::now_v7().simple());
@@ -200,7 +218,7 @@ fn tied_rows_appear_on_exactly_one_page() {
 #[test]
 fn a_page_read_while_rows_commit_keeps_its_rows() {
     run_test(async {
-        let app = shared_app().await;
+        let app = scanning_app().await;
         app.ensure_conference_type().await;
 
         let marker = format!("PAGESNAP-{}", Uuid::now_v7().simple());

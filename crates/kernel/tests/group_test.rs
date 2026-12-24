@@ -17,7 +17,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{defer_cleanup, run_test, shared_app};
+use common::{TestApp, defer_cleanup, run_test, shared_app};
 use std::collections::{BTreeSet, HashMap};
 use trovato_kernel::gather::{
     DisplayFormat, FilterOperator, FilterValue, GatherQueryBuilder, PagerConfig, PagerStyle,
@@ -44,6 +44,24 @@ fn role(name: &str, scope: RoleScope, site_roles: &[&str], perms: &[&str]) -> Gr
         admin: false,
         permissions: perms.iter().map(|s| s.to_string()).collect(),
     }
+}
+
+/// An app where a plugin votes on item access, so a gather's page is read by
+/// the access scan: with none it is one count and one page query (B507). The
+/// fixture votes on types of its own only.
+async fn scanning_app() -> &'static TestApp {
+    let app = Box::pin(common::boot_with_plugins_enabled(
+        &["test_item_grant"],
+        |config| {
+            config.plugins_dirs = vec![common::project_root().join("plugins")];
+        },
+    ))
+    .await;
+    assert!(
+        app.state.tap_registry().has_tap("tap_item_access"),
+        "build the plugins first: ./scripts/ci-build-plugins.sh"
+    );
+    Box::leak(Box::new(app))
 }
 
 /// A unique suffix, a title marker, a content type and a group type name.
@@ -717,7 +735,7 @@ fn gather_never_fetches_a_grouped_row_the_viewer_may_not_see() {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::layer::SubscriberExt;
 
-        let app = shared_app().await;
+        let app = scanning_app().await;
         let n = names("scan");
         let _users = setup(app, &n).await;
         let groups = app.state.groups();
