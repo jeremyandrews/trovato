@@ -48,6 +48,8 @@ run --name "$ID-minio" --network-alias minio -p 127.0.0.1::9000 --tmpfs /data:mo
 port() { docker port "$ID-$1" "$2/tcp" | head -n 1 | sed 's/.*://'; }
 export S3_ENDPOINT_URL
 S3_ENDPOINT_URL="http://127.0.0.1:$(port minio 9000)"
+# Every aws call of this run goes to that MinIO, whoever makes it.
+export AWS_ENDPOINT_URL="$S3_ENDPOINT_URL"
 SITE_DB="postgres://trovato:trovato@127.0.0.1:$(port pg 5432)/site"
 wait_for() { # wait_for <what> <command...>
     local what="$1"; shift
@@ -64,7 +66,7 @@ put 2026/01/public.txt "public as it was"
 put 2026/01/private.txt "private as it was"
 
 site_env=(-e DATABASE_URL="postgres://trovato:trovato@pg:5432/site" -e REDIS_URL=redis://redis:6379 -e JWT_SECRET="$(openssl rand -hex 32)"
-    -e FILE_STORAGE=s3 -e S3_BUCKET=site-files -e S3_REGION=us-east-1 -e S3_PREFIX=files -e S3_ENDPOINT=http://minio:9000
+    -e FILE_STORAGE=s3 -e S3_BUCKET=site-files -e S3_REGION=us-east-1 -e S3_PREFIX=files -e S3_ENDPOINT=http://minio:9000 -e S3_ALLOW_HTTP=true
     -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e RUST_LOG=warn)
 trovato() { docker run --rm -i --network "$ID" --label "trovato.drilltest=$ID" "${site_env[@]}" -v "$WORK:/work:ro" "$IMAGE" ./trovato "$@"; }
 trovato migrate >"$WORK/log" 2>&1 || { cat "$WORK/log" >&2; exit 1; }
@@ -131,6 +133,20 @@ gone() {
     [[ -z "$(docker ps -aq --filter "label=trovato.restore-drill")" ]] && [[ "$(s3 list-buckets --query 'length(Buckets)' --output text)" == 1 ]]
 }
 gone && ok "the drill deleted everything it made" || bad "the drill left something behind"
+
+# ── the site's own bucket, in place (the runbook's way) ─────────────────────
+restore() { DATABASE_URL="$SITE_DB" "$HERE/restore-files.sh" --from site-files --at "$AT" --in-place "$@" >"$WORK/out" 2>&1; }
+versions >"$WORK/before"
+restore --dry-run && ok "restore-files.sh says what it would do in place" || bad "the in place dry run failed"
+says "with the file that changed" "^would copy back: files/2026/01/public.txt$"
+says "and the one uploaded since" "^would delete: files/2026/02/later.txt$"
+versions >"$WORK/after"
+cmp -s "$WORK/before" "$WORK/after" && ok "and changes nothing" || bad "the dry run changed the bucket"
+restore && ok "in place, the files come back" || { bad "the in place restore failed"; cat "$WORK/out"; }
+holds() { s3 get-object --bucket site-files --key "files/$1" "$WORK/body" >/dev/null 2>&1 && cat "$WORK/body"; }
+[[ "$(holds 2026/01/public.txt)" == "public as it was" && "$(holds 2026/01/private.txt)" == "private as it was" ]] && ok "as they were" || bad "a file is not as it was"
+holds 2026/02/later.txt >/dev/null && bad "a file uploaded since is still served" || ok "and the file uploaded since is gone"
+[[ "$(s3 list-object-versions --bucket site-files --prefix files/2026/02/later.txt --query 'length(Versions)')" == 1 ]] && ok "but its version is kept" || bad "a version was destroyed"
 
 # ── restores that must fail ─────────────────────────────────────────────────
 # A file whose every version is gone: the row names what no longer exists.
