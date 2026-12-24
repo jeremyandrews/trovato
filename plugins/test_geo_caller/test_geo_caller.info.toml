@@ -1,7 +1,7 @@
 name = "test_geo_caller"
 description = "Fixture for the geo host interface: an address field kind that fills a point on save"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 

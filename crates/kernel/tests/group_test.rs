@@ -17,7 +17,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{defer_cleanup, run_test, shared_app};
+use common::{defer_cleanup, run_test, scanning_app, shared_app};
 use std::collections::{BTreeSet, HashMap};
 use trovato_kernel::gather::{
     DisplayFormat, FilterOperator, FilterValue, GatherQueryBuilder, PagerConfig, PagerStyle,
@@ -717,7 +717,7 @@ fn gather_never_fetches_a_grouped_row_the_viewer_may_not_see() {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::layer::SubscriberExt;
 
-        let app = shared_app().await;
+        let app = scanning_app().await;
         let n = names("scan");
         let _users = setup(app, &n).await;
         let groups = app.state.groups();

@@ -4163,7 +4163,7 @@ impl ItemService {
 
         // Step 5 reads the plugins' `tap_item_access` answers. With no
         // plugin answering the tap there is nothing to ask.
-        if !self.inner.dispatcher.registry().has_tap("tap_item_access") {
+        if !self.plugins_vote_on_access() {
             return Ok(facts);
         }
         facts.plugins = self
@@ -4179,6 +4179,12 @@ impl ItemService {
             )
             .await?;
         Ok(facts)
+    }
+
+    /// Whether a plugin active in the current scope implements
+    /// `tap_item_access`, read from the tap registry in memory.
+    pub(crate) fn plugins_vote_on_access(&self) -> bool {
+        self.inner.dispatcher.registry().has_tap("tap_item_access")
     }
 
     /// The item fields the `tap_item_access` plugins declared in their

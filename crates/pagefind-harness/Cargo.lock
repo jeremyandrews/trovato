@@ -7358,7 +7358,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-doc-convert"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "flate2",
  "html5ever",
@@ -7371,7 +7371,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-image-pipeline"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "anyhow",
  "image",
@@ -7379,7 +7379,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-kernel"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "aes-gcm",
  "ammonia",
@@ -7471,7 +7471,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-money"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
 ]
@@ -7495,7 +7495,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-sdk"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7506,7 +7506,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-sdk-macros"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7515,7 +7515,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-search-index"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "anyhow",
  "convert_case 0.6.0",

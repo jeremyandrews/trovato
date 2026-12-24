@@ -26,6 +26,7 @@ use crate::content::{
 use crate::file::FileService;
 use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
+use crate::models::stage::{LIVE_STAGE_ID, Stage};
 use crate::services::ai_provider::AiProviderService;
 use crate::services::user::UserService;
 use crate::tap::UserContext;
@@ -1990,6 +1991,11 @@ impl GatherService {
             None
         };
 
+        let access_checked = if record_ctx.is_none() && !plain_rows {
+            self.item_access.get()
+        } else {
+            None
+        };
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
         //
@@ -1997,9 +2003,8 @@ impl GatherService {
         // windows over the same candidate positions (B399), so both read one
         // snapshot: under READ COMMITTED a row committed between them shifts
         // every later position, and a window would miss the page's last rows.
-        let access_checked =
-            record_ctx.is_none() && self.item_access.get().is_some() && !plain_rows;
-        let mut tx = if access_checked {
+        // A counted page and its total read one snapshot for the same reason.
+        let mut tx = if access_checked.is_some() {
             self.pool
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
                 .await
@@ -2018,12 +2023,27 @@ impl GatherService {
         .await
         .context("failed to set statement timeout")?;
 
-        // An Item gather counts what this viewer can see (`fetch_access_filtered`
-        // returns the count with the page). A record gather's published filter is
-        // an exact SQL predicate, so its SQL count is already that; so is an
-        // unwired harness's, which enforces nothing, and so is a plugin's own
-        // table's, which has no viewer semantics.
-        let sql_total = if !access_checked && tag_page.is_none() {
+        let page_path = match access_checked {
+            Some(items) if tag_page.is_none() && builder.rows_name_their_item() => {
+                let stage_aware = builder.definition().stage_aware;
+                Self::page_path(&mut tx, items, &viewer, stage_aware, stage_ids).await?
+            }
+            _ => access::PagePath::Scan,
+        };
+        let (builder, by_sql) = match page_path {
+            access::PagePath::Sql(rule) => (builder.with_site_rule(rule), true),
+            access::PagePath::Scan => (builder, false),
+        };
+        // A gather set to no rows a page shows one, as the scan pages it.
+        let per_page = if by_sql { per_page.max(1) } else { per_page };
+
+        // The access scan counts what this viewer can see (`fetch_access_filtered`
+        // returns the count with the page). Everywhere else the SQL count is
+        // that already: an item gather whose predicate is the whole access rule
+        // (B507), a record gather's published filter, an unwired harness, which
+        // enforces nothing, and a plugin's own table, which has no viewer
+        // semantics.
+        let sql_total = if by_sql || (access_checked.is_none() && tag_page.is_none()) {
             let count_sql = builder.build_count();
             let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
                 .fetch_one(&mut *tx)
@@ -2072,6 +2092,36 @@ impl GatherService {
             .await?;
             cursor_links = Some(links);
             (rows, capped, None, None)
+        } else if let Some(items) = access_checked.filter(|_| by_sql) {
+            // Past the end there is nothing to read, and finding that out by
+            // offset would read the whole listing.
+            let start = u64::from(page.saturating_sub(1)) * u64::from(per_page);
+            let mut rows = if start < sql_total.unwrap_or(0) {
+                Self::fetch_window(&builder, page, per_page, &mut tx).await?
+            } else {
+                Vec::new()
+            };
+            // The field decisions need each row's item; a row without a
+            // readable id is dropped, as the scan drops it.
+            let mut ids = Vec::with_capacity(rows.len());
+            rows.retain(|row| {
+                let id = row_uuid(row);
+                ids.extend(id);
+                id.is_some()
+            });
+            Box::pin(self.apply_field_filtering(
+                &mut tx,
+                items,
+                &viewer,
+                &mut rows,
+                &ids,
+                is_star,
+                &field_map,
+                &whole_fields_keys,
+                &output_keys,
+            ))
+            .await;
+            (rows, false, None, None)
         } else {
             // Boxed: the access pass holds the planner, its windows and the
             // checks' futures, and inline it pushes a debug build's test
@@ -2448,8 +2498,39 @@ impl GatherService {
         }
     }
 
-    /// One page of rows with no access pass: an unwired test harness, and a
-    /// plugin's own table.
+    /// How this read of an item gather is paged ([`access::PagePath`]). Only
+    /// a read of a stage other than Live asks the database, for the stages,
+    /// and in the page's own snapshot: a stage made Internal in between would
+    /// otherwise show the items saved to it since.
+    async fn page_path(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        items: &ItemService,
+        viewer: &UserContext,
+        stage_aware: bool,
+        stage_ids: &[Uuid],
+    ) -> Result<access::PagePath> {
+        let plugins_vote = items.plugins_vote_on_access();
+        let needs_stages = !plugins_vote
+            && stage_aware
+            && !viewer.is_admin()
+            && stage_ids.iter().any(|id| *id != LIVE_STAGE_ID);
+        let known = if needs_stages {
+            Stage::list_all(&mut **tx).await?
+        } else {
+            Vec::new()
+        };
+        Ok(access::PagePath::choose(
+            plugins_vote,
+            stage_aware,
+            viewer,
+            stage_ids,
+            &known,
+        ))
+    }
+
+    /// One page of rows with no access pass: an item gather whose predicate
+    /// is the whole access rule, an unwired test harness, and a plugin's own
+    /// table.
     async fn fetch_window(
         builder: &GatherQueryBuilder,
         page: u32,
@@ -5556,6 +5637,11 @@ fn row_id(row: &serde_json::Value) -> Option<String> {
         serde_json::Value::Null => None,
         other => Some(other.to_string()),
     }
+}
+
+/// The `id` of a gather row as the `Uuid` it is, when it carries one.
+fn row_uuid(row: &serde_json::Value) -> Option<Uuid> {
+    row.get("id")?.as_str()?.parse().ok()
 }
 
 /// The `author_id` of a gather row, when it carries one and it parses as a
