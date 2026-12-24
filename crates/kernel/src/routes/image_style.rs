@@ -116,8 +116,14 @@ async fn serve_derivative(
 
     let original_uri = format!("local://{file_path}");
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
+    let mut theme_image = false;
     let managed = match state.items().file_access(&original_uri, &viewer).await {
-        Ok(crate::content::FileAccess::Allowed { .. }) => true,
+        Ok(crate::content::FileAccess::Allowed {
+            theme_image: is, ..
+        }) => {
+            theme_image = is;
+            true
+        }
         Ok(crate::content::FileAccess::Unmanaged) => {
             // BG16 follow-up: a ported or hosted site with
             // `SERVE_UNMANAGED_FILES=false` never serves a derivative of an
@@ -162,7 +168,7 @@ async fn serve_derivative(
         if asked_version.is_some()
             && let Some(url) = crate::services::image_set::nearest_url(style_name, &file_path)
         {
-            return redirect(&state, &original_uri, &viewer, &url).await;
+            return redirect(&state, &original_uri, &viewer, theme_image, &url).await;
         }
         return crate::error::AppError::with_status(StatusCode::NOT_FOUND, "Image style not found")
             .into_response();
@@ -175,6 +181,7 @@ async fn serve_derivative(
             &state,
             &original_uri,
             &viewer,
+            theme_image,
             &format!(
                 "/files/styles/{current}/{}",
                 crate::services::image_style::encode_path(&file_path)
@@ -194,7 +201,7 @@ async fn serve_derivative(
         LEGACY_MAX_AGE
     };
     let mut cache_control =
-        served_file_cache_control(&state, &original_uri, &viewer, max_age).await;
+        served_file_cache_control(&state, &original_uri, &viewer, theme_image, max_age).await;
     if asked_version.is_some() && cache_control.starts_with("public") {
         cache_control.push_str(", immutable");
     }
@@ -337,10 +344,11 @@ async fn redirect(
     state: &AppState,
     original_uri: &str,
     viewer: &crate::tap::UserContext,
+    theme_image: bool,
     url: &str,
 ) -> Response {
     let cache_control =
-        served_file_cache_control(state, original_uri, viewer, REDIRECT_MAX_AGE).await;
+        served_file_cache_control(state, original_uri, viewer, theme_image, REDIRECT_MAX_AGE).await;
     (
         StatusCode::FOUND,
         [

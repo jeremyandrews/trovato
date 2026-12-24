@@ -276,6 +276,8 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/cancel` | `admin_user::cancel_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/delete` | `admin_user::delete_user` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/edit` | `admin_user::edit_user_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/password-reset` | `admin_user::send_password_reset` | `user_password_reset_send` |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/unlock` | `admin_user::unlock_user` | `user_unlock` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/users/{user_id}/sessions/{device_id}/revoke` | `sessions::admin_revoke_session` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/connected-apps` | `oauth_pages::disconnect` | `oauth_consent_revoke` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/data-export` | `user_data_export::request` | pending |
@@ -316,6 +318,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/save` | `gather_admin::save_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance` | `admin_appearance::appearance_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/customise` | `admin_customise::customise_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/appearance/images` | `admin_theme_images::submit` | `theme_images_set` |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/preview` | `admin_customise::preview` | allowlisted: theme preview: keeps unsaved settings in the session alone, changes no site data |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/use` | `admin_customise::use_theme` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/image-styles/add` | `admin_image_style::add_style_submit` | `image_style_create` |

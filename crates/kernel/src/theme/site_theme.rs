@@ -217,6 +217,20 @@ async fn live_looks(pool: &sqlx::PgPool) -> anyhow::Result<HashMap<Uuid, Option<
         .collect())
 }
 
+/// Take the lock every write of `tenant`'s look holds until its transaction
+/// ends.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(super) async fn lock(conn: &mut sqlx::PgConnection, tenant: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('site_theme:' || $1::text, 0))")
+        .bind(tenant)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Record `tenant`'s look as its rows in `site_config` now hold it (`conn`'s
 /// view, so a save's own uncommitted rows count) as a new live revision.
 /// `note` is a save's; `None` imports rows written without a revision, and
@@ -228,10 +242,7 @@ pub(crate) async fn record(
     note: Option<&str>,
 ) -> anyhow::Result<()> {
     // One writer per site at a time, so revision numbers never collide.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('site_theme:' || $1::text, 0))")
-        .bind(tenant)
-        .execute(&mut *conn)
-        .await?;
+    lock(conn, tenant).await?;
     let rows: Vec<ThemeRow> = sqlx::query_as(
         "SELECT tenant_id, key, value FROM site_config \
          WHERE tenant_id = $1 AND (key = $2 OR starts_with(key, $3))",

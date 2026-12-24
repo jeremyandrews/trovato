@@ -51,6 +51,16 @@
     </ul>
 </section>
 
+<section class="admin-card" aria-labelledby="site-images-heading" id="images">
+    <h2 id="site-images-heading">{{ t(s="Logo and images") }}</h2>
+    {% if images_form %}
+    <p>{{ t(s="The images your site's theme shows. Each theme keeps its own.") }}</p>
+    {{ images_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {% else %}
+    <p>{{ t(s="Uploading a logo, a header image or a favicon needs the Media plugin, which is off.") }}</p>
+    {% endif %}
+</section>
+
 {% if form %}
 <section class="admin-card" aria-labelledby="choose-themes-heading">
     <h2 id="choose-themes-heading">{{ t(s="Default and administration themes") }}</h2>

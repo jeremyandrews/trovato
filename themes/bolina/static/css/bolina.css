@@ -66,7 +66,8 @@ a {
 }
 
 /* The header: the site's name and its navigation on the page colour, a
-   rule under them. `photo` draws the same until a header image exists. */
+   rule under them. `photo` adds the header image across the page, under
+   both. */
 .site-header {
     border-block-end: var(--bolina-rule);
     background: var(--page);

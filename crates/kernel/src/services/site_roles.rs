@@ -24,7 +24,7 @@
 //! and dropped again when read.
 //!
 //! These functions take a pool, not the server's state, so `trovato site`
-//! calls the same ones the admin screens will. Each bumps the generations it
+//! calls the same ones the admin screens do. Each bumps the generations it
 //! affects; a caller holding a [`crate::permissions::PermissionService`]
 //! clears its own copy at once with `invalidate_all`.
 
@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::middleware::SiteRateLimits;
+use crate::models::Role;
 use crate::models::role::is_network_only;
 use crate::models::role::well_known::{
     ANONYMOUS_MACHINE_NAME, ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_LABEL, AUTHENTICATED_MACHINE_NAME,
@@ -658,6 +659,266 @@ pub async fn list_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<String>> {
     .fetch_all(pool)
     .await
     .context("failed to list the site's roles")
+}
+
+/// The site's roles that may be given to an account of the site: every role
+/// of the site but [`ANONYMOUS`] and [`AUTHENTICATED`], which are held by
+/// everyone they name, and [`SYSTEM`], which is the background work's. Each
+/// by its label ([`Role::name`]), as the People screens offer them.
+///
+/// # Errors
+///
+/// When the roles cannot be read.
+pub async fn assignable_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<Role>> {
+    sqlx::query_as::<_, Role>(
+        "SELECT id, machine_name, COALESCE(local_name, machine_name) AS name, created, \
+                is_admin, tenant_id \
+         FROM roles WHERE tenant_id = $1 AND machine_name <> ALL($2) \
+         ORDER BY COALESCE(local_name, machine_name)",
+    )
+    .bind(tenant)
+    .bind([ANONYMOUS, AUTHENTICATED, SYSTEM].as_slice())
+    .fetch_all(pool)
+    .await
+    .context("failed to list the roles the site may give")
+}
+
+/// The site's own roles each of `users` holds there, as `(account, role)`,
+/// in one query: what an active membership assigns, as the permissions are
+/// read ([`Role::site_assignments`]).
+///
+/// # Errors
+///
+/// When the assignments cannot be read.
+pub async fn held_roles(pool: &PgPool, tenant: Uuid, users: &[Uuid]) -> Result<Vec<(Uuid, Uuid)>> {
+    sqlx::query_as(
+        "SELECT utr.user_id, utr.role_id FROM user_tenant_role utr \
+         JOIN user_tenant ut \
+           ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id AND ut.is_active \
+         JOIN roles r ON r.id = utr.role_id AND r.tenant_id = utr.tenant_id \
+         WHERE utr.tenant_id = $1 AND utr.user_id = ANY($2)",
+    )
+    .bind(tenant)
+    .bind(users)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the roles held on the site")
+}
+
+/// Give the site's own role `role` to `user`, an account of the site, on
+/// `conn`, making them an active member if they are not one. Returns whether
+/// this gave it (`false` when they already held it, or when the account or
+/// the role is not the site's).
+///
+/// # Errors
+///
+/// When a statement fails; the caller's transaction must then roll back.
+pub async fn give_role_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    user: Uuid,
+    role: Uuid,
+) -> Result<bool> {
+    // An inactive membership grants nothing, so what it still lists is not
+    // held, and must not come back with the one role given now.
+    sqlx::query(
+        "DELETE FROM user_tenant_role utr USING user_tenant ut \
+         WHERE utr.user_id = $1 AND utr.tenant_id = $2 AND ut.user_id = utr.user_id \
+           AND ut.tenant_id = utr.tenant_id AND ut.is_active IS NOT TRUE",
+    )
+    .bind(user)
+    .bind(tenant)
+    .execute(&mut *conn)
+    .await
+    .context("failed to clear an inactive member's roles")?;
+    sqlx::query(
+        "INSERT INTO user_tenant (user_id, tenant_id, is_active, created) \
+         SELECT id, tenant_id, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT FROM users \
+         WHERE id = $1 AND tenant_id = $2 AND service_kind IS NULL \
+         ON CONFLICT (user_id, tenant_id) DO UPDATE SET is_active = TRUE",
+    )
+    .bind(user)
+    .bind(tenant)
+    .execute(&mut *conn)
+    .await
+    .context("failed to make the account a member")?;
+    let given = sqlx::query(
+        "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) \
+         SELECT ut.user_id, ut.tenant_id, r.id FROM user_tenant ut \
+         JOIN roles r ON r.id = $3 AND r.tenant_id = ut.tenant_id \
+           AND r.machine_name <> ALL($4) \
+         WHERE ut.user_id = $1 AND ut.tenant_id = $2 \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(user)
+    .bind(tenant)
+    .bind(role)
+    .bind([ANONYMOUS, AUTHENTICATED, SYSTEM].as_slice())
+    .execute(&mut *conn)
+    .await
+    .context("failed to give the role")?;
+    Ok(given.rows_affected() > 0)
+}
+
+/// Take the site's own role `role` from `user` on `conn`. Returns whether
+/// this took it. Refused with [`LastOwner`] when it would leave the site,
+/// on its own host, without an active owner.
+///
+/// # Errors
+///
+/// When a statement fails, or [`LastOwner`]; the caller's transaction must
+/// then roll back.
+pub async fn take_role_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    user: Uuid,
+    role: Uuid,
+) -> Result<bool> {
+    let guard = OwnerGuard::begin(&mut *conn).await?;
+    let taken = sqlx::query(
+        "DELETE FROM user_tenant_role WHERE user_id = $1 AND tenant_id = $2 AND role_id = $3",
+    )
+    .bind(user)
+    .bind(tenant)
+    .bind(role)
+    .execute(&mut *conn)
+    .await
+    .context("failed to take the role")?
+    .rows_affected()
+        > 0;
+    guard
+        .finish(conn, "taking the owner role from this account")
+        .await?;
+    Ok(taken)
+}
+
+/// Refused by [`OwnerGuard`]: the change would have left the site with no
+/// active account holding [`OWNER`]. An administrator's page shows the
+/// reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastOwner {
+    /// What was being done, for the message: "blocking this account".
+    pub action: &'static str,
+}
+
+impl std::fmt::Display for LastOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Refused: {} would leave this site with no active owner. Give the owner \
+             role to another active account first.",
+            self.action
+        )
+    }
+}
+
+impl std::error::Error for LastOwner {}
+
+/// How many active accounts hold the site's [`OWNER`] role.
+const ACTIVE_OWNER_COUNT: &str = "SELECT COUNT(DISTINCT u.id) FROM users u \
+     JOIN user_tenant ut ON ut.user_id = u.id AND ut.tenant_id = u.tenant_id AND ut.is_active \
+     JOIN user_tenant_role utr ON utr.user_id = u.id AND utr.tenant_id = u.tenant_id \
+     JOIN roles r ON r.id = utr.role_id AND r.tenant_id = u.tenant_id \
+     WHERE u.tenant_id = $1 AND r.machine_name = 'owner' AND u.status = 1 \
+       AND u.service_kind IS NULL";
+
+/// The last owner guard, held across one change in its transaction, as
+/// [`crate::models::role::AdminGuard`] is for the network's administrators.
+///
+/// It guards what is done on a site's own host, where nobody present could
+/// undo it. On the network host and from the command line, which can give a
+/// site an owner again, it does nothing and costs no statement.
+///
+/// Taken before the account's row is locked and before `AdminGuard`, by
+/// everyone, so two changes on one site wait for each other in one order.
+#[derive(Debug)]
+pub struct OwnerGuard {
+    /// The site and how many active owners it had.
+    before: Option<(Uuid, i64)>,
+}
+
+impl OwnerGuard {
+    /// Lock and count, on the transaction that will make the change.
+    ///
+    /// # Errors
+    ///
+    /// When a statement fails.
+    pub async fn begin(conn: &mut sqlx::PgConnection) -> Result<Self> {
+        let Some(tenant) = crate::services::people::site() else {
+            return Ok(Self { before: None });
+        };
+        sqlx::query("SELECT pg_advisory_xact_lock(9402, hashtext($1::text))")
+            .bind(tenant)
+            .execute(&mut *conn)
+            .await
+            .context("failed to lock the owner guard")?;
+        let owners = Self::count(conn, tenant).await?;
+        Ok(Self {
+            before: Some((tenant, owners)),
+        })
+    }
+
+    async fn count(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<i64> {
+        sqlx::query_scalar(ACTIVE_OWNER_COUNT)
+            .bind(tenant)
+            .fetch_one(&mut *conn)
+            .await
+            .context("failed to count the site's owners")
+    }
+
+    /// Refuse now, before anything is done, when removing `user` would take
+    /// the last active owner away. For a deletion, which ends sessions and
+    /// runs plugins before its row goes.
+    ///
+    /// # Errors
+    ///
+    /// [`LastOwner`], or a statement's failure.
+    pub async fn refuse_losing(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        user: Uuid,
+        action: &'static str,
+    ) -> Result<()> {
+        let Some((tenant, 1)) = self.before else {
+            return Ok(());
+        };
+        let is_the_owner: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users u \
+             JOIN user_tenant_role utr ON utr.user_id = u.id AND utr.tenant_id = u.tenant_id \
+             JOIN user_tenant ut ON ut.user_id = u.id AND ut.tenant_id = u.tenant_id \
+               AND ut.is_active \
+             JOIN roles r ON r.id = utr.role_id AND r.tenant_id = u.tenant_id \
+             WHERE u.id = $1 AND u.tenant_id = $2 AND u.status = 1 \
+               AND r.machine_name = 'owner')",
+        )
+        .bind(user)
+        .bind(tenant)
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to read whether the account is the site's owner")?;
+        if is_the_owner {
+            return Err(LastOwner { action }.into());
+        }
+        Ok(())
+    }
+
+    /// Count again after the change; refuse with `action` when it took the
+    /// last active owner away. A site that had none is never refused. The
+    /// caller rolls its transaction back on `Err` and may downcast the error
+    /// to [`LastOwner`].
+    ///
+    /// # Errors
+    ///
+    /// [`LastOwner`], or a statement's failure.
+    pub async fn finish(self, conn: &mut sqlx::PgConnection, action: &'static str) -> Result<()> {
+        let Some((tenant, before)) = self.before else {
+            return Ok(());
+        };
+        if before > 0 && Self::count(conn, tenant).await? == 0 {
+            return Err(LastOwner { action }.into());
+        }
+        Ok(())
+    }
 }
 
 /// Disable (`enabled = false`) or enable the site `machine_name`.

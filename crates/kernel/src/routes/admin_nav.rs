@@ -192,6 +192,10 @@ pub enum Gate {
     /// Whoever may create some content type: `create content`, or one
     /// `create {type} content`, as the "Add content" chooser asks.
     CreatesContent,
+    /// Whoever manages the accounts here: `administer users`, or on a site's
+    /// own host `administer site members`
+    /// ([`crate::services::people::permission_here`]).
+    ManagesPeople,
     /// The site administrator (a holder of a role with `is_admin`), as `require_admin` asks.
     Administrator,
 }
@@ -208,6 +212,7 @@ impl Gate {
                         .iter()
                         .any(|p| p.starts_with("create ") && p.ends_with(" content"))
             }
+            Self::ManagesPeople => viewer.can(crate::services::people::permission_here()),
             Self::Administrator => viewer.is_admin(),
         }
     }
@@ -220,6 +225,7 @@ impl Gate {
             Self::AnyPermission(ps) => ps.to_vec(),
             // And any `create {type} content`, which no static list can name.
             Self::CreatesContent => vec!["create content"],
+            Self::ManagesPeople => vec![crate::services::people::permission_here()],
             Self::Administrator => Vec::new(),
         }
     }
@@ -436,7 +442,7 @@ const fn page(
     }
 }
 
-use Gate::{Administrator, AnyPermission, CreatesContent, Permission};
+use Gate::{Administrator, AnyPermission, CreatesContent, ManagesPeople, Permission};
 use Group::{Appearance, Configuration, Content, Extend, Network, People, Reports, Structure};
 
 /// The comments plugin, by the name `AppState::enabled_plugins` holds it under.
@@ -723,8 +729,8 @@ pub const LINKS: &[Link] = &[
             People,
             "Users",
             "/admin/people",
-            Permission("administer users"),
-            "Every account: find, edit, block, and sign out of devices.",
+            ManagesPeople,
+            "Every account: find, edit, block and unlock.",
         )
     },
     Link {
@@ -735,7 +741,7 @@ pub const LINKS: &[Link] = &[
             People,
             "Add user",
             "/admin/people/add",
-            Permission("administer users"),
+            ManagesPeople,
             "Create an account and choose its roles.",
         )
     },
@@ -3798,10 +3804,7 @@ mod tests {
                 .gate
         };
         assert!(matches!(gate("/admin/content/add"), Gate::CreatesContent));
-        assert!(matches!(
-            gate("/admin/people/add"),
-            Gate::Permission("administer users")
-        ));
+        assert!(matches!(gate("/admin/people/add"), Gate::ManagesPeople));
         assert!(matches!(
             gate("/admin/structure/types/add"),
             Gate::Permission("administer site")
