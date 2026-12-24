@@ -109,8 +109,9 @@ if (structural.sidebar?.length > 1 && structural.sidebar.includes('none')) {
       main.after(...added);
       return [main, ...added].map((el) => el.getBoundingClientRect().toJSON());
     });
-    // Manuale keeps its page contents, in the second, beside the text.
-    if (theme === 'manuale') sidebars.pop();
+    // Manuale, and its child, keep the page contents, in the second, beside
+    // the text.
+    if (['manuale', 'trovato_rs'].includes(theme)) sidebars.pop();
     for (const sidebar of sidebars) {
       expect(sidebar.top).toBeGreaterThanOrEqual(text.bottom);
       expect(sidebar.width).toBe(text.width);
