@@ -1,0 +1,40 @@
+query_id: people_ribbon
+label: The team
+description: The team, each person through the card preset: initials in a badge beside the name and role.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: display_example_person
+  relationships: []
+  sorts:
+  - direction: asc
+    field: title
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 14
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: ribbon
+    settings:
+      separator: dot
+      show_count: false
+      gap: md
+  row:
+    lens: card
+plugin: core
