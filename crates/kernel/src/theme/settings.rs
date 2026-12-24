@@ -1619,6 +1619,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.message.contains("3 web font families"), "{e}");
+        // Unless the write gives up the code face, whose file is then not
+        // counted against the budget either.
+        schema.font_budget_kb = 49 + 77 + 60;
+        let fonts = json!({
+            "font_heading": "atkinson-hyperlegible-next", "font_body": "source-serif-4",
+            "system_code_font": true,
+        });
+        let saved = ThemeSettings::validate(&schema, &fonts).unwrap();
+        assert_eq!(
+            ThemeSettings::read(&schema, &saved.to_stored()),
+            (saved, vec![])
+        );
+        schema.font_budget_kb = MAX_FONT_BUDGET_KB;
         // The same family for both leaves two.
         assert!(
             ThemeSettings::validate(

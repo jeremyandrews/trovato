@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Themes parts (k) and (l), first halves: the gallery at `/admin/appearance`,
-//! the Colours group of `/admin/appearance/customise`, and the private preview
+//! Themes part (k) and part (l), first half: the gallery at
+//! `/admin/appearance`, `/admin/appearance/customise`, and the private preview
 //! (`/admin/appearance/preview`, `/_theme/preview`, `/_theme/preview.css`), for
 //! a site's owner (`docs/design/themes.md`, "Picking and customising (parts
 //! (k) and (l))").
@@ -8,7 +8,8 @@
 //! Fixture themes: `tests/fixtures/themes/lakeside` and
 //! `tests/fixtures/bg27b_themes` (`harbour` has two palettes, `cove` is
 //! `extra_only`), and `tests/fixtures/bg101_themes/promo`, which declares a
-//! `promo` region the others do not.
+//! `promo` region the others do not. The Type, Layout and Header groups are
+//! read on the themes of `themes/`, whose options differ.
 //!
 //! Requires Postgres + Redis. Builds its own app in `host` resolution mode.
 
@@ -60,6 +61,7 @@ fn app() -> &'static TestApp {
                         root.join("crates/kernel/tests/fixtures/themes"),
                         root.join("crates/kernel/tests/fixtures/bg27b_themes"),
                         root.join("crates/kernel/tests/fixtures/bg101_themes"),
+                        root.join("themes"),
                     ];
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
@@ -1193,5 +1195,237 @@ fn the_layout_box_turns_the_sticky_bar_on_and_off() {
         let (_, front) = get(app, &b, "/").await;
         assert!(!front.contains("data-sticky-bar"), "{front}");
         assert!(!front.contains("sticky-bar.js"));
+    });
+}
+
+/// The radio buttons called `name` on `html`: each value, and the one checked.
+fn radios(html: &str, name: &str) -> (Vec<String>, Option<String>) {
+    let marker = format!("type=\"radio\" name=\"{name}\" value=\"");
+    let mut checked = None;
+    let values = html
+        .split(&marker)
+        .skip(1)
+        .map(|rest| {
+            let value = rest[..rest.find('"').unwrap()].to_string();
+            if rest[..rest.find('>').unwrap()].contains(" checked") {
+                checked = Some(value.clone());
+            }
+            value
+        })
+        .collect();
+    (values, checked)
+}
+
+async fn customise_page(app: &TestApp, b: &Blog, theme: &str) -> String {
+    let (status, html) = get(app, b, &format!("{CUSTOMISE}?theme={theme}")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    html
+}
+
+/// Save `fields` for `theme` from its customise screen.
+async fn save(
+    app: &TestApp,
+    b: &Blog,
+    theme: &str,
+    fields: &str,
+) -> (StatusCode, Option<String>, String) {
+    let page = format!("{CUSTOMISE}?theme={theme}");
+    let fields = format!("theme={theme}&op=save&{fields}");
+    press(app, b, &page, CUSTOMISE, &fields).await
+}
+
+#[test]
+fn each_group_shows_only_what_the_theme_offers() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "groups").await;
+        for theme in ["bolina", "cronaca", "foglio", "locanda", "stock"] {
+            let html = customise_page(app, &b, theme).await;
+            let schema = app.state.theme().theme(theme).unwrap().schema;
+            let offered = json!(schema.options);
+            let set = schema.defaults.values();
+            for option in ["post_list", "sidebar", "header_style", "featured_images"] {
+                let mut values: Vec<String> =
+                    serde_json::from_value(offered[option].clone()).unwrap();
+                // One value is no choice.
+                if values.len() < 2 {
+                    values.clear();
+                }
+                let chosen = set.get(option).filter(|_| !values.is_empty());
+                assert_eq!(
+                    radios(&html, option),
+                    (values, chosen.map(|v| v.as_str().unwrap().to_string())),
+                    "{theme}: {option}"
+                );
+            }
+            let fonts: Vec<String> = serde_json::from_value(offered["fonts"].clone()).unwrap();
+            assert_eq!(radios(&html, "font_body").0, fonts, "{theme}: fonts");
+            for option in ["text_size", "line_length", "density"] {
+                assert!(radios(&html, option).1.is_some(), "{theme}: {option}");
+            }
+        }
+    });
+}
+
+#[test]
+fn text_sizes_read_as_words() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "sizes").await;
+        let html = customise_page(app, &b, "bolina").await;
+        assert_eq!(
+            radios(&html, "text_size"),
+            (
+                ["1", "1.05", "1.1", "1.15", "1.2", "1.25"]
+                    .map(String::from)
+                    .to_vec(),
+                Some("1".to_string())
+            )
+        );
+        let mut rest = &html[html.find("name=\"text_size\"").unwrap()..];
+        for words in [
+            "Default",
+            "A little larger",
+            "Larger",
+            "Larger still",
+            "Very large",
+            "Largest",
+        ] {
+            let at = rest
+                .find(&format!(">{words}<"))
+                .unwrap_or_else(|| panic!("{words} is missing or out of order"));
+            rest = &rest[at + 1..];
+        }
+    });
+}
+
+const CODE_SWITCHED: &str =
+    "Code now uses your device's monospace font, so the page still loads only two fonts.";
+
+#[test]
+fn two_web_fonts_in_a_theme_with_a_code_font_move_code_to_the_device() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "code").await;
+        let code_font = || async {
+            let schema = app.state.theme().theme("cronaca").unwrap().schema;
+            let saved = stored(app, b.tenant, "theme_settings.cronaca").await;
+            let settings = ThemeSettings::read(&schema, &saved.unwrap()).0;
+            let css = compile(&settings, None, schema.font_code);
+            css.lines()
+                .find_map(|l| l.trim().strip_prefix("--font-code: "))
+                .unwrap()
+                .to_string()
+        };
+        let pair = "font_heading=public-sans&font_body=atkinson-hyperlegible-next";
+
+        // Before the save, as the controls change.
+        let (_, html) = get(app, &b, &format!("{CUSTOMISE}/accent?theme=cronaca&{pair}")).await;
+        assert!(html.contains(CODE_SWITCHED), "{html}");
+
+        let (status, location, body) = save(app, &b, "cronaca", pair).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert!(code_font().await.starts_with("ui-monospace"));
+        let (_, html) = get(app, &b, &location.unwrap()).await;
+        let said = &html[html.find("id=\"appearance-status\"").unwrap()..];
+        let said = &said[..said.find('>').unwrap()];
+        assert!(said.contains(CODE_SWITCHED), "{said}");
+
+        // One family for both frees the second for code again.
+        let (status, _, body) = save(
+            app,
+            &b,
+            "cronaca",
+            "font_heading=&font_body=atkinson-hyperlegible-next",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert!(code_font().await.contains("JetBrains Mono"));
+        let saved = stored(app, b.tenant, "theme_settings.cronaca").await;
+        assert_eq!(
+            saved.unwrap()["values"]["font_heading"],
+            json!("atkinson-hyperlegible-next"),
+            "the headings follow the text"
+        );
+        let html = customise_page(app, &b, "cronaca").await;
+        assert!(!html.contains(CODE_SWITCHED));
+        assert!(html.contains("Text font"), "one picker for both");
+    });
+}
+
+#[test]
+fn fonts_over_the_themes_budget_are_refused_in_plain_words() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "budget").await;
+        let (status, _, html) = save(
+            app,
+            &b,
+            "bolina",
+            "font_heading=source-serif-4&font_body=literata",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            html.contains("These fonts load 274 KB, over this theme's font budget of 250 KB."),
+            "{html}"
+        );
+        assert_eq!(
+            radios(&html, "font_heading").1.as_deref(),
+            Some("source-serif-4"),
+            "the controls as posted"
+        );
+        assert_eq!(stored(app, b.tenant, "theme_settings.bolina").await, None);
+    });
+}
+
+#[test]
+fn a_save_stores_every_option_of_the_screen() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "look").await;
+        let (status, _, body) = save(
+            app,
+            &b,
+            "bolina",
+            "font_heading=system-serif&font_body=system-sans&text_size=1.1&line_length=wide\
+             &density=airy&sidebar=right&header_style=photo&post_list=cards&featured_images=off",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let saved = stored(app, b.tenant, "theme_settings.bolina")
+            .await
+            .unwrap();
+        for (option, value) in [
+            ("font_heading", json!("system-serif")),
+            ("font_body", json!("system-sans")),
+            ("text_size", json!(1.1)),
+            ("line_length", json!("wide")),
+            ("density", json!("airy")),
+            ("sidebar", json!("right")),
+            ("header_style", json!("photo")),
+            ("post_list", json!("cards")),
+            ("featured_images", json!("off")),
+        ] {
+            assert_eq!(saved["values"][option], value, "{option}");
+        }
+
+        let (status, _, _) = save(app, &b, "bolina", "text_size=1.5").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _, _) = save(app, &b, "bolina", "sidebar=left").await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "bolina offers no left"
+        );
+        assert_eq!(
+            stored(app, b.tenant, "theme_settings.bolina").await,
+            Some(saved)
+        );
     });
 }
