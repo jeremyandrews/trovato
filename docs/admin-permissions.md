@@ -217,7 +217,8 @@ another site answers there exactly as one that does not exist.
   Blocking or deleting the last one, or taking the role from it, is refused
   with the reason.
 - The edit page has **Send password reset**, which mails the account the link
-  the "Forgot your password?" page sends, at most three an hour.
+  the "Forgot your password?" page sends; the two share its limit of three an
+  hour for one address.
 - Roles, the permission grid and access rules stay the network's.
 
 ### Unlocking a sign in

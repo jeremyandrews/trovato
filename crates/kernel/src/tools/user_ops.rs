@@ -165,17 +165,19 @@ fn password_reset_send() -> Tool {
         "Send an account a password reset",
         "Mail an account of this site the link that lets its holder choose a new password, as \
          the \"Forgot your password?\" page does. On a site's own host only. At most three an \
-         hour for one account.",
+         hour for one address, counted with that page's.",
         Effect::Write,
         ADMINISTER_SITE_MEMBERS,
         |ctx: ToolContext, input: AccountInput| async move {
             let target = mailable(&ctx, input.id).await?;
-            // Counted for the account, not for its address: the address may
-            // have an account on another site, whose requests must not show.
+            // The count the "Forgot your password?" page keeps: this site's,
+            // for this address.
+            let key =
+                crate::routes::password_reset::reset_mail_key(target.tenant_id, &target.mail);
             if let Err(retry_after_secs) = ctx
                 .state
                 .rate_limiter()
-                .check("reset_mail", &format!("account:{}", target.id))
+                .check("reset_mail", &key)
                 .await
             {
                 return Err(ToolError::RateLimited { retry_after_secs });
