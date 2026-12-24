@@ -205,7 +205,7 @@ fn media_sql(seed: u64, users: u64, words: &str) -> String {
            SELECT src.*, CASE WHEN type = 'remote_video' THEN jsonb_build_object( \
                'url', jsonb_build_object('uri', 'https://video.example.invalid/watch/' || n, \
                                          'title', ''), \
-               'provider', 'example') \
+               'provider', 'video.example.invalid') \
              ELSE jsonb_strip_nulls(jsonb_build_object( \
                'file', file::text, 'mime', mime, 'filesize', filesize, \
                'width', CASE WHEN type = 'image' THEN width END, \

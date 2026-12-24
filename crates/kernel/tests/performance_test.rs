@@ -2300,6 +2300,17 @@ fn generate_seeds_media_items_that_own_their_files() {
             .await,
             0
         );
+        // A remote video's provider is its address's host, as a save derives
+        // it.
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM item WHERE type = 'remote_video' \
+                 AND fields ->> 'provider' = \
+                     substring(fields -> 'url' ->> 'uri' FROM '^https?://([^/]+)')"
+            )
+            .await,
+            5
+        );
         // Every item has its one revision.
         assert_eq!(
             count(
