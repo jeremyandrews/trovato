@@ -265,10 +265,10 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | comments | POST | `/comment/{id}/edit` | `comment::edit_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/config/people/security` | `admin_security::security_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/add` | `admin_user::add_user_submit` | pending |
-| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/permissions` | `admin_user::save_permissions` | pending |
-| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/add` | `admin_user::add_role_submit` | pending |
-| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/{id}/delete` | `admin_user::delete_role` | pending |
-| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/{id}/edit` | `admin_user::edit_role_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/permissions` | `admin_user::save_permissions` | `role_permissions_set` |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/add` | `admin_user::add_role_submit` | `role_create` |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/{id}/delete` | `admin_user::delete_role` | `role_delete` |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/{id}/edit` | `admin_user::edit_role_submit` | `role_update` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/rules/add` | `admin_access_rules::add_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/rules/check` | `admin_access_rules::check_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/rules/{id}/delete` | `admin_access_rules::delete_submit` | pending |

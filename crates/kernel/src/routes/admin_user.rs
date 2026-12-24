@@ -1,6 +1,6 @@
 //! Admin routes for user, role, and permission management.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
@@ -8,11 +8,13 @@ use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
-use crate::models::role::KERNEL_PERMISSIONS;
 use crate::models::role::well_known::{ANONYMOUS_ROLE_ID, AUTHENTICATED_ROLE_ID};
 use crate::models::{CreateUser, UpdateUser, User};
 use crate::services::people::{self, Authority, may_act_on};
+use crate::services::permission_grid::{GridPermission, grid_permissions};
+use crate::services::site_roles;
 use crate::state::AppState;
+use crate::tools::{ToolError, role_ops};
 
 use super::admin_form;
 use super::admin_list::{ListQuery, PER_PAGE};
@@ -110,8 +112,30 @@ struct RoleRow {
     permissions: usize,
     /// Whether the role gives every permission.
     is_admin: bool,
-    /// Whether this is one of the two roles the kernel depends on by id.
+    /// Whether this is one of the two roles the kernel depends on by id, or
+    /// on a site's own host one of the roles every site has.
     built_in: bool,
+    /// Whether the person looking may change its label.
+    can_edit: bool,
+    /// Whether they may delete it.
+    can_delete: bool,
+    /// On a site's own host, why they may not (see `admin/roles.html`).
+    kept: Option<&'static str>,
+    /// Where its permissions are shown.
+    permissions_url: String,
+}
+
+/// The permission grid's page.
+const PERMISSIONS_PATH: &str = "/admin/people/permissions";
+
+/// The page that shows what the role `id` may do: the grid of every role, or
+/// on a site's own host the page of that one role.
+fn permissions_url(id: uuid::Uuid) -> String {
+    if people::site().is_some() {
+        format!("{PERMISSIONS_PATH}?role={id}")
+    } else {
+        PERMISSIONS_PATH.to_string()
+    }
 }
 
 // =============================================================================
@@ -421,12 +445,10 @@ fn user_form(
             .title("Roles")
             .description("A role grants its permissions to every user who holds it.")
             .weight(5);
-        if let Some(see_permissions) = links.see_permissions {
-            fieldset = fieldset.child(
-                "see_permissions",
-                FormElement::markup(see_permissions).weight(0),
-            );
-        }
+        fieldset = fieldset.child(
+            "see_permissions",
+            FormElement::markup(links.see_permissions).weight(0),
+        );
         for (weight, role) in (1..).zip(roles) {
             let id = role.id.to_string();
             fieldset = fieldset.child(
@@ -461,8 +483,7 @@ fn user_form(
 /// The links the user form carries, already translated: see [`user_form`].
 struct UserFormLinks {
     cancel: String,
-    /// `None` on a site's own host, where the page is not the owner's.
-    see_permissions: Option<String>,
+    see_permissions: String,
     cancel_account: String,
 }
 
@@ -485,12 +506,10 @@ async fn render_user_form(
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &path).await;
     let links = UserFormLinks {
         cancel: cancel_link(state, actor, "/admin/people", "Cancel").await,
-        see_permissions: people::site().is_none().then(|| {
-            format!(
-                r#"<p><a href="/admin/people/permissions">{}</a></p>"#,
-                text.html("See the permissions", &[])
-            )
-        }),
+        see_permissions: format!(
+            r#"<p><a href="{PERMISSIONS_PATH}">{}</a></p>"#,
+            text.html("See the permissions", &[])
+        ),
         cancel_account: match editing {
             Some(id) => format!(
                 r#"<p class="user-form__cancel-account"><a href="/admin/people/{id}/cancel">{}</a></p>"#,
@@ -1889,48 +1908,113 @@ pub async fn cancel_account(
 // Role Management
 // =============================================================================
 
+/// The page a refused role change is, by what the tool said of it.
+fn role_refusal(error: &ToolError, failed: &str) -> Response {
+    match error {
+        ToolError::InvalidInput { message, .. } => render_error(message),
+        // The tools of a role say why in words, not as a permission's name.
+        ToolError::Forbidden { permission } => render_forbidden(permission),
+        ToolError::Internal | ToolError::ProposalRequired => render_server_error(failed),
+        _ => web_tool::refusal(error, failed),
+    }
+}
+
+/// What a role tool said is wrong, as the role form's errors.
+async fn role_form_errors(
+    state: &AppState,
+    user: &User,
+    problems: &[(&'static str, crate::i18n::UiMessage)],
+) -> Vec<ValidationError> {
+    let mut errors = Vec::with_capacity(problems.len());
+    for (property, problem) in problems {
+        let args: Vec<(&str, &str)> = problem
+            .args
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        // The form calls the label `name`.
+        let field = if *property == "label" {
+            "name"
+        } else {
+            property
+        };
+        errors.push(ValidationError::field(
+            field,
+            words(state, Some(user), &problem.s, &args).await,
+        ));
+    }
+    errors
+}
+
 /// List all roles.
 ///
 /// GET /admin/people/roles
 async fn list_roles(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer users").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, people::permission_here()).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let on_site = people::site().is_some();
 
-    let roles = match state.roles().list().await {
-        Ok(roles) => roles,
+    // Members and permissions per role. Deleting a role removes its assignments
+    // (`user_roles.role_id` is ON DELETE CASCADE), so the count belongs on the
+    // screen that offers the delete rather than in the surprise afterwards.
+    let loaded = async {
+        anyhow::Ok((
+            role_ops::list(&state).await?,
+            Authority::of(&state, &user).await?,
+        ))
+    }
+    .await;
+    let (roles, authority) = match loaded {
+        Ok(loaded) => loaded,
         Err(e) => {
             tracing::error!(error = %e, "failed to list roles");
             return render_server_error("Failed to load roles.");
         }
     };
-
-    // Members and permissions per role. Deleting a role removes its assignments
-    // (`user_roles.role_id` is ON DELETE CASCADE), so the count belongs on the
-    // screen that offers the delete rather than in the surprise afterwards.
-    let mut rows = Vec::with_capacity(roles.len());
-    for role in roles {
-        let members = state.roles().member_count(role.id).await.unwrap_or(0);
-        let permissions = state
-            .roles()
-            .get_permissions(role.id)
-            .await
-            .map(|p| p.len())
-            .unwrap_or(0);
-        let built_in = role.id == ANONYMOUS_ROLE_ID || role.id == AUTHENTICATED_ROLE_ID;
-        rows.push(RoleRow {
-            id: role.id,
-            machine_name: role.machine_name,
-            name: role.name,
-            members,
-            permissions,
-            is_admin: role.is_admin,
-            built_in,
-        });
-    }
+    let rows: Vec<RoleRow> = roles
+        .into_iter()
+        .map(|role| {
+            // The tools refuse the same: this only says so before they are
+            // asked.
+            let (built_in, can_edit, kept) = if on_site {
+                let built_in = site_roles::kept_role(&role.machine_name).is_some();
+                let covered = authority.covers(&role.permissions);
+                let read_only = site_roles::refuse_read_only(&role.machine_name).is_err();
+                let kept = if read_only {
+                    Some("read_only")
+                } else if !covered {
+                    Some("not_covered")
+                } else if built_in {
+                    Some("every_site")
+                } else {
+                    None
+                };
+                (built_in, covered && !read_only, kept)
+            } else {
+                let built_in = role.id == ANONYMOUS_ROLE_ID || role.id == AUTHENTICATED_ROLE_ID;
+                (built_in, true, None)
+            };
+            RoleRow {
+                id: role.id,
+                permissions_url: permissions_url(role.id),
+                machine_name: role.machine_name,
+                name: role.label,
+                members: role.members,
+                permissions: role.permissions.len(),
+                is_admin: role.is_admin.unwrap_or(false),
+                built_in,
+                can_edit,
+                can_delete: !built_in && can_edit,
+                kept,
+            }
+        })
+        .collect();
 
     let mut context = tera::Context::new();
     context.insert("roles", &rows);
+    context.insert("on_site", &on_site);
     context.insert("anonymous_role_id", &ANONYMOUS_ROLE_ID.to_string());
     context.insert("authenticated_role_id", &AUTHENTICATED_ROLE_ID.to_string());
     context.insert("path", "/admin/people/roles");
@@ -1985,7 +2069,7 @@ fn role_form(
         Some(id) => format!("/admin/people/roles/{id}/edit"),
         None => "/admin/people/roles/add".to_string(),
     };
-    crate::form::Form::new(ROLE_FORM_ID)
+    let form = crate::form::Form::new(ROLE_FORM_ID)
         .action(action)
         .element(
             "name",
@@ -2007,8 +2091,12 @@ fn role_form(
                 machine_words.0,
                 machine_words.1,
             ),
-        )
-        .element(
+        );
+    // The every permission setting is the network's: a site's form has none.
+    let form = if people::site().is_some() {
+        form
+    } else {
+        form.element(
             "is_admin",
             FormElement::checkbox()
                 .title("Administrator role: has every permission")
@@ -2020,16 +2108,17 @@ fn role_form(
                 .default_value(is_admin)
                 .weight(2),
         )
-        .element(
-            "op",
-            FormElement::submit(if editing.is_some() {
-                "Save changes"
-            } else {
-                "Create role"
-            })
-            .suffix(cancel)
-            .weight(10),
-        )
+    };
+    form.element(
+        "op",
+        FormElement::submit(if editing.is_some() {
+            "Save changes"
+        } else {
+            "Create role"
+        })
+        .suffix(cancel)
+        .weight(10),
+    )
 }
 
 /// The add or edit role page (`editing` the role edited), its form showing
@@ -2091,7 +2180,9 @@ async fn render_role_form(
     if let Some(id) = editing {
         let permissions = state.roles().get_permissions(id).await.unwrap_or_default();
         context.insert("role_permissions", &permissions);
+        context.insert("permissions_url", &permissions_url(id));
     }
+    context.insert("on_site", &people::site().is_some());
     context.insert("path", &path);
     render_admin_template(
         state,
@@ -2106,7 +2197,7 @@ async fn render_role_form(
 ///
 /// GET /admin/people/roles/add
 async fn add_role_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, "administer users").await {
+    let user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2122,63 +2213,23 @@ async fn add_role_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer users").await {
+    let user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
     let name = posted.get("name").unwrap_or_default().to_string();
     let is_admin = posted.contains("is_admin");
     // The machine name is typed, or made from the label when left empty.
-    let typed = posted
-        .get("machine_name")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let machine_name = if typed.is_empty() {
-        crate::models::role::machine_name_from_label(&name)
-    } else {
-        typed
+    let machine_name = role_ops::new_machine_name(posted.get("machine_name"), &name);
+
+    let problems = match role_ops::create_problems(&state, &name, &machine_name).await {
+        Ok(problems) => problems,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the roles");
+            return render_server_error("Failed to create role.");
+        }
     };
-
-    // Validate
-    let mut errors = Vec::new();
-
-    if name.trim().is_empty() {
-        errors.push(ValidationError::field("name", "Role name is required."));
-    }
-
-    if !name.trim().is_empty() && !crate::models::role::is_valid_machine_name(&machine_name) {
-        errors.push(ValidationError::field(
-            "machine_name",
-            "A machine name is lowercase letters, digits and underscores.",
-        ));
-    } else if let Ok(Some(_)) = state.roles().find_by_machine_name(&machine_name).await {
-        errors.push(ValidationError::field(
-            "machine_name",
-            words(
-                &state,
-                Some(&user),
-                "A role with the machine name '{name}' already exists.",
-                &[("name", &machine_name)],
-            )
-            .await,
-        ));
-    }
-
-    // Check if the label is already in use
-    if let Ok(Some(_)) = state.roles().find_by_name(&name).await {
-        errors.push(ValidationError::field(
-            "name",
-            words(
-                &state,
-                Some(&user),
-                "A role named '{name}' already exists.",
-                &[("name", &name)],
-            )
-            .await,
-        ));
-    }
-
+    let errors = role_form_errors(&state, &user, &problems).await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ROLE_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -2198,23 +2249,20 @@ async fn add_role_submit(
             Err(Err(response)) => return response,
         };
 
+    let mut input = serde_json::json!({ "label": name, "machine_name": machine_name });
     // Only an administrator may make a role give every permission: otherwise
-    // `administer users` would be a way to become one.
-    let is_admin = is_admin && state.permissions().is_administrator(&user).await;
-    match state
-        .roles()
-        .create_role(Some(&machine_name), &name, is_admin)
-        .await
-    {
+    // `administer users` would be a way to become one. A site's form never
+    // asks.
+    if is_admin && people::site().is_none() && state.permissions().is_administrator(&user).await {
+        input["is_admin"] = serde_json::json!(true);
+    }
+    match web_tool::run(&state, user.id, role_ops::ROLE_CREATE, input).await {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(name = %name, "role created");
             Redirect::to("/admin/people/roles").into_response()
         }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to create role");
-            render_server_error("Failed to create role.")
-        }
+        Err(e) => role_refusal(&e, "Failed to create role."),
     }
 }
 
@@ -2226,13 +2274,13 @@ async fn edit_role_form(
     session: Session,
     Path(role_id): Path<uuid::Uuid>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer users").await {
+    let user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-
-    let Some(role) = state.roles().find_by_id(role_id).await.ok().flatten() else {
-        return render_not_found();
+    let role = match editable_role(&state, &user, role_id).await {
+        Ok(role) => role,
+        Err(e) => return role_refusal(&e, "Failed to load the role."),
     };
 
     render_role_form(
@@ -2248,6 +2296,18 @@ async fn edit_role_form(
     .await
 }
 
+/// The role `role_id` when `user` may change its label.
+async fn editable_role(
+    state: &AppState,
+    user: &User,
+    role_id: uuid::Uuid,
+) -> Result<crate::models::Role, ToolError> {
+    let authority = Authority::of(state, user)
+        .await
+        .map_err(ToolError::internal)?;
+    role_ops::renamable(state, &authority, role_id).await
+}
+
 /// Handle edit role form submission.
 ///
 /// POST /admin/people/roles/{id}/edit
@@ -2258,72 +2318,46 @@ async fn edit_role_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer users").await {
+    let user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
     let name = posted.get("name").unwrap_or_default().to_string();
-    let existing_role = state.roles().find_by_id(role_id).await.ok().flatten();
-    // Only an administrator changes the setting; for anyone else it is kept.
-    let may_set = state.permissions().is_administrator(&user).await;
-    let is_admin = if may_set {
-        posted.contains("is_admin")
-    } else {
-        existing_role.as_ref().is_some_and(|role| role.is_admin)
-    };
+    let existing = editable_role(&state, &user, role_id).await;
+    // Only an administrator changes the setting; for anyone else, and on a
+    // site's own host, it is kept.
+    let is_admin = (people::site().is_none() && state.permissions().is_administrator(&user).await)
+        .then(|| posted.contains("is_admin"));
 
-    // Validate
     let mut errors = Vec::new();
-    if may_set && is_admin && (role_id == ANONYMOUS_ROLE_ID || role_id == AUTHENTICATED_ROLE_ID) {
-        errors.push(ValidationError::field(
-            "is_admin",
-            "A built-in role is held by nobody's assignment and cannot have the every permission setting.",
-        ));
-    }
-    if let Some(existing_role) = &existing_role {
-        if name.trim().is_empty() {
-            errors.push(ValidationError::field("name", "Role name is required."));
-        }
-
-        // Check if new name is taken by someone else
-        if name != existing_role.name
-            && let Ok(Some(_)) = state.roles().find_by_name(&name).await
-        {
-            errors.push(ValidationError::field(
-                "name",
-                words(
-                    &state,
-                    Some(&user),
-                    "A role named '{name}' already exists.",
-                    &[("name", &name)],
-                )
-                .await,
-            ));
+    if let Ok(role) = &existing {
+        match role_ops::update_problems(&state, role, &name, is_admin).await {
+            Ok(problems) => errors = role_form_errors(&state, &user, &problems).await,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to read the roles");
+                return render_server_error("Failed to update role.");
+            }
         }
     }
-
     let checked = admin_form::check(&state, &session, &user, &posted, ROLE_FORM_ID, errors).await;
     if let Err(Err(response)) = checked {
         return response;
     }
-    if existing_role.is_none() {
-        return render_not_found();
-    }
+    let role = match existing {
+        Ok(role) => role,
+        Err(e) => return role_refusal(&e, "Failed to update role."),
+    };
     let form_state = match checked {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            let machine_name = existing_role
-                .as_ref()
-                .map(|role| role.machine_name.as_str())
-                .unwrap_or_default();
             return render_role_form(
                 &state,
                 &session,
                 &user,
                 Some(role_id),
                 &name,
-                is_admin,
-                machine_name,
+                is_admin.unwrap_or(role.is_admin),
+                &role.machine_name,
                 &errors,
             )
             .await;
@@ -2331,68 +2365,18 @@ async fn edit_role_submit(
         Err(Err(response)) => return response,
     };
 
-    match state
-        .roles()
-        .update_with(role_id, &name, may_set.then_some(is_admin))
-        .await
-    {
+    let mut input = serde_json::json!({ "id": role_id, "label": name });
+    if let Some(is_admin) = is_admin {
+        input["is_admin"] = serde_json::json!(is_admin);
+    }
+    match web_tool::run(&state, user.id, role_ops::ROLE_UPDATE, input).await {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(role_id = %role_id, "role updated");
             Redirect::to("/admin/people/roles").into_response()
         }
-        Err(e) => {
-            if let Some(refusal) = last_administrator_refusal(&e) {
-                return refusal;
-            }
-            tracing::error!(error = %e, "failed to update role");
-            render_server_error("Failed to update role.")
-        }
+        Err(e) => role_refusal(&e, "Failed to update role."),
     }
-}
-
-/// Whether the actor may delete the role `role_id`, answered as the refusal
-/// when they may not: a built-in role is never deleted, and a non-administrator
-/// may delete only a role whose permissions they hold.
-async fn role_delete_refusal(
-    state: &AppState,
-    actor: &User,
-    role_id: uuid::Uuid,
-) -> Result<(), Response> {
-    // Prevent deleting built-in roles
-    if role_id == ANONYMOUS_ROLE_ID || role_id == AUTHENTICATED_ROLE_ID {
-        return Err(render_error("Cannot delete built-in roles."));
-    }
-
-    // Deleting a role takes its permissions from every member, which is a
-    // revocation, so it is held to the rule every other revocation is.
-    if !state.permissions().is_administrator(actor).await {
-        let covered = match (
-            Authority::of(state, actor).await,
-            state.roles().get_permissions(role_id).await,
-            state.roles().find_by_id(role_id).await,
-        ) {
-            (Ok(authority), Ok(role_permissions), Ok(Some(role))) => {
-                authority.covers_role(&role, &role_permissions)
-            }
-            (Ok(_), Ok(_), Ok(None)) => true,
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                tracing::error!(error = %e, role_id = %role_id, "failed to load permissions for a role deletion");
-                false
-            }
-        };
-        if !covered {
-            tracing::warn!(
-                actor = %actor.id,
-                role_id = %role_id,
-                "refused a role deletion carrying permissions the actor does not hold"
-            );
-            return Err(render_forbidden(
-                "You may not delete a role carrying permissions you do not hold.",
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// The form that deletes the role `role_id`, with a Cancel link back to the
@@ -2417,17 +2401,25 @@ async fn delete_role_form(
     session: Session,
     Path(role_id): Path<uuid::Uuid>,
 ) -> Response {
-    let current_user = match require_permission(&state, &session, "administer users").await {
+    let current_user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    if let Err(refusal) = role_delete_refusal(&state, &current_user, role_id).await {
-        return refusal;
+    let loaded = async {
+        let authority = Authority::of(&state, &current_user)
+            .await
+            .map_err(ToolError::internal)?;
+        let role = role_ops::deletable(&state, &authority, role_id).await?;
+        let members = role_ops::members(&state, role_id)
+            .await
+            .map_err(ToolError::internal)?;
+        Ok((role, members))
     }
-    let Some(role) = state.roles().find_by_id(role_id).await.ok().flatten() else {
-        return render_not_found();
+    .await;
+    let (role, members) = match loaded {
+        Ok(loaded) => loaded,
+        Err(e) => return role_refusal(&e, "Failed to load the role."),
     };
-    let members = state.roles().member_count(role_id).await.unwrap_or(0);
     let cancel = cancel_link(&state, &current_user, "/admin/people/roles", "Cancel").await;
     let form_html = match admin_form::render(
         &state,
@@ -2467,7 +2459,7 @@ async fn delete_role(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let current_user = match require_permission(&state, &session, "administer users").await {
+    let current_user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2487,32 +2479,13 @@ async fn delete_role(
         Err(Err(response)) => return response,
     };
 
-    if let Err(refusal) = role_delete_refusal(&state, &current_user, role_id).await {
-        return refusal;
-    }
-
-    // Recorded before the delete, because the cascade takes the rows with it and
-    // afterwards there is nothing left to count.
-    let members = state.roles().member_count(role_id).await.unwrap_or(0);
-
-    match state.roles().delete(role_id).await {
-        Ok(true) => {
+    let input = serde_json::json!({ "id": role_id });
+    match web_tool::run(&state, current_user.id, role_ops::ROLE_DELETE, input).await {
+        Ok(_) => {
             admin_form::submitted(&state, &current_user, &form_state, &posted).await;
-            tracing::info!(
-                role_id = %role_id,
-                members_unassigned = members,
-                "role deleted; its assignments went with it"
-            );
             Redirect::to("/admin/people/roles").into_response()
         }
-        Ok(false) => render_not_found(),
-        Err(e) => {
-            if let Some(refusal) = last_administrator_refusal(&e) {
-                return refusal;
-            }
-            tracing::error!(error = %e, "failed to delete role");
-            render_server_error("Failed to delete role.")
-        }
+        Err(e) => role_refusal(&e, "Failed to delete role."),
     }
 }
 
@@ -2644,156 +2617,148 @@ fn members_changed(state: &AppState) {
     }
 }
 
-/// One row of the permission grid.
-///
-/// The grid used to iterate over bare strings, which left it no way to say who
-/// owns a permission or what it does. Now that a plugin's permissions appear
-/// beside the kernel's, "who declared this" is the difference between a grid an
-/// administrator can reason about and a flat list of strings from nowhere.
-#[derive(Debug, serde::Serialize)]
-struct GridPermission {
-    /// The permission string itself.
-    name: String,
-    /// Who declared it: `Kernel`, or the plugin's name.
-    provider: String,
-    /// Human-readable description; empty for kernel permissions, which have
-    /// never carried one.
-    description: String,
+/// Why a box of a site's permission page cannot be changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Locked {
+    /// The person looking does not hold the permission.
+    NotHeld,
+    /// The site's owner role always keeps it.
+    AlwaysKept,
+    /// The role is the `system` role, which the site only sees.
+    ReadOnly,
 }
 
-/// Every permission the grid renders: the kernel's, then each plugin's.
-///
-/// This is also the exact set the save is allowed to revoke, which is why both
-/// sides go through one function. A permission missing from here is one the
-/// screen cannot show, cannot grant, and must not take away.
-async fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
-    let mut rows: Vec<GridPermission> = KERNEL_PERMISSIONS
-        .iter()
-        .map(|name| GridPermission {
-            name: (*name).to_string(),
-            provider: "Kernel".to_string(),
-            description: String::new(),
+/// One box of a site's permission page.
+#[derive(Debug, serde::Serialize)]
+struct SiteBox {
+    #[serde(flatten)]
+    permission: GridPermission,
+    held: bool,
+    locked: Option<Locked>,
+}
+
+/// What a site's permission page was asked for.
+#[derive(Debug, serde::Deserialize)]
+struct GridQuery {
+    /// The role to show; the first of the site's own when absent.
+    role: Option<String>,
+}
+
+/// One role's permissions on a site's own host: a page a role, because the
+/// grid of every role against every permission cannot be read at phone width.
+/// It has the network's grid, narrowed to one column, with what the person
+/// may not change shown and disabled.
+async fn site_permissions_page(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    asked: Option<&str>,
+) -> Response {
+    let loaded = async {
+        anyhow::Ok((
+            role_ops::list(state).await?,
+            Authority::of(state, user).await?,
+        ))
+    }
+    .await;
+    let (roles, authority) = match loaded {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list roles");
+            return render_server_error("Failed to load roles.");
+        }
+    };
+    let read_only = |machine_name: &str| site_roles::refuse_read_only(machine_name).is_err();
+    let role = match asked {
+        Some(asked) => roles.iter().find(|r| r.id.to_string() == asked),
+        None => roles.iter().find(|r| !read_only(&r.machine_name)),
+    };
+    let Some(role) = role else {
+        return render_not_found();
+    };
+    let system = read_only(&role.machine_name);
+
+    let boxes: Vec<SiteBox> = grid_permissions(state)
+        .await
+        .into_iter()
+        .filter_map(|permission| {
+            let name = &permission.name;
+            let held = role.permissions.contains(name);
+            if !held && site_roles::never_holds(&role.machine_name, name) {
+                return None;
+            }
+            let locked = if system {
+                Some(Locked::ReadOnly)
+            } else if !authority.covers(std::iter::once(name)) {
+                Some(Locked::NotHeld)
+            } else if held && site_roles::always_keeps(&role.machine_name, name) {
+                Some(Locked::AlwaysKept)
+            } else {
+                None
+            };
+            Some(SiteBox {
+                permission,
+                held,
+                locked,
+            })
         })
         .collect();
 
-    // `use <format>` for each stored text format the kernel's list does not
-    // already name (B108): a site's own formats are granted here too.
-    for format in crate::content::text_format::all().iter() {
-        if let Some(permission) = format.permission()
-            && !rows.iter().any(|r| r.name == permission)
-        {
-            rows.push(GridPermission {
-                name: permission,
-                provider: "Text formats".to_string(),
-                description: format!("Use the {} text format.", format.name),
-            });
-        }
+    // A box that is locked posts nothing, so a save leaves it as it is.
+    let mut form = crate::form::Form::new(PERMISSIONS_FORM_ID)
+        .action(PERMISSIONS_PATH)
+        .associated_input("role")
+        .element("op", FormElement::submit("Save permissions").weight(10));
+    let mut open = false;
+    for (i, _) in boxes.iter().enumerate().filter(|(_, b)| b.locked.is_none()) {
+        open = true;
+        form = form
+            .associated_input(format!("permname_{i}"))
+            .associated_input(format!("perm_{i}_{}", role.id));
     }
-
-    // `use <workflow> transition <id>` for every transition of every stored
-    // moderation workflow (B301): the same dynamic-permission pattern as the
-    // text formats above.
-    match state.items().list_moderation_workflows().await {
-        Ok(workflows) => {
-            for derived in crate::content::moderation::derived_permissions(&workflows) {
-                if !rows.iter().any(|r| r.name == derived.name) {
-                    rows.push(GridPermission {
-                        name: derived.name,
-                        provider: "Moderation workflows".to_string(),
-                        description: derived.description,
-                    });
-                }
-            }
+    let form_html = if open {
+        match admin_form::render(state, session, user, form, &[]).await {
+            Ok(html) => html,
+            Err(response) => return response,
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to read the moderation workflows for the permission grid");
-        }
-    }
+    } else {
+        String::new()
+    };
 
-    // `vote <kind>` and `view <kind> results` for each vote kind (B294a).
-    for (name, description) in crate::votes::kinds::permissions() {
-        if !rows.iter().any(|r| r.name == name) {
-            rows.push(GridPermission {
-                name,
-                provider: "Votes".to_string(),
-                description,
-            });
-        }
-    }
-
-    // The permissions of every limited field (B531), from the field itself:
-    // one for a limited "see" and one for a limited "change", so a field that
-    // is gone or open lists nothing.
-    let mut types = state.content_types().list();
-    types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
-    for content_type in &types {
-        for field in &content_type.fields {
-            let limits = crate::content::field_limits::FieldLimits::from_settings(&field.settings);
-            for (operation, limited, verb) in [
-                ("view", limits.view, "See"),
-                ("edit", limits.edit, "Change"),
-            ] {
-                if limited {
-                    rows.push(GridPermission {
-                        name: crate::content::field_limits::permission(
-                            operation,
-                            &content_type.machine_name,
-                            &field.field_name,
-                        ),
-                        provider: "Field access".to_string(),
-                        description: format!(
-                            "{verb} the {} field of {}.",
-                            field.label, content_type.label
-                        ),
-                    });
-                }
-            }
-        }
-    }
-
-    for declared in state.plugin_permissions().permissions() {
-        rows.push(GridPermission {
-            name: declared.name.clone(),
-            provider: declared.plugin.clone(),
-            description: declared.description.clone(),
-        });
-    }
-
-    // `clone {type} content` for every registered content type (B306): held
-    // implicitly by an administrator and by `administer content`
-    // (`ItemService::clone_item`'s callers check both), granted per type here
-    // like a plugin's own declared permission.
-    // Names already listed, so a derived name is checked in constant time.
-    let mut listed: std::collections::HashSet<String> =
-        rows.iter().map(|r| r.name.clone()).collect();
-    for content_type in state.content_types().list() {
-        for derived in crate::content::type_permissions::for_type(
-            &content_type.machine_name,
-            &content_type.label,
-        ) {
-            // A plugin that declares the same name already has its row.
-            if !listed.insert(derived.name.clone()) {
-                continue;
-            }
-            rows.push(GridPermission {
-                name: derived.name,
-                provider: "Content types".to_string(),
-                description: derived.description,
-            });
-        }
-    }
-
-    rows
+    let mut context = tera::Context::new();
+    context.insert("roles", &roles);
+    context.insert("role", role);
+    context.insert("read_only", &system);
+    context.insert("is_owner", &(role.machine_name == site_roles::OWNER));
+    context.insert("boxes", &boxes);
+    context.insert("form", &form_html);
+    context.insert("form_id", PERMISSIONS_FORM_ID);
+    context.insert("path", PERMISSIONS_PATH);
+    render_admin_template(
+        state,
+        &super::helpers::user_context_for(state, user).await,
+        "admin/site-role-permissions.html",
+        context,
+    )
+    .await
 }
 
 /// Show permission matrix.
 ///
 /// GET /admin/people/permissions
-async fn permissions_matrix(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, "administer users").await {
+async fn permissions_matrix(
+    State(state): State<AppState>,
+    session: Session,
+    Query(query): Query<GridQuery>,
+) -> Response {
+    let user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    if people::site().is_some() {
+        return site_permissions_page(&state, &session, &user, query.role.as_deref()).await;
+    }
 
     let roles = match state.roles().list().await {
         Ok(roles) => roles,
@@ -2866,7 +2831,7 @@ async fn save_permissions(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let current_user = match require_permission(&state, &session, "administer users").await {
+    let current_user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2887,11 +2852,20 @@ async fn save_permissions(
     };
     let submitted = posted_map(&posted);
 
-    let roles = match state.roles().list().await {
-        Ok(roles) => roles,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to list roles");
-            return render_server_error("Failed to load roles.");
+    // The roles the page showed: every role of the network's, or on a site's
+    // own host the one it names, which the tool finds or does not.
+    let roles: Vec<uuid::Uuid> = if people::site().is_some() {
+        match posted.get("role").and_then(|id| id.parse().ok()) {
+            Some(id) => vec![id],
+            None => return render_not_found(),
+        }
+    } else {
+        match state.roles().list().await {
+            Ok(roles) => roles.into_iter().map(|role| role.id).collect(),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to list roles");
+                return render_server_error("Failed to load roles.");
+            }
         }
     };
 
@@ -2911,14 +2885,74 @@ async fn save_permissions(
     // deliberate too: it is the set the administrator actually saw, so it stays
     // correct even if a plugin was enabled or disabled between the render and
     // the save.
-    let mut rendered: Vec<(usize, String)> = Vec::new();
-    for index in 0usize.. {
-        let Some(name) = submitted.get(&format!("permname_{index}")) else {
-            break;
-        };
-        rendered.push((index, name.clone()));
+    //
+    // Every index that came is read, not a run from 0: a site's page numbers
+    // its locked boxes too and posts nothing for them.
+    let mut rendered: Vec<(usize, String)> = submitted
+        .iter()
+        .filter_map(|(key, name)| {
+            let index = key.strip_prefix("permname_")?.parse().ok()?;
+            Some((index, name.clone()))
+        })
+        .collect();
+    rendered.sort();
+
+    // On a site's own host the page posts only the boxes it let the person
+    // change, so the tool is given all of it, and refuses a request that was
+    // made by hand.
+    if people::site().is_none()
+        && let Err(response) = keep_what_the_grid_offers(&state, &current_user, &mut rendered).await
+    {
+        return response;
     }
 
+    // Scoped to what the form rendered: a permission this screen never
+    // showed is left exactly as it was, granted or not. Replacing the whole
+    // set here is what deleted 29 plugin grants across every role on a
+    // 0.102.0 site.
+    //
+    // Every role's grants and their events commit together: a save that
+    // cannot record a change makes none.
+    let desired: Vec<serde_json::Value> = roles
+        .iter()
+        .map(|role| {
+            let wanted: Vec<&String> = rendered
+                .iter()
+                .filter(|(index, _)| submitted.contains_key(&format!("perm_{index}_{role}")))
+                .map(|(_, name)| name)
+                .collect();
+            serde_json::json!({ "id": role, "permissions": wanted })
+        })
+        .collect();
+    let within: Vec<&String> = rendered.iter().map(|(_, name)| name).collect();
+    let input = serde_json::json!({ "roles": desired, "within": within });
+    if let Err(e) = web_tool::run(
+        &state,
+        current_user.id,
+        role_ops::ROLE_PERMISSIONS_SET,
+        input,
+    )
+    .await
+    {
+        return role_refusal(&e, "Failed to save permissions.");
+    }
+
+    admin_form::submitted(&state, &current_user, &form_state, &posted).await;
+    tracing::info!(rendered = rendered.len(), "permissions updated");
+    let back = match roles.first() {
+        Some(role) if people::site().is_some() => permissions_url(*role),
+        _ => PERMISSIONS_PATH.to_string(),
+    };
+    Redirect::to(&back).into_response()
+}
+
+/// Drop from `rendered`, what a post of the network's grid says it showed,
+/// the names the actor cannot change there.
+async fn keep_what_the_grid_offers(
+    state: &AppState,
+    current_user: &User,
+    rendered: &mut Vec<(usize, String)>,
+) -> Result<(), Response> {
     // Two filters on what the form claims it rendered, both of which leave a
     // dropped permission exactly as it was on every role.
     //
@@ -2930,16 +2964,16 @@ async fn save_permissions(
     // A permission the actor does not hold is dropped for a non-administrator, so
     // it is neither granted nor revoked on any role: the grid is the
     // `plan_role_membership` rule applied one box at a time.
-    let known: std::collections::HashSet<String> = grid_permissions(&state)
+    let known: std::collections::HashSet<String> = grid_permissions(state)
         .await
         .into_iter()
         .map(|p| p.name)
         .collect();
-    let authority = match Authority::of(&state, &current_user).await {
+    let authority = match Authority::of(state, current_user).await {
         Ok(authority) => authority,
         Err(e) => {
             tracing::error!(error = %e, actor = %current_user.id, "failed to load the actor's permissions; the grid was not saved");
-            return Redirect::to("/admin/people/permissions").into_response();
+            return Err(Redirect::to(PERMISSIONS_PATH).into_response());
         }
     };
     let mut unknown = Vec::new();
@@ -2970,36 +3004,7 @@ async fn save_permissions(
         );
     }
 
-    let rendered_names: std::collections::HashSet<String> =
-        rendered.iter().map(|(_, name)| name.clone()).collect();
-
-    let desired: Vec<(uuid::Uuid, Vec<String>)> = roles
-        .iter()
-        .map(|role| {
-            let wanted = rendered
-                .iter()
-                .filter(|(index, _)| submitted.contains_key(&format!("perm_{index}_{}", role.id)))
-                .map(|(_, name)| name.clone())
-                .collect();
-            (role.id, wanted)
-        })
-        .collect();
-
-    // Scoped to what the form rendered: a permission this screen never
-    // showed is left exactly as it was, granted or not. Replacing the whole
-    // set here is what deleted 29 plugin grants across every role on a
-    // 0.102.0 site.
-    //
-    // Every role's grants and their events commit together: a save that
-    // cannot record a change makes none.
-    if let Err(e) = state.roles().save_grid(&desired, &rendered_names).await {
-        tracing::error!(error = %e, "failed to save permissions");
-        return render_server_error("Failed to save permissions.");
-    }
-
-    admin_form::submitted(&state, &current_user, &form_state, &posted).await;
-    tracing::info!(rendered = rendered_names.len(), "permissions updated");
-    Redirect::to("/admin/people/permissions").into_response()
+    Ok(())
 }
 
 /// The routes this module serves under `/user` (`super::account`).
