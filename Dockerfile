@@ -47,23 +47,28 @@ RUN rustup target add wasm32-wasip1
 RUN cargo install cargo-chef --version 0.1.78 --locked
 
 # The recipe lists every target cargo can find in every workspace member, and
-# the cooked layer's cache key is the recipe. So the targets the cook never
-# builds (tests, benches, examples and the extra binaries in src/bin) are
-# deleted before it is written: with them in it, a pull request that only added
-# a test file changed the recipe and rebuilt every dependency, about ten
-# minutes of the Cluster job (B219b). `cargo chef prepare --bin` does not leave
-# them out: it drops workspace members, not the targets of those it keeps.
-# Nothing is lost, as only recipe.json leaves this stage; the builder stage
-# copies the whole tree again. A target declared by path in a Cargo.toml inside
-# one of these directories fails here, by name.
-# scripts/ci-check-docker-recipe.sh runs this stage's commands and fails CI if a
-# new test file changes the recipe.
+# the cooked layer's cache key is the recipe. So the targets the image never
+# builds (tests, benches, examples, the extra binaries in src/bin, and a
+# src/main.rs beside a library) are deleted before it is written: with them in
+# it, a pull request that only added a test file changed the recipe and rebuilt
+# every dependency, about ten minutes of the Cluster job (B219b). A target its
+# Cargo.toml declares, as the kernel's own binary is, stays in the recipe:
+# it only changes with that manifest. `cargo chef prepare --bin` does not leave
+# the test targets out: it drops workspace members, not the targets of those it
+# keeps. Nothing is lost, as only recipe.json leaves this stage; the builder
+# stage copies the whole tree again.
+# find hands each path over whole, never through the shell's word splitting:
+# scripts/ci-check-docker-recipe.sh runs these commands on a developer's machine
+# too, and fails CI if a new test file changes the recipe.
 FROM chef AS planner
 COPY . .
-RUN for manifest in $(find . -mindepth 2 -name Cargo.toml); do \
-      crate=$(dirname "$manifest"); \
+RUN find . -mindepth 2 -name Cargo.toml -exec sh -c 'for manifest; do \
+      crate=${manifest%/*}; \
       rm -rf "$crate/tests" "$crate/benches" "$crate/examples" "$crate/src/bin"; \
-    done && \
+      if [ -f "$crate/src/lib.rs" ] && [ -f "$crate/src/main.rs" ]; then \
+        grep -q "src/main\.rs" "$manifest" || rm -f "$crate/src/main.rs"; \
+      fi; \
+    done' sh {} + && \
     cargo chef prepare --recipe-path recipe.json
 
 # The dependencies alone, as their own target: the Cluster job in ci.yml
