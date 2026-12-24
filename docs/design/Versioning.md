@@ -115,9 +115,10 @@ release it shipped in:
 | v0.106.0 | The `ApiRequest::form_values` field and `ApiRequest::form_value`: the checked values of a submitted plugin form (B83b) | `trovato-sdk` `types.rs` |
 | v0.106.0 | `render::escape_html`, re-exported as `trovato_sdk::escape_html` (B83b) | `trovato-sdk` `render.rs` |
 | v0.106.0 | The `ApiResponse::messages` field, `ApiResponse::with_message`, `StatusMessage` and `MessageLevel`: status messages a `tap_api` answer leaves for the visitor's next page (B85b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#showing-a-status-message) |
+| v0.107.0 | `FieldDefinition::required_when_all`: a `required_when` rule whose `when` is a list of conditions that must all hold, and `"status"`, the item's status, in a condition (BG15cb) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#rules-across-fields) |
 
-No version was raised for them: `[workspace.package]` already named 0.106.0
-when each one merged.
+No version was raised for them: `[workspace.package]` already named the
+release in the first column when each one merged.
 
 ### Saying which release added something
 

@@ -856,9 +856,9 @@ fn a_page_size_of_zero_shows_one_row() {
     });
 }
 
-/// The gather's own field takes the row's `type` key, so the row does not say
-/// which type's limits apply: it is withheld, as the scan withholds it, and
-/// its limited field with it.
+/// The gather's own field takes the row's `type` key. The item's own type
+/// still says which limits apply: the row is shown, as the gather asked for
+/// it, without its limited field.
 #[test]
 fn a_row_that_hides_its_type_never_shows_a_limited_field() {
     run_test(async {
@@ -904,12 +904,10 @@ fn a_row_that_hides_its_type_never_shows_a_limited_field() {
             { "field_name": "fields.event_kind", "label": "type" }
         ]));
         let result = read(app, &hiding, 20, 1, &[LIVE_STAGE_ID], &context).await;
-        assert_eq!(
-            (result.items.len(), result.total),
-            (0, 0),
-            "{:?}",
-            result.items
-        );
+        assert_eq!((result.items.len(), result.total), (1, 1));
+        let row = result.items[0].as_object().expect("a row");
+        assert!(!row.contains_key("salary"), "{row:?}");
+        assert!(row.contains_key("type"), "{row:?}");
     });
 }
 

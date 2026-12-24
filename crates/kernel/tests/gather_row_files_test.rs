@@ -451,3 +451,58 @@ fn twenty_photos_cost_what_one_shared_photo_does() {
         );
     });
 }
+
+/// Which files a row may show is decided by its own item, whatever the gather
+/// calls `id`: a field labelled `id` that names an item the viewer cannot see
+/// does not open that item's file (B631).
+#[test]
+fn a_field_labelled_id_does_not_open_another_items_file() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = format!("rowfilesid{}", Uuid::now_v7().simple());
+        let id = photo(app, "hidden.png", "A hidden item's").await;
+        let hidden = create_item(
+            app,
+            &format!("not{marker}"),
+            "hidden",
+            serde_json::json!({ "field_photo": id.to_string() }),
+        )
+        .await;
+        let item = create_item(
+            app,
+            &format!("the {marker}"),
+            "plain",
+            serde_json::json!({}),
+        )
+        .await;
+        sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+            .bind(hidden)
+            .execute(&app.db)
+            .await
+            .expect("hide the item");
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(item)
+            .bind(serde_json::json!({ "field_photo": id, "other": hidden }))
+            .execute(&app.db)
+            .await
+            .expect("name the file and the item without referencing them");
+        let field = |name: &str, label: Option<&str>| QueryField {
+            field_name: name.to_string(),
+            table_alias: None,
+            label: label.map(str::to_string),
+        };
+        let rows = gather_fields(
+            app,
+            &format!("the {marker}"),
+            vec![
+                field("fields.other", Some("id")),
+                field("fields.field_photo", None),
+            ],
+            reader(),
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], serde_json::json!(hidden), "{}", rows[0]);
+        assert!(rows[0].get("files").is_none(), "{}", rows[0]);
+    });
+}

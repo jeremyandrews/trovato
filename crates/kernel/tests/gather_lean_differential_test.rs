@@ -658,7 +658,8 @@ fn the_field_filter_agrees_on_each_shape() {
 const ACCESS_FIELD_NAMES: [&str; 4] = ["secret", "body", "audience", "venue"];
 
 /// The item `access_item_from_row` rebuilds from the access columns of a
-/// gather row is the full item to the access check: the same item facts, and
+/// gather row, whatever the row's own fields are called and hold, is the full
+/// item to the access check: the same item facts, and
 /// every plugin is sent the same declared fields with the same values. The
 /// row's `_access_fields` is built from the full item's fields as
 /// `declared_fields_sql` selects them (the declared names for the item's type
@@ -671,6 +672,27 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
     use trovato_kernel::plugin::AccessDecl;
     let types = vec!["page", "article", "club"];
     let names = || prop::sample::subsequence(ACCESS_FIELD_NAMES.to_vec(), 0..=4);
+    // What the gather's own fields put in the row under the names of item
+    // columns: another item's values, text, a number, or nothing.
+    let stand_in = prop_oneof![
+        any::<u128>().prop_map(|n| json!(Uuid::from_u128(n))),
+        prop::sample::select(types.clone()).prop_map(|t| json!(t)),
+        any::<i16>().prop_map(|n| json!(n)),
+        Just(Value::Null),
+    ];
+    let shadows = prop::collection::btree_map(
+        prop::sample::select(vec![
+            "id",
+            "type",
+            "status",
+            "author_id",
+            "stage_id",
+            "kind",
+            "fields",
+        ]),
+        stand_in,
+        0..=7,
+    );
     // Up to three plugins, each declaring fields for up to two types.
     let plugin = prop::collection::btree_map(prop::sample::select(types.clone()), names(), 0..=2);
     let item = (
@@ -690,11 +712,12 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
         ".{0,12}",
         any::<i64>(),
         any::<i16>(),
+        shadows,
     );
     TestRunner::new(config())
         .run(
             &item,
-            |((id, ty, author, status, stage), fields, plugins, title, stamp, kind)| {
+            |((id, ty, author, status, stage), fields, plugins, title, stamp, kind, shadows)| {
                 let decls: Vec<AccessDecl> = plugins
                     .into_iter()
                     .map(|p| AccessDecl {
@@ -740,16 +763,25 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
                 } else {
                     declared.into_iter().collect()
                 };
-                // The row `row_to_json` makes from the access columns.
-                let row = json!({
-                    "id": full.id,
-                    "type": full.item_type,
-                    "status": full.status,
-                    "author_id": full.author_id,
-                    "stage_id": full.stage_id,
-                    "_access_kind": full.kind,
-                    "_access_fields": access,
-                });
+                // The row `row_to_json` makes from the gather's own fields,
+                // which may take any name of an item column and hold anything,
+                // and then the kernel's columns.
+                let mut row: serde_json::Map<String, Value> = shadows
+                    .iter()
+                    .map(|(name, stand_in)| (name.to_string(), stand_in.clone()))
+                    .collect();
+                for (reserved, own) in [
+                    ("_access_id", json!(full.id)),
+                    ("_access_type", json!(full.item_type)),
+                    ("_access_status", json!(full.status)),
+                    ("_access_author_id", json!(full.author_id)),
+                    ("_access_stage_id", json!(full.stage_id)),
+                    ("_access_kind", json!(full.kind)),
+                    ("_access_fields", access),
+                ] {
+                    row.insert(reserved.to_string(), own);
+                }
+                let row = Value::Object(row);
                 let rebuilt = rebuilt_item(&row).expect("the columns rebuild an item");
                 prop_assert_eq!(rebuilt.id, full.id);
                 prop_assert_eq!(&rebuilt.item_type, &full.item_type);

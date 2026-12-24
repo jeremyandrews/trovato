@@ -79,7 +79,7 @@ fn tap_item_update(input: Value) -> Value {
 /// One item-api round trip, every answer reported.
 ///
 /// Input: `{ "type": "<item type>", "title": "<title>" }`, and optionally
-/// `"fields"`, which the create carries, and `"keep": true`, which stops
+/// `"fields"` and `"status"`, which the create carries, and `"keep": true`, which stops
 /// after the create and leaves the item (the unique fields suite reads the
 /// claims it made).
 #[plugin_tap]
@@ -93,6 +93,9 @@ fn tap_queue_worker(input: Value) -> Value {
     let mut create = json!({ "type": item_type, "title": title });
     if let Some(fields) = input.get("fields") {
         create["fields"] = fields.clone();
+    }
+    if let Some(status) = input.get("status") {
+        create["status"] = status.clone();
     }
     let created = match items::save_item(&create) {
         Ok(Some(item)) => item,
