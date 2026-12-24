@@ -73,6 +73,7 @@ pub struct PluginLayout {
     name: String,
     label: String,
     regions: &'static [&'static str],
+    stylesheets: Vec<String>,
     template: String,
     plugin: String,
     source: String,
@@ -92,6 +93,12 @@ impl PluginLayout {
     /// Its regions, in drawing order.
     pub fn regions(&self) -> &'static [&'static str] {
         self.regions
+    }
+
+    /// The addresses of its stylesheets, under its plugin's
+    /// `/static/plugins/<name>/`.
+    pub fn stylesheet_urls(&self) -> &[String] {
+        &self.stylesheets
     }
 
     /// Its template, `lens/layouts/<name>.html`.
@@ -368,12 +375,8 @@ fn check_spread(spread: &Spread, plugins: &[PluginDir]) -> Result<(), String> {
     };
     check_settings(spread.schema())?;
     check_template(plugin, plugins, spread.template())?;
+    check_stylesheets(plugin, spread.stylesheets())?;
     let static_dir = plugin.dir.join("static");
-    for sheet in spread.stylesheets() {
-        if !static_dir.join(sheet).is_file() {
-            return Err(format!("its stylesheet static/{sheet} is missing"));
-        }
-    }
     if let Some(module) = spread.module() {
         let source = std::fs::read_to_string(static_dir.join(module))
             .map_err(|_| format!("its module static/{module} is missing"))?;
@@ -399,7 +402,19 @@ fn check_look(look: &Look, plugins: &[PluginDir]) -> Result<(), String> {
         return Err("its plugin is not enabled".to_string());
     };
     check_settings(look.schema())?;
-    check_template(plugin, plugins, look.template())
+    check_template(plugin, plugins, look.template())?;
+    check_stylesheets(plugin, look.stylesheets())
+}
+
+/// Each stylesheet is a file under the plugin's `static/`.
+fn check_stylesheets(plugin: &PluginDir, sheets: &[String]) -> Result<(), String> {
+    match sheets
+        .iter()
+        .find(|s| !plugin.dir.join("static").join(s).is_file())
+    {
+        Some(missing) => Err(format!("its stylesheet static/{missing} is missing")),
+        None => Ok(()),
+    }
 }
 
 /// A lens layout declaration as written.
@@ -408,6 +423,8 @@ fn check_look(look: &Look, plugins: &[PluginDir]) -> Result<(), String> {
 struct RawLayout {
     label: String,
     regions: Vec<String>,
+    #[serde(default)]
+    stylesheets: Vec<String>,
 }
 
 /// Read one plugin's layout declaration.
@@ -436,6 +453,14 @@ fn parse_layout(
             return Err(format!("region '{region}' is declared twice"));
         }
     }
+    if let Some(bad) = raw
+        .stylesheets
+        .iter()
+        .find(|s| !super::spread::is_asset_path(s, ".css"))
+    {
+        return Err(format!("stylesheet '{bad}' is not a relative .css path"));
+    }
+    check_stylesheets(plugin, &raw.stylesheets)?;
     let template = format!("{LAYOUT_TEMPLATES}{name}.html");
     check_template(plugin, all, &template)?;
     // Region names live as long as the server: the registry is built once
@@ -449,6 +474,11 @@ fn parse_layout(
         name: name.to_string(),
         label: raw.label,
         regions: Box::leak(regions.into_boxed_slice()),
+        stylesheets: raw
+            .stylesheets
+            .iter()
+            .map(|s| format!("/static/plugins/{}/{s}", plugin.name))
+            .collect(),
         template,
         plugin: plugin.name.clone(),
         source: format!("plugin {}: {PLUGIN_LAYOUTS_DIR}/{file}", plugin.name),

@@ -345,7 +345,7 @@ pub fn kernel_source() -> SpreadSource {
 }
 
 /// Whether `path` is a relative path of plain segments ending in `ext`.
-fn is_asset_path(path: &str, ext: &str) -> bool {
+pub(crate) fn is_asset_path(path: &str, ext: &str) -> bool {
     path.ends_with(ext)
         && !path.starts_with('/')
         && path.split('/').all(|part| {

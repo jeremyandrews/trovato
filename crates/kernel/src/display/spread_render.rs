@@ -98,7 +98,7 @@ pub struct Page<'a> {
 pub struct Rendered {
     /// The wrapper and the spread.
     pub html: String,
-    /// The spread's stylesheets, each once.
+    /// The spread's stylesheets and its rows' looks' and layouts', each once.
     pub stylesheets: Vec<String>,
     /// The ES modules the page attaches: the behaviours the rows and the
     /// wrapper need, then the spread's own module.
@@ -182,6 +182,7 @@ async fn lens_rows(
     row_level: u8,
     image_sizes: &str,
     behaviours: &mut BTreeSet<Behaviour>,
+    sheets: &mut BTreeSet<String>,
     shape_out: &mut ThemeShape,
 ) -> Option<Vec<PlannedRow>> {
     let item_type = page.query.definition.item_type.as_deref();
@@ -243,6 +244,7 @@ async fn lens_rows(
         let drawn = listing::render(state, page.viewer, rows, options).await;
         eager_pending &= !drawn.rows.iter().any(|row| row.tree.eager_image);
         behaviours.extend(drawn.behaviours.iter().copied());
+        sheets.extend(drawn.stylesheets.iter().cloned());
         planned.extend(drawn.rows.into_iter().map(|row| PlannedRow {
             id: row.id,
             lens: Some(row.tree.lens.lens.clone()),
@@ -289,6 +291,7 @@ fn field_rows(
     heading_level: u8,
     image_sizes: &str,
     behaviours: &mut BTreeSet<Behaviour>,
+    sheets: &mut BTreeSet<String>,
 ) -> Vec<PlannedRow> {
     let item_fields = page
         .query
@@ -421,6 +424,7 @@ fn field_rows(
             eager_pending &= !tree.eager_image;
             super::draw::draw(&mut tree, theme);
             behaviours.extend(tree.behaviours.iter().copied());
+            sheets.extend(tree.stylesheets.iter().cloned());
             let drawn: Vec<&super::tree::FieldNode> = tree.lens.fields().collect();
             let cells: Vec<Cell> = fields
                 .iter()
@@ -522,6 +526,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     let display = &page.query.display;
     let wrapper = &display.layout.wrapper;
     let mut behaviours = BTreeSet::new();
+    let mut sheets: BTreeSet<String> = BTreeSet::new();
     // Rows sit below the title when the wrapper draws one (as `plan_spread`
     // places the group headings), else below the place they are drawn in.
     let titled = wrapper.title.as_ref().is_some_and(|t| !t.trim().is_empty()) || page.default_title;
@@ -562,6 +567,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             row_level,
             &image_sizes,
             &mut behaviours,
+            &mut sheets,
             &mut shape,
         )
         .await
@@ -577,6 +583,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
                         row_level,
                         &image_sizes,
                         &mut behaviours,
+                        &mut sheets,
                     ),
                     Some(fields),
                 )
@@ -592,6 +599,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
                     row_level,
                     &image_sizes,
                     &mut behaviours,
+                    &mut sheets,
                 ),
                 Some(fields),
             )
@@ -698,7 +706,18 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     scripts.extend(effective.spread.module_url());
     Rendered {
         html,
-        stylesheets: effective.spread.stylesheet_urls(),
+        // The spread's own stylesheets, then those its rows' plugin looks
+        // and layouts declare.
+        stylesheets: {
+            let mut all = effective.spread.stylesheet_urls();
+            all.extend(
+                sheets
+                    .into_iter()
+                    .filter(|s| !all.contains(s))
+                    .collect::<Vec<_>>(),
+            );
+            all
+        },
         scripts,
         hidden: false,
     }

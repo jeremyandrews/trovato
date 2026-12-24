@@ -103,6 +103,8 @@ struct RawLook {
     #[serde(default)]
     template: Option<String>,
     #[serde(default)]
+    stylesheets: Vec<String>,
+    #[serde(default)]
     settings: Vec<RawField>,
     #[serde(default)]
     constraints: Vec<Constraint>,
@@ -120,6 +122,7 @@ pub struct Look {
     behaviour: Option<Behaviour>,
     classes: Vec<String>,
     template: String,
+    stylesheets: Vec<String>,
     schema: SettingsSchema,
     source: String,
     plugin: Option<String>,
@@ -189,6 +192,24 @@ impl Look {
     /// The plugin that declares it; `None` for a kernel look.
     pub fn plugin(&self) -> Option<&str> {
         self.plugin.as_deref()
+    }
+
+    /// Its stylesheets, relative paths under its declarer's `static/`.
+    pub fn stylesheets(&self) -> &[String] {
+        &self.stylesheets
+    }
+
+    /// The addresses of its stylesheets, same origin: `/static/<path>` for
+    /// the kernel, `/static/plugins/<plugin>/<path>` for a plugin. A page
+    /// links them once, only when the look draws a value on it.
+    pub fn stylesheet_urls(&self) -> Vec<String> {
+        self.stylesheets
+            .iter()
+            .map(|s| match &self.plugin {
+                Some(plugin) => format!("/static/plugins/{plugin}/{s}"),
+                None => format!("/static/{s}"),
+            })
+            .collect()
     }
 }
 
@@ -315,6 +336,13 @@ fn parse(source: &LookSource, file: &str, text: &str) -> Result<Look, String> {
     }) {
         return Err(format!("class '{bad}' is not a plain class name"));
     }
+    if let Some(bad) = raw
+        .stylesheets
+        .iter()
+        .find(|s| !super::spread::is_asset_path(s, ".css"))
+    {
+        return Err(format!("stylesheet '{bad}' is not a relative .css path"));
+    }
     let schema = SettingsSchema::from_raw(RawSettingsSchema {
         settings: raw.settings,
         constraints: raw.constraints,
@@ -334,6 +362,7 @@ fn parse(source: &LookSource, file: &str, text: &str) -> Result<Look, String> {
         behaviour: raw.behaviour,
         classes: raw.classes,
         template,
+        stylesheets: raw.stylesheets,
         schema,
         source: format!("{origin}: {file}"),
         plugin: source.plugin.clone(),

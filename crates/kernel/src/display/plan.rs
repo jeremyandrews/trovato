@@ -289,10 +289,13 @@ pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
     collect_tags(&lens, &mut tags);
     let mut behaviours = std::collections::BTreeSet::new();
     collect_behaviours(&lens, &mut behaviours);
+    let mut stylesheets = std::collections::BTreeSet::new();
+    collect_stylesheets(&lens, &mut stylesheets);
     DisplayTree {
         lens,
         cache_tags: tags.into_iter().collect(),
         behaviours,
+        stylesheets,
         page_heading: input.support.page_heading,
         eager_image,
     }
@@ -349,6 +352,30 @@ fn mark_first_image_eager(node: &mut LensNode) -> bool {
         }
     }
     false
+}
+
+/// The stylesheets the looks and the layout of `node`, and of every lens
+/// nested in it, declare: a plugin look's or layout's, linked only on a
+/// page it draws on.
+fn collect_stylesheets(node: &LensNode, out: &mut std::collections::BTreeSet<String>) {
+    if let Some(layout) = node.layout.plugin_layout() {
+        out.extend(layout.stylesheet_urls().iter().cloned());
+    }
+    for field in node.fields() {
+        if let Some(look) = looks::find(&field.look)
+            && !look.stylesheets().is_empty()
+            && !matches!(field.values, Prepared::Empty)
+        {
+            out.extend(look.stylesheet_urls());
+        }
+        if let Prepared::Targets { targets } = &field.values {
+            for target in targets {
+                if let super::tree::Target::Lens { node } = target {
+                    collect_stylesheets(node, out);
+                }
+            }
+        }
+    }
 }
 
 /// The behaviours the looks and groups of `node`, and of every lens nested
