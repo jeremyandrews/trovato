@@ -43,7 +43,7 @@ case "${1:-}" in
         ;;
     replace)
         what="${2:-}"
-        [[ "$what" == then || "$what" == now ]] || die "replace then, or replace now"
+        [[ "$what" == "then" || "$what" == now ]] || die "replace then, or replace now"
         for f in "$what" erased; do
             usable "$DUMPS/$f.dump" || die "$DUMPS/$f.dump is not a whole dump: run $(basename "$0") dump first"
         done
@@ -53,7 +53,7 @@ case "${1:-}" in
         pg_restore -h "$LIVE_HOST" -d "$DB_NAME" --no-owner --no-acl --exit-on-error "$DUMPS/$what.dump"
         live -c "TRUNCATE erased_account"
         pg_restore -h "$LIVE_HOST" -d "$DB_NAME" --data-only --exit-on-error "$DUMPS/erased.dump"
-        if [[ "$what" == then ]]; then
+        if [[ "$what" == "then" ]]; then
             live -c "DELETE FROM mail_outbox WHERE status IN ('queued', 'sending')" -c "DELETE FROM message_outbox WHERE status IN ('queued', 'sending')"
         fi
         live -c "SELECT 'replaced: ' || count(*) || ' items, the newest change ' || coalesce(to_timestamp(max(changed))::text, 'none') FROM item"
