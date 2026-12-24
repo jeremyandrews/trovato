@@ -1,7 +1,7 @@
 name = "test_route_share_b"
 description = "BG53 fixture: serves /probe/:slug, the shape test_route_share_a serves"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 

@@ -141,8 +141,8 @@ the handlers from before the rule; it never gains a line, and the guard
 <!-- BEGIN GENERATED: agent facts -->
 <!-- Generated from the source by crates/kernel/tests/agent_guide/mod.rs. Do not edit by hand: refresh with UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test -->
 
-- Kernel version, `[workspace.package]` in `Cargo.toml`: `0.107.0`
-- Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 107)`, declared in a manifest as `api_version = "0.107"`
+- Kernel version, `[workspace.package]` in `Cargo.toml`: `0.108.0`
+- Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 108)`, declared in a manifest as `api_version = "0.108"`
 - CLI subcommands, from `crates/kernel/src/main.rs`:
   - `trovato aggregates`: `rebuild`
   - `trovato ai`: `off`, `on`, `status`

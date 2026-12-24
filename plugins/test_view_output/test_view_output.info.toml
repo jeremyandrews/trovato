@@ -1,7 +1,7 @@
 name = "test_view_output"
 description = "B478c fixture: answers tap_item_view with a script, an inline handler and JSON-LD on test_view_output items"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 

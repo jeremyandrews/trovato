@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "goose"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6374,7 +6374,7 @@ dependencies = [
 
 [[package]]
 name = "test_ai_background"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6383,7 +6383,7 @@ dependencies = [
 
 [[package]]
 name = "test_assistant_scope"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6391,7 +6391,7 @@ dependencies = [
 
 [[package]]
 name = "test_doc_convert"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6399,14 +6399,14 @@ dependencies = [
 
 [[package]]
 name = "test_e2e_bystander"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "trovato-sdk",
 ]
 
 [[package]]
 name = "test_e2e_callee"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6415,7 +6415,7 @@ dependencies = [
 
 [[package]]
 name = "test_e2e_caller"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6424,14 +6424,14 @@ dependencies = [
 
 [[package]]
 name = "test_e2e_nocaps"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "trovato-sdk",
 ]
 
 [[package]]
 name = "test_file_scan"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -6441,7 +6441,7 @@ dependencies = [
 
 [[package]]
 name = "test_file_scan_hash"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -6451,7 +6451,7 @@ dependencies = [
 
 [[package]]
 name = "test_form_taps"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6459,7 +6459,7 @@ dependencies = [
 
 [[package]]
 name = "test_form_taps_b"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6467,7 +6467,7 @@ dependencies = [
 
 [[package]]
 name = "test_geo_caller"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6476,7 +6476,7 @@ dependencies = [
 
 [[package]]
 name = "test_geo_provider"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6485,7 +6485,7 @@ dependencies = [
 
 [[package]]
 name = "test_item_access_facts"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6494,7 +6494,7 @@ dependencies = [
 
 [[package]]
 name = "test_item_background"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6503,21 +6503,21 @@ dependencies = [
 
 [[package]]
 name = "test_item_deny"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "trovato-sdk",
 ]
 
 [[package]]
 name = "test_item_grant"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "trovato-sdk",
 ]
 
 [[package]]
 name = "test_item_writer"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6526,7 +6526,7 @@ dependencies = [
 
 [[package]]
 name = "test_lifecycle_taps"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6535,7 +6535,7 @@ dependencies = [
 
 [[package]]
 name = "test_mail_slot_faulty"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6544,7 +6544,7 @@ dependencies = [
 
 [[package]]
 name = "test_members"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6553,7 +6553,7 @@ dependencies = [
 
 [[package]]
 name = "test_menu_entries"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6562,7 +6562,7 @@ dependencies = [
 
 [[package]]
 name = "test_message_send"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6571,7 +6571,7 @@ dependencies = [
 
 [[package]]
 name = "test_multipart_echo"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6579,7 +6579,7 @@ dependencies = [
 
 [[package]]
 name = "test_owned_vocabulary"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6588,7 +6588,7 @@ dependencies = [
 
 [[package]]
 name = "test_page_builder_components"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6597,7 +6597,7 @@ dependencies = [
 
 [[package]]
 name = "test_plugin_api"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6606,7 +6606,7 @@ dependencies = [
 
 [[package]]
 name = "test_queue_owner"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6615,7 +6615,7 @@ dependencies = [
 
 [[package]]
 name = "test_queue_result"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6624,7 +6624,7 @@ dependencies = [
 
 [[package]]
 name = "test_queue_sender"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6633,7 +6633,7 @@ dependencies = [
 
 [[package]]
 name = "test_queue_worker"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6642,7 +6642,7 @@ dependencies = [
 
 [[package]]
 name = "test_recovery_bystander"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6651,7 +6651,7 @@ dependencies = [
 
 [[package]]
 name = "test_route_share_a"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6659,7 +6659,7 @@ dependencies = [
 
 [[package]]
 name = "test_route_share_b"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6667,7 +6667,7 @@ dependencies = [
 
 [[package]]
 name = "test_search_enqueue"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6676,7 +6676,7 @@ dependencies = [
 
 [[package]]
 name = "test_site_queries"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6685,7 +6685,7 @@ dependencies = [
 
 [[package]]
 name = "test_site_tables"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6693,7 +6693,7 @@ dependencies = [
 
 [[package]]
 name = "test_text_translate"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6702,7 +6702,7 @@ dependencies = [
 
 [[package]]
 name = "test_timer"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6711,7 +6711,7 @@ dependencies = [
 
 [[package]]
 name = "test_user_export"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6719,7 +6719,7 @@ dependencies = [
 
 [[package]]
 name = "test_user_export_bad"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -6727,7 +6727,7 @@ dependencies = [
 
 [[package]]
 name = "test_view_output"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "trovato-sdk",
 ]
@@ -7235,7 +7235,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-ci-tools"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "rand 0.8.8",
  "regex",
@@ -7246,7 +7246,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-doc-convert"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "flate2",
  "html5ever",
@@ -7261,7 +7261,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-field-bench"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7279,7 +7279,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-image-pipeline"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "anyhow",
  "image",
@@ -7287,7 +7287,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-kernel"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "aes-gcm",
  "ammonia",
@@ -7389,7 +7389,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-kernel-test-common"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7417,7 +7417,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-loadtest"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "clap",
  "goose 0.19.2",
@@ -7430,7 +7430,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-money"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "proptest",
  "serde",
@@ -7438,7 +7438,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-phase0"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7453,7 +7453,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-sdk"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7464,7 +7464,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-sdk-macros"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7473,7 +7473,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-search-index"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "anyhow",
  "convert_case 0.6.0",
@@ -7495,7 +7495,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-test-utils"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "dotenvy",
  "parking_lot",
@@ -7507,7 +7507,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_ai"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7516,7 +7516,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_audit_log"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7525,7 +7525,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_block_editor"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7534,7 +7534,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_blog"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7543,7 +7543,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_book"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7552,7 +7552,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_captcha"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7561,7 +7561,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_categories"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7570,7 +7570,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_cdn_purge_cloudflare"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7579,7 +7579,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_cdn_purge_http"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7588,7 +7588,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_comments"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7597,7 +7597,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_config_translation"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7606,7 +7606,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_contact"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7615,7 +7615,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_content_locking"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7624,7 +7624,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_content_translation"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7633,7 +7633,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_doc_ingest"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7642,7 +7642,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_field_access_ref"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7652,7 +7652,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_field_kind_ref"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -7660,7 +7660,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_geo_nominatim"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7669,7 +7669,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_groups"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7678,7 +7678,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_image_styles"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7687,7 +7687,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_locale"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7696,7 +7696,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_mail_postmark"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7705,7 +7705,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_media"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7714,7 +7714,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_message_twilio"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -7725,7 +7725,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_oauth2"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7734,7 +7734,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_oidc_login"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7743,7 +7743,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_page_builder"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7752,7 +7752,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_record_ref"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7762,7 +7762,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_recovery_ref"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7771,7 +7771,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_redirects"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7780,7 +7780,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_scheduled_publishing"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7789,7 +7789,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_search"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7798,7 +7798,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_semantic"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7807,7 +7807,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_seo"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7816,7 +7816,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_series"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7825,7 +7825,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_spam"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7834,7 +7834,7 @@ dependencies = [
 
 [[package]]
 name = "trovato_webhooks"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "serde",
  "serde_json",
