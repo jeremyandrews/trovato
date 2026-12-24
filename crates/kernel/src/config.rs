@@ -423,6 +423,10 @@ pub struct RuntimeConfig {
     /// forwarding header does; everyone else gets a 404.
     pub metrics_token: Option<String>,
 
+    /// Write to the database and the file store once a minute and export the
+    /// result on `/metrics` (`WRITE_PROBE`, default false).
+    pub write_probe: bool,
+
     /// Retention window for the kernel security audit stream, in days.
     pub security_audit_retention_days: i64,
 
@@ -1375,6 +1379,7 @@ impl Config {
                 .max(1),
             profile_fingerprints: false,
             metrics_token,
+            write_probe: parse_bool_or(get, "WRITE_PROBE", false),
             security_audit_retention_days: crate::audit::retention_days_from(
                 get("SECURITY_AUDIT_RETENTION_DAYS").as_deref(),
             ),
@@ -1903,6 +1908,8 @@ mod config_tests {
                 .as_deref(),
             Some(token)
         );
+        assert!(!with_db(&[]).runtime.write_probe);
+        assert!(with_db(&[("WRITE_PROBE", "true")]).runtime.write_probe);
         for blank in ["", " "] {
             assert!(
                 with_db(&[("METRICS_TOKEN", blank)])

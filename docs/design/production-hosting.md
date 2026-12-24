@@ -3,10 +3,10 @@
 Status: decided (BG16). Part 1 (`bg16-s3-storage`, the S3 file store) is built
 with this document. Part 2 (`bg16-infra`: `deploy/aws/`, the sleep profile, TLS
 to Postgres and Redis, the CI checks) is built; its additions are decisions 14
-to 18 and the changes marked "(part 2)" below. Part 3 (`bg16-ops`) is two
-pull requests: the drills, mail through Postmark and what a failover needs
-(built: decision 20 and the changes marked "(part 3)"), then paging, the status
-page and break glass (not built yet, marked "part 3, paging").
+to 18 and the changes marked "(part 2)" below. Part 3 (`bg16-ops`) is built:
+the drills, mail through Postmark and what a failover needs (decision 20),
+then paging, the status page, break glass and the release copy; its changes
+are marked "(part 3)".
 
 **Not applied to any cloud account.** Everything in `deploy/aws/` is checked by
 `tofu validate`, tflint, trivy and kubeconform in CI, and the SQL, the image
@@ -588,7 +588,7 @@ BG16.
      each site synced and rolled, then the old key deleted. The `CreateAccessKey` by an admin is a morning
      item, as any IAM change by an operator is.
 - **Rotation in one command with no downtime** (`deploy/aws/scripts/rotate-secrets.sh`,
-  part 3), every secret in turn:
+  later work), every secret in turn:
   - database: two app roles (`trovato_app_a`, `trovato_app_b`); the one not in
     use gets a new password, the secret switches to it, pods roll one at a
     time, then the old role's password is changed. Connections already open
@@ -602,7 +602,7 @@ BG16.
     the SES key, where it is on) has a script of its own already (above);
   - session and signing keys: a new key is added beside the old, pods roll,
     and the old is removed after the session lifetime.
-  The drill (part 3) runs it end to end against a local Postgres, Valkey and
+  Its drill, also later work, runs it end to end against a local Postgres, Valkey and
   MinIO while a load generator sends requests, and counts failed requests:
   the pass mark is zero.
 
@@ -642,17 +642,26 @@ BG16.
   the `trovato.io/previous-image` annotation, not `kubectl rollout undo`,
   which a restart would defeat; or a named digest), as BG10's upgrade
   procedure does. Neither calls the AWS CLI, the console or any provider API.
-  The kubeconfig `platform.sh` writes does (`aws eks get-token`), so until
-  part 3's break-glass kubeconfig exists they need an Identity Center session.
+  The kubeconfig `platform.sh` writes does (`aws eks get-token`); the
+  break-glass one below does not.
 - **Break glass.** Each of **two named admins** (Jeremy and a second person
   Jeremy names, README step 2) holds:
   1. an IAM Identity Center user with a hardware security key, for the normal
      path;
-  2. a break-glass kubeconfig for a `break-glass` Kubernetes service account
-     bound to deploy and rollback rights in the `trovato` namespace only, with a
-     token valid 30 days, re-issued monthly by the rotation script and kept in
-     the admin's password manager. Kubernetes validates it itself, so it works
-     when Identity Center, STS or the console do not;
+  2. (part 3) a break-glass kubeconfig for a Kubernetes service account of
+     their own, bound to deploy and rollback rights in the sites' namespaces
+     only, with a token valid 30 days, made again each month by
+     `scripts/break-glass.sh` and kept in the admin's password manager.
+     Kubernetes validates it itself, so it works when Identity Center, STS or
+     the console do not. It reads no Secret; but whoever may start a pod in a
+     namespace can have that pod read one, so it is kept like the site's own
+     secrets. The token is a Secret of the type
+     `kubernetes.io/service-account-token`, which has no expiry of its own
+     (https://docs.aws.amazon.com/eks/latest/userguide/service-accounts.html):
+     making a new one deletes the last, and an hourly job in the cluster
+     deletes any older than 30 days. One asked for with an expiry would need
+     no job, but the API server cuts what it is asked for to its own limit,
+     which EKS does not document and users report as 24 hours;
   3. the root user: (part 2) only the management account has root
      credentials (password in the password manager, a hardware security key,
      no access key). Member accounts have none at all: centralized root
@@ -663,9 +672,6 @@ BG16.
      for one task, such as deleting a bucket policy that locks everyone out.
      No organization policy denies root, because that session is the way
      out of such a lock. Any root use pages (decision 7).
-  The break-glass service account and its monthly token are part 3 (the
-  rotation script issues them); until then the Identity Center path and the
-  management account's root are the two ways in.
   The break-glass path is exercised by the quarterly drill in the on call
   guide, by each admin, so recovery never waits on one person.
 
@@ -685,9 +691,13 @@ BG16.
   build also pushes a `trovato-builder:<Cargo.lock hash>` image with the
   dependency sources fetched (`cargo fetch`, the cargo-chef layer the
   Dockerfile already has); an emergency build uses it with `--offline`, so a
-  crates.io or GitHub outage cannot block a fix. (The builder image is part 3, paging,
-  with the release workflow that pushes to ECR; part 2 builds the
-  repositories and the push roles.)
+  crates.io or GitHub outage cannot block a fix. (Part 3) As built:
+  `docker-publish.yml` copies each `v*` release, digest unchanged, from GHCR
+  into `trovato/release`, and pushes the builder (arm64, the toolchain and
+  every crate `Cargo.lock` names) to `trovato/builder:<hash of Cargo.lock>`
+  when that lock file has none. It takes the push role with GitHub's own
+  token, and does nothing until the repository's variables name the role. A
+  build with `--build-context chef=docker-image://<builder>` fetches no crate.
 - **Known good images kept.** ECR lifecycle: keep the last 30 release images
   and every image tagged `known-good-*` (the deploy script tags an image
   `known-good-<date>` after it has served an hour without a page), expire
@@ -790,15 +800,17 @@ BG16.
    than N minutes" rule, with N = 10. Neither request counts nor
    `/health/ready` see a write path failing while no one writes (a lost
    bucket permission at night), so a third input fires it on its own: a
-   write probe, a cron task every minute that writes, reads back and deletes
+   write probe, which every minute writes, reads back and deletes
    a row in Postgres and an object in the file store (the startup check's
    steps) and exports `trovato_write_probe_ok` (1 or 0, per store); rule 1
    also fires when it is 0 for 10 minutes on every pod. It needs no user
-   traffic, and the probe itself is part 3, paging.
-2. Data loss risk: RDS instance not available for 10 minutes (a failover that
-   did not heal), database free storage under 5% with autoscaling at its
-   maximum. (Uploads failing count toward rule 1: they are writes.) Held
-   back while rule 1 is firing, so one outage is one page.
+   traffic. (Part 3) Each server probes (`WRITE_PROBE=true`), not one cron
+   task: a server whose own mount or credentials broke has to say so itself.
+2. Data loss risk: database free storage under 5% with autoscaling at its
+   maximum. (Uploads failing count toward rule 1: they are writes.) (Part 3)
+   An RDS instance that is not available for 10 minutes has no page of its
+   own: the probe and the readiness check both fail then, so rule 1 always
+   covers it and a second page would say the same.
 3. Backups failing: no new AWS Backup recovery point in 48 hours (two missed
    days, not one late job), or point in time recovery disabled. Paged in
    daytime only (normal priority, which keeps quiet hours): point in time
@@ -835,6 +847,10 @@ instance named `drill-*` alerts nobody (the trail keeps the call). Anything
 else that role changes or tries to, another instance's deletion included,
 pages, and the failover drill's role is exempt from nothing.
 
+(Part 3) A drill, or the job that ends old break-glass tokens, that has not
+finished when it was due is a morning item too, and so is a collector or an
+outside check that went silent: a watch that stopped must say so.
+
 **Where.** Grafana Cloud's free tier (10,000 metric series, alerting, 3 IRM
 users, 100,000 synthetic checks a month; $19 a month Pro if outgrown,
 https://grafana.com/pricing/) holds the rules and runs the external checks,
@@ -842,16 +858,22 @@ https://grafana.com/pricing/) holds the rules and runs the external checks,
 external checks run every 2 minutes from two locations: `/health/ready` through
 Cloudflare and at the origin is 4 × 21,900 = 87,600 runs a month, and the TLS
 and DNS check every 5 minutes from one location adds 8,760, 96,360 in all (a
-10 minute rule still sees several failures in a row). Alloy drops the pod label from the request
-histograms before sending them (about 15 series per route, method and status
-instead of that times the pod count), which keeps the site well under 10,000
-series; if either limit is passed, Pro is the Grafana line in the cost
-table's growth column. Grafana Alloy in the cluster
-scrapes `/metrics` with `METRICS_TOKEN` and forwards CloudWatch metrics
-(RDS, ElastiCache, AWS Backup, S3 replication) through Grafana Cloud's
-CloudWatch integration with a read-only role; EventBridge security events go
-to an SNS topic that Grafana Cloud's alerting receives. Rules are code
-(`deploy/aws/observability/`, part 3, paging). **Phone push: Pushover**, $4.99 one time
+10 minute rule still sees several failures in a row). (Part 3) Alloy sends
+only the series a rule reads: requests that write or are the admin's, and two
+buckets of their durations (1.024 s and all), which keeps the site well under
+10,000 series; the pod label stays, since dropping it would merge two servers'
+counters into one that jumps. If either limit is passed, Pro is the Grafana
+line in the cost table's growth column. Grafana Alloy in the cluster
+scrapes `/metrics` with `METRICS_TOKEN`. (Part 3) What AWS itself knows (RDS,
+ElastiCache, AWS Backup, S3 replication) is a CloudWatch alarm or EventBridge
+rule in the account (`modules/observability`), to the same SNS topics as the
+security events, not a forward to Grafana: no outside account needs a role
+here, and the storage and backup alerts work with Grafana down. Pushover
+receives those by its email gateway. Rules are code
+(`deploy/aws/observability/rules.yaml`, in Prometheus' own format, so that
+promtool tests them against made up outages and quiet nights in CI). What each
+alert means and what to do: [on-call.md](../deployment/on-call.md).
+**Phone push: Pushover**, $4.99 one time
 per platform per admin (https://pushover.net/pricing), with emergency priority
 (repeats every 60 seconds until acknowledged, overrides quiet hours). Chosen
 over PagerDuty's free tier (100 SMS a month, more to set up for two people)
@@ -1287,23 +1309,24 @@ in the price list (doubled from the next size down) or a usage guess.
 | Secrets Manager (5 per site, 2 shared, the RDS master: $0.40 each) and KMS (19 keys at $1: production 12, of them 3 for its alert topics; management 4; log archive 3) | 22 | 22 | 24 | 15 |
 | CloudTrail data events, GuardDuty, CloudWatch | 17 (est.) | 9 (est.: GuardDuty detector only) | 80 (est.) | 15 (est.) |
 | Log archive bucket (Object Lock) | 1 | 1 | 5 | shared |
-| ECR | 1 | 1 | 1 | 1 |
+| ECR (part 3: with Trovato's own releases and ten builder images) | 3 (est.) | 3 (est.) | 3 (est.) | 3 (est.) |
 | Internet egress to Cloudflare | 5 (est.) | 3 (est.) | 92 (est.) | 5 (est.) |
 | Grafana Cloud | 0 (free tier) | 0 | 50 (Pro, est.) | shared |
 | GitHub Enterprise Cloud (2 users) | 42 | 0 (streaming off, plan cancelled) | 42 | shared |
 | Pushover | about 10 once (2 admins) | | | shared |
+| Watching (part 3): 8 CloudWatch alarms at $0.10, a secret, and the write probe's file requests (one put, get, list and delete a minute for each server) | 4 (est.) | 3 (est.) | 6 (est.) | 4 (est.) |
 | Upptime status page | 0 | 0 | 0 | shared |
 | Mail: Postmark, Basic, 10,000 mails (part 3, decision 6) | 15 | 15 | 87 (est.: 50,000 mails) | shared |
 | The drills (part 3, decision 20): one FIS action in one zone, 6 minutes at $0.10 a minute, 0.60; the restored instance, about an hour, under 0.20; a secret, 0.40 | 1 | 1 | 2 (est.) | 1 |
 | Nodes for losing a zone (part 3, decision 20): four servers at most, which the same three nodes hold | 0 | none kept | 0 (est.: 4 nodes, at least one a zone) | 0 |
-| **Total a month** | **about 540** | **about 300** | **about 2,000** | **about 475** |
+| **Total a month** | **about 545** | **about 305** | **about 2,000** | **about 480** |
 
 Sleep prices are from the same Milan offer files (RDS `db.t4g.small`
 single-AZ PostgreSQL $0.036 an hour, gp3 single-AZ $0.133 per GB-month,
 ElastiCache Valkey `cache.t4g.micro` $0.0144 an hour). Asleep, the fixed
 costs dominate: the control plane, the NAT gateway and the load balancer are
-$140 of the $300, and the same in both profiles. The $300 assumes the GitHub
-Enterprise plan is cancelled while asleep; kept, it is about $340. The
+$140 of the $305, and the same in both profiles. The $305 assumes the GitHub
+Enterprise plan is cancelled while asleep; kept, it is about $345. The
 CloudTrail, GuardDuty and CloudWatch line is the least certain: the EKS
 audit log and the database's connection log grow with traffic, and
 Runtime Monitoring is billed per vCPU; measure it in the first month. Halving them would mean
@@ -1351,8 +1374,9 @@ argument is worth rechecking then.
   reach it without this site's Cloudflare rules (WAF, rate limits).
   `TRUSTED_PROXIES` still names the real client, so this bypasses
   Cloudflare's rules, not Trovato's. Authenticated origin pulls (the ALB's
-  mutual TLS against Cloudflare's origin pull authority) close it; that is
-  part 3, with the origin checker it also has to admit.
+  mutual TLS against Cloudflare's origin pull authority) would close it; not
+  built, since the outside checker and the drills' load, which ask the origin
+  directly, would each need a certificate of their own.
 - (Part 2) The audit trail and the backup copies cannot be made unreadable
   from production: their KMS keys are tagged `TrovatoProtected`, and the
   guardrail policy refuses deleting, disabling, re-tagging or re-policying
@@ -1372,11 +1396,12 @@ argument is worth rechecking then.
     role for all of them; per-site file systems would, at $0.30 a month
     each plus mount targets. The index is rebuilt from the database, so the
     loss is a wrong search result until the next rebuild.
-  - Secrets isolation between sites rests on Kubernetes RBAC: the External
-    Secrets controller may assume every `trovato-secrets-*` role, the dba
-    one included, so any SecretStore anyone creates may name any of them.
-    Only the admins can create SecretStores. An admission policy pinning
-    each namespace's store to its own role is part 3.
+  - Secrets isolation between sites: the External Secrets controller may
+    assume every `trovato-secrets-*` role, the dba one included. Only the
+    admins can create SecretStores, and (part 3) the API server refuses one
+    that names any role but its own namespace's, or that would act for every
+    namespace (`kubernetes/platform/secretstore-policy.yaml`, a
+    `ValidatingAdmissionPolicy`: no webhook that could be down).
   - `create-site.sql` sends the two roles' passwords as plain `PASSWORD`
     literals. If that statement failed, or took over a second (waiting on a
     lock: `log_min_duration_statement = 1000`), Postgres would log it, and the
@@ -1396,11 +1421,14 @@ argument is worth rechecking then.
     Confirming each subscription with `AuthenticateOnUnsubscribe=true`
     (https://docs.aws.amazon.com/sns/latest/api/API_ConfirmSubscription.html)
     closes it; that needs the confirmation token from the email, so it is
-    a step for part 3's on-call guide.
-  - Not watched yet: a change of Identity Center's identity source or an
-    admin's MFA (`sso-directory.amazonaws.com`) and an added EKS identity
-    provider (`AssociateIdentityProviderConfig`). Part 3, with the
-    availability alerts.
+    a step of the on call guide (part 3).
+  - (Part 3) Any change in Identity Center's directory (its source, a person,
+    a password, an MFA device; `sso-directory.amazonaws.com`) pages, by
+    anyone, and an added EKS identity provider
+    (`AssociateIdentityProviderConfig`) is watched like any other way into the
+    cluster. AWS publishes no list of the directory's event names, so the rule
+    takes them by verb (`Create`, `Update`, `Delete`, ...): one that starts
+    with another verb is not seen.
   - The External Secrets chart is pinned by version, not by digest, and the
     RDS master password stays in the `trovato-dba` namespace's Secret
     between site additions (refreshed hourly). Only the admins reach that
@@ -1439,8 +1467,11 @@ argument is worth rechecking then.
 - **An SES API mail transport**: later work, with bulk mail; until then SES is
   off, or on with its SMTP key confined, paged on and rotated (decision 6).
 - **The managed node group fallback**: not needed (decision 2).
-- **The builder image and the release workflow to ECR, the break-glass
-  service account, Grafana Cloud rules and the write probe**: part 3, paging.
+- **`rotate-secrets.sh`, one command that rotates every secret, and its
+  drill** (decision 6): later work. The mail token has its script
+  (`rotate-postmark-token.sh`); the others are rotated by the steps in the
+  README.
+- **Authenticated origin pulls**: see the security review.
 - **RDS Proxy and Aurora**: rejected for now (decision 3), named upgrades.
 
 ## Parts

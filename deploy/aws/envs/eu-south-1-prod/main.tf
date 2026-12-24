@@ -65,6 +65,7 @@ module "install" {
   page_emails          = var.page_emails
   kubernetes_version   = var.kubernetes_version
   morning_emails       = var.morning_emails
+  day_emails           = var.day_emails
 }
 
 # The two default routes already exist in prod (they were inline routes of the

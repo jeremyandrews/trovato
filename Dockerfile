@@ -71,6 +71,21 @@ RUN find . -mindepth 2 -name Cargo.toml -exec sh -c 'for manifest; do \
     done' sh {} + && \
     cargo chef prepare --recipe-path recipe.json
 
+# What a release is built from, and nothing else to fetch: the toolchain and
+# tools of `chef`, and every crate Cargo.lock names (decision 9). The release
+# workflow pushes it to ECR as trovato/builder:<hash of Cargo.lock>; with
+# crates.io or GitHub down it takes the place of `chef`, and cargo asks the
+# network for nothing (deploy/aws/README.md, Building when an upstream is down):
+#
+#   docker buildx build --build-context chef=docker-image://<builder> .
+FROM chef AS fetch
+COPY . .
+RUN cargo fetch --locked
+
+FROM chef AS offline-builder
+COPY --from=fetch /usr/local/cargo/registry /usr/local/cargo/registry
+ENV CARGO_NET_OFFLINE=true
+
 # The dependencies alone, as their own target: the Cluster job in ci.yml
 # builds and caches this stage by name.
 FROM chef AS cook

@@ -72,6 +72,7 @@ pub mod tls;
 pub mod tools;
 pub mod update_status;
 pub mod votes;
+pub mod write_probe;
 
 #[cfg(test)]
 mod style_src_guard_tests;

@@ -67,4 +67,5 @@ module "install" {
   page_emails          = var.page_emails
   kubernetes_version   = var.kubernetes_version
   morning_emails       = var.morning_emails
+  day_emails           = var.day_emails
 }

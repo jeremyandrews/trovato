@@ -27,6 +27,11 @@ Contents:
 12. The scratch environment
 13. Break glass
 14. The drills
+15. Alerts
+16. The status page
+17. Releases in our own registry
+
+What to do when an alert comes: `docs/deployment/on-call.md`.
 
 What is where:
 
@@ -42,10 +47,12 @@ What is where:
 | `kubernetes/site/` | One site's manifests, as templates |
 | `kubernetes/dba/` | The job that makes a site's database and roles |
 | `kubernetes/drills/` | The two monthly drills: their namespace, rights and CronJobs, as templates |
+| `kubernetes/observability/` | The metrics collector, as templates |
+| `observability/` | What Grafana Cloud holds: the alert rules, the outside checks, who is told; and the status page's settings |
 | `ops/Dockerfile` | The image the drills run from |
 | `mail-transport.json` | The sites that do not mail through Postmark's shared token by default (section 7) |
 | `sites/<site>/` | Each site's rendered manifests, committed (no secret is in them) |
-| `scripts/` | `platform.sh`, `init-secrets.sh`, `add-site.sh`, `render-site.sh`, `deploy.sh`, `rollback.sh`, `set-profile.sh`, `mail-setup.sh`, `rotate-postmark-token.sh`, `setup-drills.sh`, `run-drill.sh` and the drills themselves |
+| `scripts/` | `platform.sh`, `init-secrets.sh`, `add-site.sh`, `render-site.sh`, `deploy.sh`, `rollback.sh`, `set-profile.sh`, `mail-setup.sh`, `rotate-postmark-token.sh`, `setup-drills.sh`, `run-drill.sh` and the drills themselves, `setup-observability.sh`, `break-glass.sh` |
 
 ## 1. Before you start
 
@@ -138,7 +145,8 @@ Edit `deploy/aws/envs/management/terraform.tfvars`:
   work (`you+trovato-log@example.com`). Leave `scratch` empty for no scratch
   account.
 - `admins`: at least two people. The user name is what each signs in with.
-- `billing_emails`, `page_emails` (the Pushover aliases), `morning_emails`.
+- `billing_emails`, `page_emails` (the Pushover aliases, section 15),
+  `morning_emails`.
 
 Identity Center needs the organization before it can be turned on, so the
 first apply is in two parts:
@@ -179,11 +187,14 @@ password and share the password with the user". The AWS access portal URL is und
 Center, Settings ("AWS access portal URL").
 
 Each SNS subscription (`page_emails`, `morning_emails`) sends a confirmation
-email; open each (for Pushover it arrives as a notification) and confirm.
-There is one pair of topics per account and region watched: management in
+email (for Pushover it arrives as a notification). **Do not click its link**:
+confirm it with the command in `docs/deployment/on-call.md`, "Joining", so
+that nobody who sees a later mail can unsubscribe you with its link.
+There are topics per account and region watched: management in
 us-east-1, Milan and Frankfurt now; the log archive in us-east-1 and Frankfurt
 (step 6); production in us-east-1, Milan and Frankfurt (step 7). Eight pairs,
-so with two admins, each with one page and one morning address, expect 32
+and one more in Milan for what must be acted on by day (`day_emails`),
+so with two admins, each with one address for each, expect 34
 confirmations in all, 12 of them now; confirm every one, or that one stays
 silent.
 
@@ -316,7 +327,8 @@ Edit `deploy/aws/envs/eu-south-1-prod/terraform.tfvars`:
 - `admin_cidrs`: where you run `kubectl` from, each `/16` or narrower (a
   validation refuses anything wider);
 - `sites`: as it is (trovato.rs), or see "Adding a site";
-- `page_emails`, `morning_emails`;
+- `page_emails`, `morning_emails`, `day_emails`;
+- `origin_checker_cidrs`: leave it empty until section 15;
 - the Cloudflare ranges are current as of 2026-11-29 (section 8).
 
 The first apply runs from the management session through the account's
@@ -382,8 +394,9 @@ This adds the cluster to your kubeconfig as context `trovato` (scratch's is
 `trovato-scratch`), applies the node class and pool, makes the
 metrics-server and EFS CSI add-ons once there is a node for them (a few
 minutes), applies the load balancer class and network policy enforcement,
-installs External Secrets (chart 2.15.0) and makes the `trovato-dba`
-namespace for the database step.
+installs External Secrets (chart 2.15.0) with the rule that a namespace reads
+secrets as its own role only, and makes the `trovato-dba` namespace for the
+database step.
 
 Every script names its context (`TROVATO_ENV` picks it), so working in
 scratch never touches production whatever the current context is. The
@@ -701,9 +714,9 @@ a minute). Cloudflare's universal certificate covers `trovato.site` and
 ## 4. Deploying and rolling back
 
 The scripts call only kubectl (decision 8). The kubeconfig `platform.sh` wrote
-runs `aws eks get-token`, so for now they need a live Identity Center
-session (`aws sso login --profile trovato-prod`); a break-glass kubeconfig,
-which needs no AWS at all, does not exist yet.
+runs `aws eks get-token`, so with it they need a live Identity Center
+session (`aws sso login --profile trovato-prod`). With your break-glass file
+they need no AWS session at all (section 13).
 
 ```sh
 deploy/aws/scripts/deploy.sh trovato-rs 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
@@ -761,7 +774,7 @@ working (expand, then contract; `docs/deployment/upgrades.md`).
 ## 5. Sleeping and waking the platform
 
 The platform has two sizes (decision 14). `launch` is full size; `sleep`
-costs about half (about $300 a month against $540) for a time when the
+costs about half (about $305 a month against $545) for a time when the
 sites are quiet. The switch keeps all data and rebuilds nothing.
 
 | | launch | sleep |
@@ -874,8 +887,8 @@ bucket policy.
   ([restore runbook](../../docs/deployment/restore-runbook.md)), the last 5
   minutes of writes are gone, and AWS says to expect this to take several
   hours for a single zone database
-  (https://aws.amazon.com/rds/features/multi-az/). Nothing pages for either
-  yet. Point in time recovery and the daily backups are unchanged.
+  (https://aws.amazon.com/rds/features/multi-az/). Either pages after ten
+  minutes without writes, once section 15 is set up. Point in time recovery and the daily backups are unchanged.
 - **The failover drills.** There is nothing to fail over to, so the monthly
   job says so and does nothing. The restore drill still runs.
 - **The Valkey replica.** If the one node fails, Redis comes back empty:
@@ -1142,8 +1155,20 @@ docker buildx build --platform linux/arm64 \
 ```
 
 Without the cache, `--build-arg BASE_REGISTRY=public.ecr.aws/docker/library`
-reaches ECR Public directly. A crates.io outage needs an image with the crates
-already in it, which does not exist yet.
+reaches ECR Public directly.
+
+If crates.io or GitHub is down, build from a builder image instead: it has the
+toolchain and every crate `Cargo.lock` names, and is in the account's own
+registry once section 17 is set up. It is found by the lock file, so the fix
+must not change `Cargo.lock`:
+
+```sh
+registry=PROD_ACCOUNT_ID.dkr.ecr.eu-south-1.amazonaws.com/trovato
+docker buildx build --platform linux/arm64 \
+  --build-context chef=docker-image://$registry/builder:$(shasum -a 256 Cargo.lock | cut -c1-16) \
+  --build-arg BASE_REGISTRY=PROD_ACCOUNT_ID.dkr.ecr.eu-south-1.amazonaws.com/ecr-public/docker/library \
+  -t $registry/trovato-rs:fix-$(date +%Y%m%d%H%M) --push .
+```
 
 ## 10. Upgrading Kubernetes
 
@@ -1242,15 +1267,46 @@ If the normal way in does not work:
 
 | What failed | Way in |
 |---|---|
-| Your Identity Center session (lost key) | The second admin |
-| Identity Center itself | The management account's root (password and hardware key in the password manager), then IAM, Root access management, "Take privileged action" on the member account |
+| Your Identity Center session (lost key) | Your break-glass file, for a deploy or a rollback; the second admin for the rest |
+| Identity Center, STS or the console, and a site is down | Your break-glass file |
+| Identity Center itself, for anything else | The management account's root (password and hardware key in the password manager), then IAM, Root access management, "Take privileged action" on the member account |
 | A bucket policy locks everyone out | As above: a root session in the member account, for that one task ("Unlock an S3 bucket policy", https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-user-privileged-task.html) |
 | A KMS key policy no longer names the account | A root session cannot change a key policy; only AWS Support can restore access (https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-default.html). Every key policy here keeps the account statement; the guardrails keep the protected ones from being re-policied at all |
 | AWS's control plane in the region | Nothing to do but wait; Cloudflare keeps serving readers. Note it on the status page. |
 
 Every root sign-in pages both admins, which is expected here: say so in the
-page's thread. A Kubernetes break-glass service account, which would work with
-no AWS session at all, is designed (decision 8) and not built yet.
+page's thread.
+
+### Your break-glass file
+
+A kubeconfig whose token Kubernetes checks itself: it needs no AWS session, no
+AWS command and no Identity Center. It works from the admins' networks
+(`admin_cidrs`) and can deploy, roll back and read logs in the sites'
+namespaces, nothing else. Each admin makes their own, every month, once the
+drills are set up (section 14; their image deletes old tokens):
+
+```sh
+aws sso login --profile trovato-prod
+export AWS_PROFILE=trovato-prod
+deploy/aws/scripts/break-glass.sh jeremy "$HOME/break-glass"
+```
+
+Put the file's content in your password manager and delete the file. The token
+stops working after 30 days, and at once when you make the next. Whoever has
+it can run any image as the site, so treat it like the site's own secrets.
+Lost it: run the command again, which ends the old one.
+
+Using it, from any laptop with `kubectl`, `jq` and this repository:
+
+```sh
+export KUBECONFIG="$HOME/break-glass"     # its content, saved from the password manager, mode 600
+deploy/aws/scripts/rollback.sh trovato-rs
+deploy/aws/scripts/deploy.sh trovato-rs PROD_ACCOUNT_ID.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
+rm "$HOME/break-glass"; unset KUBECONFIG
+```
+
+After adding a site, make a new file: the old one knows only the sites that
+existed. Try it every quarter on scratch, with `TROVATO_ENV=scratch`.
 
 ## 14. The drills
 
@@ -1263,8 +1319,8 @@ both at 10:00 in Italy:
 | Failover | first Thursday | Breaks six parts of the running platform, one after another, under load, and checks that each heals by itself within its budget |
 
 A failed drill sends one email to `morning_emails`. It never pages. A drill
-that never starts (its image does not pull, a secret is missing) sends nothing
-yet: look at the results below once a month. The budgets, and why each is what
+that never starts (its image does not pull, a secret is missing) is a morning
+item too, a few days later (`JobNotRunning`, section 15). The budgets, and why each is what
 it is, are in the design's decision 20.
 
 ### Setting them up, once
@@ -1356,3 +1412,152 @@ kind of request failed and for how long:
 
 A failed restore drill: [the restore
 runbook](../../docs/deployment/restore-runbook.md#when-the-drill-fails).
+
+## 15. Alerts
+
+What reaches you, and what to do about each: `docs/deployment/on-call.md`.
+A **page** rings through quiet hours until you acknowledge it, and comes only
+for an outage that has lasted ten minutes, a database disk that is full, or
+someone breaking in. The rest is an email.
+
+Three things send them:
+
+| From | What it sees | Where it is |
+|---|---|---|
+| Grafana Cloud, outside AWS | The sites from two cities, and the servers' own numbers | `observability/` |
+| CloudWatch and EventBridge | The database, its backups, Valkey, the file copies | `modules/observability` |
+| EventBridge, from the audit trail | Security | `modules/alerts` |
+
+### Setting them up, once
+
+1. **Pushover** (https://pushover.net, $4.99 once per person and kind of
+   phone). Each admin: install the app, sign in, and let it override the
+   phone's silent mode for high priority messages. The user key is on the page
+   you see after signing in. One of you makes an application there named
+   `trovato`; its page shows the API token. On that same first page, under
+   "Your E-Mail Aliases", each admin makes two: one with **emergency**
+   priority, for `page_emails` in all three environments, and one with normal
+   priority, for `day_emails` in production's. Put them in the
+   `terraform.tfvars`, apply each environment, and confirm the subscriptions as
+   `docs/deployment/on-call.md`, "Joining", says.
+2. **Grafana Cloud** (https://grafana.com, the free plan), a stack in the EU.
+   Four values from it:
+
+   | Value | Where |
+   |---|---|
+   | The stack's address | `https://<stack>.grafana.net` |
+   | A service account token | In the stack: Administration, Users and access, Service accounts; role Admin |
+   | A Synthetic Monitoring token | In the stack: Testing & synthetics, Synthetics, Config, Access tokens |
+   | An access policy token with the one scope `metrics:write` | On grafana.com: the stack, Security, Access Policies |
+
+3. **The checks' addresses.** The outside checks ask the load balancer
+   directly, which takes Cloudflare's addresses only. Read those of the two
+   locations, Frankfurt and Paris, from
+   https://allowlists.grafana.com/synthetics , put them in
+   `origin_checker_cidrs` in `envs/eu-south-1-prod/terraform.tfvars` (each with
+   `/32`) and apply. If they ever change, the `origin` check fails while the
+   site is fine: that would page, so Grafana's list is worth a look when it
+   does.
+4. **The collector**, on the cluster. It asks for the `metrics:write` token
+   (not shown; `--token-file <file>` reads a file). The address and the user
+   number are on grafana.com, the stack, Prometheus, Details:
+
+   ```sh
+   export AWS_PROFILE=trovato-prod
+   deploy/aws/scripts/setup-observability.sh https://prometheus-prod-NN-prod-eu-west-N.grafana.net/api/prom/push 1234567
+   ```
+
+   Run it again with no arguments after adding a site.
+5. **The rules and the checks.** The tokens are typed, never on the command
+   line:
+
+   ```sh
+   export AWS_PROFILE=trovato-management
+   cd deploy/aws/observability
+   export GRAFANA_URL=https://<stack>.grafana.net
+   read -rs "GRAFANA_AUTH?Service account token: " && export GRAFANA_AUTH
+   read -rs "GRAFANA_SM_ACCESS_TOKEN?Synthetic Monitoring token: " && export GRAFANA_SM_ACCESS_TOKEN
+   read -rs "TF_VAR_pushover_app_token?Pushover application token: " && export TF_VAR_pushover_app_token
+   read -rs "TF_VAR_pushover_user_keys?User keys, as [\"first\",\"second\"]: " && export TF_VAR_pushover_user_keys
+   cat > observability.auto.tfvars <<EOF
+   site_host      = "trovato.site"
+   origin_host    = "$(kubectl --context trovato -n network get ingress trovato -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+   morning_emails = ["you@example.com"]
+   EOF
+   tofu init -var-file=../state.tfvars
+   tofu apply -var-file=../state.tfvars
+   cd ../../..
+   ```
+
+   The prompts are zsh's; in bash write `read -rsp "Token: " GRAFANA_AUTH`.
+   Commit `observability.auto.tfvars`: nothing in it is secret.
+6. **Try it.** In Grafana: Alerting, Contact points, `page`, Test. It must ring
+   through quiet hours. Then the same from AWS:
+
+   ```sh
+   export AWS_PROFILE=trovato-prod
+   aws sns publish --topic-arn arn:aws:sns:eu-south-1:PROD_ACCOUNT_ID:trovato-page --message test
+   ```
+
+The rules are `observability/rules.yaml`. After a change:
+`deploy/aws/scripts/test-observability.sh` runs them over made up outages, and
+step 5's `tofu apply` puts them in Grafana.
+
+What the free plan holds: 100,000 runs of the outside checks a month, of which
+one host uses 96,360, and 10,000 series, of which the collector sends only
+those a rule reads. A second host to check from outside needs the paid plan.
+
+## 16. The status page
+
+Upptime, in a public repository on GitHub: GitHub's machines check, its issues
+are the incidents, its pages serve it. Nothing of it is on AWS or behind
+Cloudflare (decision 12).
+
+1. On GitHub, make the organization `trovato-status` (free), then open
+   https://github.com/upptime/upptime, "Use this template", owner
+   `trovato-status`, name `trovato-status.github.io`, public, **with all
+   branches**.
+2. Give it a token: a fine-grained personal access token for that repository
+   only, with Actions, Contents, Issues, Pages and Workflows read and write.
+   Add it under the repository's Settings, Secrets and variables, Actions, as
+   `GH_PAT`.
+3. Put our settings in it:
+
+   ```sh
+   gh repo clone trovato-status/trovato-status.github.io /tmp/trovato-status
+   cp deploy/aws/observability/status-page/upptimerc.yml /tmp/trovato-status/.upptimerc.yml
+   git -C /tmp/trovato-status commit -am "What to check" && git -C /tmp/trovato-status push
+   ```
+
+4. The repository's Settings, Pages: branch `gh-pages`, once the first run has
+   made it.
+5. In Cloudflare, zone `trovato.site`: CNAME `status` to
+   `trovato-status.github.io`, **DNS only** (grey cloud).
+6. Look: https://status.trovato.site , and https://trovato-status.github.io/ ,
+   which works with Cloudflare down.
+
+To write a line during an outage: open the incident's issue in that repository
+and comment.
+
+## 17. Releases in our own registry
+
+A release of Trovato is an image on GitHub's registry. With these three
+variables set, the release workflow also copies it, digest unchanged, to
+`trovato/release` in production's registry, and puts the builder image of
+section 9 beside it. A deploy or an emergency build then needs neither GitHub
+nor crates.io.
+
+```sh
+export AWS_PROFILE=trovato-prod
+out="$(tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install)"
+gh variable set AWS_REGION --repo jeremyandrews/trovato --body eu-south-1
+gh variable set AWS_ECR_REGISTRY --repo jeremyandrews/trovato --body "$(jq -r '.release_repositories.release | split("/")[0]' <<<"$out")"
+gh variable set AWS_RELEASE_ROLE_ARN --repo jeremyandrews/trovato --body "$(jq -r '.ci_push_role_arns["jeremyandrews/trovato"]' <<<"$out")"
+```
+
+There is no key to store: AWS gives the workflow the role for an hour, by
+GitHub's own token, and the role can push images and nothing else. Whoever can
+push a `v*` tag can use it, so first restrict those tags in the repository's
+Settings, Rules, Rulesets, as section 3, step 3 does for a site's. The next
+`v*` tag fills it. The last 30 releases and 10 builders are kept, and a
+release a site runs is kept in the site's own repository too.

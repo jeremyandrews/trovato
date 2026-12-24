@@ -30,3 +30,7 @@ output "parameter_group" {
 output "security_group" {
   value = { id = aws_security_group.db.id, arn = aws_security_group.db.arn }
 }
+
+output "allocated_storage_gb" {
+  value = var.allocated_storage_gb
+}
