@@ -139,6 +139,8 @@ async fn remove_site(app: &'static TestApp, tenant: Uuid) {
     for sql in [
         "DELETE FROM file_managed WHERE tenant_id = $1",
         "DELETE FROM site_config WHERE tenant_id = $1",
+        // A theme such as Manuale gives the site tiles of its own.
+        "DELETE FROM tile WHERE tenant_id = $1",
         "DELETE FROM tenant WHERE id = $1",
         "DELETE FROM users WHERE tenant_id = $1",
     ] {
