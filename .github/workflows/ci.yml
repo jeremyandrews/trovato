@@ -2415,6 +2415,10 @@ jobs:
       # pull request can read; a pull request writing its own copy would put
       # another gigabyte against the 10 GB the repository's caches share, for
       # each pull request. So a pull request skips this step.
+      # The layer is keyed on cargo-chef's recipe, so the Dockerfile's planner
+      # stage keeps test targets out of it: listing them, a branch with a new
+      # test file matched nothing main had saved and rebuilt every dependency
+      # (B219b; scripts/ci-check-docker-recipe.sh fails if they come back).
       - name: Build the dependency layer
         if: github.event_name == 'push'
         uses: docker/build-push-action@v6
