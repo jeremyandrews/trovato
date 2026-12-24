@@ -28,12 +28,15 @@ use super::registry::ThemeInfo;
 use super::settings::{
     HEADER_IMAGE_DECORATIVE, HeaderStyle, SettingsError, ThemeOptions, ThemeSchema, ThemeSettings,
 };
+use crate::content::ItemService;
 use crate::content::file_refs::FileReferences;
 use crate::content::kind::MEDIA_KIND;
 use crate::content::media::{self, Adoption, MediaTypeSettings};
+use crate::content::moderation::{self, ModerationWorkflow};
 use crate::file::FileStorage;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, Item, UpdateItem};
+use crate::tap::UserContext;
 
 const KB: u64 = 1024;
 
@@ -694,6 +697,19 @@ pub struct Saving<'a> {
     /// The media items of other people the person may edit: only one of these,
     /// or one the person added, can be described anew.
     pub may_edit: &'a [Uuid],
+    /// What decides a new description of a moderated image. Without it a save
+    /// can describe none.
+    pub moderation: Option<Moderation<'a>>,
+}
+
+/// The rules a moderated media item is described by.
+#[derive(Debug, Clone, Copy)]
+pub struct Moderation<'a> {
+    /// The person, with the transitions they hold.
+    pub user: &'a UserContext,
+    /// The workflow of every moderated type
+    /// ([`ItemService::moderation_type_workflows`]).
+    pub workflows: &'a [(String, ModerationWorkflow)],
 }
 
 /// What a save left behind it.
@@ -749,6 +765,7 @@ pub async fn save(
         user: _,
         theme,
         may_edit: _,
+        moderation: _,
     } = saving;
     if tenant != crate::tenant_scope::write_tenant() {
         return Err(
@@ -909,6 +926,14 @@ async fn apply(
             match describe_media(tx, saving, id, alt, header.then_some(*decorative)).await? {
                 Described::Written => saved.written.push(id),
                 Described::Already => {}
+                Described::Moderated => {
+                    return Err(refusal(format!(
+                        "{} is a moderated image whose text cannot be changed here; edit its \
+                         media item, or upload a new copy.",
+                        slot.label()
+                    ))
+                    .into());
+                }
                 Described::NotTheirs => {
                     return Err(refusal(format!(
                         "{} is an image someone else added, which you may not edit; upload your \
@@ -1044,6 +1069,9 @@ enum Described {
     Already,
     /// Another person's, which this one may not edit: nothing was written.
     NotTheirs,
+    /// Moderated, and its workflow does not let this person change the text
+    /// its site shows, or a draft of it is waiting: nothing was written.
+    Moderated,
 }
 
 /// Write the media item `id`'s alternative text, and whether it is decorative
@@ -1080,9 +1108,42 @@ async fn describe_media(
     if author != saving.user && !saving.may_edit.contains(&id) {
         return Ok(Described::NotTheirs);
     }
+    let Some(rules) = saving.moderation else {
+        anyhow::bail!("a theme image described without the rules of its type");
+    };
+    let Some(item) = Item::lock_row(tx, id).await? else {
+        return Ok(Described::Already);
+    };
+    let workflow = rules
+        .workflows
+        .iter()
+        .find_map(|(of, workflow)| (*of == item.item_type).then_some(workflow));
+    let decided = match workflow {
+        None => None,
+        Some(workflow) => {
+            // The save writes the row, so a draft ahead of it would stop being
+            // the latest version; and one that has to wait as a draft is not
+            // what the person sees this form do.
+            let latest = Item::latest_revision(&mut **tx, id).await?;
+            if latest.as_ref().map(|r| r.id) != item.current_revision_id {
+                return Ok(Described::Moderated);
+            }
+            let from = ItemService::moderation_state_of(workflow, &item, latest.as_ref());
+            let row = moderation::Row {
+                status: item.status,
+                content: (),
+            };
+            let request = moderation::Request::Unnamed;
+            match moderation::apply_save(workflow, &from, request, rules.user, row, ()) {
+                Ok(saved) if !saved.forward => Some(saved),
+                _ => return Ok(Described::Moderated),
+            }
+        }
+    };
+    let state = decided.as_ref().map(|saved| saved.state.as_str());
     let input = UpdateItem {
         title: None,
-        status: None,
+        status: decided.as_ref().map(|saved| saved.row.status),
         promote: None,
         sticky: None,
         fields: Some(fields),
@@ -1091,7 +1152,8 @@ async fn describe_media(
         author_id: None,
         created: None,
     };
-    let written = Item::update_in(tx, id, saving.user, input, None, None, None, None).await?;
+    let written =
+        Item::update_in(tx, id, saving.user, input, None, state, None, None, None).await?;
     Ok(if written {
         Described::Written
     } else {

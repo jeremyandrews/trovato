@@ -14,8 +14,8 @@ could archive it.
 
 `apply_save` and `validate_workflow` in `content/moderation.rs` now hold the
 rules, as pure functions with properties over random workflows and sequences of
-saves. The form, the JSON API, scheduled publishing, `trovato import` and
-`config import` all go through them, and a save is decided again when another
+saves. The form, the JSON API, scheduled publishing, `trovato import`,
+`config import` and the alternative text of a theme's images all go through them, and a save is decided again when another
 one has moved the item before it lands. An invalid workflow is refused by
 `config import` and by the content type form with its problems listed, and is not
 used if it is already stored. The shipped `editorial` workflow decides every

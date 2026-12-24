@@ -328,6 +328,12 @@ What stands outside them:
   was ahead of the published version stays in the revision list and is no
   longer the one an edit continues.
 
+The images form of the Appearance page writes a media item's alternative text
+itself (`crates/kernel/src/theme/uploads.rs`), and asks the model like any other
+save. It cannot start a draft, so it refuses when the workflow would make one
+or one is waiting, and points to the media item. An image it uploads is a new,
+unpublished item in the workflow's default state.
+
 The model is `apply_save`, `apply_create` and `validate_workflow` in
 `crates/kernel/src/content/moderation.rs`: pure functions that every write path
 calls. The properties are in `crates/kernel/src/content/moderation_props.rs`,
@@ -340,5 +346,5 @@ PROPTEST_CASES=10000 cargo test -p trovato-kernel --lib content::moderation
 ```
 
 Rule 5 and the paths into the model need a database:
-`content_moderation_test.rs` and `moderation_workflows_test.rs`, in
-`crates/kernel/tests/`.
+`content_moderation_test.rs`, `moderation_workflows_test.rs` and
+`theme_uploads_test.rs`, in `crates/kernel/tests/`.
