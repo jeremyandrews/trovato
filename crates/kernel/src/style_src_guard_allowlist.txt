@@ -5,3 +5,10 @@
 # templates/email/: mail is never served under the kernel's CSP, and a mail
 # client needs the style inline to render at all (BL-68).
 templates/email/
+#
+# static/js/vendor/: third party files kept byte for byte as upstream ships
+# them, each pinned by its sha384 integrity hash (B364), so they cannot be
+# edited here. Editor.js's embed tool builds an iframe with style="width:100%"
+# that a browser drops under this policy, as it did when the file came from
+# the CDN; the frame keeps its width and height attributes.
+static/js/vendor/
