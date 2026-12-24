@@ -677,12 +677,13 @@ scheduled theme changes, settings import and export (BL candidates later).
   "Part (j): what this run built".
 - **Serving.** `ItemService::servable_files` keeps its rule unchanged for
   every other file (today a managed file with no item reference is served
-  only to its signed in owner or an administrator). The one addition: a file is servable to
-  anyone when it is, at that moment, the validated value of an upload setting
-  of the site that owns it (`file_managed.tenant_id`), saved for that site's current theme (`theme_settings.<resolved theme>`, not a theme saved for later), read from the per
-  tenant theme map, and the request's tenant is that site. `Permanent` status
-  alone never makes a file public. When a setting changes or the theme map
-  drops the file, the grant ends with it. A granted file is sent with
+  only to its signed in owner or an administrator), and still decides which files a person
+  may attach to an item or sees in one. The one addition is where a file's bytes
+  are asked for (`ItemService::file_access`): anyone may fetch a file that is,
+  at that moment, the validated value of an upload setting
+  of the site that owns it (`file_managed.tenant_id`), saved for that site's current theme (`theme_settings.<resolved theme>`, not a theme saved for later), and the request's tenant is that site. `Permanent` status
+  alone never makes a file public. When a setting or the site's theme
+  changes, the grant ends with it. A granted file is sent with
   `Cache-Control: private, max-age=300`, not the `public` week other files
   get, so no shared cache keeps a replaced logo or serves one site's logo
   under another site's host. Theme images are linked only by their original
@@ -4438,27 +4439,34 @@ the appearance page to every theme's header. Tests:
 `tests/admin-a11y/specs/theme-images.spec.mjs`.
 
 - **One check.** `crates/kernel/src/theme/uploads.rs` holds the rules for a
-  slot (`judge`). Every write runs it inside its own transaction, and every
-  read runs it again: the theme map resolves each site's images when it is
-  built, so a page shows only images that pass.
+  slot (`judge`). Every write runs it inside its own transaction, under the
+  site's theme lock, and every read runs it again: the theme map resolves each
+  site's images when it is built, so a page shows only images that pass. Whose
+  media item it is, beyond being the site's, is asked on a write only.
 - **The write paths**, each of which goes through that check: the images form
   (`uploads::save`, by the tool `theme_images_set`); the customise screen's
   Save, Save and use, and Reset; `trovato theme set --settings` (all through
   `choice::write_by`); and a configuration import, for the default site and
   for `--site`, which saves settings that name images after the items they
-  may name. The customise screen does not show the images yet, so its saves
+  may name, and checks only the image settings: the rest is read leniently, as
+  before, and a theme not installed yet is not known to lack the header image.
+  The customise screen does not show the images yet, so its saves
   and its Reset keep them.
 - **The form** is a section of `/admin/appearance`, "Logo and images", for the
   theme the site wears. It posts to `/admin/appearance/images`. The header
   image is there only in a theme that lists `photo`. Uploading one
   also sets the theme's header style to `photo`, the one that shows it, since
   no screen offers the style yet; Reset keeps the style with the image.
-  Changing only the words describes the same media item again, as a revision. With the Media plugin
+  Changing only the words describes the same media item again, as a revision, which for an image someone
+  else added takes the right to edit it. With the Media plugin
   off there is no type to make an image of, and the section says so.
-- **Serving.** A theme image is granted in `ItemService::servable_files`: the
-  theme map says which files may be one, and a statement at that moment says
-  whether each still is, on this request's site, for its current theme. So a
-  replaced logo stops at once on every server, and a new one starts on
+- **Serving.** A theme image is granted in `ItemService::file_access`, which
+  the file route and the image style route ask: the theme map says which files
+  may be one, and the rows at that moment say which theme the site wears and
+  whether its settings still name the file. The answer also says that the file
+  is a theme image, so a download already let through keeps its private
+  `Cache-Control` when the logo is replaced meanwhile. So a replaced logo, or
+  one of a theme no longer worn, stops at once on every server, and a new one starts on
   another server when that server's map is rebuilt, moments later. A header
   image is served while it is stored for the current theme, also when another
   header style is chosen and no page prints it.

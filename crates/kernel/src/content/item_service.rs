@@ -3417,7 +3417,7 @@ impl ItemService {
     /// FR-8 Story 3.5 — decide whether the file at `uri` may be streamed to
     /// `viewer`, and with which stored type: an uploaded image of the theme the
     /// request's site wears to anyone, any other file as
-    /// [`Self::servable_files`] decides. See [`FileAccess`].
+    /// `servable_files` decides. See [`FileAccess`].
     pub async fn file_access(&self, uri: &str, viewer: &UserContext) -> Result<FileAccess> {
         let managed = self.managed_file_refs(&[uri.to_string()], &[]).await?;
         let Some(file) = managed.into_iter().next() else {
