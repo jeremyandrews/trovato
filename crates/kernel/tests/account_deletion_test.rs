@@ -210,10 +210,24 @@ async fn cleanup(app: &TestApp, account: &Account) {
         .bind(account.item_id)
         .execute(&app.db)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(account.id)
-        .execute(&app.db)
-        .await;
+    let _ = remove_account_row(app, account.id).await;
+}
+
+/// Remove the account `id` under the last administrator guard's lock (the
+/// advisory lock `AdminGuard::begin` takes). A bare delete of an
+/// administrator could land between another deletion's two counts, in a
+/// second copy of this file on the same database: that deletion would see
+/// the last administrator gone and refuse.
+async fn remove_account_row(app: &TestApp, id: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(9401)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Re-authenticate with a password and return the refreshed cookies.
@@ -1309,14 +1323,6 @@ async fn stepped_up_then_gone(app: &TestApp, label: &str) -> (Account, String) {
     (account, cookies)
 }
 
-async fn remove_row(app: &TestApp, id: Uuid) {
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(id)
-        .execute(&app.db)
-        .await
-        .expect("remove the account's row");
-}
-
 /// The confirmation screen of an account deleted meanwhile answers as a
 /// session whose account is gone is answered, not with a server error.
 #[test]
@@ -1324,7 +1330,9 @@ fn the_confirmation_screen_of_an_account_deleted_meanwhile_asks_to_sign_in() {
     run_test(async {
         let app = shared_app().await;
         let (account, cookies) = stepped_up_then_gone(app, "delgone_view").await;
-        remove_row(app, account.id).await;
+        remove_account_row(app, account.id)
+            .await
+            .expect("remove the account's row");
         let response = app
             .request_with_cookies(
                 Request::get("/user/delete/confirm")
@@ -1347,7 +1355,9 @@ fn confirming_the_deletion_of_an_account_deleted_meanwhile_asks_to_sign_in() {
         let app = shared_app().await;
         let (account, cookies) = stepped_up_then_gone(app, "delgone_post").await;
         let (cookies, token, build) = form_token(app, &cookies, "/user/delete/confirm").await;
-        remove_row(app, account.id).await;
+        remove_account_row(app, account.id)
+            .await
+            .expect("remove the account's row");
         let response = post_form(
             app,
             &cookies,
