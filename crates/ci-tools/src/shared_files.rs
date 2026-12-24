@@ -9,7 +9,10 @@
 //!   `main`'s runs and by nothing else, so a pull request that changes it by
 //!   hand (or resolves a conflict in it by hand) gets a warning naming the
 //!   file and the one command that undoes it. The workflow's own refresh, on
-//!   its own branch or in commits it authored, gets none.
+//!   its own branch or in commits it authored, gets none. Branch name and
+//!   author email are what a pull request says of itself: the check catches
+//!   a mistake, not someone who sets out to avoid a warning, and that is
+//!   enough for a warning that blocks nothing.
 //! * a **generated** file ([`GENERATED`]) is what its command writes. Every
 //!   one listed here already has a test that fails when it no longer matches
 //!   its command ([`Generated::guard`]), so this check only prints the
@@ -31,7 +34,8 @@ pub struct BotOwned {
     pub path: &'static str,
     /// The workflow that writes it.
     pub workflow: &'static str,
-    /// The branch the workflow pushes its refresh to (a prefix).
+    /// The branch the workflow pushes its refresh to, exactly: a branch whose
+    /// name only begins with it is any other branch.
     pub branch: &'static str,
     /// The author email of the workflow's commits.
     pub author_email: &'static str,
@@ -143,7 +147,12 @@ pub fn check(root: &Path, base: Option<&str>, branch: Option<&str>) -> Result<Fi
     let base = base.filter(|b| !b.is_empty()).unwrap_or("origin/main");
     let merge_base = git_text(root, &["merge-base", base, "HEAD"])?;
     let merge_base = merge_base.trim();
-    let changed = git_text(root, &["diff", "--name-only", merge_base, "HEAD"])?;
+    // No rename detection: a renamed file is its old path deleted and its new
+    // one added, and both are changes to the file at its old path.
+    let changed = git_text(
+        root,
+        &["diff", "--name-only", "--no-renames", merge_base, "HEAD"],
+    )?;
     let range = format!("{merge_base}..HEAD");
     let mut found = Findings::default();
 
@@ -151,7 +160,7 @@ pub fn check(root: &Path, base: Option<&str>, branch: Option<&str>) -> Result<Fi
         if !changed.lines().any(|c| covers(file.path, c)) {
             continue;
         }
-        if branch.is_some_and(|b| b.starts_with(file.branch)) {
+        if branch == Some(file.branch) {
             found.notes.push(format!(
                 "{}: changed on {}'s branch {}, as it should be",
                 file.path, file.workflow, file.branch
@@ -221,7 +230,7 @@ pub fn run(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // a test fails by panicking
 mod tests {
     use super::*;
 
@@ -399,35 +408,117 @@ mod tests {
         );
     }
 
-    /// The table in AGENTS.md says what this module says: each bot owned file
-    /// is a bot owned row, and each generated file's row names its command.
-    #[test]
-    fn agents_md_states_the_same_rules() {
-        let guide = std::fs::read_to_string(crate::paths::repo_root().join("AGENTS.md")).unwrap();
-        let section = guide
+    /// What AGENTS.md's merge section says against this module: each bot
+    /// owned file is a bot owned row, and each generated file's row is a
+    /// generated row that names that file's own command.
+    fn table_problems(guide: &str) -> Vec<String> {
+        let Some(section) = guide
             .split("## When you merge `main`")
             .nth(1)
             .and_then(|s| s.split("\n## ").next())
-            .expect("AGENTS.md has a section \"When you merge `main`\"");
+        else {
+            return vec!["AGENTS.md has no section \"When you merge `main`\"".to_string()];
+        };
         let row = |path: &str| {
             section
                 .lines()
                 .find(|l| l.starts_with('|') && l.contains(&format!("`{path}`")))
-                .unwrap_or_else(|| panic!("no row for `{path}` in AGENTS.md's merge table"))
-                .to_string()
         };
+        let mut problems = Vec::new();
         for file in BOT_OWNED {
-            assert!(row(file.path).contains("bot owned"), "{}", row(file.path));
+            match row(file.path) {
+                Some(r) if r.contains("bot owned") => {}
+                Some(r) => problems.push(format!("not a bot owned row: {r}")),
+                None => problems.push(format!("no row for `{}`", file.path)),
+            }
         }
         for file in GENERATED {
-            let command = file.command.split(" -- ").next().unwrap();
-            assert!(
-                section.contains(command),
-                "AGENTS.md's merge table must name `{}` for {}",
-                file.command,
-                file.path
-            );
-            assert!(row(file.path).contains("generated"), "{}", row(file.path));
+            match row(file.path) {
+                Some(r) if r.contains("generated") && r.contains(file.command) => {}
+                Some(r) => problems.push(format!(
+                    "the row for {} must be generated and name `{}`: {r}",
+                    file.path, file.command
+                )),
+                None => problems.push(format!("no row for `{}`", file.path)),
+            }
         }
+        problems
+    }
+
+    fn agents_md() -> String {
+        std::fs::read_to_string(crate::paths::repo_root().join("AGENTS.md")).unwrap()
+    }
+
+    /// The table in AGENTS.md says what this module says.
+    #[test]
+    fn agents_md_states_the_same_rules() {
+        let problems = table_problems(&agents_md());
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// Two generated rows that trade commands are caught, though each
+    /// command is still named somewhere in the section.
+    #[test]
+    fn a_row_with_another_files_command_is_caught() {
+        let a = GENERATED[2].command;
+        let b = GENERATED[3].command;
+        let swapped = agents_md()
+            .replace(a, "\u{0}")
+            .replace(b, a)
+            .replace('\u{0}', b);
+        let problems = table_problems(&swapped);
+        assert_eq!(problems.len(), 2, "{problems:#?}");
+        assert!(problems[0].contains(GENERATED[2].path), "{problems:#?}");
+        assert!(problems[1].contains(GENERATED[3].path), "{problems:#?}");
+    }
+
+    /// The paths `scripts/changelog-check.sh` looks for before it builds this
+    /// check are the paths this module lists, so a change to one of them is
+    /// never skipped.
+    #[test]
+    fn the_scripts_prefilter_lists_every_path() {
+        let script =
+            std::fs::read_to_string(crate::paths::repo_root().join("scripts/changelog-check.sh"))
+                .unwrap();
+        let listed: Vec<&str> = script
+            .split("shared_paths=(\n")
+            .nth(1)
+            .and_then(|s| s.split("\n)").next())
+            .expect("changelog-check.sh has a shared_paths=( ... ) list")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let ours: Vec<&str> = BOT_OWNED
+            .iter()
+            .map(|f| f.path)
+            .chain(GENERATED.iter().map(|f| f.path))
+            .collect();
+        assert_eq!(listed, ours);
+    }
+
+    #[test]
+    fn a_human_edit_on_a_branch_named_like_the_bots_warns() {
+        let dir = repo();
+        let root = dir.path();
+        commit(root, PERSON, WEIGHTS, "a 10\nb 25\n");
+        let (code, out) = printed(root, Some("ci/refresh-weights-fix"));
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("::warning::"), "{out}");
+    }
+
+    #[test]
+    fn a_renamed_weights_file_warns_with_rename_detection_on() {
+        let dir = repo();
+        let root = dir.path();
+        sh(root, PERSON, &["config", "diff.renames", "true"]);
+        sh(root, PERSON, &["mv", WEIGHTS, ".config/weights.txt"]);
+        sh(root, PERSON, &["commit", "-q", "-m", "rename the weights"]);
+        let (code, out) = printed(root, Some("feature"));
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains(&format!("::warning::{WEIGHTS} is owned by")),
+            "{out}"
+        );
     }
 }

@@ -246,8 +246,10 @@ not fit in a row:
   `gather_stock_sql_test` on a stale
   `crates/kernel/tests/fixtures/stock_gather_sql.txt`, and every CI build's
   `--locked` on a `Cargo.lock` that needs an update. `cargo update --workspace`
-  resolves only what the workspace's own manifests ask for, so it never moves
-  a dependency `main` did not.
+  changes only what the merged manifests require: a dependency your branch
+  added or raised in a `Cargo.toml` resolves, and the rest stays as `main`
+  locked it. An update your branch made in `Cargo.lock` alone (`cargo update -p <crate>`)
+  is lost with your side of the file, so run that command again after it.
 - **Bot owned files.** `.config/ci-test-weights.txt` is written by
   `.github/workflows/refresh-weights.yml` from `main`'s runs, on the branch
   `ci/refresh-weights`; a feature pull request never edits it

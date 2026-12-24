@@ -93,7 +93,7 @@ never a hand merge. The detail is in
 |---|---|---|
 | `changelog.d/` | append only | Cannot conflict: one new file per pull request ([rule](CONTRIBUTING.md#changelog-entries)). |
 | `crates/kernel/migrations/` | append only | Keep both. If yours no longer sorts last: `./scripts/new-migration.sh --renumber <your file>` ([rule](CONTRIBUTING.md#adding-a-kernel-migration)). |
-| `crates/kernel/tests/tools_coverage_pending.txt` | only loses lines | Take `main`'s. Put your handler on the invoker instead of adding a line ([rule](#adding-a-route-or-an-admin-screen)). |
+| `crates/kernel/tests/tools_coverage_pending.txt` | only loses lines | Take `main`'s, then `UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test tools_coverage_test`, which deletes the lines your branch had removed. Put your handler on the invoker instead of adding a line ([rule](#adding-a-route-or-an-admin-screen)). |
 | `.config/ci-test-weights.txt` | bot owned | Take `main`'s and never edit it: `.github/workflows/refresh-weights.yml` writes it. |
 | `AGENTS.md`, the facts block | generated | Take `main`'s block, then `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test`. The prose is hand written. |
 | `docs/design/tools-coverage.md`, the generated block | generated | Take `main`'s block, then `UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test tools_coverage_test`. |

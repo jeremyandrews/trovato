@@ -311,6 +311,27 @@ fn the_merge_section_names_only_commands_that_run() {
             "package",
         ),
         (
+            // The kernel's binary, not a package.
+            "| `x` | generated | `cargo test -p trovato --test agent_guide_test` |",
+            "package `trovato`",
+        ),
+        (
+            "| `x` | generated | `cargo test -p trovato-kernel --test agent_guide_test --no-such-flag` |",
+            "`cargo test` does not take",
+        ),
+        (
+            "| `x` | generated | `cargo test -p trovato-kernel --test agent_guide_test -- --test-threds=1` |",
+            "`--test-threds=1` to the test harness",
+        ),
+        (
+            "| `x` | generated | `git checout origin/main -- x` |",
+            "`git checout`",
+        ),
+        (
+            "| `x` | generated | `git merge --no-such-flag origin/main` |",
+            "`git merge` does not take",
+        ),
+        (
             "| `x` | append only | `./scripts/new-migration.sh --no-such-flag` |",
             "does not take",
         ),

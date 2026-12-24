@@ -2661,7 +2661,11 @@ jobs:
       # warns on a hand edit of a bot owned file and never fails (B625); it
       # builds the CI tools, hence the toolchain. No rust-cache step, as in
       # the macOS job: the crate compiles faster than a cache restores.
+      # A failed install fails nothing: the script then says the check did not
+      # build, and the changelog gate runs as before. The script also builds
+      # nothing for a pull request that changes no shared file.
       - uses: dtolnay/rust-toolchain@master
+        continue-on-error: true
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Require a changelog fragment for code changes

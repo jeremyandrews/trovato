@@ -697,19 +697,96 @@ mod tests {
 /// The heading of the section [`check_merge_section`] reads.
 pub const MERGE_SECTION: &str = "## When you merge `main`";
 
-/// The directory of the Cargo package `name`, under `crates/` or `plugins/`.
-fn package_dir(root: &Path, name: &str) -> Option<PathBuf> {
-    ["crates", "plugins"]
-        .iter()
-        .filter_map(|d| fs::read_dir(root.join(d)).ok())
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .find(|dir| {
-            fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|toml| {
-                toml.lines()
-                    .any(|l| l.trim() == format!("name = \"{name}\""))
+/// A Cargo package as `cargo metadata` describes it.
+struct Package {
+    /// The directory its `Cargo.toml` is in.
+    dir: PathBuf,
+    /// Its `test` targets: name to source file.
+    tests: BTreeMap<String, PathBuf>,
+}
+
+/// The workspace's packages by name, from `cargo metadata`, read once.
+fn workspace_packages(root: &Path) -> &'static BTreeMap<String, Package> {
+    static PACKAGES: std::sync::OnceLock<BTreeMap<String, Package>> = std::sync::OnceLock::new();
+    PACKAGES.get_or_init(|| {
+        let out = cargo(root)
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .output()
+            .expect("cargo metadata runs");
+        assert!(out.status.success(), "cargo metadata: {out:?}");
+        let meta: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("cargo metadata prints JSON");
+        let path = |v: &serde_json::Value| PathBuf::from(v.as_str().unwrap_or_default());
+        meta["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let manifest = path(&p["manifest_path"]);
+                let tests = p["targets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| {
+                        t["kind"]
+                            .as_array()
+                            .is_some_and(|k| k.iter().any(|k| k == "test"))
+                    })
+                    .map(|t| {
+                        (
+                            t["name"].as_str().unwrap_or_default().to_string(),
+                            path(&t["src_path"]),
+                        )
+                    })
+                    .collect();
+                let dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+                (
+                    p["name"].as_str().unwrap_or_default().to_string(),
+                    Package { dir, tests },
+                )
             })
+            .collect()
+    })
+}
+
+/// The Cargo this test runs under, in `root`.
+fn cargo(root: &Path) -> std::process::Command {
+    let mut cmd =
+        std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(root);
+    cmd
+}
+
+/// What `program args --help` (or `-h`) prints, stdout and stderr together,
+/// whatever its exit code: git prints its usage and exits 129.
+fn help_text(root: &Path, program: &str, args: &[&str]) -> String {
+    let mut cmd = if program == "cargo" {
+        cargo(root)
+    } else {
+        let mut cmd = std::process::Command::new(program);
+        cmd.current_dir(root);
+        cmd
+    };
+    let out = cmd.args(args).output().expect("the help command runs");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// The `--flag` in `args` that `help` does not name, if one is not. A flag
+/// with a value (`--flag=value`) is looked up by its name; `--` alone is the
+/// separator, not a flag.
+fn unknown_flag<'a>(args: &[&'a str], help: &str) -> Option<&'a str> {
+    args.iter()
+        .copied()
+        .filter(|a| a.starts_with("--") && *a != "--")
+        .find(|a| {
+            let name = a.split('=').next().unwrap_or(a);
+            !help
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .any(|w| w == name)
         })
 }
 
@@ -737,13 +814,18 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 /// assignments, is `cargo`, `git` or a script under `scripts/`:
 ///
 /// * `cargo test -p <package> --test <target>`: the package exists, the
-///   target is a file in its `tests/`, and each variable set before it is
-///   read, as a string literal, by that file or by the shared fixture
-///   (`crates/kernel-test-common/src/`);
+///   target is one of its `test` targets (`cargo metadata`), and each
+///   variable set before it is read, as a string literal, by that target's
+///   file or by the shared fixture (`crates/kernel-test-common/src/`);
 /// * `cargo test -p <package> --lib <filter>`: the package exists and a
 ///   source file of it is named for the filter or declares it as a module;
 /// * any other `cargo` command is one of the subcommands Cargo ships, with
 ///   `-p` naming a package if given;
+/// * each `--flag` of a `cargo` command is one `cargo <subcommand> --help`
+///   lists, and each after ` -- ` one the test harness's `--help` lists
+///   (this binary's own: every test target here uses the standard harness);
+/// * `git <subcommand>` is one the guide has reason to name, and each
+///   `--flag` is one `git <subcommand> -h` lists;
 /// * a script exists, is executable, and names every `--flag` it is given.
 fn check_command(root: &Path, span: &str) -> Option<String> {
     let words: Vec<&str> = span.split_whitespace().collect();
@@ -787,7 +869,7 @@ fn check_command(root: &Path, span: &str) -> Option<String> {
             .map(|flag| format!("passes `{flag}`, which the script does not take"));
     }
     match program {
-        "git" => return None,
+        "git" => return check_git(root, args),
         "cargo" => {}
         _ => return None,
     }
@@ -800,19 +882,36 @@ fn check_command(root: &Path, span: &str) -> Option<String> {
             "uses `cargo {sub}`, which this check does not know"
         ));
     }
+    let (cargo_args, runner_args) = match args.iter().position(|a| *a == "--") {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[][..]),
+    };
+    if let Some(flag) = unknown_flag(cargo_args, &help_text(root, "cargo", &[sub, "--help"])) {
+        return Some(format!(
+            "passes `{flag}`, which `cargo {sub}` does not take"
+        ));
+    }
+    if !runner_args.is_empty() {
+        let exe = std::env::current_exe().expect("a test knows its own binary");
+        let help = help_text(root, &exe.to_string_lossy(), &["--help"]);
+        if let Some(flag) = unknown_flag(runner_args, &help) {
+            return Some(format!(
+                "passes `{flag}` to the test harness, which does not take it"
+            ));
+        }
+    }
     let after = |flag: &str| {
-        args.iter()
+        cargo_args
+            .iter()
             .position(|a| *a == flag)
-            .and_then(|i| args.get(i + 1))
+            .and_then(|i| cargo_args.get(i + 1))
             .copied()
     };
-    let dir = match after("-p") {
-        Some(package) => match package_dir(root, package) {
-            Some(dir) => Some(dir),
+    let package = match after("-p") {
+        Some(name) => match workspace_packages(root).get(name) {
+            Some(package) => Some(package),
             None => {
-                return Some(format!(
-                    "names the package `{package}`, which does not exist"
-                ));
+                return Some(format!("names the package `{name}`, which does not exist"));
             }
         },
         None => None,
@@ -820,20 +919,19 @@ fn check_command(root: &Path, span: &str) -> Option<String> {
     if sub != "test" {
         return (!vars.is_empty()).then(|| "sets a variable no test reads".to_string());
     }
-    let Some(dir) = dir else {
+    let Some(package) = package else {
         return Some("is a `cargo test` without `-p <package>`".to_string());
     };
     let mut readers = rust_files(&root.join("crates/kernel-test-common/src"));
     if let Some(target) = after("--test") {
-        let file = dir.join("tests").join(format!("{target}.rs"));
-        if !file.is_file() {
+        let Some(file) = package.tests.get(target) else {
             return Some(format!(
                 "names the test target `{target}`, which does not exist"
             ));
-        }
-        readers.push(file);
+        };
+        readers.push(file.clone());
     } else if let Some(filter) = after("--lib") {
-        let sources = rust_files(&dir.join("src"));
+        let sources = rust_files(&package.dir.join("src"));
         let declared = sources.iter().any(|f| {
             f.file_stem().is_some_and(|s| s == filter)
                 || fs::read_to_string(f).is_ok_and(|t| {
@@ -859,6 +957,23 @@ fn check_command(root: &Path, span: &str) -> Option<String> {
                 .any(|f| fs::read_to_string(f).is_ok_and(|t| t.contains(&format!("\"{var}\""))))
         })
         .map(|var| format!("sets `{var}`, which the test does not read"))
+}
+
+/// Why `git args` would not run as written, if it would not.
+fn check_git(root: &Path, args: &[&str]) -> Option<String> {
+    let Some(&sub) = args.first() else {
+        return Some("is `git` with no subcommand".to_string());
+    };
+    const GIT: &[&str] = &["checkout", "fetch", "merge"];
+    if !GIT.contains(&sub) {
+        return Some(format!("uses `git {sub}`, which this check does not know"));
+    }
+    let options = match args.iter().position(|a| *a == "--") {
+        Some(i) => &args[..i],
+        None => args,
+    };
+    unknown_flag(options, &help_text(root, "git", &[sub, "-h"]))
+        .map(|flag| format!("passes `{flag}`, which `git {sub}` does not take"))
 }
 
 /// Checks the section "When you merge `main`" of `AGENTS.md`: it exists,

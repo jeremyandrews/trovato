@@ -2644,6 +2644,24 @@ expect "shared files: the bot's commits on another branch do not warn" 0 sf_sile
 sf_git switch -q feature
 expect "shared files: no binary, the check is skipped and the script exits 0" 0 sf_run feature /no/such/ci-check-shared-files
 expect "shared files: no binary says it skipped" 0 grep -q 'shared files check .* skipped' "$WORK/sf.out"
+# The toolchain the Changelog Fragment job installs only for this check: a
+# failed install must not fail the job.
+sf_toolchain_optional() {
+  awk '/^  changelog:/ { job = 1; next } job && /^  [a-z]/ { job = 0 }
+       job && /uses: dtolnay\/rust-toolchain/ { getline; print; exit }' "$ROOT/.github/workflows/ci.yml" |
+    grep -qx '        continue-on-error: true'
+}
+expect "shared files: the Changelog job's toolchain step cannot fail the job" 0 sf_toolchain_optional
+sf_git switch -q -c ci/refresh-weights-fix feature
+expect "shared files: a hand edit on a branch named like the bot's exits 0" 0 sf_run ci/refresh-weights-fix
+expect "shared files: a hand edit on a branch named like the bot's warns" 0 sf_warned
+# A pull request that changes no shared file never builds the check: the
+# binary named here does not exist, and the script does not reach for it.
+sf_git switch -q -c docs-only main
+sf_commit docs/note.md "a note"
+expect "shared files: no shared file changed exits 0" 0 sf_run docs-only /no/such/ci-check-shared-files
+expect "shared files: no shared file changed, nothing built or run" 0 grep -q 'no shared file changed' "$WORK/sf.out"
+expect "shared files: no shared file changed, no skip line" 1 grep -q 'shared files check .* skipped' "$WORK/sf.out"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
