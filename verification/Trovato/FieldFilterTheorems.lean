@@ -5,9 +5,9 @@ import Trovato.FieldFilter
 
 Theorems about `Trovato.FieldFilter.apply_field_filtering`; see
 `Trovato/FieldFilter.lean`. `may name` is the viewer's field access decision on
-the item field `name`; every theorem is for a row with a `type` (every Item
-gather row has one: `add_access_columns` projects it), so the decisions are
-asked.
+the item field `name`; every theorem is for a row whose decisions are asked,
+as every Item gather row's are: the kernel selects its item's own type beside
+it (`Trovato.GatherPaging.Item.accessColumns`).
 -/
 
 namespace Trovato.FieldFilter
