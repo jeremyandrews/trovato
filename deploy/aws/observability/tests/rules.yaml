@@ -35,6 +35,20 @@ tests:
       - { eval_time: 65m, alertname: WriteProbeFailing, exp_alerts: [] }
       - { eval_time: 65m, alertname: OriginDown, exp_alerts: [] }
 
+  # The monthly drill on a quiet site: its own load is all the writes there
+  # are, so its cache and database failovers, 1 and 2 minutes and 3 apart, are
+  # a large part of the hour's.
+  - name: the failover drill, healed as it should, pages nobody
+    interval: 1m
+    input_series:
+      - { series: 'http_requests_total{site="drill",slo="write",method="POST",path="/x",status="500",pod="1"}', values: '0x65 120x3 240 360x60' }
+      - { series: 'http_requests_total{site="drill",slo="write",method="POST",path="/x",status="303",pod="1"}', values: '0x60 0+120x5 600 720 840 960 960 960 1080+120x20' }
+    alert_rule_test:
+      - { eval_time: 70m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 73m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 75m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 78m, alertname: WritesFailing, exp_alerts: [] }
+
   - name: reads that fail are not writes
     interval: 1m
     input_series:

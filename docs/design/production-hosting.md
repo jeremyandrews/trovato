@@ -790,7 +790,9 @@ BG16.
 **Page now** (Pushover emergency priority: repeats until acknowledged):
 
 1. Writes failing: the availability SLO burning at 14.4 times over an hour and
-   five minutes (2% of the month's budget in an hour) and at least 20 failed
+   (part 3) over three minutes, for ten minutes on end: a failover that healed
+   in two must page nobody, on a quiet site either (2% of the month's budget
+   in an hour), and at least 20 failed
    requests in that hour (so a handful of failures among the few writes of a
    night is a morning item), or the external check
    of `/health/ready` failing from two locations for 10 minutes, checked both

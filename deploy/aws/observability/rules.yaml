@@ -16,19 +16,21 @@ groups:
   - name: page
     rules:
       # 99.5% of writes and admin requests answer without a 5xx: this burns 2%
-      # of a month's budget in an hour. The last five minutes must be as bad,
-      # so it stops when the trouble does; and twenty failures, so that one
-      # bad request in a quiet night wakes nobody (WritesFailingSlowly).
+      # of a month's budget in an hour. The last three minutes must be as bad,
+      # and stay so for ten: a failover fails every write for two minutes and
+      # heals, and on a quiet site, or in the monthly drill, those two minutes
+      # are a large part of the hour. And twenty failures, so that one bad
+      # request in a quiet night wakes nobody (WritesFailingSlowly).
       - alert: WritesFailing
         expr: |
           sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[1h]))
             / sum by (site) (rate(http_requests_total{slo="write"}[1h])) > 14.4 * 0.005
           and
-          sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[5m]))
-            / sum by (site) (rate(http_requests_total{slo="write"}[5m])) > 14.4 * 0.005
+          sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[3m]))
+            / sum by (site) (rate(http_requests_total{slo="write"}[3m])) > 14.4 * 0.005
           and
           sum by (site) (increase(http_requests_total{slo="write",status=~"5.."}[1h])) >= 20
-        for: 5m
+        for: 10m
         labels: { severity: page }
         annotations:
           summary: "{{ $labels.site }}: writes or the admin are failing"
