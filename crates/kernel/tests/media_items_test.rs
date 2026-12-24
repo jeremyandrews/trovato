@@ -1309,6 +1309,55 @@ fn the_image_type_carries_the_published_alt_text_rule() {
     });
 }
 
+/// The plugin migration that adds the rule to an `image` type already
+/// installed keeps the site's own rules, adds the rule beside a site rule
+/// whose list holds its two conditions and more (that rule requires less), and
+/// on a second run, the rule now there, writes nothing. Run in a transaction
+/// rolled back, so the installed type is left as it was.
+#[test]
+fn the_alt_text_rule_migration_keeps_a_sites_rules_and_runs_once() {
+    const MIGRATION: &str =
+        include_str!("../../../plugins/trovato_media/migrations/006_image_alt_text_rule.sql");
+    run_test(async {
+        let app = shared_app().await;
+        let _fixture = Fixture::new(app).await;
+        let default = json!({ "required_when": { "field": "alt", "when": [
+            { "field": "decorative", "equals": "" },
+            { "field": "status", "equals": "1" }
+        ] } });
+        let own = json!({ "at_least_one": ["alt", "caption"] });
+        let narrower = json!({ "required_when": { "field": "alt", "when": [
+            { "field": "decorative", "equals": "" },
+            { "field": "status", "equals": "1" },
+            { "field": "caption", "not_empty": true }
+        ] } });
+
+        let mut tx = app.db.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE item_type SET settings = jsonb_set(settings, '{rules}', $1) \
+             WHERE type = 'image' AND plugin = 'trovato_media'",
+        )
+        .bind(json!([own, narrower]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+        assert_eq!(
+            image_rules(&mut *tx).await,
+            json!([own, narrower, default]),
+            "the site's rules are kept and the rule is added beside them"
+        );
+        sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+        assert_eq!(
+            image_rules(&mut *tx).await,
+            json!([own, narrower, default]),
+            "a second run writes nothing"
+        );
+        tx.rollback().await.unwrap();
+    });
+}
+
 /// Through the item service: a published image without `alt` and with no
 /// `decorative` value at all, or with `decorative` false, is refused; the
 /// same unpublished saves, and publishing it then is refused; a decorative
@@ -1644,4 +1693,16 @@ fn every_write_path_refuses_a_published_image_without_alt_text() {
         let stored = Item::find_by_id(&app.db, draft[0]).await.unwrap().unwrap();
         assert_eq!(stored.status, 0, "the image stayed unpublished");
     });
+}
+
+/// The installed `image` type's rules, read in `tx`.
+async fn image_rules(tx: &mut sqlx::PgConnection) -> Value {
+    let (rules,): (Value,) = sqlx::query_as(
+        "SELECT settings -> 'rules' FROM item_type \
+         WHERE type = 'image' AND plugin = 'trovato_media'",
+    )
+    .fetch_one(tx)
+    .await
+    .unwrap();
+    rules
 }
