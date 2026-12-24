@@ -940,6 +940,7 @@ fn trovato_generate_claims_what_it_writes() {
             comments: 0,
             tags: 2,
             users: 1,
+            media: 0,
             seed: 11,
             batch: 10,
             parallel: 1,

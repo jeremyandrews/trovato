@@ -80,6 +80,36 @@ change no site data). `crates/kernel/tests/tools_coverage_pending.txt` lists
 the handlers from before the rule; it never gains a line, and the guard
 `crates/ci-tools/src/bin/ci-check-pending-list.rs` fails a change that adds one.
 
+## When you merge `main`
+
+Most pull requests touch the files below, so a branch a day old conflicts in
+them. Resolve each as its row says. "Take `main`'s" is
+`git checkout origin/main -- <path>`; for a generated block in a hand written
+file, keep `main`'s side of the block. A generated file is then one command,
+never a hand merge. The detail is in
+[CONTRIBUTING.md](CONTRIBUTING.md#when-you-merge-main).
+
+| File | Kind | On a conflict |
+|---|---|---|
+| `changelog.d/` | append only | Cannot conflict: one new file per pull request ([rule](CONTRIBUTING.md#changelog-entries)). |
+| `crates/kernel/migrations/` | append only | Keep both. If yours no longer sorts last: `./scripts/new-migration.sh --renumber <your file>` ([rule](CONTRIBUTING.md#adding-a-kernel-migration)). |
+| `crates/kernel/tests/tools_coverage_pending.txt` | only loses lines | Take `main`'s, then `UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test tools_coverage_test`, which deletes the lines your branch had removed. Put your handler on the invoker instead of adding a line ([rule](#adding-a-route-or-an-admin-screen)). |
+| `.config/ci-test-weights.txt` | bot owned | Take `main`'s and never edit it: `.github/workflows/refresh-weights.yml` writes it. |
+| `AGENTS.md`, the facts block | generated | Take `main`'s block, then `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test`. The prose is hand written. |
+| `docs/design/tools-coverage.md`, the generated block | generated | Take `main`'s block, then `UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test tools_coverage_test`. |
+| `crates/kernel/tests/fixtures/performance_counts/` | generated | Take `main`'s, then `TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1`. |
+| `crates/kernel/tests/fixtures/stock_gather_sql.txt` | generated | Take `main`'s, then `UPDATE_GOLDEN=1 cargo test -p trovato-kernel --test gather_stock_sql_test`. |
+| `Cargo.lock` | generated | Take `main`'s, then `cargo update --workspace`. |
+| `.config/slow-tests.txt`, `.config/ci-budgets.txt` | append only | Keep both sides' lines; in `.config/ci-budgets.txt` the newest `suite` line stays last. |
+| `UPGRADING.md` | hand written | Keep both entries, yours first: the newest is at the top. |
+| `docs/admin/inventory.md` | hand written | Keep both sides' rows, then `cargo test -p trovato-kernel --lib admin_design_tests`. |
+| `docs/cli-reference.md`, `crates/kernel/src/main.rs`, `crates/kernel/src/state.rs`, `crates/kernel/tests/tenant_isolation_test.rs` | hand written | Keep both sides: each pull request adds its own command, field or rows. Then `cargo build`. |
+| `crates/kernel/src/tenant_scope/inventory.rs` | hand written | Keep both sides' entries, sorted by name, then `cargo test -p trovato-kernel --lib inventory`. |
+| `docs/design/themes.md`, `docs/design/hosted-tenancy.md` | hand written | Keep both: each part of a series adds its own section or table row. |
+
+`scripts/changelog-check.sh` warns, and never fails, on a pull request that
+changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
+
 ## Hard rules
 
 - The plugin contract (the WIT surface, `trovato-sdk`, the manifest semantics,

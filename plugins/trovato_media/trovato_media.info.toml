@@ -20,6 +20,7 @@ files = [
     "migrations/003_roles.sql",
     "migrations/004_media_full_lens.sql",
     "migrations/005_media_types.sql",
+    "migrations/006_image_alt_text_rule.sql",
 ]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel

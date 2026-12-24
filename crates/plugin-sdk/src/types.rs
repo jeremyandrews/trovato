@@ -776,12 +776,18 @@ impl FieldDefinition {
     /// Anchor a rule of the content type on this field, stored in
     /// `settings.rules`; the kernel lifts it into the type's rules. The rule
     /// may name any field of the type, `"title"` for the item title.
-    pub fn rule(mut self, rule: Rule) -> Self {
+    pub fn rule(self, rule: Rule) -> Self {
+        let rule = serde_json::to_value(&rule).unwrap_or(serde_json::Value::Null);
+        self.push_rule(rule)
+    }
+
+    /// Append `rule` to `settings.rules`, making `settings` an object and
+    /// `rules` a list when they are not.
+    fn push_rule(mut self, rule: serde_json::Value) -> Self {
         if !self.settings.is_object() {
             self.settings = serde_json::Value::Object(Default::default());
         }
         if let Some(settings) = self.settings.as_object_mut() {
-            let rule = serde_json::to_value(&rule).unwrap_or(serde_json::Value::Null);
             match settings.get_mut("rules") {
                 Some(serde_json::Value::Array(rules)) => rules.push(rule),
                 _ => {
@@ -790,6 +796,24 @@ impl FieldDefinition {
             }
         }
         self
+    }
+
+    /// Anchor a `required_when` rule whose `when` is a list on this field:
+    /// `field` is required while every condition of `when` holds. A
+    /// condition may read `"status"`, the item's status, compared as the form
+    /// posts it (`"1"` published, `"0"` not).
+    ///
+    /// Stored in `settings.rules` as
+    /// `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": ""}, {"field": "status", "equals": "1"}]}}`,
+    /// which the kernel reads. [`RequiredWhenRule`] holds one condition, so
+    /// a [`Rule`] cannot carry the list: it is stored as written here, and a
+    /// [`Rule`] read back from it does not parse.
+    ///
+    /// Added by BG15cb in 0.107.0.
+    pub fn required_when_all(self, field: &str, when: &[RuleCondition]) -> Self {
+        self.push_rule(serde_json::json!({
+            "required_when": { "field": field, "when": when }
+        }))
     }
 
     /// The choices a `List` field offers, stored as `settings.allowed_values`:
@@ -3991,6 +4015,29 @@ mod tests {
         assert!(
             field.visible_when_condition().is_some(),
             "other settings stay"
+        );
+    }
+
+    #[test]
+    fn required_when_all_anchors_a_list_of_conditions() {
+        let field = FieldDefinition::new("alt", FieldType::Text { max_length: None })
+            .rule(Rule::AtLeastOne(vec!["alt".into(), "title".into()]))
+            .required_when_all(
+                "alt",
+                &[
+                    RuleCondition::equals("decorative", ""),
+                    RuleCondition::equals("status", "1"),
+                ],
+            );
+        assert_eq!(
+            field.settings["rules"],
+            serde_json::json!([
+                { "at_least_one": ["alt", "title"] },
+                { "required_when": { "field": "alt", "when": [
+                    { "field": "decorative", "equals": "" },
+                    { "field": "status", "equals": "1" }
+                ] } }
+            ])
         );
     }
 
