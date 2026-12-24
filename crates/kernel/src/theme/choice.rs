@@ -626,7 +626,7 @@ pub async fn check_stored_choice(
 /// `value` as the settings of the theme `name` for `tenant`, checked as a save
 /// checks them: the theme offered to the site and installed, and the
 /// settings what [`ThemeSettings::validate`] returns. The images they name are
-/// checked by the write itself ([`uploads::check_in`]), or looked up again when
+/// checked by the write itself (`uploads::check_in`), or looked up again when
 /// they are drawn ([`uploads::resolve`]).
 pub async fn check_settings(
     pool: &sqlx::PgPool,

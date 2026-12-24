@@ -8,9 +8,9 @@
 //! One check, `judge`, decides whether a media item may stand in a slot: it
 //! is the site's, live, holds its own permanent file, is of a type and within
 //! the caps of the slot, and has the alternative text the slot needs. Every
-//! write path of theme settings runs it ([`check_in`], [`check_import`],
+//! write path of theme settings runs it (`check_in`, [`check_import`],
 //! [`save`]), and so does every read: the theme map holds only images that
-//! pass it now ([`resolve_map`]), and a file is served because it is a theme
+//! pass it now (`resolve_map`), and a file is served because it is a theme
 //! image only while it still passes ([`granted`]). An id that stops passing
 //! reads as no image, never as an error.
 
