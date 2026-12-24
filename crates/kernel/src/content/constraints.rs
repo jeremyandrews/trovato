@@ -171,12 +171,16 @@ pub fn compare_message(
 }
 
 /// The message for an empty `field` a `required_when` rule requires while
-/// `condition` has the value `equals`, or any value when `equals` is `None`.
-pub fn required_when_message(field: &str, condition: &str, equals: Option<&str>) -> String {
-    match equals {
-        Some(value) => format!("{field} is required when {condition} is {value}."),
-        None => format!("{field} is required when {condition} is filled in."),
-    }
+/// each of `conditions` holds, each in words (`"Topic is other"`, `"the item
+/// is published"`): `"Alternative text is required when Decorative is not
+/// checked and the item is published."`.
+pub fn required_when_all_message(field: &str, conditions: &[String]) -> String {
+    let joined = match conditions {
+        [] => return format!("{field} is required."),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    format!("{field} is required when {joined}.")
 }
 
 pub(crate) fn characters(n: usize) -> String {

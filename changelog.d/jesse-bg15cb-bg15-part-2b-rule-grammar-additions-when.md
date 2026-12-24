@@ -1,0 +1,1 @@
+**Behavior change:** a published image media item needs alt text or the decorative box; a write that creates or publishes one without either, or clears its alt text, is refused with the `required_when` code. A rule's `when` may list conditions that must all hold, a condition may read `status`, and `trovato generate --media N` seeds media items.

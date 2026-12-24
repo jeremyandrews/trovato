@@ -610,7 +610,7 @@ next request. How the strings are used:
 
 ```
 trovato generate --items <N> [--comments <N>] [--tags <N>] [--users <N>]
-                 [--seed <N>] [--batch <ROWS>] [--parallel <N>]
+                 [--media <N>] [--seed <N>] [--batch <ROWS>] [--parallel <N>]
                  --admin-password <PASSWORD>
 ```
 
@@ -627,7 +627,13 @@ dates, authors and tags all come from the seed and the row number. It writes:
   `topic-<n>`), two to a post;
 - `--items` published blog posts with one revision each;
 - `--comments` comments, spread over the newest posts first (default one per
-  post).
+  post);
+- `--media` media items (default 0) of the five default media types, six
+  images in ten and one each of document, video, audio and remote video,
+  each with one revision. Each item of a file source owns one file row; no
+  file is written to storage. Images are published with alt text, except one
+  in ten published as decorative without it and one in ten unpublished
+  without it. It needs `trovato_media` installed and enabled.
 
 It then sets the front page to `/blog` and analyses the tables. Every
 generated account has the `--admin-password` password, at least 12 characters.
@@ -648,6 +654,7 @@ Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
 `trovato_blog` must be on the plugin path: the posts are its `blog` type.
+`--demo` refuses every size option, `--media` included.
 
 ### Demo content
 
