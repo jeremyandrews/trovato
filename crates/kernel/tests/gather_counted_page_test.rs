@@ -798,6 +798,8 @@ fn a_counted_page_is_one_count_and_one_page_query() {
                 .count();
             assert_eq!((statements.len(), counts), (2, 1), "{statements:#?}");
         }
+        let past_the_end = item_statements(app, &definition, 180).await;
+        assert_eq!(past_the_end.len(), 1, "only the count: {past_the_end:#?}");
     });
 }
 

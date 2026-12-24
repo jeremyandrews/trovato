@@ -2091,7 +2091,14 @@ impl GatherService {
             cursor_links = Some(links);
             (rows, capped, None, None)
         } else if let Some(items) = access_checked.filter(|_| by_sql) {
-            let mut rows = Self::fetch_window(&builder, page, per_page, &mut tx).await?;
+            // Past the end there is nothing to read, and finding that out by
+            // offset would read the whole listing.
+            let start = u64::from(page.saturating_sub(1)) * u64::from(per_page);
+            let mut rows = if start < sql_total.unwrap_or(0) {
+                Self::fetch_window(&builder, page, per_page, &mut tx).await?
+            } else {
+                Vec::new()
+            };
             // The field decisions need each row's item; a row without a
             // readable id is dropped, as the scan drops it.
             rows.retain(|row| row_uuid(row).is_some());
