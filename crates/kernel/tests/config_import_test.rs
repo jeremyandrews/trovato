@@ -39,7 +39,7 @@ struct ScratchDb(trovato_test_utils::ScratchDb);
 
 impl ScratchDb {
     async fn new(label: &str) -> Self {
-        Self(common::migrated_db::migrated_scratch_db(&format!("cfgimport_{label}")).await)
+        Self(common::migrated_db::migrated_scratch_db(label).await)
     }
 
     fn pool(&self) -> &PgPool {
