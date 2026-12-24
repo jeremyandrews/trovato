@@ -1,3 +1,5 @@
+import Trovato.Permissions
+
 /-!
 # The item access rule
 
@@ -538,7 +540,41 @@ def decide_item_access (facts : AccessFacts) : AccessDecision :=
   (step_bypass facts <|> step_kind facts <|> step_stage facts <|> step_groups facts
     <|> step_published facts <|> step_plugins facts).getD (step_roles facts)
 
-/-- `decide`: the rule, under the name the theorems' prose uses. -/
-abbrev decide (facts : AccessFacts) : AccessDecision := decide_item_access facts
+/-! ## The viewer a principal is (`ViewerFacts::of` after `effective_rights`)
+
+The Rust builds the viewer from the request's `UserContext`, whose
+permissions `effective_rights` (`auth_scope.rs`, B419c) has narrowed to the
+token's scope and whose administrator flag it has dropped for a token
+without `full`. The model takes the principal instead and asks the
+permission model (`Trovato/Permissions.lean`) for each of those facts: the
+permissions are the principal's role grants that `may` allows
+(`heldPermissions`, equal to `effective_permissions`), the administrator
+flag is the one bypass, `bypassesAccess`. Only the account id and the
+role names group rules read come from the facts. -/
+
+open Trovato.Permissions in
+/-- `ViewerFacts::of` for the principal `p` under the site's role grants `g`;
+`v` gives the account id and the site role names. -/
+def viewer_of (p : Principal) (g : RoleGrants) (v : ViewerFacts) : ViewerFacts :=
+  { v with
+    authenticated := match p.kind with
+      | .Anonymous => false
+      | _ => true
+    admin := p.bypassesAccess
+    background := p.isBackground
+    permissions := heldPermissions p g }
+
+open Trovato.Permissions in
+/-- The facts with the viewer the principal `p` is. -/
+def AccessFacts.for_principal (facts : AccessFacts) (p : Principal) (g : RoleGrants) :
+    AccessFacts :=
+  { facts with viewer := viewer_of p g facts.viewer }
+
+open Trovato.Permissions in
+/-- `decide`: the rule for a principal. It asks the permission model for what
+the principal holds and decides with `decide_item_access`, so every theorem
+about `decide_item_access` holds of it. -/
+def decide (p : Principal) (g : RoleGrants) (facts : AccessFacts) : AccessDecision :=
+  decide_item_access (facts.for_principal p g)
 
 end Trovato.Access
