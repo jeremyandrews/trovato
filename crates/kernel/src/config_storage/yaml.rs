@@ -2102,7 +2102,8 @@ fn validate_item_type_fields(
 /// cardinality, and that a `CategoryReference` field holds tags of its
 /// category. Before the first write, so a refused value imports nothing, and
 /// what is written is what passed. An item the database already holds is
-/// judged as an update: a value it keeps as stored is not judged again.
+/// judged as an update: a value it keeps as stored is not judged again, and
+/// it is judged by the type it is stored as, which the write keeps.
 ///
 /// A type and a tag count when they are in the set or already in the
 /// database; the set wins, as it is what the import is about to write. One

@@ -1068,6 +1068,57 @@ fn a_config_import_saves_media_items_before_the_items_that_use_their_files() {
     });
 }
 
+/// A config import that names a stored image as another media type keeps
+/// the image's type (the import refuses only a change of kind), so it is
+/// judged by the image's rules: published without alt text, it is refused,
+/// and the stored image keeps its alt text.
+#[test]
+fn a_config_import_under_another_media_type_is_judged_by_the_stored_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let file = fixture
+            .upload("bg15cb-retyped.png", "image/png", &png(8, 8))
+            .await;
+        let image = fixture
+            .image(file, 1, json!({ "alt": "Described" }))
+            .await
+            .expect("a published image with alt text");
+        let image = image.id;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(
+            dir.path().join(format!("item.{image}.yml")),
+            format!(
+                "id: {image}\ntype: document\ntitle: bg15cb retyped\nstatus: 1\n\
+                 fields:\n  file: '{file}'\n"
+            ),
+        )
+        .unwrap();
+
+        let refused = trovato_kernel::config_storage::yaml::import_config(
+            app.config_storage().as_ref(),
+            &app.db,
+            dir.path(),
+            false,
+        )
+        .await
+        .expect_err("a published image without alt text, imported as a document");
+        let message = format!("{refused:#}");
+        assert!(
+            message.contains("Alternative text is required when"),
+            "refused by the image rule: {message}"
+        );
+        let (item_type, fields): (String, Value) =
+            sqlx::query_as("SELECT type, fields FROM item WHERE id = $1")
+                .bind(image)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(item_type, "image");
+        assert_eq!(fields["alt"], json!("Described"), "{fields}");
+    });
+}
+
 #[test]
 fn a_media_types_settings_are_checked_on_every_registry_write() {
     run_test(async {
