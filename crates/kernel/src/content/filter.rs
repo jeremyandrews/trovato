@@ -1104,7 +1104,9 @@ fn display_builder(prefix_ids: bool) -> ammonia::Builder<'static> {
         builder.generic_attribute_prefixes(["data-"].into_iter().collect());
         if !prefix_ids {
             builder.attribute_filter(|_element, attribute, value| {
-                if value.contains(SPREAD_SLOT_MARK) {
+                // A slot printed in an attribute's value or name: drop the
+                // attribute, so drawn markup never lands inside a tag.
+                if value.contains(SPREAD_SLOT_MARK) || attribute.contains(SPREAD_SLOT_MARK) {
                     return None;
                 }
                 match attribute {

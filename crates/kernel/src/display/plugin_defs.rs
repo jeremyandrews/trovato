@@ -13,6 +13,10 @@
 //! - `lens_layouts/<name>.toml`, a lens layout with its regions, drawn
 //!   through `templates/lens/layouts/<name>.html` ([`layout`]).
 //!
+//! A plugin display template is named for a definition the same plugin
+//! declares, and no plugin ships a lens template ([`template_name_problem`]):
+//! no plugin template draws in place of the kernel's or another plugin's.
+//!
 //! Spreads and looks go into the same registries the kernel's own do
 //! ([`super::spread::install`], [`super::looks::install`]), read by the
 //! same reader with `deny_unknown_fields` and the shared settings schema.
@@ -25,7 +29,7 @@
 //! A plugin's display templates are read under the plugin rules of the
 //! template lint ([`super::lint::check_plugin`]): by the theme engine for
 //! every file under a plugin's `templates/spreads/`, `templates/looks/` and
-//! `templates/lens/` ([`plugin_template_root`]), and here for each
+//! `templates/lens/layouts/` ([`plugin_template_root`]), and here for each
 //! definition's template and what it includes, so a definition whose
 //! template is refused is disabled with it. Nothing here runs at render
 //! time, and nothing calls a plugin: the definitions are data.
@@ -196,6 +200,80 @@ pub fn own_template(root: &Path, name: &str) -> bool {
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
         && root.join(name).is_file()
+}
+
+/// What a plugin display template draws, by the directory it is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drawn {
+    Spread,
+    Look,
+    Layout,
+}
+
+/// The definition a display template's name belongs to: `spreads/<name>`,
+/// `spreads/<name>--<gather>`, `spreads/<name>/<part>` and the same under
+/// `looks/` and `lens/layouts/`. `Err` for a name under `lens/` outside
+/// `lens/layouts/`: a plugin presets lenses as data and ships no lens
+/// template, so no plugin markup reaches an item page undrawn by the plan.
+fn template_owner(name: &str) -> Result<Option<(Drawn, &str)>, String> {
+    let (drawn, rest) = if let Some(rest) = name.strip_prefix("spreads/") {
+        (Drawn::Spread, rest)
+    } else if let Some(rest) = name.strip_prefix("looks/") {
+        (Drawn::Look, rest)
+    } else if let Some(rest) = name.strip_prefix(LAYOUT_TEMPLATES) {
+        (Drawn::Layout, rest)
+    } else if name.starts_with("lens/") {
+        return Err(format!(
+            "templates/{name}: a plugin ships no lens template (a lens preset is data, and a layout's template is under {LAYOUT_TEMPLATES})"
+        ));
+    } else {
+        return Ok(None);
+    };
+    let stem = rest.split(['/', '.']).next().unwrap_or_default();
+    let stem = stem.split("--").next().unwrap_or_default();
+    Ok(Some((drawn, stem)))
+}
+
+/// Why the plugin `plugin` may not ship the display template `name`, or
+/// `None` when it may: its name must belong to a spread, look or layout the
+/// same plugin declares and the kernel loaded, so no plugin's template draws
+/// in place of the kernel's or another plugin's (a `spreads/grid--front.html`
+/// would otherwise draw a kernel grid). Read by the theme engine as it loads
+/// each plugin display template, after [`load`].
+pub fn template_name_problem(plugin: &str, name: &str) -> Option<String> {
+    let owns = |drawn: Drawn, stem: &str| match drawn {
+        Drawn::Spread => spread::find(stem).and_then(Spread::plugin) == Some(plugin),
+        Drawn::Look => looks::find(stem).and_then(Look::plugin) == Some(plugin),
+        Drawn::Layout => layout(stem).is_some_and(|l| l.plugin == plugin),
+    };
+    template_name_check(name, &owns)
+}
+
+/// [`template_name_problem`] with the registries as `owns`.
+fn template_name_check(name: &str, owns: &dyn Fn(Drawn, &str) -> bool) -> Option<String> {
+    match template_owner(name) {
+        Err(problem) => Some(problem),
+        Ok(None) => None,
+        Ok(Some((drawn, stem))) if owns(drawn, stem) => None,
+        Ok(Some((drawn, stem))) => Some(format!(
+            "templates/{name}: '{stem}' is no {} this plugin declares: a plugin's display template is named for one of its own definitions",
+            match drawn {
+                Drawn::Spread => "spread",
+                Drawn::Look => "look",
+                Drawn::Layout => "lens layout",
+            }
+        )),
+    }
+}
+
+/// Refuse a definition whose template is not named for it.
+fn check_template_name(name: &str, template: &str) -> Result<(), String> {
+    match template_owner(template) {
+        Ok(Some((_, stem))) if stem == name => Ok(()),
+        _ => Err(format!(
+            "its template {template} is not named for it: a plugin's template is <dir>/{name}.html, <dir>/{name}--<suffix>.html or under <dir>/{name}/"
+        )),
+    }
 }
 
 /// Warnings already given by [`warn_once`].
@@ -374,6 +452,7 @@ fn check_spread(spread: &Spread, plugins: &[PluginDir]) -> Result<(), String> {
         return Err("its plugin is not enabled".to_string());
     };
     check_settings(spread.schema())?;
+    check_template_name(spread.name(), spread.template())?;
     check_template(plugin, plugins, spread.template())?;
     check_stylesheets(plugin, spread.stylesheets())?;
     let static_dir = plugin.dir.join("static");
@@ -402,6 +481,7 @@ fn check_look(look: &Look, plugins: &[PluginDir]) -> Result<(), String> {
         return Err("its plugin is not enabled".to_string());
     };
     check_settings(look.schema())?;
+    check_template_name(look.name(), look.template())?;
     check_template(plugin, plugins, look.template())?;
     check_stylesheets(plugin, look.stylesheets())
 }
@@ -683,6 +763,39 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_plugin_display_template_is_named_for_its_own_definition() {
+        let owns = |drawn: Drawn, stem: &str| {
+            matches!(
+                (drawn, stem),
+                (Drawn::Spread, "ribbon") | (Drawn::Look, "initials") | (Drawn::Layout, "badge")
+            )
+        };
+        for ok in [
+            "spreads/ribbon.html",
+            "spreads/ribbon--people.html",
+            "spreads/ribbon/item.html",
+            "looks/initials.html",
+            "lens/layouts/badge.html",
+            "pb/promo-cards.html",
+        ] {
+            assert_eq!(template_name_check(ok, &owns), None, "{ok}");
+        }
+        for (bad, wanted) in [
+            ("spreads/grid--front.html", "'grid' is no spread"),
+            ("spreads/strip.html", "'strip' is no spread"),
+            ("looks/title.html", "'title' is no look"),
+            ("lens/layouts/stack.html", "'stack' is no lens layout"),
+            ("lens/full--article.html", "ships no lens template"),
+            ("lens/card.html", "ships no lens template"),
+        ] {
+            let problem = template_name_check(bad, &owns).unwrap_or_default();
+            assert!(problem.contains(wanted), "{bad}: {problem}");
+        }
+        assert!(check_template_name("ribbon", "spreads/ribbon.html").is_ok());
+        assert!(check_template_name("ribbon", "spreads/tiles.html").is_err());
     }
 
     #[test]

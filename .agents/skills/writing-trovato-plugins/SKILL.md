@@ -126,8 +126,13 @@ render time ([docs/design/display.md](../../../docs/design/display.md), section
   `row.html`, `field.html` and `group.html` of the display tree;
   `include`, `import` and `extends` only of the plugin's own display
   templates; no inline `<script>`, `<style>`, `style` attribute, `on*`
-  attribute or `javascript:` address. Autoescape stays on. What a spread's,
-  look's or layout's template writes passes the display sanitiser too.
+  attribute, `javascript:` address, or `base`, `meta`, `link`, `iframe`,
+  `object`, `embed`, `form`, `template`, `svg` or `math` element. Autoescape
+  stays on. What a spread's, look's or layout's template writes passes the
+  display sanitiser too.
+- **Names.** A display template is named for one of the plugin's own
+  definitions (`spreads/<spread>.html`, `spreads/<spread>--<gather>.html`,
+  partials under `spreads/<spread>/`); a plugin ships no lens template.
 - **Refusals** disable only the definition, with an error in the startup log
   naming the file and the reason: a kernel name (`grid`, `card`, `title`,
   `stack`), the same name in two plugins (both lose it), an unknown key, a bad

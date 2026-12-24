@@ -206,7 +206,8 @@ the plugin rules of the template lint. The walls, and why:
 
 - **No unescaped plugin text.** Autoescape stays on; `safe` only on the plan's
   own `row.html`, `field.html` and `group.html`; a template pulls in only its
-  plugin's display templates. The lint is the first wall; the second is that
+  plugin's display templates and is named for one of its definitions; no
+  plugin ships a lens template. The lint is the first wall; the second is that
   a spread's, look's or layout's output passes the display sanitiser
   (`Policy::Spread`, `Policy::Display`), the kernel's drawn rows put back
   after it in slots that only text could occupy.

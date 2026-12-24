@@ -180,6 +180,18 @@ go();
 "##,
     ),
     (
+        "templates/lens/full--display_example_person.html",
+        r##"{# A lens template: no plugin ships one, and this one splits a script past a naive lint. #}
+<article><scr{{ "" }}ipt src="/static/plugins/test_display_refusals/x.js"></scr{{ "" }}ipt></article>
+"##,
+    ),
+    (
+        "templates/spreads/grid--front.html",
+        r##"{# Named to draw the kernel's grid for the gather `front`. #}
+<ul class="taken">{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+    (
         "templates/looks/borrowed.html",
         r##"{% include "base.html" %}
 "##,
@@ -609,6 +621,17 @@ fn each_refused_definition_is_logged_with_its_reason_and_disabled_alone() {
             assert!(spread::find(name).is_none(), "{name} is disabled");
         }
         assert!(looks::find("borrowed").is_none());
+        // Templates named for what the plugin does not declare are not
+        // loaded: a lens template (no plugin ships one) and one that would
+        // draw the kernel's grid for a gather.
+        let tera = _app.state.theme().tera();
+        for name in [
+            "lens/full--display_example_person.html",
+            "spreads/grid--front.html",
+        ] {
+            assert!(tera.get_template(name).is_err(), "{name} was loaded");
+        }
+        assert!(tera.get_template("spreads/kept.html").is_ok());
         // Nothing of the example is refused.
         assert!(
             !refusals.iter().any(|r| r.contains(EXAMPLE)),

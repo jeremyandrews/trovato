@@ -110,6 +110,15 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_printed_as_an_attribute_name_loses_the_attribute() {
+        let mut slots = Slots::new();
+        let row = slots.slot("<div class=\"lens\">x</div>".into());
+        let page = format!("<li data-{row} class=\"x\">ok</li>");
+        let cleaned = slots.clean(&page);
+        assert_eq!(cleaned, "<li class=\"x\">ok</li>");
+    }
+
+    #[test]
     fn the_templates_own_markup_is_cleaned() {
         let slots = Slots::new();
         for (bad, gone) in [

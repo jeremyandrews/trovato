@@ -1796,10 +1796,16 @@ Section 8 shipped as written, with these paths and departures:
   start replaces whole; renders read them without a lock held across the
   render. `plugin_defs::refusals` holds what was refused, as logged.
 - **Templates** resolve from the plugin's `templates/` on the search path as
-  before: `templates/spreads/`, `templates/looks/`, and `templates/lens/`
-  (lens templates for its types, and `lens/layouts/<name>.html` for its
-  layouts), the kernel's names. A definition whose template another enabled
-  plugin also ships is refused, as that file would draw in its place.
+  before: `templates/spreads/`, `templates/looks/` and
+  `templates/lens/layouts/`, the kernel's names. A plugin display template
+  is named for a definition the same plugin declares (`<dir>/<name>.html`,
+  `<dir>/<name>--<suffix>.html`, or under `<dir>/<name>/`), and no plugin
+  ships a lens template (`lens/<lens>...`): its presets are data, drawn by
+  the kernel's lens templates. So no plugin template draws in place of the
+  kernel's or another plugin's (a `spreads/grid--front.html` would draw the
+  kernel's grid for the gather `front`), and no plugin markup reaches an item
+  page except through a cleaned look or layout. A definition whose template
+  another enabled plugin also ships is refused.
 - **Duplicates.** A plugin naming a kernel spread, look or layout is refused
   and the kernel's is kept; two plugins declaring one name both lose it,
   each refusal naming every file.
@@ -1817,15 +1823,19 @@ Section 8 shipped as written, with these paths and departures:
   on `row.html`, `field.html` and `group.html` reached through a loop over the
   display tree, `include`, `import` and `extends` only of the plugin's own
   display templates named literally, and no inline `<script>`, `<style>`,
-  `style` attribute, `on*` attribute or `javascript:` address. The theme
-  engine applies it to every file under a plugin's display directories; the
-  loader applies it to each definition's template and what it includes.
+  `style` attribute, `on*` attribute, `javascript:` address, or `base`,
+  `meta`, `link`, `iframe`, `object`, `embed`, `form`, `template`, `svg` or
+  `math` element, the markup read with every tag removed so a tag cannot
+  split a word past it (`<scr{{ "" }}ipt>`). The theme engine applies it,
+  and the naming rule above, to every file under a plugin's display
+  directories; the loader applies it to each definition's template and what
+  it includes.
 - **The second wall.** Every spread's template output, kernel and plugin,
   passes `Policy::Spread`: `Policy::Display` with ids as the spread wrote
   them (a spread names its rows for its behaviour and pager). The rows and
   cells it places are put in the context as slot markers and put back after
   cleaning (`display/walls.rs`), so the plan's markup is not rewritten, and a
-  slot printed inside an attribute loses the attribute. A plugin look's
+  slot printed inside an attribute's value or name loses the attribute. A plugin look's
   output passes `Policy::Display`; a plugin layout's passes `Policy::Spread`
   with its fields and groups as slots. Kernel looks are not cleaned again, so
   `full` stays byte identical.

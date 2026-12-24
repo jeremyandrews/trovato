@@ -67,6 +67,29 @@ fn allowed(expression: &str, tree: &std::collections::HashSet<String>) -> bool {
 /// string literal inside it may hold `}}` or `{#`, and a `{# ... #}` comment
 /// outside any tag is skipped. Each byte is read once.
 fn tags(source: &str) -> Vec<(usize, &str)> {
+    spans(source)
+        .into_iter()
+        .filter(|span| !span.comment)
+        .map(|span| {
+            (
+                span.line,
+                source.get(span.start..span.end).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// One Tera tag or comment of a template: where it starts and ends, and the
+/// line it starts on.
+struct Span {
+    line: usize,
+    start: usize,
+    end: usize,
+    comment: bool,
+}
+
+/// Every Tera tag and comment of `source`, read as [`tags`] reads them.
+fn spans(source: &str) -> Vec<Span> {
     let bytes = source.as_bytes();
     let mut found = Vec::new();
     let mut line = 1;
@@ -87,6 +110,12 @@ fn tags(source: &str) -> Vec<(usize, &str)> {
             b'%' => b"%}",
             b'#' => {
                 let to = find(bytes, k + 2, b"#}").map_or(bytes.len(), |end| end + 2);
+                found.push(Span {
+                    line,
+                    start: k,
+                    end: to,
+                    comment: true,
+                });
                 skip(&mut k, to, &mut line);
                 continue;
             }
@@ -116,7 +145,12 @@ fn tags(source: &str) -> Vec<(usize, &str)> {
             j += 1;
         }
         // Delimiters are ASCII, so `start` and `end` are char boundaries.
-        found.push((line, source.get(start..end).unwrap_or_default()));
+        found.push(Span {
+            line,
+            start,
+            end,
+            comment: false,
+        });
         skip(&mut k, end, &mut line);
     }
     found
@@ -185,7 +219,12 @@ static PLUGIN_MARKUP: LazyLock<Option<Vec<(regex::Regex, &'static str)>>> = Lazy
             "a `<style>` element: stylesheets are declared in the definition",
         ),
         (
-            r#"(?i)(?:^|[\s"'/;}])on(?:[a-z]|\{\{)[a-z0-9_{}\s.|()"'-]*?\s*="#,
+            r"(?i)<\s*(base|meta|link|iframe|frame|object|embed|form|template|svg|math)\b",
+            "an element a display template may not carry (`base`, `meta`, `link`, `iframe`, `object`, `embed`, `form`, `template`, `svg`, `math`)",
+        ),
+        (
+            // Read with the tags removed, so `on{{ x }}=` arrives as `on=`.
+            r#"(?i)(?:^|[\s"'/;}])on(?:[a-z0-9_-]+\s*)?="#,
             "an event handler attribute (`on...=`): behaviour comes from a module, never inline",
         ),
         (
@@ -200,23 +239,21 @@ static PLUGIN_MARKUP: LazyLock<Option<Vec<(regex::Regex, &'static str)>>> = Lazy
         .collect()
 });
 
-/// `source` with every `{# ... #}` comment outside a tag blanked, newlines
-/// kept, so offsets and line numbers still match the file.
-fn without_comments(source: &str) -> String {
+/// The markup of `source` as the template writes it around its tags: every
+/// Tera tag and comment removed (read as [`tags`] reads them, a string
+/// inside a tag included) and only its newlines kept, so line numbers still
+/// match the file. Removing a tag joins what it split, so `<scr{{ "" }}ipt>`
+/// and `on{{ x }}click=` read as the markup a browser would see.
+fn markup_text(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(start) = rest.find("{#") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start..];
-        let end = after.find("#}").map_or(after.len(), |e| e + 2);
-        out.extend(
-            after[..end]
-                .chars()
-                .map(|c| if c == '\n' { '\n' } else { ' ' }),
-        );
-        rest = &after[end..];
+    let mut at = 0;
+    for span in spans(source) {
+        out.push_str(source.get(at..span.start).unwrap_or_default());
+        let removed = source.get(span.start..span.end).unwrap_or_default();
+        out.extend(removed.chars().filter(|c| *c == '\n'));
+        at = span.end;
     }
-    out.push_str(rest);
+    out.push_str(source.get(at..).unwrap_or_default());
     out
 }
 
@@ -272,7 +309,7 @@ pub fn check_plugin(source: &str, own: &dyn Fn(&str) -> bool) -> Vec<String> {
             }
         }
     }
-    let text = without_comments(source);
+    let text = markup_text(source);
     for (pattern, message) in markup {
         for found in pattern.find_iter(&text) {
             problems.push(format!("line {}: {message}", line_of(&text, found.start())));
@@ -478,6 +515,41 @@ mod tests {
             ("<li style=\"color: red\">", "`style` attribute"),
             ("<style>li { color: red }</style>", "`<style>` element"),
             ("<a href=\"javascript:go()\">", "`javascript:`"),
+        ] {
+            let problems = check_plugin(bad, &own);
+            assert!(
+                problems.iter().any(|p| p.contains(wanted)),
+                "{bad}: {problems:?}"
+            );
+        }
+        // A tag splitting the markup, or a comment marker inside a string,
+        // hides nothing: the markup is read with every tag removed.
+        for (bad, wanted) in [
+            (
+                "<scr{{ \"\" }}ipt src=\"/x.js\"></scr{{ \"\" }}ipt>",
+                "inline `<script>`",
+            ),
+            (
+                "{{ \"{#\" }}<script src=\"https://cdn.example/x.js\"></script>{{ \"#}\" }}",
+                "inline `<script>`",
+            ),
+            (
+                "<li on{% if true %}{% endif %}click=\"go()\">",
+                "event handler",
+            ),
+            ("<li st{{ \"\" }}yle=\"color: red\">", "`style` attribute"),
+            (
+                "<form action=\"https://elsewhere.example/\">",
+                "may not carry",
+            ),
+            (
+                "<base href=\"https://elsewhere.example/\">",
+                "may not carry",
+            ),
+            (
+                "<iframe src=\"https://elsewhere.example/\"></iframe>",
+                "may not carry",
+            ),
         ] {
             let problems = check_plugin(bad, &own);
             assert!(

@@ -784,10 +784,19 @@ fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
     // A plugin's display template is read under the plugin rules: `safe`
     // only on the tree's row, field and group markup, includes only of its
     // own display templates, no inline script, style or event handler.
+    // Its name must belong to a definition the same plugin declares, so it
+    // never draws in place of the kernel's or another plugin's template, and
+    // no plugin ships a lens template.
     let problems = match crate::display::plugin_defs::plugin_template_root(path) {
-        Some((root, _)) => crate::display::lint::check_plugin(&source, &|n| {
-            crate::display::plugin_defs::own_template(root, n)
-        }),
+        Some((root, plugin)) => {
+            let mut problems = crate::display::lint::check_plugin(&source, &|n| {
+                crate::display::plugin_defs::own_template(root, n)
+            });
+            problems.extend(crate::display::plugin_defs::template_name_problem(
+                plugin, name,
+            ));
+            problems
+        }
         None => crate::display::lint::check(&source),
     };
     if problems.is_empty() {

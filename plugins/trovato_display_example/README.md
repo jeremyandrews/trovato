@@ -126,8 +126,13 @@ definition that:
 - has a template that prints anything but `row.html`, `field.html` or
   `group.html` with `safe`, pulls in a template that is not one of the
   plugin's own display templates, or carries an inline `<script>`, a
-  `<style>`, a `style` attribute, an `on...=` attribute or a `javascript:`
-  address;
+  `<style>`, a `style` attribute, an `on...=` attribute, a `javascript:`
+  address, or a `base`, `meta`, `link`, `iframe`, `object`, `embed`, `form`,
+  `template`, `svg` or `math` element;
+- has a template not named for it (`spreads/<name>.html`,
+  `spreads/<name>--<gather>.html`, or a partial under `spreads/<name>/`; the
+  same under `looks/` and `lens/layouts/`). A plugin ships no lens template:
+  its lens presets are drawn by the kernel's;
 - ships a module that imports from another origin.
 
 Only that definition is disabled; the site and every other definition keep
