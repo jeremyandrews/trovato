@@ -1,0 +1,1 @@
+`gather_relationship_plan_test` failed when any older transaction was open in the test database, because `VACUUM` could then mark no page all visible and the planner priced the follow feed's index only scan too high; its seed is now written with `COPY ... FREEZE`, which waits for no other session, and is checked before any plan is read.
