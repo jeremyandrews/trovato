@@ -1246,9 +1246,7 @@ async fn deletable_user(
         return Err(render_error("Cannot delete your own account."));
     }
 
-    let Some(target_user) = state.users().find_by_id(user_id).await.ok().flatten() else {
-        return Err(render_not_found());
-    };
+    let target_user = found_target(state.users().find_by_id(user_id).await, user_id)?;
 
     // A service account (`system`, `deleted user`) is not deleted by hand: the
     // kernel needs it to own background work and kept content.
@@ -1267,6 +1265,26 @@ async fn deletable_user(
         ));
     }
     Ok(target_user)
+}
+
+/// The account `user_id` a delete or cancel page acts on, from its lookup:
+/// 404 when there is no such account (deleted meanwhile, or never there), and
+/// a logged 500 when the database could not say.
+// The refusal is the page's own response, returned as `deletable_user` and
+// `cancel_refusal` return theirs; boxing it would only be unboxed there.
+#[allow(clippy::result_large_err)]
+fn found_target(
+    lookup: anyhow::Result<Option<User>>,
+    user_id: uuid::Uuid,
+) -> Result<User, Response> {
+    match lookup {
+        Ok(Some(user)) => Ok(user),
+        Ok(None) => Err(render_not_found()),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user_id, "failed to load the account acted on");
+            Err(render_server_error("Could not load the account."))
+        }
+    }
 }
 
 /// The form that deletes the account `user_id`, with a Cancel link back to
@@ -1482,16 +1500,10 @@ async fn cancel_refusal(
     // A service account (`system`, `deleted user`) is not a person who could
     // be cancelled: blocking it changes nothing, and unpublishing or
     // reassigning what it holds would undo what the kernel keeps there.
-    let Some(target) = state
-        .users()
-        .find_by_id(target_id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|t| !t.is_service())
-    else {
+    let target = found_target(state.users().find_by_id(target_id).await, target_id)?;
+    if target.is_service() {
         return Err(render_not_found());
-    };
+    }
     if !may_act_on(state, &actor, &target).await {
         return Err(render_forbidden(
             "You may not cancel an account holding permissions you do not.",
@@ -2902,6 +2914,19 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing account is the page's 404; a failed lookup is a logged 500,
+    /// never passed off as a missing account.
+    #[test]
+    fn a_target_lookup_tells_a_missing_account_from_a_database_failure() {
+        let id = uuid::Uuid::now_v7();
+        let missing = found_target(Ok(None), id).err().map(|r| r.status());
+        assert_eq!(missing, Some(axum::http::StatusCode::NOT_FOUND));
+        let failed = found_target(Err(anyhow::anyhow!("connection reset")), id)
+            .err()
+            .map(|r| r.status());
+        assert_eq!(failed, Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR));
+    }
 
     /// The people list's default sort is served by its index: the collation
     /// the migration creates is the one `natural!` names, and the index's

@@ -469,9 +469,9 @@ fn a_comment_on_someone_elses_item_is_released_or_deleted_by_its_type() {
     });
 }
 
-/// An account made, signed in as nobody, and removed again: the id of an
-/// account that no longer exists, as a page reached through a stale link
-/// sees it once another administrator (or another test) has deleted it.
+/// An account made, loaded, and its row removed again: the id of an account
+/// that no longer exists, as a page that loaded it sees it once another
+/// administrator (or another test) has deleted it.
 async fn vanished_account(app: &TestApp) -> Uuid {
     let name = common::username("b575au_gone");
     app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
@@ -488,6 +488,13 @@ async fn vanished_account(app: &TestApp) -> Uuid {
         .fetch_one(&app.db)
         .await
         .unwrap();
+    // Loaded first, so the account cache still holds it once its row is gone:
+    // the page finds it as it did a moment before the deletion, and only the
+    // steps after that load see it missing.
+    assert!(
+        app.state.users().find_by_id(id).await.unwrap().is_some(),
+        "the account loads before its row is removed"
+    );
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(id)
         .execute(&app.db)
