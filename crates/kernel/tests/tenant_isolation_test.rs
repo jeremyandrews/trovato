@@ -7916,7 +7916,8 @@ fn membership_never_reveals_the_networks_accounts() {
             failures.push(format!("a deleted account kept {left} site roles"));
         }
 
-        // The network's account list stays the network's, on A's host,
+        // The network's accounts stay the network's on A's host, whose People
+        // list is of A's accounts only,
         // even when A's owner role is given the permission behind the
         // service's back.
         let owner_role: Uuid = sqlx::query_scalar(
@@ -7938,13 +7939,19 @@ fn membership_never_reveals_the_networks_accounts() {
         let cookies = login_as(app, &host_a, &owner.name).await;
         for path in [
             "/admin/people".to_string(),
-            format!("/admin/people?name={}", stranger.name),
+            format!("/admin/people?q={}", stranger.name),
             format!("/user/{}", stranger.id),
         ] {
             let (status, body) = send(app, &host_a, &cookies, Method::GET, &path, None).await;
-            if status == StatusCode::OK
+            // The owner's own People list is open to them (BG138): it lists
+            // A's accounts, and a search for the stranger finds nobody. It
+            // shows the words searched for in its filter, so the stranger is
+            // looked for by the address.
+            let people = path.starts_with("/admin/people");
+            if (status == StatusCode::OK) != people
                 || body.contains(&stranger.mail)
-                || body.contains(&stranger.name)
+                || body.contains(&stranger.id.to_string())
+                || (!people && body.contains(&stranger.name))
             {
                 failures.push(format!("A's owner read {path}: {status}"));
             }
@@ -11100,6 +11107,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/people/{none}/cancel"),
     ("POST", "/admin/people/{none}/delete"),
     ("POST", "/admin/people/{none}/edit"),
+    ("POST", "/admin/people/{none}/password-reset"),
+    ("POST", "/admin/people/{none}/unlock"),
     ("POST", "/admin/preferences"),
     ("POST", "/admin/recovery"),
     ("POST", "/admin/reports/cron"),

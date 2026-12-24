@@ -21,6 +21,7 @@ pub mod proposals;
 mod registry;
 pub mod surface_allowlist;
 pub mod theme_ops;
+pub mod user_ops;
 
 pub use builtin::is_staged_revision;
 pub use definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};

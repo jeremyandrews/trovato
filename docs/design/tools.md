@@ -280,6 +280,8 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `oauth_client_revoke` | destructive | `administer oauth clients` |
 | `oauth_registration_set` | write | `administer oauth clients` |
 | `oauth_consent_revoke` | destructive | `access content` (the caller's own consents only) |
+| `user_unlock` | write | `administer users`; on a site's own host `administer site members`, over that site's accounts (an account whose permissions the caller all holds) |
+| `user_password_reset_send` | write | `administer site members`, on a site's own host only (the same accounts) |
 | `proposal_get` | read | `access content` (a caller sees only its own proposals) |
 
 ## JSON routes as adapters (B419d, in progress)

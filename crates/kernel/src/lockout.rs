@@ -15,11 +15,20 @@
 //! itself, because login matches usernames case-insensitively: `Admin`, `admin`
 //! and ` ADMIN ` are one account and must be one counter, and no caller can
 //! forget to normalise.
+//!
+//! A person signs in by username or by email address, and a lock is on what
+//! was typed. So whoever holds the *account* ([`LockoutService::clear_account`],
+//! [`LockoutService::account_locks`]) works on both, in the account's own
+//! tenant.
 
+use std::collections::HashMap;
+
+use crate::models::User;
 use crate::redis_conn::BoundedRedis;
 use anyhow::{Context, Result};
 use redis::AsyncCommands;
 use redis::Client as RedisClient;
+use uuid::Uuid;
 
 /// Failed attempts from one address before that address is locked out of the
 /// account.
@@ -188,6 +197,118 @@ impl LockoutService {
         Ok(())
     }
 
+    /// Clear every lock and failure counter of `user`, typed as the username
+    /// or as the email address, in the account's own tenant whatever the
+    /// current scope. Returns whether there was a lock.
+    ///
+    /// The `login` rate limit is a second refusal: five attempts a minute from
+    /// one address, whoever they are for, and five wrong passwords spend it.
+    /// So the bucket of each address that was locked out of this account is
+    /// emptied too. That gives a guesser nothing: a lock takes as many
+    /// attempts as the bucket gives back.
+    ///
+    /// # Errors
+    ///
+    /// When Redis cannot be reached; some of the keys may then be cleared.
+    pub async fn clear_account(&self, user: &User) -> Result<bool> {
+        crate::tenant_scope::scope(scope_of(user), async {
+            let mut locked = false;
+            for typed in typed_forms(user) {
+                let mut conn = self.conn().await?;
+                let everywhere: bool = conn
+                    .exists(lockout_key(typed))
+                    .await
+                    .context("failed to read the account lock")?;
+                locked |= everywhere;
+                let ips: Vec<String> = conn
+                    .smembers(ips_key(typed))
+                    .await
+                    .context("failed to read the attempting addresses")?;
+                for ip in &ips {
+                    let here: bool = conn
+                        .exists(pair_lockout_key(typed, ip))
+                        .await
+                        .context("failed to read an address's lock")?;
+                    if here {
+                        locked = true;
+                        conn.del::<_, ()>(crate::middleware::rate_limit::counter_key("login", ip))
+                            .await
+                            .context("failed to empty an address's sign in limit")?;
+                    }
+                }
+                drop(conn);
+                self.clear_all(typed).await?;
+            }
+            Ok(locked)
+        })
+        .await
+    }
+
+    /// Which of `users` have a sign in lock now, and for how many seconds
+    /// more: the longest of the account's locks, by either name it is typed
+    /// as and from whichever address. In two round trips, whatever their
+    /// number.
+    ///
+    /// # Errors
+    ///
+    /// When Redis cannot be reached.
+    pub async fn account_locks(&self, users: &[User]) -> Result<HashMap<Uuid, u64>> {
+        // Each account's typed forms, by the keys of its own tenant.
+        let mut keys: Vec<(Uuid, String, String, String)> = Vec::new();
+        for user in users {
+            crate::tenant_scope::scope(scope_of(user), async {
+                for typed in typed_forms(user) {
+                    // The name part every address's key ends with.
+                    let name = normalize(typed);
+                    keys.push((user.id, lockout_key(typed), ips_key(typed), name));
+                }
+            })
+            .await;
+        }
+        let mut locks = HashMap::new();
+        if keys.is_empty() {
+            return Ok(locks);
+        }
+        let mut keep = |id: Uuid, ttl: i64| {
+            if let Ok(ttl) = u64::try_from(ttl)
+                && ttl > 0
+            {
+                let longest = locks.entry(id).or_insert(ttl);
+                *longest = ttl.max(*longest);
+            }
+        };
+        let mut conn = self.conn().await?;
+        let mut pipe = redis::pipe();
+        for (_, lock, ips, _) in &keys {
+            pipe.ttl(lock).smembers(ips);
+        }
+        let found: Vec<redis::Value> = pipe
+            .query_async(&mut conn)
+            .await
+            .context("failed to read the sign in locks")?;
+        let mut pairs = redis::pipe();
+        let mut paired = Vec::new();
+        for ((id, _, _, name), answer) in keys.iter().zip(found.chunks(2)) {
+            let [ttl, ips] = answer else { continue };
+            keep(*id, redis::from_redis_value(ttl).unwrap_or(0));
+            let ips: Vec<String> = redis::from_redis_value(ips).unwrap_or_default();
+            for ip in ips {
+                pairs.ttl(pair_lockout_key_of(name, &ip));
+                paired.push(*id);
+            }
+        }
+        if !paired.is_empty() {
+            let ttls: Vec<i64> = pairs
+                .query_async(&mut conn)
+                .await
+                .context("failed to read the addresses' locks")?;
+            for (id, ttl) in paired.into_iter().zip(ttls) {
+                keep(id, ttl);
+            }
+        }
+        Ok(locks)
+    }
+
     /// Remaining lockout time in seconds for `username` from `client_ip`, the
     /// longer of the address lock and the account lock, or `None` if neither.
     pub async fn get_lockout_remaining(
@@ -255,10 +376,30 @@ fn pair_attempts_key(username: &str, client_ip: &str) -> String {
 
 /// Lock for one address.
 fn pair_lockout_key(username: &str, client_ip: &str) -> String {
-    format!("lockout:pair:locked:{client_ip}|{}", normalize(username))
+    pair_lockout_key_of(&normalize(username), client_ip)
 }
 
-/// The addresses with failure state for an account, for [`LockoutService::clear_all`].
+/// [`pair_lockout_key`] for a name already normalised.
+fn pair_lockout_key_of(name: &str, client_ip: &str) -> String {
+    format!("lockout:pair:locked:{client_ip}|{name}")
+}
+
+/// What a person may type to sign in as `user`: the username, and the email
+/// address when there is one.
+fn typed_forms(user: &User) -> impl Iterator<Item = &str> {
+    std::iter::once(user.name.as_str()).chain(user.mail_address())
+}
+
+/// The scope of a request on `user`'s own host, whose keys theirs are.
+fn scope_of(user: &User) -> crate::tenant_scope::Scope {
+    crate::tenant_scope::Scope {
+        tenant: user.tenant_id,
+        network_host: user.tenant_id == crate::models::tenant::DEFAULT_TENANT_ID,
+    }
+}
+
+/// The addresses with failure state for an account, for
+/// [`LockoutService::clear_all`] and [`LockoutService::clear_account`].
 fn ips_key(username: &str) -> String {
     format!("lockout:ips:{}", normalize(username))
 }

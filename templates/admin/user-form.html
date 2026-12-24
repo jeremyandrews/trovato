@@ -2,13 +2,31 @@
 {% import "admin/macros/tabs.html" as tabs %}
 
 {#- The add and edit user page. `form` is the user form
-    (routes::admin_user::user_form), `user_name` the name it shows. -#}
+    (routes::admin_user::user_form), `user_name` the name it shows. On the edit
+    page `locked_until` and `unlock_form` are there while sign in is locked, and
+    `reset_form` on a site's own host (routes::admin_user::add_sign_in_card). -#}
 
 {% block page_title %}{% if editing %}{{ t(s="Edit user {name}", name=user_name) }}{% else %}{{ t(s="Add user") }}{% endif %}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{% if editing %}{{ t(s="Change this account's name, email address, password, status and roles.") }}{% else %}{{ t(s="Create an account and choose its roles.") }}{% endif %}</p>{% endblock page_intro %}
 {% block local_tasks %}{% if local_tasks is defined %}{{ tabs::tab_bar(local_tasks=local_tasks) }}{% endif %}{% endblock local_tasks %}
 
 {% block content %}
+{% if notice %}
+<div class="notice notice--status" role="status">{{ notice }}</div>
+{% endif %}
+{% if locked_until is defined or reset_form is defined %}
+<section class="admin-card sign-in-card" aria-labelledby="sign-in-heading">
+    <h2 id="sign-in-heading">{{ t(s="Sign in") }}</h2>
+    {% if locked_until is defined %}
+    <div class="notice notice--warning"><strong class="notice__label">{{ t(s="Locked:") }}</strong> {{ t(s="Sign in is locked until {time}", time=admin_time_text(ts=locked_until)) }}. {{ t(s="Too many wrong passwords were typed for this account. A new password clears the lock too.") }}</div>
+    {{ unlock_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {% endif %}
+    {% if reset_form is defined %}
+    <p>{{ t(s="Mail this person a link to choose a new password.") }}</p>
+    {{ reset_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {% endif %}
+</section>
+{% endif %}
 <div class="admin-card">
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>

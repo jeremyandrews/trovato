@@ -1642,6 +1642,7 @@ impl AppState {
             audit_trail.clone(),
             files.clone(),
         ));
+        users.set_lockout(lockout.clone());
 
         // Late-bind the user service into gather (B166): gather is constructed
         // before UserService, so it holds a OnceLock this fills, same as the
