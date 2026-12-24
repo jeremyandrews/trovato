@@ -4,7 +4,8 @@
 # without `hosted` renders byte for byte what it always did (testdata/golden),
 # a hosted site renders the network's settings and its cron, and a host list
 # with a wildcard and apexes from two zones renders one ingress rule per host,
-# and a site with an entry in mail-transport.json mails through that plugin.
+# and a site mails through Postmark, or over SES when its entry in
+# mail-transport.json says so.
 # No tofu, no cluster. Run by scripts/ci-infra-check.sh.
 #
 #   deploy/aws/scripts/test-render-site.sh
@@ -84,17 +85,58 @@ if diff <(mail_lines "$HERE/../sites/network/30-config.yaml") <(mail_lines "$con
 else
     bad "the committed network manifest and a render differ in mail"; sed 's/^/     /' "$WORK/diff"
 fi
-# route <json> <dir>: render network with this routes file.
-route() { printf '%s' "$1" >"$WORK/routes.json"; MAIL_ROUTES="$WORK/routes.json" render network "$2" 2>/dev/null; }
-route '{}' "$WORK/noroute"
-none="$WORK/noroute/network/30-config.yaml"
-has "a hosted site without an entry keeps SES" "$none" '  SMTP_HOST: "email-smtp.eu-south-1.amazonaws.com"'
-lacks "and starts without any plugin" "$none" "SLOT_MAIL_TRANSPORT"
-route '{"network":"plugin:trovato_mail_postmark,builtin"}' "$WORK/chain"
+# (f) a site with no entry mails through Postmark too: the servers name the
+# plugin and read its token from their Secret, which takes it from the
+# install's mail secret, and nothing is left of SES (its host, its credentials,
+# its port).
+plain="$WORK/plain/trovato-rs"
+has "a site without an entry mails through Postmark" "$plain/30-config.yaml" '  SLOT_MAIL_TRANSPORT: "plugin:trovato_mail_postmark"'
+has "and keeps its From address" "$plain/30-config.yaml" '  SMTP_FROM_EMAIL: "noreply@trovato.rs"'
+lacks "and has no SMTP host" "$plain/30-config.yaml" "SMTP_HOST"
+lacks "and no SMTP credential" "$plain/20-secrets.yaml" "smtp_"
+has "its Secret holds the Postmark token as the plugin's variable" "$plain/20-secrets.yaml" '        TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_MAIL_POSTMARK_SERVER_TOKEN_VALUE: "{{ .postmark_server_token }}"'
+if awk '/secretKey: postmark_server_token/ { k = NR } k && NR == k + 2 && /key: trovato\/shared\/mail$/ { s = 1 } k && NR == k + 3 && /property: postmark_server_token$/ { p = 1 } END { exit !(s && p) }' "$plain/20-secrets.yaml"; then
+    ok "taken from the install's mail secret"
+else
+    bad "the Postmark token does not come from trovato/shared/mail"
+fi
+if awk '/envFrom:/ { e = 1 } e && /secretRef:/ { s = NR } s && NR == s + 1 && /name: trovato$/ { found = 1 } END { exit !found }' "$plain/50-deployment.yaml"; then
+    ok "the servers read that Secret"
+else
+    bad "the Deployment does not read the Secret trovato"
+fi
+has "the pods reach Postmark's API over HTTPS" "$plain/90-network-policy.yaml" '        - port: 443'
+lacks "and no SMTP port is open" "$plain/90-network-policy.yaml" "port: 587"
+mailjob="$plain/mail-job.yaml.template"
+if [[ -f "$mailjob" ]]; then
+    ok "a job sets the plugin up"
+    if awk '/- name: SLOT_MAIL_TRANSPORT/ { n = NR } n && NR == n + 1 && /value: builtin/ { found = 1 } END { exit !found }' "$mailjob"; then ok "and starts before the plugin is enabled"; else bad "the mail job names the plugin it is there to enable"; fi
+else
+    bad "no mail-job.yaml.template: nothing enables the plugin before the servers start"
+fi
+# SES, only where an entry asks for it and the install has it on.
+ses="$(jq '.smtp_user_name = "trovato-ses-smtp"' "$HERE/testdata/install-output.json")"
+# route <json> <dir> <site> <install output>: render with this routes file.
+route() {
+    printf '%s' "$1" >"$WORK/routes.json"
+    MAIL_ROUTES="$WORK/routes.json" INSTALL_JSON="$4" SITES_DIR="$2" \
+        bash "$HERE/render-site.sh" "$3" "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/$3@$DIGEST" >"$WORK/route.out" 2>&1
+}
+off="$(cat "$HERE/testdata/install-output.json")"
+if route '{"trovato-rs":"builtin"}' "$WORK/noses" trovato-rs "$off"; then bad "builtin renders with SES off"; else ok "builtin is refused while SES is off"; fi
+if grep -q 'trovato-rs mails over SES (builtin), which is off here: set ses_enabled = true' "$WORK/route.out"; then ok "and says what to do"; else bad "it does not say what to do: $(cat "$WORK/route.out")"; fi
+route '{"trovato-rs":"builtin"}' "$WORK/ses" trovato-rs "$ses"
+sesd="$WORK/ses/trovato-rs"
+has "builtin mails over SES" "$sesd/30-config.yaml" '  SMTP_HOST: "email-smtp.eu-south-1.amazonaws.com"'
+has "with its credentials" "$sesd/20-secrets.yaml" '        SMTP_USERNAME: "{{ .smtp_username }}"'
+has "and its port open" "$sesd/90-network-policy.yaml" '        - port: 587'
+lacks "and no Postmark token" "$sesd/20-secrets.yaml" "postmark"
+[[ ! -e "$sesd/mail-job.yaml.template" ]] && ok "and no job for the plugin" || bad "a site on SES has the Postmark job"
+route '{"network":"plugin:trovato_mail_postmark,builtin"}' "$WORK/chain" network "$ses"
 chain="$WORK/chain/network/30-config.yaml"
 has "a chain is set as written" "$chain" '  SLOT_MAIL_TRANSPORT: "plugin:trovato_mail_postmark,builtin"'
 has "and builtin in it keeps the SMTP host" "$chain" '  SMTP_HOST: "email-smtp.eu-south-1.amazonaws.com"'
-if route '{"network":"postmark"}' "$WORK/badroute"; then bad "a route that names no provider is taken"; else ok "a route that names no provider is refused"; fi
+if route '{"network":"postmark"}' "$WORK/badroute" network "$ses"; then bad "a route that names no provider is taken"; else ok "a route that names no provider is refused"; fi
 # Rendering a plain site into a directory that held a hosted one's cron removes it.
 mkdir -p "$WORK/stale/trovato-rs" && echo stale >"$WORK/stale/trovato-rs/85-cron.yaml"
 render trovato-rs "$WORK/stale"

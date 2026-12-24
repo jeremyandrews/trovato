@@ -18,3 +18,15 @@ output "master_secret_arn" {
 output "kms_key_arn" {
   value = aws_kms_key.db.arn
 }
+
+output "subnet_group" {
+  value = { name = aws_db_subnet_group.this.name, arn = aws_db_subnet_group.this.arn }
+}
+
+output "parameter_group" {
+  value = { name = aws_db_parameter_group.this.name, arn = aws_db_parameter_group.this.arn }
+}
+
+output "security_group" {
+  value = { id = aws_security_group.db.id, arn = aws_security_group.db.arn }
+}

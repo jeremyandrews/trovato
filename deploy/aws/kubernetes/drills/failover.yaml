@@ -1,0 +1,70 @@
+# The failover drills (failover-drill.sh): the first Thursday of the month,
+# 10:00 in Italy, never the day of the restore drill, one part after another. As
+# with that one, the job starts every Thursday and does nothing after the 7th;
+# asleep it says so and does nothing.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: failover-drill
+  namespace: trovato-drill
+spec:
+  schedule: "0 10 * * 4"
+  timeZone: Europe/Rome
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 14400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: failover-drill
+          annotations:
+            karpenter.sh/do-not-disrupt: "true"
+        spec:
+          serviceAccountName: failover-drill
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          # Time to undo what it did, when it is stopped.
+          terminationGracePeriodSeconds: 120
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: drill
+              image: ${OPS_IMAGE}
+              command:
+                - sh
+                - -c
+                - 'if [ "$FORCE" != yes ] && [ "$(TZ=Europe/Rome date +%-d)" -gt 7 ]; then echo "not the first Thursday of the month"; exit 0; fi; exec /ops/failover-drill.sh "$DRILL"'
+              envFrom:
+                - configMapRef: { name: drills }
+                - secretRef: { name: failover-drill }
+              env:
+                - name: FORCE
+                  value: "no"
+                - name: DRILL
+                  value: all
+                - name: NODE_NAME
+                  valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+                - name: JOB_NAME
+                  valueFrom: { fieldRef: { fieldPath: "metadata.labels['batch.kubernetes.io/job-name']" } }
+                - { name: HOME, value: /tmp }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests: { cpu: 100m, memory: 128Mi }
+                limits: { memory: 512Mi }
+              volumeMounts:
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - { name: tmp, emptyDir: {} }

@@ -1,0 +1,26 @@
+# What the two drills work on, from tofu's outputs. Nothing here is secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: drills
+  namespace: trovato-drill
+data:
+  AWS_REGION: "${AWS_REGION}"
+  MORNING_TOPIC_ARN: "${MORNING_TOPIC_ARN}"
+  SITE: "${SITE}"
+  SITE_NAME: "${SITE}"
+  # The database: the instance that is failed over, and that a copy is made of.
+  SOURCE_DB: "${SOURCE_DB}"
+  DB_NAME: "${DB_NAME}"
+  DB_SUBNET_GROUP: "${DB_SUBNET_GROUP}"
+  DB_SECURITY_GROUP: "${DB_SECURITY_GROUP}"
+  DB_PARAMETER_GROUP: "${DB_PARAMETER_GROUP}"
+  SOURCE_BUCKET: "${SOURCE_BUCKET}"
+  DRILL_BUCKET: "${DRILL_BUCKET}"
+  SMOKE_HOST: "${LOAD_HOST}"
+  # The failover drills.
+  CACHE_GROUP: "${CACHE_GROUP}"
+  CLUSTER_ARN: "${CLUSTER_ARN}"
+  FIS_TEMPLATES: '${FIS_TEMPLATES}'
+  LOAD_HOST: "${LOAD_HOST}"
+  RESULTS_CONFIGMAP: failover-drill-results

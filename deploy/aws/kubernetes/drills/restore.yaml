@@ -1,0 +1,107 @@
+# The restore drill (restore-drill.sh): the first Wednesday of the month, 10:00
+# in Italy, awake or asleep. cron has no "first Wednesday" (a day of the month
+# and a weekday together mean either), so the job starts every Wednesday and
+# does nothing after the 7th.
+#
+# The restored site and its Valkey run beside the drill in the same pod, as
+# sidecars: the copy is reachable from nowhere else and goes with the pod.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: restore-drill
+  namespace: trovato-drill
+  labels:
+    trovato.io/site: ${SITE}
+spec:
+  schedule: "0 10 * * 3"
+  timeZone: Europe/Rome
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # A drill that failed is looked at, not repeated.
+      backoffLimit: 0
+      activeDeadlineSeconds: 14400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: restore-drill
+          annotations:
+            # Not moved to another node half way.
+            karpenter.sh/do-not-disrupt: "true"
+        spec:
+          serviceAccountName: restore-drill
+          restartPolicy: Never
+          # Time to delete what it made, when it is stopped.
+          terminationGracePeriodSeconds: 120
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            - name: valkey
+              restartPolicy: Always
+              image: public.ecr.aws/valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1
+              command: ["valkey-server", "--bind", "127.0.0.1", "--save", "", "--dir", "/tmp"]
+              securityContext: &locked
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { memory: 256Mi }
+              volumeMounts:
+                - { name: valkey, mountPath: /tmp }
+            # The site from the image that serves today (deploy.sh keeps it in
+            # step), started by site.sh once the drill has restored its database.
+            - name: trovato
+              restartPolicy: Always
+              image: ${IMAGE}
+              command: ["sh", "-c", "until [ -e /drill/env ]; do sleep 1; done; exec sh /drill/site.sh"]
+              envFrom:
+                - configMapRef: { name: restore-drill-site }
+              securityContext: *locked
+              resources:
+                requests: { cpu: 250m, memory: 384Mi }
+                limits: { memory: 1Gi }
+              volumeMounts:
+                - { name: share, mountPath: /drill }
+                - { name: site-tmp, mountPath: /tmp }
+                - { name: rds-ca, mountPath: /etc/rds-ca, readOnly: true }
+          containers:
+            - name: drill
+              image: ${OPS_IMAGE}
+              command:
+                - sh
+                - -c
+                - 'if [ "$FORCE" != yes ] && [ "$(TZ=Europe/Rome date +%-d)" -gt 7 ]; then echo "not the first Wednesday of the month"; exit 0; fi; exec /ops/restore-drill.sh'
+              envFrom:
+                - configMapRef: { name: drills }
+                - secretRef: { name: restore-drill }
+              env:
+                - name: FORCE
+                  value: "no"
+                - name: JOB_NAME
+                  valueFrom: { fieldRef: { fieldPath: "metadata.labels['batch.kubernetes.io/job-name']" } }
+                - { name: SHARE, value: /drill }
+                - { name: HOME, value: /tmp }
+              securityContext: *locked
+              resources:
+                requests: { cpu: 100m, memory: 256Mi }
+                limits: { memory: 1Gi }
+              volumeMounts:
+                - { name: share, mountPath: /drill }
+                - { name: tmp, mountPath: /tmp }
+                - { name: rds-ca, mountPath: /etc/rds-ca, readOnly: true }
+          volumes:
+            - { name: share, emptyDir: { medium: Memory, sizeLimit: 16Mi } }
+            - { name: tmp, emptyDir: {} }
+            - { name: site-tmp, emptyDir: {} }
+            - { name: valkey, emptyDir: {} }
+            - { name: rds-ca, configMap: { name: rds-ca } }

@@ -46,6 +46,7 @@ module "global" {
   global                 = true
   guardduty              = true
   operator_role_patterns = local.operators
+  smtp_user_name         = "trovato-ses-smtp"
 }
 
 module "regional" {
@@ -54,6 +55,7 @@ module "regional" {
   account_id             = "$ACCT"
   global                 = false
   operator_role_patterns = local.operators
+  drill_role_patterns    = ["arn:aws:sts::$ACCT:assumed-role/trovato-drill-restore/*"]
 }
 
 locals {
@@ -87,15 +89,19 @@ rules() {
           if $x | has("wildcard") then
             ($v | type) == "string" and
             ($v | test("^" + ($x.wildcard | gsub("[.+?^${}()|\\[\\]\\\\]"; "\\\\" + .) | gsub("\\*"; ".*")) + "$"))
+          elif $x | has("exists") then ($v != null) == $x.exists
+          elif ($x["anything-but"] | type) == "object" and ($x["anything-but"] | has("prefix")) then
+            ($v | type) == "string" and ($v | startswith($x["anything-but"].prefix) | not)
           elif $x | has("anything-but") then
             ($v != null) and ([$x["anything-but"].wildcard[] | . as $w | leaf({wildcard: $w}; $v)] | any | not)
           else false end
         else $x == $v end;
       def m($p; $e):
         if ($p | type) == "object" then
-          ($e | type) == "object" and ($p | to_entries | all(. as $kv |
+          ($e // {}) as $e | ($e | type) == "object" and ($p | to_entries | all(. as $kv |
             if ($kv.value | type) == "array" and ($kv.value | length) == 1 and ($kv.value[0] | type) == "object" and ($kv.value[0] | has("exists"))
             then ($e | has($kv.key)) == $kv.value[0].exists
+            elif [$kv.value | .. | objects | select(.exists == false)] != [] then m($kv.value; $e[$kv.key])
             else ($e | has($kv.key)) and m($kv.value; $e[$kv.key]) end))
         else
           ($e | type) as $t | (if $t == "array" then $e[] else $e end) as $v | any($p[]; leaf(.; $v))
@@ -145,6 +151,28 @@ check "f) the service role event matches no morning rule" eks "-morning-" ""
 check "f) a service role's IAM change matches no rule" iamsvc "-" ""
 check "b) AWSServiceRoleForSSO provisioning stays a morning item" ssoprov "-morning-" "g-morning-iam-by-operator"
 check "b) ...and pages nobody" ssoprov "-page-" ""
+
+# BG16e: the SMTP user's rule is only where SES is on.
+event smtpapi aws.s3 "$API" s3.amazonaws.com ListBuckets IAMUser "arn:aws:iam::$ACCT:user/smtp" "" '{readOnly: true, userIdentity: {userName: "trovato-ses-smtp"}}'
+check "g) the SMTP key against an API pages where SES is on, and has no rule where it is off" smtpapi "-page-" "g-page-smtp-key-used-on-an-api"
+
+# BG16e: the restore drill deletes its own copy of the database unannounced;
+# anyone else's deletion, and anything else that role did, still pages.
+DRILL="arn:aws:sts::$ACCT:assumed-role/trovato-drill-restore/eks-trovato"
+event drilldelete aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "$DRILL" "" '{requestParameters: {dBInstanceIdentifier: "drill-20270106090012"}}'
+event drilltries aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "$DRILL" "" '{errorCode: "AccessDenied", requestParameters: {dBInstanceIdentifier: "trovato"}}'
+event drilldenied aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "$DRILL" "" '{errorCode: "AccessDenied", requestParameters: null}'
+event drillkey aws.kms "$API" kms.amazonaws.com ScheduleKeyDeletion AssumedRole "$DRILL" "" '{errorCode: "AccessDenied"}'
+event failoverkey aws.kms "$API" kms.amazonaws.com ScheduleKeyDeletion AssumedRole "arn:aws:sts::$ACCT:assumed-role/trovato-drill-failover/eks-trovato" "" '{errorCode: "AccessDenied"}'
+event otherdelete aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "arn:aws:sts::$ACCT:assumed-role/CiRole/run"
+event drillrule aws.events "$API" events.amazonaws.com DeleteRule AssumedRole "$DRILL"
+check "h) the restore drill deleting its copy alerts nobody" drilldelete "-" ""
+check "h) its role asking to delete the site's database pages" drilltries "-page-" "r-page-restore-drill-deleted-other"
+check "h) and so does a refused call that does not say which" drilldenied "-page-" "r-page-restore-drill-deleted-other"
+check "h) and any other tampering it tries" drillkey "r-page-restore" "r-page-restore-drill-changed-more"
+check "h) the failover drill's role is exempt from nothing" failoverkey "r-page-audit" "r-page-audit-or-backup-by-other"
+check "h) another role deleting a database pages" otherdelete "-page-" "r-page-audit-or-backup-by-other"
+check "h) the drill role touching an alert rule still pages" drillrule "r-page-" "r-page-alerting-by-other"
 
 # BG107: root pages on what matters, once per console visit.
 ROOT_ARN="arn:aws:iam::953326304502:root"

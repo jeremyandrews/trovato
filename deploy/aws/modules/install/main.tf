@@ -25,6 +25,10 @@ locals {
     # Identity Center provisioning the admins' role.
     "arn:${local.partition}:sts::${local.account_id}:assumed-role/AWSServiceRoleForSSO/*",
   ]
+  # The drills' roles (modules/drills), by name: the module needs the sites,
+  # and the sites' buckets need the role.
+  drill_restore_role_arn = "arn:${local.partition}:iam::${local.account_id}:role/${var.name}-drill-restore"
+  drill_session_patterns = ["arn:${local.partition}:sts::${local.account_id}:assumed-role/${var.name}-drill-restore/*"]
 }
 
 # The admins' Identity Center role in this account, for cluster access. It
@@ -98,6 +102,7 @@ module "shared" {
   cloudflare_ipv4           = var.cloudflare_ipv4
   cloudflare_ipv6           = var.cloudflare_ipv6
   origin_checker_cidrs      = var.origin_checker_cidrs
+  nat_public_ip             = module.network.nat_public_ip
   scratch                   = var.scratch
 }
 
@@ -121,7 +126,7 @@ module "site" {
   external_secrets_role_arn   = module.shared.external_secrets_role_arn
   shared_secret_arns          = [for n in values(module.shared.shared_secret_names) : "arn:${local.partition}:secretsmanager:${local.region}:${local.account_id}:secret:${n}-*"]
   efs_id                      = module.shared.efs_id
-  extra_bucket_principal_arns = local.operator_role_arn_patterns
+  extra_bucket_principal_arns = concat(local.operator_role_arn_patterns, [local.drill_restore_role_arn])
   scratch                     = var.scratch
 }
 
@@ -136,13 +141,20 @@ module "backup" {
   scratch       = var.scratch
 }
 
+# SES, only when a site mails over it (ses_enabled, off by default): mail goes
+# through Postmark (decision 6 (part 3)).
 module "mail" {
   source          = "../mail"
+  count           = var.ses_enabled ? 1 : 0
   name            = var.name
   sending_domains = distinct([for s in values(var.sites) : s.mail_domain])
   nat_public_ip   = module.network.nat_public_ip
   smtp_user_name  = "${var.name}-ses-smtp"
-  scratch         = var.scratch
+}
+
+moved {
+  from = module.mail
+  to   = module.mail[0]
 }
 
 module "github_oidc" {
@@ -188,7 +200,8 @@ module "alerts_home" {
   global                 = false
   guardduty              = true
   operator_role_patterns = local.operator_session_patterns
-  smtp_user_name         = module.mail.smtp_user_name
+  drill_role_patterns    = local.drill_session_patterns
+  smtp_user_name         = one(module.mail[*].smtp_user_name)
   page_emails            = var.page_emails
   morning_emails         = var.morning_emails
 }
@@ -202,7 +215,8 @@ module "alerts_global" {
   account_id             = local.account_id
   global                 = true
   operator_role_patterns = local.operator_session_patterns
-  smtp_user_name         = module.mail.smtp_user_name
+  drill_role_patterns    = local.drill_session_patterns
+  smtp_user_name         = one(module.mail[*].smtp_user_name)
   page_emails            = var.page_emails
   morning_emails         = var.morning_emails
 }
@@ -218,7 +232,37 @@ module "alerts_copy" {
   account_id             = local.account_id
   global                 = false
   operator_role_patterns = local.operator_session_patterns
-  smtp_user_name         = module.mail.smtp_user_name
+  drill_role_patterns    = local.drill_session_patterns
+  smtp_user_name         = one(module.mail[*].smtp_user_name)
   page_emails            = var.page_emails
   morning_emails         = var.morning_emails
+}
+
+# The monthly restore and failover drills (decisions 10 and 20 (part 3)).
+module "drills" {
+  source                    = "../drills"
+  name                      = var.name
+  region                    = local.region
+  account_id                = local.account_id
+  cluster_name              = module.eks.name
+  cluster_arn               = module.eks.arn
+  pod_identity_trust_policy = module.eks.pod_identity_trust_policy
+  external_secrets_role_arn = module.shared.external_secrets_role_arn
+  database = {
+    arn                 = module.database.arn
+    kms_key_arn         = module.database.kms_key_arn
+    subnet_group_arn    = module.database.subnet_group.arn
+    parameter_group_arn = module.database.parameter_group.arn
+  }
+  cache_replication_group_arn = module.cache.arn
+  file_bucket_arns            = [for k in keys(var.sites) : "arn:${local.partition}:s3:::${module.site[k].bucket}"]
+  files_kms_key_arn           = module.shared.files_kms_key_arn
+  secrets_kms_key_arn         = module.shared.secrets_kms_key_arn
+  site_db_secret_arns = [
+    for k in keys(var.sites) : "arn:${local.partition}:secretsmanager:${local.region}:${local.account_id}:secret:${var.name}/${k}/db-*"
+  ]
+  morning_topic_arn  = module.alerts_home.morning_topic_arn
+  topics_kms_key_arn = module.alerts_home.kms_key_arn
+  zone_subnet_arns   = module.network.private_subnet_arns
+  scratch            = var.scratch
 }

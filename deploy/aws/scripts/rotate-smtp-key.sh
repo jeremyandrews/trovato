@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Rotate the SES SMTP key, the one long lived key (decision 6; README,
-# Rotating the SMTP key): a second key, its derived password into the shared
+# Rotate the SES SMTP key, for an install with ses_enabled only (decision 6;
+# README, Mail over SES): a second key, its derived password into the shared
 # mail secret, every site's servers restarted on it, then the old key
 # deleted. Mail keeps going throughout: the old key works until the end.
 #
@@ -17,12 +17,15 @@ need aws kubectl jq openssl perl
 json="$(install_json)"
 region="$(jq -r .region <<<"$json")"
 mail_secret="$(jq -r .shared_secret_names.mail <<<"$json")"
-user="$(jq -r .smtp_user_name <<<"$json")"
+user="$(jq -r '.smtp_user_name // empty' <<<"$json")"
+[[ -n "$user" ]] || die "SES is off here (ses_enabled): there is no SMTP key to rotate"
 
 # The user's keys, oldest first.
 keys="$(aws iam list-access-keys --user-name "$user" --query 'sort_by(AccessKeyMetadata, &CreateDate)[].AccessKeyId' --output text)"
 read -r -a held <<<"$keys"
-current="$(aws secretsmanager get-secret-value --secret-id "$mail_secret" --query SecretString --output text | jq -r .smtp_username)"
+# What the mail secret holds; its Postmark token is kept.
+stored="$(aws secretsmanager get-secret-value --secret-id "$mail_secret" --query SecretString --output text)"
+current="$(jq -r .smtp_username <<<"$stored")"
 
 # A second key, stored in the mail secret; old is the key it replaces.
 new_key() {
@@ -32,12 +35,10 @@ new_key() {
     id="$(jq -r .AccessKey.AccessKeyId <<<"$key")"
     secret="$(jq -r .AccessKey.SecretAccessKey <<<"$key")"
     unset key
-    export U="$id"
     P="$(smtp_password "$secret" "$region")"
-    export P
     unset secret
-    put_secret "$mail_secret" "$(jq -nc '{smtp_username: env.U, smtp_password: env.P}')"
-    unset U P
+    put_secret "$mail_secret" "$(with_fields "$stored" smtp_username "$id" smtp_password "$P")"
+    unset P stored
 }
 
 case "${#held[@]}" in
@@ -73,6 +74,12 @@ for site in $(jq -r '.sites | keys[]' <<<"$json"); do
     # secret, if add-site made it, takes the new key at its next hourly sync.
     if ! site_has "$site" deployment; then
         echo "$site: not added yet (no servers), skipped"
+        continue
+    fi
+    # Rendered for Postmark alone, its Secret holds no SMTP login to wait for.
+    # One that is to move and has not been rendered again still uses the key.
+    if ! mails_over_ses "$site" && [[ -z "$(kubectl -n "$site" get secret trovato -o jsonpath='{.data.SMTP_USERNAME}')" ]]; then
+        echo "$site: does not mail over SES, skipped"
         continue
     fi
     echo "$site: syncing the secret and restarting"
