@@ -334,8 +334,24 @@ mod tests {
         commit(root, BOT, WEIGHTS, "a 11\nb 19\n");
         sh(root, PERSON, &["switch", "-q", "feature"]);
         // The conflict, resolved by combining both sides.
-        let merge = git(root, &["merge", "-q", "--no-edit", "main"]).unwrap();
-        assert!(!merge.status.success(), "the merge must conflict");
+        // With the test's identity, as every git call here: a runner has no
+        // global one, and without it git refuses to start the merge at all.
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["-c", &format!("user.name={}", PERSON.0)])
+            .args(["-c", &format!("user.email={}", PERSON.1)])
+            .args(["merge", "-q", "--no-edit", "main"])
+            .output()
+            .unwrap();
+        assert!(
+            !merge.status.success(),
+            "the merge must conflict: {merge:?}"
+        );
+        assert!(
+            root.join(".git/MERGE_HEAD").is_file(),
+            "the merge must stop on the conflict, not fail to start: {merge:?}"
+        );
         write(root, WEIGHTS, "a 11\nb 30\n");
         sh(root, PERSON, &["add", WEIGHTS]);
         sh(
