@@ -1,5 +1,5 @@
-// B626: the section menu over the coast path guide and the garden note
-// (scripts/seed-b626.sh). Not part of `npm test`, which runs
+// B626: the section menu over the coast path guide, the garden note and the
+// harbour walk (scripts/seed-b626.sh). Not part of `npm test`, which runs
 // specs/b626.spec.mjs; run by hand against a site seeded with
 // scripts/seed-site.sh, signed in once (.auth/admin.json, as `npm test`
 // leaves it):
@@ -125,6 +125,17 @@ try {
     await page.goto(`${BASE}/b626/garden`, { waitUntil: 'networkidle' });
     await page.screenshot({ path: `${OUT}menu-in-the-page-${width}.png` });
     await axe(page, `menu in the page ${width}`);
+    await context.close();
+  }
+
+  // Without script: the harbour walk's menu, placed in the bar alone, is
+  // drawn in the page under the header, a plain list of links. Axe needs
+  // script, so this one state is looked at, not checked.
+  if (THEME === 'stock') {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, javaScriptEnabled: false });
+    const page = await context.newPage();
+    await page.goto(`${BASE}/b626/harbour`, { waitUntil: 'networkidle' });
+    await page.screenshot({ path: `${OUT}bar-menu-without-script-390.png` });
     await context.close();
   }
 } finally {
