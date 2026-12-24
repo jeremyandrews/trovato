@@ -294,7 +294,7 @@ impl ConfigLens {
     /// The configuration it holds.
     pub fn config(&self) -> crate::display::lens::LensConfig {
         crate::display::lens::LensConfig {
-            layout: self.layout,
+            layout: self.layout.clone(),
             fields: self.fields.clone(),
             groups: self.groups.clone(),
         }

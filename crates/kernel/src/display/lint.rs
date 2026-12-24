@@ -49,7 +49,9 @@ static FORBIDDEN: LazyLock<Option<regex::Regex>> =
 /// reached through a loop variable that walks the display tree (`tree`
 /// holds those variables).
 fn allowed(expression: &str, tree: &std::collections::HashSet<String>) -> bool {
-    if expression == "plugin_output" {
+    // The sanitised plugin fragment, and a plugin layout's cleaned drawing
+    // of a lens's regions (`super::walls`).
+    if expression == "plugin_output" || expression == "display.lens.layout_html" {
         return true;
     }
     let parts: Vec<&str> = expression.split('.').collect();
@@ -133,6 +135,173 @@ fn find(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 /// the template may be loaded. Comments are skipped; a tag that spans lines
 /// is read whole.
 pub fn check(source: &str) -> Vec<String> {
+    check_with(source, Rules::Kernel)
+}
+
+/// Which rule set a template is read under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    /// A kernel or theme display template.
+    Kernel,
+    /// A plugin's display template: stricter (see [`check_plugin`]).
+    Plugin,
+}
+
+/// The names `safe` may end in a plugin template: the plan's drawn row,
+/// field and group (`docs/design/display.md`, section 8).
+const PLUGIN_SAFE: &[&str] = &["row", "field", "group"];
+
+/// Whether `expression` may be printed with `safe` in a plugin template:
+/// `<x>.html` where `<x>` is `row`, `field` or `group`, reached through a
+/// loop variable that walks the display tree (`row.html`, `part.field.html`).
+fn plugin_allowed(expression: &str, tree: &std::collections::HashSet<String>) -> bool {
+    let parts: Vec<&str> = expression.split('.').collect();
+    match parts.as_slice() {
+        [root, "html"] => PLUGIN_SAFE.contains(root) && tree.contains(*root),
+        [root, .., name, "html"] => PLUGIN_SAFE.contains(name) && tree.contains(*root),
+        _ => false,
+    }
+}
+
+/// A tag that pulls in another template, and its literal names.
+static PULLS_IN: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"^\{%-?\s*(include|import|extends)\b").ok());
+
+/// A string literal inside a tag.
+static STRING_LITERAL: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r#""([^"]*)"|'([^']*)'|`([^`]*)`"#).ok());
+
+/// What a plugin template's own markup may not contain: a script element, a
+/// style element or attribute, an event handler attribute (`onclick`, also
+/// one whose name a tag completes), a `javascript:` address.
+static PLUGIN_MARKUP: LazyLock<Option<Vec<(regex::Regex, &'static str)>>> = LazyLock::new(|| {
+    let rules = [
+        (
+            r"(?i)<\s*script\b",
+            "an inline `<script>`: a spread ships at most one module, declared in its `.spread.toml`",
+        ),
+        (
+            r"(?i)<\s*style\b",
+            "a `<style>` element: stylesheets are declared in the definition",
+        ),
+        (
+            r#"(?i)(?:^|[\s"'/;}])on(?:[a-z]|\{\{)[a-z0-9_{}\s.|()"'-]*?\s*="#,
+            "an event handler attribute (`on...=`): behaviour comes from a module, never inline",
+        ),
+        (
+            r#"(?i)(?:^|[\s"'/;}])style\s*="#,
+            "a `style` attribute: settings choose tokens and declared classes, never free CSS",
+        ),
+        (r"(?i)javascript\s*:", "a `javascript:` address"),
+    ];
+    rules
+        .into_iter()
+        .map(|(pattern, message)| regex::Regex::new(pattern).ok().map(|r| (r, message)))
+        .collect()
+});
+
+/// `source` with every `{# ... #}` comment outside a tag blanked, newlines
+/// kept, so offsets and line numbers still match the file.
+fn without_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{#") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after.find("#}").map_or(after.len(), |e| e + 2);
+        out.extend(
+            after[..end]
+                .chars()
+                .map(|c| if c == '\n' { '\n' } else { ' ' }),
+        );
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The line of byte `offset` in `source`.
+fn line_of(source: &str, offset: usize) -> usize {
+    source
+        .as_bytes()
+        .get(..offset)
+        .map_or(1, |b| b.iter().filter(|c| **c == b'\n').count() + 1)
+}
+
+/// Every breach of the plugin rule in `source`, as `line N: message`; empty
+/// when the template may be loaded. A plugin's spread, look, lens and lens
+/// layout templates are read under it at startup
+/// (`docs/design/display.md`, section 8), on top of every kernel rule:
+///
+/// - `safe` only on `row.html`, `field.html` and `group.html` of the
+///   display tree, the plan's drawn markup;
+/// - `include`, `import` and `extends` only of a template `own` accepts
+///   (one of the plugin's own display templates), named literally;
+/// - no inline `<script>`, `<style>`, `style` attribute, `on*` event
+///   handler attribute or `javascript:` address in its markup.
+pub fn check_plugin(source: &str, own: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut problems = check_with(source, Rules::Plugin);
+    let (Some(pulls_in), Some(literal), Some(markup)) = (
+        PULLS_IN.as_ref(),
+        STRING_LITERAL.as_ref(),
+        PLUGIN_MARKUP.as_ref(),
+    ) else {
+        problems.push("the template lint could not be built".to_string());
+        return problems;
+    };
+    for (number, tag) in tags(source) {
+        let Some(capture) = pulls_in.captures(tag) else {
+            continue;
+        };
+        let what = &capture[1];
+        let names: Vec<&str> = literal
+            .captures_iter(tag)
+            .filter_map(|c| c.get(1).or(c.get(2)).or(c.get(3)))
+            .map(|m| m.as_str())
+            .collect();
+        if names.is_empty() {
+            problems.push(format!(
+                "line {number}: `{what}` names no template literally"
+            ));
+        }
+        for name in names {
+            if !own(name) {
+                problems.push(format!(
+                    "line {number}: `{what} \"{name}\"`: a plugin display template may only {what} its own plugin's display templates"
+                ));
+            }
+        }
+    }
+    let text = without_comments(source);
+    for (pattern, message) in markup {
+        for found in pattern.find_iter(&text) {
+            problems.push(format!("line {}: {message}", line_of(&text, found.start())));
+        }
+    }
+    problems
+}
+
+/// The template names `source` pulls in literally with `include`, `import`
+/// or `extends`, in order.
+pub fn pulled_in(source: &str) -> Vec<String> {
+    let (Some(pulls_in), Some(literal)) = (PULLS_IN.as_ref(), STRING_LITERAL.as_ref()) else {
+        return Vec::new();
+    };
+    tags(source)
+        .into_iter()
+        .filter(|(_, tag)| pulls_in.is_match(tag))
+        .flat_map(|(_, tag)| {
+            literal
+                .captures_iter(tag)
+                .filter_map(|c| c.get(1).or(c.get(2)).or(c.get(3)))
+                .map(|m| m.as_str().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// [`check`] under `rules`.
+fn check_with(source: &str, rules: Rules) -> Vec<String> {
     let (Some(safe_anywhere), Some(safe_print), Some(for_loop), Some(forbidden)) = (
         SAFE_ANYWHERE.as_ref(),
         SAFE_PRINT.as_ref(),
@@ -159,7 +328,11 @@ pub fn check(source: &str) -> Vec<String> {
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str());
             match expression {
-                Some(expression) if allowed(expression, &tree) => {}
+                Some(expression) if rules == Rules::Kernel && allowed(expression, &tree) => {}
+                Some(expression) if rules == Rules::Plugin && plugin_allowed(expression, &tree) => {}
+                Some(expression) if rules == Rules::Plugin => problems.push(format!(
+                    "line {number}: `{expression} | safe`: a plugin template may print only `row.html`, `field.html` and `group.html` of the display tree unescaped"
+                )),
                 Some(expression) => problems.push(format!(
                     "line {number}: `{expression} | safe`: only a field's, group's or row's `html` from the display tree and `plugin_output` may be printed unescaped"
                 )),
@@ -243,6 +416,78 @@ mod tests {
     #[test]
     fn a_multi_line_comment_is_skipped() {
         assert!(check("{#\n {{ x | safe }}\n#}<p></p>").is_empty());
+    }
+
+    fn own(name: &str) -> bool {
+        name.starts_with("spreads/ribbon")
+    }
+
+    #[test]
+    fn a_plugin_template_may_print_only_row_field_and_group_html() {
+        let ok = "{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% for field in row.cells %}{{ field.html | safe }}{% endfor %}{% endfor %}{% endfor %}";
+        assert!(
+            check_plugin(ok, &own).is_empty(),
+            "{:?}",
+            check_plugin(ok, &own)
+        );
+        for bad in [
+            "{{ plugin_output | safe }}",
+            "{% for section in display.sections %}{% for x in section.rows %}{{ x.html | safe }}{% endfor %}{% endfor %}",
+            "{{ display.settings.separator | safe }}",
+            "{% for row in items %}{{ row.html | safe }}{% endfor %}",
+        ] {
+            let problems = check_plugin(bad, &own);
+            assert!(!problems.is_empty(), "{bad}");
+            assert!(problems[0].starts_with("line 1:"), "{problems:?}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_template_may_pull_in_only_its_own_display_templates() {
+        assert!(check_plugin("{% include \"spreads/ribbon_item.html\" %}", &own).is_empty());
+        for bad in [
+            "{% include \"base.html\" %}",
+            "{% extends \"spreads/grid.html\" %}",
+            "{% import \"macros/forms.html\" as forms %}",
+            "{% include [\"spreads/ribbon_a.html\", \"lens/card.html\"] %}",
+        ] {
+            let problems = check_plugin(bad, &own);
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("its own plugin's display templates")),
+                "{bad}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plugin_template_may_not_carry_script_style_or_handlers() {
+        for (bad, wanted) in [
+            (
+                "<p>\n<script>alert(1)</script>",
+                "line 2: an inline `<script>`",
+            ),
+            ("<SCRIPT src=\"/x.js\"></SCRIPT>", "inline `<script>`"),
+            ("<li onclick=\"go()\">", "event handler"),
+            ("<li\n  onmouseover = 'go()'>", "line 2: an event handler"),
+            (
+                "<li on{{ display.settings.event }}=\"go()\">",
+                "event handler",
+            ),
+            ("<li style=\"color: red\">", "`style` attribute"),
+            ("<style>li { color: red }</style>", "`<style>` element"),
+            ("<a href=\"javascript:go()\">", "`javascript:`"),
+        ] {
+            let problems = check_plugin(bad, &own);
+            assert!(
+                problems.iter().any(|p| p.contains(wanted)),
+                "{bad}: {problems:?}"
+            );
+        }
+        // Words in text and in comments are not markup.
+        assert!(check_plugin("<p>Carry on = keep going</p>", &own).is_empty());
+        assert!(check_plugin("{# <script> onclick= #}<p class=\"on\">online</p>", &own).is_empty());
     }
 
     #[test]

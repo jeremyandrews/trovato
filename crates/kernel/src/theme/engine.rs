@@ -781,7 +781,15 @@ fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
         );
         return false;
     }
-    let problems = crate::display::lint::check(&source);
+    // A plugin's display template is read under the plugin rules: `safe`
+    // only on the tree's row, field and group markup, includes only of its
+    // own display templates, no inline script, style or event handler.
+    let problems = match crate::display::plugin_defs::plugin_template_root(path) {
+        Some((root, _)) => crate::display::lint::check_plugin(&source, &|n| {
+            crate::display::plugin_defs::own_template(root, n)
+        }),
+        None => crate::display::lint::check(&source),
+    };
     if problems.is_empty() {
         return true;
     }

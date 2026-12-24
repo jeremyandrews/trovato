@@ -692,17 +692,13 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     }
     let html = draw(state, effective.spread, &tree, &page);
     let mut scripts = super::behaviour::scripts(&behaviours);
-    if let Some(module) = effective.spread.module() {
-        scripts.push(format!("/static/{module}"));
-    }
+    // A spread's own module, only on a page it is drawn on; a plugin's from
+    // its own `/static/plugins/<name>/`, same origin (`docs/design/display.md`,
+    // section 8).
+    scripts.extend(effective.spread.module_url());
     Rendered {
         html,
-        stylesheets: effective
-            .spread
-            .stylesheets()
-            .iter()
-            .map(|s| format!("/static/{s}"))
-            .collect(),
+        stylesheets: effective.spread.stylesheet_urls(),
         scripts,
         hidden: false,
     }
@@ -922,13 +918,32 @@ fn finish_columns(tree: &mut SpreadTree) {
     }
 }
 
-/// The spread through its template, inside the wrapper.
+/// `tree` with each row's and cell's drawn markup put in `slots` and a
+/// marker in its place ([`super::walls`]).
+fn slotted(tree: &SpreadTree, slots: &mut super::walls::Slots) -> SpreadTree {
+    let mut out = tree.clone();
+    for section in &mut out.sections {
+        for row in &mut section.rows {
+            row.html = slots.slot(std::mem::take(&mut row.html));
+            for cell in &mut row.cells {
+                cell.html = slots.slot(std::mem::take(&mut cell.html));
+            }
+        }
+    }
+    out
+}
+
+/// The spread through its template, inside the wrapper. What the spread's
+/// template writes, kernel or plugin, passes the display policy before the
+/// page sees it; the rows and cells it places are the plan's drawing and
+/// come back untouched ([`super::walls`]).
 fn draw(state: &AppState, spread: &spread::Spread, tree: &SpreadTree, page: &Page<'_>) -> String {
     let theme = state.theme();
     let tera = theme.tera();
     let suggestions = spread.template_suggestions(&page.query.query_id);
+    let mut slots = super::walls::Slots::new();
     let mut context = tera::Context::new();
-    context.insert("display", tree);
+    context.insert("display", &slotted(tree, &mut slots));
     context.insert("query", page.query);
     let spread_html = suggestions
         .iter()
@@ -938,7 +953,9 @@ fn draw(state: &AppState, spread: &spread::Spread, tree: &SpreadTree, page: &Pag
                 .inspect_err(|e| tracing::warn!(template = %template, error = ?e, "spread template failed; its rows are drawn bare"))
                 .ok()
         })
+        .map(|html| slots.clean(&html))
         .unwrap_or_else(|| bare(tree));
+    context.insert("display", tree);
     context.insert("spread_html", &spread_html);
     context.insert("exposed_filter_form", &page.exposed_form);
     if let Some(term) = page.term {

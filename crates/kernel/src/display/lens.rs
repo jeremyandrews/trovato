@@ -154,9 +154,10 @@ const MAX_FIELDS: usize = 200;
 /// The most groups one lens configuration declares.
 const MAX_GROUPS: usize = 50;
 
-/// How the regions of a lens are laid out.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// How the regions of a lens are laid out: a kernel layout, or one a plugin
+/// declares (`lens_layouts/<name>.toml`, [`super::plugin_defs`]). Stored and
+/// shown as its name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Layout {
     /// One region, `body`, everything in order.
     #[default]
@@ -169,34 +170,88 @@ pub enum Layout {
     Overlay,
     /// Body and aside side by side.
     TwoColumn,
+    /// A plugin's layout, by name: drawn through its own template with the
+    /// regions it declares, or as `stack` when no enabled plugin declares
+    /// it.
+    Plugin(String),
 }
+
+/// The kernel's layout names, which no plugin may declare.
+pub const KERNEL_LAYOUTS: &[&str] = &["stack", "media_left", "media_top", "overlay", "two_column"];
 
 impl Layout {
     /// The layout's name, as a class and a configuration spell it.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Layout::Stack => "stack",
             Layout::MediaLeft => "media_left",
             Layout::MediaTop => "media_top",
             Layout::Overlay => "overlay",
             Layout::TwoColumn => "two_column",
+            Layout::Plugin(name) => name,
         }
     }
 
-    /// The layout's regions, in drawing order.
-    pub fn regions(self) -> &'static [&'static str] {
+    /// The layout named `name`: a kernel layout, else a plugin's (which
+    /// need not be enabled, so a stored configuration keeps it); `None`
+    /// for a name that is not a machine name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "stack" => Layout::Stack,
+            "media_left" => Layout::MediaLeft,
+            "media_top" => Layout::MediaTop,
+            "overlay" => Layout::Overlay,
+            "two_column" => Layout::TwoColumn,
+            other if crate::settings_schema::kind::is_machine_name(other) => {
+                Layout::Plugin(other.to_string())
+            }
+            _ => return None,
+        })
+    }
+
+    /// The plugin layout this names, when an enabled plugin declares it.
+    pub fn plugin_layout(&self) -> Option<&'static super::plugin_defs::PluginLayout> {
+        match self {
+            Layout::Plugin(name) => super::plugin_defs::layout(name),
+            _ => None,
+        }
+    }
+
+    /// The layout's regions, in drawing order. A plugin layout no enabled
+    /// plugin declares has `stack`'s.
+    pub fn regions(&self) -> &'static [&'static str] {
         match self {
             Layout::Stack => &["body"],
             Layout::MediaLeft | Layout::MediaTop | Layout::Overlay => {
                 &["media", "header", "body", "footer"]
             }
             Layout::TwoColumn => &["header", "body", "aside", "footer"],
+            Layout::Plugin(_) => self
+                .plugin_layout()
+                .map_or(&["body"][..], |layout| layout.regions()),
         }
     }
 
     /// The region a field with none named goes in.
-    pub fn default_region(self) -> &'static str {
-        "body"
+    pub fn default_region(&self) -> &'static str {
+        match self.plugin_layout() {
+            Some(layout) => layout.regions().first().copied().unwrap_or("body"),
+            None => "body",
+        }
+    }
+}
+
+impl Serialize for Layout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Layout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Layout::from_name(&name)
+            .ok_or_else(|| serde::de::Error::custom(format!("'{name}' is not a layout name")))
     }
 }
 
@@ -790,6 +845,14 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         );
     }
     let regions = config.layout.regions();
+    if let Layout::Plugin(name) = &config.layout
+        && config.layout.plugin_layout().is_none()
+    {
+        fail(
+            "layout".into(),
+            format!("no enabled plugin declares the layout '{name}'"),
+        );
+    }
     let mut item_fields: Vec<ItemField> = fields
         .iter()
         .map(|f| ItemField {
@@ -1085,6 +1148,17 @@ pub fn read_lenient(
     fields: &[FieldDefinition],
 ) -> LensConfig {
     let owner = format!("lens.{item_type}.{lens}");
+    if let Layout::Plugin(name) = &config.layout
+        && config.layout.plugin_layout().is_none()
+    {
+        super::plugin_defs::warn_once(
+            &format!("layout:{owner}:{name}"),
+            &format!(
+                "lens {owner} names the layout '{name}', which no enabled plugin declares; drawn as stack"
+            ),
+        );
+        config.layout = Layout::Stack;
+    }
     let groups: HashSet<String> = config.groups.iter().map(|g| g.name.clone()).collect();
     let regions = config.layout.regions();
     config.fields.retain(|entry| {
@@ -1186,7 +1260,7 @@ mod tests {
             Layout::Overlay,
             Layout::TwoColumn,
         ] {
-            let name = serde_json::to_value(layout).unwrap();
+            let name = serde_json::to_value(&layout).unwrap();
             let name = name.as_str().unwrap();
             assert!(css.contains(&format!(".lens-layout--{name} {{")), "{name}");
             for region in layout.regions() {

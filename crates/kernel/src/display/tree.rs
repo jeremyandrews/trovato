@@ -54,6 +54,11 @@ pub struct LensNode {
     pub layout: Layout,
     /// The layout's regions in drawing order; `stack` has one, `body`.
     pub regions: Vec<RegionNode>,
+    /// A plugin layout's drawing of the regions, through its template and
+    /// cleaned ([`super::draw`]); `lens/_regions.html` prints it in place
+    /// of the kernel's region wrappers. `None` for a kernel layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_html: Option<String>,
 }
 
 impl LensNode {

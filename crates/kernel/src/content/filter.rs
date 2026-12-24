@@ -829,7 +829,20 @@ pub enum Policy {
     /// state attributes, `data-*` and `rel` from an allowlist. No `style`,
     /// event handler, `script`, `form` or `target`.
     Display,
+    /// A spread's drawn markup (`docs/design/display.md`, sections 4 and 8):
+    /// [`Policy::Display`] with ids kept as the spread wrote them, since a
+    /// spread names its own rows (`id`, `aria-controls`, `href="#..."`) for
+    /// its behaviour and pager. Every spread, kernel and plugin, passes it
+    /// ([`crate::display::spread_render`]). An attribute holding
+    /// [`SPREAD_SLOT_MARK`] is dropped, so a row slot a template printed
+    /// inside an attribute never becomes markup there.
+    Spread,
 }
+
+/// The character that marks a row's slot in a spread's markup while it is
+/// cleaned (a private use character no template or value writes on
+/// purpose); see [`Policy::Spread`].
+pub const SPREAD_SLOT_MARK: char = '\u{E000}';
 
 impl Policy {
     fn builder(self) -> &'static ammonia::Builder<'static> {
@@ -840,6 +853,7 @@ impl Policy {
             Self::PageBuilder => &PAGE_BUILDER_BUILDER,
             Self::Markdown => &MARKDOWN_BUILDER,
             Self::Display => &DISPLAY_BUILDER,
+            Self::Spread => &SPREAD_BUILDER,
         }
     }
 }
@@ -1004,7 +1018,17 @@ const DISPLAY_ARIA: &[&str] = &[
 /// checked), and an `id` is kept only with the `display-` prefix ammonia
 /// adds, so no fragment can claim an id the page itself uses.
 static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
-    std::sync::LazyLock::new(|| {
+    std::sync::LazyLock::new(|| display_builder(true));
+
+/// [`Policy::Spread`]: [`Policy::Display`] with ids as written.
+static SPREAD_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(|| display_builder(false));
+
+/// The display allowlist, ids prefixed `display-` (with every reference to
+/// one rewritten) when `prefix_ids`, else kept and any attribute holding
+/// [`SPREAD_SLOT_MARK`] dropped.
+fn display_builder(prefix_ids: bool) -> ammonia::Builder<'static> {
+    {
         let mut builder = ammonia::Builder::default();
         builder.add_generic_attributes(["class"]);
         builder.add_tags([
@@ -1078,6 +1102,35 @@ static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
         ]);
         builder.add_generic_attributes(DISPLAY_ARIA.iter().copied());
         builder.generic_attribute_prefixes(["data-"].into_iter().collect());
+        if !prefix_ids {
+            builder.attribute_filter(|_element, attribute, value| {
+                if value.contains(SPREAD_SLOT_MARK) {
+                    return None;
+                }
+                match attribute {
+                    "rel" => {
+                        let kept: Vec<&str> = value
+                            .split_whitespace()
+                            .filter(|token| {
+                                DISPLAY_REL_ALLOWED
+                                    .iter()
+                                    .any(|allowed| token.eq_ignore_ascii_case(allowed))
+                            })
+                            .collect();
+                        if kept.is_empty() {
+                            None
+                        } else {
+                            Some(kept.join(" ").into())
+                        }
+                    }
+                    "tabindex" => {
+                        matches!(value.trim(), "0" | "-1").then(|| value.trim().to_string().into())
+                    }
+                    _ => Some(value.into()),
+                }
+            });
+            return builder;
+        }
         builder.id_prefix(Some(DISPLAY_ID_PREFIX));
         builder.attribute_filter(|_element, attribute, value| match attribute {
             "rel" => {
@@ -1114,7 +1167,8 @@ static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
             _ => Some(value.into()),
         });
         builder
-    });
+    }
+}
 
 /// The prefix [`Policy::Display`] gives every `id`.
 const DISPLAY_ID_PREFIX: &str = "display-";

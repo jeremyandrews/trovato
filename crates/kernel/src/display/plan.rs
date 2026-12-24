@@ -619,8 +619,9 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
         item_type: item.item_type.clone(),
         title: item.title.clone(),
         url: prepare::item_url(item),
-        layout: config.layout,
+        layout: config.layout.clone(),
         regions,
+        layout_html: None,
     }
 }
 
