@@ -84,6 +84,12 @@ pub struct SecurityHeaders {
     /// The same policy with `frame-ancestors 'self'`, for the one response
     /// that carries [`FramePolicy`].
     csp_same_origin: HeaderValue,
+    /// The two policies above with the tile server's origin in `img-src`,
+    /// for a page that carries [`MapPolicy`]; the plain ones when maps are
+    /// off for the install.
+    csp_map: HeaderValue,
+    /// `csp_same_origin` with the tile server's origin.
+    csp_same_origin_map: HeaderValue,
 }
 
 impl SecurityHeaders {
@@ -132,11 +138,40 @@ impl SecurityHeaders {
             .unwrap_or_else(|| csp.clone());
         Self {
             csp_header_name,
+            csp_map: csp.clone(),
+            csp_same_origin_map: csp_same_origin.clone(),
             csp,
             csp_same_origin,
         }
     }
+
+    /// The same headers, a page with a map allowed to load images from
+    /// `origin`, the tile server's (`display::map::MapTiles::origin`): only
+    /// `img-src` changes, in the policies a `MapPolicy` response gets.
+    /// `None` (maps off) leaves them the plain policies.
+    pub fn with_tile_origin(mut self, origin: Option<&str>) -> Self {
+        let Some(origin) = origin else {
+            return self;
+        };
+        let add = |policy: &HeaderValue| {
+            // The origin was checked to be a plain https origin, and ASCII
+            // replaced by ASCII cannot fail; were it to, the map page would
+            // keep the plain policy and show no tiles, which is safe.
+            policy
+                .to_str()
+                .ok()
+                .map(|p| p.replacen(IMG_SRC, &format!("{IMG_SRC} {origin}"), 1))
+                .and_then(|p| HeaderValue::from_str(&p).ok())
+                .unwrap_or_else(|| policy.clone())
+        };
+        self.csp_map = add(&self.csp);
+        self.csp_same_origin_map = add(&self.csp_same_origin);
+        self
+    }
 }
+
+/// The policy's image sources, which a map page extends.
+const IMG_SRC: &str = "img-src 'self' data:";
 
 impl Default for SecurityHeaders {
     /// The enforcing default policy with no `report-uri`.
@@ -173,6 +208,62 @@ impl FramePolicy {
     pub(crate) fn same_origin() -> Self {
         Self(())
     }
+}
+
+/// A response extension: this page has a map, so it may load images from
+/// the tile server the operator named (`display::map::MapTiles`), and from
+/// no other. Only kernel code makes one: `edge_cache` when the page's
+/// render attached the `map` behaviour (`routes::helpers::merge_page_assets`
+/// records it), and the page cache on a hit of a page stored with a map. An
+/// extension, not a header, so neither a plugin nor anything that sets
+/// headers can ask for it, and a layer that rebuilds the response drops it
+/// and so fails safe to the plain policy. Honoured on a success only, and
+/// combined with [`FramePolicy`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MapPolicy(());
+
+impl MapPolicy {
+    /// `img-src` gains the tile server's origin.
+    pub(crate) fn tiles() -> Self {
+        Self(())
+    }
+}
+
+tokio::task_local! {
+    /// Set while a response is drawn: whether its page attached the map
+    /// behaviour.
+    static MAP_PAGE: std::sync::atomic::AtomicBool;
+}
+
+/// Run `fut`, a response being drawn, and mark the response with a
+/// [`MapPolicy`] when its page attached the map behaviour
+/// ([`record_map_page`]). `middleware::edge_cache` wraps every request in
+/// it, inside the page cache's store, which keeps the fact with the page.
+pub(crate) async fn scope_map_page<F>(fut: F) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    // Boxed: every request passes here, and the nested front page probe runs
+    // the stack twice, so the wrapped response future stays off the stack
+    // (`page_cache_lookup` boxes its own for the same reason).
+    let fut = Box::pin(fut);
+    let (mut response, map) = MAP_PAGE
+        .scope(std::sync::atomic::AtomicBool::new(false), async {
+            let response = fut.await;
+            let map = MAP_PAGE.with(|m| m.load(std::sync::atomic::Ordering::Relaxed));
+            (response, map)
+        })
+        .await;
+    if map {
+        response.extensions_mut().insert(MapPolicy::tiles());
+    }
+    response
+}
+
+/// Record that the page being drawn attached the map behaviour. Outside a
+/// drawn response (a unit test, a background render) it does nothing.
+pub(crate) fn record_map_page() {
+    let _ = MAP_PAGE.try_with(|m| m.store(true, std::sync::atomic::Ordering::Relaxed));
 }
 
 /// Inject security response headers on every request.
@@ -212,12 +303,14 @@ pub async fn inject_security_headers(
 
     let mut response = next.run(request).await;
     let frame = frame_policy(&mut response);
+    let map = map_policy(&mut response);
     let stored = stored_document(&mut response);
     apply(
         response.headers_mut(),
         &state.runtime().security_headers,
         is_https,
         frame,
+        map,
     );
     if stored {
         let headers = response.headers_mut();
@@ -244,6 +337,14 @@ fn frame_policy(response: &mut Response) -> Option<FramePolicy> {
     frame.filter(|_| response.status().is_success())
 }
 
+/// The response's [`MapPolicy`], taken out, honoured only on a success:
+/// an error page that replaced a map page's body draws no map, and a
+/// `304` carries no page.
+fn map_policy(response: &mut Response) -> Option<MapPolicy> {
+    let map = response.extensions_mut().remove::<MapPolicy>();
+    map.filter(|_| response.status().is_success())
+}
+
 /// Write the security headers onto a response.
 ///
 /// A pure core so the header set is testable without a router or an `AppState`:
@@ -254,10 +355,15 @@ pub(crate) fn apply(
     security: &SecurityHeaders,
     is_https: bool,
     frame: Option<FramePolicy>,
+    map: Option<MapPolicy>,
 ) {
-    let (csp, frame_options) = match frame {
-        Some(FramePolicy(())) => (&security.csp_same_origin, &SAMEORIGIN),
-        None => (&security.csp, &DENY),
+    let (csp, frame_options) = match (frame, map) {
+        (Some(FramePolicy(())), Some(MapPolicy(()))) => {
+            (&security.csp_same_origin_map, &SAMEORIGIN)
+        }
+        (Some(FramePolicy(())), None) => (&security.csp_same_origin, &SAMEORIGIN),
+        (None, Some(MapPolicy(()))) => (&security.csp_map, &DENY),
+        (None, None) => (&security.csp, &DENY),
     };
     headers.insert(security.csp_header_name, csp.clone());
     headers.insert("x-frame-options", frame_options.clone());
@@ -429,7 +535,7 @@ mod tests {
     #[test]
     fn every_security_header_is_written() {
         let mut headers = HeaderMap::new();
-        apply(&mut headers, &SecurityHeaders::default(), false, None);
+        apply(&mut headers, &SecurityHeaders::default(), false, None, None);
 
         assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
@@ -452,7 +558,7 @@ mod tests {
     #[test]
     fn hsts_is_written_only_over_https() {
         let mut headers = HeaderMap::new();
-        apply(&mut headers, &SecurityHeaders::default(), true, None);
+        apply(&mut headers, &SecurityHeaders::default(), true, None, None);
         assert_eq!(
             headers.get("strict-transport-security").unwrap(),
             "max-age=31536000; includeSubDomains"
@@ -468,6 +574,7 @@ mod tests {
             &mut headers,
             &from_map(&[("CSP_REPORT_ONLY", "true")]),
             false,
+            None,
             None,
         );
         assert!(headers.get(CSP_REPORT_ONLY).is_some());
@@ -485,6 +592,7 @@ mod tests {
             &SecurityHeaders::default(),
             false,
             Some(FramePolicy::same_origin()),
+            None,
         );
         assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
         assert_eq!(
@@ -502,7 +610,7 @@ mod tests {
     fn a_route_set_frame_header_is_overwritten() {
         let mut headers = HeaderMap::new();
         headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
-        apply(&mut headers, &SecurityHeaders::default(), false, None);
+        apply(&mut headers, &SecurityHeaders::default(), false, None, None);
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
     }
 
@@ -518,6 +626,7 @@ mod tests {
             &security,
             false,
             Some(FramePolicy::same_origin()),
+            None,
         );
         let csp = headers.get(CSP_REPORT_ONLY).unwrap().to_str().unwrap();
         assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
@@ -568,6 +677,151 @@ mod tests {
             [src.join("routes/theme_sheet.rs").display().to_string()]
         );
     }
+
+    /// The policy of a page with a map: `img-src` gains the tile origin and
+    /// nothing else changes; a page without one keeps the plain policy.
+    #[test]
+    fn a_map_page_may_load_tiles_and_nothing_else_changes() {
+        let security = SecurityHeaders::default().with_tile_origin(Some(OSM));
+        let mut plain = HeaderMap::new();
+        apply(&mut plain, &security, false, None, None);
+        assert_eq!(
+            plain.get(CSP_ENFORCE).unwrap(),
+            DEFAULT_CSP.to_str().unwrap()
+        );
+        let mut map = HeaderMap::new();
+        apply(&mut map, &security, false, None, Some(MapPolicy::tiles()));
+        let csp = map.get(CSP_ENFORCE).unwrap().to_str().unwrap();
+        assert_eq!(
+            csp,
+            DEFAULT_CSP.to_str().unwrap().replace(
+                "img-src 'self' data:",
+                "img-src 'self' data: https://tile.openstreetmap.org"
+            )
+        );
+        assert_eq!(map.get("x-frame-options").unwrap(), "DENY");
+        for (name, value) in &plain {
+            if name != CSP_ENFORCE {
+                assert_eq!(map.get(name), Some(value), "{name}");
+            }
+        }
+    }
+
+    /// Maps off for the install: a map page gets the plain policy.
+    #[test]
+    fn with_maps_off_a_map_page_keeps_the_plain_policy() {
+        let security = SecurityHeaders::default().with_tile_origin(None);
+        let mut headers = HeaderMap::new();
+        apply(
+            &mut headers,
+            &security,
+            false,
+            None,
+            Some(MapPolicy::tiles()),
+        );
+        assert_eq!(
+            headers.get(CSP_ENFORCE).unwrap(),
+            DEFAULT_CSP.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_map_exception_combines_with_the_frame_one_and_keeps_report_only() {
+        let security = from_map(&[
+            ("CSP_REPORT_ONLY", "true"),
+            ("CSP_REPORT_URI", "https://csp.example.com/report"),
+        ])
+        .with_tile_origin(Some(OSM));
+        let mut headers = HeaderMap::new();
+        apply(
+            &mut headers,
+            &security,
+            false,
+            Some(FramePolicy::same_origin()),
+            Some(MapPolicy::tiles()),
+        );
+        let csp = headers.get(CSP_REPORT_ONLY).unwrap().to_str().unwrap();
+        assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
+        assert!(
+            csp.contains("img-src 'self' data: https://tile.openstreetmap.org;"),
+            "{csp}"
+        );
+        assert!(csp.ends_with("; report-uri https://csp.example.com/report"));
+        assert!(headers.get(CSP_ENFORCE).is_none());
+        assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
+    }
+
+    /// An error page that replaced a map page, and a `304`, never load tiles.
+    #[test]
+    fn only_a_success_loads_tiles() {
+        use axum::http::StatusCode;
+        for (status, tiles) in [
+            (StatusCode::OK, true),
+            (StatusCode::NOT_FOUND, false),
+            (StatusCode::INTERNAL_SERVER_ERROR, false),
+            (StatusCode::NOT_MODIFIED, false),
+        ] {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = status;
+            response.extensions_mut().insert(MapPolicy::tiles());
+            assert_eq!(map_policy(&mut response).is_some(), tiles, "{status}");
+            assert!(response.extensions().get::<MapPolicy>().is_none());
+        }
+    }
+
+    /// A page records its map while it is drawn; the scope turns that into
+    /// the extension, and a page that recorded nothing gets none.
+    #[tokio::test]
+    async fn a_drawn_map_page_is_marked() {
+        let marked = scope_map_page(async {
+            record_map_page();
+            Response::new(Body::empty())
+        })
+        .await;
+        assert!(marked.extensions().get::<MapPolicy>().is_some());
+        let plain = scope_map_page(async { Response::new(Body::empty()) }).await;
+        assert!(plain.extensions().get::<MapPolicy>().is_none());
+        // Outside a scope, recording is a no-op.
+        record_map_page();
+    }
+
+    /// Only the page cache, restoring a page stored with a map, and the
+    /// scope above make the extension; only the one way a page attaches an
+    /// asset (`routes::helpers::merge_page_assets`) records a map page for
+    /// that scope. Comments are not calls.
+    #[test]
+    fn only_the_kernel_marks_a_map_page() {
+        fn callers(dir: &std::path::Path, call: &str, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    callers(&path, call, found);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.ends_with("middleware/security_headers.rs")
+                {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let code = source
+                        .lines()
+                        .filter(|line| !line.trim_start().starts_with("//"))
+                        .flat_map(|line| line.matches(call));
+                    for _ in code {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (call, only) in [
+            ("MapPolicy::tiles(", "middleware/page_cache.rs"),
+            ("record_map_page(", "routes/helpers.rs"),
+        ] {
+            let mut found = Vec::new();
+            callers(&src, call, &mut found);
+            assert_eq!(found, [src.join(only).display().to_string()], "{call}");
+        }
+    }
+
+    const OSM: &str = "https://tile.openstreetmap.org";
 
     // Whether `X-Forwarded-Proto` earns HSTS is decided by
     // `client_addr::forwarded_https` (unit tested there) and exercised through

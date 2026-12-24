@@ -615,6 +615,43 @@ fn lightbox_and_maps_cases() -> Vec<Case> {
             .sibling("lat", FieldType::Float, json!(43.25))
             .sibling("lon", FieldType::Float, json!(11))
             .html(&["destination=43.25,11&amp;"]),
+        // A map of every place a field holds: the region named for screen
+        // readers, each place with its coordinates, its name escaped (markup
+        // and quotes in it are text) and its maps menu, the same markup and
+        // addresses `open_in_maps` draws.
+        case(
+            "map",
+            FieldType::Plugin { kind: "geo:point".into() },
+            json!([
+                { "lat": 43.4677, "lon": 11.0432, "label": "Bar \"Il Gallo\" <b onclick=\"x()\">& Co</b>" },
+                { "lat": 43.47, "lon": 11.04, "label": "Casa" },
+            ]),
+        )
+        .settings(json!({ "height": "large", "zoom": 12 }))
+        .html(&[
+            "<div class=\"map map--large\" data-behaviour=\"map\" role=\"region\" aria-label=\"Map",
+            "data-zoom=\"12\"",
+            "data-label-zoom-in=\"Zoom in\"",
+            "<ul class=\"map__places\"><li class=\"map__place\" data-lat=\"43.4677\" data-lon=\"11.0432\"><span class=\"map__name\">Bar &quot;Il Gallo&quot; &lt;b onclick=&quot;x()&quot;&gt;&amp; Co&lt;/b&gt;</span>",
+            "<details class=\"look-maps\" data-behaviour=\"open_in_maps\"><summary class=\"look-maps__button\"><span class=\"look-maps__label\">Bar &quot;Il Gallo&quot;",
+            "href=\"https://maps.apple.com/directions?destination=43.4677,11.0432&amp;mode=driving\"",
+            "data-lat=\"43.47\" data-lon=\"11.04\"><span class=\"map__name\">Casa</span>",
+        ])
+        .absent(&["<b onclick", "data-number", "style="]),
+        // One place from a Float pair, numbered, without the menu.
+        case("map", FieldType::Float, json!(43.5))
+            .settings(json!({ "longitude_field": "lon", "menu": false, "numbered": true }))
+            .sibling("lon", FieldType::Float, json!(11.25))
+            .html(&[
+                "<div class=\"map map--medium\"",
+                "data-zoom=\"15\"",
+                "<ol class=\"map__places\"><li class=\"map__place\" data-lat=\"43.5\" data-lon=\"11.25\" data-number=\"1\">",
+            ])
+            .absent(&["<details", "maps.apple.com"]),
+        // No place, no map.
+        case("map", FieldType::Float, json!(43.5))
+            .plan(&["[]"])
+            .absent(&["data-behaviour"]),
     ]
 }
 
