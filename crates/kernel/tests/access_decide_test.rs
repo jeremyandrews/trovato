@@ -2,8 +2,8 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 34 cases (two added by B411, five
-//! by the Kind step),
+//! `tests/fixtures/access_cases.json` holds 49 cases (two added by B411, five
+//! by the Kind step, fifteen by the media rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -43,7 +43,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 34, "the fixture holds 34 cases");
+    assert_eq!(cases.len(), 49, "the fixture holds 49 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -89,6 +89,12 @@ fn the_cases_reach_every_step_but_none() {
         AccessStep::RoleOwn,
         AccessStep::RoleOwnUnpublished,
         AccessStep::NoGrant,
+        AccessStep::MediaAdminister,
+        AccessStep::MediaAny,
+        AccessStep::MediaOwn,
+        AccessStep::MediaUsedBy,
+        AccessStep::MediaCreate,
+        AccessStep::MediaDeny,
     ] {
         assert!(
             reached.contains(&format!("{step:?}")),
@@ -201,6 +207,7 @@ fn every_variant_round_trips_through_json() {
                 author_id: Uuid::from_u128(7),
                 published: false,
                 kind: 0,
+                used_by_viewable: false,
             },
             stage,
             groups,
@@ -242,13 +249,14 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every non-content kind is denied at the Kind step, whatever the viewer
-/// holds, unless the administrator asks; content is decided as before.
+/// Every kind but content and media is denied at the Kind step, whatever
+/// the viewer holds, unless the administrator asks; content is decided as
+/// before. Media (kind 5) has its own rule, below.
 #[test]
-fn the_kind_step_closes_every_kind_but_content() {
+fn the_kind_step_closes_every_kind_but_content_and_media() {
     let (_, cases) = cases();
     for case in &cases {
-        for kind in [1_i16, 2, 3, 4, 5, 42] {
+        for kind in [1_i16, 2, 3, 4, 6, 42] {
             let mut facts = case.facts.clone();
             facts.item.kind = kind;
             let got = decide_item_access(&facts);
@@ -264,6 +272,58 @@ fn the_kind_step_closes_every_kind_but_content() {
                 }
             };
             assert_eq!(got, expected, "{} as kind {kind}", case.name);
+        }
+    }
+}
+
+/// A media item (kind 5) is decided by the media rule alone: every case's
+/// facts, as a media item nothing visible uses, with none of the media
+/// permissions, are allowed only to the administrator and, to view, to the
+/// signed in author; no content grant, group or plugin answer reaches it. The
+/// stage step holds for it as for content.
+#[test]
+fn a_media_item_is_decided_by_the_media_rule_alone() {
+    let (_, cases) = cases();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 5) {
+        let mut facts = case.facts.clone();
+        facts.item.kind = 5;
+        facts.item.used_by_viewable = false;
+        let got = decide_item_access(&facts);
+        // The stage step holds for media as for content.
+        let stage_closed = facts.stage == StageFacts::Missing
+            || (matches!(
+                facts.stage,
+                StageFacts::Found {
+                    visibility: StageVisibilityFact::Internal,
+                    ..
+                }
+            ) && !facts.viewer.authenticated);
+        let expected = if facts.viewer.admin {
+            AccessDecision {
+                allowed: true,
+                step: AccessStep::Bypass,
+            }
+        } else if stage_closed {
+            AccessDecision {
+                allowed: false,
+                step: AccessStep::MediaDeny,
+            }
+        } else if facts.operation == "view" && facts.viewer.is_author(facts.item.author_id) {
+            AccessDecision {
+                allowed: true,
+                step: AccessStep::MediaOwn,
+            }
+        } else {
+            AccessDecision {
+                allowed: false,
+                step: AccessStep::MediaDeny,
+            }
+        };
+        assert_eq!(got, expected, "{} as a media item", case.name);
+        // Used by an item the viewer may view, it is visible to them.
+        facts.item.used_by_viewable = true;
+        if facts.operation == "view" && !stage_closed {
+            assert!(decide_item_access(&facts).allowed, "{} used", case.name);
         }
     }
 }

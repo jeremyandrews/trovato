@@ -367,7 +367,7 @@ trovato site enable <machine_name>
 ```
 
 Hosted tenancy part 8, through `services::site_roles`, the functions the
-admin screens will call. A site's roles are ordinary roles that belong to
+site's own role screens and tools share. A site's roles are ordinary roles that belong to
 that site: they grant their permissions on that site only, and a group
 type maps to them by name there.
 
@@ -385,6 +385,8 @@ type maps to them by name there.
   `models::role::NETWORK_ONLY_PERMISSIONS`) is refused, and nothing is
   written. It prints `grants added: <n>`, the permissions the role did not
   hold before, so a setup script run again reports `grants added: 0`.
+  `administer site members` is refused for `anonymous` and `authenticated`,
+  which everyone they name holds.
 - `role list` prints every role of the site's own (or only `<role>`) with the
   permissions stored for it, one grant a line as `<role><TAB><permission>`,
   a role holding nothing as its name alone, sorted by byte order. `--json`
@@ -397,7 +399,9 @@ type maps to them by name there.
   added, with its grants and every member's assignment of it. The roles
   every site has, `owner`, `author`, `moderator`, `anonymous` and
   `authenticated`, are refused with the reason; take permissions from
-  them instead. When a role or grant is removed the command sends a purge
+  them instead. The `owner` role always keeps `access administration pages`
+  and `administer site members`: taking either is refused, so that someone can
+  always manage the site. When a role or grant is removed the command sends a purge
   to the configured edge cache plugin before it exits.
 - `disable` makes the site answer `503` "not available" to every visitor but
   its own members, who still sign in on its host and read its content;
@@ -931,8 +935,12 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   imported content on their next request. The search vectors and the static
   search index queue are kept current by the database's own triggers.
 - **Not a form save.** No plugin taps fire (no mail to subscribers, no presave
-  rewriting), no pathauto alias is made, and no moderation transition is
-  asked: the file says what is stored.
+  rewriting) and no pathauto alias is made.
+- **Moderation holds.** A change to an item of a moderated type is a transition
+  of the type's workflow: a record that would publish an item the workflow does
+  not let be published from where it is fails the import, as does a change to
+  an item with a draft waiting. A new item takes a state of its `status`; with
+  `--as`, one the person could have moved it to.
 - `--dry-run` checks every record and prints what would change, and writes
   nothing.
 - **Inside the running server.** When a server is serving the site, the

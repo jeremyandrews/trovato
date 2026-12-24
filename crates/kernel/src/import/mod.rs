@@ -25,7 +25,7 @@ mod record;
 mod tile;
 mod user;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
 
 use anyhow::{Context, Result};
@@ -182,6 +182,14 @@ pub(crate) struct Run<'a> {
     pub(crate) tenant: Uuid,
     /// The site's default language, for a record that names none.
     pub(crate) default_language: String,
+    /// Who a moderated item's transitions are asked for: the `--as` person,
+    /// or, with none, a principal holding every permission, as the rest of an
+    /// import acts with the database access whoever runs it has. It gets no
+    /// transition a workflow lacks.
+    pub(crate) mover: crate::tap::UserContext,
+    /// The moderation workflow of each type a record has named, `None` for a
+    /// type that is not moderated.
+    pub(crate) workflows: HashMap<String, Option<crate::content::moderation::ModerationWorkflow>>,
     /// The text formats a record may name ([`allowed_formats`]): every one
     /// the site has, or with `--as` those the person may use.
     pub(crate) formats: Vec<String>,
@@ -367,6 +375,10 @@ pub(crate) async fn import_from<R: BufRead>(
         .map(|l| l.id)
         .unwrap_or_else(|| "en".to_string());
     let formats = allowed_formats(state, operator).await?;
+    let mover = match operator {
+        Operator::System => crate::tap::UserContext::administrator(Uuid::nil(), Vec::new()),
+        Operator::Person(_) => operator.context(state).await?,
+    };
     let mut run = Run {
         state,
         tx: state
@@ -376,6 +388,8 @@ pub(crate) async fn import_from<R: BufRead>(
             .context("failed to start the import")?,
         default_language,
         formats,
+        mover,
+        workflows: HashMap::new(),
         tenant: crate::tenant_scope::write_tenant(),
         security_events: Vec::new(),
         role_grants: Vec::new(),
