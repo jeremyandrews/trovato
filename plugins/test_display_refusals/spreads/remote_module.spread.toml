@@ -1,0 +1,6 @@
+# Its module imports from another origin.
+label = "Remote module"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+module = "js/remote.js"

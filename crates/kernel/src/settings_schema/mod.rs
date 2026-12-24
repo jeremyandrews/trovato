@@ -152,12 +152,23 @@ impl SettingsSchema {
 
     /// Check and build `raw`, a display definition's settings.
     pub fn from_raw(raw: RawSettingsSchema) -> Result<Self, SchemaError> {
-        let settings = kind::check_fields(raw.settings, &[], 0, Surface::Display).map_err(|e| {
-            SchemaError {
-                setting: String::new(),
-                message: format!("{e:#}"),
-            }
-        })?;
+        Self::from_raw_with_classes(raw, &[])
+    }
+
+    /// [`Self::from_raw`] for a definition that declares `classes`: a
+    /// `select` option's `class` must be one of them, as a page builder
+    /// component's must.
+    pub fn from_raw_with_classes(
+        raw: RawSettingsSchema,
+        classes: &[String],
+    ) -> Result<Self, SchemaError> {
+        let settings =
+            kind::check_fields(raw.settings, classes, 0, Surface::Display).map_err(|e| {
+                SchemaError {
+                    setting: String::new(),
+                    message: format!("{e:#}"),
+                }
+            })?;
         Self::new(settings, raw.constraints)
     }
 

@@ -232,11 +232,14 @@ impl Layout {
         }
     }
 
-    /// The region a field with none named goes in.
+    /// The region a field with none named goes in: `body`, or a plugin
+    /// layout's first region when it has no `body`.
     pub fn default_region(&self) -> &'static str {
         match self.plugin_layout() {
-            Some(layout) => layout.regions().first().copied().unwrap_or("body"),
-            None => "body",
+            Some(layout) if !layout.regions().contains(&"body") => {
+                layout.regions().first().copied().unwrap_or("body")
+            }
+            _ => "body",
         }
     }
 }

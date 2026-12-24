@@ -382,10 +382,13 @@ fn parse(source: &SpreadSource, file: &str, text: &str) -> Result<Spread, String
     if let Some(bad) = raw.module.as_ref().filter(|m| !is_asset_path(m, ".js")) {
         return Err(format!("module '{bad}' is not a relative .js path"));
     }
-    let schema = SettingsSchema::from_raw(RawSettingsSchema {
-        settings: raw.settings,
-        constraints: raw.constraints,
-    })
+    let schema = SettingsSchema::from_raw_with_classes(
+        RawSettingsSchema {
+            settings: raw.settings,
+            constraints: raw.constraints,
+        },
+        &raw.classes,
+    )
     .map_err(|e| e.to_string())?;
     let cell_width = CellWidth::parse(&raw.cell_width)?;
     if let Some(setting) = &cell_width.divided_by {

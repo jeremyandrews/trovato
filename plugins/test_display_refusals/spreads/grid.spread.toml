@@ -1,0 +1,5 @@
+# A plugin may not redefine a kernel spread.
+label = "My grid"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"

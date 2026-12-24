@@ -1,0 +1,3 @@
+# Its template includes a template that is not its own.
+label = "Borrowed"
+accepts = ["text"]

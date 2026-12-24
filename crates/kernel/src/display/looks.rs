@@ -343,10 +343,13 @@ fn parse(source: &LookSource, file: &str, text: &str) -> Result<Look, String> {
     {
         return Err(format!("stylesheet '{bad}' is not a relative .css path"));
     }
-    let schema = SettingsSchema::from_raw(RawSettingsSchema {
-        settings: raw.settings,
-        constraints: raw.constraints,
-    })
+    let schema = SettingsSchema::from_raw_with_classes(
+        RawSettingsSchema {
+            settings: raw.settings,
+            constraints: raw.constraints,
+        },
+        &raw.classes,
+    )
     .map_err(|e| e.to_string())?;
     let template = match raw.template {
         Some(t) if t.starts_with("looks/") && t.ends_with(".html") => t,

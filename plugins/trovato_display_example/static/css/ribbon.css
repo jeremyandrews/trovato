@@ -1,0 +1,42 @@
+/* The `ribbon` spread of trovato_display_example: one line of rows that
+   scrolls sideways. Lengths come from the theme's gap tokens. */
+.spread-ribbon__items {
+  display: flex;
+  gap: var(--gap-md, 1rem);
+  margin: 0;
+  padding: 0 0 var(--gap-sm, 0.5rem);
+  list-style: none;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+}
+
+.spread-ribbon--gap-sm .spread-ribbon__items { gap: var(--gap-sm, 0.5rem); }
+.spread-ribbon--gap-lg .spread-ribbon__items { gap: var(--gap-lg, 1.5rem); }
+
+.spread-ribbon__item {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  max-width: min(18rem, 80vw);
+  scroll-snap-align: start;
+}
+
+.spread-ribbon__item + .spread-ribbon__item::before {
+  margin-inline-end: var(--gap-md, 1rem);
+  color: var(--color-muted, currentColor);
+  content: "\00B7";
+}
+
+.spread-ribbon--separator-slash .spread-ribbon__item + .spread-ribbon__item::before { content: "/"; }
+.spread-ribbon--separator-bar .spread-ribbon__item + .spread-ribbon__item::before { content: "|"; }
+
+.spread-ribbon__count {
+  margin: 0 0 var(--gap-sm, 0.5rem);
+  color: var(--color-muted, currentColor);
+  font-size: 0.875rem;
+}
+
+.spread-ribbon__items:focus-visible {
+  outline: 2px solid var(--color-accent, currentColor);
+  outline-offset: 2px;
+}

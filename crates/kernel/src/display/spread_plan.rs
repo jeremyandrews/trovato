@@ -382,9 +382,52 @@ pub fn classes(
                 out.push("spread-table--sticky".to_string());
             }
         }
-        _ => {}
+        _ => out.extend(declared_classes(spread, settings)),
     }
     out.retain(|c| !c.ends_with("--"));
+    out
+}
+
+/// The classes a spread with no rule of its own (a plugin's) draws with:
+/// only classes it declares in `classes`, chosen by its settings. A
+/// `select` option adds its `class`; a true `boolean` adds
+/// `spread-<name>--<setting>`; a token setting (`spacing`, `color`,
+/// `aspect_ratio`, or a `select` without classes) adds
+/// `spread-<name>--<setting>-<value>`. A class the spread does not declare
+/// is never drawn, so no setting value reaches a class list as written.
+fn declared_classes(spread: &Spread, settings: &Map<String, Value>) -> Vec<String> {
+    use crate::settings_schema::FieldKind;
+    let name = spread.name();
+    let declared = spread.classes();
+    let mut out = Vec::new();
+    for setting in spread.schema().settings() {
+        let value = settings.get(&setting.name);
+        let candidate = match (&setting.kind, value) {
+            (FieldKind::Select { options }, Some(Value::String(chosen))) => options
+                .iter()
+                .find(|o| o.value == *chosen)
+                .and_then(|o| o.class.clone())
+                .or_else(|| Some(format!("spread-{name}--{}-{chosen}", setting.name))),
+            (FieldKind::Boolean, Some(Value::Bool(true))) => {
+                Some(format!("spread-{name}--{}", setting.name))
+            }
+            (
+                FieldKind::Spacing | FieldKind::Color | FieldKind::AspectRatio,
+                Some(Value::String(token)),
+            ) => Some(format!(
+                "spread-{name}--{}-{}",
+                setting.name,
+                ratio_class(token)
+            )),
+            _ => None,
+        };
+        if let Some(class) = candidate
+            && declared.iter().any(|c| *c == class)
+            && !out.contains(&class)
+        {
+            out.push(class);
+        }
+    }
     out
 }
 

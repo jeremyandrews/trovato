@@ -1,0 +1,3 @@
+# A plugin may not redefine a kernel look.
+label = "My title"
+accepts = ["title"]

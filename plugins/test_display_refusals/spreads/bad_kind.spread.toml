@@ -1,0 +1,10 @@
+# `css` is not a setting kind.
+label = "Bad kind"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+
+[[settings]]
+name = "rule"
+type = "css"
+default = "color: red"

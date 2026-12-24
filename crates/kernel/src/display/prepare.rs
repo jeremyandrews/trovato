@@ -606,6 +606,13 @@ pub fn prepare(
             Some(html) if !html.is_empty() => vec![json!({ "html": html })],
             _ => Vec::new(),
         },
+        // A plugin's look draws each value as plain text with the item's
+        // address, the one shape the kernel prepares for a look it does not
+        // know: never stored markup (`docs/design/display.md`, section 8).
+        _ if super::looks::find(look).is_some_and(|l| l.plugin().is_some()) => {
+            let href = item_url(item);
+            each(&|v| Some(json!({ "text": stored_text(v)?, "href": href })))
+        }
         _ => return None,
     };
     Some(Prepared::Values { values: out })
