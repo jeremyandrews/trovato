@@ -131,7 +131,9 @@ network's operator rather than on any one site's admin pages.
 
 The request rate limit buckets (`mail`, `mail_users`, `mail_recipient`,
 `reset_mail`, `recovery`, and for plugins that mail addresses `mail_addresses` and
-`mail_address`) still apply before a message is queued.
+`mail_address`) still apply before a message is queued. `reset_mail` allows 3
+password resets an hour to one address on one site; each site of a network counts
+its own.
 
 ### Letting a plugin mail an address it supplies
 

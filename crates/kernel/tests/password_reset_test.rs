@@ -17,6 +17,8 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::TestApp;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::routes::password_reset::reset_mail_key;
 use uuid::Uuid;
 
 /// A distinct address per test, the way `recovery_flow_test` does it, so no
@@ -43,7 +45,7 @@ async fn reset_limits(app: &TestApp, ip: &str, email: &str) {
         .await
         .ok();
     limiter
-        .reset("reset_mail", &email.to_lowercase())
+        .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, email))
         .await
         .ok();
 }
@@ -122,7 +124,7 @@ fn requests_over_the_per_ip_limit_send_no_mail_and_answer_the_same() {
             } else {
                 app.state
                     .rate_limiter()
-                    .reset("reset_mail", &email.to_lowercase())
+                    .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, &email))
                     .await
                     .ok();
             }

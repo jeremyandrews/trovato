@@ -16,7 +16,9 @@ use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app, test_ip_for};
 use serde_json::json;
 use trovato_kernel::import::import;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{RegistrationMode, SiteConfig, User};
+use trovato_kernel::routes::password_reset::reset_mail_key;
 use uuid::Uuid;
 
 const BROWSER: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
@@ -26,6 +28,12 @@ struct Answer {
     status: StatusCode,
     cookies: String,
     body: String,
+}
+
+/// A client address of its own for each call: a fixed one spends its rate
+/// limits when the tests are run many times in a row.
+fn fresh_ip(tag: &str) -> String {
+    test_ip_for(&format!("{tag}-{}", Uuid::now_v7()))
 }
 
 async fn answer(response: axum::response::Response) -> Answer {
@@ -44,7 +52,7 @@ async fn answer(response: axum::response::Response) -> Answer {
 async fn get(app: &TestApp, path: &str, cookies: &str) -> Answer {
     let request = Request::get(path)
         .header(header::ACCEPT, BROWSER)
-        .header("x-forwarded-for", test_ip_for("b309-no-mail"))
+        .header("x-forwarded-for", fresh_ip("b309-no-mail"))
         .body(Body::empty())
         .unwrap();
     answer(app.request_with_cookies(request, cookies).await).await
@@ -151,7 +159,7 @@ async fn create_via_admin_form(app: &TestApp, admin_cookies: &str, name: &str) -
         "/admin/people/add",
         admin_cookies,
         body,
-        &test_ip_for(&format!("b309-create-{name}")),
+        &fresh_ip(&format!("b309-create-{name}")),
     )
     .await;
     assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
@@ -254,7 +262,7 @@ fn admin_form_treats_a_whitespace_only_mail_as_no_address() {
             "/admin/people/add",
             &admin_cookies,
             body,
-            &test_ip_for("b309-ws-create"),
+            &fresh_ip("b309-ws-create"),
         )
         .await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
@@ -312,22 +320,28 @@ fn password_reset_for_no_address_sends_nothing_and_answers_like_an_unknown_addre
         delete_user_named_on_exit(app, &name);
         let started_at = chrono::Utc::now();
 
-        let ip_blank = test_ip_for("b309-reset-blank");
-        let ip_unknown = test_ip_for("b309-reset-unknown");
+        let ip_blank = fresh_ip("b309-reset-blank");
+        let ip_unknown = fresh_ip("b309-reset-unknown");
         let limiter = app.state.rate_limiter();
         limiter.reset("recovery", &ip_blank).await.ok();
         limiter
             .reset("recovery", &format!("password-reset:{ip_blank}"))
             .await
             .ok();
-        limiter.reset("reset_mail", "").await.ok();
+        limiter
+            .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, ""))
+            .await
+            .ok();
         limiter.reset("recovery", &ip_unknown).await.ok();
         limiter
             .reset("recovery", &format!("password-reset:{ip_unknown}"))
             .await
             .ok();
         let unknown = format!("nobody-b309-{}@example.com", Uuid::now_v7().simple());
-        limiter.reset("reset_mail", &unknown).await.ok();
+        limiter
+            .reset("reset_mail", &reset_mail_key(DEFAULT_TENANT_ID, &unknown))
+            .await
+            .ok();
 
         let blank_answer = app
             .request(
@@ -392,7 +406,7 @@ fn self_registration_without_an_address_is_still_refused() {
     run_test(async {
         let app = shared_app().await;
         set_registration(app, RegistrationMode::Open).await;
-        let ip = test_ip_for("b309-register-no-mail");
+        let ip = fresh_ip("b309-register-no-mail");
         app.state.rate_limiter().reset("register", &ip).await.ok();
 
         let form = get(app, "/user/register", "").await;
@@ -445,7 +459,7 @@ fn admin_edit_form_clears_then_sets_the_mail() {
             &edit_path,
             &admin_cookies,
             body,
-            &test_ip_for("b309-edit-clear"),
+            &fresh_ip("b309-edit-clear"),
         )
         .await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
@@ -473,7 +487,7 @@ fn admin_edit_form_clears_then_sets_the_mail() {
             &edit_path,
             &admin_cookies,
             body,
-            &test_ip_for("b309-edit-set"),
+            &fresh_ip("b309-edit-set"),
         )
         .await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
@@ -600,7 +614,7 @@ fn an_account_with_no_mail_saves_its_profile() {
             "/user/profile",
             &cookies,
             body,
-            &test_ip_for("b309-profile-save"),
+            &fresh_ip("b309-profile-save"),
         )
         .await;
         assert_eq!(a.status, StatusCode::OK, "{}", a.body);
@@ -644,7 +658,7 @@ fn notifying_an_account_with_no_mail_makes_no_sign_in_link() {
             "/admin/people/add",
             &admin_cookies,
             body,
-            &test_ip_for("b309-notify-create"),
+            &fresh_ip("b309-notify-create"),
         )
         .await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
@@ -694,7 +708,7 @@ fn a_taken_address_typed_with_spaces_is_refused_as_taken() {
             "/admin/people/add",
             &admin_cookies,
             body,
-            &test_ip_for("b309-taken-create"),
+            &fresh_ip("b309-taken-create"),
         )
         .await;
         assert_eq!(a.status, StatusCode::OK, "{}", a.body);
