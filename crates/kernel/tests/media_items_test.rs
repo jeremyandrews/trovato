@@ -1395,13 +1395,13 @@ fn the_alt_text_rule_migration_keeps_a_sites_rules_and_runs_once() {
 
         sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
         assert_eq!(
-            image_rules(&mut *tx).await,
+            image_rules(&mut tx).await,
             json!([own, narrower, default]),
             "the site's rules are kept and the rule is added beside them"
         );
         sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
         assert_eq!(
-            image_rules(&mut *tx).await,
+            image_rules(&mut tx).await,
             json!([own, narrower, default]),
             "a second run writes nothing"
         );
