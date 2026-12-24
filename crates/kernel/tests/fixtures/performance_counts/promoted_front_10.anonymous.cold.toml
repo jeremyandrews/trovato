@@ -1,6 +1,6 @@
 ["promoted_front_10.anonymous.cold"]
 queries = 8
-cache_gets = 15
+cache_gets = 14
 cache_misses = 12
 cache_sets = 0
 plugin_calls = 0
