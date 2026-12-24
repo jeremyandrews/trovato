@@ -35,7 +35,7 @@
     {% endif %}
     {% if layout.sidebar %}
     {% set_global places = "" %}{% for label in layout.sidebars %}{% if not loop.first %}{% set_global places = places ~ ", " %}{% endif %}{% set_global places = places ~ t(s=label) %}{% endfor %}
-    {{ p::picks(name="sidebar", legend=t(s="Sidebar"), hint=t(s="Where the page shows the tiles you placed in: {places}. On a phone they always come below the text.", places=places), choices=layout.sidebar, thumbs=true) }}
+    {{ p::picks(name="sidebar", legend=t(s="Sidebar"), hint=t(s="Where the page shows the tiles you placed in: {places}. On a phone they are always in the main column.", places=places), choices=layout.sidebar, thumbs=true) }}
     {% endif %}
     <input type="hidden" name="sticky_bar_shown" value="1">
     <div class="form-item form-item--checkbox">

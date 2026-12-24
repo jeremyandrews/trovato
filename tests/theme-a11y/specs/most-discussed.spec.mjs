@@ -38,6 +38,23 @@ if (signature === 'most_discussed') {
           expect(await place(page)).toBe(where);
         });
       }
+
+      if (sidebar === 'none') {
+        test('both sidebars follow the text, 1440', async ({ page }) => {
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await open(page, front, shows);
+          const [text, first, second] = await page.evaluate(() => {
+            const first = document.querySelector('.region--sidebar');
+            const second = first.cloneNode(true);
+            second.classList.replace('region--sidebar', 'region--sidebar_second');
+            first.after(second);
+            return [document.querySelector('.page-layout__main'), first, second].map((el) => el.getBoundingClientRect().toJSON());
+          });
+          expect(first.top).toBeGreaterThanOrEqual(text.bottom);
+          expect(second.top).toBeGreaterThanOrEqual(first.bottom);
+          expect(second.width).toBe(text.width);
+        });
+      }
     });
   }
 }

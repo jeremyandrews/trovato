@@ -1,11 +1,11 @@
-# Choosing and colouring a theme
+# Choosing and customising a theme
 
 Open `/admin/appearance` on your site (the administration menu lists it only for network administrators). Every theme your site may use
 is a card: the theme in light and in dark, its name, who it is for, and, when
 it loads a lot of fonts, how much ("Loads 180 KB of fonts").
 
 - **Use this theme** makes it your site's theme.
-- **Customise** opens its colours without changing your site.
+- **Customise** opens its colours, fonts, layout and images without changing your site.
 
 On the customise screen, **Colours** has these choices:
 
@@ -19,11 +19,40 @@ On the customise screen, **Colours** has these choices:
   carry their own accent, so this choice is hidden while they are on.
 - **Light or dark**: Device follows each reader's device, Light and Dark fix it.
 
+**Type** has the fonts, each named in its own letters, and the **Text size**,
+from Default to Largest. A page loads at most two fonts besides your readers'
+own. In a theme with a font for code, a second font for headings moves code to
+the reader's own font, and the screen says so. In such a theme **Text font**
+sets the text and the headings together; a different heading font is under
+**More**. A pair of fonts too heavy for the theme is not saved, and the screen
+says how heavy it is.
+
+**Layout** shows what the theme offers, each choice with a small drawing:
+
+- **List of posts**: how the front page lists them.
+- **Sidebar**: on the left, on the right or in the main column. Your tiles stay
+  in the regions you placed them in. On a phone they are always in the main
+  column.
+- **Sticky bar**: a slim bar with the menu once the header is out of view.
+- **Line length** and **Spacing**, under **More**.
+
+**Header and images** has the header's style, whether lists show photos, and
+your images. **Save images** saves them on their own, so save your other
+changes first. Images belong to the theme your site uses: to add them to
+another theme, use it first.
+
+- **Logo**: shown in place of your site's name. Its alternative text says what
+  the logo says.
+- **Dark mode logo**: without one, dark mode shows your site's name as text.
+- **Header image**: a wide photo under the header, in themes that have one.
+  Describe it, or say that it is decorative.
+- **Favicon**: the small icon in the browser's tab.
+
 The bar at the bottom stays in view. **Save** keeps your changes. On a theme you
 are not using yet, **Save and use this theme** keeps them and switches to it;
 **Save for later** keeps them without switching. **Discard** puts the controls
 back to what is saved. **Reset to theme defaults** asks first, then returns the
-theme's own colours and settings.
+theme's own colours and settings. Your images stay.
 
 ## Your own colours
 

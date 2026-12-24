@@ -452,6 +452,7 @@ only where a theme lists them.
 | `text_size` | token | 1.00, 1.05, 1.10, 1.15, 1.20, 1.25 | `--text-scale` (multiplies the reader's default) |
 | `line_length` | token | `narrow` 45ch, `medium` 62ch (default), `wide` 75ch | `--measure` |
 | `density` | token | `airy`, `regular`, `compact` | spacing scale; body line height never under 1.5 |
+| `system_code_font` | kernel | `true`, `false` (default) | no web face for code; the customise screen stores it with a heading and body pair of two web families, and no control shows it |
 | `sidebar` | structural | at most three of `none`, `left`, `right` (`right` is the inline end and `left` the inline start, so they swap sides on right to left pages; the screen labels them "After the text" and "Before the text" there) | a class on `<body>` |
 | `header_style` | structural | at most three per theme, from the theme's list | a class on `<body>` |
 | `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser; the teaser carries the list image only in `log`, `cards`, `sections` and `grid`, never in `dense` or `titles`, and only in a theme that lists `featured_images` with it set to `on`, so Cronaca's `cards` have no image) and the grouping (`sections` by the four categories with the most recent posts, `titles` by year with an `h2` per year, otherwise none); never a template per value |
@@ -1075,9 +1076,10 @@ colours. Only the derived numbers reach the sheet, through `Oklch::css()`.
   not an owner setting: compilation sets `--font-code` to that family only
   when the distinct web families among `font_heading`, `font_body` and
   `font_code` number at most two, and to the `ui-monospace` stack otherwise.
-  Write validation refuses a heading and body pair that is itself more than
-  two web families or over the font budget, whose count includes the web
-  monospace when it loads (see "Picking and customising" for the screen).
+  Write validation refuses a heading and body pair that, with the code font,
+  is more than two web families, or that is over the font budget. With the
+  setting `system_code_font` the code font loads no file and counts in
+  neither (see "Picking and customising" for the screen, which stores it).
 - **No layout shift from fonts, ever.** Every web face uses
   `font-display: optional`, and each has a metric matched fallback
   `@font-face` (`src: local("Arial")` or `local("Georgia")` or the platform
@@ -1268,7 +1270,7 @@ quoted string that cannot end itself. A site font never becomes a theme's
 | WOFF2 only | The install check refuses a file whose first four bytes are not `wOF2` |
 | `font-display: optional`, no layout shift | The compiler writes the same two rules per face as for a bundled font |
 | Metric matched fallback computed from the file | The install check computes `size-adjust`, `ascent-override`, `descent-override` and `line-gap-override` with the `ttf-parser` code `fonts_tests.rs` uses, against `local("Arial")`, `local("Georgia")` or the platform monospace chosen by `category`, and stores them in the loaded table; a file with no usable `hhea`/`OS/2` metrics is refused |
-| At most two web families per page | The cap counts a site family like any other, as `check_fonts` in `theme/settings.rs` does today: the theme's web code face is counted with the heading and body, so on a theme whose code font is a bundled web face a selection of two distinct web families is refused on write. The compiler's render time fallback of the code font to `ui-monospace` does not make such a selection writable, and this design does not change that. The install report lists, per theme, the pairs that stay within the cap |
+| At most two web families per page | The cap counts a site family like any other, as `check_fonts` in `theme/settings.rs` does today: the theme's web code face is counted with the heading and body, so on a theme whose code font is a bundled web face a selection of two distinct web families is refused on write. The compiler's render time fallback of the code font to `ui-monospace` does not make such a selection writable; the setting `system_code_font`, which the customise screen stores with it, does. The install report lists, per theme, the pairs that stay within the cap |
 | Font budget | The sizes of every distinct file loaded (heading roman, body roman and italic, and the theme's web code face roman; a file two roles share counts once, as `font_kb` does today) are summed from the files as installed, against the theme's budget, on write and in the install report; a pair over budget is refused with the same plain sentence, and the install check reports the font's weight at each theme's budget so the operator sees it before offering |
 | Latin Extended A | Computed from the file's `cmap`; full coverage, or the gaps listed in `font.toml` and compared with the file by the check, so a recorded gap cannot be wrong |
 | Preload of the body face | Same one file, roman only, when the saved `font_body` is a site font |
@@ -3602,7 +3604,7 @@ on for every theme with palettes.
 ## Part (k), first half: what this run built
 
 The gallery and the Colours group of the customise screen, for a site's
-owner. The Type, Layout and Header and images groups (BG27kb) and the live
+owner. The Type, Layout and Header and images groups (the second half, below) and the live
 preview (part (l)) are not built: this screen saves, and Discard returns the
 controls to the saved values.
 
@@ -3659,6 +3661,43 @@ controls to the saved values.
   `owner-screens.spec.mjs` signs in as the family journal's owner and runs
   axe, reflow, focus, forced colours and text spacing on both screens in both
   modes at 390 and 1440, then a keyboard run.
+
+## Part (k), second half: what this run built
+
+BG27kb. The Type, Layout and Header and images groups of the customise
+screen. Each option is a group of radio buttons that carry their names in
+text; an option with fewer than two values in the theme draws nothing.
+
+- **Type.** Heading font, Body font and Text size. Each font is named in its
+  own face, from `static/css/admin-font-specimens.css`, which only this screen
+  links and `fonts_tests` writes from the rules the pages use. In a theme with a
+  web code font the text and the headings start as one choice, "Text font",
+  and Heading font waits under More, where its first value is "Same as the
+  text"; once the two differ, both show.
+- **The code font.** When the heading, the body and the code font make more
+  than two web families, a save stores `system_code_font` and the screen says
+  the one sentence: beside the fonts, and in the status region when a font is
+  chosen and when the choice is saved. A pair over the theme's font budget is
+  still refused, in plain words, with the controls as posted.
+- **Layout.** List of posts, Sidebar and the sticky bar; Line length and
+  Spacing under More. The thumbnails are the symbols of one file,
+  `static/images/layout-thumbnails.svg`, named `<option>-<value>`.
+- **The sidebar** is one control for both sidebar regions, whose names it
+  takes from the theme's declared regions. It moves no tile: `none` reads "In
+  the main column", since its tiles are still on the page. On a right to left
+  page the sides read "Before the text" and "After the text". Manuale keeps its page contents, in
+  `sidebar_second`, beside the text under every value.
+- **Header and images.** Header and Photos in lists of posts belong to the
+  screen's form. The images are part (j)'s own form, which posts to its own
+  route and comes back here. They save on their own, only for the theme the
+  site wears, and Reset keeps them.
+- **Tests.** `theme_gallery_test` (what each theme offers, the text sizes in
+  words, the code font, a pair over the budget, every option stored);
+  `theme_uploads_test` (an upload and a refused one from this screen);
+  `owner-screens.spec.mjs` (every group open with a refused image, and two
+  runs with the keyboard).
+- **Not built here:** choosing an image the site already has. The live preview's frame is
+  part (l).
 
 ## Owner palettes, part two: what this run built
 
@@ -3750,9 +3789,8 @@ its linked title only. `filtered_html` dropped `<caption>`.
   `right` (default), `left`, `none`. From 60rem the `sidebar` region sits at
   the inline end (`right`) or start (`left`) of the index and
   `sidebar_second`, when it has tiles, on the other side, whether or not
-  the `sidebar` has any (the start with `right` or `none`, the end with
-  `left`); with `none` the index runs the full width and the sidebar's
-  tiles follow it. Below 60rem both follow the content at its full width. Grid areas exist only for a region that has
+  the `sidebar` has any (the start with `right`, the end with `left`); with
+  `none` the index runs the full width and the tiles of both follow it. Below 60rem both follow the content at its full width. Grid areas exist only for a region that has
   tiles, so an empty one leaves no column.
 - **Most discussed this week** (`signature = "most_discussed"`,
   `settings::Signature::MostDiscussed`). The gather system cannot count a
@@ -4450,13 +4488,11 @@ the appearance page to every theme's header. Tests:
   for `--site`, which saves settings that name images after the items they
   may name, and checks only the image settings: the rest is read leniently, as
   before, and a theme not installed yet is not known to lack the header image.
-  The customise screen does not show the images yet, so its saves
-  and its Reset keep them.
-- **The form** is a section of `/admin/appearance`, "Logo and images", for the
-  theme the site wears. It posts to `/admin/appearance/images`. The header
+  The customise screen's saves and its Reset keep them.
+- **The form** is a section of `/admin/appearance`, "Logo and images", and of
+  the customise screen's Header and images group, for the theme the site wears. It posts to `/admin/appearance/images`. The header
   image is there only in a theme that lists `photo`. Uploading one
-  also sets the theme's header style to `photo`, the one that shows it, since
-  no screen offers the style yet; Reset keeps the style with the image.
+  also sets the theme's header style to `photo`, the one that shows it; Reset keeps the style with the image.
   Changing only the words describes the same media item again, as a revision, which for an image someone
   else added takes the right to edit it. With the Media plugin
   off there is no type to make an image of, and the section says so.
@@ -4486,8 +4522,7 @@ the appearance page to every theme's header. Tests:
   nothing live uses it, and an earlier revision brought back shows no image in
   its place. Part (o)'s editor has to keep what its revisions name before it
   offers a restore.
-- **Not built here:** choosing an image the site already has, and the
-  customise screen's Header and images group.
+- **Not built here:** choosing an image the site already has.
 
 ## Locanda: a base theme for local venues
 

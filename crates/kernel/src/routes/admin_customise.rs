@@ -703,8 +703,9 @@ fn type_group(schema: &ThemeSchema, wanted: &Wanted) -> Value {
 /// needs: `left` is the inline start on either.
 fn sidebar_label(side: Sidebar, rtl: bool) -> &'static str {
     match (side, rtl) {
-        // Its tiles are still on the page, after the text.
-        (Sidebar::None, _) => "Below the text",
+        // Its tiles stay on the page: after the text, or above it as
+        // Manuale draws its docs tree.
+        (Sidebar::None, _) => "In the main column",
         (Sidebar::Left, false) => "On the left",
         (Sidebar::Right, false) => "On the right",
         (Sidebar::Left, true) => "Before the text",
@@ -1252,7 +1253,7 @@ mod tests {
         for (side, ltr, rtl) in [
             (Sidebar::Left, "On the left", "Before the text"),
             (Sidebar::Right, "On the right", "After the text"),
-            (Sidebar::None, "Below the text", "Below the text"),
+            (Sidebar::None, "In the main column", "In the main column"),
         ] {
             assert_eq!(sidebar_label(side, false), ltr);
             assert_eq!(sidebar_label(side, true), rtl);
