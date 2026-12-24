@@ -1030,8 +1030,19 @@ and give the site the route `builtin` in `deploy/aws/mail-transport.json`
 before rendering it. `render-site.sh` refuses that route while SES is off.
 
 **The first apply after this change, in an install that had SES on**, plans to
-destroy the SES identities and the user `trovato-ses-smtp` with its key. No
-site in Milan can be using them. To keep them, set `ses_enabled = true` first.
+destroy the SES identities and the user `trovato-ses-smtp`. No site in Milan
+can be using them. To keep them, set `ses_enabled = true` first. To let them
+go, delete the user's keys before that apply: `init-secrets.sh` made them, tofu
+does not know them, and AWS refuses to delete a user that has one. Expect a
+morning email for each:
+
+```sh
+aws sso login --profile trovato-prod
+export AWS_PROFILE=trovato-prod
+for key in $(aws iam list-access-keys --user-name trovato-ses-smtp --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
+  aws iam delete-access-key --user-name trovato-ses-smtp --access-key-id "$key"
+done
+```
 
 ### Rotating the SMTP key
 
@@ -1063,8 +1074,9 @@ This does the following, in order:
 
 1. It creates the second key and writes its derived password to
    `trovato/shared/mail`. Neither the key nor the password is printed.
-2. It makes External Secrets sync each site at once, and waits until the
-   site's Secret holds the new key.
+2. It makes External Secrets sync each site that mails over SES at once, and
+   waits until the site's Secret holds the new key. A site on Postmark is left
+   alone.
 3. It restarts that site's servers one at a time.
 4. It deletes the old key.
 
@@ -1250,8 +1262,10 @@ both at 10:00 in Italy:
 | Restore | first Wednesday | Restores the database and the files into a throwaway copy, starts the site on it, checks it, measures the time (target: an hour) and deletes it. The site itself is not touched |
 | Failover | first Thursday | Breaks six parts of the running platform, one after another, under load, and checks that each heals by itself within its budget |
 
-A failed drill sends one email to `morning_emails`. It never pages. The
-budgets, and why each is what it is, are in the design's decision 20.
+A failed drill sends one email to `morning_emails`. It never pages. A drill
+that never starts (its image does not pull, a secret is missing) sends nothing
+yet: look at the results below once a month. The budgets, and why each is what
+it is, are in the design's decision 20.
 
 ### Setting them up, once
 
@@ -1333,6 +1347,8 @@ kind of request failed and for how long:
 
 - "not run: the site was not whole": fix that first (`kubectl -n <site> get
   pods -o wide`). Nothing was broken by the drill.
+- "not run: the site did not reach its most servers": both zone drills first
+  run as many servers as the site may have. Look for a server left pending.
 - "a server is left pending": two zones do not hold the load. Look at what
   else the nodes carry (`kubectl describe nodes`) before raising any size.
 - Over the budget: run that one drill again on another day. Twice in a row is

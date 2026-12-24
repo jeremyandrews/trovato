@@ -77,11 +77,21 @@ resource "aws_iam_role_policy" "restore" {
         ]
       },
       {
-        # Never the site's own instance: its name does not start with drill-.
-        Sid      = "TagAndDeleteTheDrillInstance"
-        Effect   = "Allow"
-        Action   = ["rds:AddTagsToResource", "rds:DeleteDBInstance"]
-        Resource = "${local.rds}:db:drill-*"
+        # The tag the drill makes its copy with, and nothing else about it.
+        Sid       = "TagTheDrillInstance"
+        Effect    = "Allow"
+        Action    = "rds:AddTagsToResource"
+        Resource  = "${local.rds}:db:drill-*"
+        Condition = { StringEquals = { "aws:RequestTag/trovato:drill" = "restore" }, "ForAllValues:StringEquals" = { "aws:TagKeys" = ["trovato:drill"] } }
+      },
+      {
+        # Never the site's own instance, whose name does not start with drill-,
+        # nor another of that name that no drill made.
+        Sid       = "DeleteTheDrillInstance"
+        Effect    = "Allow"
+        Action    = "rds:DeleteDBInstance"
+        Resource  = "${local.rds}:db:drill-*"
+        Condition = { StringEquals = { "aws:ResourceTag/trovato:drill" = "restore" } }
       },
       {
         Sid       = "DatabaseKey"

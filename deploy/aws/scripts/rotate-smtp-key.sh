@@ -76,6 +76,12 @@ for site in $(jq -r '.sites | keys[]' <<<"$json"); do
         echo "$site: not added yet (no servers), skipped"
         continue
     fi
+    # Rendered for Postmark alone, its Secret holds no SMTP login to wait for.
+    # One that is to move and has not been rendered again still uses the key.
+    if ! mails_over_ses "$site" && [[ -z "$(kubectl -n "$site" get secret trovato -o jsonpath='{.data.SMTP_USERNAME}')" ]]; then
+        echo "$site: does not mail over SES, skipped"
+        continue
+    fi
     echo "$site: syncing the secret and restarting"
     kubectl -n "$site" annotate externalsecret trovato "force-sync=$(date +%s)" --overwrite >/dev/null
     for _ in $(seq 60); do

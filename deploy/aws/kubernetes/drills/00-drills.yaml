@@ -154,6 +154,11 @@ rules:
     resources: ["deployments"]
     resourceNames: ["trovato"]
     verbs: ["get"]
+  # As many servers as the site may have, while a zone is away.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    resourceNames: ["trovato"]
+    verbs: ["get", "patch"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["ingresses"]
     resourceNames: ["trovato"]

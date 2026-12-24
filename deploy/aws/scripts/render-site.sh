@@ -81,11 +81,11 @@ MAIL_TRANSPORT="$(mail_route "$site")"
 export MAIL_TRANSPORT
 # What of the templates' mail parts this site keeps.
 ses=no
-[[ ",$MAIL_TRANSPORT," == *,builtin,* ]] && ses=yes
+mails_over_ses "$site" && ses=yes
 postmark=no
 [[ ",$MAIL_TRANSPORT," == *,plugin:trovato_mail_postmark,* ]] && postmark=yes
 if [[ "$ses" == yes && -z "$(jq -r '.smtp_user_name // empty' <<<"$json")" ]]; then
-    die "$site mails over SES ($MAIL_ROUTES), which is off here: set ses_enabled = true and apply first (README, Mail over SES)"
+    die "$site mails over SES ($MAIL_TRANSPORT), which is off here: set ses_enabled = true and apply first (README, Mail over SES)"
 fi
 
 # A template's lines between `# @if <part>` and `# @end` are kept only when

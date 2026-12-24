@@ -150,7 +150,6 @@ module "mail" {
   sending_domains = distinct([for s in values(var.sites) : s.mail_domain])
   nat_public_ip   = module.network.nat_public_ip
   smtp_user_name  = "${var.name}-ses-smtp"
-  scratch         = var.scratch
 }
 
 moved {

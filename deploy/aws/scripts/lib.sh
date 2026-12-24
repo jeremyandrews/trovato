@@ -154,6 +154,42 @@ site_has() {
     return 1
 }
 
+# Whether a site sends any mail over SES. A route that cannot be read ends the
+# script: taken for "no", it would cost a site its mail.
+mails_over_ses() {
+    local route
+    route="$(mail_route "$1")" || exit 1
+    [[ ",$route," == *,builtin,* ]]
+}
+
+# Have a rollout take a site's running servers away zone by zone, the way a zone
+# is emptied for a failure: Kubernetes removes the pods of the old release in
+# the order of this annotation, lowest first, each once a new one is ready. It
+# is an order, not a condition, so a cluster that will not say where the
+# servers stand gets the release all the same.
+zone_by_zone() { # zone_by_zone <site>
+    local pods nodes pod cost
+    if pods="$(kubectl -n "$1" get pods -l app.kubernetes.io/name=trovato,app.kubernetes.io/component=server -o json)" &&
+        nodes="$(kubectl get nodes -o json)"; then
+        while read -r pod cost; do
+            [[ -z "$pod" ]] || kubectl -n "$1" annotate pod "$pod" "controller.kubernetes.io/pod-deletion-cost=$cost" --overwrite >/dev/null || true
+        done < <(jq -rn --argjson pods "$pods" --argjson nodes "$nodes" '
+            ($nodes.items | map({key: .metadata.name, value: .metadata.labels["topology.kubernetes.io/zone"]}) | from_entries) as $zone
+            | ([$pods.items[] | $zone[.spec.nodeName // ""] // empty] | unique) as $zones
+            | $pods.items[] | $zone[.spec.nodeName // ""] as $z | select($z != null) | "\(.metadata.name) \(($zones | index($z)) * 100)"')
+    else
+        echo "where $1's servers stand could not be read: they are replaced in any order" >&2
+    fi
+}
+
+# The restore drill runs the copy from the release that serves. It is no part
+# of the release: a cluster without the drills, or a session that may not touch
+# them, does the same.
+drill_follows() { # drill_follows <site> <image>
+    [[ "$(kubectl -n trovato-drill get cronjob restore-drill --ignore-not-found -o jsonpath='{.metadata.labels.trovato\.io/site}' 2>/dev/null)" == "$1" ]] || return 0
+    kubectl -n trovato-drill set image cronjob/restore-drill "trovato=$2" || echo "the restore drill still names another release: run setup-drills.sh $1" >&2
+}
+
 # A random value safe in a URL, a header and JSON.
 random_hex() {
     openssl rand -hex "${1:-32}"

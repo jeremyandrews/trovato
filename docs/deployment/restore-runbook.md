@@ -84,6 +84,23 @@ kubectl -n trovato-drill wait --for=condition=Ready pod -l batch.kubernetes.io/j
 hands() { kubectl -n trovato-drill exec job/hands -c drill -- env WANT_SITE="$SITE" PGSSLMODE=verify-full PGSSLROOTCERT=/etc/rds-ca/ca.pem COPY_HOST="$COPY_HOST" LIVE_HOST="$LIVE_HOST" /ops/restore-site.sh "$@"; }
 ```
 
+**4. Replace the data.** `dump` first writes three files in the pod: the copy
+at the chosen moment, the site as it is now, and its erasure ledger, the list
+of accounts deleted since, which must stay deleted. Keep the site as it is now
+on your machine too, until you are sure:
+
+```sh
+hands dump
+kubectl -n trovato-drill cp -c drill "$(kubectl -n trovato-drill get pod -l batch.kubernetes.io/job-name=hands -o jsonpath='{.items[0].metadata.name}'):/tmp/now.dump" "./$SITE-before-restore.dump"
+hands replace then
+```
+
+`replace` refuses while a server is still connected, and prints how many items
+the site has now. It keeps the erasure ledger, and drops mail that waited at
+the moment, so that none is sent twice. If it stops partway, run it again. To
+give up and go back: `hands replace now`. The dump on your machine holds the
+site's personal data: step 8 deletes it.
+
 **5. The files, to the same moment.** Files deleted since come back, files
 changed since get their old content, and files the restored database does not
 know are deleted. Every step only adds a version, so nothing is lost for good
@@ -107,19 +124,19 @@ It names each file it could not find and then exits 3; the rest is in place.
 **6. Start the site** on the image that fits: the same one, or, after a bad
 migration, the release before it (the annotation `trovato.io/previous-image`
 names it). The finished migration Jobs go first, or the migrations this older
-data needs would be taken for done.
+data needs would be taken for done. The site still has no server while
+`replay-erasures.sh` deletes again every account that was deleted after the
+moment, and clears the caches. It is not optional
+([data retention](data-retention.md#backups)): if it fails, keep the site
+closed until it has passed.
 
 ```sh
 kubectl -n $SITE delete job -l app.kubernetes.io/component=migrate
-deploy/aws/scripts/deploy.sh $SITE "$IMAGE"
-kubectl -n $SITE scale deployment/trovato --replicas="$(out .web_replicas.min)"
-kubectl -n $SITE rollout status deployment/trovato --timeout=15m
-kubectl -n $SITE exec deploy/trovato -- ./trovato user replay-erasures
-kubectl -n $SITE exec deploy/trovato -- ./trovato cache clear
+deploy/aws/scripts/deploy.sh $SITE "$IMAGE"          # migrates; starts nothing yet
+deploy/aws/scripts/replay-erasures.sh $SITE &&
+  kubectl -n $SITE scale deployment/trovato --replicas="$(out .web_replicas.min)" &&
+  kubectl -n $SITE rollout status deployment/trovato --timeout=15m
 ```
-
-`replay-erasures` deletes again every account that was deleted after the
-moment. It is not optional ([data retention](data-retention.md#backups)).
 
 **7. Check, and open.** The front page, signing in, an upload, the thing that
 was broken. Then turn cron back on and purge Cloudflare's cache for the site
@@ -199,7 +216,7 @@ servers the new address.
 
 The sites' passwords are inside the database, so the servers connect by
 themselves as soon as the address answers. For each site, run `trovato user
-replay-erasures` as in step 6 above (an account deleted in the lost minutes
+replay-erasures` in one of its servers (an account deleted in the lost minutes
 cannot be known; say so if someone asked for it), and look for files uploaded
 in the lost minutes with step 5's dry run.
 
@@ -260,14 +277,17 @@ kubectl --context trovato -n trovato-drill logs job/<name> -c drill
 |---|---|
 | `recovery point: ... s ago` failed | The automated backups lag. RDS console, the instance, Maintenance and backups: is backup on, is the latest restorable time moving? This one matters most |
 | `the copy was back within 3600 s` failed | The database has grown. Compare with earlier months; the targets above may have to change |
-| `trovato migrate --status` failed | The image that serves is behind or ahead of the schema: was a deploy left half done? |
+| `note recovery point: ... OVER the target` | One late upload of the database's log; it passed. In two drills running, look as if it had failed |
+| `trovato migrate --status` failed | The image that serves has migrations the schema lacks: was a deploy left half done? |
+| `the drill's own file ... an anonymous reader is answered 200` | Private files are open to anyone, on the site too: this one cannot wait |
 | `missing: files/...` | The database names a file the bucket has no version of at that moment. Does the site itself serve it? |
 | `every stored file has a row` failed | A bug in the restore: such a file would be served to anyone. Fix it before restoring for real |
 | `the restored instance is not available` | Usually a limit or an outage: run it again tomorrow |
 | `something the drill made is still there` | Delete it, below |
 
-Run it again with `deploy/aws/scripts/run-drill.sh restore`. The next run
-deletes what an earlier one left; by hand it is:
+Run it again with `deploy/aws/scripts/run-drill.sh restore`. A run deletes
+what one more than four hours before it left, and does not start beside a
+newer copy, which another drill may be using. By hand, once no drill runs:
 
 ```sh
 aws rds describe-db-instances --query "DBInstances[?starts_with(DBInstanceIdentifier, 'drill-')].DBInstanceIdentifier" --output text

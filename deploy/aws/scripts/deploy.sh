@@ -9,7 +9,7 @@
 # break-glass one (part 3) does not.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
-need kubectl awk
+need kubectl awk jq
 
 site="${1:-}"
 image="${2:-}"
@@ -51,6 +51,7 @@ if site_has "$site" deployment; then
     previous="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
     if [[ "$previous" != "$image" ]]; then
         kubectl -n "$site" annotate deployment/trovato "trovato.io/previous-image=$previous" --overwrite >/dev/null
+        zone_by_zone "$site"
     fi
     kubectl -n "$site" set image deployment/trovato "trovato=$image"
 else
@@ -67,10 +68,5 @@ kubectl -n "$site" rollout status deployment/trovato --timeout=15m
 if [[ -f "$dir/85-cron.yaml" ]]; then
     kubectl apply -f "$dir/85-cron.yaml"
 fi
-# The restore drill runs the copy from the release that serves. It is no part
-# of the release: a cluster without the drills, or a session that may not touch
-# them, deploys the same.
-if [[ "$(kubectl -n trovato-drill get cronjob restore-drill --ignore-not-found -o jsonpath='{.metadata.labels.trovato\.io/site}' 2>/dev/null)" == "$site" ]]; then
-    kubectl -n trovato-drill set image cronjob/restore-drill "trovato=$image" || echo "the restore drill still names the previous image: run setup-drills.sh $site" >&2
-fi
+drill_follows "$site" "$image"
 echo "deployed $image to $site; commit $dir/50-deployment.yaml$([[ -f "$dir/85-cron.yaml" ]] && echo " and $dir/85-cron.yaml")"

@@ -84,12 +84,13 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    ready at once, keeps serving through the `preStop` pause and
    `SHUTDOWN_DRAIN_SECS`, finishes its in-flight requests, and exits.
 
-With the pods spread one a zone, as the AWS manifests spread them, the rollout
-empties and refills one zone at a time, and nothing else about it is special:
-it is the way a zone is emptied for a failure. A server leaves only when
-another one is ready to serve, and it finishes what it holds. On
-AWS a new pod also waits for the load balancer to call it healthy before an
-old one goes. So every deploy practises the failover path, and the monthly
+A server leaves only when another one is ready to serve, and it finishes what
+it holds, which is the way a zone is emptied for a failure. On AWS a new pod
+also waits for the load balancer to call it healthy before an old one goes,
+and `deploy.sh` and `rollback.sh` first note on each running server which zone
+it stands in (`controller.kubernetes.io/pod-deletion-cost`), so that the old
+release leaves one zone before it leaves the next, also where a zone has two.
+Kubernetes follows that order as well as it can; it does not promise it. So every deploy practises the failover path, and the monthly
 [drills](../../deploy/aws/README.md#14-the-drills) measure it under load.
 
 A pod that starts before step 3 has finished does not crash loop. It answers

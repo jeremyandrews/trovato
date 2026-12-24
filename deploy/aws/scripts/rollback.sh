@@ -9,7 +9,7 @@
 # kubectl and a kubeconfig only (decision 8).
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
-need kubectl
+need kubectl jq
 
 site="${1:-}"
 image="${2:-}"
@@ -35,6 +35,7 @@ if [[ "$running" == "$image" ]]; then
 else
     from="$running"
     kubectl -n "$site" annotate deployment/trovato "trovato.io/rolling-back-from=$from" --overwrite >/dev/null
+    zone_by_zone "$site"
     kubectl -n "$site" set image deployment/trovato "trovato=$image"
     kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="rollback to $image" --overwrite >/dev/null
 fi
@@ -50,10 +51,7 @@ if [[ -f "$SITES_DIR/$site/85-cron.yaml" ]]; then
     kubectl apply -f "$SITES_DIR/$site/85-cron.yaml"
     cron=" and $SITES_DIR/$site/85-cron.yaml"
 fi
-# The restore drill follows what serves (deploy.sh).
-if [[ "$(kubectl -n trovato-drill get cronjob restore-drill --ignore-not-found -o jsonpath='{.metadata.labels.trovato\.io/site}' 2>/dev/null)" == "$site" ]]; then
-    kubectl -n trovato-drill set image cronjob/restore-drill "trovato=$now" || echo "the restore drill still names the release left: run setup-drills.sh $site" >&2
-fi
+drill_follows "$site" "$now"
 # The way back is the release it left, recorded only once the rollback is up.
 kubectl -n "$site" annotate deployment/trovato "trovato.io/previous-image=$from" "trovato.io/rolling-back-from-" --overwrite >/dev/null
 echo "$site runs $now; commit $SITES_DIR/$site/50-deployment.yaml$cron"

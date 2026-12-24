@@ -740,7 +740,9 @@ BG16.
   within the last 5 minutes", https://aws.amazon.com/rds/features/multi-az/),
   and recovery time 60 minutes, the top of the
   table's range. The drill fails when the copy takes longer than the hour, or
-  when the latest restorable time is more than 10 minutes old.
+  when the latest restorable time is more than 10 minutes old. Between 5 and
+  10 it says that the target was missed and passes: RDS ships its log every
+  five minutes, so one late upload explains it.
 - **The restore runbook** ([restore-runbook.md](../deployment/restore-runbook.md),
   part 3) gives each row's literal commands.
 - **The restore drill** (`deploy/aws/scripts/restore-drill.sh`, part 3)
@@ -757,8 +759,10 @@ BG16.
     restored site and its Valkey are sidecars of the drill's own pod, so
     nothing else reaches the copy and it goes with the pod.
   - The drill's role may read the bucket's versions and write only to the
-    drill bucket, and may delete only instances named `drill-*`. It uses the
-    site's own database roles, never the RDS master.
+    drill bucket, and may delete only instances named `drill-*` that carry the
+    tag a drill gives its copy. A drill deletes its own copy, and one an
+    earlier drill left more than four hours ago; beside a newer one it does
+    not start. It uses the site's own database roles, never the RDS master.
   - Mail, messages, jobs and timers waiting at the restore point are deleted
     from the copy before it starts, and it has no mail provider, so it repeats
     nothing the real site did.
@@ -1201,10 +1205,10 @@ end of the last one. It is measured the same way for every part.
 |---|---|---|---|
 | `database` | `aws rds reboot-db-instance --force-failover` | 150 s | RDS says 60 to 120 seconds for a failover (https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html); Trovato serves again within a second of the database answering (measured), and the rest is margin for the name to move |
 | `cache` | `aws elasticache test-failover` | 60 s | Promotion takes a few seconds once the loss is seen; a server's old connections are replaced on their first refused write |
-| `zone-planned` | a zonal shift away from one zone, then cordon and drain its nodes | 0 failed requests, and 95% of admin pages and writes within 1 second | Nothing is lost without warning, so nothing may fail; the second is the latency SLO (decision 11) |
+| `zone-planned` | with the most servers the site may have, a zonal shift away from one zone, then cordon and drain its nodes until no server stands there | 0 failed requests, and 95% of admin pages and writes within 1 second | Nothing is lost without warning, so nothing may fail; the second is the latency SLO (decision 11) |
 | `zone-unplanned` | one zone's subnets lose their network (AWS FIS), 6 minutes, no warning | 90 s | The load balancer drops a target after two failed checks 5 seconds apart, and a Valkey primary in that zone is replaced within a minute or so |
 | `pod` | a server is deleted with no grace | 15 s | The same two health checks, plus the requests it held |
-| `node` | every server on a node is deleted with no grace, and the node replaced | 60 s | As a pod, with up to two servers gone at once |
+| `node` | every server on a node is deleted with no grace, and the machine with them, until it is gone and they stand elsewhere | 60 s | As a pod, with up to two servers gone at once |
 
 A drill never starts on a site that is not whole or while requests already
 fail, undoes what it did however it ends, and stores its one line result in the
@@ -1223,7 +1227,11 @@ page. Asleep it changes nothing and says so.
 - **Two zones carry the launch load.** Launch runs three servers, one a zone,
   and four at most. Each asks for 350m of CPU, so two fit a `t4g.medium` beside
   the platform's own pods, and the two nodes left after losing a zone hold all
-  four. The old maximum of six did not fit two zones. The three nodes are the
+  four. Both zone drills raise the site to those four before they break
+  anything, and put the minimum back after. The planned one also fails when
+  fewer than 4 requests a second were served throughout: that is launch
+  traffic at ten times its average (the cost table's egress, about 50 GB a
+  month, is a million answers of 50 KB, 0.4 a second). The old maximum of six did not fit two zones. The three nodes are the
   same, so this costs nothing; the price is that a site that outgrows four
   servers needs larger nodes first (the growth column). A lost zone's servers
   move after 60 seconds, not Kubernetes' default 5 minutes.
@@ -1231,11 +1239,14 @@ page. Asleep it changes nothing and says so.
   does not let anyone stop its instances, and what a zone outage looks like
   from outside is a zone that no longer answers. FIS cuts the subnets of one
   zone by itself and puts them back by itself after 6 minutes, even if the
-  drill dies. The drill takes a zone without the database's primary (that has
+  drill dies. The machines come back with the network, so this drill shows
+  that a zone's servers are replaced, and the `node` drill that a machine is.
+  The drill takes a zone without the database's primary (that has
   its own drill), and without Valkey's when it can.
 - **A deploy uses the same path.** A rollout replaces one server at a time:
   the new one must pass its own readiness check and the load balancer's
-  (`eks.amazonaws.com` pod readiness gate) before the old one drains. That is
+  (`eks.amazonaws.com` pod readiness gate) before the old one drains, and the
+  old ones leave zone by zone (`deploy.sh` sets their deletion cost). That is
   the path `zone-planned` proves, so every deploy practises it
   ([upgrades](../deployment/upgrades.md)).
 - **Connections do not outlive a failover.** Postgres connections live at most

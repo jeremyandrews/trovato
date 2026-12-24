@@ -127,6 +127,8 @@ says "the schema is current" '^ok +trovato migrate --status'
 says "a public page is served" '^ok +public page /item/0193a5a0-0000-7000-8000-00000000a001$'
 says "a private file is refused to an anonymous reader" '^ok +private file /files/2026/01/private.txt refused to an anonymous reader$'
 says "and served to an administrator, byte for byte" '^ok +private file served to an administrator, as stored$'
+says "so is a file of the drill's own" "^ok +the drill's own file /files/drill/drill-[0-9a-f]+.txt refused to an anonymous reader\$"
+says "and it is served to an administrator" "^ok +the drill's own file served to an administrator, as stored\$"
 says "no waiting mail or job was left in the copy" '^ok +nothing waits to be sent from the copy$'
 says "no stored file is without a row" '^ok +every stored file has a row$'
 versions >"$WORK/after"
@@ -186,6 +188,29 @@ back names && [[ "$(sort "$WORK/out" | tr '\n' ' ')" == "2026/01/private.txt 202
 back replace now && [[ "$(state)" == "2|t|1|1" ]] && ok "and the site as it was before can be put back" || bad "the way back failed ($(state)): $(cat "$WORK/out")"
 
 # ── restores that must fail ─────────────────────────────────────────────────
+# Each from a database of its own, beside the site's.
+spoiled() { # spoiled <name> <statement>: the site's dump with that done to it
+    docker exec "$ID-pg" createdb -U trovato "$1"
+    docker exec -i "$ID-pg" pg_restore -U trovato -d "$1" --exit-on-error <"$WORK/site.dump"
+    docker exec "$ID-pg" psql -XAtq -U trovato -d "$1" -v ON_ERROR_STOP=1 -c "$2"
+    docker exec "$ID-pg" pg_dump -U trovato -Fc "$1" >"$WORK/$1.dump"
+}
+# A schema behind the image: its newest migration never ran.
+spoiled behind "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)"
+# Private files open to anyone: here because the row that makes the drill's own
+# file private does not last.
+spoiled open "CREATE FUNCTION forget() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN DELETE FROM file_managed WHERE id = NEW.id; RETURN NULL; END \$\$; CREATE TRIGGER forget AFTER INSERT ON file_managed FOR EACH ROW EXECUTE FUNCTION forget()"
+drill "$WORK/behind.dump" "$WORK/out-behind" & behind=$!
+sleep 2 # a drill is named by the second it starts in
+drill "$WORK/open.dump" "$WORK/out-open" & open=$!
+if wait "$behind"; then bad "a schema behind the image passed"; else ok "a schema behind the image fails"; fi
+if wait "$open"; then bad "a private file open to anyone passed"; else ok "a private file open to anyone fails"; fi
+cp "$WORK/out-behind" "$WORK/out"
+says "and says how far behind" '^ +Pending: 1$'
+says "at the schema check" '^FAIL trovato migrate --status'
+cp "$WORK/out-open" "$WORK/out"
+says "and names the file" "^FAIL the drill's own file /files/drill/.*: an anonymous reader is answered 200\$"
+gone && ok "both delete everything too" || bad "a failed drill left something behind"
 # A file whose every version is gone: the row names what no longer exists.
 s3 list-object-versions --bucket site-files --prefix files/2026/01/private.txt --output json |
     jq -r '(.Versions, .DeleteMarkers)[]? | .VersionId' | while read -r v; do

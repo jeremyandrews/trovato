@@ -952,7 +952,8 @@ case "$5 $6" in
   "get deployment")
     if [ -e "$ROT_STATE/unreachable" ]; then echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1; fi
     if [ -e "$ROT_STATE/no-servers" ] && [ "$4" = second ]; then echo "Error from server (NotFound): deployments.apps \"trovato\" not found" >&2; exit 1; fi ;;
-  get*) if [ -e "$ROT_STATE/stale" ]; then printf OLDKEY; else jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n'; fi | openssl base64 -A ;;
+  get*) if [ -e "$ROT_STATE/on-postmark" ] && [ "$4" = second ]; then exit 0; fi
+    if [ -e "$ROT_STATE/stale" ]; then printf OLDKEY; else jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n'; fi | openssl base64 -A ;;
   annotate*) ;;
   rollout*) echo "$6 $4" >> "$ROT_STATE/log" ;;
   *) echo "unexpected kubectl $*" >&2; exit 1 ;;
@@ -1028,6 +1029,12 @@ rot_state skipped
 has "rotate: the key is still rotated" "$WORK/rot/skipped" "log: deleted OLDKEY"
 expect "rotate: the site with servers is restarted" 0 grep -q "restart trovato-rs" "$WORK/rot/skipped"
 expect "rotate: the site without servers is not restarted" 1 grep -q "restart second" "$WORK/rot/skipped"
+# A site on Postmark alone: its Secret has no SMTP login, and never takes one.
+expect "rotate: beside a site on Postmark" 0 rotate "OLDKEY" "OLDKEY" on-postmark
+rot_state postmark
+has "rotate: the old key is deleted there too" "$WORK/rot/postmark" "log: deleted OLDKEY"
+expect "rotate: the site on SES is restarted" 0 grep -q "restart trovato-rs" "$WORK/rot/postmark"
+expect "rotate: the one on Postmark is not" 1 grep -q "restart second" "$WORK/rot/postmark"
 expect "rotate: a cluster it cannot reach fails" 1 rotate "OLDKEY" "OLDKEY" unreachable
 rot_state unreachable
 expect "rotate: and deletes no key" 1 grep -q deleted "$WORK/rot/unreachable"
@@ -1071,6 +1078,10 @@ case "$1 $2" in
     else
       sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
     fi ;;
+  "get pods") echo '{"items":[{"metadata":{"name":"p-b2"},"spec":{"nodeName":"n-b"}},{"metadata":{"name":"p-a"},"spec":{"nodeName":"n-a"}},{"metadata":{"name":"p-new"},"spec":{}},{"metadata":{"name":"p-b1"},"spec":{"nodeName":"n-b"}}]}' ;;
+  "get nodes") [ ! -e "$s/no-nodes" ] || { echo "Error from server (Forbidden)" >&2; exit 1; }
+    echo '{"items":[{"metadata":{"name":"n-a","labels":{"topology.kubernetes.io/zone":"za"}}},{"metadata":{"name":"n-b","labels":{"topology.kubernetes.io/zone":"zb"}}}]}' ;;
+  "annotate pod") log "cost $3 ${4#*=}" ;;
   "get deployment")
     case "$*" in *"-o name"*) [ ! -e "$s/unreachable" ] || { echo "Unable to connect to the server" >&2; exit 1; } ;; esac
     [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
@@ -1124,6 +1135,10 @@ dep_state second
 expect "deploy: the second release migrates, then sets the image" 0 before "$WORK/dep/second" "log: applied job migrate-222222222222" "log: set image $V2"
 has "deploy: the second release runs its image" "$WORK/dep/second" "image: $V2"
 has "deploy: the release it replaced is recorded" "$WORK/dep/second" "previous: $V1"
+# Its servers leave zone by zone: both of zone b after the one of zone a, and
+# one that stands nowhere yet has no place in the order.
+expect "deploy: the old servers' order is set before the image" 0 before "$WORK/dep/second" "log: cost p-a 0" "log: set image $V2"
+expect "deploy: one zone leaves before the next" 0 test "$(grep "^log: cost" "$WORK/dep/second" | sort | tr '\n' ';')" = "log: cost p-a 0;log: cost p-b1 100;log: cost p-b2 100;"
 
 touch "$WORK/dep/state/fail"
 expect "deploy: a release whose migration fails fails" 1 dep deploy.sh site "$V3"
@@ -1168,6 +1183,13 @@ expect "deploy: a restart" 0 restart
 expect "deploy: rollback after a restart" 0 dep rollback.sh site
 dep_state back
 has "deploy: rollback runs the release before" "$WORK/dep/back" "image: $V2"
+expect "deploy: and leaves zone by zone too" 0 before "$WORK/dep/back" "log: cost p-b1 100" "log: set image $V2"
+touch "$WORK/dep/state/no-nodes"
+expect "deploy: a session that may not see the nodes" 0 dep deploy.sh site "$V3"
+expect "deploy: rolls back all the same" 0 dep rollback.sh site
+rm "$WORK/dep/state/no-nodes"
+dep_state unordered
+expect "deploy: with no order set" 1 grep -q "^log: cost" "$WORK/dep/unordered"
 has "deploy: rollback records the release it left" "$WORK/dep/back" "previous: $V3"
 has "deploy: rollback updates the manifest" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V2"
 expect "deploy: rollback to a named release" 0 dep rollback.sh site "$V1"
@@ -2604,6 +2626,46 @@ expect "setup-drills: one that keeps a lost zone's servers waiting is refused" 1
 expect "setup-drills: and told what to do" 0 grep -q "render and apply it first" "$WORK/pm/out"
 expect "setup-drills: one without the load balancer's readiness gate too" 1 stores no-gate
 expect "setup-drills: the token is on no command line" 1 grep -q load_token_0123456789 "$WORK/pm/state/calls"
+
+# ── deploy/aws/scripts/replay-erasures.sh, and the runbook that calls it ────
+# The Job it makes, from a Deployment with no servers.
+
+mkdir -p "$WORK/replay/bin"
+cat > "$WORK/replay/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"get deployment"*) jq -n --argjson n "$(cat "$REPLAY/replicas")" '{metadata: {name: "trovato", namespace: "site"}, spec: {replicas: $n, template: {metadata: {labels: {"app.kubernetes.io/component": "server"}}, spec: {serviceAccountName: "trovato", topologySpreadConstraints: [{maxSkew: 1}], containers: [{name: "trovato", image: "repo@sha256:1", envFrom: [{secretRef: {name: "trovato"}}], readinessProbe: {periodSeconds: 5}, lifecycle: {}, ports: []}]}}}}' ;;
+  *"apply -f -"*) cat > "$REPLAY/job" ;;
+  *"get job"*) printf '%s ' "$(cat "$REPLAY/ends")" ;;
+  *logs*) echo "replayed 1" ;;
+esac
+STUB
+chmod +x "$WORK/replay/bin/kubectl"
+replay() { # replay <servers> <how the job ends>
+  rm -f "$WORK/replay/job"; echo "$1" > "$WORK/replay/replicas"; echo "$2" > "$WORK/replay/ends"
+  PATH="$WORK/replay/bin:$PATH" REPLAY="$WORK/replay" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/replay-erasures.sh" site
+}
+expect "replay: a site with servers is refused" 1 replay 2 Complete
+expect "replay: and no job is made" 1 test -e "$WORK/replay/job"
+expect "replay: a site with none" 0 replay 0 Complete
+expect "replay: erasures first, then the caches, and either failing fails" 0 \
+  jq -e '.spec.template.spec.containers[0].command == ["sh", "-ec", "./trovato user replay-erasures; ./trovato cache clear"] and .spec.backoffLimit == 0' "$WORK/replay/job"
+expect "replay: with the servers' image and settings, and no request sent to it" 0 \
+  jq -e '.spec.template | .metadata.labels["app.kubernetes.io/component"] == "replay" and (.spec | .restartPolicy == "Never" and .serviceAccountName == "trovato" and (.containers[0] | .image == "repo@sha256:1" and .envFrom[0].secretRef.name == "trovato" and (has("readinessProbe") | not)))' "$WORK/replay/job"
+expect "replay: a job that fails fails, so the site stays closed" 1 replay 0 Failed
+
+# The runbook's commands in the order they must run: the data is replaced
+# before its files are named, and nothing serves before the erasures are done.
+runbook() { # runbook <heading>: the commands of that section
+  awk -v h="## $1" '/^## / { on = ($0 == h) } on && /^```/ { code = !code; next } on && code' "$ROOT/docs/deployment/restore-runbook.md"
+}
+runbook "One site, back to a moment" > "$WORK/replay/commands"
+awk '{ for (i = 1; i <= n; i++) if (index($0, want[i]) && !at[i]) at[i] = NR }
+  BEGIN { n = split("--replicas=0|create job hands|hands dump|hands replace then|hands names|--in-place --at \"$AT\" --names names.txt --dry-run|scripts/deploy.sh|scripts/replay-erasures.sh|--replicas=\"$(out .web_replicas.min)\"", want, "|") }
+  END { for (i = 1; i <= n; i++) { if (!at[i]) print "missing: " want[i]; else if (at[i] <= last) print "too early: " want[i]; last = at[i] } }' "$WORK/replay/commands" > "$WORK/replay/order"
+expect "runbook: a site is restored, cleaned, and only then opened" 0 test ! -s "$WORK/replay/order"
+grep -oE '^\*\*[0-9]+\.' "$ROOT/docs/deployment/restore-runbook.md" | head -n 8 | tr -dc '0-9' > "$WORK/replay/steps"
+expect "runbook: no step of it is missing" 0 test "$(cat "$WORK/replay/steps")" = 12345678
 
 # ── ci-check-site-manifests ──────────────────────────────────────────────────
 # ci.yml skips deploy/aws/sites/ and nothing else but Markdown, and

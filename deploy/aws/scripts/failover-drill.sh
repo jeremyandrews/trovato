@@ -66,6 +66,9 @@ budget() {
         node) echo "${BUDGET_NODE:-60}" ;;
     esac
 }
+# The least the site must go on serving while a zone is emptied, in requests a
+# second: launch traffic at ten times its average (decision 20).
+LAUNCH_RATE="${LAUNCH_RATE:-4}"
 STEADY="${STEADY_SECS:-30}"   # served before the break, and after the heal
 POLL="${POLL_SECS:-5}"
 PACE="${PACE_SECS:-0.5}"
@@ -73,7 +76,7 @@ SERVERS=app.kubernetes.io/name=trovato,app.kubernetes.io/component=server
 
 work="$(mktemp -d)"
 chmod 700 "$work"
-workers=() cordoned=() shift_id="" experiment=""
+workers=() cordoned=() shift_id="" experiment="" least=""
 FAILS=0
 
 show() { printf '%s' "$1"; shift; printf ' %q' "$@"; echo; }
@@ -105,13 +108,15 @@ slow_change() {
 # Straight to the load balancer, past Cloudflare's cache: "<second> <kind>
 # <ok|failed> <milliseconds> <status>" a request.
 request() { # request <kind> <wanted status> <path> [curl options]
-    local kind="$1" want="$2" path="$3" at out code ms result=failed
+    local kind="$1" want="$2" path="$3" at out code ms result=failed whole=yes
     shift 3
     at="$(date +%s)"
-    out="$(curl -sS --config "$work/curl.$kind" --max-time 5 -o "${BODY:-/dev/null}" -w '%{http_code} %{time_total}' "$@" "https://$LOAD_HOST$path" 2>/dev/null)" || true
+    # The right status on an answer that was cut short is a failure too.
+    out="$(curl -sS --config "$work/curl.$kind" --max-time 5 -o "${BODY:-/dev/null}" -w '%{http_code} %{time_total}' "$@" "https://$LOAD_HOST$path" 2>/dev/null)" || whole=no
     code="${out%% *}"
     ms="$(awk -v s="${out##* }" 'BEGIN { printf "%d", s * 1000 }')"
-    [[ "$code" == "$want" ]] && result=ok
+    [[ "$code" == "$want" && "$whole" == yes ]] && result=ok
+    [[ "$whole" == yes || "$code" != "$want" ]] || code="$code-cut-short"
     echo "$at $kind $result $ms ${code:-000}" >>"$work/log"
     [[ "$result" == ok ]]
 }
@@ -126,7 +131,11 @@ writer() {
         if request write 201 /api/v1/tokens -X POST -H 'Content-Type: application/json' \
             --data '{"name":"failover drill","scopes":["content:read"],"expires_in_days":1}'; then
             id="$(jq -r '.id // empty' "$work/made" 2>/dev/null)" || id=""
-            [[ -z "$id" ]] || request write 204 "/api/v1/tokens/$id" -X DELETE || true
+            if [[ -n "$id" ]]; then
+                request write 204 "/api/v1/tokens/$id" -X DELETE || true
+            else
+                echo "$(date +%s) write failed 0 201-without-a-token" >>"$work/log"
+            fi
         fi
         sleep "${WRITE_PACE_SECS:-2}"
     done
@@ -155,6 +164,8 @@ load_stop() {
     sweep
 }
 failed_since() { awk -v s="$1" '$1 >= s && $3 == "failed" { n++ } END { print n + 0 }' "$work/log"; }
+# No failure says little about a load that has stopped: each kind was served.
+served_since() { awk -v s="$1" '$1 >= s && $3 == "ok" { ok[$2] = 1 } END { exit !(ok["read"] && ok["admin"] && ok["write"]) }' "$work/log"; }
 
 # ── what is there ───────────────────────────────────────────────────────────
 database() {
@@ -179,13 +190,43 @@ servers() {
 }
 # Where this script itself runs, which it must not break.
 own_node="${NODE_NAME:-}"
-own_zone() { [[ -z "$own_node" || "$dry" == yes ]] || k get node "$own_node" -o json | jq -r '.metadata.labels["topology.kubernetes.io/zone"]'; }
-nodes_in() { # nodes_in <zone>
-    if [[ "$dry" == yes ]]; then echo "node-in-$1"; else k get nodes -l "topology.kubernetes.io/zone=$1" -o name | sed 's#^node/##'; fi
+own_zone() { [[ -z "$own_node" || "$dry" == yes ]] || k get node "$own_node" -o json | jq -er '.metadata.labels["topology.kubernetes.io/zone"]'; }
+nodes_in() { # nodes_in <zone>: "<node> <open|closed>", closed when it is cordoned already
+    if [[ "$dry" == yes ]]; then echo "node-in-$1 open"; return; fi
+    k get nodes -l "topology.kubernetes.io/zone=$1" -o json | jq -r '.items[] | "\(.metadata.name) \(if .spec.unschedulable then "closed" else "open" end)"'
+}
+# Closed to new pods until heal, unless it was closed before the drill: that is
+# someone's own doing, and stays. Noted first: a cordon that fails half way is
+# undone too.
+close_node() { # close_node <node> <open|closed>
+    [[ "$2" == open ]] || return 0
+    cordoned+=("$1")
+    change cordon "$1"
 }
 all_ready() {
     k -n "$SITE" get deployment trovato -o json |
         jq -e '.status as $s | (.spec.replicas // 1) as $want | $s.observedGeneration == .metadata.generation and ($s.readyReplicas // 0) == $want and ($s.replicas // 0) == $want and ($s.unavailableReplicas // 0) == 0' >/dev/null
+}
+# No server stands in a zone, and the others are all there. A cluster that does
+# not answer is not an empty zone.
+none_in() { # none_in <zone>
+    local now
+    now="$(servers)" && [[ -n "$now" ]] || return 1
+    awk -v z="$1" '$3 == z { found = 1 } END { exit found }' <<<"$now" && all_ready
+}
+# The most servers the site may have: what two zones must hold.
+at_most() { [[ "$(k -n "$SITE" get deployment trovato -o json | jq '.spec.replicas // 1')" == "$1" ]] && all_ready; }
+fill_up() {
+    local sizes most
+    if [[ "$dry" == yes ]]; then
+        change -n "$SITE" patch hpa trovato --type merge -p '{"spec":{"minReplicas":<most>}}'
+        least="<least>"
+        return
+    fi
+    sizes="$(k -n "$SITE" get hpa trovato -o json | jq -er '"\(.spec.minReplicas // 1) \(.spec.maxReplicas)"')" || { echo "     how many servers the site may have could not be read"; return 1; }
+    read -r least most <<<"$sizes"
+    change -n "$SITE" patch hpa trovato --type merge -p "{\"spec\":{\"minReplicas\":$most}}" >/dev/null || return 1
+    until_ok 900 "all $most servers the site may have are up" at_most "$most"
 }
 pending() { k -n "$SITE" get pods -l "$SERVERS" --field-selector=status.phase=Pending -o name | grep -c . || true; }
 # until <seconds> <what> <command>
@@ -221,10 +262,11 @@ break_cache() {
     until_ok 1200 "Valkey has a primary other than $before, and its replica back" moved
 }
 break_zone_planned() {
-    local own zone id node
-    own="$(own_zone)"
+    local own zone id node was nodes
+    own="$(own_zone)" || { echo "     this drill's own zone could not be read"; return 1; }
     read -r _ _ zone id <<<"$(servers | awk -v own="$own" '$3 != own' | head -n 1)"
     [[ -n "$zone" ]] || { echo "     no zone to drain: no server stands outside this drill's own zone"; return 1; }
+    nodes="$(nodes_in "$zone")" && [[ -n "$nodes" ]] || { echo "     the nodes of $zone could not be read"; return 1; }
     echo "     away from $zone ($id)"
     if [[ "$dry" == yes ]]; then
         cloud arc-zonal-shift start-zonal-shift --resource-identifier "$CLUSTER_ARN" --away-from "$id" --expires-in 1h --comment "failover drill"
@@ -232,17 +274,15 @@ break_zone_planned() {
     else
         shift_id="$(aws arc-zonal-shift start-zonal-shift --resource-identifier "$CLUSTER_ARN" --away-from "$id" --expires-in 1h --comment "failover drill" --query zonalShiftId --output text)" || return 1
     fi
-    while read -r node; do
-        [[ -n "$node" ]] || continue
-        cordoned+=("$node")
-        change cordon "$node" || return 1
-    done <<<"$(nodes_in "$zone")"
+    while read -r node was; do
+        close_node "$node" "$was" || return 1
+    done <<<"$nodes"
     # One at a time: the disruption budget lets one server of a site go at once.
-    for node in ${cordoned[@]+"${cordoned[@]}"}; do
-        slow_change drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=10m || { two_zones; return 1; }
-    done
+    while read -r node _; do
+        slow_change drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=10m </dev/null || { two_zones; return 1; }
+    done <<<"$nodes"
     [[ "$dry" == no ]] || return 0
-    until_ok "${REPLACE_SECS:-600}" "every server ready in the other two zones" all_ready || { two_zones; return 1; }
+    until_ok "${REPLACE_SECS:-600}" "every server ready in the other two zones" none_in "$zone" || { two_zones; return 1; }
 }
 # Why a zone's servers are not back: nowhere to stand is a matter of size.
 two_zones() {
@@ -250,9 +290,10 @@ two_zones() {
 }
 break_zone_unplanned() {
     local own db vk zone="" z template state want
-    own="$(own_zone)"
-    db="$(database | jq -r .AvailabilityZone)"
-    vk="$(cache | jq -r '.NodeGroups[0].NodeGroupMembers[] | select(.CurrentRole == "primary") | .PreferredAvailabilityZone')"
+    # Without these it could cut off itself, or the database's primary.
+    own="$(own_zone)" || { echo "     this drill's own zone could not be read"; return 1; }
+    db="$(database | jq -er .AvailabilityZone)" || { echo "     the zone of the database's primary could not be read"; return 1; }
+    vk="$(cache | jq -er '.NodeGroups[0].NodeGroupMembers[] | select(.CurrentRole == "primary") | .PreferredAvailabilityZone')" || { echo "     the zone of Valkey's primary could not be read"; return 1; }
     # The database and Valkey have drills of their own, so a zone holding
     # neither primary is taken when there is one; else Valkey's.
     for z in $(servers | awk '{ print $3 }' | sort -u); do
@@ -297,29 +338,41 @@ break_pod() {
     until_ok 600 "every server ready" all_ready
 }
 break_node() {
-    local node pod claim
+    local node pod claim was
     node="$(servers | awk -v own="$own_node" '$2 != own { print $2; exit }')"
     [[ -n "$node" ]] || { echo "     every server is on this drill's own node"; return 1; }
     echo "     killing $node"
-    if [[ "$dry" == yes ]]; then claim='<nodeclaim>'; else
+    if [[ "$dry" == yes ]]; then claim='<nodeclaim>' was=open; else
+        was="$(k get node "$node" -o json | jq -r 'if .spec.unschedulable then "closed" else "open" end')" || return 1
         claim="$(k get nodeclaims.karpenter.sh -o json | jq -r --arg n "$node" '.items[] | select(.status.nodeName == $n) | .metadata.name')"
     fi
     [[ -n "$claim" ]] || { echo "     $node has no NodeClaim"; return 1; }
     # Every server on it at once, with no grace, then the machine: a managed
     # node's instance cannot be stopped from outside (decision 20).
-    change cordon "$node" || return 1
+    close_node "$node" "$was" || return 1
     while read -r pod; do
         change -n "$SITE" delete pod "$pod" --grace-period=0 --force --wait=false || return 1
     done <<<"$(servers | awk -v n="$node" '$2 == n { print $1 }')"
     change delete nodeclaims.karpenter.sh "$claim" --wait=false || return 1
     pause "$POLL"
-    until_ok 900 "every server ready on another node" all_ready
+    # The machine itself goes too, and what it carried stands elsewhere.
+    replaced() {
+        local claims now
+        claims="$(k get nodeclaims.karpenter.sh -o json)" && now="$(servers)" && [[ -n "$now" ]] || return 1
+        jq -e --arg c "$claim" 'all(.items[]; .metadata.name != $c)' <<<"$claims" >/dev/null &&
+            awk -v n="$node" '$2 == n { found = 1 } END { exit found }' <<<"$now" && all_ready
+    }
+    until_ok "${REPLACE_NODE_SECS:-900}" "the machine is gone and every server ready on another" replaced
 }
 
 # ── undoing it, however the drill ends ──────────────────────────────────────
 heal() {
     local node
-    if [[ -n "$experiment" ]]; then cloud fis stop-experiment --id "$experiment" >/dev/null 2>&1 || true; experiment=""; fi
+    if [[ -n "$experiment" ]]; then
+        # Only when the drill ends before the experiment does.
+        if [[ "$dry" == yes ]]; then cloud fis stop-experiment --id "$experiment"; else aws fis stop-experiment --id "$experiment" >/dev/null 2>&1 || true; fi
+        experiment=""
+    fi
     for node in ${cordoned[@]+"${cordoned[@]}"}; do
         # Drained nodes are often gone by now.
         change uncordon "$node" 2>/dev/null || true
@@ -328,6 +381,10 @@ heal() {
     if [[ -n "$shift_id" ]]; then
         cloud arc-zonal-shift cancel-zonal-shift --zonal-shift-id "$shift_id" || echo "     the zonal shift was not cancelled; it ends by itself within the hour"
         shift_id=""
+    fi
+    if [[ -n "$least" ]]; then
+        change -n "$SITE" patch hpa trovato --type merge -p "{\"spec\":{\"minReplicas\":$least}}" >/dev/null || echo "     the site keeps its most servers: apply its 80-scaling.yaml again"
+        least=""
     fi
 }
 finish() {
@@ -358,12 +415,18 @@ drill() {
     echo "== $name (budget: $allowed s of failed requests)"
     if [[ "$dry" == no ]]; then
         until_ok 900 "the site is whole before the drill" all_ready || { result "$name" "not run: the site was not whole"; return 1; }
+    fi
+    if [[ "$name" == zone-* ]]; then
+        fill_up || { two_zones; heal; result "$name" "not run: the site did not reach its most servers"; return 1; }
+    fi
+    if [[ "$dry" == no ]]; then
         load_start
         began="$(date +%s)"
         sleep "$STEADY"
-        before="$(failed_since "$began")"
-        if [[ "$before" -gt 0 || ! -s "$work/log" ]]; then
+        if ! until_ok "${SERVED_SECS:-60}" "page views, admin pages and writes are all served" served_since "$began" || [[ "$(failed_since "$began")" -gt 0 ]]; then
             load_stop
+            heal
+            before="$(failed_since "$began")"
             awk '$3 == "failed" { print "     " $2 " answered " $5 }' "$work/log" | sort | uniq -c | head -n 5
             result "$name" "not run: $before requests failed before anything was broken (an expired drill token fails every admin page and write)"
             return 1
@@ -375,8 +438,11 @@ drill() {
     [[ "$dry" == no ]] || { heal; return 0; }
     # Served for a while from here on without a failure, or it has not healed.
     mended="$(date +%s)"
-    healed() { (($(date +%s) - mended >= STEADY)) && [[ "$(failed_since "$(($(date +%s) - STEADY))")" == 0 ]]; }
-    until_ok 600 "$STEADY s with no failed request" healed || rc=1
+    healed() {
+        local since=$(($(date +%s) - STEADY))
+        ((since >= mended)) && [[ "$(failed_since "$since")" == 0 ]] && served_since "$since"
+    }
+    until_ok "${HEALED_SECS:-600}" "$STEADY s of page views, admin pages and writes with no failure" healed || rc=1
     ended="$(date +%s)"
     load_stop
     heal
@@ -384,11 +450,15 @@ drill() {
     line="$(sort -n "$work/log" | awk -v from="$broke" -v to="$ended" '
         $1 >= from { n[$2]++; if ($3 == "failed") { bad[$2]++; if (!first) first = $1; e = $1 + int($4 / 1000) + 1; if (e > last) last = e } }
         END { printf "%d %d %d %d %d %d %d", (first ? last - first : 0), bad["read"], n["read"], bad["admin"], n["admin"], bad["write"], n["write"] }')"
-    local away rb rn ab an wb wn p95
+    local away rb rn ab an wb wn p95 rate
     read -r away rb rn ab an wb wn <<<"$line"
     p95="$(awk -v from="$broke" '$1 >= from && $2 != "read" && $3 == "ok" { print $4 }' "$work/log" | sort -n | awk '{ v[NR] = $1 } END { print NR ? v[int((NR * 95 + 99) / 100)] : 0 }')"
     [[ "$away" -le "$allowed" ]] || rc=1
-    if [[ "$name" == zone-planned && "$p95" -gt "$P95_MS" ]]; then echo "     95% of admin pages and writes within $p95 ms, over $P95_MS ms"; rc=1; fi
+    if [[ "$name" == zone-planned ]]; then
+        rate="$(awk -v from="$broke" -v to="$ended" '$1 >= from && $3 == "ok" { n++ } END { printf "%d", n / (to > from ? to - from : 1) }' "$work/log")"
+        if [[ "$p95" -gt "$P95_MS" ]]; then echo "     95% of admin pages and writes within $p95 ms, over $P95_MS ms"; rc=1; fi
+        if [[ "$rate" -lt "$LAUNCH_RATE" ]]; then echo "     $rate requests a second were served, under launch's $LAUNCH_RATE"; rc=1; fi
+    fi
     result "$name" "$([[ "$rc" == 0 ]] && echo passed || echo FAILED): failed page views $rb/$rn, admin pages $ab/$an, writes $wb/$wn; recovered in $away s (budget $allowed s); 95% of admin pages and writes within $p95 ms"
     return "$rc"
 }

@@ -120,10 +120,11 @@ ses="$(jq '.smtp_user_name = "trovato-ses-smtp"' "$HERE/testdata/install-output.
 route() {
     printf '%s' "$1" >"$WORK/routes.json"
     MAIL_ROUTES="$WORK/routes.json" INSTALL_JSON="$4" SITES_DIR="$2" \
-        bash "$HERE/render-site.sh" "$3" "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/$3@$DIGEST" >/dev/null 2>&1
+        bash "$HERE/render-site.sh" "$3" "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/$3@$DIGEST" >"$WORK/route.out" 2>&1
 }
 off="$(cat "$HERE/testdata/install-output.json")"
 if route '{"trovato-rs":"builtin"}' "$WORK/noses" trovato-rs "$off"; then bad "builtin renders with SES off"; else ok "builtin is refused while SES is off"; fi
+if grep -q 'trovato-rs mails over SES (builtin), which is off here: set ses_enabled = true' "$WORK/route.out"; then ok "and says what to do"; else bad "it does not say what to do: $(cat "$WORK/route.out")"; fi
 route '{"trovato-rs":"builtin"}' "$WORK/ses" trovato-rs "$ses"
 sesd="$WORK/ses/trovato-rs"
 has "builtin mails over SES" "$sesd/30-config.yaml" '  SMTP_HOST: "email-smtp.eu-south-1.amazonaws.com"'

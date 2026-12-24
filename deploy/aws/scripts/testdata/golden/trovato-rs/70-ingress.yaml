@@ -1,7 +1,8 @@
 # This site's host names on the shared load balancer, with its own
-# certificate. Only Cloudflare and the origin checker reach it (the security
-# group from tofu). Health checks use /health/ready, so a pod that cannot
-# reach Postgres or Valkey leaves the target group by itself.
+# certificate. Only Cloudflare, the origin checker and the cluster's own NAT
+# address (the failover drills' load, and any pod that leaves through it) reach
+# it (the security group from tofu). Health checks use /health/ready, so a pod
+# that cannot reach Postgres or Valkey leaves the target group by itself.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

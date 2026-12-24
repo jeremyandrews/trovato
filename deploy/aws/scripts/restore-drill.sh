@@ -115,20 +115,43 @@ else
 fi
 
 # ── deleting it, whatever happened ──────────────────────────────────────────
-# RDS instances named drill-*: this run's, and any an earlier run left.
-drop_instances() {
-    local left id status n
-    left="$(cloud rds describe-db-instances --query "DBInstances[?starts_with(DBInstanceIdentifier, 'drill-')].[DBInstanceIdentifier,DBInstanceStatus]" --output text)" || return 1
+# The instances a restore drill made, by their name and the tag it gives them.
+drill_instances() {
+    cloud rds describe-db-instances --query "DBInstances[?starts_with(DBInstanceIdentifier, 'drill-') && TagList[?Key=='trovato:drill' && Value=='restore']].[DBInstanceIdentifier,DBInstanceStatus]" --output text
+}
+drop_instance() { # drop_instance <id>
+    local n
+    # One that is still being made may refuse for a while.
+    for n in 1 2 3 4; do
+        cloud rds delete-db-instance --db-instance-identifier "$1" --skip-final-snapshot --delete-automated-backups >/dev/null && break
+        [[ "$n" -lt 4 ]] || return 1
+        sleep "${RETRY_SECS:-15}"
+    done
+}
+# What an earlier drill left. The Job ends a drill after four hours, so a copy
+# named less than that ago may belong to one that is running: then this one does
+# not start.
+drop_leftovers() {
+    local left id status oldest
+    oldest="drill-$(date -u -d "@$(($(date +%s) - 14400))" +%Y%m%d%H%M%S)" || return 1
+    left="$(drill_instances)" || return 1
     while read -r id status; do
         [[ -n "$id" && "$status" != deleting ]] || continue
-        # One that is still being made may refuse for a while.
-        for n in 1 2 3 4; do
-            cloud rds delete-db-instance --db-instance-identifier "$id" --skip-final-snapshot --delete-automated-backups >/dev/null && break
-            [[ "$n" -lt 4 ]] || return 1
-            sleep "${RETRY_SECS:-15}"
-        done
+        if [[ "$id" > "$oldest" ]]; then
+            echo "$id is less than four hours old: another drill may be using it. If none runs, delete it (docs/deployment/restore-runbook.md)" >&2
+            return 1
+        fi
+        drop_instance "$id" || return 1
     done <<<"$left"
 }
+# This run's own, if it got as far as asking for one.
+drop_own() {
+    local left
+    [[ "$asked" == yes ]] || return 0
+    left="$(drill_instances)" || return 1
+    if awk -v id="$ID" '$1 == id && $2 != "deleting" { found = 1 } END { exit !found }' <<<"$left"; then drop_instance "$ID"; fi
+}
+asked=no started_restore=no
 empty_bucket() { cloud s3 rm "s3://$target_bucket" --recursive --only-show-errors; }
 cleanup() {
     local rc=$? clean=yes
@@ -142,11 +165,10 @@ cleanup() {
             aws s3 rb "s3://$target_bucket" --force >/dev/null || clean=no
         fi
     else
-        drop_instances || clean=no
-        empty_bucket || clean=no
-        if [[ "$dry" == yes ]]; then
-            cloud rds delete-db-instance --db-instance-identifier "$ID" --skip-final-snapshot --delete-automated-backups
-        fi
+        drop_own || clean=no
+        # Another drill's files are in it when this one did not start.
+        [[ "$started_restore" == no ]] || empty_bucket || clean=no
+        if [[ "$dry" == yes ]]; then drop_instance "$ID"; fi
     fi
     rm -rf "$work"
     left_behind=""
@@ -212,7 +234,8 @@ if [[ "$mode" == local ]]; then
     site_app="$database_url"
 else
     echo "== what is there to restore"
-    drop_instances || die "an instance an earlier drill left could not be deleted"
+    if [[ "$dry" == yes ]]; then drill_instances; else drop_leftovers || die "an instance of an earlier drill is still there"; fi
+    started_restore=yes
     empty_bucket || die "the drill's bucket could not be emptied"
     class=db.t4g.small at="${at:-}"
     source="$(cloud rds describe-db-instances --db-instance-identifier "$SOURCE_DB" --query 'DBInstances[0]' --output json)"
@@ -221,12 +244,20 @@ else
         latest="$(jq -r '.LatestRestorableTime[0:19] + "Z"' <<<"$source")"
         at="${at:-$latest}"
         age=$(($(date +%s) - $(date -u -d "$latest" +%s)))
-        # Backups that lag this far are not what decision 10 promises.
-        if [[ "$age" -le "$((RPO_SECS * 2))" ]]; then ok "recovery point: $age s ago (target $RPO_SECS s)"; else bad "recovery point: $age s ago (target $RPO_SECS s)"; fi
+        # RDS ships its log every five minutes, so one late upload is over the
+        # target and heals by itself; it is said, and a second one fails.
+        if [[ "$age" -le "$RPO_SECS" ]]; then
+            ok "recovery point: $age s ago (target $RPO_SECS s)"
+        elif [[ "$age" -le "$((RPO_SECS * 2))" ]]; then
+            echo "note recovery point: $age s ago, OVER the target of $RPO_SECS s by less than one log upload; the drill fails from $((RPO_SECS * 2)) s"
+        else
+            bad "recovery point: $age s ago (target $RPO_SECS s)"
+        fi
     else
         at="${at:-2026-01-01T00:00:00Z}"
     fi
     echo "== the database, as it was at $at, on the new instance $ID"
+    asked=yes
     cloud rds restore-db-instance-to-point-in-time --source-db-instance-identifier "$SOURCE_DB" --target-db-instance-identifier "$ID" \
         --restore-time "$at" --db-instance-class "$class" --no-multi-az --no-publicly-accessible --no-deletion-protection \
         --db-subnet-group-name "$DB_SUBNET_GROUP" --vpc-security-group-ids "$DB_SECURITY_GROUP" --db-parameter-group-name "$DB_PARAMETER_GROUP" \
@@ -238,7 +269,8 @@ else
     done
     PGHOST="$(cloud rds describe-db-instances --db-instance-identifier "$ID" --query 'DBInstances[0].Endpoint.Address' --output text)"
     export PGHOST PGPORT=5432 PGDATABASE="$DB_NAME" PGSSLMODE=verify-full PGSSLROOTCERT=/etc/rds-ca/ca.pem
-    enc() { jq -rn --arg v "$1" '$v | @uri'; }
+    # Through the environment: a command line is there for every process to read.
+    enc() { V="$1" jq -rn 'env.V | @uri'; }
     site_app="postgres://$(enc "$APP_USER"):$(enc "$APP_PASSWORD")@$PGHOST:5432/$DB_NAME?sslmode=verify-full&sslrootcert=/etc/rds-ca/ca.pem"
     database_url="postgres://$(enc "$PGUSER"):$(enc "$PGPASSWORD")@$PGHOST:5432/$DB_NAME?sslmode=verify-full&sslrootcert=/etc/rds-ca/ca.pem"
     redis_url=redis://127.0.0.1:6379
@@ -312,11 +344,16 @@ if [[ "$mode" == local ]]; then
     contain --name "$ID-site" --user "$(id -u):$(id -g)" --tmpfs /tmp:mode=1777 --read-only -v "$share:/drill" -p 127.0.0.1::3000 "$image" sh /drill/site.sh
     site="$site:$(host_port "$ID-site" 3000)"
 fi
-if wait_file status.rc 300 "migrate --status" && [[ "$(cat "$share/status.rc")" == 0 ]]; then
+# The command reports and exits 0 whatever it found. Migrations of a newer
+# release (unknown) are fine: that is a site after a rollback.
+if wait_file status.rc 300 "migrate --status" && [[ "$(cat "$share/status.rc")" == 0 ]] &&
+    grep -q '^Pending: 0$' "$share/status.log" && ! grep -q '^Problem: ' "$share/status.log"; then
     ok "trovato migrate --status: the image and the restored schema fit"
 else
     bad "trovato migrate --status: the image and the restored schema fit"
     sed 's/^/     /' "$share/status.log" 2>/dev/null || true
+    # Servers wait for a migration, so nothing below would be answered.
+    if grep -q '^Pending: [1-9]' "$share/status.log" 2>/dev/null; then exit 1; fi
 fi
 admin_ok=no
 if wait_file admin.rc 300 "the drill's administrator" && [[ "$(cat "$share/admin.rc")" == 0 ]]; then
@@ -370,37 +407,44 @@ done < <(sql -v tenant="$tenant" <<<"SELECT id FROM item WHERE status = 1 AND te
 [[ -z "$broken" ]] || bad "pages with an error:$broken"
 if [[ -n "$page" ]]; then ok "public page $page"; else bad "public page: none of the 50 newest published items is open to an anonymous reader"; fi
 
-# A file an anonymous reader is refused, served to an administrator byte for
-# byte as the bucket holds it.
+# Files an anonymous reader must be refused, served to an administrator byte
+# for byte as the bucket holds them.
 if [[ "$admin_ok" == yes ]]; then
     code="$(jq -n --arg u "$admin" --rawfile p "$share/password" '{username: $u, password: ($p | rtrimstr("\n"))}' |
         get "$work/login" /user/login/json -c "$work/cookies" -H 'Content-Type: application/json' --data-binary @-)"
     [[ "$code" == 200 ]] || bad "the drill's administrator signs in (answered $code)"
 fi
-private=""
-while IFS= read -r path; do
-    [[ -n "$path" ]] || continue
-    url="/files/$(jq -rn --arg p "$path" '$p | split("/") | map(@uri) | join("/")')"
+check_private() { # check_private <what> <path>
+    local url
+    url="/files/$(jq -rn --arg p "$2" '$p | split("/") | map(@uri) | join("/")')"
     code="$(get "$work/anonymous" "$url")"
-    [[ "$code" == 200 ]] && continue
     case "$code" in
-        403|404) ok "private file $url refused to an anonymous reader" ;;
-        *) bad "private file $url: an anonymous reader is answered $code" ;;
+        403|404) ok "$1 $url refused to an anonymous reader" ;;
+        *) bad "$1 $url: an anonymous reader is answered $code" ;;
     esac
-    private="$path"
-    break
-done < <(sql -v tenant="$tenant" <<<"SELECT substr(uri, 9) FROM file_managed WHERE uri LIKE 'local://%' AND tenant_id = :'tenant' ORDER BY changed DESC, id LIMIT 200")
-if [[ -z "$private" ]]; then
-    echo "note no file among the 200 newest is private: nothing to check there"
-else
     code="$(get "$work/served" "$url" -b "$work/cookies")"
-    aws s3api get-object --bucket "$target_bucket" --key "files/$private" "$work/stored" >/dev/null 2>&1 || true
+    rm -f "$work/stored"
+    aws s3api get-object --bucket "$target_bucket" --key "files/$2" "$work/stored" >/dev/null 2>&1 || true
     if [[ "$code" == 200 && -s "$work/stored" ]] && cmp -s "$work/served" "$work/stored"; then
-        ok "private file served to an administrator, as stored"
+        ok "$1 served to an administrator, as stored"
     else
-        bad "private file served to an administrator, as stored (answered $code)"
+        bad "$1 served to an administrator, as stored (answered $code)"
     fi
-fi
+}
+# One of the drill's own, which is private whatever the site holds: an upload no
+# item uses yet is its owner's.
+own="drill/$admin.txt"
+printf 'private to %s\n' "$admin" >"$work/own"
+aws s3api put-object --bucket "$target_bucket" --key "files/$own" --body "$work/own" >/dev/null || bad "the drill's own file could not be stored"
+sql -v tenant="$tenant" -v admin="$admin" -v uri="local://$own" >/dev/null <<'SQL' || bad "the drill's own file got no row"
+INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, tenant_id)
+SELECT gen_random_uuid(), id, 'drill.txt', :'uri', 'text/plain', 1, 1, extract(epoch FROM now())::bigint, extract(epoch FROM now())::bigint, :'tenant'
+FROM users WHERE name = :'admin';
+SQL
+check_private "the drill's own file" "$own"
+# And one that was restored: the newest that only unpublished items use.
+private="$(sql -v tenant="$tenant" <<<"SELECT substr(f.uri, 9) FROM file_managed f WHERE f.uri LIKE 'local://%' AND f.tenant_id = :'tenant' AND EXISTS (SELECT 1 FROM file_reference r WHERE r.file_id = f.id) AND NOT EXISTS (SELECT 1 FROM file_reference r JOIN item i ON i.id = r.item_id WHERE r.file_id = f.id AND i.status <> 0) ORDER BY f.changed DESC, f.id LIMIT 1")"
+if [[ -n "$private" ]]; then check_private "private file" "$private"; else echo "note no restored file is used by unpublished items alone: only the drill's own was checked"; fi
 
 waiting="$(sql -c "SELECT (SELECT count(*) FROM mail_outbox WHERE status IN ('queued', 'sending')) + (SELECT count(*) FROM message_outbox WHERE status IN ('queued', 'sending')) + (SELECT count(*) FROM plugin_queue) + (SELECT count(*) FROM scheduled_timer)")"
 if [[ "$waiting" == 0 ]]; then ok "nothing waits to be sent from the copy"; else bad "nothing waits to be sent from the copy ($waiting do)"; fi
