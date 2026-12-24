@@ -26,15 +26,16 @@ use crate::theme::registry::{self, STOCK};
 use crate::theme::settings::{DEFAULT_FONT_BUDGET_KB, font_kb};
 
 use super::admin_customise::{Themer, require_themer};
-use super::admin_form;
 use super::helpers::{
     render_admin_template, render_not_found, render_server_error, require_permission,
 };
+use super::{admin_form, admin_theme_images};
 
 /// The permission every route here takes.
 pub const PERMISSION: &str = "administer themes";
 
-const BASE: &str = "/admin/appearance";
+/// The appearance page.
+pub(super) const BASE: &str = "/admin/appearance";
 const FORM_ID: &str = "appearance_form";
 
 pub fn router() -> Router<AppState> {
@@ -118,12 +119,15 @@ fn card(t: &crate::theme::registry::ThemeInfo, current: &str, admin: &str) -> Th
     }
 }
 
-async fn render(
+/// The page. `errors` are the theme choice form's; `images` is a submission of
+/// the images form to show again, with its errors.
+pub(super) async fn render(
     state: &AppState,
     session: &Session,
     who: &Themer,
     shown: &ActiveThemes,
     errors: &[ValidationError],
+    images: Option<(&admin_theme_images::Submitted, &[ValidationError])>,
 ) -> Response {
     let active = state.theme().active();
     let current = state.theme().site_theme(who.tenant).theme;
@@ -170,6 +174,11 @@ async fn render(
         };
         context.insert("form", &form);
     }
+    let (submitted, wrong) = images.map_or((None, &[][..]), |(s, e)| (Some(s), e));
+    match admin_theme_images::form(state, session, who, submitted, wrong).await {
+        Ok(form) => context.insert("images_form", &form),
+        Err(response) => return response,
+    }
     let token = crate::form::csrf::generate_csrf_token(session).await;
     context.insert("csrf_token", &token);
     let viewer = super::helpers::user_context_for(state, &who.user).await;
@@ -188,7 +197,7 @@ async fn appearance(
         Err(refusal) => return refusal,
     };
     let active = state.theme().active();
-    render(&state, &session, &who, &active, &[]).await
+    render(&state, &session, &who, &active, &[], None).await
 }
 
 /// POST /admin/appearance
@@ -272,7 +281,7 @@ async fn appearance_submit(
                 writer: Writer::NetworkAdmin,
                 user,
             };
-            return render(&state, &session, &who, &wanted, &errors).await;
+            return render(&state, &session, &who, &wanted, &errors, None).await;
         }
         Err(Err(response)) => return response,
     };

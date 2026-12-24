@@ -167,6 +167,7 @@ fn the_kernel_registers_every_operation() {
         "stage_list",
         "stage_publish",
         "stage_review",
+        "theme_images_set",
         "undo_stage_publish",
         "undo_stage_publish_review",
     ];

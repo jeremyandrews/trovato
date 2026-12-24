@@ -34,7 +34,7 @@
 //! ([`super::site_theme`]), and the map takes each site's look from its live
 //! revision; the rows stay in step for servers on the previous release.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -45,6 +45,7 @@ use super::derive;
 use super::registry::{ADMIN_THEME_KEY, DEFAULT_THEME_KEY, STOCK, ThemeInfo};
 use super::settings::{CustomPalette, FontId, ThemeSchema, ThemeSettings};
 use super::sheet::SheetRef;
+use super::uploads::{self, SaveError, ThemeImages};
 use crate::models::tenant::DEFAULT_TENANT_ID;
 
 /// `site_config` key, network only: the themes offered to every site.
@@ -90,6 +91,9 @@ pub struct SiteTheme {
     /// Whether its default front page lifts the lead item out for a photo
     /// ([`ThemeSchema::lifts_lead_photo`]).
     pub lead_photo: bool,
+    /// Its uploaded logo, header image and favicon that pass their checks
+    /// ([`super::uploads`]); none until they are looked up.
+    pub images: Arc<ThemeImages>,
 }
 
 impl SiteTheme {
@@ -118,6 +122,7 @@ impl SiteTheme {
             settings,
             palette,
             code: schema.font_code,
+            images: Arc::default(),
         }
     }
 }
@@ -143,6 +148,9 @@ pub struct ThemeMap {
     pub fallback: SiteTheme,
     /// Every site with a theme row of its own.
     pub sites: HashMap<Uuid, SiteTheme>,
+    /// The media items those sites' settings name, usable or not: a change to
+    /// one of them changes a page's header, so it rebuilds the map.
+    pub image_items: HashSet<Uuid>,
 }
 
 impl ThemeMap {
@@ -416,6 +424,7 @@ pub fn build_map_reusing(
                 palette,
                 code: schema.font_code,
                 sheet,
+                images: Arc::default(),
             },
         );
     }
@@ -423,6 +432,7 @@ pub fn build_map_reusing(
         admin,
         fallback,
         sites,
+        image_items: HashSet::new(),
     }
 }
 
@@ -515,10 +525,16 @@ pub(crate) async fn rebuild_locked(pool: &sqlx::PgPool, engine: &super::ThemeEng
         Ok(rows) => super::site_theme::live_rows(pool, rows).await,
         Err(e) => Err(e),
     };
-    match rows {
+    let map = match rows {
         Ok(rows) => {
-            let previous = engine.map();
-            engine.set_map(build_map_reusing(&engine.themes(), &rows, Some(&previous)));
+            let mut map = build_map_reusing(&engine.themes(), &rows, Some(&engine.map()));
+            uploads::resolve_map(pool, &mut map).await.map(|()| map)
+        }
+        Err(e) => Err(e),
+    };
+    match map {
+        Ok(map) => {
+            engine.set_map(map);
             true
         }
         Err(e) => {
@@ -609,7 +625,9 @@ pub async fn check_stored_choice(
 
 /// `value` as the settings of the theme `name` for `tenant`, checked as a save
 /// checks them: the theme offered to the site and installed, and the
-/// settings what [`ThemeSettings::validate`] returns.
+/// settings what [`ThemeSettings::validate`] returns. The images they name are
+/// checked by the write itself ([`uploads::check_in`]), or looked up again when
+/// they are drawn ([`uploads::resolve`]).
 pub async fn check_settings(
     pool: &sqlx::PgPool,
     themes: &[ThemeInfo],
@@ -626,6 +644,19 @@ pub async fn check_settings(
     Ok((theme, settings))
 }
 
+/// [`write_by`] for a caller with no person to name: a site role may then name
+/// no uploaded image the settings do not already hold.
+pub async fn write(
+    pool: &sqlx::PgPool,
+    engine: &super::ThemeEngine,
+    tenant: Uuid,
+    writer: Writer,
+    key: &str,
+    value: Value,
+) -> Result<Value, WriteError> {
+    write_by(pool, engine, tenant, writer, None, key, value).await
+}
+
 /// Check, store and apply one theme key for `tenant`, then tell every other
 /// server through the `Themes` generation. Returns the value stored (for
 /// `theme_settings.*`, every option resolved).
@@ -636,12 +667,15 @@ pub async fn check_settings(
 /// offered to the site or not installed; settings that do not validate; an
 /// `extra_only` or uninstalled theme in `themes_offered` or as
 /// `theme_network_default`, or a network default outside a stored
-/// `themes_offered`; an uninstalled theme in `themes_extra`.
-pub async fn write(
+/// `themes_offered`; an uninstalled theme in `themes_extra`; an uploaded image
+/// that is not a usable one of the site's, or for a site role, not one `user`
+/// authored ([`uploads`]).
+pub async fn write_by(
     pool: &sqlx::PgPool,
     engine: &super::ThemeEngine,
     tenant: Uuid,
     writer: Writer,
+    user: Option<Uuid>,
     key: &str,
     value: Value,
 ) -> Result<Value, WriteError> {
@@ -668,9 +702,8 @@ pub async fn write(
     }
 
     let themes = engine.themes();
-    // For a settings write: the theme and the hash of the sheet the settings
-    // compile to, stored in the same transaction.
-    let mut sheet: Option<(&str, String)> = None;
+    // For a settings write: the theme and its checked settings.
+    let mut look: Option<(ThemeInfo, ThemeSettings)> = None;
     // For a write to the site's look: the note of the revision it records.
     let mut note = None;
     let stored = match key {
@@ -748,14 +781,10 @@ pub async fn write(
             // theme_settings.<machine name>
             let name = key.strip_prefix(SETTINGS_PREFIX).unwrap_or_default();
             let (theme, settings) = check_settings(pool, &themes, tenant, name, &value).await?;
-            let css = compile(
-                &settings,
-                SheetPalette::new(&theme.schema, &settings).as_ref(),
-                theme.schema.font_code,
-            );
-            sheet = Some((name, sheet_hash(&css)));
             note = Some(format!("Saved the settings for {name}"));
-            settings.to_stored()
+            let stored = settings.to_stored();
+            look = Some((theme, settings));
+            stored
         }
     };
 
@@ -770,12 +799,31 @@ pub async fn write(
             // Rows written without a revision go into history before this save.
             super::site_theme::record(&mut tx, tenant, None).await?;
         }
-        crate::models::SiteConfig::set_in(&mut *tx, key, stored.clone(), tenant).await?;
-        if let Some((theme, sha256)) = &sheet {
-            store_saved_sheet(&mut *tx, tenant, theme, sha256).await?;
-        }
-        if let Some(note) = &note {
-            super::site_theme::record(&mut tx, tenant, Some(note)).await?;
+        match (&look, &note) {
+            (Some((theme, settings)), Some(note)) => {
+                // Read under the site's theme lock, which the record above took.
+                let kept: Option<Value> = sqlx::query_scalar(
+                    "SELECT value FROM site_config WHERE tenant_id = $1 AND key = $2",
+                )
+                .bind(tenant)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(anyhow::Error::from)?;
+                uploads::check_in(&mut tx, tenant, writer, user, settings, kept.as_ref())
+                    .await
+                    .map_err(|e| match e {
+                        SaveError::Slot(refusal) => refusal.into(),
+                        SaveError::Write(e) => e,
+                    })?;
+                store_settings_in(&mut tx, tenant, theme, settings, note).await?;
+            }
+            (_, note) => {
+                crate::models::SiteConfig::set_in(&mut *tx, key, stored.clone(), tenant).await?;
+                if let Some(note) = note {
+                    super::site_theme::record(&mut tx, tenant, Some(note)).await?;
+                }
+            }
         }
         tx.commit().await.map_err(anyhow::Error::from)?;
         rebuild_locked(pool, engine).await;
@@ -789,11 +837,38 @@ pub async fn write(
         }
         _ => Ok(()),
     };
-    // One whole kind bump: every server rebuilds its map.
-    crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
-    crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+    announce();
     placed?;
     Ok(stored)
+}
+
+/// Tell every server a theme key changed: one whole kind bump, on which each
+/// rebuilds its map, and the pages an edge cache holds go.
+pub(crate) fn announce() {
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
+    crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+}
+
+/// Store checked `settings` as `tenant`'s for `theme` in the caller's
+/// transaction: the row, the hash of the sheet they compile to, and the
+/// revision of the site's theme `note` describes.
+pub(super) async fn store_settings_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    theme: &ThemeInfo,
+    settings: &ThemeSettings,
+    note: &str,
+) -> anyhow::Result<()> {
+    let name = &theme.machine_name;
+    let key = format!("{SETTINGS_PREFIX}{name}");
+    let css = compile(
+        settings,
+        SheetPalette::new(&theme.schema, settings).as_ref(),
+        theme.schema.font_code,
+    );
+    crate::models::SiteConfig::set_in(&mut **tx, &key, settings.to_stored(), tenant).await?;
+    store_saved_sheet(&mut **tx, tenant, name, &sheet_hash(&css)).await?;
+    super::site_theme::record(tx, tenant, Some(note)).await
 }
 
 /// `trovato theme offer`: `theme` is offered to the site named `site`, beside

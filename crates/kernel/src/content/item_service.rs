@@ -175,6 +175,10 @@ struct ItemServiceInner {
     /// dimensions from ([`crate::content::media`]). Set once at startup; a
     /// service built without it leaves them empty.
     file_storage: std::sync::OnceLock<Arc<dyn crate::file::FileStorage>>,
+    /// The themes in use, whose uploaded images are served to anyone
+    /// ([`crate::theme::uploads`]). Set once at startup; a service built
+    /// without it serves no file for a theme.
+    theme: std::sync::OnceLock<Arc<crate::theme::ThemeEngine>>,
     /// The item view counter (B160), with its cached on/off setting.
     view_counter: crate::content::view_counter::ViewCounter,
     /// The group access rule source (B298a), with this server's copy of the
@@ -820,6 +824,7 @@ impl ItemService {
                 field_kinds: std::sync::OnceLock::new(),
                 content_types: std::sync::OnceLock::new(),
                 file_storage: std::sync::OnceLock::new(),
+                theme: std::sync::OnceLock::new(),
                 view_counter: crate::content::view_counter::ViewCounter::default(),
             }),
         }
@@ -869,6 +874,24 @@ impl ItemService {
     /// Read media from `storage` (an image's dimensions). Set once, at startup.
     pub fn set_file_storage(&self, storage: Arc<dyn crate::file::FileStorage>) {
         let _ = self.inner.file_storage.set(storage);
+    }
+
+    /// Serve the uploaded images of the themes `theme` draws sites with. Set
+    /// once, at startup.
+    pub fn set_theme(&self, theme: Arc<crate::theme::ThemeEngine>) {
+        let _ = self.inner.theme.set(theme);
+    }
+
+    /// Whether the file at `uri` is an uploaded image of the theme the
+    /// request's site wears now ([`crate::theme::uploads`]), which anyone may
+    /// fetch and no shared cache may keep.
+    pub async fn is_theme_image(&self, uri: &str) -> Result<bool> {
+        let Some(theme) = self.inner.theme.get() else {
+            return Ok(false);
+        };
+        let tenant =
+            crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+        crate::theme::uploads::is_granted(&self.inner.pool, theme, tenant, uri).await
     }
 
     /// The file store, when one was set.
@@ -3128,6 +3151,10 @@ impl ItemService {
 
     pub(crate) async fn clear_erased_account_caches(&self, user: Uuid, item_types: &[String]) {
         self.clear_cache();
+        // The account's media items may have been a site's logo.
+        if self.theme_prints(|items| !items.is_empty()) {
+            crate::theme::choice::announce();
+        }
         self.inner.groups.forget_user(user).await;
         for kind in item_types {
             self.inner.groups.forget_type_everywhere(kind).await;
@@ -3339,8 +3366,10 @@ impl ItemService {
     /// holder of `access files` or `administer files`, who list every file
     /// too); **or** an item referencing the file passes item-level
     /// `check_access("view")`; **or** the file is referenced by no item
-    /// (orphan / in-flight upload) and the viewer is its uploader. The
-    /// referencing items of the whole set load in one query.
+    /// (orphan / in-flight upload) and the viewer is its uploader; **or** it is
+    /// at this moment an uploaded image of the theme the request's site wears
+    /// ([`crate::theme::uploads::granted`]), which any page of the site shows
+    /// anyone. The referencing items of the whole set load in one query.
     async fn servable_files(
         &self,
         files: &[ManagedFileRefs],
@@ -3364,7 +3393,7 @@ impl ItemService {
             .zip(allowed)
             .filter_map(|(item, allowed)| allowed.then_some(item.id))
             .collect();
-        Ok(files
+        let mut servable: std::collections::HashSet<Uuid> = files
             .iter()
             .filter(|f| {
                 if f.item_ids.is_empty() {
@@ -3374,7 +3403,20 @@ impl ItemService {
                 }
             })
             .map(|f| f.id)
-            .collect())
+            .collect();
+        if let Some(theme) = self.inner.theme.get() {
+            let tenant =
+                crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+            let others: Vec<Uuid> = files
+                .iter()
+                .filter(|f| f.tenant_id == tenant && !servable.contains(&f.id))
+                .map(|f| f.id)
+                .collect();
+            servable.extend(
+                crate::theme::uploads::granted(&self.inner.pool, theme, tenant, &others).await?,
+            );
+        }
+        Ok(servable)
     }
 
     /// FR-8 Story 3.5 — decide whether the file at `uri` may be streamed to
@@ -6018,6 +6060,18 @@ impl ItemService {
             crate::edge_cache::tags::item_tag(id),
             crate::edge_cache::tags::ITEMS.to_string(),
         ]);
+        // A media item a site's theme prints: its header changed with it.
+        if self.theme_prints(|items| items.contains(&id)) {
+            crate::theme::choice::announce();
+        }
+    }
+
+    /// Whether `used` holds of the media items the sites' themes print.
+    fn theme_prints(&self, used: impl Fn(&std::collections::HashSet<Uuid>) -> bool) -> bool {
+        self.inner
+            .theme
+            .get()
+            .is_some_and(|theme| used(&theme.map().image_items))
     }
 
     /// Clear all cached items, here and on every other server.

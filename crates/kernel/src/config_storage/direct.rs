@@ -761,6 +761,10 @@ impl DirectConfigStorage {
     }
 
     async fn save_variable(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        // A theme's uploaded images are the site's own media, checked here as
+        // on every other write of theme settings.
+        let tenant = crate::tenant_scope::write_tenant();
+        crate::theme::uploads::check_import(&self.pool, tenant, key, value).await?;
         if let Some(site) = crate::tenant_scope::site_host_tenant() {
             return crate::models::SiteConfig::set_for_tenant(&self.pool, key, value.clone(), site)
                 .await;

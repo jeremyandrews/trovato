@@ -515,12 +515,48 @@ impl Item {
         retention_days: Option<i32>,
         adoption: Option<crate::content::media::Adoption<'_>>,
     ) -> Result<Self> {
-        let now = chrono::Utc::now().timestamp();
         let item_id = Uuid::now_v7();
-        let revision_id = Uuid::now_v7();
-
-        // Start a transaction
         let mut tx = pool.begin().await.context("failed to start transaction")?;
+        Self::create_in(
+            &mut tx,
+            item_id,
+            input,
+            refs,
+            created,
+            moderation_state,
+            group,
+            retention_days,
+            adoption,
+        )
+        .await?;
+        tx.commit().await.context("failed to commit transaction")?;
+
+        // Fetch and return the created item
+        Self::find_by_id(pool, item_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("failed to fetch created item"))
+    }
+
+    /// [`Self::create_with_file_refs`] as item `item_id` in the caller's
+    /// transaction, for a write that names the new item in the same one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_with_file_refs`]; the caller rolls back.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
+    pub(crate) async fn create_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        item_id: Uuid,
+        input: CreateItem,
+        refs: Option<&crate::content::file_refs::FileReferences>,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        group: Option<&crate::group::GroupSeed>,
+        retention_days: Option<i32>,
+        adoption: Option<crate::content::media::Adoption<'_>>,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let revision_id = Uuid::now_v7();
 
         // Insert item (without current_revision_id first)
         sqlx::query(
@@ -555,7 +591,7 @@ impl Item {
         .bind(crate::tenant_scope::write_tenant())
         // `None` takes the author's own default, `users.data_retention_days`.
         .bind(retention_days)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("failed to insert item")?;
 
@@ -576,7 +612,7 @@ impl Item {
         .bind(now)
         .bind(input.log.as_deref().unwrap_or("Initial revision"))
         .bind(moderation_state)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("failed to insert initial revision")?;
 
@@ -584,15 +620,15 @@ impl Item {
         sqlx::query("UPDATE item SET current_revision_id = $1 WHERE id = $2")
             .bind(revision_id)
             .bind(item_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .context("failed to update item with revision id")?;
 
         if let Some(refs) = refs {
-            crate::content::file_refs::sync_item_file_references(&mut tx, item_id, refs).await?;
+            crate::content::file_refs::sync_item_file_references(tx, item_id, refs).await?;
         }
         if let Some(group) = group {
-            group.write(&mut tx, item_id).await?;
+            group.write(tx, item_id).await?;
         }
         let fields = input.fields.unwrap_or_else(|| serde_json::json!({}));
         let row = crate::content::item_write::ItemRow {
@@ -601,22 +637,17 @@ impl Item {
             fields: &fields,
         };
         if let (Some(adoption), Some(refs)) = (adoption, refs) {
-            adoption.run(&mut tx, row, refs).await?;
+            adoption.run(tx, row, refs).await?;
         }
         crate::content::item_write::apply_row_effects(
-            &mut tx,
+            tx,
             None,
             Some(row),
             crate::content::item_write::WriteStage::Row,
         )
         .await?;
 
-        tx.commit().await.context("failed to commit transaction")?;
-
-        // Fetch and return the created item
-        Self::find_by_id(pool, item_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("failed to fetch created item"))
+        Ok(())
     }
 
     /// Update an item and create a new revision.
@@ -671,17 +702,58 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
     ) -> Result<Option<Self>> {
+        let mut tx = pool.begin().await.context("failed to start transaction")?;
+        let found = Self::update_in(
+            &mut tx,
+            id,
+            author_id,
+            input,
+            refs,
+            moderation_state,
+            check,
+            adoption,
+        )
+        .await?;
+        if !found {
+            return Ok(None);
+        }
+        tx.commit().await.context("failed to commit transaction")?;
+        // A menu label mirrors its target's title, and a stage move took the
+        // item's aliases and menu links with it.
+        crate::menu::invalidate_config_menus();
+
+        // Return updated item
+        Self::find_by_id(pool, id).await
+    }
+
+    /// [`Self::update_with_file_refs`] in the caller's transaction; `false`
+    /// when the request's site has no such item. The caller invalidates the
+    /// navigation cache once the transaction commits.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_with_file_refs`]; the caller rolls back.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
+    pub(crate) async fn update_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        author_id: Uuid,
+        input: UpdateItem,
+        refs: Option<&crate::content::file_refs::FileReferences>,
+        moderation_state: Option<&str>,
+        check: Option<&crate::content::item_checks::LockedCheck>,
+        adoption: Option<crate::content::media::Adoption<'_>>,
+    ) -> Result<bool> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
 
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-        let Some(current) = Self::lock_row(&mut tx, id).await? else {
-            return Ok(None);
+        let Some(current) = Self::lock_row(tx, id).await? else {
+            return Ok(false);
         };
         if let Some(check) = check {
             check
                 .run(
-                    &mut tx,
+                    tx,
                     input.fields.as_ref(),
                     input.title.as_deref(),
                     &current.fields,
@@ -727,7 +799,7 @@ impl Item {
         .bind(now)
         .bind(log)
         .bind(moderation_state)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("failed to insert revision")?;
 
@@ -760,7 +832,7 @@ impl Item {
         .bind(stage_id)
         .bind(item_author)
         .bind(created)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("failed to update item")?;
 
@@ -768,15 +840,13 @@ impl Item {
         // stage with it, in this transaction, through the stage publish code
         // narrowed to this item.
         if stage_id != current.stage_id {
-            crate::stage::move_dependents(&mut tx, current.stage_id, stage_id, Some(id)).await?;
-            crate::content::item_write::move_claims(&mut tx, &[id], current.stage_id, stage_id)
-                .await?;
-            crate::content::references::move_rows(&mut tx, &[id], current.stage_id, stage_id)
-                .await?;
+            crate::stage::move_dependents(tx, current.stage_id, stage_id, Some(id)).await?;
+            crate::content::item_write::move_claims(tx, &[id], current.stage_id, stage_id).await?;
+            crate::content::references::move_rows(tx, &[id], current.stage_id, stage_id).await?;
         }
 
         if let Some(refs) = refs {
-            crate::content::file_refs::sync_item_file_references(&mut tx, id, refs).await?;
+            crate::content::file_refs::sync_item_file_references(tx, id, refs).await?;
         }
         // What decides whether the row is listed under its tags, before and
         // after: a write that moves none of it and no field rewrites nothing.
@@ -798,10 +868,10 @@ impl Item {
             fields: &fields,
         };
         if let (Some(adoption), Some(refs)) = (adoption, refs) {
-            adoption.run(&mut tx, row, refs).await?;
+            adoption.run(tx, row, refs).await?;
         }
         crate::content::item_write::apply_row_effects_listed(
-            &mut tx,
+            tx,
             Some(crate::content::item_write::ItemRow {
                 id,
                 item_type: &item_type,
@@ -813,13 +883,7 @@ impl Item {
         )
         .await?;
 
-        tx.commit().await.context("failed to commit transaction")?;
-        // A menu label mirrors its target's title, and a stage move took the
-        // item's aliases and menu links with it.
-        crate::menu::invalidate_config_menus();
-
-        // Return updated item
-        Self::find_by_id(pool, id).await
+        Ok(true)
     }
 
     /// Set `comment_mode` directly: no revision, as `promote` and `sticky`

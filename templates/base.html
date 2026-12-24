@@ -47,12 +47,19 @@
     {% endfor %}{% endif %}
     {# Favicon. The PNGs are the tiled mark (clay tile, white t, peach dot), not
        the bare glyph: at 16px a bare glyph turns to mush and the tile survives.
-       See assets/brand/BRAND.md. #}
+       See assets/brand/BRAND.md. A site's own favicon (its appearance page)
+       takes the place of them all. #}
+    {% set site_icon = site_images() %}
+    {% if site_icon.favicon %}
+    {# SAFE: a path built by the kernel (theme::uploads::ThemeImage::src), every segment percent encoded. Raw so the `/` stay `/`. #}
+    <link rel="icon" type="{{ site_icon.favicon.mime | safe }}" sizes="{{ site_icon.favicon.width }}x{{ site_icon.favicon.height }}" href="{{ site_icon.favicon.src | safe }}">
+    {% else %}
     <link rel="icon" type="image/svg+xml" href="/static/brand/trovato-favicon.svg">
     <link rel="icon" type="image/png" sizes="16x16" href="/static/brand/favicon-16.png">
     <link rel="icon" type="image/png" sizes="32x32" href="/static/brand/favicon-32.png">
     <link rel="icon" type="image/png" sizes="64x64" href="/static/brand/favicon-64.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/static/brand/trovato-appicon-180.png">
+    {% endif %}
     {# Each line of the site's sheets keeps the whitespace the page has always had. SAFE (every `| safe` below): URLs built by the kernel: fixed /static paths with the kernel version, a theme's machine name (is_machine_name: lowercase letters, digits, `_`, `-`) with a hex content hash, or `/_theme/` and a 64 character hex hash; no quote, angle bracket or ampersand can be in one. Raw so the `/` stay `/`. #}
     {% if site.font_preload %}<link rel="preload" as="font" type="font/woff2" crossorigin href="{{ site.font_preload | safe }}">
     {% endif %}<link rel="stylesheet" href="{{ site.base | safe }}">

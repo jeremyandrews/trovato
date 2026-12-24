@@ -1,2 +1,2 @@
 {#- Its own block, so the slogan beside it is not the sentence it sits in. -#}
-<div><a href="{{ language_prefix | default(value="") }}/" class="site-branding__name">{{ site_name | default(value="Trovato") }}</a></div>
+<div><a href="{{ language_prefix | default(value="") }}/" class="site-branding__name">{% include "elements/site-logo.html" %}</a></div>

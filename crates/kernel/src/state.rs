@@ -1530,6 +1530,8 @@ impl AppState {
         items.set_content_types((*content_types).clone());
         // A media item's source reads an image's dimensions from the store.
         items.set_file_storage(files.storage().clone());
+        // A site's uploaded logo is served because its theme prints it.
+        items.set_theme(theme.clone());
         // The viewers' group grants are cached in the shared tier (B298b).
         items.group_rules().set_cache(cache.clone());
 

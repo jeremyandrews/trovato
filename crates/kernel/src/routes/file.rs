@@ -185,13 +185,24 @@ pub(crate) const PRIVATE_NO_STORE: &str = "private, no-store";
 /// A shared cache (CDN, reverse proxy) hands a stored response to whoever asks
 /// next, so the long public value is only safe when an anonymous visitor would
 /// be allowed the same URI. Anything else, including a failed check, is
-/// `private, no-store`.
+/// `private, no-store`. An uploaded image of the site's theme is
+/// [`crate::theme::uploads::CACHE_CONTROL`].
 pub(crate) async fn served_file_cache_control(
     state: &AppState,
     uri: &str,
     viewer: &crate::tap::UserContext,
     public_max_age: u32,
 ) -> String {
+    // A site's logo, header image or favicon may be replaced at any moment,
+    // and is one site's alone: short, and in the browser only, whoever asks.
+    match state.items().is_theme_image(uri).await {
+        Ok(true) => return crate::theme::uploads::CACHE_CONTROL.to_string(),
+        Ok(false) => {}
+        Err(e) => {
+            warn!(error = %e, uri = %uri, "failed to check for a theme image");
+            return PRIVATE_NO_STORE.to_string();
+        }
+    }
     let public = if viewer.authenticated {
         let anonymous = crate::routes::helpers::anonymous_user_context(state).await;
         match state.items().can_serve_file(uri, &anonymous).await {

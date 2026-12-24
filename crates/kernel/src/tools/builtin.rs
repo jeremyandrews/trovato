@@ -51,6 +51,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     super::content_type_ops::register(registry)?;
     super::image_style_ops::register(registry)?;
     super::oauth_ops::register(registry)?;
+    super::theme_ops::register(registry)?;
     Ok(())
 }
 
