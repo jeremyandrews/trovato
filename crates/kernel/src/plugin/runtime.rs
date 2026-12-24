@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicU64;
 use super::db_policy::DbPolicy;
 use super::info_parser::PluginInfo;
 use super::limits::{PluginResourceLimiter, ResourceLimits};
+use crate::host::guest_range;
 use crate::tap::RequestState;
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
@@ -1133,12 +1134,10 @@ fn add_wasi_stubs(linker: &mut Linker<PluginState>) -> Result<()> {
                     return 8; // EBADF
                 };
                 let data = memory.data_mut(&mut caller);
-                let buf = buf as usize;
-                let len = buf_len as usize;
-                if buf + len > data.len() {
+                let Ok(range) = guest_range(buf, buf_len, data.len()) else {
                     return 21; // EFAULT
-                }
-                rand::thread_rng().fill_bytes(&mut data[buf..buf + len]);
+                };
+                rand::thread_rng().fill_bytes(&mut data[range]);
                 0 // Success
             },
         )
@@ -1167,14 +1166,15 @@ fn add_wasi_stubs(linker: &mut Linker<PluginState>) -> Result<()> {
                     return 8; // EBADF
                 };
                 let data = memory.data_mut(&mut caller);
-                let count_ptr = count_ptr as usize;
-                let size_ptr = size_ptr as usize;
-                if count_ptr + 4 > data.len() || size_ptr + 4 > data.len() {
+                let (Ok(count), Ok(size)) = (
+                    guest_range(count_ptr, 4, data.len()),
+                    guest_range(size_ptr, 4, data.len()),
+                ) else {
                     return 21; // EFAULT
-                }
+                };
                 // Write 0 for both count and size
-                data[count_ptr..count_ptr + 4].copy_from_slice(&0u32.to_le_bytes());
-                data[size_ptr..size_ptr + 4].copy_from_slice(&0u32.to_le_bytes());
+                data[count].fill(0);
+                data[size].fill(0);
                 0 // Success
             },
         )
@@ -1208,13 +1208,10 @@ fn add_wasi_stubs(linker: &mut Linker<PluginState>) -> Result<()> {
                     return 8; // EBADF
                 };
                 let data = memory.data_mut(&mut caller);
-                let Ok(at) = usize::try_from(time_ptr) else {
+                let Ok(range) = guest_range(time_ptr, 8, data.len()) else {
                     return 21; // EFAULT
                 };
-                let Some(slot) = data.get_mut(at..at.saturating_add(8)) else {
-                    return 21; // EFAULT
-                };
-                slot.copy_from_slice(&nanos.to_le_bytes());
+                data[range].copy_from_slice(&nanos.to_le_bytes());
                 0 // Success
             },
         )

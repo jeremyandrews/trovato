@@ -153,8 +153,12 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     else {
                         return;
                     };
-                    let tags_json = read_string_from_memory(&memory, &caller, tags_ptr, tags_len)
-                        .unwrap_or_default();
+                    // Without its tags the entry could never be invalidated.
+                    let Ok(tags_json) =
+                        read_string_from_memory(&memory, &caller, tags_ptr, tags_len)
+                    else {
+                        return;
+                    };
 
                     let Some(services) = caller.data().request.services() else {
                         return;

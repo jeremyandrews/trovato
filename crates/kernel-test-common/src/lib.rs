@@ -2102,6 +2102,21 @@ pub async fn boot_with_plugins_enabled(
     app
 }
 
+/// Have `config`'s database sessions run without JIT, for an app whose tests
+/// read hundreds of gather pages. When the statistics a neighbour left say
+/// `item` is large, PostgreSQL compiles each of those queries for about 200 ms
+/// to do under 5 ms of work, and a test of 13 s takes over a minute.
+pub fn without_jit(config: &mut Config) {
+    let sep = if config.database_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    config
+        .database_url
+        .push_str(&format!("{sep}options=-c%20jit%3Doff"));
+}
+
 /// An app where a plugin votes on item access, so a gather's page is read by
 /// the access scan: with none it is one count and one page query (B507). The
 /// fixture, the only plugin loaded, votes on types of its own. One app for the
@@ -2114,6 +2129,7 @@ pub async fn scanning_app() -> &'static TestApp {
             let plugins = dir.clone();
             let app = boot_with_plugins_enabled(&["test_item_grant"], move |config| {
                 config.plugins_dirs = vec![plugins];
+                without_jit(config);
             })
             .await;
             std::fs::remove_dir_all(&dir).ok();
