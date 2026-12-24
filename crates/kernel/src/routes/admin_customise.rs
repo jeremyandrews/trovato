@@ -1,10 +1,11 @@
-//! The customise screen, `/admin/appearance/customise` (themes part (k),
-//! first half), and "Use this theme" from the gallery.
+//! The customise screen, `/admin/appearance/customise` (themes part (k)), and
+//! "Use this theme" from the gallery.
 //!
 //! Who may use these screens: a network administrator (`administer themes`)
 //! or the owner of the site the request is for. Every save is one
 //! [`choice::write`], with the writer that matches, so the screen can never
-//! store what a direct write would refuse.
+//! store what a direct write would refuse. The images are
+//! `admin_theme_images`' form, drawn here and posted to its own route.
 
 use crate::content::submission::PostedForm;
 use axum::extract::{Extension, Query, State};
@@ -13,7 +14,8 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tower_sessions::Session;
 use uuid::Uuid;
@@ -28,15 +30,21 @@ use crate::theme::colour_name;
 use crate::theme::derive;
 use crate::theme::palette::Mode;
 use crate::theme::registry::{DEFAULT_THEME_KEY, ThemeInfo};
-use crate::theme::settings::{CustomPalette, Scheme, ThemeSettings};
-use crate::theme::uploads;
+use crate::theme::settings::{
+    self, CustomPalette, Density, FeaturedImages, FontId, HeaderStyle, LineLength, PostList,
+    Scheme, Sidebar, TextSize, ThemeSchema, ThemeSettings,
+};
+use crate::theme::{uploads, webfont};
 
 use super::admin_appearance::PERMISSION;
-use super::admin_form;
+use super::admin_nav::AdminText;
+use super::admin_theme_images::Submitted;
 use super::helpers::{
     render_admin_template, render_error, render_forbidden, render_not_found, render_server_error,
     require_csrf, require_csrf_header, require_login,
 };
+use super::{admin_form, admin_theme_images};
+use crate::middleware::language::text_direction_for_language;
 
 const BASE: &str = "/admin/appearance";
 const FORM_ID: &str = "customise_form";
@@ -117,11 +125,12 @@ fn said(key: &str) -> Option<&'static str> {
         "used" => "This theme is now in use.",
         "discarded" => "Your changes were discarded. The controls show what is saved.",
         "reset" => "The theme's own colours and settings are back.",
+        "images" => "The images were saved.",
         _ => return None,
     })
 }
 
-fn customise_url(theme: &str, said: &str) -> String {
+pub(super) fn customise_url(theme: &str, said: &str) -> String {
     format!(
         "{BASE}/customise?theme={}&said={said}",
         urlencoding::encode(theme)
@@ -194,6 +203,25 @@ fn refused(e: WriteError, key: &str) -> Response {
     }
 }
 
+/// The options drawn as one group of radio buttons each, by settings key,
+/// which is also the form field.
+const LOOK: [&str; 9] = [
+    FONT_HEADING,
+    "font_body",
+    "text_size",
+    "post_list",
+    "sidebar",
+    "line_length",
+    "density",
+    "header_style",
+    "featured_images",
+];
+const FONT_HEADING: &str = "font_heading";
+
+/// Said when the owner's two fonts leave none for the theme's code font.
+const CODE_SWITCHED: &str =
+    "Code now uses your device's monospace font, so the page still loads only two fonts.";
+
 /// What the controls hold: the saved settings, or what a request asks for.
 struct Wanted {
     palette: Option<String>,
@@ -202,6 +230,8 @@ struct Wanted {
     own: Option<CustomPalette>,
     /// The sticky bar (Menu and Back to top once the header has gone).
     sticky_bar: bool,
+    /// The [`LOOK`] options as settings hold them.
+    look: Map<String, Value>,
 }
 
 impl Wanted {
@@ -212,12 +242,34 @@ impl Wanted {
             scheme: saved.scheme,
             own: saved.custom_palette.clone(),
             sticky_bar: saved.sticky_bar,
+            look: saved
+                .values()
+                .into_iter()
+                .filter(|(option, _)| LOOK.contains(&option.as_str()))
+                .collect(),
         }
+    }
+
+    fn chosen(&self, option: &str) -> Option<&str> {
+        self.look.get(option)?.as_str()
+    }
+
+    /// The heading and the body font, when both are fonts.
+    fn fonts(&self) -> Option<(FontId, FontId)> {
+        let font = |option| self.chosen(option).and_then(FontId::parse);
+        Some((font(FONT_HEADING)?, font("font_body")?))
+    }
+
+    /// Whether the fonts leave none for the code font of `schema`.
+    fn switches_code(&self, schema: &ThemeSchema) -> bool {
+        self.fonts()
+            .zip(schema.font_code)
+            .is_some_and(|((heading, body), code)| settings::over_web_families(heading, body, code))
     }
 
     /// The settings to store: what is saved, with the screen's own options
     /// replaced.
-    fn values(&self, saved: &ThemeSettings) -> Value {
+    fn values(&self, schema: &ThemeSchema, saved: &ThemeSettings) -> Value {
         let mut values = saved.to_stored()["values"].clone();
         values["scheme"] = json!(self.scheme.as_str());
         if let Some(palette) = &self.palette {
@@ -228,6 +280,10 @@ impl Wanted {
         // Stored either way: a theme may default it on, and the owner's
         // "off" must hold over that default.
         values["sticky_bar"] = json!(self.sticky_bar);
+        for (option, value) in &self.look {
+            values[option.as_str()] = value.clone();
+        }
+        values["system_code_font"] = json!(self.switches_code(schema));
         values
     }
 }
@@ -252,6 +308,9 @@ struct Fields {
     /// means off, and a request without it (the accent fragment) keeps
     /// what is saved.
     sticky_bar_shown: Option<String>,
+    /// The [`LOOK`] options. `font_heading` may be `""`: the text's font.
+    #[serde(flatten)]
+    look: HashMap<String, String>,
 }
 
 impl Fields {
@@ -269,6 +328,10 @@ impl Fields {
             own_accent: field("own_accent"),
             sticky_bar: field("sticky_bar"),
             sticky_bar_shown: field("sticky_bar_shown"),
+            look: LOOK
+                .iter()
+                .filter_map(|option| Some((option.to_string(), field(option)?)))
+                .collect(),
         }
     }
 
@@ -298,7 +361,24 @@ impl Fields {
             None => saved.scheme,
             Some(s) => Scheme::parse(s).ok_or("Unknown colour scheme.")?,
         };
+        // Only shape here: whether the theme offers a value is `validate`'s.
+        let mut look = Wanted::saved(saved).look;
+        for option in LOOK {
+            let Some(asked) = self.look.get(option) else {
+                continue;
+            };
+            let value = match (option, asked.as_str()) {
+                ("text_size", size) => size.parse::<f64>().map_or(json!(size), |n| json!(n)),
+                (FONT_HEADING, "") => continue,
+                (_, value) => json!(value),
+            };
+            look.insert(option.to_string(), value);
+        }
+        if self.look.get(FONT_HEADING).is_some_and(String::is_empty) {
+            look.insert(FONT_HEADING.to_string(), look["font_body"].clone());
+        }
         Ok(Wanted {
+            look,
             palette: self.palette.clone().or_else(|| saved.palette.clone()),
             accent,
             scheme,
@@ -525,6 +605,199 @@ fn own_colours(
     json!({ "checked": own.is_some(), "inputs": inputs, "said": said, "refused": refusal })
 }
 
+/// One radio button of a [`LOOK`] option.
+#[derive(Serialize)]
+struct Choice {
+    value: String,
+    label: &'static str,
+    /// The class that shows the label in its own font or size.
+    class: String,
+    checked: bool,
+}
+
+/// The choices of a closed option, none when the theme leaves nothing to
+/// choose.
+fn choices<T: Copy>(
+    offered: &[T],
+    text: fn(T) -> &'static str,
+    label: impl Fn(T) -> &'static str,
+    chosen: Option<&str>,
+) -> Vec<Choice> {
+    if offered.len() < 2 {
+        return Vec::new();
+    }
+    offered
+        .iter()
+        .map(|v| Choice {
+            value: text(*v).to_string(),
+            label: label(*v),
+            class: String::new(),
+            checked: chosen == Some(text(*v)),
+        })
+        .collect()
+}
+
+fn font_choices(fonts: &[FontId], chosen: Option<&str>) -> Vec<Choice> {
+    fonts
+        .iter()
+        .map(|font| Choice {
+            value: font.as_str().to_string(),
+            label: match (webfont::family(*font), font) {
+                (Some(family), _) => family.name,
+                (None, FontId::SystemSerif) => "Your device's serif font",
+                (None, _) => "Your device's sans serif font",
+            },
+            class: format!("font-specimen font-specimen--{}", font.as_str()),
+            checked: chosen == Some(font.as_str()),
+        })
+        .collect()
+}
+
+/// What the Type group shows for `wanted`. In a theme with a web code font,
+/// one picker sets the text and the headings until they differ.
+fn type_group(schema: &ThemeSchema, wanted: &Wanted) -> Value {
+    let (heading, body) = (wanted.chosen(FONT_HEADING), wanted.chosen("font_body"));
+    let shared = schema.font_code.is_some() && heading == body;
+    let mut headings = font_choices(&schema.options.fonts, heading.filter(|_| !shared));
+    if schema.font_code.is_some() {
+        headings.insert(
+            0,
+            Choice {
+                value: String::new(),
+                label: "Same as the text",
+                class: String::new(),
+                checked: shared,
+            },
+        );
+    }
+    let size = wanted.look.get("text_size").and_then(Value::as_f64);
+    let sizes: Vec<Choice> = TextSize::STEPS
+        .into_iter()
+        .zip([
+            "Default",
+            "A little larger",
+            "Larger",
+            "Larger still",
+            "Very large",
+            "Largest",
+        ])
+        .map(|(step, label)| {
+            let step_size = f64::from(step) / 100.0;
+            Choice {
+                value: step_size.to_string(),
+                label,
+                class: format!("text-size--{step}"),
+                checked: size == Some(step_size),
+            }
+        })
+        .collect();
+    json!({
+        "shared": shared,
+        "headings": headings,
+        "bodies": font_choices(&schema.options.fonts, body),
+        "sizes": sizes,
+        "note": wanted.switches_code(schema).then_some(CODE_SWITCHED),
+    })
+}
+
+/// A side by its place in the reading order, which a right to left page
+/// needs: `left` is the inline start on either.
+fn sidebar_label(side: Sidebar, rtl: bool) -> &'static str {
+    match (side, rtl) {
+        // Its tiles stay on the page: after the text, or above it as
+        // Manuale draws its docs tree.
+        (Sidebar::None, _) => "In the main column",
+        (Sidebar::Left, false) => "On the left",
+        (Sidebar::Right, false) => "On the right",
+        (Sidebar::Left, true) => "Before the text",
+        (Sidebar::Right, true) => "After the text",
+    }
+}
+
+/// What the Layout group shows for `wanted`.
+fn layout_group(theme: &ThemeInfo, wanted: &Wanted, rtl: bool) -> Value {
+    let options = &theme.schema.options;
+    let sidebars: Vec<&str> = theme
+        .regions
+        .iter()
+        .filter(|r| ["sidebar", "sidebar_second"].contains(&r.name.as_str()))
+        .map(|r| r.label.as_str())
+        .collect();
+    json!({
+        "post_list": choices(
+            &options.post_list,
+            PostList::as_str,
+            |v| match v {
+                PostList::Log => "Log with small photos",
+                PostList::Cards => "Cards",
+                PostList::Full => "Whole posts",
+                PostList::Dense => "Compact index",
+                PostList::Titles => "Titles by year",
+                PostList::Sections => "A section for each category",
+                PostList::Grid => "Photo grid",
+            },
+            wanted.chosen("post_list"),
+        ),
+        "sidebar": choices(
+            if sidebars.is_empty() { &[] } else { &options.sidebar },
+            Sidebar::as_str,
+            |v| sidebar_label(v, rtl),
+            wanted.chosen("sidebar"),
+        ),
+        "sidebars": sidebars,
+        "line_length": choices(
+            LineLength::ALL,
+            LineLength::as_str,
+            |v| match v {
+                LineLength::Narrow => "Short lines",
+                LineLength::Medium => "Medium lines",
+                LineLength::Wide => "Long lines",
+            },
+            wanted.chosen("line_length"),
+        ),
+        "density": choices(
+            Density::ALL,
+            Density::as_str,
+            |v| match v {
+                Density::Airy => "Airy",
+                Density::Regular => "Regular",
+                Density::Compact => "Compact",
+            },
+            wanted.chosen("density"),
+        ),
+        "sticky_bar": wanted.sticky_bar,
+    })
+}
+
+/// What the Header and images group shows for `wanted`, beside the images.
+fn header_group(schema: &ThemeSchema, wanted: &Wanted) -> Value {
+    json!({
+        "header_style": choices(
+            &schema.options.header_style,
+            HeaderStyle::as_str,
+            |v| match v {
+                HeaderStyle::Plain => "Plain",
+                HeaderStyle::Photo => "With a photo",
+                HeaderStyle::Centered => "Centred",
+                HeaderStyle::Bar => "Solid bar",
+                HeaderStyle::Masthead => "Masthead",
+                HeaderStyle::Compact => "Compact",
+                HeaderStyle::Minimal => "Minimal",
+            },
+            wanted.chosen("header_style"),
+        ),
+        "featured_images": choices(
+            &schema.options.featured_images,
+            FeaturedImages::as_str,
+            |v| match v {
+                FeaturedImages::On => "Show them",
+                FeaturedImages::Off => "Hide them",
+            },
+            wanted.chosen("featured_images"),
+        ),
+    })
+}
+
 #[derive(Deserialize)]
 struct Page {
     theme: Option<String>,
@@ -552,17 +825,54 @@ async fn customise(
         Ok(saved) => saved,
         Err(refusal) => return refusal,
     };
-    let message = Said::Outcome(page.said.as_deref().and_then(said));
-    render(
-        &state,
-        &session,
-        &who,
-        &theme,
-        &Wanted::saved(&saved),
-        message,
-        page.confirm.is_some(),
-    )
-    .await
+    let wanted = Wanted::saved(&saved);
+    let opening = Opening {
+        said: Said::Outcome(page.said.as_deref().and_then(said)),
+        // Beside the outcome of the save that switched it.
+        code_switched: wanted.switches_code(&theme.schema)
+            && matches!(page.said.as_deref(), Some("saved" | "used")),
+        confirm_reset: page.confirm.is_some(),
+        images: None,
+    };
+    render(&state, &session, &who, &theme, &wanted, opening).await
+}
+
+/// The screen for the theme the site wears, with a submission of the images
+/// form that was refused: its errors stand at their controls and in the one
+/// status region.
+pub(super) async fn images_refused(
+    state: &AppState,
+    session: &Session,
+    who: &Themer,
+    submitted: &Submitted,
+    errors: &[ValidationError],
+) -> Response {
+    let worn = state.theme().site_theme(who.tenant).theme;
+    let Some(theme) = state.theme().theme(&worn) else {
+        return render_not_found();
+    };
+    let saved = match saved_settings(state, who.tenant, &theme).await {
+        Ok(saved) => saved,
+        Err(refusal) => return refusal,
+    };
+    let reasons: Vec<String> = errors.iter().map(|e| e.message.to_string()).collect();
+    let opening = Opening {
+        said: Said::Refused(&reasons.join(" ")),
+        code_switched: false,
+        confirm_reset: false,
+        images: Some((submitted, errors)),
+    };
+    render(state, session, who, &theme, &Wanted::saved(&saved), opening).await
+}
+
+/// How the screen opens, beside its controls.
+struct Opening<'a> {
+    said: Said<'a>,
+    /// Say after the outcome that code moved to the device's font.
+    code_switched: bool,
+    confirm_reset: bool,
+    /// A refused submission of the images form, with its errors.
+    images: Option<(&'a Submitted, &'a [ValidationError])>,
 }
 
 /// What the status region says as the page opens.
@@ -579,11 +889,13 @@ async fn render(
     who: &Themer,
     theme: &ThemeInfo,
     wanted: &Wanted,
-    said: Said<'_>,
-    confirm_reset: bool,
+    opening: Opening<'_>,
 ) -> Response {
     let is_current = state.theme().site_theme(who.tenant).theme == theme.machine_name;
     let viewer = super::helpers::user_context_for(state, &who.user).await;
+    // The sides are the site's, whatever language the viewer reads this in.
+    let rtl = text_direction_for_language(&state.default_language()) == "rtl";
+    let refused = matches!(opening.said, Said::Refused(_));
     let mut context = tera::Context::new();
     context.insert(
         "theme",
@@ -592,14 +904,28 @@ async fn render(
         }),
     );
     context.insert("colours", &colours(theme, wanted));
-    context.insert("layout", &json!({ "sticky_bar": wanted.sticky_bar }));
+    context.insert("type", &type_group(&theme.schema, wanted));
+    context.insert("layout", &layout_group(theme, wanted, rtl));
+    context.insert("header", &header_group(&theme.schema, wanted));
+    let thumbs = if rtl {
+        "look-thumb look-thumb--mirrored"
+    } else {
+        "look-thumb"
+    };
+    context.insert("thumbs", thumbs);
+    context.insert("form_id", FORM_ID);
+    context.insert("code_switched", &opening.code_switched);
     context.insert("is_current", &is_current);
-    match said {
+    match opening.said {
         Said::Outcome(message) => context.insert("message", &message),
         Said::Refused(reason) => context.insert("refusal", reason),
     }
+    // The Header group's radios and the action bar stand after the form, on
+    // either side of the images' own form.
     let customise_form = crate::form::Form::new(FORM_ID)
         .action(format!("{BASE}/customise"))
+        .associated_input("header_style")
+        .associated_input("featured_images")
         .attribute("class", "customise")
         .attribute("data-accent-url", format!("{BASE}/customise/accent"));
     match draw(
@@ -616,7 +942,14 @@ async fn render(
         Ok(html) => context.insert("form", &html),
         Err(refusal) => return refusal,
     }
-    if confirm_reset {
+    if is_current {
+        let images = opening.images;
+        match admin_theme_images::form(state, session, who, images, true).await {
+            Ok(form) => context.insert("images_form", &form),
+            Err(refusal) => return refusal,
+        }
+    }
+    if opening.confirm_reset {
         let reset_form = crate::form::Form::new(RESET_FORM_ID).action(format!("{BASE}/customise"));
         match draw(
             state,
@@ -634,7 +967,12 @@ async fn render(
         }
     }
     context.insert("path", &format!("{BASE}/customise"));
-    render_admin_template(state, &viewer, "admin/appearance-customise.html", context).await
+    let mut page =
+        render_admin_template(state, &viewer, "admin/appearance-customise.html", context).await;
+    if refused && page.status() == StatusCode::OK {
+        *page.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    page
 }
 
 /// `partial` as the one markup element of `form`, drawn by the form renderer
@@ -649,7 +987,7 @@ pub(super) async fn draw(
     errors: &[ValidationError],
 ) -> Result<String, Response> {
     let viewer = super::helpers::user_context_for(state, &who.user).await;
-    let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
+    let text = AdminText::for_page(state, &viewer, "/admin/").await;
     let html = text
         .scope(|| state.theme().tera().render(partial, context))
         .map_err(|e| {
@@ -701,8 +1039,7 @@ async fn customise_submit(
     let outcome = match form.op.as_str() {
         "discard" => "discarded",
         "reset" => {
-            // This screen does not show the uploaded images, so putting the
-            // theme's own settings back leaves them.
+            // Reset puts the choices back, not the owner's own files.
             let saved = match saved_settings(&state, who.tenant, &theme).await {
                 Ok(saved) => saved,
                 Err(refusal) => return refusal,
@@ -721,17 +1058,18 @@ async fn customise_submit(
                 Ok(wanted) => wanted,
                 Err(message) => return render_error(message),
             };
-            match try_write(&state, &who, &key, wanted.values(&saved)).await {
+            let values = wanted.values(&theme.schema, &saved);
+            match try_write(&state, &who, &key, values).await {
                 Ok(()) => {}
                 // The screen again, as posted, with the reason: nothing was saved.
                 Err(WriteError::Refused(reason)) => {
-                    let said = Said::Refused(&reason);
-                    let mut page =
-                        render(&state, &session, &who, &theme, &wanted, said, false).await;
-                    if page.status() == StatusCode::OK {
-                        *page.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
-                    }
-                    return page;
+                    let opening = Opening {
+                        said: Said::Refused(&reason),
+                        code_switched: false,
+                        confirm_reset: false,
+                        images: None,
+                    };
+                    return render(&state, &session, &who, &theme, &wanted, opening).await;
                 }
                 Err(e) => return refused(e, &key),
             }
@@ -798,7 +1136,7 @@ async fn preview(
         Err(refusal) => return refusal,
     };
     let values = match fields.wanted(&saved) {
-        Ok(wanted) => wanted.values(&saved),
+        Ok(wanted) => wanted.values(&theme.schema, &saved),
         Err(message) => return render_error(message),
     };
     let key = preview_key(who.tenant);
@@ -857,8 +1195,9 @@ pub(super) async fn previewed_theme(
     }
 }
 
-/// GET /admin/appearance/customise/accent: the accent section for the
-/// controls as they stand, which the script swaps in as they change.
+/// GET /admin/appearance/customise/accent: the accent section and the Type
+/// group's note for the controls as they stand, which the script swaps in as
+/// they change.
 async fn accent_fragment(
     State(state): State<AppState>,
     session: Session,
@@ -882,13 +1221,14 @@ async fn accent_fragment(
     };
     let mut context = tera::Context::new();
     context.insert("colours", &colours(&theme, &wanted));
+    context.insert("type", &type_group(&theme.schema, &wanted));
     let viewer = super::helpers::user_context_for(&state, &who.user).await;
-    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let text = AdminText::for_page(&state, &viewer, "/admin/").await;
     match text.scope(|| {
         state
             .theme()
             .tera()
-            .render("admin/form/customise-accent.html", &context)
+            .render("admin/form/customise-fragment.html", &context)
     }) {
         Ok(html) => (
             StatusCode::OK,
@@ -899,6 +1239,23 @@ async fn accent_fragment(
         Err(e) => {
             tracing::error!(error = %e, "failed to render the accent section");
             render_server_error("This page could not be displayed.")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sidebar_is_named_by_side_or_on_a_right_to_left_page_by_reading_order() {
+        for (side, ltr, rtl) in [
+            (Sidebar::Left, "On the left", "Before the text"),
+            (Sidebar::Right, "On the right", "After the text"),
+            (Sidebar::None, "In the main column", "In the main column"),
+        ] {
+            assert_eq!(sidebar_label(side, false), ltr);
+            assert_eq!(sidebar_label(side, true), rtl);
         }
     }
 }

@@ -1,6 +1,7 @@
 // The customise screen: the page works without this file as plain form
-// posts. With it, the accent and own colours follow the controls, and the one
-// status region speaks the outcome of a save and an adjusted accent.
+// posts. With it, the accent, own colours and the note on fonts follow the
+// controls, and the one status region speaks the outcome of a save, an
+// adjusted accent and what a choice of fonts changed.
 (function () {
     "use strict";
     var form = document.querySelector("form.customise");
@@ -24,6 +25,10 @@
                 return p.textContent.trim().replace(/\s+/g, " ");
             })
             .join(" ");
+    }
+
+    function typeNote(root) {
+        return root.querySelector("#type-note").textContent.trim();
     }
 
     // Bring the accent section up to the one the server drew for the
@@ -58,11 +63,12 @@
         if (compare && freshCompare) {
             compare.replaceWith(freshCompare);
         }
+        form.querySelector("#type-note").textContent = typeNote(next);
     }
 
     var latest = 0;
 
-    function refresh() {
+    function refresh(sayOf) {
         var ticket = ++latest;
         var query = new URLSearchParams(new FormData(form));
         query.delete("_token");
@@ -78,7 +84,7 @@
                 }
                 var next = new DOMParser().parseFromString(html, "text/html");
                 // Read before the update, which moves the comparison out of next.
-                var said = sentences(next);
+                var said = sayOf(next);
                 update(next);
                 speak(said);
             });
@@ -93,7 +99,9 @@
             }
         }
         if (["palette", "scheme", "accent", "accent_custom", "colours", "own_page", "own_text", "own_accent"].indexOf(name) !== -1) {
-            refresh();
+            refresh(sentences);
+        } else if (name === "font_heading" || name === "font_body") {
+            refresh(typeNote);
         }
     });
 }());

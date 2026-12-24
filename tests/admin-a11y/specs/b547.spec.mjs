@@ -60,7 +60,7 @@ async function setStickyBar(browser, info, on) {
   // or the next visit races the post.
   await Promise.all([
     page.waitForURL(/said=saved/),
-    page.locator('form.customise button[name="op"]').first().click(),
+    page.locator('button[name="op"][value^="save"]').first().click(),
   ]);
   await page.goto('/admin/appearance/customise?theme=stock');
   await expect(page.locator('#customise-sticky-bar')).toBeChecked({ checked: on });

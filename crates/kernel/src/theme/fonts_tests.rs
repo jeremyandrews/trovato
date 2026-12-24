@@ -227,16 +227,37 @@ fn every_bundled_face_lacks_only_its_recorded_latin_extended_a_gaps() {
     }
 }
 
+/// The metrics, and the sheet that names each heading and body font in its own
+/// face on the customise screen.
 #[test]
 fn metrics_toml_matches_the_font_files() {
-    let path = fonts_dir().join("metrics.toml");
-    let want = metrics_toml();
-    if std::env::var("UPDATE_FONT_METRICS").is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &want).expect("writing static/fonts/metrics.toml");
-    }
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap_or_default(),
-        want,
-        "static/fonts/metrics.toml is stale: rerun with UPDATE_FONT_METRICS=1"
+    let mut specimens = String::from(
+        "/* Each heading and body font's name in its own face, on the customise screen.\n   \
+         Written by `UPDATE_FONT_METRICS=1 cargo test -p trovato-kernel --lib fonts_tests`. */\n",
     );
+    for font in FontId::ALL.iter().filter(|f| !f.face().monospace) {
+        if let Some(family) = super::webfont::family(*font) {
+            specimens.extend(family.roman.rules);
+        }
+        specimens.push_str(&format!(
+            ".font-specimen--{} {{\n    font-family: {};\n}}\n",
+            font.as_str(),
+            font.stack()
+        ));
+    }
+    for (file, want) in [
+        ("metrics.toml", metrics_toml()),
+        ("../css/admin-font-specimens.css", specimens),
+    ] {
+        let path = fonts_dir().join(file);
+        if std::env::var("UPDATE_FONT_METRICS").is_ok_and(|v| v == "1") {
+            std::fs::write(&path, &want).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_default(),
+            want,
+            "{} is stale: rerun with UPDATE_FONT_METRICS=1",
+            path.display()
+        );
+    }
 }

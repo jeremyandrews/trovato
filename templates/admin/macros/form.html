@@ -159,3 +159,24 @@
     </div>
 </fieldset>
 {% endmacro fieldset_end %}
+
+{#- One option of the customise screen as radio buttons: `choices` is what
+    routes::admin_customise built (value, label, class, checked). `thumbs`
+    is the class of each value's thumbnail, which stands beside its name, and
+    empty for none; `form` is the id of the form the buttons belong to when
+    they stand outside it. -#}
+{% macro picks(name, legend, choices, hint="", thumbs="", form="") %}
+<fieldset class="customise-field"{% if hint %} aria-describedby="{{ name }}-hint"{% endif %}>
+    <legend>{{ legend }}</legend>
+    {% if hint %}<p class="customise-hint" id="{{ name }}-hint">{{ hint }}</p>{% endif %}
+    <div class="look-picks">
+        {% for c in choices %}
+        <label class="look-pick">
+            <input type="radio" name="{{ name }}" value="{{ c.value }}"{% if form %} form="{{ form }}"{% endif %}{% if c.checked %} checked{% endif %}>
+            {% if thumbs %}<svg class="{{ thumbs }}" viewBox="0 0 48 36" aria-hidden="true" focusable="false"><use href="/static/images/layout-thumbnails.svg?v={{ asset_version() }}#{{ name }}-{{ c.value }}"/></svg>{% endif %}
+            <span class="look-pick__name {{ c.class }}">{{ t(s=c.label) }}</span>
+        </label>
+        {% endfor %}
+    </div>
+</fieldset>
+{% endmacro picks %}
