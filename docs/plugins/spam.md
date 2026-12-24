@@ -1,0 +1,65 @@
+# Spam moderation
+
+The `trovato_spam` plugin asks an AI provider whether each new comment is spam,
+in the background, and acts on the answer: it publishes a comment waiting for
+review, leaves it for a human, or marks it as spam. A site that takes comments
+from the public wants it so that a moderator reviews only the comments the
+classifier was unsure about.
+
+**On by default:** yes. The default applies only when a site first discovers
+the plugin; turn it on or off at **Plugins** (`/admin/plugins`) or with
+`trovato plugin enable trovato_spam` / `trovato plugin disable trovato_spam`.
+It needs `trovato_comments`.
+
+## Configuring it
+
+The plugin has no settings of its own. It needs two things the kernel provides:
+
+- **An AI provider for chat.** Add one at **System, AI providers**
+  (`/admin/system/ai-providers`) and make it the default for the **Chat**
+  operation. The classification is one short chat request: a system prompt, the
+  comment, and room for a one word answer. It sets no temperature, so it works
+  with providers that refuse one. [Part 9](../tutorial/part-09-ai-and-search.md#step-2-ai-providers)
+  of the tutorial walks through adding a provider and its key.
+- **The status new comments get.** Set **New comments** in **Comment settings**,
+  below the list at **Content, Comments** (`/admin/content/comments`), to
+  **Hold for review** if you
+  want the classifier to decide what is published. With new comments published
+  at once, the plugin can still take spam down after the fact.
+
+Turning AI off for the site (`trovato ai off`) stops classification too: each
+job then finishes at once, as below.
+
+## What it does with a verdict
+
+- `publish`: a comment waiting for review is published. A comment a moderator
+  already decided on is left alone.
+- `hold`: nothing changes; the comment waits for a human.
+- `spam`: a waiting or published comment is marked as spam. The row is kept,
+  so a moderator can restore it.
+
+Every decision is written to the site log (**Reports, Recent log messages**),
+so a false positive can be found later.
+
+## Permissions
+
+None. The classification runs as the site's background account, which the
+plugin's manifest authorizes to make AI calls (`ai_background`).
+
+## With nothing configured
+
+With no AI provider, nothing classifies the comment. Each new comment still gets
+one classification job, which finishes at once: the comment keeps the status the
+site gives new comments, one line saying no AI provider is configured is written
+to the log, and the job is removed. Nothing is retried and nothing reaches the
+dead letter queue, so moderation works exactly as it does with the plugin off.
+
+When a provider is configured but fails (unreachable, refusing, or answering
+something that is not a verdict), the job is retried with backoff and, if the
+provider stays down, dead lettered. The comment does not move in the meantime.
+
+## More
+
+- [Comments](comments.md): the comment settings and the moderation queue.
+- [Part 6](../tutorial/part-06-community.md) of the tutorial: comments and
+  moderation on a working site.
