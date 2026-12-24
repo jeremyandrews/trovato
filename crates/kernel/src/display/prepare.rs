@@ -558,6 +558,7 @@ pub fn prepare(
             if images.is_empty() { Vec::new() } else { vec![json!({ "images": images })] }
         }
         "open_in_maps" => super::maps::prepare(input, settings, values),
+        "map" => super::map::prepare(input, settings, values),
         "reference_id" | "reference_chips" => values
             .iter()
             .flat_map(|v| crate::content::file_refs::uuid_values(Some(v)))

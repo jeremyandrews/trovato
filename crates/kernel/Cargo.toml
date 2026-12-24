@@ -95,6 +95,9 @@ totp-rs = { workspace = true }
 qrcodegen = { workspace = true }
 url = { workspace = true }
 ammonia = { workspace = true }
+# A real HTML tokenizer for the behaviours a plugin page's markup names
+# (`display::behaviour::named_in`); the search index uses it already.
+lol_html = "0.4"
 pulldown-cmark = { workspace = true }
 syntect = { workspace = true }
 parking_lot = { workspace = true }
