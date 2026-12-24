@@ -739,13 +739,21 @@ repository holds it, with the catalogue's site plugins when there are any.
 2026-12-22): the plugins `agp_booking` and `agp_site` in `/app/plugins-extra`,
 the theme Castagno in `/app/themes-extra`, and the site's area map and house
 painting in `/app/static-extra/agp`, on `PLUGINS_DIR`, `THEMES_DIR` and
-`STATIC_DIR`. Every later image of `network` must therefore be built by running
-that repository's `deploy/hosted/aws-image.sh <base image@sha256:digest>` over
-the new base, and the digest it prints is the one to give `deploy.sh`. Deploy
-the base itself and `agriturismopuro.trovato.site` loses its pages and its
+`STATIC_DIR`. Every later image of `network` must therefore start with that
+repository's `deploy/hosted/aws-image.sh <base image@sha256:digest>` over the
+new base. Deploy the base itself and `agriturismopuro.trovato.site` loses its pages and its
 look. The repository is on the Studio only
 (`/Users/jandrews/jesse-runs/local/agriturismopuro.git`); its
 `docs/hosted/AWS.md` has the steps.
+
+**It carries the travel site's plugins too** (since 2026-12-24):
+`trovato_groups`, `travel_access` and `travel_audiences` in
+`/app/plugins-extra`, which keep the private details of `travel.trovato.site`
+private. Every later image of `network` needs both layers: AgriturismoPuro's
+over the new base first, then travel's `deploy/hosted/aws-image.sh` over the
+image that prints, and the last digest is the one to give `deploy.sh`. That
+repository is on the Studio only too
+(`/Users/jandrews/jesse-runs/local/travel.git`, `docs/hosted/AWS.md`).
 
 `deploy.sh` runs the release's migrations as a Job first; if they fail, the
 running release is untouched. Then it rolls the servers one at a time.
