@@ -102,11 +102,71 @@ pub async fn record_membership(
         .await;
 }
 
-/// The security event for a role written, deleted or renamed.
-fn role_event(kind: SecurityEventKind, role_id: Uuid, name: &str) -> SecurityEvent {
+/// The security event for a role written, deleted or renamed: a network role
+/// here, a site's own in [`site_roles`].
+pub(super) fn role_event(kind: SecurityEventKind, role_id: Uuid, name: &str) -> SecurityEvent {
     SecurityEvent::new(kind)
         .detail("role_id", role_id)
         .detail("role", name)
+}
+
+/// Write `role.permissions_changed` for `diff` (what a write on `conn`
+/// changed on the role `role_id`, labelled `name`), there, unless it changed
+/// nothing.
+pub(super) async fn grants_event_in(
+    audit: &AuditTrail,
+    conn: &mut sqlx::PgConnection,
+    role_id: Uuid,
+    name: &str,
+    diff: &GrantDiff,
+) -> Result<()> {
+    if diff.is_empty() {
+        return Ok(());
+    }
+    audit
+        .security_in(
+            conn,
+            SecurityEvent::new(SecurityEventKind::RolePermissionsChanged)
+                .detail("role_id", role_id)
+                .detail("role", name)
+                .detail("granted", &diff.granted)
+                .detail("revoked", &diff.revoked),
+        )
+        .await
+}
+
+/// Record a committed role write as a content audit row.
+pub(super) async fn record_role(audit: &AuditTrail, action: &str, role_id: Uuid, name: &str) {
+    audit
+        .record(
+            action,
+            "role",
+            role_id,
+            None,
+            serde_json::json!({ "name": name }),
+        )
+        .await;
+}
+
+/// Record a committed change to a role's grants as a content audit row,
+/// unless it changed nothing.
+pub(super) async fn record_grants(audit: &AuditTrail, role_id: Uuid, name: &str, diff: &GrantDiff) {
+    if diff.is_empty() {
+        return;
+    }
+    audit
+        .record(
+            "permissions",
+            "role",
+            role_id,
+            None,
+            serde_json::json!({
+                "name": name,
+                "granted": diff.granted,
+                "revoked": diff.revoked,
+            }),
+        )
+        .await;
 }
 
 /// A membership change [`RoleService::assign_in`] or
@@ -123,8 +183,7 @@ pub struct MembershipChange {
 /// What changed in a role's grants, for its events and its audit row.
 struct GrantChange {
     name: String,
-    granted: Vec<String>,
-    revoked: Vec<String>,
+    diff: GrantDiff,
 }
 
 impl RoleService {
@@ -141,16 +200,7 @@ impl RoleService {
 
     /// Record a committed role write as a content audit row.
     async fn record_role(&self, action: &str, role_id: Uuid, name: &str) {
-        self.inner
-            .audit
-            .record(
-                action,
-                "role",
-                role_id,
-                None,
-                serde_json::json!({ "name": name }),
-            )
-            .await;
+        record_role(&self.inner.audit, action, role_id, name).await;
     }
 
     /// Write `role.permissions_changed` for `diff` (what a write on `tx`
@@ -169,46 +219,18 @@ impl RoleService {
         if diff.is_empty() {
             return Ok(None);
         }
-        let GrantDiff { granted, revoked } = diff;
         let name = Role::find_by_id(&mut *tx, role_id)
             .await?
             .map(|r| r.name)
             .unwrap_or_default();
-        self.inner
-            .audit
-            .security_in(
-                tx,
-                SecurityEvent::new(SecurityEventKind::RolePermissionsChanged)
-                    .detail("role_id", role_id)
-                    .detail("role", &name)
-                    .detail("granted", &granted)
-                    .detail("revoked", &revoked),
-            )
-            .await?;
-        Ok(Some(GrantChange {
-            name,
-            granted,
-            revoked,
-        }))
+        grants_event_in(&self.inner.audit, tx, role_id, &name, &diff).await?;
+        Ok(Some(GrantChange { name, diff }))
     }
 
     /// Record a committed change to a role's grants as a content audit row.
     async fn record_grants(&self, role_id: Uuid, change: Option<GrantChange>) {
         let Some(change) = change else { return };
-        self.inner
-            .audit
-            .record(
-                "permissions",
-                "role",
-                role_id,
-                None,
-                serde_json::json!({
-                    "name": change.name,
-                    "granted": change.granted,
-                    "revoked": change.revoked,
-                }),
-            )
-            .await;
+        record_grants(&self.inner.audit, role_id, &change.name, &change.diff).await;
     }
 
     /// Change a role's grants with `apply`, on one transaction that also

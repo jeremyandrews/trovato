@@ -2021,6 +2021,14 @@ with roles and assignments optionally scoped to a site:
   owners cannot remove each other at once. The network host, the CLI, an
   import and an erasure replay are not held to that, as they are how a site
   with no owner is repaired.
+- **Roles (BG145).** `/admin/people/roles` and `/admin/people/permissions` are
+  the site's too, for the same permission, over the site's own roles and with
+  one page a role in place of the network's grid. The tools `role_list`,
+  `role_create`, `role_update`, `role_permissions_set` and `role_delete` hold
+  the rules for the screens and for MCP, and `services::site_roles` the
+  refusals the command line shares. A role of the network or of another site
+  answers as one that does not exist, nobody grants what they do not hold, and
+  the every permission setting is not known on a site.
 - **Sign in locks.** A lock is on what was typed, in the site it was typed on.
   `LockoutService::clear_account` clears an account's locks by its username
   and its address in the account's own site: for Unlock on the People screens,
@@ -2827,8 +2835,8 @@ the config export and import) see network roles only, so a site's role never
 becomes a config entity or appears on the network's role screens. The gate
 is `middleware::tenant::refuse_on_disabled_site`, run first by the maintenance layer.
 
-**Left for later.** The admin screens for members, roles and disabling
-(BG4j). Adding a member by name is an operator or owner action with no
+**Left for later.** The admin screen for disabling a site (BG4j); the ones for
+members (BG138) and roles (BG145) are built. Adding a member by name is an operator or owner action with no
 invitation, so the member list shows the account once it is added; an
 invitation flow is out of scope. A network setting that names a role (a
 tile's role list, the field access reference plugin's role rules) matches a
@@ -2897,9 +2905,8 @@ a site's own types are created at its admin screens or through its scope);
 `lens_config`, `search_field_config` and the static index job, which read the
 network's types only; pathauto patterns and display settings keyed by type
 name read the site's own `site_config`, which is already per site. A site's
-own roles for a format are granted by the network operator
-(`trovato site role add`) until the admin screens for roles on a site
-arrive (BG4j).
+own roles for a format are granted on the site's Permissions page (BG145) or
+with `trovato site role add`.
 
 ## What part 10 built (BG4m)
 
