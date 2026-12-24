@@ -103,8 +103,8 @@ Annotated, named `vX.Y.Z`, message `Trovato X.Y.Z`:
 
 <!-- version:begin -->
 ```sh
-git tag -a v0.107.0 -m "Trovato 0.107.0"
-git push origin v0.107.0
+git tag -a v0.108.0 -m "Trovato 0.108.0"
+git push origin v0.108.0
 ```
 <!-- version:end -->
 

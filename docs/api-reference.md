@@ -418,9 +418,9 @@ size; `page` picks the page.
 }
 ```
 
-An Item gather is access checked one bounded scan of candidates at a time
-(`GATHER_ACCESS_MAX_SCAN`). Past that scan the response says so beside the
-four fields above: `total_is_lower_bound: true` when `total` is only what the
+On a site where a plugin votes on item access, an Item gather is access checked
+one bounded scan of candidates at a time (`GATHER_ACCESS_MAX_SCAN`). Past that
+scan the response says so beside the four fields above: `total_is_lower_bound: true` when `total` is only what the
 scan counted, `access_capped: true` when the page is short because the scan
 stopped, and `next`, the request to send for the rest, whenever `page + 1`
 alone is not it:
