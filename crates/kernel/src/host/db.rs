@@ -14,9 +14,17 @@
 
 use anyhow::Result;
 use regex::Regex;
-use sqlx::postgres::PgArguments;
-use sqlx::{AssertSqlSafe, Column, Executor, PgPool, Row, TypeInfo};
+use sqlx::encode::{Encode, IsNull};
+use sqlx::error::BoxDynError;
+use sqlx::postgres::types::Oid;
+use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgRow, PgTypeInfo};
+use sqlx::{
+    Arguments, AssertSqlSafe, Column, Executor, PgConnection, PgPool, Postgres, Row, Type, TypeInfo,
+};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
+use tokio_stream::StreamExt;
 use tracing::warn;
 use trovato_sdk::host_errors;
 use uuid::Uuid;
@@ -50,32 +58,171 @@ fn has_semicolons(sql: &str) -> bool {
     sql.contains(';')
 }
 
-/// Bind JSON parameter values to a sqlx query dynamically.
-fn bind_json_params<'q>(
+/// A null whose type Postgres infers from the statement: sent as oid 0,
+/// the unspecified type.
+struct InferredNull;
+
+impl Type<Postgres> for InferredNull {
+    fn type_info() -> PgTypeInfo {
+        PgTypeInfo::with_oid(Oid(0))
+    }
+}
+
+impl Encode<'_, Postgres> for InferredNull {
+    fn encode_by_ref(
+        &self,
+        _buf: &mut PgArgumentBuffer,
+    ) -> std::result::Result<IsNull, BoxDynError> {
+        Ok(IsNull::Yes)
+    }
+}
+
+/// `params` as Postgres arguments, and the name of the type each is sent as. A
+/// null is text, or [`InferredNull`] where `inferred` holds its position.
+fn json_arguments(
     params: &[serde_json::Value],
-    mut query: sqlx::query::Query<'q, sqlx::Postgres, PgArguments>,
-) -> sqlx::query::Query<'q, sqlx::Postgres, PgArguments> {
-    for param in params {
-        match param {
-            serde_json::Value::String(s) => query = query.bind(s.clone()),
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    query = query.bind(i);
-                } else if let Some(f) = n.as_f64() {
-                    query = query.bind(f);
-                }
+    inferred: &BTreeSet<usize>,
+) -> std::result::Result<(PgArguments, Vec<&'static str>), i32> {
+    let mut args = PgArguments::default();
+    let mut kinds = Vec::with_capacity(params.len());
+    for (i, param) in params.iter().enumerate() {
+        let (added, kind) = match param {
+            serde_json::Value::Null if inferred.contains(&i) => (args.add(InferredNull), "null"),
+            serde_json::Value::Null => (args.add(Option::<String>::None), "null"),
+            serde_json::Value::String(s) => (args.add(s.clone()), "text"),
+            serde_json::Value::Bool(b) => (args.add(*b), "bool"),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(i) => (args.add(i), "int8"),
+                None => (args.add(n.as_f64()), "float8"),
+            },
+            // Arrays/objects: bind as JSON text
+            other => (args.add(other.to_string()), "text"),
+        };
+        added.map_err(|e| {
+            warn!(error = %e, "plugin parameter could not be encoded");
+            host_errors::ERR_SQL_FAILED
+        })?;
+        kinds.push(kind);
+    }
+    Ok((args, kinds))
+}
+
+/// Run `sql` in a transaction of its own, left open for the caller to end, and
+/// return its rows and how many it affected. An error is logged and rolled back.
+///
+/// A null is text wherever Postgres accepts that, so a statement that always
+/// worked means what it did (`tags || $1` appends a null to a `text[]`). Where
+/// it does not (`flag = $1`), the statement runs again with its nulls' types
+/// left to Postgres, but for one it can infer no type for (`$2 IS NULL`).
+///
+/// The connection caches a statement by its text alone, with the parameter
+/// types of its first run. A null's type must not decide how a later value is
+/// read (`n = $1` infers `integer`, and the next call sends an `int8`), so a
+/// statement with a null names its parameters' types in its text. The types
+/// settled here are cached with it, and later calls run once.
+async fn run_statement(
+    conn: &mut PgConnection,
+    sql: &str,
+    params: &[serde_json::Value],
+    access: Access,
+    timeout_ms: u32,
+) -> std::result::Result<(Vec<PgRow>, u64), i32> {
+    // The protocol's limit, checked before the parameters are copied.
+    if params.len() > usize::from(u16::MAX) {
+        warn!(
+            count = params.len(),
+            "plugin statement has too many parameters"
+        );
+        return Err(host_errors::ERR_SQL_FAILED);
+    }
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_millis(u64::from(timeout_ms));
+    let mut inferred = BTreeSet::new();
+    let mut may_infer = true;
+    loop {
+        let (args, kinds) = json_arguments(params, &inferred)?;
+        // On a line of its own: the statement may end in a `--` comment.
+        let text = if kinds.contains(&"null") {
+            Cow::Owned([sql, "\n/* ", &kinds.join(" "), " */"].concat())
+        } else {
+            Cow::Borrowed(sql)
+        };
+        begin(conn, access, timeout_ms).await?;
+        let error = match collect(conn, sqlx::query_with(AssertSqlSafe(text.as_ref()), args)).await
+        {
+            Ok(done) => return Ok(done),
+            Err(error) => error,
+        };
+        let _ = conn.execute("ROLLBACK").await;
+
+        let refused = error.as_database_error();
+        let retry = match refused.and_then(|e| e.code()).as_deref() {
+            // datatype_mismatch, undefined_function, wrong_object_type: how
+            // Postgres refuses a text parameter where another type belongs.
+            Some("42804" | "42883" | "42809") if may_infer => {
+                may_infer = false;
+                inferred = (0..params.len()).filter(|i| params[*i].is_null()).collect();
+                !inferred.is_empty()
             }
-            serde_json::Value::Bool(b) => query = query.bind(*b),
-            serde_json::Value::Null => query = query.bind(Option::<String>::None),
-            // Arrays/objects: bind as JSON
-            other => {
-                if let Ok(s) = serde_json::to_string(other) {
-                    query = query.bind(s);
-                }
-            }
+            // indeterminate_datatype names the parameter: that one stays text.
+            Some("42P18") => refused
+                .and_then(|e| parameter_named(e.message()))
+                .is_some_and(|n| inferred.remove(&(n - 1))),
+            _ => false,
+        };
+        if !retry || started.elapsed() >= budget {
+            warn!(error = %error, sql = sql, "plugin statement failed");
+            return Err(host_errors::ERR_SQL_FAILED);
         }
     }
-    query
+}
+
+/// The number of the parameter (`$2`) an error message names.
+fn parameter_named(message: &str) -> Option<usize> {
+    let (_, after) = message.split_once('$')?;
+    let digits = after.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// Every row `query` returns, and how many it affected.
+async fn collect(
+    conn: &mut PgConnection,
+    query: sqlx::query::Query<'_, Postgres, PgArguments>,
+) -> std::result::Result<(Vec<PgRow>, u64), sqlx::Error> {
+    let mut steps = conn.fetch_many(query);
+    let (mut rows, mut affected) = (Vec::new(), 0);
+    while let Some(step) = steps.next().await {
+        match step? {
+            sqlx::Either::Left(done) => affected += done.rows_affected(),
+            sqlx::Either::Right(row) => rows.push(row),
+        }
+    }
+    Ok((rows, affected))
+}
+
+/// Begin a transaction with `SET LOCAL statement_timeout`, which has no effect
+/// outside one. The access mode is set by BEGIN itself, before any other
+/// statement, so there is no window in which a write would be accepted.
+async fn begin(
+    conn: &mut PgConnection,
+    access: Access,
+    timeout_ms: u32,
+) -> std::result::Result<(), i32> {
+    conn.execute(access.begin()).await.map_err(|e| {
+        warn!(error = %e, "failed to begin transaction for plugin statement");
+        host_errors::ERR_SQL_FAILED
+    })?;
+    let timeout_result = conn
+        .execute(AssertSqlSafe(format!(
+            "SET LOCAL statement_timeout = '{timeout_ms}'"
+        )))
+        .await;
+    if let Err(e) = timeout_result {
+        warn!(error = %e, "failed to set statement_timeout");
+        let _ = conn.execute("ROLLBACK").await;
+        return Err(host_errors::ERR_SQL_FAILED);
+    }
+    Ok(())
 }
 
 /// Serialize a sqlx Row to a JSON object using column metadata.
@@ -256,37 +403,7 @@ async fn fetch_rows_within(
         host_errors::ERR_SQL_FAILED
     })?;
 
-    // Wrap in explicit transaction so SET LOCAL is properly scoped. The access
-    // mode is set by BEGIN itself, before any other statement in the
-    // transaction, so there is no window in which a write would be accepted.
-    conn.execute(access.begin()).await.map_err(|e| {
-        warn!(error = %e, "failed to begin transaction for plugin query");
-        host_errors::ERR_SQL_FAILED
-    })?;
-
-    // Set statement timeout scoped to this transaction.
-    let timeout_result = conn
-        .execute(AssertSqlSafe(format!(
-            "SET LOCAL statement_timeout = '{timeout_ms}'"
-        )))
-        .await;
-    if let Err(e) = timeout_result {
-        warn!(error = %e, "failed to set statement_timeout");
-        let _ = conn.execute("ROLLBACK").await;
-        return Err(host_errors::ERR_SQL_FAILED);
-    }
-
-    let query = sqlx::query(AssertSqlSafe(sql));
-    let query = bind_json_params(params, query);
-
-    let rows = match query.fetch_all(&mut *conn).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            warn!(error = %e, sql = sql, "plugin query failed");
-            let _ = conn.execute("ROLLBACK").await;
-            return Err(host_errors::ERR_SQL_FAILED);
-        }
-    };
+    let (rows, _) = run_statement(&mut conn, sql, params, access, timeout_ms).await?;
 
     let _ = conn.execute("COMMIT").await;
 
@@ -353,34 +470,14 @@ async fn run_execute_checked(
         host_errors::ERR_SQL_FAILED
     })?;
 
-    // Wrap in explicit transaction so SET LOCAL is properly scoped.
-    conn.execute("BEGIN").await.map_err(|e| {
-        warn!(error = %e, "failed to begin transaction for plugin execute");
-        host_errors::ERR_SQL_FAILED
-    })?;
-
-    let timeout_result = conn
-        .execute(AssertSqlSafe(format!(
-            "SET LOCAL statement_timeout = '{PLUGIN_QUERY_TIMEOUT_MS}'"
-        )))
-        .await;
-    if let Err(e) = timeout_result {
-        warn!(error = %e, "failed to set statement_timeout");
-        let _ = conn.execute("ROLLBACK").await;
-        return Err(host_errors::ERR_SQL_FAILED);
-    }
-
-    let query = sqlx::query(AssertSqlSafe(sql));
-    let query = bind_json_params(params, query);
-
-    let result = match query.execute(&mut *conn).await {
-        Ok(result) => result,
-        Err(e) => {
-            warn!(error = %e, sql = sql, "plugin execute-raw failed");
-            let _ = conn.execute("ROLLBACK").await;
-            return Err(host_errors::ERR_SQL_FAILED);
-        }
-    };
+    let (_, affected) = run_statement(
+        &mut conn,
+        sql,
+        params,
+        Access::ReadWrite,
+        PLUGIN_QUERY_TIMEOUT_MS,
+    )
+    .await?;
 
     if let Some((site, tables)) = stamped {
         for table in tables {
@@ -417,7 +514,7 @@ async fn run_execute_checked(
     drop(conn);
     clear_and_bump_tables(sql_guard::relations(sql).iter().map(String::as_str)).await;
 
-    Ok(result.rows_affected())
+    Ok(affected)
 }
 
 /// After a plugin write has committed: clear this server's in-process cache of
@@ -902,7 +999,7 @@ impl Ctx {
     }
 }
 
-/// Whether `value` binds as text (see [`bind_json_params`]): a string, a
+/// Whether `value` binds as text (see [`json_arguments`]): a string, a
 /// null, an array or an object.
 fn binds_as_text(value: &serde_json::Value) -> bool {
     !matches!(
@@ -1629,7 +1726,8 @@ async fn run_batch(
 ) -> std::result::Result<Vec<serde_json::Value>, i32> {
     let mut answers = Vec::with_capacity(plan.len());
     for (i, Planned { stmt, answer }) in plan.iter().enumerate() {
-        let query = bind_json_params(&stmt.params, sqlx::query(AssertSqlSafe(stmt.sql.as_str())));
+        let (args, _) = json_arguments(&stmt.params, &BTreeSet::new())?;
+        let query = sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), args);
         answers.push(match answer {
             Answer::Row => {
                 let rows = query
