@@ -69,8 +69,10 @@ fn fixture() -> &'static Fixture {
     })
 }
 
+/// A client address of its own for each call: a fixed one spends its rate
+/// limits when the test is run many times in a row.
 fn ip_for(tag: &str) -> String {
-    common::test_ip_for(&format!("b144-{tag}"))
+    common::test_ip_for(&format!("b144-{tag}-{}", Uuid::now_v7()))
 }
 
 async fn body_text(response: axum::response::Response) -> String {

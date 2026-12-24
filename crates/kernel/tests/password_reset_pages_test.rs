@@ -65,7 +65,7 @@ fn fixture() -> &'static Fixture {
 }
 
 fn ip_for(tag: &str) -> String {
-    common::test_ip_for(&format!("bl07-{tag}"))
+    common::test_ip_for(&format!("bl07-{tag}-{}", Uuid::now_v7()))
 }
 
 async fn body_text(response: axum::response::Response) -> String {
