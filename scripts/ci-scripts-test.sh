@@ -6,7 +6,8 @@
 # shard, drift and suite budgets), and the plugin build parity guard
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
-# scripts/ci-check-pinned-images.sh), and the compose host port check
+# scripts/ci-check-pinned-images.sh), the image build's dependency recipe check
+# (scripts/ci-check-docker-recipe.sh), and the compose host port check
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
@@ -381,6 +382,27 @@ if [ "$(cat "$WORK/plan1.txt" "$WORK/plan2.txt" | sort | tr '\n' ' ')" = "a t1_t
 else
   fail "shard: PLAN_FILE lanes hold every target once, and leave cluster_test out"; cat "$WORK/plan1.txt" "$WORK/plan2.txt"
 fi
+# COVERAGE_OFFSETS=1 (the Coverage job, B219c): a shard with a
+# `@coverage_shard` line gets fewer targets, every target still lands in
+# exactly one shard, and without it (the Test job) the line changes nothing.
+offsets() { # offsets <weights> <COVERAGE_OFFSETS>: "<shard 1's targets>|<shard 2's>"
+  local lane
+  for lane in 1 2; do
+    WEIGHTS="$1" COVERAGE_OFFSETS="$2" PLAN_FILE="$WORK/offset$lane.txt" PATH="$WORK/bin:$PATH" FAKE_METADATA="$WORK/plan.json" \
+      SHARD=$lane TOTAL_SHARDS=2 "$ROOT/scripts/ci-test-shard.sh" > "$WORK/out" 2>&1 || return 1
+  done
+  echo "$(awk '{ printf "%s ", $2 }' "$WORK/offset1.txt")|$(awk '{ printf "%s ", $2 }' "$WORK/offset2.txt")"
+}
+offsets_are() { # offsets_are <name> <weights> <COVERAGE_OFFSETS> <wanted>
+  local got; got=$(offsets "$2" "$3" || echo failed)
+  if [ "$got" = "$4" ]; then pass "$1"; else fail "$1"; echo "     wanted: $4"; echo "     got:    $got"; cat "$WORK/out"; fi
+}
+printf 'a::t1_test 30\na::t2_test 20\nb::t3_test 10\n' > "$WORK/offset-none.txt"
+{ cat "$WORK/offset-none.txt"; echo "@coverage_shard1 25"; } > "$WORK/offset.txt"
+offsets_are "offsets: the split without one" "$WORK/offset-none.txt" 1 "t1_test |t2_test t3_test "
+offsets_are "offsets: the Test job's split ignores it" "$WORK/offset.txt" "" "t1_test |t2_test t3_test "
+offsets_are "offsets: the Coverage job's gives that shard less, each target once" "$WORK/offset.txt" 1 "t2_test |t1_test t3_test "
+expect "offsets: the committed weights give one to Coverage's shard 1, which runs the library tests" 0 grep -E '^@coverage_shard1 [1-9]' "$ROOT/.config/ci-test-weights.txt"
 
 # ── ci-time-budgets.sh ───────────────────────────────────────────────────────
 
@@ -663,8 +685,8 @@ awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.g
 if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
 if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
 
-# The Test and Coverage jobs share one partition (B619a): the same shard
-# list, and each job's one TOTAL_SHARDS line reads the count from its own
+# The Test and Coverage jobs split over the same shards (B619a), Coverage's with
+# its offsets on top (above): the same shard list, and each job's one TOTAL_SHARDS line reads the count from its own
 # matrix, so changing one list without the other, or setting a literal
 # count, fails. Comments are not lines.
 shard_parity() {
@@ -875,6 +897,20 @@ expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
 expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+
+# ── ci-check-docker-recipe.sh (B219b) ────────────────────────────────────────
+
+# The repository's Dockerfile, and the planner stage it had before, whose
+# recipe listed the test targets: a new test file rebuilt every dependency.
+recipe_with() { printf 'FROM chef AS planner\nCOPY . .\nRUN %s\n\nFROM chef AS cook\n' "$1" > "$WORK/Dockerfile"; "$ROOT/scripts/ci-check-docker-recipe.sh" "$WORK/Dockerfile"; }
+expect "recipe: a new test file leaves the Dockerfile's dependency layer cached" 0 "$ROOT/scripts/ci-check-docker-recipe.sh"
+expect "recipe: a planner that keeps the test targets fails" 1 recipe_with 'cargo chef prepare --recipe-path recipe.json'
+if grep -q 'adding crates/kernel/tests/zz_recipe_check_test.rs changes the recipe' "$WORK/out"; then pass "recipe: and the test file is named"; else fail "recipe: and the test file is named"; sed 's/^/     /' "$WORK/out"; fi
+expect "recipe: a planner that splits the paths it finds fails" 1 recipe_with 'for m in $(find . -mindepth 2 -name Cargo.toml); do c=$(dirname "$m"); rm -rf "$c/tests" "$c/benches" "$c/examples" "$c/src/bin"; done && cargo chef prepare --recipe-path recipe.json'
+if grep -q 'deletes a/tests/kept.rs' "$WORK/out"; then pass "recipe: and what it deleted is named"; else fail "recipe: and what it deleted is named"; sed 's/^/     /' "$WORK/out"; fi
+if grep -q 'adding crates/ci-tools/src/main.rs changes the recipe' "$WORK/out"; then pass "recipe: a new main binary the image does not build is named"; else fail "recipe: a new main binary the image does not build is named"; sed 's/^/     /' "$WORK/out"; fi
+expect "recipe: a recipe that never changes fails" 1 recipe_with 'true cargo chef prepare; echo x > recipe.json'
+expect "recipe: a Dockerfile with no planner stage fails" 1 "$ROOT/scripts/ci-check-docker-recipe.sh" /dev/null
 
 # ── deploy/aws/scripts/rotate-smtp-key.sh (BG16b) ───────────────────────────
 # Run against stand-ins for aws and kubectl that keep the SMTP user's keys
@@ -1555,7 +1591,7 @@ exit 0
 STUB
 cat > "$WORK/cov/shard" <<'STUB'
 #!/usr/bin/env bash
-echo "integration with $CARGO_TEST bundle $BUNDLE keep $KEEP_BUNDLE" >> "$COV_LOG"
+echo "integration with $CARGO_TEST bundle $BUNDLE keep $KEEP_BUNDLE offsets $COVERAGE_OFFSETS" >> "$COV_LOG"
 echo "integration env $LLVM_PROFILE_FILE $__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES" >> "$COV_LOG"
 [ -n "${NO_PROFILE:-}" ] || : > "$CARGO_LLVM_COV_TARGET_DIR/x-$$-$RANDOM.profraw"
 exit "${INTEGRATION_EXIT:-0}"
@@ -1579,7 +1615,7 @@ cov() { # cov <shard> <unit exit> <integration exit>
     "$ROOT/scripts/ci-coverage-shard.sh")
 }
 expect "coverage: a failing unit part fails the shard" 1 cov 1 1 0
-has "coverage: and the integration targets still run, from the bundle" "$WORK/cov/log" "integration with cargo test bundle 1 keep 1"
+has "coverage: and the integration targets still run, from the bundle" "$WORK/cov/log" "integration with cargo test bundle 1 keep 1 offsets 1"
 has "coverage: they run instrumented, the bundle's crate too" "$WORK/cov/log" "integration env $WORK/cov/t/llvm-cov-target/p-%p-%32m.profraw trovato_kernel,ci_shard_bundle_1"
 has "coverage: and so do the unit tests" "$WORK/cov/log" "unit env $WORK/cov/t/llvm-cov-target/p-%p-%32m.profraw"
 if grep -q "llvm-cov report" "$WORK/cov/log"; then fail "coverage: no report after a failure"; else pass "coverage: no report after a failure"; fi

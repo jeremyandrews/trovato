@@ -1440,13 +1440,19 @@ jobs:
   # with "storage full", then `ld` dying with a Bus error), while every pull
   # request in that time showed green.
   #
-  # As many shards as the Test job (six since B619a), the same partition
-  # (scripts/ci-test-shard.sh), and for the same reason: one runner cannot
+  # As many shards as the Test job (six since B619a), split by the same
+  # script (scripts/ci-test-shard.sh), and for the same reason: one runner cannot
   # hold every instrumented test binary. Each shard reports what its own
   # tests covered and uploads it; Codecov merges the uploads for the commit.
   # One job, it took 42 to 48 minutes and would have set every pull
   # request's wall clock; on four shards it took 15 to 25 minutes and, once
   # the Test shards were six, would have been the slowest job.
+  #
+  # Not the same share for each: shard 1 also builds and runs every library
+  # unit test under instrumentation, about five minutes, so it gets fewer
+  # integration targets than the others (B219c; `@coverage_shard1` in
+  # .config/ci-test-weights.txt). With an equal share it ended 3 to 4 minutes
+  # after the median shard and was the slowest in three runs of four.
   coverage:
     if: github.event_name != 'schedule'
     name: Coverage (shard ${{ matrix.shard }}/${{ strategy.job-total }})
@@ -1583,9 +1589,9 @@ jobs:
       - name: Start MinIO for the S3 storage tests
         run: ./scripts/ci-start-minio.sh
 
-      # The same split as the Test job: shard 1 runs the library unit tests
-      # and shard 2 the binary targets' under nextest, one process each and in
-      # parallel; every shard runs its share of the integration targets under
+      # Shard 1 runs the library unit tests and shard 2 the binary targets'
+      # under nextest, one process each and in parallel; every shard runs its
+      # share of the integration targets, shard 1 a smaller one, under
       # libtest, one target at a time with its tests in parallel (why not
       # nextest for those: see scripts/ci-test-shard.sh). Neither runs doc
       # tests. `--no-fail-fast` everywhere, so one red test does not hide the
@@ -2409,6 +2415,10 @@ jobs:
       # pull request can read; a pull request writing its own copy would put
       # another gigabyte against the 10 GB the repository's caches share, for
       # each pull request. So a pull request skips this step.
+      # The layer is keyed on cargo-chef's recipe, so the Dockerfile's planner
+      # stage keeps test targets out of it: listing them, a branch with a new
+      # test file matched nothing main had saved and rebuilt every dependency
+      # (B219b; scripts/ci-check-docker-recipe.sh fails if they come back).
       - name: Build the dependency layer
         if: github.event_name == 'push'
         uses: docker/build-push-action@v6
