@@ -2,8 +2,8 @@
 //! dark mode logo, the header image and the favicon of the theme the site
 //! wears.
 //!
-//! The form is on `/admin/appearance` and posts to
-//! `/admin/appearance/images`. This file reads the parts, checks each at its
+//! The form is on `/admin/appearance` and on the customise screen, and posts
+//! to `/admin/appearance/images`, which returns to the one it came from. This file reads the parts, checks each at its
 //! own control, stores the files through `FileService`, and hands them to the
 //! `theme_images_set` tool, which makes the media items and writes the
 //! settings in one transaction. A file whose save was refused is deleted.
@@ -17,7 +17,7 @@ use serde::Serialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
-use super::admin_customise::{Themer, draw, require_themer};
+use super::admin_customise::{Themer, customise_url, draw, images_refused, require_themer};
 use super::{admin_appearance, admin_form, flash, web_tool};
 use crate::content::submission::PostedForm;
 use crate::file::service::resolve_mime_type;
@@ -57,6 +57,11 @@ impl Submitted {
         found.map(|(_, v)| v.as_str())
     }
 
+    /// Whether it was sent from the customise screen.
+    fn on_customise(&self) -> bool {
+        self.text("screen") == Some("customise")
+    }
+
     fn alt(&self, slot: Slot) -> &str {
         self.text(&format!("{}_alt", slot.key()))
             .unwrap_or_default()
@@ -88,16 +93,20 @@ struct Control {
     accept: String,
 }
 
-/// The images form for the theme the site wears, showing `submitted` again
-/// with its `errors` when there is one; `None` where the site has no media
+/// The images form for the theme the site wears, showing `refused`, a
+/// submission and its errors, again when there is one. On the customise screen
+/// the errors stand at their controls only: that screen has one place that
+/// speaks. `None` where the site has no media
 /// type to make an image of (its Media plugin is off).
 pub(super) async fn form(
     state: &AppState,
     session: &Session,
     who: &Themer,
-    submitted: Option<&Submitted>,
-    errors: &[ValidationError],
+    refused: Option<(&Submitted, &[ValidationError])>,
+    on_customise: bool,
 ) -> Result<Option<String>, Response> {
+    let (submitted, errors) = refused.unzip();
+    let errors = errors.unwrap_or_default();
     let unreadable = |e: anyhow::Error| {
         tracing::error!(error = %e, "failed to read the image media type");
         super::helpers::render_server_error("The site's images could not be read.")
@@ -139,6 +148,7 @@ pub(super) async fn form(
     context.insert("theme_name", &theme.name);
     context.insert("slots", &slots);
     context.insert("errors", errors);
+    context.insert("on_customise", &on_customise);
     let form = crate::form::Form::new(FORM_ID)
         .action(PATH)
         .attribute("enctype", "multipart/form-data");
@@ -149,7 +159,7 @@ pub(super) async fn form(
         &context,
         "admin/form/theme-images-body.html",
         form,
-        errors,
+        if on_customise { &[] } else { errors },
     )
     .await
     .map(Some)
@@ -360,11 +370,14 @@ async fn submit(
         }
     }
     admin_form::submitted(&state, &who.user, &form_state, &posted).await;
+    if submitted.on_customise() {
+        return Redirect::to(&customise_url(&theme.machine_name, "images")).into_response();
+    }
     flash::set(&session, flash::Level::Status, "The images were saved.").await;
     Redirect::to(APPEARANCE).into_response()
 }
 
-/// The appearance page again, with the submission and its errors.
+/// The page the form was sent from again, with the submission and its errors.
 async fn again(
     state: &AppState,
     session: &Session,
@@ -372,6 +385,9 @@ async fn again(
     submitted: &Submitted,
     errors: &[ValidationError],
 ) -> Response {
+    if submitted.on_customise() {
+        return images_refused(state, session, who, submitted, errors).await;
+    }
     let active = state.theme().active();
     let mut response =
         admin_appearance::render(state, session, who, &active, &[], Some((submitted, errors)))

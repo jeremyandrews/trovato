@@ -210,7 +210,9 @@ async fn exchange(
     (
         status,
         headers,
-        String::from_utf8_lossy(&bytes).replace("&#x2F;", "/"),
+        String::from_utf8_lossy(&bytes)
+            .replace("&#x2F;", "/")
+            .replace("&#x27;", "'"),
     )
 }
 

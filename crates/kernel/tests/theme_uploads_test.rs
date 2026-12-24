@@ -497,9 +497,12 @@ async fn post_images_from(
     assert_eq!(status, StatusCode::OK, "{page}");
     let form = common::form_in(&page, IMAGES_FORM).expect("the images form is on the page");
     let mut all = Vec::new();
-    for name in ["_token", "_form_build_id", "theme", "screen"] {
+    for name in ["_token", "_form_build_id", "theme"] {
         let value = common::input_value_in(form, name).unwrap_or_else(|| panic!("no {name}"));
         all.push((name, None, value.into_bytes()));
+    }
+    if let Some(screen) = common::input_value_in(form, "screen") {
+        all.push(("screen", None, screen.into_bytes()));
     }
     all.extend(parts);
     let boundary = "bg27jboundary7MA4YWxkTrZu0gW";
