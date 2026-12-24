@@ -45,6 +45,62 @@ merge_base="$(git merge-base "$base" HEAD)" ||
     die "no merge base between '$base' and HEAD"
 
 changed="$(git diff --name-only "$merge_base" HEAD)"
+# As the shared files check reads it: a rename is a deletion and an addition.
+changed_no_renames="$(git diff --name-only --no-renames "$merge_base" HEAD)"
+
+# THE SHARED FILES CHECK WARNS, IT NEVER FAILS (B625). A pull request that
+# changes a bot owned file by hand (.config/ci-test-weights.txt) gets a
+# warning, and a changed generated file gets its command printed beside it;
+# crates/ci-tools/src/shared_files.rs says which files and why. It runs here
+# because this is the one pull request check with the branch's whole history,
+# and before the early exits below, since the weights are outside the watched
+# paths. CI_CHECK_SHARED_FILES names a built binary; without it the CI tools
+# are built (scripts/ci-tools-bin.sh). Whatever goes wrong, including no
+# Cargo or no crates/ci-tools (release-scripts-test.sh's fixture), is a line
+# of output and this script goes on. SHARED_FILES_BRANCH is the pull
+# request's head branch (CI passes it; a checkout of the merge is detached).
+# The paths the check knows (BOT_OWNED, then GENERATED, in
+# crates/ci-tools/src/shared_files.rs, whose test holds this list to them). A
+# pull request that changes none of them has nothing to warn about or remind
+# of, so it neither builds nor runs the check.
+shared_paths=(
+.config/ci-test-weights.txt
+AGENTS.md
+crates/kernel/tests/fixtures/performance_counts/
+crates/kernel/tests/fixtures/stock_gather_sql.txt
+docs/design/tools-coverage.md
+Cargo.lock
+)
+touches_shared_file() {
+    local path line
+    for path in "${shared_paths[@]}"; do
+        while IFS= read -r line; do
+            case "$path" in
+                */) [[ "$line" == "$path"* ]] && return 0 ;;
+                *) [ "$line" = "$path" ] && return 0 ;;
+            esac
+        done <<< "$changed_no_renames"
+    done
+    return 1
+}
+shared_files_check() {
+    if ! touches_shared_file; then
+        echo "changelog-check: no shared file changed; the shared files check has nothing to do."
+        return 0
+    fi
+    local bin="${CI_CHECK_SHARED_FILES:-}"
+    if [ -z "$bin" ] && [ -f "$root/scripts/ci-tools-bin.sh" ] && [ -d "$root/crates/ci-tools" ]; then
+        # shellcheck source=scripts/ci-tools-bin.sh
+        . "$root/scripts/ci-tools-bin.sh"
+        if ci_tools_build > /dev/null; then bin="${CI_CHECK_SHARED_FILES:-}"; fi
+    fi
+    if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+        echo "changelog-check: the shared files check (crates/ci-tools) did not build here; skipped, it only warns."
+        return 0
+    fi
+    "$bin" "$merge_base" "${SHARED_FILES_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}" || true
+}
+shared_files_check
 
 # A RELEASE FOLD ADDS NO FRAGMENT, BY CONSTRUCTION. The release branch runs
 # scripts/changelog-fold.sh, which deletes every fragment, and it touches the

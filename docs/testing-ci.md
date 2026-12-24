@@ -432,6 +432,19 @@ previous commit, or `main` for a dispatch) and compares against it; locally,
 and `origin/main`. `tools_coverage_test` holds the rest of the rule: see
 `docs/design/tools-coverage.md`.
 
+### A bot owned file changed by hand: a warning
+
+`ci-check-shared-files`, in the same crate, prints a `::warning::` when a
+pull request changes `.config/ci-test-weights.txt`, which only the weights
+workflow writes (B625). The workflow's own commits, its branch
+`ci/refresh-weights` and a refresh merged in from `main` print nothing.
+`scripts/changelog-check.sh` runs it, in the Changelog Fragment job: the one
+pull request job whose checkout has the whole history, which it needs to
+tell the bot's commits from anyone else's. It never fails that job, not even
+when it cannot build or run. Beside a changed generated file it prints the
+command that writes it; each of those already has a test that fails when the
+file is stale, listed in `CONTRIBUTING.md`, "When you merge `main`".
+
 ### How the guards run
 
 The binaries in `crates/ci-tools` are built once per job and then called
