@@ -1,4 +1,4 @@
-{%- import "admin/macros/picks.html" as p -%}
+{%- import "admin/macros/form.html" as form -%}
 <input type="hidden" name="theme" value="{{ theme.machine_name }}">
 
 <section class="admin-card" aria-labelledby="group-colours">
@@ -12,30 +12,32 @@
 <section class="admin-card" aria-labelledby="group-type">
     <h3 id="group-type">{{ t(s="Type") }}</h3>
     {% if type.shared %}
-    {{ p::picks(name="font_body", legend=t(s="Text font"), hint=t(s="For the text and the headings."), choices=type.bodies) }}
-    {% else %}
-    {{ p::picks(name="font_heading", legend=t(s="Heading font"), choices=type.headings) }}
-    {{ p::picks(name="font_body", legend=t(s="Body font"), choices=type.bodies) }}
-    {% endif %}
-    {% include "admin/form/customise-type-note.html" %}
-    {{ p::picks(name="text_size", legend=t(s="Text size"), choices=type.sizes) }}
-    {% if type.shared %}
+    {{ form::picks(name="font_body", legend=t(s="Text font"), hint=t(s="For the text and the headings."), choices=type.bodies) }}
     <details class="customise-more">
         <summary>{{ t(s="More") }}<span class="visually-hidden">: {{ t(s="Heading font") }}</span></summary>
-        {{ p::picks(name="font_heading", legend=t(s="Heading font"), choices=type.headings) }}
+        {{ form::picks(name="font_heading", legend=t(s="Heading font"), choices=type.headings) }}
     </details>
+    {% else %}
+    {{ form::picks(name="font_heading", legend=t(s="Heading font"), choices=type.headings) }}
+    {{ form::picks(name="font_body", legend=t(s="Body font"), choices=type.bodies) }}
     {% endif %}
+    {% include "admin/form/customise-type-note.html" %}
+    {{ form::picks(name="text_size", legend=t(s="Text size"), choices=type.sizes) }}
 </section>
 
-{#- The customise screen's Layout group (routes::admin_customise): only what the theme offers, and the sticky bar, which the stock page template draws (templates/page.html). `sticky_bar_shown` says the box was on the form, so an unticked box posts off. -#}
+{#- The customise screen's Layout group (routes::admin_customise): only what
+    the theme offers, and the sticky bar, which the stock page template draws
+    (templates/page.html). `sticky_bar_shown` says the box was on the form, so
+    an unticked box posts off. -#}
 <section class="admin-card" aria-labelledby="group-layout">
     <h3 id="group-layout">{{ t(s="Layout") }}</h3>
     {% if layout.post_list %}
-    {{ p::picks(name="post_list", legend=t(s="List of posts"), choices=layout.post_list, thumbs=true) }}
+    {{ form::picks(name="post_list", legend=t(s="List of posts"), choices=layout.post_list, thumbs=thumbs) }}
     {% endif %}
     {% if layout.sidebar %}
-    {% set_global places = "" %}{% for label in layout.sidebars %}{% if not loop.first %}{% set_global places = places ~ ", " %}{% endif %}{% set_global places = places ~ t(s=label) %}{% endfor %}
-    {{ p::picks(name="sidebar", legend=t(s="Sidebar"), hint=t(s="Where the page shows the tiles you placed in: {places}. On a phone they are always in the main column.", places=places), choices=layout.sidebar, thumbs=true) }}
+    {% set hint = t(s="Where the page shows the tiles you placed in {first}. On a phone they are always in the main column.", first=t(s=layout.sidebars[0])) %}
+    {% if layout.sidebars | length > 1 %}{% set_global hint = hint ~ " " ~ t(s="{second} follows the theme: the same column, or the other side of the page.", second=t(s=layout.sidebars[1])) %}{% endif %}
+    {{ form::picks(name="sidebar", legend=t(s="Sidebar"), hint=hint, choices=layout.sidebar, thumbs=thumbs) }}
     {% endif %}
     <input type="hidden" name="sticky_bar_shown" value="1">
     <div class="form-item form-item--checkbox">
@@ -47,7 +49,7 @@
     </div>
     <details class="customise-more">
         <summary>{{ t(s="More") }}<span class="visually-hidden">: {{ t(s="Line length") }}, {{ t(s="Spacing") }}</span></summary>
-        {{ p::picks(name="line_length", legend=t(s="Line length"), choices=layout.line_length, thumbs=true) }}
-        {{ p::picks(name="density", legend=t(s="Spacing"), choices=layout.density, thumbs=true) }}
+        {{ form::picks(name="line_length", legend=t(s="Line length"), choices=layout.line_length, thumbs=thumbs) }}
+        {{ form::picks(name="density", legend=t(s="Spacing"), choices=layout.density, thumbs=thumbs) }}
     </details>
 </section>

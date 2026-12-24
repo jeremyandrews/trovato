@@ -57,5 +57,5 @@
 {#- admin-forms.js keeps a long form's `form-actions` in view, where the
     customise screen's own action bar is. -#}
 <div{% if not on_customise %} class="form-actions"{% endif %}>
-    <button class="button button--primary" type="submit">{{ t(s="Save images") }}</button>
+    <button class="button{% if not on_customise %} button--primary{% endif %}" type="submit">{{ t(s="Save images") }}</button>
 </div>

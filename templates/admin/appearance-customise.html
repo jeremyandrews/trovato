@@ -1,5 +1,5 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/picks.html" as p %}
+{% import "admin/macros/form.html" as form %}
 
 {% block page_title %}{{ t(s="Customise {name}", name=theme.name) }}{% endblock page_title %}
 
@@ -25,10 +25,10 @@
 <section class="admin-card" aria-labelledby="group-header">
     <h3 id="group-header">{{ t(s="Header and images") }}</h3>
     {% if header.header_style %}
-    {{ p::picks(name="header_style", legend=t(s="Header"), choices=header.header_style, thumbs=true, form=form_id) }}
+    {{ form::picks(name="header_style", legend=t(s="Header"), choices=header.header_style, thumbs=thumbs, form=form_id) }}
     {% endif %}
     {% if header.featured_images %}
-    {{ p::picks(name="featured_images", legend=t(s="Photos in lists of posts"), choices=header.featured_images, thumbs=true, form=form_id) }}
+    {{ form::picks(name="featured_images", legend=t(s="Photos in lists of posts"), choices=header.featured_images, thumbs=thumbs, form=form_id) }}
     {% endif %}
     <h4>{{ t(s="Logo and images") }}</h4>
     {% if not is_current %}
@@ -43,9 +43,9 @@
 
 <div class="action-bar">
     {% if is_current %}
-    <button class="button" type="submit" form="{{ form_id }}" name="op" value="save">{{ t(s="Save") }}</button>
+    <button class="button button--primary" type="submit" form="{{ form_id }}" name="op" value="save">{{ t(s="Save") }}</button>
     {% else %}
-    <button class="button" type="submit" form="{{ form_id }}" name="op" value="save_use">{{ t(s="Save and use this theme") }}</button>
+    <button class="button button--primary" type="submit" form="{{ form_id }}" name="op" value="save_use">{{ t(s="Save and use this theme") }}</button>
     <button class="button button--secondary" type="submit" form="{{ form_id }}" name="op" value="save">{{ t(s="Save for later") }}</button>
     {% endif %}
     <button class="button button--secondary" type="submit" form="{{ form_id }}" name="op" value="discard" formnovalidate>{{ t(s="Discard") }}</button>

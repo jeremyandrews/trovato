@@ -2238,6 +2238,11 @@
         margin-block: var(--space-4);
     }
 
+    .customise-field > legend {
+        padding: 0;
+        margin-block-end: var(--space-2);
+    }
+
     .palette-picks,
     .accent-picks,
     .own-colour-picks {
@@ -2308,6 +2313,11 @@
         aspect-ratio: 4 / 3;
         border: 1px solid var(--border);
         fill: var(--text-muted);
+    }
+
+    /* A right to left site reads the page the other way round. */
+    .look-thumb--mirrored {
+        transform: scaleX(-1);
     }
 
     .font-specimen {

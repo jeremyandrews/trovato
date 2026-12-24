@@ -892,7 +892,7 @@ async fn apply(
             saved.written.push(id);
             settings.set_image(slot, Some(id));
             if header {
-                // Only the photo header shows it, and no screen sets the style.
+                // Only the photo header shows it.
                 settings.header_style = Some(HeaderStyle::Photo);
                 settings.header_image_decorative = *decorative;
             }

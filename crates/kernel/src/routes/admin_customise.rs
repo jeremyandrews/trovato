@@ -44,6 +44,7 @@ use super::helpers::{
     require_csrf, require_csrf_header, require_login,
 };
 use super::{admin_form, admin_theme_images};
+use crate::middleware::language::text_direction_for_language;
 
 const BASE: &str = "/admin/appearance";
 const FORM_ID: &str = "customise_form";
@@ -824,23 +825,16 @@ async fn customise(
         Ok(saved) => saved,
         Err(refusal) => return refusal,
     };
+    let wanted = Wanted::saved(&saved);
     let opening = Opening {
         said: Said::Outcome(page.said.as_deref().and_then(said)),
         // Beside the outcome of the save that switched it.
-        code_switched: saved.system_code_font
+        code_switched: wanted.switches_code(&theme.schema)
             && matches!(page.said.as_deref(), Some("saved" | "used")),
         confirm_reset: page.confirm.is_some(),
         images: None,
     };
-    render(
-        &state,
-        &session,
-        &who,
-        &theme,
-        &Wanted::saved(&saved),
-        opening,
-    )
-    .await
+    render(&state, &session, &who, &theme, &wanted, opening).await
 }
 
 /// The screen for the theme the site wears, with a submission of the images
@@ -899,8 +893,8 @@ async fn render(
 ) -> Response {
     let is_current = state.theme().site_theme(who.tenant).theme == theme.machine_name;
     let viewer = super::helpers::user_context_for(state, &who.user).await;
-    let text = AdminText::for_page(state, &viewer, "/admin/").await;
-    let rtl = crate::middleware::language::text_direction_for_language(&text.lang) == "rtl";
+    // The sides are the site's, whatever language the viewer reads this in.
+    let rtl = text_direction_for_language(&state.default_language()) == "rtl";
     let refused = matches!(opening.said, Said::Refused(_));
     let mut context = tera::Context::new();
     context.insert(
@@ -913,6 +907,12 @@ async fn render(
     context.insert("type", &type_group(&theme.schema, wanted));
     context.insert("layout", &layout_group(theme, wanted, rtl));
     context.insert("header", &header_group(&theme.schema, wanted));
+    let thumbs = if rtl {
+        "look-thumb look-thumb--mirrored"
+    } else {
+        "look-thumb"
+    };
+    context.insert("thumbs", thumbs);
     context.insert("form_id", FORM_ID);
     context.insert("code_switched", &opening.code_switched);
     context.insert("is_current", &is_current);
@@ -1039,8 +1039,7 @@ async fn customise_submit(
     let outcome = match form.op.as_str() {
         "discard" => "discarded",
         "reset" => {
-            // The uploaded images are the site's, not the theme's, so putting
-            // the theme's own settings back leaves them.
+            // Reset puts the choices back, not the owner's own files.
             let saved = match saved_settings(&state, who.tenant, &theme).await {
                 Ok(saved) => saved,
                 Err(refusal) => return refusal,

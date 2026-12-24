@@ -1355,6 +1355,22 @@ fn two_web_fonts_in_a_theme_with_a_code_font_move_code_to_the_device() {
         let html = customise_page(app, &b, "cronaca").await;
         assert!(!html.contains(CODE_SWITCHED));
         assert!(html.contains("Text font"), "one picker for both");
+
+        // Given up with nothing gained, as `trovato theme set` may store it.
+        choice::write(
+            &app.db,
+            app.state.theme(),
+            b.tenant,
+            Writer::NetworkAdmin,
+            "theme_settings.cronaca",
+            json!({ "system_code_font": true }),
+        )
+        .await
+        .unwrap();
+        let used = format!("{CUSTOMISE}?theme=cronaca&said=used");
+        let (status, html) = get(app, &b, &used).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(!html.contains(CODE_SWITCHED));
     });
 }
 

@@ -21,17 +21,17 @@ On the customise screen, **Colours** has these choices:
 
 **Type** has the fonts, each named in its own letters, and the **Text size**,
 from Default to Largest. A page loads at most two fonts besides your readers'
-own. In a theme with a font for code, a second font for headings moves code to
-the reader's own font, and the screen says so. In such a theme **Text font**
-sets the text and the headings together; a different heading font is under
-**More**. A pair of fonts too heavy for the theme is not saved, and the screen
+own. In a theme with a font for code, **Text font** sets the text and the
+headings together, and a different heading font is under **More**. If the two
+load a font each, code moves to the reader's own font, and the screen says so. A pair of fonts too heavy for the theme is not saved, and the screen
 says how heavy it is.
 
 **Layout** shows what the theme offers, each choice with a small drawing:
 
 - **List of posts**: how the front page lists them.
 - **Sidebar**: on the left, on the right or in the main column. Your tiles stay
-  in the regions you placed them in. On a phone they are always in the main
+  in the regions you placed them in. A second sidebar follows the theme: the
+  same column, or the other side of the page. On a phone they are always in the main
   column.
 - **Sticky bar**: a slim bar with the menu once the header is out of view.
 - **Line length** and **Spacing**, under **More**.

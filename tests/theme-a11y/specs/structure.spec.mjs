@@ -3,7 +3,7 @@
 // link first, `lang` and `dir`, comment replies nested in their parent's
 // list, no caption repeated as alt text, and no text drawn over an image.
 import { expect } from '@playwright/test';
-import { open, pages, palettes, test, useSettings } from './demo.mjs';
+import { open, pages, palettes, structural, test, theme, useSettings } from './demo.mjs';
 
 // The theme's last palette, whichever checks ran before these.
 test.beforeAll(async () => {
@@ -90,3 +90,30 @@ test('replies nest in their parent comment list', async ({ page }) => {
     }),
   ).toEqual([5, true]);
 });
+
+// The customise screen names the value `none` "In the main column".
+if (structural.sidebar?.length > 1 && structural.sidebar.includes('none')) {
+  test('sidebar none puts the sidebars in the main column, 1440', async ({ page }) => {
+    await useSettings({ palette: palettes.at(-1), sidebar: 'none' });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await open(page, ...pages.find(([name]) => name === 'front').slice(1));
+    const [text, ...sidebars] = await page.evaluate(() => {
+      const main = document.querySelector('.page-layout__main');
+      for (const old of document.querySelectorAll('.page-layout__sidebar')) old.remove();
+      const added = ['sidebar', 'sidebar_second'].map((region) => {
+        const aside = document.createElement('aside');
+        aside.className = `region region--${region} page-layout__sidebar`;
+        aside.textContent = region;
+        return aside;
+      });
+      main.after(...added);
+      return [main, ...added].map((el) => el.getBoundingClientRect().toJSON());
+    });
+    // Manuale keeps its page contents, in the second, beside the text.
+    if (theme === 'manuale') sidebars.pop();
+    for (const sidebar of sidebars) {
+      expect(sidebar.top).toBeGreaterThanOrEqual(text.bottom);
+      expect(sidebar.width).toBe(text.width);
+    }
+  });
+}

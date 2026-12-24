@@ -107,7 +107,7 @@ async function setBar(on) {
   await page.locator('#customise-sticky-bar').setChecked(on);
   await Promise.all([
     page.waitForURL(/said=saved/),
-    page.locator('form.customise button[name="op"]').first().click(),
+    page.locator('button[name="op"][value^="save"]').first().click(),
   ]);
   await browser.close();
   return was;

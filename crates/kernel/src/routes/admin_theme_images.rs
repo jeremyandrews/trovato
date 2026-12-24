@@ -3,10 +3,11 @@
 //! wears.
 //!
 //! The form is on `/admin/appearance` and on the customise screen, and posts
-//! to `/admin/appearance/images`, which returns to the one it came from. This file reads the parts, checks each at its
-//! own control, stores the files through `FileService`, and hands them to the
-//! `theme_images_set` tool, which makes the media items and writes the
-//! settings in one transaction. A file whose save was refused is deleted.
+//! to `/admin/appearance/images`, which returns to the one it came from. This
+//! file reads the parts, checks each at its own control, stores the files
+//! through `FileService`, and hands them to the `theme_images_set` tool, which
+//! makes the media items and writes the settings in one transaction. A file
+//! whose save was refused is deleted.
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, State};

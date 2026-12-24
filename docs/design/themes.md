@@ -3673,7 +3673,7 @@ text; an option with fewer than two values in the theme draws nothing.
   links and `fonts_tests` writes from the rules the pages use. In a theme with a
   web code font the text and the headings start as one choice, "Text font",
   and Heading font waits under More, where its first value is "Same as the
-  text"; once the two differ, both show.
+  text"; once the two are saved apart, both show.
 - **The code font.** When the heading, the body and the code font make more
   than two web families, a save stores `system_code_font` and the screen says
   the one sentence: beside the fonts, and in the status region when a font is
@@ -3684,8 +3684,11 @@ text; an option with fewer than two values in the theme draws nothing.
   `static/images/layout-thumbnails.svg`, named `<option>-<value>`.
 - **The sidebar** is one control for both sidebar regions, whose names it
   takes from the theme's declared regions. It moves no tile: `none` reads "In
-  the main column", since its tiles are still on the page. On a right to left
-  page the sides read "Before the text" and "After the text". Manuale keeps its page contents, in
+  the main column", since its tiles are still on the page. On a site whose default language
+  reads right to left the sides read "Before the text" and "After the text"
+  and the thumbnails are mirrored, whatever language the owner uses. Where the
+  second sidebar goes is the theme's: under the first (Bolina, Rivista) or
+  across the page (Cronaca, Manuale). Manuale keeps its page contents, in
   `sidebar_second`, beside the text under every value.
 - **Header and images.** Header and Photos in lists of posts belong to the
   screen's form. The images are part (j)'s own form, which posts to its own
@@ -3695,7 +3698,8 @@ text; an option with fewer than two values in the theme draws nothing.
   words, the code font, a pair over the budget, every option stored);
   `theme_uploads_test` (an upload and a refused one from this screen);
   `owner-screens.spec.mjs` (every group open with a refused image, and two
-  runs with the keyboard).
+  runs with the keyboard); `structure.spec.mjs` (with the sidebar `none`, the
+  sidebars stand in the main column).
 - **Not built here:** choosing an image the site already has. The live preview's frame is
   part (l).
 
