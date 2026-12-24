@@ -2657,7 +2657,20 @@ jobs:
           # The script diffs against the merge base, which needs the history on
           # both sides of it.
           fetch-depth: 0
+      # The script also runs the shared files check (crates/ci-tools), which
+      # warns on a hand edit of a bot owned file and never fails (B625); it
+      # builds the CI tools, hence the toolchain. No rust-cache step, as in
+      # the macOS job: the crate compiles faster than a cache restores.
+      # A failed install fails nothing: the script then says the check did not
+      # build, and the changelog gate runs as before. The script also builds
+      # nothing for a pull request that changes no shared file.
+      - uses: dtolnay/rust-toolchain@master
+        continue-on-error: true
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Require a changelog fragment for code changes
+        env:
+          SHARED_FILES_BRANCH: ${{ github.head_ref }}
         run: ./scripts/changelog-check.sh "${{ github.event.pull_request.base.sha }}"
 
   version:
