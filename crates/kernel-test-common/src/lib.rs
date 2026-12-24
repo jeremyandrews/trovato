@@ -19,6 +19,7 @@
 
 pub mod background_flood;
 pub mod import_fixture;
+pub mod migrated_db;
 pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;

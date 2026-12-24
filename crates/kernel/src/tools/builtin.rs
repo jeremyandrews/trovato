@@ -51,6 +51,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     super::content_type_ops::register(registry)?;
     super::image_style_ops::register(registry)?;
     super::oauth_ops::register(registry)?;
+    super::role_ops::register(registry)?;
     super::theme_ops::register(registry)?;
     super::user_ops::register(registry)?;
     Ok(())
@@ -470,14 +471,17 @@ fn item_create() -> Tool {
         ACCESS_CONTENT,
         |ctx: ToolContext, input: ItemCreateInput| async move {
             // The type's own permission is as good as the site wide one, as the
-            // forms have always taken it.
+            // forms have always taken it. A media type is created by the media
+            // rule's create alone.
             if !ctx.user.authenticated {
                 return Err(ToolError::Unauthenticated);
             }
-            if !(ctx.user.can("create content")
-                || ctx
-                    .user
-                    .can(&format!("create {} content", input.content_type)))
+            if !ctx
+                .state
+                .items()
+                .may_create_type(&input.content_type, &ctx.user, true)
+                .await
+                .map_err(ToolError::internal)?
             {
                 return Err(ToolError::forbidden("create content"));
             }
@@ -544,7 +548,12 @@ fn item_create() -> Tool {
             .get("content_type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        if user.can("create content") || user.can(&format!("create {kind} content")) {
+        // A media create permission passes here too; the tool itself then
+        // decides by the type's kind (`ItemService::may_create_type`).
+        if user.can("create content")
+            || user.can(&format!("create {kind} content"))
+            || crate::access::media::may_create_media(&crate::access::ViewerFacts::of(user))
+        {
             Ok(())
         } else if user.authenticated {
             Err(ToolError::forbidden("create content"))

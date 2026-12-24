@@ -2017,5 +2017,669 @@
       "allowed": false,
       "step": "kind_deny"
     }
+  },
+  {
+    "name": "media_used_only_by_a_draft_hidden_from_anonymous",
+    "why": "A published media item that only a draft uses is not visible to the anonymous visitor: access content opens content, not media, and no item using it is visible to them.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "media_deny"
+    }
+  },
+  {
+    "name": "media_used_by_a_draft_visible_to_its_author",
+    "why": "The draft's author may view the draft, so the media item it uses is visible to them, though they did not upload it.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 5,
+        "used_by_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_used_by"
+    }
+  },
+  {
+    "name": "unpublished_media_used_by_a_published_post_visible_to_readers",
+    "why": "An unpublished media item that a published post uses is visible to the post's readers, whatever the media item's status.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 5,
+        "used_by_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_used_by"
+    }
+  },
+  {
+    "name": "view_any_content_sees_no_unused_media",
+    "why": "The content grants never reach a media item: view any content and edit any content open no unused media.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content",
+          "edit any content",
+          "view any image",
+          "view own content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "media_deny"
+    }
+  },
+  {
+    "name": "edit_any_content_edits_no_media",
+    "why": "Editing media takes a media permission: edit any content does not reach a media item.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit any content",
+          "edit any image",
+          "edit own content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "media_deny"
+    }
+  },
+  {
+    "name": "edit_own_media_edits_own",
+    "why": "edit own media lets a signed in viewer edit the media they uploaded.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit own media"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": false,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_own"
+    }
+  },
+  {
+    "name": "edit_own_media_not_anothers",
+    "why": "edit own media does not reach another person's media item.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit own media"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "media_deny"
+    }
+  },
+  {
+    "name": "anonymous_owns_no_media",
+    "why": "The anonymous visitor is nobody's author, even of a media item carrying the nil id, so edit own media gives them nothing.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit own media"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-0000-0000-000000000000",
+        "published": true,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "media_deny"
+    }
+  },
+  {
+    "name": "delete_any_media_deletes_anothers",
+    "why": "delete any media lets a viewer attempt the delete of another person's media item; the usage refusal is not decided here.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "delete any media"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_any"
+    }
+  },
+  {
+    "name": "access_media_overview_sees_anothers_unpublished",
+    "why": "access media overview shows every media item of the site, another person's unpublished one included.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access media overview"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_any"
+    }
+  },
+  {
+    "name": "edit_any_media_sees_anothers_unpublished",
+    "why": "edit any media shows every media item of the site, another person's unpublished one included.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit any media"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_any"
+    }
+  },
+  {
+    "name": "signed_in_sees_own_unused_media",
+    "why": "A signed in viewer with no media permission sees the media they uploaded, used or not.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": false,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_own"
+    }
+  },
+  {
+    "name": "signed_in_does_not_see_anothers_unused_media",
+    "why": "A signed in viewer with no media permission does not see another person's media item nothing visible to them uses.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "media_deny"
+    }
+  },
+  {
+    "name": "administer_media_sees_all",
+    "why": "administer media sees every media item, another person's unpublished one included.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer media"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_administer"
+    }
+  },
+  {
+    "name": "create_media_creates",
+    "why": "create media lets a viewer create a media item.",
+    "facts": {
+      "operation": "create",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "create media"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "image",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": false,
+        "kind": 5
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "media_create"
+    }
   }
 ]

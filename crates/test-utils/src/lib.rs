@@ -16,6 +16,7 @@ pub mod ports;
 pub mod scratch_db;
 
 pub use scratch_db::ScratchDb;
+pub use scratch_db::ScratchRun;
 
 use serde_json::Value as JsonValue;
 use uuid::Uuid;

@@ -1,0 +1,76 @@
+{% extends "page--admin.html" %}
+
+{#- What one role of a site may do, on the site's own host
+    (routes::admin_user::site_permissions_page): the permission grid with one
+    column. Context: `roles` (every role of the site), `role` (the one shown),
+    `boxes` (`name`, `provider`, `description`, `held`, `locked`), `read_only`,
+    `is_owner`, `form` (empty when nothing here can be changed), `form_id`. -#}
+
+{% block page_title %}{{ t(s="Permissions of {role}", role=role.label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="What this role may do on this site.") }} <a href="/admin/people/roles">{{ t(s="Add, rename or delete roles") }}</a></p>{% endblock page_intro %}
+
+{% block content %}
+<nav class="local-tasks" aria-label="{{ t(s="Roles") }}">
+    <ul class="local-tasks__list">
+        {% for other in roles %}
+        <li class="local-tasks__item"><a href="/admin/people/permissions?role={{ other.id }}" class="local-tasks__link"{% if other.id == role.id %} aria-current="page"{% endif %}>{{ other.label }}</a></li>
+        {% endfor %}
+    </ul>
+</nav>
+
+{% if read_only %}
+<p>{{ t(s="This role is read only: it is what the site's background work may do, and the network's operator sets it.") }}</p>
+{% else %}
+<p>{{ t(s="Tick what everyone with this role may do, then save. A permission you do not hold yourself is shown as it is, but you cannot give it or take it away.") }}</p>
+{% if is_owner %}
+<p>{{ t(s="Take care with this role: a permission taken from every role you hold is one you can no longer give back. Only the network's operator can.") }}</p>
+{% endif %}
+{% endif %}
+
+{#- Each name and checkbox joins the form `form` through its `form` attribute,
+    as on the network's grid. A locked box has no name, so it posts nothing
+    and a save leaves it as it is. -#}
+<div class="permissions-grid">
+    {% if form %}<input type="hidden" form="{{ form_id }}" name="role" value="{{ role.id }}">{% endif %}
+    <div class="table-scroll" role="region" aria-labelledby="permissions-caption" tabindex="0">
+        <table class="table permissions-table permissions-table--one-role">
+            <caption id="permissions-caption">{{ t(s="Permissions of {role}", role=role.label) }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col" class="permissions-table__role">{{ t(s="Allowed") }}</th>
+                    <th scope="col">{{ t(s="Permission") }}</th>
+                    <th scope="col" class="permissions-table__provider">{{ t(s="Declared by") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for box in boxes %}
+                {% set i = loop.index0 %}
+                <tr>
+                    <td class="permissions-table__cell">
+                        {% if not box.locked %}
+                        <input type="hidden" form="{{ form_id }}" name="permname_{{ i }}" value="{{ box.name }}">
+                        {% endif %}
+                        <input type="checkbox"{% if box.locked %} disabled{% if not read_only %} aria-describedby="why-{{ i }}"{% endif %}{% else %} form="{{ form_id }}" name="perm_{{ i }}_{{ role.id }}" value="1"{% endif %}{% if box.held %} checked{% endif %} id="perm-{{ i }}">
+                        <label class="visually-hidden" for="perm-{{ i }}">{{ box.name }}</label>
+                    </td>
+                    <th scope="row" class="permissions-table__name">
+                        {{ box.name }}
+                        {% if box.description %}
+                        <span class="permissions-table__description">{{ box.description }}</span>
+                        {% endif %}
+                        {% if box.locked == "not_held" %}
+                        <span class="permissions-table__description" id="why-{{ i }}">{{ t(s="You do not hold this permission.") }}</span>
+                        {% elif box.locked == "always_kept" %}
+                        <span class="permissions-table__description" id="why-{{ i }}">{{ t(s="The owner role always keeps this, so that someone can always manage the site.") }}</span>
+                        {% endif %}
+                    </th>
+                    <td class="permissions-table__provider">{{ t(s=box.provider) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

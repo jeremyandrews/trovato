@@ -1114,6 +1114,13 @@
             min-inline-size: min(14rem, 40vw);
             white-space: normal;
         }
+
+        /* A note under the row's actions instead of beside them. */
+        .operations__note--below {
+            display: block;
+            min-inline-size: 16rem;
+            margin-inline-start: 0;
+        }
     }
 
     /* A time on the timers report (B278): a date and a clock time, kept on one
@@ -2866,6 +2873,21 @@
     .permissions-table__provider {
         white-space: nowrap;
         color: var(--text-muted);
+    }
+
+    /* One role's permissions on a site's own host
+       (admin/site-role-permissions.html): the box is before the name it is
+       for, and who declared the permission is left out on a phone. */
+    .permissions-table--one-role .permissions-table__role,
+    .permissions-table--one-role .permissions-table__cell {
+        inline-size: 1%;
+        min-inline-size: 0;
+    }
+
+    @media (max-width: 40rem) {
+        .permissions-table--one-role .permissions-table__provider {
+            display: none;
+        }
     }
 
     /* Plugins (admin/plugin-list.html). */

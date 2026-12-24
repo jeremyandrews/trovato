@@ -385,6 +385,12 @@ pub fn is_site_format_permission(site: Uuid, permission: &str) -> bool {
             .is_some_and(|format| crate::content::text_format::site_owns(site, format))
 }
 
+/// Whether a role of `site` may hold `permission`: anything that is not network
+/// only, and `use <format>` for a format the site owns.
+pub fn site_role_may_hold(site: Uuid, permission: &str) -> bool {
+    !is_network_only(permission) || is_site_format_permission(site, permission)
+}
+
 /// Whether a grant of one of the implicit roles holds on the site `tenant`'s
 /// own host: from the network's role (`from_network`) only a network only
 /// permission, which no site role may hold; from the site's own role only
@@ -393,7 +399,7 @@ pub fn implicit_grant_holds_on_site(from_network: bool, tenant: Uuid, permission
     if from_network {
         is_network_only(permission)
     } else {
-        !is_network_only(permission) || is_site_format_permission(tenant, permission)
+        site_role_may_hold(tenant, permission)
     }
 }
 

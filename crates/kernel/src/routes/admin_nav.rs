@@ -752,7 +752,7 @@ pub const LINKS: &[Link] = &[
             People,
             "Roles",
             "/admin/people/roles",
-            Permission("administer users"),
+            ManagesPeople,
             "Named sets of permissions that accounts are given.",
         )
     },
@@ -763,7 +763,7 @@ pub const LINKS: &[Link] = &[
             People,
             "Permissions",
             "/admin/people/permissions",
-            Permission("administer users"),
+            ManagesPeople,
             "What each role may do, as a grid of roles and permissions.",
         )
     },
