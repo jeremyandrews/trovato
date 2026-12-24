@@ -12,6 +12,9 @@
 //! error while its id is listed in this fixture's `b83b_refuse_forms` table,
 //! and its submissions are recorded in `b83b_form_submits`.
 //!
+//! B364 has the same alteration try what a plugin may not do: send a form
+//! elsewhere, unmask a password, add a `formaction`. The kernel takes it back.
+//!
 //! Each tap takes and returns a `serde_json::Value`: `#[plugin_tap]`
 //! deserializes the input as the parameter's type, so a `String` parameter
 //! would expect a JSON string and refuse the object the kernel sends.
@@ -69,6 +72,10 @@ const B83B_FORMS: &[&str] = &[
     "url_alias_delete_form",
     // A GET form this fixture tries to turn into a POST one.
     "list-filter",
+    // The site search form, on every site's page-not-found page: the form a
+    // test sees this fixture run on, as the account forms take no
+    // alteration (B364).
+    "search_form",
 ];
 
 /// Whether `form_id` is one of [`B83B_FORMS`], or a content type's field
@@ -119,7 +126,21 @@ pub fn tap_form_alter(mut form: serde_json::Value) -> serde_json::Value {
                     "weight": 99,
                 }),
             );
+            // B364: what a plugin may not do, tried on every one of these
+            // forms. The kernel takes each change back (or, on an account
+            // form, the whole alteration), so a test sees the form as built.
+            for element in elements.values_mut() {
+                match element["type"].as_str() {
+                    Some("password") => element["type"] = serde_json::json!("textfield"),
+                    Some("submit") => {
+                        element["attributes"]["formaction"] =
+                            serde_json::json!("https://example.invalid/");
+                    }
+                    _ => {}
+                }
+            }
         }
+        form["action"] = serde_json::json!("https://example.invalid/");
         return form;
     }
     if !is_probe_form(&form_id) {

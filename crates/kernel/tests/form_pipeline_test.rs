@@ -370,10 +370,12 @@ fn item_forms(id: Uuid) -> [String; 4] {
     ]
 }
 
-/// **Item 1.** A plugin's `tap_form_alter` reaches `/item/{id}/edit`, the admin
-/// content form (edit and add) and the profile form.
+/// **Item 1.** A plugin's `tap_form_alter` reaches `/item/{id}/edit` and the
+/// admin content form (edit and add). The profile form is an account form,
+/// which takes no alteration (B364), even for a holder of the fixture's
+/// permission.
 #[test]
-fn a_plugin_alter_reaches_the_item_admin_and_profile_forms() {
+fn a_plugin_alter_reaches_the_item_and_admin_forms_but_not_the_profile_form() {
     run(|app| async move {
         let (uid, cookies) = admin(app, "b71alter").await;
         let id = seed_item(app, PROBE, uid, json!({"field_note": "hi"})).await;
@@ -383,8 +385,8 @@ fn a_plugin_alter_reaches_the_item_admin_and_profile_forms() {
             assert!(html.contains(ALTERED), "{path}: no altered element");
         }
 
-        // The fixture alters the profile form only for holders of its
-        // permission, so a user without it sees the plain form.
+        // The fixture asks to alter the profile form only for holders of its
+        // permission; with it or without it the form is the kernel's.
         let (_plain, plain_cookies) = common::user_holding(app, "b71plain", &[]).await;
         let html = get_page(app, &plain_cookies, "/user/profile").await;
         assert!(!html.contains(ALTERED), "altered without the permission");
@@ -392,7 +394,7 @@ fn a_plugin_alter_reaches_the_item_admin_and_profile_forms() {
         let (_probe, probe_cookies) =
             common::user_holding(app, "b71prof", &["b71 probe profile"]).await;
         let html = get_page(app, &probe_cookies, "/user/profile").await;
-        assert!(html.contains(ALTERED), "the profile form was not altered");
+        assert!(!html.contains(ALTERED), "a plugin altered the profile form");
         assert!(
             html.contains(r#"name="mail""#),
             "the profile form lost its fields"
@@ -1156,11 +1158,51 @@ async fn submit(
 }
 
 /// The form `form_id` on `html` carries the fixture's alteration.
+///
+/// The fixture also points the form at another site and adds a `formaction`
+/// to its buttons; the kernel takes both back (B364).
 fn assert_altered(html: &str, form_id: &str) {
+    let form = form_of(html, form_id);
     assert!(
-        form_of(html, form_id).contains(&probe(form_id)),
+        form.contains(&probe(form_id)),
         "{form_id}: tap_form_alter did not reach the form"
     );
+    assert_posts_here(form, form_id);
+}
+
+/// The form `form_id` on `html` is the one the kernel built: the fixture's
+/// alteration of an account form is discarded whole (B364), so it shows no
+/// probe, posts where the kernel said, and its passwords are password inputs.
+fn assert_not_altered(html: &str, form_id: &str) {
+    let form = form_of(html, form_id);
+    assert!(
+        !form.contains("b83b-probe"),
+        "{form_id}: a plugin altered an account form: {form}"
+    );
+    assert_posts_here(form, form_id);
+}
+
+/// `form` (one form's markup) sends nothing to the address the fixture tried
+/// to point it at, and has no password input turned into a text input.
+fn assert_posts_here(form: &str, form_id: &str) {
+    assert!(
+        !form.contains("example.invalid"),
+        "{form_id}: a plugin sent the form elsewhere: {form}"
+    );
+    for input in form.split("<input").skip(1) {
+        let tag = &input[..input.find('>').unwrap_or(input.len())];
+        let password_name = tag
+            .split("name=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .is_some_and(|name| name.contains("password"));
+        if password_name && !tag.contains(r#"type="hidden""#) {
+            assert!(
+                tag.contains(r#"type="password""#),
+                "{form_id}: a password input became another input: {tag}"
+            );
+        }
+    }
 }
 
 /// A refused submission is shown again with the fixture's error, not saved.
@@ -1202,20 +1244,25 @@ async fn b83b_user(app: &TestApp, prefix: &str, permissions: &[&str]) -> (Uuid, 
     (id, cookies, name)
 }
 
-/// The login form, on `/user/login` and on the access-denied page, is altered,
+/// The login form, on `/user/login` and on the access-denied page, is not altered (B364),
 /// and a refusal leaves the visitor signed out.
 #[test]
-fn b83b_the_login_form_is_altered_and_a_refusal_signs_nobody_in() {
+fn b83b_the_login_form_is_not_altered_and_a_refusal_signs_nobody_in() {
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (_, _, name) = b83b_user(app, "b83sitein", &[]).await;
         let ip = common::test_ip_for(&name);
 
         let (_, denied) = visit(app, "", "/admin", &ip).await;
-        assert_altered(&denied, "user_login");
+        assert_not_altered(&denied, "user_login");
 
         let (cookies, html) = visit(app, "", "/user/login?destination=/user/profile", &ip).await;
-        assert_altered(&html, "user_login");
+        assert_not_altered(&html, "user_login");
+        // The fixture pointed it at another site and made the password a text
+        // input; the sign in form still posts here, with a password input.
+        let login = form_of(&html, "user_login");
+        assert!(login.contains(r#"action="/user/login""#), "{login}");
+        assert!(login.contains(r#"type="password""#), "{login}");
         refuse(app, "user_login").await;
         app.state.lockout().clear_all(&name).await.ok();
         app.state.rate_limiter().reset("login", &ip).await.ok();
@@ -1276,9 +1323,9 @@ fn b83b_the_login_form_is_altered_and_a_refusal_signs_nobody_in() {
     });
 }
 
-/// The registration form is altered, and a refusal creates no account.
+/// The registration form is not altered (B364), and a refusal creates no account.
 #[test]
-fn b83b_the_registration_form_is_altered_and_a_refusal_creates_no_account() {
+fn b83b_the_registration_form_is_not_altered_and_a_refusal_creates_no_account() {
     use trovato_kernel::models::{RegistrationMode, SiteConfig};
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
@@ -1304,7 +1351,7 @@ fn b83b_the_registration_form_is_altered_and_a_refusal_creates_no_account() {
         let ip = common::test_ip_for(&name);
         app.state.rate_limiter().reset("register", &ip).await.ok();
         let (cookies, html) = visit(app, "", "/user/register", &ip).await;
-        assert_altered(&html, "user_register");
+        assert_not_altered(&html, "user_register");
         refuse(app, "user_register").await;
         let mail = format!("{name}@example.com");
         let (status, text) = submit(
@@ -1332,16 +1379,16 @@ fn b83b_the_registration_form_is_altered_and_a_refusal_creates_no_account() {
     });
 }
 
-/// The password change form on the profile page is altered, and a refusal
+/// The password change form on the profile page is not altered (B364), and a refusal
 /// changes no password.
 #[test]
-fn b83b_the_password_form_is_altered_and_a_refusal_keeps_the_password() {
+fn b83b_the_password_form_is_not_altered_and_a_refusal_keeps_the_password() {
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, cookies, name) = b83b_user(app, "b83bpass", &[]).await;
         let ip = common::test_ip_for(&name);
         let (cookies, html) = visit(app, &cookies, "/user/profile", &ip).await;
-        assert_altered(&html, "user_password_change");
+        assert_not_altered(&html, "user_password_change");
         refuse(app, "user_password_change").await;
         let before = password_hash(app, id).await;
         let (status, text) = submit(
@@ -1364,9 +1411,9 @@ fn b83b_the_password_form_is_altered_and_a_refusal_keeps_the_password() {
 }
 
 /// The resubscribe form on the profile page and the unsubscribe
-/// confirmation are altered, and a refusal changes no preference.
+/// confirmation are not altered (B364), and a refusal changes no preference.
 #[test]
-fn b83b_the_mail_preference_forms_are_altered_and_a_refusal_changes_nothing() {
+fn b83b_the_mail_preference_forms_are_not_altered_and_a_refusal_changes_nothing() {
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, cookies, name) = b83b_user(app, "b83bmail", &[]).await;
@@ -1393,7 +1440,7 @@ fn b83b_the_mail_preference_forms_are_altered_and_a_refusal_changes_nothing() {
         // The confirmation page, to nobody signed in.
         let path = format!("/user/mail/unsubscribe/{token}");
         let (anon, html) = visit(app, "", &path, &ip).await;
-        assert_altered(&html, "user_mail_unsubscribe");
+        assert_not_altered(&html, "user_mail_unsubscribe");
         refuse(app, "user_mail_unsubscribe").await;
         let (status, text) =
             submit(app, &anon, &path, &ip, &html, "user_mail_unsubscribe", &[]).await;
@@ -1408,7 +1455,7 @@ fn b83b_the_mail_preference_forms_are_altered_and_a_refusal_changes_nothing() {
         assert!(opted_out().await, "the unsubscribe was not recorded");
 
         let (cookies, html) = visit(app, &cookies, "/user/profile", &ip).await;
-        assert_altered(&html, "user_mail_resubscribe");
+        assert_not_altered(&html, "user_mail_resubscribe");
         refuse(app, "user_mail_resubscribe").await;
         let (status, text) = submit(
             app,
@@ -1425,10 +1472,10 @@ fn b83b_the_mail_preference_forms_are_altered_and_a_refusal_changes_nothing() {
     });
 }
 
-/// Both account deletion forms are altered, and a refusal of either deletes
+/// Both account deletion forms are not altered (B364), and a refusal of either deletes
 /// nothing.
 #[test]
-fn b83b_the_account_deletion_forms_are_altered_and_a_refusal_deletes_nothing() {
+fn b83b_the_account_deletion_forms_are_not_altered_and_a_refusal_deletes_nothing() {
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, cookies, name) = b83b_user(app, "b83bdelete", &[]).await;
@@ -1436,7 +1483,7 @@ fn b83b_the_account_deletion_forms_are_altered_and_a_refusal_deletes_nothing() {
         app.state.rate_limiter().reset("password", &ip).await.ok();
 
         let (cookies, html) = visit(app, &cookies, "/user/delete", &ip).await;
-        assert_altered(&html, "user_delete_confirm");
+        assert_not_altered(&html, "user_delete_confirm");
         refuse(app, "user_delete_confirm").await;
         let (status, text) = submit(
             app,
@@ -1478,7 +1525,7 @@ fn b83b_the_account_deletion_forms_are_altered_and_a_refusal_deletes_nothing() {
         assert_eq!(status, StatusCode::SEE_OTHER, "the step-up");
 
         let (cookies, html) = visit(app, &cookies, "/user/delete/confirm", &ip).await;
-        assert_altered(&html, "user_delete_final");
+        assert_not_altered(&html, "user_delete_final");
         refuse(app, "user_delete_final").await;
         let (status, text) = submit(
             app,
@@ -1610,10 +1657,10 @@ fn b83b_the_comment_forms_are_altered_and_a_refusal_writes_nothing() {
     });
 }
 
-/// Both password reset forms are altered, and a refusal sends no link and
+/// Both password reset forms are not altered (B364), and a refusal sends no link and
 /// sets no password.
 #[test]
-fn b83b_the_password_reset_forms_are_altered_and_a_refusal_changes_nothing() {
+fn b83b_the_password_reset_forms_are_not_altered_and_a_refusal_changes_nothing() {
     use trovato_kernel::models::password_reset::PasswordResetToken;
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
@@ -1630,7 +1677,7 @@ fn b83b_the_password_reset_forms_are_altered_and_a_refusal_changes_nothing() {
         };
 
         let (cookies, html) = visit(app, "", "/user/password-reset", &ip).await;
-        assert_altered(&html, "user_password_reset_request");
+        assert_not_altered(&html, "user_password_reset_request");
         refuse(app, "user_password_reset_request").await;
         let mail = format!("{name}@example.com");
         let (status, text) = submit(
@@ -1655,7 +1702,7 @@ fn b83b_the_password_reset_forms_are_altered_and_a_refusal_changes_nothing() {
         let (_, token) = PasswordResetToken::create(&app.db, id).await.unwrap();
         let path = format!("/user/password-reset/{token}");
         let (cookies, html) = visit(app, &cookies, &path, &ip).await;
-        assert_altered(&html, "user_password_reset");
+        assert_not_altered(&html, "user_password_reset");
         refuse(app, "user_password_reset").await;
         let before = password_hash(app, id).await;
         let (status, text) = submit(
@@ -1683,15 +1730,15 @@ fn b83b_the_password_reset_forms_are_altered_and_a_refusal_changes_nothing() {
     });
 }
 
-/// The recovery page's first form is altered; a refusal is shown, and an
+/// The recovery page's first form is not altered (B364); a refusal is shown, and an
 /// accepted post without script is told the flow needs it.
 #[test]
-fn b83b_the_recovery_form_is_altered_and_a_refusal_is_shown() {
+fn b83b_the_recovery_form_is_not_altered_and_a_refusal_is_shown() {
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let ip = common::test_ip_for(&common::username("b83brecover"));
         let (cookies, html) = visit(app, "", "/user/recover", &ip).await;
-        assert_altered(&html, "user_recover");
+        assert_not_altered(&html, "user_recover");
         assert!(
             html.contains(r#"<meta name="csrf-token""#),
             "the page's script still has its token"
@@ -1727,10 +1774,10 @@ fn b83b_the_recovery_form_is_altered_and_a_refusal_is_shown() {
     });
 }
 
-/// The API token page's create form is altered; a refusal creates no token,
+/// The API token page's create form is not altered (B364); a refusal creates no token,
 /// and without script an accepted post creates one and shows it once.
 #[test]
-fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
+fn b83b_the_api_token_form_is_not_altered_and_a_refusal_creates_no_token() {
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, cookies, name) = b83b_user(app, "b83btoken", &[]).await;
@@ -1744,7 +1791,7 @@ fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
         };
 
         let (cookies, html) = visit(app, &cookies, "/user/tokens", &ip).await;
-        assert_altered(&html, "user_api_token_create");
+        assert_not_altered(&html, "user_api_token_create");
         refuse(app, "user_api_token_create").await;
         let (status, text) = submit(
             app,

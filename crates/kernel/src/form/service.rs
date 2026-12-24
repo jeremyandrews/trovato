@@ -113,10 +113,13 @@ impl FormService {
     /// `tap_form_alter` runs once per implementing plugin in weight order, each
     /// receiving the previous plugin's output, so two plugins altering one form
     /// compose. An empty or unparsable answer leaves the form as it was. A
-    /// plugin cannot change the form's id, build id, token, method or
-    /// associated inputs: whether a token and saved state exist is decided
-    /// by the method before alteration, so a plugin turning a GET form into a
-    /// POST one would get a form that can never submit.
+    /// plugin cannot change the form's id, build id, method, action or
+    /// associated inputs, nor the type, name or presence of an element the
+    /// kernel built (`alter_guard`, B364). Whether a token and saved state
+    /// exist is decided by the method before alteration, so a plugin turning a
+    /// GET form into a POST one would get a form that can never submit. The
+    /// CSRF token is minted after the plugins ran, so none is handed it. On an
+    /// account form (an id starting `user_`) every alteration is discarded.
     ///
     /// The rendered input list ([`Form::rendered_inputs`]) is taken after
     /// alteration and kept server side in `form_state`; the submission builder
@@ -131,15 +134,15 @@ impl FormService {
         // A GET form (a listing's filter, a search box) changes nothing, so it
         // carries no token and no saved state: only plugins' alterations.
         let get = form.method.eq_ignore_ascii_case("get");
-        if !get {
-            form.token = generate_csrf_token(session).await;
-        }
-        let (form_id, build_id, token, method, associated) = (
-            form.form_id.clone(),
-            form.form_build_id.clone(),
-            form.token.clone(),
-            form.method.clone(),
-            form.associated_inputs.clone(),
+        // What the kernel built: each alteration is held to it, and the
+        // token is minted only after the plugins have seen the form, so no
+        // plugin is ever handed it.
+        let kernel = form.clone();
+        let account = super::alter_guard::is_account_form(&kernel.form_id);
+        let (form_id, build_id, associated) = (
+            kernel.form_id.clone(),
+            kernel.form_build_id.clone(),
+            kernel.associated_inputs.clone(),
         );
 
         for handler in self
@@ -161,13 +164,24 @@ impl FormService {
                 continue;
             }
             match serde_json::from_str::<Form>(&result.output) {
+                Ok(altered) if account => {
+                    // The account forms take no alteration at all (B364).
+                    let unchanged =
+                        serde_json::to_value(&altered).ok() == serde_json::to_value(&form).ok();
+                    if !unchanged {
+                        warn!(
+                            plugin = %plugin,
+                            form_id = %form_id,
+                            "discarded a plugin's alteration of an account form"
+                        );
+                    }
+                }
                 Ok(altered) => {
                     debug!(plugin = %plugin, form_id = %form_id, "form altered by plugin");
-                    form = altered;
+                    form = super::alter_guard::guard(&plugin, &kernel, altered);
                     form.form_id = form_id.clone();
                     form.form_build_id = build_id.clone();
-                    form.token = token.clone();
-                    form.method = method.clone();
+                    form.token.clear();
                     form.associated_inputs = associated.clone();
                     form.ajax_token.clear();
                 }
@@ -182,6 +196,7 @@ impl FormService {
         if get {
             return Ok(form);
         }
+        form.token = generate_csrf_token(session).await;
         if form.uses_ajax() {
             form.ajax_token = generate_csrf_token(session).await;
         }
