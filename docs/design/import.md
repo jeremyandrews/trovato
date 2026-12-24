@@ -826,12 +826,14 @@ Each is a follow up; none is part of B458.
 - **No automatic aliases.** Pathauto runs on item creates through the forms;
   an import writes the aliases its file lists and no others, so a site keeps
   the addresses it had.
-- **No content moderation transition.** An imported item's `status` is
-  stored as given; on a moderated type its revisions carry no moderation
-  state, which reads as the type's workflow's default state or its first
-  published state (`published` or `draft`, for the shipped `editorial`
-  workflow) from the status, as for content saved before the type was
-  moderated.
+- **A moderated item moves by its workflow.** On a moderated type a record's
+  `status` asks the type's workflow for a transition from the state the item
+  row is in, and the revision records the state it reaches. A record the
+  workflow has no transition for fails, as does one whose `--as` person lacks
+  its permission; an import without `--as` holds them all. A new item is placed
+  in the workflow's first published state or its default state, by its status.
+  Past `revision` records carry no state, which reads from their status
+  (`docs/design/moderation-workflows.md`, section 4).
 - **No AI embeddings** are queued; the kernel's embed job runs on the next
   save of each item.
 - **No implicit deletes.** Records absent from the file are left as they are;

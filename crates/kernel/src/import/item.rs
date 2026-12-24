@@ -131,6 +131,57 @@ async fn check_fields(
         .await
 }
 
+/// The state a record's `status` puts an item of `item_type` in, `None` when
+/// the type is not moderated: [`crate::content::moderation::apply_record`].
+/// `stored` is what the item is now, as the revision it continues recorded it
+/// and its status; `None` for a new item.
+async fn moderated_state(
+    run: &mut Run<'_>,
+    item_type: &str,
+    stored: Option<(Option<&str>, i16)>,
+    status: i16,
+) -> Result<Option<String>> {
+    if !run.workflows.contains_key(item_type) {
+        let workflow =
+            crate::content::ItemService::load_workflow(run.state.db(), item_type).await?;
+        run.workflows.insert(item_type.to_string(), workflow);
+    }
+    let Some(Some(workflow)) = run.workflows.get(item_type) else {
+        return Ok(None);
+    };
+    let current = stored.map(|(state, status)| (workflow.state_of(state, status), status));
+    crate::content::moderation::apply_record(
+        workflow,
+        current
+            .as_ref()
+            .map(|(state, status)| (state.as_str(), *status)),
+        status,
+        &run.mover,
+    )
+    .map(Some)
+    .map_err(|refused| {
+        anyhow::anyhow!(
+            "the moderation workflow '{}' of type '{item_type}' has no transition this import \
+             may use from '{}' to '{}' that leaves the item with status {status}",
+            workflow.id,
+            refused.from,
+            refused.to
+        )
+    })
+}
+
+/// The state revision `id` recorded, if it recorded one.
+async fn state_of_revision(run: &mut Run<'_>, id: Option<Uuid>) -> Result<Option<String>> {
+    let Some(id) = id else { return Ok(None) };
+    let state: Option<Option<String>> =
+        sqlx::query_scalar("SELECT moderation_state FROM item_revision WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to read the item's moderation state")?;
+    Ok(state.flatten())
+}
+
 /// Import one `item` record: create it, change it with a new revision, or
 /// find it as the record says and leave it.
 pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<Outcome> {
@@ -276,6 +327,17 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         );
     }
 
+    // A moderated item is moved by its workflow, from the state its row is
+    // in: the record says nothing of a draft ahead of it.
+    let state = match &stored {
+        Some(stored) => {
+            let was = state_of_revision(run, stored.current_revision_id).await?;
+            let was = Some((was.as_deref(), stored.status));
+            moderated_state(run, &r.item_type, was, status).await?
+        }
+        None => moderated_state(run, &r.item_type, None, status).await?,
+    };
+
     // The revision this write adds. A stored one is never rewritten
     // (revisions are immutable), so a given id must be a new one.
     let revision_id = match r.revision_id {
@@ -357,8 +419,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     let log_default;
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         tenant_id, retention_days) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+         tenant_id, moderation_state, retention_days) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
                  (SELECT retention_days FROM item WHERE id = $2))",
     )
     .bind(revision_id)
@@ -377,6 +439,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         (None, None) => stored.is_none().then_some("Initial revision"),
     })
     .bind(run.tenant)
+    .bind(&state)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the revision")?;
@@ -470,8 +533,8 @@ async fn import_pending_revision(
     revision_author: Uuid,
     file_ids: &[Uuid],
 ) -> Result<Outcome> {
-    let pending: Option<(String, i16, Value)> = sqlx::query_as(
-        "SELECT rv.title, rv.status, rv.fields FROM stage_item_revision p \
+    let pending: Option<(String, i16, Value, Option<String>)> = sqlx::query_as(
+        "SELECT rv.title, rv.status, rv.fields, rv.moderation_state FROM stage_item_revision p \
          JOIN item_revision rv ON rv.id = p.revision_id \
          WHERE p.stage_id = $1 AND p.item_id = $2 FOR UPDATE OF p",
     )
@@ -480,11 +543,20 @@ async fn import_pending_revision(
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to read the stage's pending revision")?;
-    let current =
-        pending.unwrap_or_else(|| (stored.title.clone(), stored.status, stored.fields.clone()));
+    let current = match pending {
+        Some(pending) => pending,
+        None => (
+            stored.title.clone(),
+            stored.status,
+            stored.fields.clone(),
+            state_of_revision(run, stored.current_revision_id).await?,
+        ),
+    };
     if current.0 == r.title && current.1 == status && &current.2 == fields {
         return Ok(Outcome::Unchanged);
     }
+    let was = Some((current.3.as_deref(), current.1));
+    let state = moderated_state(run, &stored.item_type, was, status).await?;
     let revision_id = match r.revision_id {
         Some(id) => {
             require_id(id, "revision_id")?;
@@ -500,8 +572,9 @@ async fn import_pending_revision(
     };
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         tenant_id, stage_id, retention_days) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9, retention_days FROM item WHERE id = $2",
+         tenant_id, stage_id, moderation_state, retention_days) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9, $10, retention_days \
+         FROM item WHERE id = $2",
     )
     .bind(revision_id)
     .bind(stored.id)
@@ -512,6 +585,7 @@ async fn import_pending_revision(
     .bind(r.changed)
     .bind(r.log.as_deref())
     .bind(stage)
+    .bind(&state)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the stage's revision")?;

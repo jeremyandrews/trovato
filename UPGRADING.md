@@ -7,6 +7,32 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A moderation workflow with a state nothing leads to is no longer used
+
+**Who this affects:** a site that has imported a `moderation.workflows` variable
+of its own, and any site that imports content over items of a moderated type. A
+site with only the shipped `editorial` workflow, and no such imports, needs
+nothing.
+
+**What changed:**
+
+- Every state of a workflow must be reachable from its `default_state` by its
+  transitions. `config import` refuses a workflow that breaks this, and one
+  already stored is not used: its types are moderated by the built-in
+  `editorial` workflow, whose permissions the workflow's roles do not hold, so
+  their saves are refused until it is corrected. The log says so on each save.
+- A save that names no `moderation_state` on a workflow of the site's own is
+  refused when it would publish or unpublish the item, or would move it a step
+  further every time it is sent. It used to be made. Name the state.
+- `trovato import`, and an `item` in `config import`, used to store the status
+  of a moderated item whatever its workflow said. A changed item now needs a
+  transition, for instance `published` to `published` to change a published
+  item's text. A record without one fails, and so does the import.
+
+**How to find out:** export the variable with `trovato config export` and import
+it again into a copy of the site running this version. The import lists every
+problem. Add a transition into the state it names, or remove the state.
+
 ## OAuth is for people's clients now: old tokens, `client_credentials` and some redirects end
 
 **Who this affects:** a site with `trovato_oauth2` enabled and `JWT_SECRET` set

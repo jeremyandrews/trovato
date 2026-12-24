@@ -1444,9 +1444,14 @@ fn a_status_zero_save_falls_back_to_the_default_state_when_no_archive_is_reachab
             .as_array_mut()
             .unwrap()
             .push(json!({"id": "archived", "label": "Archived", "published": false, "default_revision": true}));
-        workflow["transitions"].as_array_mut().unwrap().push(
+        let transitions = workflow["transitions"].as_array_mut().unwrap();
+        transitions.push(
             json!({"id": "restore", "label": "Restore", "from": ["archived"], "to": "draft"}),
         );
+        // A state nothing leads to is no valid workflow (B403): this one is
+        // reached from a draft, and still not from Live.
+        transitions
+            .push(json!({"id": "shelve", "label": "Shelve", "from": ["draft"], "to": "archived"}));
         merge_workflow(app, workflow).await;
         make_type(app, &ty, &wf).await;
 

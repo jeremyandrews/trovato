@@ -2933,6 +2933,32 @@ async fn validate_moderation_workflows(
         }
     }
 
+    // An arriving type is not given a stored workflow that may not be used.
+    // An incoming one has been checked above, and a type already stored is
+    // not this import's to refuse.
+    if incoming.is_none()
+        && let Some(types) = parsed.get(entity_types::ITEM_TYPE)
+    {
+        for pe in types {
+            if let ConfigEntity::ItemType(t) = &pe.entity
+                && let Some(workflow_id) = type_workflow.get(&t.type_name)
+                && effective.contains_key(workflow_id)
+            {
+                for problem in
+                    crate::content::moderation::stored_problems(stored_value.as_ref(), workflow_id)
+                {
+                    failures.push(ConfigImportFailure {
+                        filename: pe.filename.clone(),
+                        error: format!(
+                            "content type '{}' cannot use its moderation workflow: {problem}",
+                            t.type_name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     // A state an incoming workflow drops that a stored revision still holds,
     // for one of the types that use it.
     let Some((pe, _)) = &incoming else { return };

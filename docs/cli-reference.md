@@ -930,8 +930,11 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   imported content on their next request. The search vectors and the static
   search index queue are kept current by the database's own triggers.
 - **Not a form save.** No plugin taps fire (no mail to subscribers, no presave
-  rewriting), no pathauto alias is made, and no moderation transition is
-  asked: the file says what is stored.
+  rewriting) and no pathauto alias is made.
+- **Moderation holds.** A change to an item of a moderated type is a transition
+  of the type's workflow: a record that would publish an item the workflow does
+  not let be published from where it is fails the import. A new item takes the
+  state its `status` names.
 - `--dry-run` checks every record and prints what would change, and writes
   nothing.
 - **Inside the running server.** When a server is serving the site, the

@@ -1364,6 +1364,15 @@ impl DirectConfigStorage {
         .execute(&mut *tx)
         .await
         .context("failed to lock the item's id")?;
+        let was: Option<(String, i16, Option<String>)> = sqlx::query_as(
+            "SELECT i.title, i.status, r.moderation_state FROM item i \
+             LEFT JOIN item_revision r ON r.id = i.current_revision_id \
+             WHERE i.id = $1 FOR UPDATE OF i",
+        )
+        .bind(item.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to read the stored item's state")?;
         let stored: Option<(String, serde_json::Value)> =
             sqlx::query_as("SELECT type, fields FROM item WHERE id = $1 FOR UPDATE")
                 .bind(item.id)
@@ -1416,6 +1425,49 @@ impl DirectConfigStorage {
             )
             .await?;
         }
+        // A moderated item is moved by its type's workflow, whose decision a
+        // revision records, as every other write of one does. Files that say
+        // what is stored change nothing and ask nothing.
+        let same = stored.as_ref().is_some_and(|(_, f)| *f == fields)
+            && was
+                .as_ref()
+                .is_some_and(|(title, status, _)| *title == item.title && *status == item.status);
+        let moderated_type = stored
+            .as_ref()
+            .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
+        let workflow = if same {
+            None
+        } else {
+            crate::content::ItemService::load_workflow(&self.pool, moderated_type).await?
+        };
+        let state = match &workflow {
+            Some(workflow) => {
+                let current = was
+                    .as_ref()
+                    .map(|(_, status, s)| (workflow.state_of(s.as_deref(), *status), *status));
+                // Config import has no acting user: it holds every transition
+                // the workflow has, and gets none it lacks.
+                let operator = crate::tap::UserContext::administrator(author, Vec::new());
+                let state = crate::content::moderation::apply_record(
+                    workflow,
+                    current.as_ref().map(|(s, status)| (s.as_str(), *status)),
+                    item.status,
+                    &operator,
+                )
+                .map_err(|refused| {
+                    anyhow::anyhow!(
+                        "the moderation workflow '{}' of type '{moderated_type}' has no \
+                         transition from '{}' to '{}' that leaves the item with status {}",
+                        workflow.id,
+                        refused.from,
+                        refused.to,
+                        item.status
+                    )
+                })?;
+                Some(state)
+            }
+            None => None,
+        };
         let saved = sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1459,6 +1511,23 @@ impl DirectConfigStorage {
         .await
         .context("failed to save item")?;
         held_elsewhere(saved, "item", &item.id.to_string())?;
+        if let Some(state) = &state {
+            sqlx::query(
+                "WITH revision AS (INSERT INTO item_revision (id, item_id, author_id, title, \
+                 status, fields, created, log, moderation_state, tenant_id, retention_days) \
+                 SELECT $2, id, $3, title, status, fields, $4, 'Config import', $5, tenant_id, \
+                 retention_days FROM item WHERE id = $1 RETURNING id) \
+                 UPDATE item SET current_revision_id = $2 WHERE id = $1",
+            )
+            .bind(item.id)
+            .bind(Uuid::now_v7())
+            .bind(author)
+            .bind(chrono::Utc::now().timestamp())
+            .bind(state)
+            .execute(&mut *tx)
+            .await
+            .context("failed to record the item's moderation state")?;
+        }
 
         let refs = crate::content::file_refs::sync_item_file_references_for(
             &mut tx,

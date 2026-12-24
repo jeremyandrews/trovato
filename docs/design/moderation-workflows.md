@@ -74,10 +74,13 @@ means `editorial`, not "no workflow": `moderation: true` alone is still
 `ItemService::moderation_workflow(item_type)` is the one place that resolves
 both: `None` when the type is not moderated; otherwise the workflow its
 settings name, read from `moderation.workflows`. A type naming a workflow
-that does not exist at run time uses `editorial` and logs a warning, the same
-as an unreadable variable does, both `ModerationWorkflow::resolve`'s job,
-mirroring `Workflow::resolve` for the stage workflow: an operator finds out by
-the log, not by every write on that type failing.
+that does not exist at run time, or one that is not valid
+([section 8](#8-workflow-rules)), uses `editorial` and logs a warning naming
+every problem, the same as an unreadable variable does, all
+`content::moderation::resolve`'s job, mirroring `Workflow::resolve` for the
+stage workflow. `editorial` has its own permissions, so on a type that falls
+back to it the roles granted another workflow's transitions move nothing until
+the stored workflow is corrected.
 
 ## 2. States and transitions
 
@@ -158,7 +161,7 @@ workflow once and ask it, rather than naming Draft, Published or Archived:
 
 - **Create.** A new item starts at `default_state`. An explicit
   `moderation_state` (or `status: 1`, mapped as below) names the transition's
-  target from `default_state`; `gate_transition` decides it, as before.
+  target from `default_state`; `moderation::apply_create` decides it.
 - **Update.** The state of the item's latest revision (a draft ahead of the
   published one, if there is one) is `from`. An explicit `moderation_state`
   names `to` directly. A bare `status` change (what a plain publish/unpublish
@@ -172,15 +175,24 @@ workflow once and ask it, rather than naming Draft, Published or Archived:
     reason (a "create" self-transition, say).
   - `status: 0` from a published state maps to the first non-published,
     default-revision state (an "archive"-shaped one) reachable the same way,
-    or the first such state regardless if none is reachable.
+    or to `default_state` if none is. When that is a draft, the save is a
+    forward revision and the item stays published: a workflow whose published
+    state cannot be archived has no way to unpublish. When `default_state` is
+    itself published, the save is refused.
   - `status: 0` from anywhere else maps to `default_state`.
-  - No `status` or `moderation_state` at all keeps the current state if the
-    user may stay there, or moves to the first state they may reach if not.
+  - No `status` or `moderation_state` at all, or the `status` the item already
+    has, keeps the current state if the user may stay there, or moves to the
+    first state they may reach if not. That move is made only when it leaves
+    the item as published as it was and the same save sent again would go no
+    further; otherwise the save is refused and must name a state. `editorial`
+    is the exception, see [section 8](#8-workflow-rules).
 
-  Whatever the target, `gate_transition` decides it: the workflow must have a
-  transition from `from` to it, and the user (or the kernel's background
-  principal, which the permission check never applies to) must hold its
-  permission. A forward revision over a stage move is refused outright
+  Whatever the target, `moderation::apply_save` decides it: the workflow must
+  have a transition from `from` to it, and the user must hold its permission.
+  The kernel's background principal, the `system` account, holds what its role
+  grants like any other. The decision is made on the item as it was read and
+  checked again once its row is locked: if another save has moved it since, the
+  whole save is decided afresh on what that one left. A forward revision over a stage move is refused outright
   (`WriteDenied::ForwardWithMove`): the stage move has no item row to land on
   until the draft is published, where before it was silently accepted and
   dropped.
@@ -192,12 +204,24 @@ resolves to. An item sitting in a state the workflow has no path to publish
 from (nothing reaches a published state) is refused, the same as any other
 save a workflow's graph does not allow.
 
+`trovato import` and an `item` in `config import` ask the same model with the
+`status` of the record and the item row as it stands (never a draft ahead of
+it, which the record does not describe). A command with no `--as` holds every
+transition's permission, and still makes only transitions the workflow has;
+with `--as` it holds the person's. A record the workflow refuses, or whose
+status the workflow would only record as a draft beside the published item,
+fails. An item the site does not have yet is placed in the state its status
+names, the first published one or `default_state`: it moves from nowhere, so
+there is no transition to ask for.
+
 ## 5. `config import`
 
 A `moderation.workflows` value is checked twice, as the stage workflow's
 value is:
 
-- **`content::moderation::problems`**, the value's own rules: a transition
+- **`content::moderation::problems`**, the value's own rules, most of them
+  one workflow's (`validate_workflow`): a state no chain of transitions leads
+  to from `default_state`; a transition
   naming a state the workflow does not have; a transition with no `from`
   state at all (unreachable from anywhere, so never anything but dead
   configuration); two states, two transitions or two workflows sharing an id;
@@ -217,7 +241,10 @@ value is:
   in this feature rewrites a stored revision (`UPGRADING.md`).
 
 Either failure fails the whole import; nothing is written, as for every other
-`config import` rule.
+`config import` rule. An import that assigns a type to a workflow already
+stored checks that one too, and so does the content type form
+(`/admin/structure/types/{type}/edit`), which shows the problems and saves
+nothing.
 
 ## 6. How this differs from the stage workflow
 
@@ -260,3 +287,58 @@ separate:
   already written needed to change, and nothing after this release relies on
   the constraint to catch a bug.
 - Permission names: unchanged for a site that keeps `editorial`.
+
+## 8. Workflow rules
+
+What holds for every workflow the kernel uses and every save of a moderated
+item (B403):
+
+1. **A workflow is valid or it is not used.** Its states, its transitions and
+   the workflow itself have machine names, none twice, so every transition has
+   a permission of its own. At least one state is published, and a published
+   state is always what the item row holds. Every state can be reached from the
+   one new items start in.
+2. **A state changes only through a transition the user holds.** That is as
+   true of an administrator (who holds every permission but gets no transition
+   the workflow lacks), of the scheduler, which acts as the `system` account,
+   and of an import.
+3. **What visitors see changes only on a transition into a published or an
+   archived state.** A draft saved over a published item is recorded beside it
+   and changes nothing they see.
+4. **The same save twice is the same as once.** A save that names a state does
+   nothing more when it is repeated. One that names none never publishes,
+   unpublishes or walks the item on, a step for each repeat.
+5. **The state a save leaves is the item's when it lands**, not when the form
+   was opened.
+
+What stands outside them:
+
+- The shipped `editorial` workflow keeps the mapping it has always had for a
+  save that names no state, so rule 4 is not promised there: a role that may
+  restore an archived item to Published but not to Draft publishes it by saving
+  it with `status: 0`.
+- An item created by an import has no state to leave, so it takes the one its
+  status names ([section 4](#4-the-write-path)).
+- Publishing a stage makes the stage's revisions current. Its own workflow and
+  permission decide that (`docs/design/stage-workflow.md`).
+- Maintenance rewrites a published item's text in place, with no transition:
+  `trovato domain rewrite-links`, the erasure of an account, and scheduled
+  publishing taking an applied date off the item. A link rewrite is recorded as
+  a revision in the item's own state, which is then its latest: a draft that
+  was ahead of the published version stays in the revision list and is no
+  longer the one an edit continues.
+
+The model is `apply_save`, `apply_create` and `validate_workflow` in
+`crates/kernel/src/content/moderation.rs`: pure functions that every write path
+calls. The properties are in `crates/kernel/src/content/moderation_props.rs`,
+over random workflows of 2 to 8 states, permission sets and sequences of saves,
+with the shipped workflow compared in every case with the rules it had before
+the model was written:
+
+```sh
+PROPTEST_CASES=10000 cargo test -p trovato-kernel --lib content::moderation
+```
+
+Rule 5 and the paths into the model need a database:
+`content_moderation_test.rs` and `moderation_workflows_test.rs`, in
+`crates/kernel/tests/`.

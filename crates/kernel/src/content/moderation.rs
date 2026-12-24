@@ -306,6 +306,21 @@ impl ModerationWorkflow {
         }
     }
 
+    /// The states a chain of transitions leads to from the default state,
+    /// itself included.
+    fn reachable(&self) -> HashSet<&str> {
+        let mut reached = HashSet::from([self.default_state.as_str()]);
+        let mut pending = vec![self.default_state.as_str()];
+        while let Some(from) = pending.pop() {
+            for t in &self.transitions {
+                if t.from.iter().any(|f| f == from) && reached.insert(&t.to) {
+                    pending.push(&t.to);
+                }
+            }
+        }
+        reached
+    }
+
     /// The state `request` comes to for an item in state `from` whose row has
     /// `row_status`: the one it names, or what a bare status or a save that
     /// names nothing is mapped to. Whether the user may go there is
@@ -330,8 +345,26 @@ impl ModerationWorkflow {
             .unwrap_or_else(|| self.default_state.clone()),
             Request::Status(_) | Request::Unnamed => self
                 .default_target(from, user)
+                .filter(|to| to == from || self.may_drift(to, user, row_status))
                 .unwrap_or_else(|| from.to_string()),
         }
+    }
+
+    /// Whether a save that asks for no move may still make one, to `to`,
+    /// because its user may not leave the item where it is.
+    ///
+    /// Only a move that nobody would have to have asked for: it does not
+    /// publish or unpublish the item, and the same save sent again would stop
+    /// there too, rather than take the item one state further each time. The
+    /// shipped workflow is held to neither: it decides every save as it did
+    /// before this rule (`docs/design/moderation-workflows.md`, section 8).
+    fn may_drift(&self, to: &str, user: &UserContext, row_status: i16) -> bool {
+        if *self == builtin_editorial() {
+            return true;
+        }
+        let forward = row_status == 1 && !self.state(to).is_some_and(|s| s.default_revision);
+        (forward || self.status_of(to) == row_status)
+            && self.default_target(to, user).is_none_or(|next| next == to)
     }
 
     /// The published status an item in state `id` has.
@@ -417,7 +450,10 @@ pub fn apply_save<C>(
         to: to.clone(),
     };
     let state = workflow.state(&to).ok_or_else(refusal)?;
-    if !workflow.may(current, &state.id, user) {
+    // Asked to unpublish, a workflow whose default state is published has
+    // nowhere to fall back to: publishing the save is not an answer.
+    let unpublishes = matches!(request, Request::Status(s) if s != 1 && s != row.status);
+    if (unpublishes && state.published) || !workflow.may(current, &state.id, user) {
         return Err(refusal());
     }
     let forward = !state.default_revision && row.status == 1;
@@ -466,33 +502,102 @@ pub fn apply_create<C: Default>(
     )
 }
 
-/// The workflow named `workflow_id`, parsed from the stored
-/// [`WORKFLOWS_KEY`] value: [`builtin_editorial`] when `value` is absent,
-/// unreadable, or names no workflow with that id (each of the latter two
-/// logged, so an operator can tell why an item is moving on the shipped
-/// workflow when it should not be).
-pub fn resolve(value: Option<&serde_json::Value>, workflow_id: &str) -> ModerationWorkflow {
-    let Some(value) = value else {
-        return builtin_editorial();
+/// The state a record that says what an item is, rather than asking for a
+/// save, puts it in: an import's. `stored` is the state and the status of the
+/// item row, `None` for an item the site does not have.
+///
+/// A new item is placed in the state its status names, since it moves from
+/// nowhere. A change is a save like any other, except that it must reach the
+/// item row: a draft beside the published item is not what the record says.
+///
+/// # Errors
+///
+/// [`Refusal`] as [`apply_save`], and when the save would be a forward draft.
+pub fn apply_record(
+    workflow: &ModerationWorkflow,
+    stored: Option<(&str, i16)>,
+    status: i16,
+    user: &UserContext,
+) -> Result<String, Refusal> {
+    let Some((current, row_status)) = stored else {
+        return Ok(workflow.state_of(None, status));
     };
-    let parsed = match parse(value) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            warn!(error = %e, "ignoring an unreadable `moderation.workflows` variable: using the built-in editorial workflow");
-            return builtin_editorial();
-        }
+    let row = Row {
+        status: row_status,
+        content: (),
     };
-    match parsed.workflows.into_iter().find(|w| w.id == workflow_id) {
-        Some(workflow) => workflow,
-        None => {
-            warn!(
-                workflow_id,
-                "a content type names a moderation workflow that does not exist: using the \
-                 built-in editorial workflow"
-            );
-            builtin_editorial()
-        }
+    let saved = apply_save(workflow, current, Request::Status(status), user, row, ())?;
+    if saved.forward || saved.row.status != status {
+        return Err(Refusal {
+            from: current.to_string(),
+            to: saved.state,
+        });
     }
+    Ok(saved.state)
+}
+
+/// What keeps the workflow named `workflow_id` in the stored
+/// [`WORKFLOWS_KEY`] value from being used; empty when it may be. `editorial`
+/// needs no stored value: [`builtin_editorial`] stands in for it.
+pub fn stored_problems(value: Option<&serde_json::Value>, workflow_id: &str) -> Vec<String> {
+    match find_stored(value, workflow_id) {
+        Ok(_) => Vec::new(),
+        Err(problems) => problems,
+    }
+}
+
+/// The workflow named `workflow_id` in the stored value, or everything that
+/// keeps it from being used.
+fn find_stored(
+    value: Option<&serde_json::Value>,
+    workflow_id: &str,
+) -> Result<ModerationWorkflow, Vec<String>> {
+    let stored = match value {
+        Some(value) => parse(value).map_err(|e| vec![e])?.workflows,
+        None => Vec::new(),
+    };
+    let mut named = stored.into_iter().filter(|w| w.id == workflow_id);
+    let Some(workflow) = named.next() else {
+        if workflow_id == EDITORIAL {
+            return Ok(builtin_editorial());
+        }
+        return Err(vec![format!(
+            "there is no moderation workflow named '{workflow_id}'"
+        )]);
+    };
+    let mut problems: Vec<String> = validate_workflow(&workflow)
+        .iter()
+        .map(Problem::to_string)
+        .collect();
+    if named.next().is_some() {
+        problems.push(two_workflows(workflow_id));
+    }
+    if problems.is_empty() {
+        Ok(workflow)
+    } else {
+        Err(problems)
+    }
+}
+
+/// The problem of two workflows sharing an id.
+fn two_workflows(id: &str) -> String {
+    format!("has two workflows named '{id}'")
+}
+
+/// The workflow named `workflow_id`, from the stored [`WORKFLOWS_KEY`] value:
+/// [`builtin_editorial`] when `value` is unreadable, names no workflow with
+/// that id or holds one that is not valid ([`stored_problems`]), each logged,
+/// so an operator can tell why an item is moving on the shipped workflow when
+/// it should not be. An invalid workflow is never used.
+pub fn resolve(value: Option<&serde_json::Value>, workflow_id: &str) -> ModerationWorkflow {
+    find_stored(value, workflow_id).unwrap_or_else(|problems| {
+        warn!(
+            workflow_id,
+            problems = %problems.join("; "),
+            "a moderation workflow cannot be used: using the built-in editorial workflow"
+        );
+        builtin_editorial()
+    })
 }
 
 /// Whether a content type's settings turn moderation on.
@@ -612,6 +717,16 @@ pub enum Problem {
         /// The state it names.
         state: String,
     },
+    /// No chain of transitions leads to a state from the one new items start
+    /// in, so no item is ever in it.
+    Unreachable {
+        /// The workflow.
+        workflow: String,
+        /// The state.
+        state: String,
+        /// The state new items start in.
+        default_state: String,
+    },
     /// Two transitions share an id, and so a permission.
     DuplicateTransition {
         /// The workflow.
@@ -683,6 +798,15 @@ impl std::fmt::Display for Problem {
             Self::DefaultState { workflow, state } => write!(
                 f,
                 "workflow '{workflow}': default_state '{state}' is not one of its states"
+            ),
+            Self::Unreachable {
+                workflow,
+                state,
+                default_state,
+            } => write!(
+                f,
+                "workflow '{workflow}': state '{state}' cannot be reached from the default \
+                 state '{default_state}' by its transitions"
             ),
             Self::DuplicateTransition {
                 workflow,
@@ -803,6 +927,20 @@ pub fn validate_workflow(workflow: &ModerationWorkflow) -> Vec<Problem> {
             });
         }
     }
+    // With no state to start from, every state would be unreachable: the
+    // default state is the problem, and is already named.
+    if states.contains(workflow.default_state.as_str()) {
+        let reachable = workflow.reachable();
+        for s in &workflow.states {
+            if !reachable.contains(s.id.as_str()) {
+                problems.push(Problem::Unreachable {
+                    workflow: id(),
+                    state: s.id.clone(),
+                    default_state: workflow.default_state.clone(),
+                });
+            }
+        }
+    }
     problems
 }
 
@@ -827,7 +965,7 @@ pub fn problems(value: &serde_json::Value) -> Vec<String> {
     for workflow in &parsed.workflows {
         problems.extend(validate_workflow(workflow).iter().map(Problem::to_string));
         if !ids.insert(workflow.id.as_str()) {
-            problems.push(format!("has two workflows named '{}'", workflow.id));
+            problems.push(two_workflows(&workflow.id));
         }
         for state in &workflow.states {
             let flags = (state.published, state.default_revision);

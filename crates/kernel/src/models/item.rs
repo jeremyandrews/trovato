@@ -196,6 +196,35 @@ pub struct CreateItem {
     pub log: Option<String>,
 }
 
+/// The version of a moderated item a save was decided on: its row, and the
+/// revision whose state the save leaves. Read without a lock, so the write
+/// checks it again once it holds the row ([`Item::unmoved`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DecidedOn {
+    /// `item.status`.
+    pub status: i16,
+    /// `item.current_revision_id`.
+    pub current: Option<Uuid>,
+    /// The stage the save is made in, for an item it does not own.
+    pub stage: Option<Uuid>,
+    /// The latest revision of the item's Live history, or the stage's pending
+    /// one.
+    pub latest: Option<Uuid>,
+}
+
+/// A save was decided on a version of the item another save has replaced.
+/// Nothing was written; the save is decided again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MovedSinceRead;
+
+impl std::fmt::Display for MovedSinceRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the item was changed by another save; try again")
+    }
+}
+
+impl std::error::Error for MovedSinceRead {}
+
 /// Input for updating an item.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateItem {
@@ -626,7 +655,7 @@ impl Item {
         author_id: Uuid,
         input: UpdateItem,
     ) -> Result<Option<Self>> {
-        Self::update_with_file_refs(pool, id, author_id, input, None, None, None, None).await
+        Self::update_with_file_refs(pool, id, author_id, input, None, None, None, None, None).await
     }
 
     /// The item row `id`, locked `FOR UPDATE` in the caller's transaction:
@@ -668,6 +697,7 @@ impl Item {
         input: UpdateItem,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
+        decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
     ) -> Result<Option<Self>> {
@@ -678,6 +708,7 @@ impl Item {
         let Some(current) = Self::lock_row(&mut tx, id).await? else {
             return Ok(None);
         };
+        Self::unmoved(&mut tx, id, decided_on).await?;
         if let Some(check) = check {
             check
                 .run(
@@ -1083,6 +1114,7 @@ impl Item {
             log,
             moderation_state,
             None,
+            None,
         )
         .await
     }
@@ -1108,6 +1140,63 @@ impl Item {
         Ok(locked.is_some())
     }
 
+    /// Whether item `id`, whose row the caller holds locked, is still the
+    /// version a save was decided on. With `None` there is nothing to check.
+    ///
+    /// # Errors
+    ///
+    /// [`MovedSinceRead`] when it is not.
+    async fn unmoved(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        decided_on: Option<&DecidedOn>,
+    ) -> Result<()> {
+        let Some(was) = decided_on else {
+            return Ok(());
+        };
+        let (status, current): (i16, Option<Uuid>) =
+            sqlx::query_as("SELECT status, current_revision_id FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await
+                .context("failed to read the row a save was decided on")?;
+        let latest: Option<Uuid> = match was.stage {
+            Some(stage) => {
+                sqlx::query_scalar(
+                    "SELECT revision_id FROM stage_item_revision \
+                     WHERE item_id = $1 AND stage_id = $2",
+                )
+                .bind(id)
+                .bind(stage)
+                .fetch_optional(conn)
+                .await
+            }
+            None => {
+                sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT w.rid FROM ({}) w ORDER BY w.at DESC, w.ord DESC LIMIT 1",
+                    NEWEST_LIVE_HISTORY.replace("{item}", "$1")
+                )))
+                .bind(id)
+                .fetch_optional(conn)
+                .await
+            }
+        }
+        .context("failed to read the revision a save was decided on")?;
+        let same = match was.stage {
+            // A stage's first edit takes its state from the Live item's
+            // status. A Live save that changes no status is not this one's to
+            // see: the stage records the base it read, and its publish finds
+            // the conflict.
+            Some(_) => latest == was.latest && (latest.is_some() || status == was.status),
+            None => (status, current, latest) == (was.status, was.current, was.latest),
+        };
+        if same {
+            Ok(())
+        } else {
+            Err(MovedSinceRead.into())
+        }
+    }
+
     /// [`Self::insert_forward_revision`] built over the revision it continues
     /// as read under the item's row lock: the latest revision of its Live
     /// history (the item row when it has none). `title` and `fields` the write
@@ -1123,6 +1212,7 @@ impl Item {
         fields: Option<serde_json::Value>,
         log: Option<&str>,
         moderation_state: &str,
+        decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
@@ -1134,6 +1224,7 @@ impl Item {
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");
         }
+        Self::unmoved(&mut tx, id, decided_on).await?;
         let continued = if check.is_some() || title.is_none() || fields.is_none() {
             let row: (String, serde_json::Value, i16) = sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields), i.status FROM item i \
@@ -1233,6 +1324,7 @@ impl Item {
             base,
             None,
             None,
+            None,
         )
         .await
         .map(|(revision_id, _, _)| revision_id)
@@ -1260,6 +1352,7 @@ impl Item {
         log: Option<&str>,
         moderation_state: Option<&str>,
         base: Option<Uuid>,
+        decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<(
             crate::content::media::Adoption<'_>,
@@ -1273,6 +1366,7 @@ impl Item {
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");
         }
+        Self::unmoved(&mut tx, id, decided_on).await?;
         // Always read: the version continued is also what the stage held
         // before, whose unique claims the save may release.
         let (item_type, pending_title, previous, pending_status): (
