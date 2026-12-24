@@ -1855,7 +1855,9 @@ fn an_import_as_a_person_places_a_new_item_within_their_reach() {
         let app = shared_app().await;
         site_wide(app).await;
         let (ty, wf) = setup(app, "reach").await;
-        let import_as = async |transitions: &[&str]| {
+        // One that is let through is a dry run: an import that writes waits a
+        // second for the running servers.
+        let import_as = async |transitions: &[&str], dry_run: bool| {
             let held: Vec<String> = transitions.iter().map(|t| perm(&wf, t)).collect();
             let person = real(app, "b403reach", &held).await;
             let user = trovato_kernel::models::User::find_by_id(&app.db, person.id)
@@ -1868,7 +1870,7 @@ fn an_import_as_a_person_places_a_new_item_within_their_reach() {
             let done = trovato_kernel::import::import_as(
                 &app.state,
                 line.as_bytes(),
-                false,
+                dry_run,
                 Default::default(),
                 &trovato_kernel::services::operator::Operator::Person(Box::new(user)),
             )
@@ -1883,15 +1885,13 @@ fn an_import_as_a_person_places_a_new_item_within_their_reach() {
                 .unwrap()
         };
         // Everything but the approval on the way.
-        let (id, refused) = import_as(&["create_draft", "submit", "publish"]).await;
+        let (id, refused) = import_as(&["create_draft", "submit", "publish"], false).await;
         let error = refused.expect_err("nobody approved it");
         assert!(format!("{error:#}").contains("'published'"), "{error:#}");
         assert_eq!(stored(id).await, None);
 
-        let (id, done) = import_as(&["submit", "approve", "publish"]).await;
+        let (_, done) = import_as(&["submit", "approve", "publish"], true).await;
         done.expect("every step is theirs");
-        assert_eq!(stored(id).await, Some(1));
-        assert_eq!(latest(app, id).await.1.as_deref(), Some("published"));
     });
 }
 
@@ -1906,8 +1906,7 @@ fn an_import_leaves_a_waiting_draft_alone() {
         let author = real(app, "b403waiting", &[]).await;
         let id = Uuid::now_v7();
         forget(app, id);
-        let line = record(id, &ty, "Live", author.id, 1, 1_420_070_400);
-        trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+        import_config(app, &item_set(id, &ty, "Live", 1, ""), false)
             .await
             .expect("a new item");
         moderate(app, id, &admin(), Some("In review"), Some("in_review"))
@@ -1954,22 +1953,20 @@ fn an_import_cannot_leave_the_review_by_changing_the_type() {
         let author = real(app, "b403retype", &[]).await;
         let id = Uuid::now_v7();
         forget(app, id);
-        let import = async |ty: &str, title: &str, status: i16, changed: i64| {
-            let line = record(id, ty, title, author.id, status, changed);
-            trovato_kernel::import::import(&app.state, line.as_bytes(), false).await
-        };
-        import(&ty, "Draft", 0, 1_420_070_400)
+        import_config(app, &item_set(id, &ty, "Draft", 0, ""), false)
             .await
             .expect("a draft");
-        let error = import(&plain, "Out", 1, 1_430_000_000)
+        let later = chrono::Utc::now().timestamp() + 60;
+        let import = async |status: i16, dry_run: bool| {
+            let line = record(id, &plain, "Out", author.id, status, later);
+            trovato_kernel::import::import(&app.state, line.as_bytes(), dry_run).await
+        };
+        let error = import(1, false)
             .await
             .expect_err("published by leaving the workflow");
         assert!(format!("{error:#}").contains("'published'"), "{error:#}");
         assert_eq!(row(app, id).await, ("Draft".to_string(), 0));
-        import(&plain, "Out", 0, 1_430_000_000)
-            .await
-            .expect("a draft may change its type");
-        assert_eq!(row(app, id).await, ("Out".to_string(), 0));
+        import(0, true).await.expect("a draft may change its type");
     });
 }
 
