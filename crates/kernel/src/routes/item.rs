@@ -798,10 +798,17 @@ async fn view_item(
         &mut context,
         &page_stylesheets,
         &crate::display::behaviour::scripts(&display.behaviours),
+        state.runtime().map_tiles.as_ref(),
     );
     // What the page builder's gather references draw needs, after the
     // item's own behaviours.
-    super::helpers::merge_page_assets(state.theme(), &mut context, &[], &page_scripts);
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &[],
+        &page_scripts,
+        state.runtime().map_tiles.as_ref(),
+    );
     // The page's root values (declared defaults when it has no page builder
     // content), for the item and page templates and every tile on the page.
     context.insert(
@@ -2692,6 +2699,7 @@ async fn preview_revision(
         &mut context,
         &page_stylesheets,
         &page_scripts,
+        state.runtime().map_tiles.as_ref(),
     );
     if let Some(page_root) = &page_root {
         context.insert("page_root", page_root);
@@ -2815,6 +2823,7 @@ async fn latest_version(
         &mut context,
         &page_stylesheets,
         &page_scripts,
+        state.runtime().map_tiles.as_ref(),
     );
     if let Some(page_root) = &page_root {
         context.insert("page_root", page_root);

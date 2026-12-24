@@ -1049,6 +1049,7 @@ pub async fn execute_and_render(
         &mut context,
         &page_assets.stylesheets,
         &page_assets.scripts,
+        state.runtime().map_tiles.as_ref(),
     );
     if !params.feeds.is_empty() {
         let mut feeds = params.feeds.clone();

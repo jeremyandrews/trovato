@@ -79,9 +79,10 @@ No `sessionStorage`, IndexedDB, Cache API or service worker anywhere in
 | `www.youtube-nocookie.com` | The page builder's YouTube component (`templates/pb/you-tube-embed.html`), an iframe with no click to load | Visitors of a page using that component | Today nothing: the CSP has no `frame-src`, so the frame is blocked |
 | `youtube.com`, `player.vimeo.com` | Block editor embed blocks (`crates/kernel/src/content/block_render.rs`), an iframe of the URL as given | Visitors of an item with an embed block | Today nothing, blocked by the same CSP |
 | `challenges.cloudflare.com` | `trovato_captcha` verifies a Turnstile token **from the server** | Nobody's browser: the widget script is not loaded by any code yet | n/a |
+| `tile.openstreetmap.org`, or the tile server `MAP_TILE_URL` names | A map (B627): the `map` look, or a plugin's page with the map markup, when the map comes near the window (`static/js/behaviours/map.js`, [display.md](display.md), "Maps") | Visitors of a page with a map, and only of such a page | IP address, user agent, the page's origin as `Referer` (the policy is `strict-origin-when-cross-origin`), and which tiles are asked for, which tells the server roughly where on the map the visitor looked |
 
 Not present anywhere: analytics or tag managers, advertising, social buttons,
-Gravatar, maps, unpkg, cdnjs, or any AI provider called from the browser. The
+Gravatar, unpkg, cdnjs, or any AI provider called from the browser. The
 search page loads Pagefind and `scolta.js` from the site itself; its AI expand,
 summary and follow up calls go to the site's own `/api/v1/search/*`, and the
 kernel calls the AI provider from the server. Search statistics are reported
@@ -99,7 +100,10 @@ The Content-Security-Policy is one fixed string built at startup
 (`crates/kernel/src/middleware/security_headers.rs`):
 `default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'`.
 It is the reason no third party frame can load today and no third party
-script other than the pinned Editor.js files on jsDelivr. Two settings change that: `CSP_REPORT_ONLY`
+script other than the pinned Editor.js files on jsDelivr. One response
+extension adds a source: a page with a map gets the tile server's origin in
+`img-src` (`MapPolicy`), and no other page does, a page cache hit included;
+Leaflet itself is served from the site (`static/vendor/leaflet/`). Two settings change that: `CSP_REPORT_ONLY`
 stops enforcing the policy, so the YouTube and Vimeo frames above would load,
 and `CSP_REPORT_URI` makes browsers send violation reports to whatever address
 it names. An operator who sets either owes it a line in the notice.
@@ -110,6 +114,35 @@ expansion, summaries, follow ups and the members' chat; the mail provider
 (SMTP or `trovato_mail_postmark`); the CDN purge API (it receives URLs, not
 visitors' data); and, when a member signs in with an outside account, the OIDC
 or OAuth provider the browser is sent to (`trovato_oidc_login`).
+
+### 2.3a Maps and the tile server (B627)
+
+A map is drawn in the visitor's browser from tiles, small images of the map,
+that the browser asks the tile server for directly: OpenStreetMap's own
+(`https://tile.openstreetmap.org`) unless the operator names another with
+`MAP_TILE_URL`, or none when that setting is empty, which switches maps off
+for the install ([display.md](display.md), "Maps"). So a page with a map
+sends the visitor's IP address, user agent and the site's origin to the tile
+server, and the tiles asked for say which part of the map the visitor looked
+at. A page without a map sends nothing: only a page that draws one has the
+tile server in its policy, and a map below the fold asks for no tile until
+the visitor scrolls near it. The kernel neither proxies nor stores tiles.
+OpenStreetMap's tile servers are run by the OpenStreetMap Foundation under
+its own privacy policy (<https://osmfoundation.org/wiki/Privacy_Policy>).
+
+There is no consent mechanism for third party content on `main` to register
+the tile server with: the gated scripts and "external media" choice of
+section 8.1 are designed, not built. When they are, the tile server is an
+"external media" source like an embedded video, and a map is drawn only after
+that choice; until then a site that needs consent for it (section 3.1, third
+party content) should not use maps, or should set `MAP_TILE_URL` empty.
+
+One sentence a site owner can put in the privacy notice:
+
+> Pages that show a map load the map's images from OpenStreetMap's tile
+> servers (or the tile service we name here), which receive your IP address
+> and browser details when your browser asks for them; the OpenStreetMap
+> Foundation's privacy policy applies to that data.
 
 ### 2.4 How this was confirmed
 
