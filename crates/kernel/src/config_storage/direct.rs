@@ -46,6 +46,9 @@ pub struct DirectConfigStorage {
     /// a tag write calls: loaded on the import's first tag or plugin status.
     /// Without it the status row is written as it is.
     lifecycle: Option<Arc<Lifecycle>>,
+    /// Where the themes are, for what each one offers. Without them only the
+    /// stock theme's settings are checked against its options.
+    themes_dirs: Vec<std::path::PathBuf>,
 }
 
 /// The plugins loaded from `config` when an import first needs their taps,
@@ -67,6 +70,7 @@ impl DirectConfigStorage {
             field_kinds: Arc::new(std::sync::OnceLock::new()),
             host_mode: false,
             lifecycle: None,
+            themes_dirs: Vec::new(),
         }
     }
 
@@ -81,6 +85,13 @@ impl DirectConfigStorage {
             config,
             state: tokio::sync::Mutex::new(None),
         }));
+        self
+    }
+
+    /// The same storage, checking the image settings of the themes in `dirs`
+    /// against what each offers.
+    pub fn with_themes(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.themes_dirs = dirs;
         self
     }
 
@@ -761,6 +772,17 @@ impl DirectConfigStorage {
     }
 
     async fn save_variable(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        // A theme's uploaded images are the site's own media, checked as on
+        // every other write of theme settings.
+        if crate::theme::uploads::names_images(key, value) {
+            let tenant = crate::tenant_scope::write_tenant();
+            let mut themes = vec![crate::theme::registry::ThemeInfo::stock()];
+            themes.extend(crate::theme::registry::discover(&self.themes_dirs));
+            crate::theme::uploads::import(&self.pool, &themes, tenant, key, value).await?;
+            crate::models::site_config::bump_for_key(key);
+            crate::models::site_config::purge_for_key(key);
+            return Ok(());
+        }
         if let Some(site) = crate::tenant_scope::site_host_tenant() {
             return crate::models::SiteConfig::set_for_tenant(&self.pool, key, value.clone(), site)
                 .await;

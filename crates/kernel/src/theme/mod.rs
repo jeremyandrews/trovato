@@ -20,6 +20,7 @@ pub mod settings;
 pub mod sheet;
 pub mod site_theme;
 pub mod tokens;
+pub mod uploads;
 pub mod venue;
 mod viewer;
 pub mod webfont;

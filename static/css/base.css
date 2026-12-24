@@ -1328,6 +1328,68 @@ pre .tok-comment { color: var(--code-comment); }
     margin-top: 0.25rem;
 }
 
+/* The site's own logo (templates/elements/site-logo.html) and header image
+   (templates/elements/header-image.html), the same boxes in every theme
+   (docs/design/themes.md, "Image boxes"). The logo keeps its own shape. */
+.site-logo {
+    max-height: 3rem;
+    max-width: 16rem;
+    width: auto;
+    height: auto;
+    vertical-align: middle;
+}
+
+.site-logo__text {
+    line-height: 1.3;
+}
+
+/* One of the pair shows: the light mode one, unless the page is dark. The
+   selectors are the ones a palette's dark colours are declared for. */
+.site-logo--dark {
+    display: none;
+}
+
+:root[data-scheme=dark] .site-logo--light,
+:root[data-scheme-default=dark]:not([data-scheme]) .site-logo--light {
+    display: none;
+}
+
+:root[data-scheme=dark] .site-logo--dark,
+:root[data-scheme-default=dark]:not([data-scheme]) .site-logo--dark {
+    display: inline-block;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root[data-scheme=device] .site-logo--light,
+    :root[data-scheme-default=device]:not([data-scheme]) .site-logo--light {
+        display: none;
+    }
+
+    :root[data-scheme=device] .site-logo--dark,
+    :root[data-scheme-default=device]:not([data-scheme]) .site-logo--dark {
+        display: inline-block;
+    }
+}
+
+.site-header-image__photo {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 40vh;
+    aspect-ratio: 3 / 1;
+    object-fit: cover;
+}
+
+@media (max-width: 40rem) {
+    .site-logo {
+        max-height: 2.25rem;
+    }
+
+    .site-header-image__photo {
+        aspect-ratio: 2 / 1;
+    }
+}
+
 /* The main column and the sidebar of templates/page.html, which every theme
    that keeps that template renders. Layout, not look: a theme without these
    rules gets its sidebar under the content at full width on every screen. */
