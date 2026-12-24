@@ -21,7 +21,7 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::smtp_sink::SmtpSink;
-use common::{TestApp, defer_cleanup, extract_cookies, form_fields, form_in, run_test};
+use common::{TestApp, defer_cleanup, extract_cookies, form_fields, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -60,6 +60,8 @@ fn fixture() -> &'static Fixture {
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
                     config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                    // A public address, or the kernel sends no account mail.
+                    config.site_url = format!("https://{NETWORK_HOST}");
                     config.smtp_host = Some("127.0.0.1".to_string());
                     config.smtp_port = port;
                     config.smtp_encryption = "none".to_string();
@@ -264,7 +266,6 @@ struct Browser {
 
 struct Answer {
     status: StatusCode,
-    location: Option<String>,
     body: String,
 }
 
@@ -316,17 +317,11 @@ impl Browser {
             )
             .await;
         let status = response.status();
-        let location = response
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
         let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
             .await
             .expect("read body");
         Answer {
             status,
-            location,
             body: String::from_utf8_lossy(&bytes).into_owned(),
         }
     }
@@ -641,6 +636,24 @@ fn an_owner_manages_the_accounts_of_their_own_site() {
     });
 }
 
+/// `html` without what differs on every answer: the id asked for and the
+/// page's own CSRF token.
+fn comparable(html: &str, id: Uuid) -> String {
+    let html = html.replace(&id.to_string(), "ID");
+    let marker = r#"name="csrf-token" content=""#;
+    match html.split_once(marker) {
+        Some((before, rest)) => {
+            let after = rest.split_once('"').map_or("", |(_, after)| after);
+            let token = &rest[..rest.len() - after.len()];
+            format!(
+                "{before}{}",
+                after.replace(token.trim_end_matches('"'), "TOKEN")
+            )
+        }
+        None => html,
+    }
+}
+
 /// Every action on an account of B or of the network answers as one on an id
 /// nobody has, and changes nothing.
 #[test]
@@ -669,6 +682,8 @@ fn an_account_of_another_site_or_the_network_answers_like_no_account() {
         let author = role_id(&a, "author").await;
         let values = edit_fields("mallory", "mallory@bg138-people.invalid", false, &[author]);
 
+        // Locked, so her page has the unlock form.
+        lock(&a.host, a.tenant, "alice").await;
         let nobody = Uuid::now_v7();
         for (action, page, form, fields) in [
             (
@@ -685,25 +700,17 @@ fn an_account_of_another_site_or_the_network_answers_like_no_account() {
             let mut answers = Vec::new();
             for id in [nobody, alice_b.id, network.id, b.owner, Uuid::nil()] {
                 let path = format!("/admin/people/{id}/{action}");
-                // The unlock form is on an account's page only while it is
-                // locked; the reset form's token and build id serve as well
-                // to reach the lookup, or are refused alike.
                 let html = owner.page(page).await;
-                let from = if form_in(&html, form).is_some() {
-                    form
-                } else {
-                    RESET_FORM
-                };
                 let posted = owner
-                    .post(&path, format!("{}&{fields}", form_fields(&html, from)))
+                    .post(&path, format!("{}&{fields}", form_fields(&html, form)))
                     .await;
                 let shown = owner.get(&path).await;
                 answers.push((
                     id,
                     posted.status,
-                    posted.body.replace(&id.to_string(), "ID"),
+                    comparable(&posted.body, id),
                     shown.status,
-                    shown.body.replace(&id.to_string(), "ID"),
+                    comparable(&shown.body, id),
                 ));
             }
             let (_, post_status, post_body, get_status, get_body) = answers[0].clone();
@@ -979,7 +986,11 @@ fn an_owner_unlocks_an_account_from_the_list_and_from_its_page() {
             let there = lock(&a.host, a.tenant, typed).await;
             let html = owner.page(page).await;
             assert!(html.contains("Sign in is locked until"), "{page}: {html}");
-            assert!(html.contains("<time datetime="), "{page} says until when");
+            let until = html.split("Sign in is locked until ").nth(1).unwrap();
+            assert!(
+                until[..60.min(until.len())].contains(':'),
+                "{page} says until when"
+            );
             assert!(!html.contains(&there.ip), "{page} shows no address");
 
             // Without the token nothing is cleared.
@@ -1139,12 +1150,10 @@ fn a_network_administrator_unlocks_a_network_account() {
 
         let visitor = Browser::anonymous(NETWORK_HOST);
         let ordinary = Browser::sign_in(NETWORK_HOST, &plain.name).await;
-        let refused = visitor.post(&unlock, String::new()).await;
-        assert!(
-            refused
-                .location
-                .is_some_and(|l| l.starts_with("/user/login")),
-            "a visitor is sent to sign in"
+        assert_eq!(
+            visitor.post(&unlock, String::new()).await.status,
+            StatusCode::FORBIDDEN,
+            "a visitor is asked to sign in"
         );
         assert_eq!(
             ordinary.post(&unlock, String::new()).await.status,

@@ -1,8 +1,8 @@
-//! Admin if !listed.insert(derived.name.clone()) {outes for user, role, and permission management.
+//! Admin routes for user, role, and permission management.
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Form, Router};
 use tower_sessions::Session;
 
@@ -11,6 +11,7 @@ use crate::form::{FormElement, ValidationError};
 use crate::models::role::KERNEL_PERMISSIONS;
 use crate::models::role::well_known::{ANONYMOUS_ROLE_ID, AUTHENTICATED_ROLE_ID};
 use crate::models::{CreateUser, UpdateUser, User};
+use crate::services::people::{self, Authority, may_act_on};
 use crate::state::AppState;
 
 use super::admin_form;
@@ -20,6 +21,7 @@ use super::helpers::{
     render_error, render_forbidden, render_not_found, render_server_error, require_permission,
     validate_password, validate_username,
 };
+use super::web_tool;
 
 /// The add and edit user form.
 const USER_FORM_ID: &str = "user_form";
@@ -27,6 +29,11 @@ const USER_FORM_ID: &str = "user_form";
 const USER_DELETE_FORM_ID: &str = "user_delete_form";
 /// The account cancellation form, with its cancellation methods.
 const USER_CANCEL_FORM_ID: &str = "user_cancel_form";
+/// The form that clears an account's sign in lock: on the account's page,
+/// and once on the list, for the button of every locked row.
+const USER_UNLOCK_FORM_ID: &str = "user_unlock_form";
+/// The form that mails an account of a site a password reset.
+const USER_RESET_FORM_ID: &str = "user_password_reset_form";
 /// The add and edit role form.
 const ROLE_FORM_ID: &str = "role_form";
 /// The confirmation that deletes a role.
@@ -108,115 +115,14 @@ struct RoleRow {
 }
 
 // =============================================================================
-// Delegation
-// =============================================================================
-
-/// What an actor may hand out, take away, or act on through these screens.
-///
-/// `administer users` is a grantable permission, and everything these screens
-/// write is made of permissions: a role carries them, an account holds them, the
-/// grid assigns them. So one rule covers all of it: a non-administrator may act only
-/// within the permissions they already hold, and can hand out what they have
-/// and no more. An administrator is unrestricted, as they are everywhere else.
-///
-/// The rule is applied to a role's membership ([`plan_role_membership`]), to a
-/// role's deletion ([`delete_role`]), to each box on the permission grid
-/// ([`save_permissions`]), and to an account ([`may_act_on`]). It lives here, in
-/// [`Authority::covers`], so the four cannot drift apart.
-enum Authority {
-    /// An administrator.
-    Unrestricted,
-    /// Anyone else: exactly the permissions they hold.
-    Holds(std::collections::HashSet<String>),
-}
-
-impl Authority {
-    /// The actor's authority, loaded once per request.
-    ///
-    /// An error is returned rather than an empty set so that every caller has
-    /// to decide, visibly, to refuse.
-    async fn of(state: &AppState, actor: &User) -> anyhow::Result<Self> {
-        if state.permissions().is_administrator(actor).await {
-            return Ok(Self::Unrestricted);
-        }
-        Ok(Self::Holds(
-            state.permissions().user_permissions(actor).await?,
-        ))
-    }
-
-    /// Whether this authority may grant, revoke or delete `role`: a role with
-    /// the every permission setting only an administrator may, whatever its
-    /// listed permissions; any other role by the permissions it lists.
-    fn covers_role(&self, role: &crate::models::Role, permissions: &[String]) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::Holds(_) => !role.is_admin && self.covers(permissions),
-        }
-    }
-
-    /// Whether every one of `permissions` is within this authority.
-    fn covers<'a>(&self, permissions: impl IntoIterator<Item = &'a String>) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::Holds(held) => permissions.into_iter().all(|p| held.contains(p)),
-        }
-    }
-}
-
-/// Whether `user` holds a role with the every permission setting, whoever
-/// is asking: the target of an action, not the actor, so a token's narrowing
-/// does not apply. Fails closed to `true`, the more protected answer, when
-/// the roles cannot be read.
-async fn holds_administrator_role(state: &AppState, user: &User) -> bool {
-    match state.permissions().user_access(user).await {
-        Ok(access) => access.is_admin,
-        Err(e) => {
-            tracing::error!(error = %e, user = %user.id, "failed to load a user's roles");
-            true
-        }
-    }
-}
-
-/// Whether `actor` may edit, reset, block or delete `target`.
-///
-/// The [`Authority`] rule applied to a person instead of a role: an administrator may
-/// act on anyone; nobody else may act on an administrator, whose authority is not a
-/// set of permissions at all; otherwise the actor must hold every permission the
-/// target holds. Without this, `administer users` reached every account on the
-/// site through the password and email fields, administrators included.
-///
-/// Fails closed: a permission set that cannot be loaded is a refusal.
-async fn may_act_on(state: &AppState, actor: &User, target: &User) -> bool {
-    if state.permissions().is_administrator(actor).await {
-        return true;
-    }
-    if holds_administrator_role(state, target).await {
-        return false;
-    }
-
-    let authority = match Authority::of(state, actor).await {
-        Ok(authority) => authority,
-        Err(e) => {
-            tracing::error!(error = %e, actor = %actor.id, "failed to load the actor's permissions");
-            return false;
-        }
-    };
-    match state.permissions().user_permissions(target).await {
-        Ok(target_permissions) => authority.covers(&target_permissions),
-        Err(e) => {
-            tracing::error!(error = %e, target = %target.id, "failed to load the target's permissions");
-            false
-        }
-    }
-}
-
-// =============================================================================
 // User Management
 // =============================================================================
 
 /// Session key for the warning the user list shows after an administrator
 /// creates an account an access rule blocks.
 const ACCESS_RULE_WARNING_KEY: &str = "admin_user_access_rule_warning";
+/// Session key for what the list or an account's page says was just done.
+const PEOPLE_NOTICE_KEY: &str = "admin_people_notice";
 
 /// The people listing's sortable columns: key and SQL.
 const USER_SORTS: &[(&str, &str)] = &[
@@ -233,7 +139,7 @@ async fn list_users(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer users").await {
+    let user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -244,7 +150,10 @@ async fn list_users(
     // The role and status filters, as Drupal's people list has them. The
     // anonymous and authenticated roles are everyone's, so they filter
     // nothing and are not offered.
-    let roles: Vec<crate::models::Role> = crate::models::Role::list(state.db())
+    // On a site's own host they are the site's own roles.
+    let roles: Vec<crate::models::Role> = state
+        .roles()
+        .offered()
         .await
         .unwrap_or_default()
         .into_iter()
@@ -286,7 +195,9 @@ async fn list_users(
     // (a label names one role), so renaming either still hides it.
     let shown: std::collections::HashSet<&str> = roles.iter().map(|r| r.name.as_str()).collect();
     if !ids.is_empty() {
-        for (id, name) in crate::models::Role::names_for_users(state.db(), &ids)
+        for (id, name) in state
+            .roles()
+            .labels_for(&ids, &roles)
             .await
             .unwrap_or_default()
         {
@@ -337,8 +248,21 @@ async fn list_users(
         Err(response) => return response,
     };
     let warning: Option<String> = session.remove(ACCESS_RULE_WARNING_KEY).await.ok().flatten();
+    let notice: Option<String> = session.remove(PEOPLE_NOTICE_KEY).await.ok().flatten();
+    let locked_until = locked_until(&state, &users).await;
 
     let mut context = tera::Context::new();
+    if !locked_until.is_empty() {
+        // One form for every locked row's button, which names its account by
+        // `formaction`.
+        let form = crate::form::Form::new(USER_UNLOCK_FORM_ID).action("/admin/people");
+        match admin_form::render(&state, &session, &user, form, &[]).await {
+            Ok(html) => context.insert("unlock_form", &html),
+            Err(response) => return response,
+        }
+    }
+    context.insert("locked_until", &locked_until);
+    context.insert("notice", &notice);
     context.insert("warning", &warning);
     context.insert("users", &users);
     // Each row's state, as every listing shows one (`ListState`).
@@ -364,6 +288,26 @@ async fn list_users(
         context,
     )
     .await
+}
+
+/// When the sign in lock of each locked account among `users` ends, a Unix
+/// time by account id. Redis holds the locks: when it cannot be read the
+/// page is shown without them.
+async fn locked_until(state: &AppState, users: &[User]) -> std::collections::HashMap<String, i64> {
+    let now = chrono::Utc::now().timestamp();
+    match state.lockout().account_locks(users).await {
+        Ok(locks) => locks
+            .into_iter()
+            .map(|(id, seconds)| {
+                let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+                (id.to_string(), now.saturating_add(seconds))
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read the sign in locks");
+            std::collections::HashMap::new()
+        }
+    }
 }
 
 /// A Cancel link back to `href`, styled as the secondary button beside a
@@ -476,11 +420,13 @@ fn user_form(
         let mut fieldset = FormElement::fieldset()
             .title("Roles")
             .description("A role grants its permissions to every user who holds it.")
-            .weight(5)
-            .child(
+            .weight(5);
+        if let Some(see_permissions) = links.see_permissions {
+            fieldset = fieldset.child(
                 "see_permissions",
-                FormElement::markup(links.see_permissions).weight(0),
+                FormElement::markup(see_permissions).weight(0),
             );
+        }
         for (weight, role) in (1..).zip(roles) {
             let id = role.id.to_string();
             fieldset = fieldset.child(
@@ -515,7 +461,8 @@ fn user_form(
 /// The links the user form carries, already translated: see [`user_form`].
 struct UserFormLinks {
     cancel: String,
-    see_permissions: String,
+    /// `None` on a site's own host, where the page is not the owner's.
+    see_permissions: Option<String>,
     cancel_account: String,
 }
 
@@ -529,7 +476,7 @@ async fn render_user_form(
     values: &UserValues,
     errors: &[ValidationError],
 ) -> Response {
-    let roles = state.roles().list().await.unwrap_or_default();
+    let roles = state.roles().offered().await.unwrap_or_default();
     let viewer = super::helpers::user_context_for(state, actor).await;
     let path = match editing {
         Some(id) => format!("/admin/people/{id}/edit"),
@@ -538,10 +485,12 @@ async fn render_user_form(
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &path).await;
     let links = UserFormLinks {
         cancel: cancel_link(state, actor, "/admin/people", "Cancel").await,
-        see_permissions: format!(
-            r#"<p><a href="/admin/people/permissions">{}</a></p>"#,
-            text.html("See the permissions", &[])
-        ),
+        see_permissions: people::site().is_none().then(|| {
+            format!(
+                r#"<p><a href="/admin/people/permissions">{}</a></p>"#,
+                text.html("See the permissions", &[])
+            )
+        }),
         cancel_account: match editing {
             Some(id) => format!(
                 r#"<p class="user-form__cancel-account"><a href="/admin/people/{id}/cancel">{}</a></p>"#,
@@ -563,6 +512,11 @@ async fn render_user_form(
     context.insert("user_name", &values.name);
     context.insert("path", &path);
     if let Some(id) = editing {
+        if let Err(response) =
+            add_sign_in_card(state, session, &viewer, &text, id, &mut context).await
+        {
+            return response;
+        }
         // Local task tabs for user edit pages (hardcoded + plugin-registered)
         context.insert(
             "local_tasks",
@@ -578,11 +532,65 @@ async fn render_user_form(
     render_admin_template(state, &viewer, "admin/user-form.html", context).await
 }
 
+/// Put the "Sign in" card of the account `id` in `context`: until when its
+/// sign in is locked, with the form that unlocks it, and on a site's own host
+/// the form that mails it a password reset.
+async fn add_sign_in_card(
+    state: &AppState,
+    session: &Session,
+    viewer: &crate::tap::UserContext,
+    text: &super::admin_nav::AdminText,
+    id: uuid::Uuid,
+    context: &mut tera::Context,
+) -> Result<(), Response> {
+    let notice: Option<String> = session.remove(PEOPLE_NOTICE_KEY).await.ok().flatten();
+    context.insert("notice", &notice);
+    let Some(account) = state
+        .users()
+        .find_by_id(id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|account| !account.is_service())
+    else {
+        return Ok(());
+    };
+    if let Some(until) = locked_until(state, std::slice::from_ref(&account))
+        .await
+        .get(&id.to_string())
+    {
+        let form = crate::form::Form::new(USER_UNLOCK_FORM_ID)
+            .action(format!("/admin/people/{id}/unlock"))
+            .element(
+                "op",
+                FormElement::submit("Unlock")
+                    .attribute("class", "button--primary")
+                    .weight(10),
+            );
+        let html = admin_form::render_in(state, session, viewer, text, form, &[]).await?;
+        context.insert("unlock_form", &html);
+        context.insert("locked_until", until);
+    }
+    if people::site().is_some() && account.mail_address().is_some() {
+        let form = crate::form::Form::new(USER_RESET_FORM_ID)
+            .action(format!("/admin/people/{id}/password-reset"))
+            .element(
+                "op",
+                FormElement::submit("Send password reset")
+                    .attribute("class", "button--secondary")
+                    .weight(10),
+            );
+        let html = admin_form::render_in(state, session, viewer, text, form, &[]).await?;
+        context.insert("reset_form", &html);
+    }
+    Ok(())
+}
+
 /// Show add user form.
 ///
 /// GET /admin/people/add
 async fn add_user_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, "administer users").await {
+    let user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -732,7 +740,7 @@ async fn add_user_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let current_user = match require_permission(&state, &session, "administer users").await {
+    let current_user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -807,6 +815,7 @@ async fn add_user_submit(
         Ok((user, changed)) => {
             state.users().created_with_status(&user, 1, &user_ctx).await;
             membership_committed(&state, user.id, &changed).await;
+            members_changed(&state);
             admin_form::submitted(&state, &current_user, &form_state, &posted).await;
             tracing::info!(name = %values.name, "user created");
             if values.notify && !state.account_mail_unavailable() {
@@ -910,7 +919,7 @@ async fn edit_user_form(
     session: Session,
     Path(user_id): Path<uuid::Uuid>,
 ) -> Response {
-    let current_user = match require_permission(&state, &session, "administer users").await {
+    let current_user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -926,11 +935,11 @@ async fn edit_user_form(
 
     let held: Vec<String> = state
         .roles()
-        .get_user_roles(user_id)
+        .held(user_id)
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|r| r.id.to_string())
+        .map(|id| id.to_string())
         .collect();
     let values = UserValues {
         name: target_user.name.clone(),
@@ -953,7 +962,7 @@ async fn edit_user_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let current_user = match require_permission(&state, &session, "administer users").await {
+    let current_user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1111,6 +1120,10 @@ async fn edit_user_submit(
         let plan =
             plan_role_membership(&state, &current_user, user_id, false, &submitted_roles).await?;
         let mut tx = state.db().begin().await?;
+        // Taken before the account's row, as a deletion takes it, so the two
+        // wait for each other. What this saves is refused by the guards of
+        // the statements that block and demote.
+        crate::services::site_roles::OwnerGuard::begin(&mut tx).await?;
         let Some(updated) = state
             .users()
             .update_in(&mut tx, user_id, input, &user_ctx)
@@ -1171,6 +1184,9 @@ async fn edit_user_submit(
     // Committed: now what cannot roll back.
     state.users().updated(&updated, &user_ctx).await;
     membership_committed(&state, user_id, &changed).await;
+    if !changed.is_empty() {
+        members_changed(&state);
+    }
     admin_form::submitted(&state, &current_user, &form_state, &posted).await;
     if password_set {
         state
@@ -1302,7 +1318,7 @@ async fn delete_user_form(
     session: Session,
     Path(user_id): Path<uuid::Uuid>,
 ) -> Response {
-    let current_user = match require_permission(&state, &session, "administer users").await {
+    let current_user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1349,7 +1365,7 @@ async fn delete_user(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let current_user = match require_permission(&state, &session, "administer users").await {
+    let current_user = match require_permission(&state, &session, people::permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1402,6 +1418,126 @@ async fn delete_user(
             render_server_error("Failed to delete user.")
         }
     }
+}
+
+/// Clear an account's sign in lock.
+///
+/// POST /admin/people/{id}/unlock
+async fn unlock_user(
+    State(state): State<AppState>,
+    session: Session,
+    Path(user_id): Path<uuid::Uuid>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let (actor, form_state) =
+        match account_action(&state, &session, &posted, USER_UNLOCK_FORM_ID).await {
+            Ok(checked) => checked,
+            Err(response) => return response,
+        };
+    let output = match web_tool::run(
+        &state,
+        actor.id,
+        crate::tools::user_ops::USER_UNLOCK,
+        serde_json::json!({ "id": user_id }),
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(e) => {
+            return web_tool::refusal(
+                &e,
+                "You may not unlock an account holding permissions you do not.",
+            );
+        }
+    };
+    admin_form::submitted(&state, &actor, &form_state, &posted).await;
+    let name = account_name(&state, user_id).await;
+    let said = if output["was_locked"] == true {
+        "{name} can sign in again."
+    } else {
+        "{name} was not locked."
+    };
+    let notice = words(&state, Some(&actor), said, &[("name", &name)]).await;
+    let _ = session.insert(PEOPLE_NOTICE_KEY, notice).await;
+    // Back to where the button was.
+    if posted.get("from") == Some("list") {
+        Redirect::to("/admin/people").into_response()
+    } else {
+        Redirect::to(&format!("/admin/people/{user_id}/edit")).into_response()
+    }
+}
+
+/// Mail an account of the site the link that sets a new password: on a
+/// site's own host only.
+///
+/// POST /admin/people/{id}/password-reset
+async fn send_password_reset(
+    State(state): State<AppState>,
+    session: Session,
+    Path(user_id): Path<uuid::Uuid>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let (actor, form_state) =
+        match account_action(&state, &session, &posted, USER_RESET_FORM_ID).await {
+            Ok(checked) => checked,
+            Err(response) => return response,
+        };
+    let output = match web_tool::run(
+        &state,
+        actor.id,
+        crate::tools::user_ops::USER_PASSWORD_RESET_SEND,
+        serde_json::json!({ "id": user_id }),
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(e) => {
+            return web_tool::refusal(
+                &e,
+                "You may not reset the password of an account holding permissions you do not.",
+            );
+        }
+    };
+    admin_form::submitted(&state, &actor, &form_state, &posted).await;
+    let name = account_name(&state, user_id).await;
+    let said = if output["queued"] == true {
+        "A password reset link is on its way to {name}."
+    } else {
+        "A password reset link was sent to {name} a moment ago."
+    };
+    let notice = words(&state, Some(&actor), said, &[("name", &name)]).await;
+    let _ = session.insert(PEOPLE_NOTICE_KEY, notice).await;
+    Redirect::to(&format!("/admin/people/{user_id}/edit")).into_response()
+}
+
+/// Who posted `form_id`, one of the forms that act on an account at once,
+/// and its checked state; or the refusal.
+async fn account_action(
+    state: &AppState,
+    session: &Session,
+    posted: &PostedForm,
+    form_id: &str,
+) -> Result<(User, crate::form::FormState), Response> {
+    let actor = require_permission(state, session, people::permission_here()).await?;
+    match admin_form::check(state, session, &actor, posted, form_id, Vec::new()).await {
+        Ok(form_state) => Ok((actor, form_state)),
+        Err(Ok(errors)) => Err(admin_form::refused(&errors)),
+        Err(Err(response)) => Err(response),
+    }
+}
+
+/// The username of the account `id`, for a message about it.
+async fn account_name(state: &AppState, id: uuid::Uuid) -> String {
+    state
+        .users()
+        .find_by_id(id)
+        .await
+        .ok()
+        .flatten()
+        .map(|user| user.name)
+        .unwrap_or_default()
 }
 
 // =============================================================================
@@ -1466,7 +1602,7 @@ async fn cancel_refusal(
     session: &Session,
     target_id: uuid::Uuid,
 ) -> Result<(User, User), Response> {
-    let actor = require_permission(state, session, "administer users").await?;
+    let actor = require_permission(state, session, people::permission_here()).await?;
     // A service account (`system`, `deleted user`) is not a person who could
     // be cancelled: blocking it changes nothing, and unpublishing or
     // reassigning what it holds would undo what the kernel keeps there.
@@ -2388,44 +2524,34 @@ async fn plan_role_membership(
     target_id: uuid::Uuid,
     new_account: bool,
     submitted: &std::collections::HashMap<String, String>,
-) -> anyhow::Result<Vec<(uuid::Uuid, bool)>> {
-    let roles = state.roles().list().await?;
+) -> anyhow::Result<Vec<(crate::models::Role, bool)>> {
+    let roles = state.roles().offered().await?;
 
     let held: std::collections::HashSet<uuid::Uuid> = if new_account {
         std::collections::HashSet::new()
     } else {
-        state
-            .roles()
-            .get_user_roles(target_id)
-            .await?
-            .into_iter()
-            .map(|r| r.id)
-            .collect()
+        state.roles().held(target_id).await?
     };
 
     let mut changes = Vec::new();
-    // What the actor may delegate, loaded the first time it is needed; a
-    // administrator skips the query.
+    // What the actor may delegate, loaded the first time it is needed.
     let mut authority = None;
-    let is_administrator = state.permissions().is_administrator(actor).await;
-    for role in &roles {
+    for role in roles {
         let wanted = submitted.contains_key(&format!("role_{}", role.id));
         let currently = held.contains(&role.id);
         if wanted == currently {
             continue;
         }
 
-        if !is_administrator {
-            if authority.is_none() {
-                authority = Some(Authority::of(state, actor).await?);
-            }
-            let Some(authority) = authority.as_ref() else {
-                continue;
-            };
+        let authority = match &authority {
+            Some(authority) => authority,
+            None => authority.insert(Authority::of(state, actor).await?),
+        };
+        if !matches!(authority, Authority::Unrestricted) {
             // Fails closed: a role whose permissions cannot be read is one the
             // actor cannot be shown to hold.
             let may_delegate = match state.roles().get_permissions(role.id).await {
-                Ok(role_permissions) => authority.covers_role(role, &role_permissions),
+                Ok(role_permissions) => authority.covers_role(&role, &role_permissions),
                 Err(_) => false,
             };
             if !may_delegate {
@@ -2439,7 +2565,7 @@ async fn plan_role_membership(
             }
         }
 
-        changes.push((role.id, wanted));
+        changes.push((role, wanted));
     }
     Ok(changes)
 }
@@ -2452,17 +2578,21 @@ async fn apply_role_membership_in(
     state: &AppState,
     tx: &mut sqlx::PgConnection,
     target_id: uuid::Uuid,
-    plan: &[(uuid::Uuid, bool)],
+    plan: &[(crate::models::Role, bool)],
 ) -> anyhow::Result<Vec<crate::services::role::MembershipChange>> {
     let mut changed = Vec::new();
     // Additions first, so a form that swaps one administrator role for another
     // never passes through a state with none (the last administrator guard
     // checks after each removal).
-    for (role_id, _) in plan.iter().filter(|(_, wanted)| *wanted) {
-        changed.extend(state.roles().assign_in(tx, target_id, *role_id).await?);
-    }
-    for (role_id, _) in plan.iter().filter(|(_, wanted)| !*wanted) {
-        changed.extend(state.roles().remove_in(tx, target_id, *role_id).await?);
+    for adding in [true, false] {
+        for (role, wanted) in plan.iter().filter(|(_, wanted)| *wanted == adding) {
+            changed.extend(
+                state
+                    .roles()
+                    .set_membership_in(tx, target_id, role, *wanted)
+                    .await?,
+            );
+        }
     }
     Ok(changed)
 }
@@ -2479,6 +2609,14 @@ async fn membership_committed(
             .roles()
             .membership_committed(target_id, Some(change))
             .await;
+    }
+}
+
+/// Tell every server that a disabled site's members changed: its directory
+/// holds them, to let them in past the "not available" page.
+fn members_changed(state: &AppState) {
+    if people::site().is_some_and(|site| state.tenant_domains().is_disabled(site)) {
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
     }
 }
 
@@ -2868,6 +3006,11 @@ pub fn router() -> Router<AppState> {
             "/admin/people/{id}/cancel",
             get(cancel_form).post(cancel_submit),
         )
+        .route("/admin/people/{id}/unlock", post(unlock_user))
+        .route(
+            "/admin/people/{id}/password-reset",
+            post(send_password_reset),
+        )
         .route("/admin/people/roles", get(list_roles))
         .route(
             "/admin/people/roles/add",
@@ -2922,31 +3065,5 @@ mod tests {
             )),
             "{index}"
         );
-    }
-
-    fn held(names: &[&str]) -> Authority {
-        Authority::Holds(names.iter().map(|n| (*n).to_string()).collect())
-    }
-
-    fn set(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| (*n).to_string()).collect()
-    }
-
-    #[test]
-    fn a_administrator_covers_anything() {
-        assert!(Authority::Unrestricted.covers(&set(&["administer site", "anything"])));
-    }
-
-    #[test]
-    fn a_delegate_covers_only_what_they_hold() {
-        let authority = held(&["administer users", "access content"]);
-        assert!(authority.covers(&set(&["access content"])));
-        assert!(authority.covers(&set(&["administer users", "access content"])));
-        assert!(!authority.covers(&set(&["access content", "administer site"])));
-    }
-
-    #[test]
-    fn nothing_is_covered_by_anyone() {
-        assert!(held(&[]).covers(&set(&[])));
     }
 }

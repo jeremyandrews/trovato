@@ -80,6 +80,9 @@ pub struct Tool {
     execute: ExecuteFn,
     describe: Option<DescribeFn>,
     pub(super) input_gate: Option<InputGate>,
+    /// The permission that takes the place of `permission` on a site's own
+    /// host ([`Tool::on_a_site`]).
+    site_permission: Option<String>,
 }
 
 /// A check of the caller against the input, run after the permission check and
@@ -178,6 +181,7 @@ impl Tool {
             execute,
             describe: None,
             input_gate: None,
+            site_permission: None,
         }
     }
 
@@ -186,6 +190,15 @@ impl Tool {
     #[must_use]
     pub(super) fn with_input_gate(mut self, gate: InputGate) -> Self {
         self.input_gate = Some(gate);
+        self
+    }
+
+    /// On a site's own host the tool takes `permission` instead: for one that
+    /// reaches only that site's rows there, by a permission a site's role may
+    /// hold where the network's may not.
+    #[must_use]
+    pub(super) fn on_a_site(mut self, permission: &str) -> Self {
+        self.site_permission = Some(permission.to_string());
         self
     }
 
@@ -239,9 +252,14 @@ impl Tool {
         self.idempotent
     }
 
-    /// The site permission the caller must hold to see or call the tool.
+    /// The permission a caller must hold here: on a site's own host the one
+    /// [`Self::on_a_site`] names, when the tool has one. Every check and
+    /// every descriptor asks this.
     pub fn permission(&self) -> &str {
-        &self.permission
+        match &self.site_permission {
+            Some(permission) if crate::services::people::site().is_some() => permission,
+            _ => &self.permission,
+        }
     }
 
     /// The input schema (JSON Schema 2020-12, an object).
@@ -286,7 +304,7 @@ impl Tool {
             description: self.description.clone(),
             effect: self.effect,
             idempotent: self.idempotent,
-            permission: self.permission.clone(),
+            permission: self.permission().to_string(),
             input_schema: self.input_schema.clone(),
             output_schema: self.output_schema.clone(),
         }
@@ -362,6 +380,7 @@ impl Tool {
             execute,
             describe,
             input_gate: None,
+            site_permission: None,
         })
     }
 }
