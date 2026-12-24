@@ -2554,6 +2554,8 @@ case "$*" in
 esac
 STUB
 printf '#!/bin/sh\n' > "$WORK/pm/bin/sleep"
+# No case builds an image: setup-drills.sh stops here, after its token.
+printf '#!/bin/sh\nexit 1\n' > "$WORK/pm/bin/docker"
 chmod +x "$WORK/pm/bin"/*
 for site in trovato-rs network; do printf 'image: ${IMAGE}\nname: mail-${RUN}\n' > "$WORK/pm/sites/$site/mail-job.yaml.template"; done
 cp "$WORK/pm/sites/network/mail-job.yaml.template" "$WORK/pm/sites/third/"
