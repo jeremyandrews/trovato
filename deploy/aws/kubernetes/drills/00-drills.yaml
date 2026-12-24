@@ -1,0 +1,200 @@
+# The monthly drills (decisions 10 and 19 (part 3)): a namespace of their own,
+# with what the two jobs read and may do in the cluster. What they may do in
+# AWS is their roles' (modules/drills), through Pod Identity.
+# setup-drills.sh renders and applies this directory.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: trovato-drill
+  labels:
+    app.kubernetes.io/part-of: trovato
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: restore-drill
+  namespace: trovato-drill
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: failover-drill
+  namespace: trovato-drill
+automountServiceAccountToken: false
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: aws
+  namespace: trovato-drill
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: ${AWS_REGION}
+      role: ${DRILL_SECRETS_ROLE}
+---
+# A restored database holds the site's own roles and passwords.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: restore-drill
+  namespace: trovato-drill
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: aws
+  target:
+    name: restore-drill
+    creationPolicy: Owner
+  data:
+    - secretKey: PGUSER
+      remoteRef: { key: "${SECRET_PREFIX}/db-migrate", property: username }
+    - secretKey: PGPASSWORD
+      remoteRef: { key: "${SECRET_PREFIX}/db-migrate", property: password }
+    - secretKey: APP_USER
+      remoteRef: { key: "${SECRET_PREFIX}/db-app", property: username }
+    - secretKey: APP_PASSWORD
+      remoteRef: { key: "${SECRET_PREFIX}/db-app", property: password }
+---
+# An API token of an administrator of the site, for the load's admin pages and
+# writes.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: failover-drill
+  namespace: trovato-drill
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: aws
+  target:
+    name: failover-drill
+    creationPolicy: Owner
+  data:
+    - secretKey: LOAD_TOKEN
+      remoteRef: { key: "${LOAD_TOKEN_SECRET}", property: token }
+---
+# Nothing reaches the drills; they reach DNS, the restored database, HTTPS (the
+# AWS APIs, the cluster's, the load balancer) and the Pod Identity agent.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: drills
+  namespace: trovato-drill
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+        - port: 443
+        - port: 5432
+    - to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+      ports:
+        - port: 80
+---
+# What the failover drill does to nodes: cordon, drain, and replace one.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: trovato-failover-drill
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["karpenter.sh"]
+    resources: ["nodeclaims"]
+    verbs: ["get", "list", "delete"]
+  # kubectl drain: every pod on the node, through the disruption budgets.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: trovato-failover-drill
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: trovato-failover-drill
+subjects:
+  - kind: ServiceAccount
+    name: failover-drill
+    namespace: trovato-drill
+---
+# In the site it drills: see the servers, kill one.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: failover-drill
+  namespace: ${SITE}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["trovato"]
+    verbs: ["get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    resourceNames: ["trovato"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: failover-drill
+  namespace: ${SITE}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: failover-drill
+subjects:
+  - kind: ServiceAccount
+    name: failover-drill
+    namespace: trovato-drill
+---
+# Its results, one line a drill.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: failover-drill
+  namespace: trovato-drill
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["failover-drill-results"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: failover-drill
+  namespace: trovato-drill
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: failover-drill
+subjects:
+  - kind: ServiceAccount
+    name: failover-drill
+    namespace: trovato-drill

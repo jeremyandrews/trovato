@@ -46,7 +46,7 @@ need() {
 check_site() {
     [[ "$1" =~ ^[a-z][a-z0-9-]{1,18}[a-z0-9]$ ]] || die "'$1' is not a site name: 3 to 20 of a-z, 0-9 and -, starting with a letter"
     case "$1" in
-        default | dba | shared | external-secrets | trovato-dba | kube-* | eks-* | amazon-* | aws-*)
+        default | dba | drill | shared | external-secrets | trovato-dba | trovato-drill | kube-* | eks-* | amazon-* | aws-*)
             die "'$1' is a name the platform uses itself (modules/site)" ;;
         # The site is also its database's name: never one Postgres or RDS has.
         postgres | template0 | template1 | rdsadmin)
@@ -178,25 +178,32 @@ smtp_password() {
     printf '%s' "$out"
 }
 
-# Read the Postmark server token into POSTMARK_TOKEN: from the file after
-# --postmark-token-file, or typed at a prompt that does not show it. An
+# Print a secret an operator gives: read_typed <flag> <what> <pattern> [args].
+# From the file after the flag, or typed at a prompt that does not show it. An
 # argument is refused without being repeated: it would be in the shell's
 # history and every process list, and an error is often pasted somewhere.
-read_postmark_token() {
-    POSTMARK_TOKEN=""
-    if [[ $# -eq 2 && "$1" == --postmark-token-file ]]; then
-        [[ -r "$2" ]] || die "cannot read the file after --postmark-token-file"
-        POSTMARK_TOKEN="$(tr -d '[:space:]' <"$2")"
+read_typed() {
+    local flag="$1" what="$2" pattern="$3" value=""
+    shift 3
+    if [[ $# -eq 2 && "$1" == "$flag" ]]; then
+        [[ -r "$2" ]] || die "cannot read the file after $flag"
+        value="$(tr -d '[:space:]' <"$2")"
     elif [[ $# -ne 0 ]]; then
-        die "usage: $(basename "$0") [--postmark-token-file <file>] (never the token itself: it would stay in the shell's history)"
+        die "unknown argument: give $flag <file>, never the token itself, which would stay in the shell's history"
     elif [[ -t 0 ]]; then
-        read -rsp "Postmark server token (Postmark, the server's API Tokens page): " POSTMARK_TOKEN
+        read -rsp "$what: " value
         echo >&2
     else
-        die "no terminal to ask for the Postmark server token: give --postmark-token-file <file>"
+        die "no terminal to ask for $what: give $flag <file>"
     fi
-    [[ "$POSTMARK_TOKEN" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] ||
-        die "that is not a Postmark server token (8-4-4-4-12 hexadecimal digits)"
+    [[ "$value" =~ $pattern ]] || die "that is not $what"
+    printf '%s' "$value"
+}
+
+# The Postmark server token, 8-4-4-4-12 hexadecimal digits.
+read_postmark_token() {
+    POSTMARK_TOKEN="$(read_typed --postmark-token-file "a Postmark server token (Postmark, the server's API Tokens page)" \
+        '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' "$@")" || exit 1
 }
 
 # Print a JSON object with fields set and its others kept:
@@ -234,4 +241,17 @@ mail_route() {
     [[ "$route" =~ ^(builtin|plugin:[a-z0-9_]+)(,(builtin|plugin:[a-z0-9_]+))*$ ]] ||
         die "$1 in $routes must be a chain of providers, such as plugin:trovato_mail_postmark"
     printf '%s' "$route"
+}
+
+# Log docker in to an ECR registry with a config of this run's own, in the
+# private directory: nothing is left in the operator's credential store.
+ecr_login() { # ecr_login <registry> <region>
+    local token
+    export DOCKER_CONFIG="$PRIVATE_DIR/docker"
+    mkdir -p "$DOCKER_CONFIG"
+    if [[ -d "$HOME/.docker/cli-plugins" && ! -e "$DOCKER_CONFIG/cli-plugins" ]]; then
+        ln -s "$HOME/.docker/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
+    fi
+    token="$(aws ecr get-login-password --region "$2")" || die "no ECR login"
+    printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$1" "$(printf 'AWS:%s' "$token" | base64 | tr -d '\n')" >"$DOCKER_CONFIG/config.json"
 }

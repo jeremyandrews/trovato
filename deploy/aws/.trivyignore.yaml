@@ -11,12 +11,16 @@ misconfigurations:
       - kubernetes/site/migrate-job.yaml
       - kubernetes/site/mail-job.yaml
       - kubernetes/site/85-cron.yaml
+      - kubernetes/drills/restore.yaml
+      - kubernetes/drills/failover.yaml
     statement: >-
-      The image is the ${IMAGE} placeholder, which render-site.sh, deploy.sh and mail-setup.sh
-      fill only with repository@sha256:digest (they refuse a tag): pinned harder
-      than any tag.
+      The image is a placeholder (${IMAGE}, ${OPS_IMAGE}), which
+      render-site.sh, deploy.sh, mail-setup.sh and setup-drills.sh fill only
+      with repository@sha256:digest: pinned harder than any tag.
   - id: KSV-0011
     paths:
+      - kubernetes/drills/restore.yaml
+      - kubernetes/drills/failover.yaml
       - kubernetes/site/50-deployment.yaml
       - kubernetes/site/migrate-job.yaml
       - kubernetes/site/mail-job.yaml
@@ -34,3 +38,20 @@ misconfigurations:
     statement: >-
       Matched on the key names SMTP_PORT and SMTP_FROM_EMAIL: a port number and
       a public sender address. The SMTP credentials are in the Secret.
+  - id: KSV-0125
+    paths:
+      - kubernetes/drills/restore.yaml
+    statement: >-
+      Valkey for the restored copy, from the project's own repository on ECR
+      Public, pinned by digest. It holds nothing and only the pod reaches it.
+  - id: KSV-0048
+    paths:
+      - kubernetes/drills/00-drills.yaml
+    statement: >-
+      Killing a server is the failover drill (decision 19). The role is limited
+      to pods in the one site it drills.
+  - id: KSV-0049
+    paths:
+      - kubernetes/drills/00-drills.yaml
+    statement: >-
+      One ConfigMap, by name, in the drills' own namespace: the results.

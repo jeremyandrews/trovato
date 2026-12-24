@@ -144,12 +144,17 @@ export AWS_REGION=eu-south-1 DBA_READER_ROLE=arn:aws:iam::111122223333:role/trov
 for f in 00-dba.yaml create-site-job.yaml; do
     bash -c "source '$AWS/scripts/lib.sh'; render '$AWS/kubernetes/dba/$f'" >"$WORK/dba-$f"
 done
+# The monthly drills, of the hosted site.
+IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:$(printf '0%.0s' $(seq 64))" \
+    OPS_IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/ops@sha256:$(printf '0%.0s' $(seq 64))" \
+    INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" SITES_DIR="$WORK/sites" \
+    bash "$AWS/scripts/setup-drills.sh" network --render "$WORK/drills"
 # Nothing left unfilled anywhere.
-if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml; then
+if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$WORK"/drills/*.yaml; then
     echo "a placeholder was left unfilled"; exit 1
 fi
 "$KUBECONFORM" -strict -summary -cache "$SCHEMA_CACHE" -skip "$SKIP_KINDS" \
-    "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
+    "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$WORK"/drills/*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
 
 step "render-site.sh: a plain site byte for byte, a hosted site, wildcard and multi zone hosts"
 bash "$AWS/scripts/test-render-site.sh"
@@ -159,6 +164,9 @@ bash "$AWS/scripts/test-load-network.sh"
 
 step "build-network-image.sh against a fake docker and aws"
 bash "$AWS/scripts/test-build-network-image.sh"
+
+step "the drills against a fake aws, kubectl and curl"
+bash "$AWS/scripts/test-failover-drill.sh"
 
 step "create-site.sql against PostgreSQL 16, as a master that is not a superuser"
 bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE
@@ -213,7 +221,7 @@ fi
 
 step "no static AWS key, pinned base images"
 "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
-"$ROOT/scripts/ci-check-pinned-images.sh"
+"$ROOT/scripts/ci-check-pinned-images.sh" "$ROOT/Dockerfile" "$AWS/ops/Dockerfile"
 
 step "deploy/hosted: shellcheck, the catalogue build and the site setups"
 shellcheck "$ROOT"/deploy/hosted/*.sh "$ROOT"/deploy/hosted/sites/*/*.sh

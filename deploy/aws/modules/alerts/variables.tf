@@ -40,6 +40,12 @@ variable "morning_emails" {
   default     = []
 }
 
+variable "drill_role_patterns" {
+  description = "Session ARN patterns of the monthly drills' roles (modules/drills). The restore drill deletes the database it restored (IAM lets it delete no other), which is neither a page nor a morning item."
+  type        = list(string)
+  default     = []
+}
+
 variable "aws_service_role_patterns" {
   description = "Session ARN patterns of AWS service linked roles, whose changes do not page and send no morning item unless the same pattern is also an operator (AWSServiceRoleForSSO is). Null means every AWSServiceRoleFor* session in this account."
   type        = list(string)

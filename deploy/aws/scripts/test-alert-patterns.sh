@@ -55,6 +55,7 @@ module "regional" {
   account_id             = "$ACCT"
   global                 = false
   operator_role_patterns = local.operators
+  drill_role_patterns    = ["arn:aws:sts::$ACCT:assumed-role/trovato-drill-*/*"]
 }
 
 locals {
@@ -150,6 +151,16 @@ check "b) ...and pages nobody" ssoprov "-page-" ""
 # BG16e: the SMTP user's rule is only where SES is on.
 event smtpapi aws.s3 "$API" s3.amazonaws.com ListBuckets IAMUser "arn:aws:iam::$ACCT:user/smtp" "" '{readOnly: true, userIdentity: {userName: "trovato-ses-smtp"}}'
 check "g) the SMTP key against an API pages where SES is on, and has no rule where it is off" smtpapi "-page-" "g-page-smtp-key-used-on-an-api"
+
+# BG16e: the restore drill deletes its own copy of the database unannounced;
+# anyone else's deletion, and anything else that role did, still pages.
+DRILL="arn:aws:sts::$ACCT:assumed-role/trovato-drill-restore/eks-trovato"
+event drilldelete aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "$DRILL"
+event otherdelete aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "arn:aws:sts::$ACCT:assumed-role/CiRole/run"
+event drillrule aws.events "$API" events.amazonaws.com DeleteRule AssumedRole "$DRILL"
+check "h) the restore drill deleting its copy alerts nobody" drilldelete "-" ""
+check "h) another role deleting a database pages" otherdelete "-page-" "r-page-audit-or-backup-by-other"
+check "h) the drill role touching an alert rule still pages" drillrule "r-page-" "r-page-alerting-by-other"
 
 # BG107: root pages on what matters, once per console visit.
 ROOT_ARN="arn:aws:iam::953326304502:root"

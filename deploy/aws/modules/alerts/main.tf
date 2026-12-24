@@ -50,9 +50,12 @@ locals {
   scopes                = concat(["any"], var.global ? ["global"] : ["regional"], var.guardduty ? ["guardduty"] : [])
   service_role_patterns = coalesce(var.aws_service_role_patterns, ["arn:${local.partition}:sts::${var.account_id}:assumed-role/AWSServiceRoleFor*/*"])
   # A page rule for a change is for anyone who is neither an operator nor an
-  # AWS service linked role.
-  paged_principals = [{ "anything-but" = { wildcard = concat(var.operator_role_patterns, local.service_role_patterns) } }]
-  an_operator      = [for p in var.operator_role_patterns : { wildcard = p }]
+  # AWS service linked role; for the database's settings, nor the restore drill.
+  expected = concat(var.operator_role_patterns, local.service_role_patterns)
+  paged_principals = {
+    for k, w in local.watched : k => [{ "anything-but" = { wildcard = concat(local.expected, k == "audit-or-backup" ? var.drill_role_patterns : []) } }]
+  }
+  an_operator = [for p in var.operator_role_patterns : { wildcard = p }]
 
   # Changes watched by service, each paged when made by anyone but an
   # operator and a morning item when an operator makes it. scope: global
@@ -218,7 +221,7 @@ locals {
         description = "${w.description} by a principal that is neither an operator nor an AWS service linked role"
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail"]
-          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.paged_principals } }
+          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.paged_principals[k] } }
         })
       }
     },

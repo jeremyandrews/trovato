@@ -35,14 +35,34 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      # A zone that is gone: its servers are replaced in the others after a
+      # minute, not the five Kubernetes waits by default.
+      tolerations:
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 60
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 60
       topologySpreadConstraints:
-        # One server per zone, across the three zones: without it,
-        # consolidation could pack every server into one zone, and losing that
-        # zone would lose them all. maxSkew alone counts only the zones that
-        # have nodes (one, after waking from a single node); minDomains counts
-        # three, so a second server waits for Auto Mode to add a node in another
-        # zone. Asleep, one server stands anywhere.
+        # One server a zone, across the three: without it, consolidation could
+        # pack every server into one zone, and losing that zone would lose
+        # them all. maxSkew alone counts only the zones that have nodes (one,
+        # after waking from a single node); minDomains counts three, so Auto
+        # Mode adds nodes in the others. The first rule prefers one apiece. The
+        # second refuses three in a zone while another has none, and lets the
+        # other two zones take a lost one's servers, which a skew of one would
+        # leave pending (decision 19). Asleep, one server stands anywhere.
         - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: trovato
+              app.kubernetes.io/component: server
+        - maxSkew: 2
           minDomains: 3
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: DoNotSchedule
@@ -53,7 +73,8 @@ spec:
       containers:
         # Always repository@sha256:digest (render-site.sh and deploy.sh refuse a
         # tag). No CPU limit, deliberately: a limit throttles a pod that could use
-        # an idle core; requests size the nodes and the autoscaler adds pods.
+        # an idle core; requests size the nodes and the autoscaler adds pods. Two
+        # servers fit one t4g.medium beside the platform's own pods.
         # (deploy/aws/.trivyignore.yaml)
         - name: trovato
           image: 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -85,7 +106,7 @@ spec:
                 command: ["sleep", "5"]
           resources:
             requests:
-              cpu: 250m
+              cpu: 350m
               memory: 384Mi
             limits:
               memory: 1Gi

@@ -59,17 +59,7 @@ if digest="$(existing)" && [[ "$digest" == sha256:* ]]; then
     exit 0
 fi
 
-# The ECR login goes to a docker config of this run's own, in the private
-# directory: nothing is left in the operator's credential store.
-export DOCKER_CONFIG="$PRIVATE_DIR/docker"
-mkdir -p "$DOCKER_CONFIG"
-if [[ -d "$HOME/.docker/cli-plugins" ]]; then
-    ln -s "$HOME/.docker/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
-fi
-token="$(aws ecr get-login-password --region "$region")"
-printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$registry" \
-    "$(printf 'AWS:%s' "$token" | base64 | tr -d '\n')" >"$DOCKER_CONFIG/config.json"
-unset token
+ecr_login "$registry" "$region"
 
 # No entry: nothing to layer. Copy the kernel image, every architecture of it.
 if ! grep -qE '^[[:space:]]*\[\[plugin\]\]' "$CATALOGUE"; then

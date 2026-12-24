@@ -7,7 +7,7 @@
   "trusted_proxies": "10.40.0.0/18,173.245.48.0/20,2400:cb00::/32",
   "web_replicas": {
     "min": 3,
-    "max": 6
+    "max": 4
   },
   "cluster_name": "trovato",
   "node_role_name": "trovato-eks-node",
@@ -74,5 +74,22 @@
         "base_domain": "trovato.site"
       }
     }
+  },
+  "drills": {
+    "bucket": "trovato-drill-files-111122223333",
+    "fis_templates": {
+      "eu-south-1a": "EXT0000000000000a",
+      "eu-south-1b": "EXT0000000000000b",
+      "eu-south-1c": "EXT0000000000000c"
+    },
+    "load_token_secret": "trovato/drill/load-token",
+    "secrets_reader_role": "arn:aws:iam::111122223333:role/trovato-secrets-drill",
+    "ops_repository_url": "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/ops",
+    "morning_topic_arn": "arn:aws:sns:eu-south-1:111122223333:trovato-morning",
+    "cluster_arn": "arn:aws:eks:eu-south-1:111122223333:cluster/trovato",
+    "db_identifier": "trovato",
+    "db_subnet_group": "trovato",
+    "db_parameter_group": "trovato-pg16",
+    "db_security_group": "sg-0123456789abcdef1"
   }
 }

@@ -110,3 +110,20 @@ output "profiles" {
   description = "The two sizes (profiles.tf), for set-profile.sh to see which steps are done."
   value       = local.profiles
 }
+
+output "drills" {
+  description = "What setup-drills.sh gives the monthly jobs."
+  value = {
+    bucket              = module.drills.bucket
+    fis_templates       = module.drills.fis_templates
+    load_token_secret   = module.drills.load_token_secret_name
+    secrets_reader_role = module.drills.secrets_reader_role
+    ops_repository_url  = module.drills.ops_repository_url
+    morning_topic_arn   = module.alerts_home.morning_topic_arn
+    cluster_arn         = module.eks.arn
+    db_identifier       = module.database.identifier
+    db_subnet_group     = module.database.subnet_group.name
+    db_parameter_group  = module.database.parameter_group.name
+    db_security_group   = module.database.security_group.id
+  }
+}
