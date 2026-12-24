@@ -139,6 +139,8 @@ fn rust_schema() -> Schema {
             author_id: Uuid::nil(),
             published: true,
             kind: 0,
+            // True, so serde writes it: false is left out of a fact file.
+            used_by_viewable: true,
         },
         stage: StageFacts::live(),
         groups: read.clone(),
@@ -212,7 +214,8 @@ fn rust_schema() -> Schema {
             variants!(AccessStep:
                 Bypass, KindDeny, StageMissing, InternalStageAnonymous, GroupUnreadable,
                 GroupAllow, GroupDeny, PublishedFastPath, PluginDeny, PluginGrant, RoleAny,
-                RoleOwn, RoleOwnUnpublished, NoGrant,
+                RoleOwn, RoleOwnUnpublished, NoGrant, MediaAdminister, MediaAny, MediaOwn,
+                MediaUsedBy, MediaCreate, MediaDeny,
             )
             .iter()
             .map(name)

@@ -296,7 +296,12 @@ async fn autocomplete_terms(
             Some(item)
         }
         None => {
-            if !user.can(&format!("create {item_type} content")) {
+            if !state
+                .items()
+                .may_create_type(item_type, user, false)
+                .await
+                .unwrap_or(false)
+            {
                 return Vec::new();
             }
             None

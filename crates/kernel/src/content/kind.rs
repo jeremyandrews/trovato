@@ -31,6 +31,11 @@ pub const CONTENT_CODE: i16 = 0;
 /// ([`crate::content::media`]) and keeps its items on Live.
 pub const MEDIA_KIND: &str = "media";
 
+/// The code of the media kind, as `item.kind` stores it: the row
+/// `20261231003600_media_kind.sql` registers. The access rule decides a media
+/// item by its own rule ([`crate::access::media`]).
+pub const MEDIA_CODE: i16 = 5;
+
 /// The constraint name the kind triggers raise a refused change under, so a
 /// caller can tell it from any other check violation.
 pub const KIND_CHANGE_CONSTRAINT: &str = "item_type_keep_kind";
@@ -45,6 +50,12 @@ pub const fn listable_predicate() -> &'static str {
 /// `kind` would be ambiguous.
 pub const fn listable_predicate_qualified() -> &'static str {
     "item.kind = 0"
+}
+
+/// Media only, for a statement that names its tables: the literal
+/// `item.kind = 5`, never a bound parameter.
+pub const fn media_predicate_qualified() -> &'static str {
+    "item.kind = 5"
 }
 
 /// [`listable_predicate`] for a statement that aliases `item` (`alias.kind = 0`):

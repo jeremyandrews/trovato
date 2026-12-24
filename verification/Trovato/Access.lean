@@ -25,6 +25,23 @@ def VIEW_OWN_UNPUBLISHED : String := "view own unpublished content"
 content kind. Every other kind, a row of the `item_kind` registry or a code
 it does not hold, is decided by the Kind step. -/
 def CONTENT_CODE : Int := 0
+/-- `MEDIA_CODE` (`crates/kernel/src/content/kind.rs`): the code of the media
+kind, decided by the media rule (`step_media`, BG15 part 4). -/
+def MEDIA_CODE : Int := 5
+/-- The media rule's permissions (`crates/kernel/src/access/media.rs`). -/
+def ADMINISTER_MEDIA : String := "administer media"
+/-- `ACCESS_MEDIA_OVERVIEW`. -/
+def ACCESS_MEDIA_OVERVIEW : String := "access media overview"
+/-- `CREATE_MEDIA`. -/
+def CREATE_MEDIA : String := "create media"
+/-- `EDIT_OWN_MEDIA`. -/
+def EDIT_OWN_MEDIA : String := "edit own media"
+/-- `EDIT_ANY_MEDIA`. -/
+def EDIT_ANY_MEDIA : String := "edit any media"
+/-- `DELETE_OWN_MEDIA`. -/
+def DELETE_OWN_MEDIA : String := "delete own media"
+/-- `DELETE_ANY_MEDIA`. -/
+def DELETE_ANY_MEDIA : String := "delete any media"
 /-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
 def ANONYMOUS_ROLE : String := "anonymous"
 /-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
@@ -52,13 +69,16 @@ def viewer_is_author (viewer : ViewerFacts) (author : String) : Bool :=
   viewer.authenticated && !viewer.background && viewer.id == author
 
 /-- `ItemFacts`. `kind` is the item's kind code (`item.kind`, an `i16` in
-Rust); serde reads a missing one as content, and so does the decoder. -/
+Rust); serde reads a missing one as content, and so does the decoder.
+`used_by_viewable`: an item the viewer may view uses this one, read by the
+media rule alone; serde reads a missing one as false, and so does the decoder. -/
 structure ItemFacts where
   id : String
   item_type : String
   author_id : String
   published : Bool
   kind : Int := CONTENT_CODE
+  used_by_viewable : Bool := false
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -156,6 +176,12 @@ inductive AccessStep where
   | RoleOwn
   | RoleOwnUnpublished
   | NoGrant
+  | MediaAdminister
+  | MediaAny
+  | MediaOwn
+  | MediaUsedBy
+  | MediaCreate
+  | MediaDeny
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccessDecision`. -/
@@ -388,11 +414,62 @@ def ROLE_GRANTS : List RoleGrant :=
 def step_bypass (facts : AccessFacts) : Option AccessDecision :=
   if facts.viewer.admin then some (allow .Bypass) else none
 
+/-- Whether the stage could not be found (`matches!(.., Missing)`). -/
+def StageFacts.is_missing : StageFacts → Bool
+  | .Missing => true
+  | .Found .. => false
+
+/-- The update and delete branches of `step_media`: `administer media`, the
+operation's any permission, or its own permission for the signed in author. -/
+def media_write (facts : AccessFacts) (any own_permission : String) : AccessDecision :=
+  if has_permission facts.viewer ADMINISTER_MEDIA then allow .MediaAdminister
+  else if has_permission facts.viewer any then allow .MediaAny
+  else if viewer_is_author facts.viewer facts.item.author_id
+      && has_permission facts.viewer own_permission then allow .MediaOwn
+  else deny .MediaDeny
+
+/-- The view branch of `step_media`: `administer media`; `access media
+overview` or `edit any media`, which see every media item; the signed in
+author; or an item using it that the viewer may view. -/
+def media_view (facts : AccessFacts) : AccessDecision :=
+  if has_permission facts.viewer ADMINISTER_MEDIA then allow .MediaAdminister
+  else if has_permission facts.viewer ACCESS_MEDIA_OVERVIEW then allow .MediaAny
+  else if has_permission facts.viewer EDIT_ANY_MEDIA then allow .MediaAny
+  else if viewer_is_author facts.viewer facts.item.author_id then allow .MediaOwn
+  else if facts.item.used_by_viewable then allow .MediaUsedBy
+  else deny .MediaDeny
+
+/-- The create branch of `step_media`. -/
+def media_create (facts : AccessFacts) : AccessDecision :=
+  if has_permission facts.viewer ADMINISTER_MEDIA then allow .MediaAdminister
+  else if has_permission facts.viewer CREATE_MEDIA then allow .MediaCreate
+  else deny .MediaDeny
+
+/-- `step_media` past the stage: the operation's branch. -/
+def media_op (facts : AccessFacts) : AccessDecision :=
+  match facts.operation with
+  | "view" => media_view facts
+  | "create" => media_create facts
+  | "update" => media_write facts EDIT_ANY_MEDIA EDIT_OWN_MEDIA
+  | "edit" => media_write facts EDIT_ANY_MEDIA EDIT_OWN_MEDIA
+  | "delete" => media_write facts DELETE_ANY_MEDIA DELETE_OWN_MEDIA
+  | _ => deny .MediaDeny
+
+/-- `step_media` (`crates/kernel/src/access/media.rs`): the media rule, which
+decides a media item in place of the Kind step's deny (BG15 part 4). The stage
+step holds first, as for content; then the operation's branch. -/
+def step_media (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .MediaDeny
+  else media_op facts
+
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
-content is decided by its kind's rule alone; no kind has a rule yet, so
-each is denied, and no later step sees it. -/
+content is decided by its kind's rule alone: a media item by `step_media`;
+no other kind has a rule yet, so each is denied, and no later step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
-  if facts.item.kind != CONTENT_CODE then some (deny .KindDeny) else none
+  if facts.item.kind = CONTENT_CODE then none
+  else if facts.item.kind = MEDIA_CODE then some (step_media facts)
+  else some (deny .KindDeny)
 
 /-- `step_stage`: step 2. -/
 def step_stage (facts : AccessFacts) : Option AccessDecision :=

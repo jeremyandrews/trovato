@@ -1356,8 +1356,13 @@ async fn add_item_form(
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
 
-    let permission = format!("create {item_type} content");
-    if !user.can(&permission) {
+    // `create {type} content`, or for a media type the media rule's create.
+    if !state
+        .items()
+        .may_create_type(&item_type, &user, false)
+        .await
+        .map_err(|e| AppError::internal_ctx(e, "add item form"))?
+    {
         return Err(super::helpers::refusal_for(&user, "Access denied"));
     }
     let content_type = state
@@ -1641,9 +1646,14 @@ async fn create_item(
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
 
-    // Check permission
-    let permission = format!("create {item_type} content");
-    if !user.can(&permission) {
+    // Check permission: `create {type} content`, or for a media type the
+    // media rule's create.
+    if !state
+        .items()
+        .may_create_type(&item_type, &user, false)
+        .await
+        .map_err(|e| AppError::internal_ctx(e, "create item"))?
+    {
         return Err(super::helpers::refusal_for(&user, "Access denied"));
     }
 
