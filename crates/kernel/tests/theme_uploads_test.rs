@@ -16,11 +16,15 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::{Value, json};
 use trovato_kernel::config_storage::ConfigEntity;
+use trovato_kernel::content::FileAccess;
+use trovato_kernel::file::{ByteRange, FileStorage, FileStream};
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -30,6 +34,7 @@ use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{Scope, scope};
 use trovato_kernel::theme::choice::{self, WriteError, Writer};
 use trovato_kernel::theme::registry;
+use trovato_kernel::theme::uploads::{self, Change, Saving, Slot};
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network.theme-uploads-test.invalid";
@@ -40,6 +45,9 @@ const GALLERY: &str = "/admin/appearance";
 const IMAGES: &str = "/admin/appearance/images";
 const IMAGES_FORM: &str = "theme_images_form";
 const KB: usize = 1024;
+/// Another host the file store says its files are at, as an S3 bucket behind
+/// a CDN is: no theme image is linked there.
+const STORE_URL: &str = "https://store.theme-uploads-test.invalid/files";
 
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -50,7 +58,8 @@ fn app() -> &'static TestApp {
         std::thread::spawn(move || {
             handle.block_on(async {
                 let root = common::project_root();
-                TestApp::with_config(|config| {
+                common::boot_with_plugins_enabled(&["trovato_image_styles"], |config| {
+                    config.files_url = STORE_URL.to_string();
                     config.templates_dirs = vec![root.join("templates")];
                     config.themes_dirs = vec![root.join("themes")];
                     config.runtime.tenant_resolution = TenantResolution::Host;
@@ -868,6 +877,67 @@ fn a_configuration_import_is_checked_like_any_other_write() {
             Some(ours.id),
             "the import is stored"
         );
+        // What a save refuses of these settings, an import refuses.
+        let import = |theme: &str, values: Value| {
+            let entity = ConfigEntity::Variable {
+                key: format!("theme_settings.{theme}"),
+                value: json!({ "v": 1, "values": values }),
+            };
+            scope(at(a.tenant), async move {
+                app.config_storage().save(&entity).await
+            })
+        };
+        for (theme, values) in [
+            ("stock", json!({ "header_image": ours.id })),
+            ("stock", json!({ "header_image_decorative": true })),
+            ("cronaca", json!({ "header_image": ours.id })),
+            ("bolina", json!({ "header_image_decorative": "yes" })),
+            ("bolina", json!({ "logo": 7 })),
+        ] {
+            assert!(
+                import(theme, values.clone()).await.is_err(),
+                "{theme}: {values}"
+            );
+            assert!(
+                save(app, &a, theme, values.clone()).await.is_err(),
+                "{values}"
+            );
+        }
+        assert_eq!(stored(app, &a, "bolina").await, Value::Null);
+        import(
+            "bolina",
+            json!({ "header_image": ours.id, "header_image_decorative": true }),
+        )
+        .await
+        .expect("a header image in a theme with a photo header");
+        // A theme not installed here yet is not known to lack the slot.
+        import("not_here_yet", json!({ "header_image": ours.id }))
+            .await
+            .expect("settings kept for a theme to come");
+    });
+}
+
+/// A File value may be stored as a list, which every other reader takes.
+#[test]
+fn a_media_item_whose_file_is_stored_as_a_list_is_usable() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "list").await;
+        let m = media(app, &s, "l.png", &png(400, 160), Some("Ours")).await;
+        sqlx::query(
+            "UPDATE item SET fields = jsonb_set(fields, '{file}', jsonb_build_array(fields->'file')) \
+             WHERE id = $1",
+        )
+        .bind(m.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        save(app, &s, "stock", json!({ "logo": m.id }))
+            .await
+            .expect("the same media item");
+        assert_eq!(images(&front(app, &s).await, &m.url).len(), 1);
+        assert_eq!(status_of(app, &s.host, &m.url).await, StatusCode::OK);
     });
 }
 
@@ -1178,6 +1248,16 @@ fn a_theme_image_is_served_to_anyone_on_its_own_site_and_to_no_one_elsewhere() {
             StatusCode::NOT_FOUND
         );
 
+        // A smaller copy goes by the same rule.
+        let small = |url: &str| url.replace("/files/", "/files/styles/w400/");
+        let (status, headers, _) = fetch(app, &a.host, "", &small(&logo.url)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_control(&headers), "private, max-age=300");
+        for host in [b.host.as_str(), NETWORK_HOST] {
+            let status = status_of(app, host, &small(&logo.url)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{host}");
+        }
+
         // Replaced: the old one stops at once, the new one starts.
         save(app, &a, "stock", json!({ "logo": spare.id }))
             .await
@@ -1185,6 +1265,11 @@ fn a_theme_image_is_served_to_anyone_on_its_own_site_and_to_no_one_elsewhere() {
         assert_eq!(
             status_of(app, &a.host, &logo.url).await,
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_of(app, &a.host, &small(&logo.url)).await,
+            StatusCode::NOT_FOUND,
+            "nor its smaller copy, already made"
         );
         assert_eq!(status_of(app, &a.host, &spare.url).await, StatusCode::OK);
         // Taken off: nothing is served.
@@ -1224,6 +1309,148 @@ fn a_theme_saved_for_later_grants_nothing() {
     });
 }
 
+/// A server whose map is from before the site changed its theme: the rows are
+/// written as another server writes them, and this one is not told.
+#[test]
+fn an_image_of_a_theme_no_longer_worn_stops_before_the_map_is_rebuilt() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "stale").await;
+        let logo = media(app, &s, "l.png", &png(400, 160), Some("Ours")).await;
+        save(app, &s, "stock", json!({ "logo": logo.id }))
+            .await
+            .unwrap();
+        assert_eq!(status_of(app, &s.host, &logo.url).await, StatusCode::OK);
+        sqlx::query(
+            "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'theme_default', '\"bolina\"') \
+             ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(s.tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            status_of(app, &s.host, &logo.url).await,
+            StatusCode::NOT_FOUND
+        );
+        // Bolina's settings name it too: it is an image of the theme worn.
+        sqlx::query(
+            "INSERT INTO site_config (tenant_id, key, value) \
+             SELECT tenant_id, 'theme_settings.bolina', value FROM site_config \
+             WHERE tenant_id = $1 AND key = 'theme_settings.stock'",
+        )
+        .bind(s.tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(status_of(app, &s.host, &logo.url).await, StatusCode::OK);
+    });
+}
+
+/// The answer that lets a download start also says how it may be cached, so a
+/// logo replaced while it is being sent is not then sent as a public file.
+#[test]
+fn the_access_decision_says_a_file_is_a_theme_image() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "decide").await;
+        let logo = media(app, &s, "l.png", &png(400, 160), Some("Ours")).await;
+        let uri = logo.url.replace("/files/", "local://");
+        let ask = |viewer: UserContext| {
+            let uri = uri.clone();
+            scope(at(s.tenant), async move {
+                app.state.items().file_access(&uri, &viewer).await.unwrap()
+            })
+        };
+        let admin = || UserContext::administrator(Uuid::nil(), vec![]);
+        assert_eq!(ask(UserContext::anonymous()).await, FileAccess::Denied);
+        assert!(matches!(
+            ask(admin()).await,
+            FileAccess::Allowed {
+                theme_image: false,
+                ..
+            }
+        ));
+        save(app, &s, "stock", json!({ "logo": logo.id }))
+            .await
+            .unwrap();
+        for viewer in [UserContext::anonymous(), admin()] {
+            assert!(matches!(
+                ask(viewer).await,
+                FileAccess::Allowed {
+                    theme_image: true,
+                    ..
+                }
+            ));
+        }
+    });
+}
+
+/// Being the site's logo lets anyone fetch the file, and nothing more: it is
+/// not a file others may attach to an item, or see in one.
+#[test]
+fn a_theme_image_is_no_more_attachable_or_visible_in_an_item_than_before() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "attach").await;
+        let logo = media(app, &s, "l.png", &png(400, 160), Some("Ours")).await;
+        save(app, &s, "stock", json!({ "logo": logo.id }))
+            .await
+            .unwrap();
+        assert_eq!(status_of(app, &s.host, &logo.url).await, StatusCode::OK);
+        let shown = scope(
+            at(s.tenant),
+            app.state.items().servable_files_by_id(
+                &[logo.file],
+                str::to_string,
+                &UserContext::anonymous(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(shown.is_empty(), "{shown:?}");
+
+        let name = common::username("bg27j_writer");
+        app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
+            .await;
+        app.put_account_on_host(&name, &s.host).await;
+        let writer = common::user_id_of(app, &name).await;
+        let user = UserContext::authenticated(
+            writer,
+            vec!["access content".to_string(), "create content".to_string()],
+        );
+        let refusal = scope(
+            at(s.tenant),
+            app.state.items().create(
+                CreateItem {
+                    item_type: "image".to_string(),
+                    title: "A copy".to_string(),
+                    author_id: writer,
+                    status: Some(0),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({ "file": logo.file.to_string(), "alt": "x" })),
+                    stage_id: None,
+                    language: None,
+                    log: None,
+                },
+                &user,
+            ),
+        )
+        .await
+        .expect_err("the owner's file");
+        assert!(
+            refusal
+                .downcast_ref::<trovato_kernel::content::WriteDenied>()
+                .is_some(),
+            "{refusal:#}"
+        );
+    });
+}
+
 #[test]
 fn a_shared_theme_image_is_linked_through_the_sites_own_address() {
     run_test(async {
@@ -1236,6 +1463,16 @@ fn a_shared_theme_image_is_linked_through_the_sites_own_address() {
             .unwrap();
         let (status, headers, html) = fetch(app, &s.host, "", "/").await;
         assert_eq!(status, StatusCode::OK);
+        let uri = logo.url.replace("/files/", "local://");
+        assert!(
+            app.state
+                .files()
+                .storage()
+                .public_url(&uri)
+                .starts_with(STORE_URL),
+            "the store has an address of its own"
+        );
+        assert!(!html.contains(STORE_URL), "{html}");
         assert!(logo.url.starts_with("/files/"), "{}", logo.url);
         assert_eq!(images(&html, &logo.url).len(), 1);
         // The page's policy names no image host for it.
@@ -1633,6 +1870,229 @@ fn a_replaced_image_goes_unless_something_else_uses_it() {
             .await
             .unwrap();
         assert_eq!(gone, 0);
+    });
+}
+
+/// The media item another person added, made the site's logo by an
+/// administrator, is described only by who may edit it.
+#[test]
+fn an_owner_who_may_not_edit_anothers_image_cannot_describe_it() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "words").await;
+        let name = common::username("bg27j_words");
+        app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
+            .await;
+        app.put_account_on_host(&name, &s.host).await;
+        let author = common::user_id_of(app, &name).await;
+        let theirs = media_by(app, &s, author, "t.png", &png(64, 64), Some("Theirs")).await;
+        choice::write(
+            &app.db,
+            app.state.theme(),
+            s.tenant,
+            Writer::NetworkAdmin,
+            "theme_settings.stock",
+            json!({ "logo": theirs.id }),
+        )
+        .await
+        .unwrap();
+        let alt = async || -> String {
+            sqlx::query_scalar("SELECT fields->>'alt' FROM item WHERE id = $1")
+                .bind(theirs.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let describe = |words: &'static str| post_images(app, &s, vec![text("logo_alt", words)]);
+
+        // Keeping the image as it is, beside another change, needs no such right.
+        let parts = vec![
+            text("logo_alt", "Theirs"),
+            file("favicon", "f.png", png(64, 64)),
+        ];
+        assert_eq!(post_images(app, &s, parts).await.0, StatusCode::SEE_OTHER);
+        let (status, _, body) = describe("Changed").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("you may not edit"), "{body}");
+        assert_eq!(alt().await, "Theirs");
+
+        // Their own upload is theirs to describe.
+        let parts = vec![file("logo", "l.png", png(64, 64)), text("logo_alt", "Mine")];
+        assert_eq!(post_images(app, &s, parts).await.0, StatusCode::SEE_OTHER);
+        let (status, _, body) = describe("Mine, again").await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    });
+}
+
+/// A logo that lost its words is out of the settings with the next save, and
+/// still in the site's media: nobody asked for it to go.
+#[test]
+fn a_save_deletes_only_what_it_replaces() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "bystander").await;
+        let logo = media(app, &s, "l.png", &png(400, 160), Some("Ours")).await;
+        save(app, &s, "stock", json!({ "logo": logo.id }))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE item SET fields = fields - 'alt' WHERE id = $1")
+            .bind(logo.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        registry::load_active(&app.db, app.state.theme()).await;
+        let parts = vec![file("favicon", "f.png", png(64, 64))];
+        let (status, _, body) = post_images(app, &s, parts).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(slot_id(app, &s, "stock", "logo").await, None);
+        assert!(slot_id(app, &s, "stock", "favicon").await.is_some());
+        assert_eq!(count(app, MEDIA_OF, s.tenant).await, 2, "the logo is kept");
+        assert_eq!(count(app, FILES_OF, s.tenant).await, 2, "with its file");
+        assert_eq!(
+            fetch(app, &s.host, &s.cookies, &logo.url).await.0,
+            StatusCode::OK,
+            "its owner still has it"
+        );
+    });
+}
+
+/// A replaced image is not deleted from under a save that names it and has
+/// not committed yet.
+#[test]
+fn a_release_waits_for_a_save_that_names_the_image() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "race").await;
+        let logo = media(app, &s, "l.png", &png(400, 160), Some("Ours")).await;
+        // What a settings write does: the site's theme lock, then the row.
+        let mut write = app.db.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('site_theme:' || $1::text, 0))")
+            .bind(s.tenant)
+            .execute(&mut *write)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO site_config (tenant_id, key, value) VALUES ($1, $2, $3)")
+            .bind(s.tenant)
+            .bind("theme_settings.bolina")
+            .bind(json!({ "v": 1, "values": { "logo": logo.id } }))
+            .execute(&mut *write)
+            .await
+            .unwrap();
+        let (tenant, id) = (s.tenant, logo.id);
+        let release = tokio::spawn(scope(at(tenant), async move {
+            uploads::release(&app.db, app.state.files(), tenant, &[id]).await
+        }));
+        // Until it waits for the lock, or has gone ahead without it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !release.is_finished() {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l WHERE l.locktype = 'advisory' \
+                 AND NOT l.granted AND pg_backend_pid() <> l.pid AND l.objsubid = 1 \
+                 AND ((l.classid::bigint << 32) | l.objid::bigint) \
+                     = hashtextextended('site_theme:' || $1::text, 0))",
+            )
+            .bind(s.tenant)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "it never waited");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        write.commit().await.unwrap();
+        let deleted = release.await.unwrap().unwrap();
+        assert_eq!(deleted, Vec::<Uuid>::new());
+        assert_eq!(count(app, MEDIA_OF, s.tenant).await, 1);
+    });
+}
+
+/// A file store that answers a read only once told to.
+struct SlowStore {
+    inner: Arc<dyn FileStorage>,
+    reading: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl FileStorage for SlowStore {
+    async fn write(&self, uri: &str, data: &[u8]) -> anyhow::Result<()> {
+        self.inner.write(uri, data).await
+    }
+    async fn read(&self, uri: &str) -> anyhow::Result<Vec<u8>> {
+        self.inner.read(uri).await
+    }
+    async fn read_stream(&self, uri: &str, range: Option<ByteRange>) -> anyhow::Result<FileStream> {
+        self.reading.notify_one();
+        self.go.notified().await;
+        self.inner.read_stream(uri, range).await
+    }
+    async fn delete(&self, uri: &str) -> anyhow::Result<()> {
+        self.inner.delete(uri).await
+    }
+    async fn exists(&self, uri: &str) -> anyhow::Result<bool> {
+        self.inner.exists(uri).await
+    }
+    fn public_url(&self, uri: &str) -> String {
+        self.inner.public_url(uri)
+    }
+    fn scheme(&self) -> &'static str {
+        self.inner.scheme()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    async fn check_usable(&self) -> anyhow::Result<()> {
+        self.inner.check_usable().await
+    }
+}
+
+#[test]
+fn a_slow_file_store_does_not_hold_up_another_sites_theme() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let (a, b) = (site(app, "slow").await, site(app, "quick").await);
+        let (upload, _) = upload(app, &a, a.owner, "l.png", &png(64, 64)).await;
+        let store = Arc::new(SlowStore {
+            inner: app.state.files().storage().clone(),
+            reading: tokio::sync::Notify::new(),
+            go: tokio::sync::Notify::new(),
+        });
+        let (tenant, user, slow) = (a.tenant, a.owner, store.clone());
+        let saving = tokio::spawn(scope(at(tenant), async move {
+            let theme = registry::ThemeInfo::stock();
+            let saving = Saving {
+                tenant,
+                writer: Writer::SiteRole,
+                user,
+                theme: &theme,
+                may_edit: &[],
+            };
+            let change = Change::Upload {
+                file: upload,
+                alt: "Ours".to_string(),
+                decorative: false,
+            };
+            let changes = [(Slot::Logo, change)];
+            uploads::save(&app.db, app.state.theme(), slow.as_ref(), saving, &changes).await
+        }));
+        store.reading.notified().await;
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            save(app, &b, "stock", json!({ "density": "airy" })),
+        )
+        .await;
+        store.go.notify_one();
+        saving.await.unwrap().expect("the slow save");
+        other
+            .expect("another site's save waited for the file store")
+            .unwrap();
+        assert!(slot_id(app, &a, "stock", "logo").await.is_some());
     });
 }
 

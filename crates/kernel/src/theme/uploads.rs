@@ -8,7 +8,7 @@
 //! One check, `judge`, decides whether a media item may stand in a slot: it
 //! is the site's, live, holds its own permanent file, is of a type and within
 //! the caps of the slot, and has the alternative text the slot needs. Every
-//! write path of theme settings runs it (`check_in`, [`check_import`],
+//! write path of theme settings runs it (`check_in`, [`import`],
 //! [`save`]), and so does every read: the theme map holds only images that
 //! pass it now (`resolve_map`), and a file is served because it is a theme
 //! image only while it still passes ([`granted`]). An id that stops passing
@@ -16,6 +16,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use anyhow::Context as _;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -23,7 +26,7 @@ use super::ThemeEngine;
 use super::choice::{SETTINGS_PREFIX, ThemeMap, WriteError, Writer};
 use super::registry::ThemeInfo;
 use super::settings::{
-    HEADER_IMAGE_DECORATIVE, HeaderStyle, SettingsError, ThemeOptions, ThemeSettings,
+    HEADER_IMAGE_DECORATIVE, HeaderStyle, SettingsError, ThemeOptions, ThemeSchema, ThemeSettings,
 };
 use crate::content::file_refs::FileReferences;
 use crate::content::kind::MEDIA_KIND;
@@ -48,15 +51,16 @@ pub const MAX_BYTES: u64 = 2 * 512 * KB + 4 * KB * KB + 256 * KB;
 pub const CACHE_CONTROL: &str = "private, max-age=300";
 
 /// One uploaded image a theme prints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Slot {
-    /// In place of the site's name in the header.
+    /// The logo, in place of the site's name in the header.
     Logo,
     /// The logo in dark mode; without one, dark mode shows the site's name.
     LogoDark,
-    /// Under the header, in the `photo` header style.
+    /// The photo under the header, in a theme with a photo header.
     HeaderImage,
-    /// The icon a browser shows for the site.
+    /// The icon browsers show for the site.
     Favicon,
 }
 
@@ -303,8 +307,8 @@ struct MediaRow {
 }
 
 /// The image media items `wanted` names, each looked up only on the site it
-/// is wanted for: live, with its own permanent file on the same site. An id
-/// naming anything else gives no row.
+/// is wanted for: live, with its own permanent file on the same site, the
+/// first its source field names. An id naming anything else gives no row.
 async fn media_rows<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     wanted: &[(Uuid, Uuid)],
@@ -320,9 +324,11 @@ async fn media_rows<'e, E: sqlx::PgExecutor<'e>>(
          JOIN item i ON i.id = w.id AND i.tenant_id = w.tenant_id AND i.stage_id = $3 \
          JOIN item_kind k ON k.code = i.kind AND k.name = $4 \
          JOIN item_type t ON t.type = i.type AND t.settings #>> '{media,source}' = $5 \
+         CROSS JOIN LATERAL (SELECT i.fields -> (t.settings #>> '{media,source_field}')) AS s(v) \
          JOIN file_managed f ON f.media_id = i.id AND f.tenant_id = i.tenant_id \
               AND f.status = 1 \
-              AND f.id::text = i.fields ->> (t.settings #>> '{media,source_field}')",
+              AND f.id::text = CASE jsonb_typeof(s.v) WHEN 'array' THEN s.v ->> 0 \
+                                                      ELSE s.v #>> '{}' END",
     )
     .bind(&tenants)
     .bind(&ids)
@@ -474,12 +480,12 @@ fn drop_dead(settings: &mut ThemeSettings, images: &ThemeImages) {
     }
 }
 
-/// Which of `files` are, at this moment, an image of the theme `tenant`
-/// wears: named by its live settings for that theme and passing its slot's
-/// checks. The theme map says which could be, so a request for any other file
-/// costs no query; the settings and the media item are then read again, so a
-/// file stops being served with the write that takes it off, whatever this
-/// server's map still holds.
+/// Whether `file` is, at this moment, an image of the theme `tenant` wears:
+/// named by its settings for that theme and passing its slot's checks. The
+/// theme map says whether it could be, so a request for any other file costs
+/// no query. Which theme the site wears, its settings and the media item are
+/// then read again, so a file stops being served with the write that takes it
+/// off or that changes the theme, whatever this server's map still holds.
 ///
 /// # Errors
 ///
@@ -488,58 +494,28 @@ pub async fn granted(
     pool: &sqlx::PgPool,
     engine: &ThemeEngine,
     tenant: Uuid,
-    files: &[Uuid],
-) -> anyhow::Result<HashSet<Uuid>> {
-    let map = engine.map();
-    let site = map.site(tenant);
-    let held: Vec<(Slot, &ThemeImage)> = Slot::ALL
-        .into_iter()
-        .filter_map(|slot| Some((slot, site.images.get(slot)?)))
-        .filter(|(_, image)| files.contains(&image.file))
-        .collect();
-    if held.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let key = format!("{SETTINGS_PREFIX}{}", site.theme);
-    let stored = crate::models::SiteConfig::get_own_for_tenant(pool, &key, tenant).await?;
-    let values = stored.as_ref().map_or(&Value::Null, |v| &v["values"]);
-    let decorative = values[HEADER_IMAGE_DECORATIVE] == Value::Bool(true);
-    let wanted: Vec<_> = held.iter().map(|(_, i)| (tenant, i.media)).collect();
-    let rows = media_rows(pool, &wanted).await?;
-    Ok(held
-        .into_iter()
-        .filter(|(slot, image)| {
-            image_id(values, *slot) == Some(image.media)
-                && judge(*slot, rows.get(&(tenant, image.media)), decorative)
-                    .is_ok_and(|now| now.file == image.file)
-        })
-        .map(|(_, image)| image.file)
-        .collect())
-}
-
-/// Whether the file at `uri` is an image of the theme `tenant` wears
-/// ([`granted`]).
-///
-/// # Errors
-///
-/// A statement's failure.
-pub async fn is_granted(
-    pool: &sqlx::PgPool,
-    engine: &ThemeEngine,
-    tenant: Uuid,
-    uri: &str,
+    file: Uuid,
 ) -> anyhow::Result<bool> {
     let map = engine.map();
     let images = &map.site(tenant).images;
-    let file = Slot::ALL
+    let held: Vec<(Slot, Uuid)> = Slot::ALL
         .into_iter()
-        .filter_map(|slot| images.get(slot))
-        .find(|image| image.uri == uri)
-        .map(|image| image.file);
-    match file {
-        Some(file) => Ok(!granted(pool, engine, tenant, &[file]).await?.is_empty()),
-        None => Ok(false),
+        .filter_map(|slot| Some((slot, images.get(slot)?)))
+        .filter(|(_, image)| image.file == file)
+        .map(|(slot, image)| (slot, image.media))
+        .collect();
+    if held.is_empty() {
+        return Ok(false);
     }
+    let stored = super::choice::worn_settings(pool, &engine.themes(), tenant).await?;
+    let values = &stored["values"];
+    let decorative = values[HEADER_IMAGE_DECORATIVE] == Value::Bool(true);
+    let wanted: Vec<_> = held.iter().map(|(_, media)| (tenant, *media)).collect();
+    let rows = media_rows(pool, &wanted).await?;
+    Ok(held.into_iter().any(|(slot, media)| {
+        image_id(values, slot) == Some(media)
+            && judge(slot, rows.get(&(tenant, media)), decorative).is_ok_and(|now| now.file == file)
+    }))
 }
 
 /// The media item a stored `values` object names for `slot`.
@@ -623,48 +599,60 @@ pub(super) async fn check_in(
     Ok(())
 }
 
-/// Whether `value`, a stored `theme_settings.*` value, names an image: a
-/// configuration import saves one after the items it may name.
+/// Whether `value`, a stored `theme_settings.*` value, names an image or says
+/// one is decorative: a configuration import saves it after the items it may
+/// name.
 pub fn names_images(key: &str, value: &Value) -> bool {
-    key.starts_with(SETTINGS_PREFIX)
-        && Slot::ALL
-            .iter()
-            .any(|slot| value["values"].get(slot.key()).is_some())
+    key.starts_with(SETTINGS_PREFIX) && !image_values(value).is_empty()
 }
 
-/// Check the images of a `theme_settings.*` value a configuration import
-/// writes for `tenant`, as a save by a network administrator checks them.
-/// The rest of the value is read leniently, as it always was.
+/// The image settings of a stored `theme_settings.*` value, and no others.
+fn image_values(stored: &Value) -> serde_json::Map<String, Value> {
+    Slot::ALL
+        .iter()
+        .map(|slot| slot.key())
+        .chain([HEADER_IMAGE_DECORATIVE])
+        .filter_map(|key| Some((key.to_string(), stored["values"].get(key)?.clone())))
+        .collect()
+}
+
+/// Store the `theme_settings.*` value a configuration import writes for
+/// `tenant`, its image settings checked in the same transaction as a save by a
+/// network administrator checks them. The rest of the value is read leniently,
+/// as it always was, and so is whether a theme not among `themes` has a slot:
+/// a set may be imported before its theme is installed.
 ///
 /// # Errors
 ///
-/// The first slot refused, or a statement's failure.
-pub async fn check_import(
+/// The first image setting refused, or a statement's failure.
+pub async fn import(
     pool: &sqlx::PgPool,
+    themes: &[ThemeInfo],
     tenant: Uuid,
     key: &str,
     value: &Value,
 ) -> anyhow::Result<()> {
-    if !names_images(key, value) {
-        return Ok(());
-    }
-    let values = &value["values"];
-    let decorative = values[HEADER_IMAGE_DECORATIVE] == Value::Bool(true);
-    let mut wanted = Vec::new();
-    for slot in Slot::ALL {
-        if values.get(slot.key()).is_none() {
-            continue;
+    let name = key.strip_prefix(SETTINGS_PREFIX).unwrap_or_default();
+    let schema = match themes.iter().find(|t| t.machine_name == name) {
+        Some(theme) => theme.schema.clone(),
+        None => {
+            let mut any = ThemeSchema::default();
+            any.options.header_style.push(HeaderStyle::Photo);
+            any
         }
-        let Some(id) = image_id(values, slot) else {
-            anyhow::bail!("{} must be the id of a media item.", slot.label());
-        };
-        wanted.push((slot, id));
-    }
-    let ids: Vec<_> = wanted.iter().map(|(_, id)| (tenant, *id)).collect();
-    let rows = media_rows(pool, &ids).await?;
-    for (slot, id) in wanted {
-        judge(slot, rows.get(&(tenant, id)), decorative).map_err(anyhow::Error::msg)?;
-    }
+    };
+    let settings = ThemeSettings::validate(&schema, &Value::Object(image_values(value)))
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    let mut tx = pool.begin().await?;
+    super::site_theme::lock(&mut tx, tenant).await?;
+    check_in(&mut tx, tenant, Writer::NetworkAdmin, None, &settings, None)
+        .await
+        .map_err(|e| match e {
+            SaveError::Write(WriteError::Storage(e)) => e,
+            refused => anyhow::anyhow!(refused.to_string()),
+        })?;
+    crate::models::SiteConfig::set_in(&mut *tx, key, value.clone(), tenant).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -703,6 +691,9 @@ pub struct Saving<'a> {
     pub user: Uuid,
     /// The theme whose settings hold the images.
     pub theme: &'a ThemeInfo,
+    /// The media items of other people the person may edit: only one of these,
+    /// or one the person added, can be described anew.
+    pub may_edit: &'a [Uuid],
 }
 
 /// What a save left behind it.
@@ -710,7 +701,8 @@ pub struct Saving<'a> {
 pub struct Saved {
     /// The media items written: what holds a copy of one drops it.
     pub written: Vec<Uuid>,
-    /// The media items the settings no longer name, for [`release`].
+    /// The media items the save replaced or removed and the settings no longer
+    /// name, for [`release`].
     pub replaced: Vec<Uuid>,
 }
 
@@ -754,8 +746,9 @@ pub async fn save(
     let Saving {
         tenant,
         writer,
-        user,
+        user: _,
         theme,
+        may_edit: _,
     } = saving;
     if tenant != crate::tenant_scope::write_tenant() {
         return Err(
@@ -771,6 +764,15 @@ pub async fn save(
                 message: slot.not_offered(),
             }
             .into());
+        }
+    }
+
+    // Read before any lock is taken: the file store may be a slow remote one,
+    // and every other theme write on this server waits for the lock below.
+    let mut uploads: HashMap<Slot, NewMedia> = HashMap::new();
+    for (slot, change) in changes {
+        if let Change::Upload { file, .. } = change {
+            uploads.insert(*slot, new_media(pool, storage, *slot, *file).await?);
         }
     }
 
@@ -792,10 +794,16 @@ pub async fn save(
             Some(stored) => ThemeSettings::read(&theme.schema, stored).0,
             None => theme.schema.defaults.clone(),
         };
-        let before: Vec<Uuid> = filled(&settings).map(|(_, id)| id).collect();
-        // An image that stopped passing goes with this save; it is not shown,
-        // so the person saving could not be asked about it.
-        let wanted: Vec<_> = before.iter().map(|id| (tenant, *id)).collect();
+        // What the save takes out of the slots it changes.
+        let before: Vec<Uuid> = changes
+            .iter()
+            .filter(|(_, change)| !matches!(change, Change::Describe { .. }))
+            .filter_map(|(slot, _)| settings.image(*slot))
+            .collect();
+        // An image that stopped passing leaves the settings with this save: it
+        // is not shown, so the person saving could not be asked about it. Its
+        // media item stays, unless its own slot is one the save changes.
+        let wanted: Vec<_> = filled(&settings).map(|(_, id)| (tenant, id)).collect();
         let rows = media_rows(&mut *tx, &wanted).await?;
         let usable = images_from(tenant, &settings, &rows);
         drop_dead(&mut settings, &usable);
@@ -808,6 +816,7 @@ pub async fn save(
                 &mut settings,
                 *slot,
                 change,
+                uploads.remove(slot),
                 &mut saved,
             )
             .await?;
@@ -816,7 +825,7 @@ pub async fn save(
             &mut tx,
             tenant,
             writer,
-            Some(user),
+            Some(saving.user),
             &settings,
             stored.as_ref(),
         )
@@ -838,7 +847,9 @@ pub async fn save(
     Ok(saved)
 }
 
-/// Make one `change` in `settings`, writing the media item it needs.
+/// Make one `change` in `settings`, writing the media item it needs: the one
+/// `upload` holds, for an upload.
+#[allow(clippy::too_many_arguments)] // One change's every input; a struct would only rename them.
 async fn apply(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     storage: &dyn FileStorage,
@@ -846,6 +857,7 @@ async fn apply(
     settings: &mut ThemeSettings,
     slot: Slot,
     change: &Change,
+    upload: Option<NewMedia>,
     saved: &mut Saved,
 ) -> Result<(), SaveError> {
     let refusal = |message: String| Refusal { slot, message };
@@ -864,8 +876,19 @@ async fn apply(
         } => {
             let alt = alt.trim();
             slot.check_alt(alt, *decorative).map_err(refusal)?;
-            let id =
-                create_media(tx, storage, saving, slot, *file, alt, header && *decorative).await?;
+            let upload = upload.context("an upload whose metadata was not read")?;
+            let decorative_item = header && *decorative;
+            let id = create_media(
+                tx,
+                storage,
+                saving,
+                slot,
+                *file,
+                upload,
+                alt,
+                decorative_item,
+            )
+            .await?;
             saved.written.push(id);
             settings.set_image(slot, Some(id));
             if header {
@@ -883,34 +906,76 @@ async fn apply(
             if header {
                 settings.header_image_decorative = *decorative;
             }
-            if describe_media(tx, saving.user, id, alt, header.then_some(*decorative)).await? {
-                saved.written.push(id);
+            match describe_media(tx, saving, id, alt, header.then_some(*decorative)).await? {
+                Described::Written => saved.written.push(id),
+                Described::Already => {}
+                Described::NotTheirs => {
+                    return Err(refusal(format!(
+                        "{} is an image someone else added, which you may not edit; upload your \
+                         own copy.",
+                        slot.label()
+                    ))
+                    .into());
+                }
             }
         }
     }
     Ok(())
 }
 
+/// The media item an upload becomes, before it is stored: its type, and its
+/// fields with what the file says of itself.
+struct NewMedia {
+    item_type: String,
+    settings: MediaTypeSettings,
+    fields: Value,
+}
+
+/// Read what the media item of the uploaded `file` will hold. The file is
+/// checked to be the person's own when the item is made.
+async fn new_media(
+    pool: &sqlx::PgPool,
+    storage: &dyn FileStorage,
+    slot: Slot,
+    file: Uuid,
+) -> Result<NewMedia, SaveError> {
+    let mut conn = pool.acquire().await?;
+    let Some((item_type, settings)) = image_type(&mut *conn).await? else {
+        return Err(Refusal {
+            slot,
+            message: "Images need the Media plugin, which is off on this site.".to_string(),
+        }
+        .into());
+    };
+    let mut fields = json!({ settings.source_field.as_str(): file.to_string() });
+    media::fill_metadata(&mut conn, Some(storage), &settings, &mut fields, None).await?;
+    Ok(NewMedia {
+        item_type,
+        settings,
+        fields,
+    })
+}
+
 /// Make the uploaded file `file` a media item of the site, authored by the
 /// person who uploaded it, unpublished, in the caller's transaction: the file
 /// becomes the item's own and permanent, as every media item's does
 /// ([`media::adopt_files`]).
+#[allow(clippy::too_many_arguments)] // One item's every input; a struct would only rename them.
 async fn create_media(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     storage: &dyn FileStorage,
     saving: Saving<'_>,
     slot: Slot,
     file: Uuid,
+    upload: NewMedia,
     alt: &str,
     decorative: bool,
 ) -> Result<Uuid, SaveError> {
-    let refusal = |message: String| Refusal { slot, message };
-    let Some((item_type, media_settings)) = image_type(&mut **tx).await? else {
-        return Err(refusal(
-            "Images need the Media plugin, which is off on this site.".to_string(),
-        )
-        .into());
-    };
+    let NewMedia {
+        item_type,
+        settings: media_settings,
+        mut fields,
+    } = upload;
     // The person's own upload, not yet anyone's: an id guessed or replayed
     // from elsewhere names nothing here.
     let filename: Option<String> = sqlx::query_scalar(
@@ -923,20 +988,18 @@ async fn create_media(
     .fetch_optional(&mut **tx)
     .await?;
     let Some(filename) = filename else {
-        return Err(refusal(format!(
-            "{} must be a file you just uploaded.",
-            slot.label()
-        ))
+        return Err(Refusal {
+            slot,
+            message: format!("{} must be a file you just uploaded.", slot.label()),
+        }
         .into());
     };
-    let mut fields = json!({ media_settings.source_field.as_str(): file.to_string() });
     if !alt.is_empty() {
         fields["alt"] = json!(alt);
     }
     if decorative {
         fields["decorative"] = json!(true);
     }
-    media::fill_metadata(tx, Some(storage), &media_settings, &mut fields, None).await?;
     let id = Uuid::now_v7();
     let input = CreateItem {
         item_type,
@@ -973,22 +1036,33 @@ async fn create_media(
     Ok(id)
 }
 
+/// What became of a request to describe a media item.
+enum Described {
+    /// It says so now.
+    Written,
+    /// It said so already, or is gone.
+    Already,
+    /// Another person's, which this one may not edit: nothing was written.
+    NotTheirs,
+}
+
 /// Write the media item `id`'s alternative text, and whether it is decorative
-/// when given, as a revision by `user`; `false` when it says that already.
+/// when given, as a revision by the person who saves.
 async fn describe_media(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    user: Uuid,
+    saving: Saving<'_>,
     id: Uuid,
     alt: &str,
     decorative: Option<bool>,
-) -> anyhow::Result<bool> {
-    let Some(mut fields) =
-        sqlx::query_scalar::<_, Value>("SELECT fields FROM item WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await?
+) -> anyhow::Result<Described> {
+    let Some((mut fields, author)) = sqlx::query_as::<_, (Value, Uuid)>(
+        "SELECT fields, author_id FROM item WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
     else {
-        return Ok(false);
+        return Ok(Described::Already);
     };
     let before = fields.clone();
     if fields["alt"].as_str().unwrap_or_default().trim() != alt {
@@ -1001,7 +1075,10 @@ async fn describe_media(
     }
     // Indexing a missing key above reads null and writes nothing.
     if fields == before {
-        return Ok(false);
+        return Ok(Described::Already);
+    }
+    if author != saving.user && !saving.may_edit.contains(&id) {
+        return Ok(Described::NotTheirs);
     }
     let input = UpdateItem {
         title: None,
@@ -1014,7 +1091,30 @@ async fn describe_media(
         author_id: None,
         created: None,
     };
-    Item::update_in(tx, id, user, input, None, None, None, None).await
+    let written = Item::update_in(tx, id, saving.user, input, None, None, None, None).await?;
+    Ok(if written {
+        Described::Written
+    } else {
+        Described::Already
+    })
+}
+
+/// The media items the settings of `theme` name on `tenant`, usable or not.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub async fn named(pool: &sqlx::PgPool, tenant: Uuid, theme: &str) -> anyhow::Result<Vec<Uuid>> {
+    let key = format!("{SETTINGS_PREFIX}{theme}");
+    let stored = crate::models::SiteConfig::get_own_for_tenant(pool, &key, tenant).await?;
+    let values = stored.as_ref().map_or(&Value::Null, |v| &v["values"]);
+    let mut ids: Vec<Uuid> = Slot::ALL
+        .into_iter()
+        .filter_map(|slot| image_id(values, slot))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// Delete the replaced media items of `ids` that nothing uses any more, with
@@ -1038,8 +1138,16 @@ pub async fn release(
     let keys: Vec<String> = Slot::ALL.iter().map(|s| s.key().to_string()).collect();
     for id in ids {
         let mut tx = pool.begin().await?;
-        // Locked, so a write that starts to reference it waits and then finds
-        // it gone.
+        // Every write of the site's theme settings holds this lock from its
+        // check of the images to its commit, so one that names the item is
+        // seen below, and a later one finds it gone.
+        super::site_theme::lock(&mut tx, tenant).await?;
+        // Locked before it is looked at, so an item that starts to reference
+        // it has committed or waits.
+        sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let unused: Option<Uuid> = sqlx::query_scalar(
             "SELECT i.id FROM item i JOIN item_kind k ON k.code = i.kind AND k.name = $3 \
              WHERE i.id = $1 AND i.tenant_id = $2 AND i.status = 0 \
@@ -1049,8 +1157,7 @@ pub async fn release(
                                WHERE f.media_id = i.id AND r.item_id <> i.id) \
                AND NOT EXISTS (SELECT 1 FROM site_config c, unnest($5::text[]) AS s(slot) \
                                WHERE c.tenant_id = i.tenant_id AND starts_with(c.key, $4) \
-                                 AND c.value -> 'values' ->> s.slot = i.id::text) \
-             FOR UPDATE OF i",
+                                 AND c.value -> 'values' ->> s.slot = i.id::text)",
         )
         .bind(id)
         .bind(tenant)

@@ -4,7 +4,9 @@
 // photo header and a dark mode, and its own theme again after.
 //
 // The site is shared by every spec, so the checks run in one project, in
-// order, and leave no image behind.
+// order, and leave no image behind. Each check puts up what it needs, so any
+// one runs alone. A site that already has images on Bolina is left as it is:
+// taking one out deletes it, so the checks stop and say so.
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { deflateSync, crc32 } from 'node:zlib';
@@ -13,6 +15,8 @@ const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa']
 const PAGE = '/admin/appearance';
 const SLOTS = ['logo', 'logo_dark', 'header_image', 'favicon'];
 let worn;
+// The images on the site are these checks' own.
+let ours = false;
 
 test.describe.configure({ mode: 'serial' });
 
@@ -59,6 +63,20 @@ async function wear(page, theme) {
   await Promise.all([page.waitForURL(/said=used/), button.click()]);
 }
 
+/** All four images are up, uploading them when they are not. */
+async function fill(page) {
+  await page.goto(PAGE);
+  if ((await form(page).locator('.theme-image__shown').count()) === SLOTS.length) return;
+  await form(page).locator('#logo').setInputFiles(upload('logo.png', png(800, 160, [20, 60, 120])));
+  await form(page).getByLabel('Logo alternative text', { exact: true }).fill('Harbour Books');
+  await form(page).locator('#logo_dark').setInputFiles(upload('night.png', png(800, 160, [230, 220, 200])));
+  await form(page).getByLabel('Dark mode logo alternative text').fill('Harbour Books');
+  await form(page).locator('#header_image').setInputFiles(upload('bay.png', png(1500, 700, [90, 130, 160])));
+  await form(page).getByLabel('Header image alternative text').fill('The bay at dusk');
+  await form(page).locator('#favicon').setInputFiles(upload('icon.png', png(64, 64, [20, 60, 120])));
+  expect(await save(page)).toBe(303);
+}
+
 async function takeOutAll(page) {
   await page.goto(PAGE);
   const boxes = form(page).locator('input[name$="_remove"]');
@@ -97,14 +115,17 @@ test.beforeAll(async ({ browser }, info) => {
   await page.goto(PAGE);
   worn = await page.locator('.theme-card--default').getAttribute('data-theme');
   await wear(page, 'bolina');
-  await takeOutAll(page);
+  await page.goto(PAGE);
+  const there = await form(page).locator('.theme-image__shown').count();
+  ours = there === 0;
   await page.close();
+  expect(there, 'Bolina already has images on this site, which these checks would delete').toBe(0);
 });
 
 test.afterAll(async ({ browser }, info) => {
   if (info.project.name !== 'light' || !worn) return;
   const page = await browser.newPage({ storageState: '.auth/admin.json', baseURL: info.project.use.baseURL });
-  await takeOutAll(page);
+  if (ours) await takeOutAll(page);
   await wear(page, worn);
   await page.close();
 });
@@ -128,15 +149,7 @@ test('a refused image says why at its control and keeps what was typed', async (
 });
 
 test('all four are uploaded with their words and shown on the page', async ({ page }) => {
-  await page.goto(PAGE);
-  await form(page).locator('#logo').setInputFiles(upload('logo.png', png(800, 160, [20, 60, 120])));
-  await form(page).getByLabel('Logo alternative text', { exact: true }).fill('Harbour Books');
-  await form(page).locator('#logo_dark').setInputFiles(upload('night.png', png(800, 160, [230, 220, 200])));
-  await form(page).getByLabel('Dark mode logo alternative text').fill('Harbour Books');
-  await form(page).locator('#header_image').setInputFiles(upload('bay.png', png(1500, 700, [90, 130, 160])));
-  await form(page).getByLabel('Header image alternative text').fill('The bay at dusk');
-  await form(page).locator('#favicon').setInputFiles(upload('icon.png', png(64, 64, [20, 60, 120])));
-  expect(await save(page)).toBe(303);
+  await fill(page);
   await expect(page.locator('.messages, [role=status]').filter({ hasText: 'The images were saved.' }).first()).toBeVisible();
   for (const slot of SLOTS) {
     const shown = form(page).locator(`.theme-image__shown--${slot}`);
@@ -147,7 +160,8 @@ test('all four are uploaded with their words and shown on the page', async ({ pa
   await expectNoAxeViolations(page, 'the filled form');
 });
 
-test('a visitor sees the logo of their mode inside its box, and nothing over the header image', async ({ browser }, info) => {
+test('a visitor sees the logo of their mode inside its box, and nothing over the header image', async ({ page: owner, browser }, info) => {
+  await fill(owner);
   for (const scheme of ['light', 'dark']) {
     await visit(browser, info, scheme, async (page) => {
       const other = scheme === 'light' ? 'dark' : 'light';
@@ -195,7 +209,7 @@ test('a visitor sees the logo of their mode inside its box, and nothing over the
 });
 
 test('without a dark mode logo, dark mode shows the name as text', async ({ page, browser }, info) => {
-  await page.goto(PAGE);
+  await fill(page);
   await form(page).getByLabel('Remove the dark mode logo').check();
   expect(await save(page)).toBe(303);
   await visit(browser, info, 'dark', async (visitor) => {

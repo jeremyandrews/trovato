@@ -681,6 +681,11 @@ pub enum FileAccess {
     Allowed {
         /// `file_managed.filemime`.
         filemime: String,
+        /// It is an uploaded image of the theme the request's site wears
+        /// ([`crate::theme::uploads`]), which anyone may fetch and no shared
+        /// cache may keep. Decided with the access, so what a response says of
+        /// caching is true of the request that was let through.
+        theme_image: bool,
     },
     /// A managed file the viewer may not fetch: answer as if it were absent.
     Denied,
@@ -882,16 +887,19 @@ impl ItemService {
         let _ = self.inner.theme.set(theme);
     }
 
-    /// Whether the file at `uri` is an uploaded image of the theme the
-    /// request's site wears now ([`crate::theme::uploads`]), which anyone may
-    /// fetch and no shared cache may keep.
-    pub async fn is_theme_image(&self, uri: &str) -> Result<bool> {
+    /// Whether `file` is an uploaded image of the theme the request's site
+    /// wears now ([`crate::theme::uploads::granted`]), which any page of the site
+    /// shows anyone.
+    async fn is_theme_image(&self, file: &ManagedFileRefs) -> Result<bool> {
         let Some(theme) = self.inner.theme.get() else {
             return Ok(false);
         };
         let tenant =
             crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
-        crate::theme::uploads::is_granted(&self.inner.pool, theme, tenant, uri).await
+        if file.tenant_id != tenant {
+            return Ok(false);
+        }
+        crate::theme::uploads::granted(&self.inner.pool, theme, tenant, file.id).await
     }
 
     /// The file store, when one was set.
@@ -3366,10 +3374,10 @@ impl ItemService {
     /// holder of `access files` or `administer files`, who list every file
     /// too); **or** an item referencing the file passes item-level
     /// `check_access("view")`; **or** the file is referenced by no item
-    /// (orphan / in-flight upload) and the viewer is its uploader; **or** it is
-    /// at this moment an uploaded image of the theme the request's site wears
-    /// ([`crate::theme::uploads::granted`]), which any page of the site shows
-    /// anyone. The referencing items of the whole set load in one query.
+    /// (orphan / in-flight upload) and the viewer is its uploader. The
+    /// referencing items of the whole set load in one query. A theme's image is
+    /// not decided here: being a site's logo lets anyone fetch a file's bytes
+    /// ([`Self::file_access`]), not attach it to an item or see it in one.
     async fn servable_files(
         &self,
         files: &[ManagedFileRefs],
@@ -3393,7 +3401,7 @@ impl ItemService {
             .zip(allowed)
             .filter_map(|(item, allowed)| allowed.then_some(item.id))
             .collect();
-        let mut servable: std::collections::HashSet<Uuid> = files
+        Ok(files
             .iter()
             .filter(|f| {
                 if f.item_ids.is_empty() {
@@ -3403,36 +3411,29 @@ impl ItemService {
                 }
             })
             .map(|f| f.id)
-            .collect();
-        if let Some(theme) = self.inner.theme.get() {
-            let tenant =
-                crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
-            let others: Vec<Uuid> = files
-                .iter()
-                .filter(|f| f.tenant_id == tenant && !servable.contains(&f.id))
-                .map(|f| f.id)
-                .collect();
-            servable.extend(
-                crate::theme::uploads::granted(&self.inner.pool, theme, tenant, &others).await?,
-            );
-        }
-        Ok(servable)
+            .collect())
     }
 
     /// FR-8 Story 3.5 — decide whether the file at `uri` may be streamed to
-    /// `viewer`, and with which stored type. See [`FileAccess`].
+    /// `viewer`, and with which stored type: an uploaded image of the theme the
+    /// request's site wears to anyone, any other file as
+    /// [`Self::servable_files`] decides. See [`FileAccess`].
     pub async fn file_access(&self, uri: &str, viewer: &UserContext) -> Result<FileAccess> {
         let managed = self.managed_file_refs(&[uri.to_string()], &[]).await?;
         let Some(file) = managed.into_iter().next() else {
             // Not a managed file — no ownership/reference model to enforce.
             return Ok(FileAccess::Unmanaged);
         };
-        let servable = self
-            .servable_files(std::slice::from_ref(&file), viewer)
-            .await?;
-        Ok(if servable.contains(&file.id) {
+        let theme_image = self.is_theme_image(&file).await?;
+        let allowed = theme_image
+            || self
+                .servable_files(std::slice::from_ref(&file), viewer)
+                .await?
+                .contains(&file.id);
+        Ok(if allowed {
             FileAccess::Allowed {
                 filemime: file.filemime,
+                theme_image,
             }
         } else {
             FileAccess::Denied

@@ -30,36 +30,11 @@ pub(super) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     Ok(())
 }
 
-/// The images a theme's settings can hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageSlot {
-    /// The logo beside or in place of the site's name.
-    Logo,
-    /// The logo shown in dark mode.
-    LogoDark,
-    /// The photo across the top of the page, in a theme with a photo header.
-    HeaderImage,
-    /// The icon browsers show for the site.
-    Favicon,
-}
-
-impl From<ImageSlot> for Slot {
-    fn from(slot: ImageSlot) -> Self {
-        match slot {
-            ImageSlot::Logo => Slot::Logo,
-            ImageSlot::LogoDark => Slot::LogoDark,
-            ImageSlot::HeaderImage => Slot::HeaderImage,
-            ImageSlot::Favicon => Slot::Favicon,
-        }
-    }
-}
-
 /// What to do with one of the images.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ThemeImageChange {
     /// Which image.
-    pub slot: ImageSlot,
+    pub slot: Slot,
     /// A file the caller just uploaded, to become this image. Left out, the
     /// image already there is kept and described again.
     #[serde(default)]
@@ -119,11 +94,33 @@ async fn writer(ctx: &ToolContext, tenant: Uuid) -> Result<Writer, ToolError> {
     Err(ToolError::forbidden(ADMINISTER_THEMES))
 }
 
+/// The media items the settings of `theme` name that the caller may edit as
+/// items: describing an image writes its media item, which may be another
+/// person's.
+async fn may_edit(ctx: &ToolContext, tenant: Uuid, theme: &str) -> Result<Vec<Uuid>, ToolError> {
+    let items = ctx.state.items();
+    let mut out = Vec::new();
+    for id in uploads::named(ctx.state.db(), tenant, theme)
+        .await
+        .map_err(ToolError::internal)?
+    {
+        if let Some(item) = items.load(id).await.map_err(ToolError::internal)?
+            && items
+                .check_access(&item, "edit", &ctx.user)
+                .await
+                .map_err(ToolError::internal)?
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// The changes `input` asks for, each slot at most once.
 fn changes(input: &ThemeImagesSetInput) -> Result<Vec<(Slot, Change)>, ToolError> {
     let mut out: Vec<(Slot, Change)> = Vec::new();
     for (i, image) in input.images.iter().enumerate() {
-        let slot = Slot::from(image.slot);
+        let slot = image.slot;
         if out.iter().any(|(s, _)| *s == slot) {
             return Err(ToolError::invalid(
                 format!("/images/{i}/slot"),
@@ -169,11 +166,20 @@ fn theme_images_set() -> Tool {
             let theme = ctx.state.theme().theme(&input.theme).ok_or_else(|| {
                 ToolError::not_found(format!("theme not found: {}", input.theme))
             })?;
+            let may_edit = if changes
+                .iter()
+                .any(|(_, change)| matches!(change, Change::Describe { .. }))
+            {
+                may_edit(&ctx, tenant, &input.theme).await?
+            } else {
+                Vec::new()
+            };
             let saving = Saving {
                 tenant,
                 writer,
                 user: ctx.user.id,
                 theme: &theme,
+                may_edit: &may_edit,
             };
             let saved = uploads::save(
                 ctx.state.db(),

@@ -25,7 +25,7 @@ use crate::form::ValidationError;
 use crate::models::tenant::TenantContext;
 use crate::state::AppState;
 use crate::theme::uploads::{self, Slot};
-use crate::tools::theme_ops::{ImageSlot, THEME_IMAGES_SET, ThemeImageChange, ThemeImagesSetInput};
+use crate::tools::theme_ops::{THEME_IMAGES_SET, ThemeImageChange, ThemeImagesSetInput};
 
 /// The page the form is on.
 const APPEARANCE: &str = "/admin/appearance";
@@ -207,12 +207,7 @@ fn wanted(
     decorative_now: bool,
 ) -> (Vec<ThemeImageChange>, Vec<ValidationError>) {
     let (mut changes, mut errors) = (Vec::new(), Vec::new());
-    for (name, slot) in [
-        (ImageSlot::Logo, Slot::Logo),
-        (ImageSlot::LogoDark, Slot::LogoDark),
-        (ImageSlot::HeaderImage, Slot::HeaderImage),
-        (ImageSlot::Favicon, Slot::Favicon),
-    ] {
+    for slot in Slot::ALL {
         let file = submitted.file(slot);
         if !slot.offered(options) {
             if file.is_some() {
@@ -222,7 +217,7 @@ fn wanted(
         }
         let (alt, decorative) = (submitted.alt(slot), submitted.decorative(slot));
         let change = |remove| ThemeImageChange {
-            slot: name,
+            slot,
             file: None,
             alt: alt.to_string(),
             decorative,
@@ -265,7 +260,7 @@ async fn store(
     stored: &mut Vec<Uuid>,
 ) -> Result<(), Result<ValidationError, Response>> {
     for change in changes {
-        let slot = Slot::from(change.slot);
+        let slot = change.slot;
         let Some((_, filename, mime, data)) = submitted.file(slot) else {
             continue;
         };

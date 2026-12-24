@@ -546,8 +546,11 @@ impl AppState {
                 .with_upload_ceiling(config.runtime.upload_max_file_size),
         );
 
-        let direct_storage =
-            Arc::new(DirectConfigStorage::new(db.clone()).with_files(files.clone()));
+        let direct_storage = Arc::new(
+            DirectConfigStorage::new(db.clone())
+                .with_files(files.clone())
+                .with_themes(config.themes_dirs.clone()),
+        );
         let config_storage: Arc<dyn ConfigStorage> = direct_storage.clone();
 
         // Create metrics first: every service that owns a cache counts its

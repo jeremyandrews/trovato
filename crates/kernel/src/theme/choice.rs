@@ -517,6 +517,52 @@ pub async fn read_rows(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ThemeRow>> {
     Ok(rows)
 }
 
+/// The stored settings of the theme `tenant` wears by the rows as they are now,
+/// whatever map this server holds: the theme is resolved as [`build_map`]
+/// resolves it. Null when it has none stored for it. One query.
+pub(super) async fn worn_settings(
+    pool: &sqlx::PgPool,
+    themes: &[ThemeInfo],
+    tenant: Uuid,
+) -> anyhow::Result<Value> {
+    let own = [DEFAULT_THEME_KEY, THEMES_EXTRA_KEY].map(String::from);
+    let network = [THEMES_OFFERED_KEY, NETWORK_DEFAULT_KEY].map(String::from);
+    let rows: Vec<ThemeRow> = sqlx::query_as(
+        "SELECT tenant_id, key, value FROM site_config \
+         WHERE (tenant_id = $1 AND (key = ANY($2) OR starts_with(key, $3))) \
+            OR (tenant_id = $4 AND key = ANY($5))",
+    )
+    .bind(tenant)
+    .bind(own.as_slice())
+    .bind(SETTINGS_PREFIX)
+    .bind(DEFAULT_TENANT_ID)
+    .bind(network.as_slice())
+    .fetch_all(pool)
+    .await?;
+    let row = |tenant: Uuid, key: &str| {
+        rows.iter()
+            .find(|r| r.tenant_id == tenant && r.key == key)
+            .map(|r| &r.value)
+    };
+    let offered = row(DEFAULT_TENANT_ID, THEMES_OFFERED_KEY).and_then(names);
+    let extra = row(tenant, THEMES_EXTRA_KEY)
+        .and_then(names)
+        .unwrap_or_default();
+    let theme = match row(tenant, DEFAULT_THEME_KEY).and_then(Value::as_str) {
+        Some(name) if check_site_choice(themes, offered.as_deref(), &extra, name).is_ok() => {
+            name.to_string()
+        }
+        _ => resolve_network_default(
+            themes,
+            offered.as_deref(),
+            row(DEFAULT_TENANT_ID, NETWORK_DEFAULT_KEY).and_then(Value::as_str),
+        ),
+    };
+    Ok(row(tenant, &format!("{SETTINGS_PREFIX}{theme}"))
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
 /// Rebuild `engine`'s map from `site_config`. On a read failure the map in
 /// use is kept and `false` returned, so a generation watcher retries. The
 /// caller holds `engine.lock_applying()`.
