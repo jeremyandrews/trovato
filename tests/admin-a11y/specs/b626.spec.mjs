@@ -179,6 +179,11 @@ test.describe('with the sticky bar on', () => {
         const plain = await pageMenu(page).locator('a:not([aria-current])').first().evaluate((a) => Number(getComputedStyle(a).fontWeight));
         expect(plain).toBeLessThan(700);
 
+        // Inside a third level section the page menu marks it, and the bar,
+        // which lists second level headings only, marks the one it is under.
+        await scrollHeadingTo(page, 'by-train', line, -4);
+        await expect.poll(() => markedLinks(page)).toEqual([['#getting-there'], ['#by-train']]);
+
         // At the end of the page the last section is marked, however short.
         await page.evaluate(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }));
         await expect.poll(() => markedLinks(page)).toEqual([['#coming-home'], ['#coming-home']]);
@@ -264,15 +269,21 @@ test.describe('with the sticky bar on', () => {
         await page.waitForTimeout(150);
         await page.keyboard.press('ArrowUp');
         await settled(page);
-        const expected = await page.evaluate((ids) => {
+        // What each menu should mark where the page stopped: its own last link
+        // whose heading has passed the line (the bar lists second level
+        // headings only, the page menu third level ones too).
+        const expected = await page.evaluate(() => {
           const line = document.querySelector('[data-sticky-bar]:not([hidden]) .sticky-bar__inner')?.getBoundingClientRect().bottom ?? 0;
-          let found = null;
-          for (const id of ids) if (document.getElementById(id).getBoundingClientRect().top <= line + 10) found = `#${id}`;
-          return found;
-        }, SECTIONS);
-        expect(expected).not.toBe('#coming-home');
-        const want = expected ? [expected] : [];
-        await expect.poll(() => markedLinks(page)).toEqual([want, want]);
+          return [...document.querySelectorAll('[data-section-menu]')].map((menu) => {
+            let found = [];
+            for (const a of menu.querySelectorAll('a')) {
+              if (document.getElementById(a.hash.slice(1)).getBoundingClientRect().top <= line + 10) found = [a.getAttribute('href')];
+            }
+            return found;
+          });
+        });
+        expect(expected[0]).not.toEqual(['#coming-home']);
+        await expect.poll(() => markedLinks(page)).toEqual(expected);
         await context.close();
       });
     });

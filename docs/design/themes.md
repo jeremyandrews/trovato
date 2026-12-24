@@ -4764,7 +4764,8 @@ page, a page a plugin draws.
   sections in between never flash by; a scroll the visitor takes over marks
   where the page comes to rest. The heading takes focus and ends just clear
   of the bar; with reduced motion the page jumps. Every section menu on a
-  page marks the same section. In the bar the menu is one line that scrolls
+  page marks the same section, or, in a menu that does not list it (a third
+  level heading in a menu of second level ones), the heading it is under. In the bar the menu is one line that scrolls
   sideways when it does not fit, between Menu and Back to top, which stay in
   view at 390 px; the marked link is scrolled into view inside the line, never
   by moving the page. Without script it is a plain list of links.

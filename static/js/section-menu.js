@@ -81,15 +81,31 @@ if (sections.length > 0) {
     if (by !== 0) list.scrollBy({ left: by, behavior: "instant" });
   };
 
+  // Each menu marks its own link for the section being read or, when it
+  // does not list that section (a third level heading in a menu of second
+  // level ones), the last of its links before it, so every menu agrees.
+  const order = new Map(sections.map((section, at) => [section.id, at]));
   const mark = (section) => {
     if (section === marked) return;
     marked = section;
-    for (const link of links) {
-      if (section && idOf(link) === section.id) {
-        link.setAttribute("aria-current", "true");
-        keepInView(link);
-      } else {
-        link.removeAttribute("aria-current");
+    const at = section ? order.get(section.id) : -1;
+    for (const menu of menus) {
+      let chosen = null;
+      let best = -1;
+      for (const link of menu.querySelectorAll('a[href^="#"]')) {
+        const own = order.get(idOf(link));
+        if (own !== undefined && own <= at && own > best) {
+          best = own;
+          chosen = link;
+        }
+      }
+      for (const link of menu.querySelectorAll('a[href^="#"]')) {
+        if (link === chosen) {
+          link.setAttribute("aria-current", "true");
+          keepInView(link);
+        } else {
+          link.removeAttribute("aria-current");
+        }
       }
     }
   };
