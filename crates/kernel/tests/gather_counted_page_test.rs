@@ -143,6 +143,10 @@ fn clean_up_after(app: &TestApp, sfx: &str) {
 }
 
 async fn make_type(app: &TestApp, name: &str, kind: &str) {
+    make_type_with(app, name, kind, json!([])).await;
+}
+
+async fn make_type_with(app: &TestApp, name: &str, kind: &str, fields: serde_json::Value) {
     ItemType::create(
         &app.db,
         CreateItemType {
@@ -152,7 +156,7 @@ async fn make_type(app: &TestApp, name: &str, kind: &str) {
             has_title: Some(true),
             title_label: Some("Title".to_string()),
             plugin: "core".to_string(),
-            settings: Some(json!({ "fields": [] })),
+            settings: Some(json!({ "fields": fields })),
             kind: kind.to_string(),
         },
     )
@@ -813,18 +817,13 @@ fn a_row_that_hides_its_type_never_shows_a_limited_field() {
         let sfx = suffix();
         clean_up_after(app, &sfx);
         let item_type = format!("b507limit{sfx}");
-        make_type(app, &item_type, "content").await;
-        sqlx::query("UPDATE item_type SET settings = $1 WHERE type = $2")
-            .bind(json!({ "fields": [{
-                "field_name": "salary",
-                "field_type": { "Text": { "max_length": null } },
-                "label": "Salary",
-                "settings": { "access": { "view": true } }
-            }] }))
-            .bind(&item_type)
-            .execute(&app.db)
-            .await
-            .expect("limit the field");
+        let salary = json!([{
+            "field_name": "salary",
+            "field_type": { "Text": { "max_length": null } },
+            "label": "Salary",
+            "settings": { "access": { "view": true } }
+        }]);
+        make_type_with(app, &item_type, "content", salary).await;
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, fields) \
              VALUES (gen_random_uuid(), $1, 'limited', $2, 1, 1, 1, '{\"salary\": \"90000\"}')",
