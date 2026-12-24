@@ -49,6 +49,9 @@ const KB: usize = 1024;
 /// a CDN is: no theme image is linked there.
 const STORE_URL: &str = "https://store.theme-uploads-test.invalid/files";
 
+/// How many tests run at once, as many as CI has threads: each takes several of
+/// the app's few database connections.
+static SEATS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 fn app() -> &'static TestApp {
@@ -81,6 +84,7 @@ fn app() -> &'static TestApp {
 /// Every test here writes only its own site's keys, so they share the lock the
 /// tests that write the network's take whole, and run beside each other.
 async fn take_turn(app: &'static TestApp) {
+    common::hold_until_cleanup(SEATS.acquire().await.expect("a seat"));
     let mut conn = app.db.acquire().await.expect("a connection").detach();
     sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1, 0))")
         .bind("theme_test:site_config_theme_keys")
@@ -1354,6 +1358,8 @@ fn an_image_of_a_theme_no_longer_worn_stops_before_the_map_is_rebuilt() {
         .execute(&app.db)
         .await
         .unwrap();
+        // Another test's save may have rebuilt the map in between.
+        registry::load_active(&app.db, app.state.theme()).await;
         assert_eq!(status_of(app, &s.host, &logo.url).await, StatusCode::OK);
     });
 }
