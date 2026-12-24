@@ -49,7 +49,6 @@ const KB: usize = 1024;
 /// a CDN is: no theme image is linked there.
 const STORE_URL: &str = "https://store.theme-uploads-test.invalid/files";
 
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 fn app() -> &'static TestApp {
@@ -75,12 +74,23 @@ fn app() -> &'static TestApp {
     })
 }
 
-/// Take the file's turn, and across processes the theme keys' turn, then turn
-/// the Media plugin on and read the types and the theme map again: another
-/// process may have changed either.
+/// Keep the network's theme keys as they are until the test ends, then turn the
+/// Media plugin on and read the types and the theme map again: another process
+/// may have changed either.
+///
+/// Every test here writes only its own site's keys, so they share the lock the
+/// tests that write the network's take whole, and run beside each other.
 async fn take_turn(app: &'static TestApp) {
-    common::hold_until_cleanup(TURN.lock().await);
-    common::hold_across_processes(&app.db, "theme_test:site_config_theme_keys").await;
+    let mut conn = app.db.acquire().await.expect("a connection").detach();
+    sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1, 0))")
+        .bind("theme_test:site_config_theme_keys")
+        .execute(&mut conn)
+        .await
+        .expect("share the theme keys' lock");
+    // Closing the session releases it.
+    defer_cleanup(move || async move {
+        let _ = sqlx::Connection::close(conn).await;
+    });
     common::ensure_plugin_tables(app, "trovato_media");
     app.ensure_plugin_enabled("trovato_media").await;
     app.state

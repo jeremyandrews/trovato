@@ -477,7 +477,7 @@ trovato-kernel::theme_choice_test 35.0 0.2
 trovato-kernel::theme_gallery_test 25.2 0.7
 trovato-kernel::theme_sheet_test 27.1 0.3
 trovato-kernel::theme_test 0.0
-trovato-kernel::theme_uploads_test 41.5
+trovato-kernel::theme_uploads_test 25.0
 trovato-kernel::tile_audience_test 4.7
 trovato-kernel::tile_search_form_test 4.3
 trovato-kernel::timer_bench_test 0.0
