@@ -542,6 +542,14 @@ pub enum WriteDenied {
         /// The state the write asked for.
         to: String,
     },
+    /// The type's moderation workflow is not valid or is not stored, so
+    /// nothing says which transitions its items may make.
+    Workflow {
+        /// The workflow the type names.
+        id: String,
+        /// Everything that keeps it from being used.
+        problems: Vec<String>,
+    },
     /// The write would change the item's own comment override, and the user
     /// does not hold [`SET_ITEM_COMMENT_STATUS`].
     CommentMode,
@@ -600,6 +608,12 @@ impl std::fmt::Display for WriteDenied {
                     label(to)
                 )
             }
+            Self::Workflow { id, problems } => write!(
+                f,
+                "the moderation workflow '{id}' of this content type cannot be used until it is \
+                 corrected: {}",
+                problems.join("; ")
+            ),
             Self::ForwardWithMove => write!(
                 f,
                 "save the stage move separately from a draft saved over a published item"
@@ -1267,18 +1281,17 @@ impl ItemService {
         // The two write gates, on the client's own submission and before the
         // presave tap: a plugin's presave edits are trusted code, not user
         // input. Both return `WriteDenied`, which every caller maps to 403.
-        let moderated_state = if let Some(workflow) =
-            Self::load_workflow(&self.inner.pool, &input.item_type).await?
-        {
-            let request = Self::moderation_request(moderation_state, input.status);
-            let saved = moderation::apply_create(&workflow, request, user, ())
-                .map_err(WriteDenied::from)?;
-            input.status = Some(saved.row.status);
-            Some(saved.state)
-        } else {
-            input.status = Self::gate_publish(user, input.status, None)?;
-            None
-        };
+        let moderated_state =
+            if let Some(workflow) = self.workflow_for_write(&input.item_type).await? {
+                let request = Self::moderation_request(moderation_state, input.status);
+                let saved = moderation::apply_create(&workflow, request, user, ())
+                    .map_err(WriteDenied::from)?;
+                input.status = Some(saved.row.status);
+                Some(saved.state)
+            } else {
+                input.status = Self::gate_publish(user, input.status, None)?;
+                None
+            };
         Self::gate_promotion(user, input.promote, input.sticky, None)?;
         // A new item's author is its creator unless they hold the authority to
         // say otherwise, as is its authored on time.
@@ -1792,41 +1805,67 @@ impl ItemService {
     }
 
     /// The workflow `item_type` moderates its items with, `None` when the
-    /// type is not moderated or cannot be read: what a page shows. A write
-    /// asks `load_workflow`, which tells the two apart.
+    /// type is not moderated or cannot be read: what a page shows, with the
+    /// built-in workflow for one that cannot be used ([`moderation::resolve`]).
+    /// A write asks `load_workflow`, which refuses there.
     pub async fn moderation_workflow(&self, item_type: &str) -> Option<ModerationWorkflow> {
-        Self::load_workflow(&self.inner.pool, item_type)
-            .await
-            .unwrap_or_else(|e| {
+        let read = async {
+            let mut conn = self.inner.pool.acquire().await?;
+            Self::read_workflow(&mut conn, item_type).await
+        };
+        match read.await {
+            Ok(found) => found.map(|(id, value)| moderation::resolve(value.as_ref(), &id)),
+            Err(e) => {
                 warn!(error = %e, item_type, "reading the type's moderation workflow failed");
                 None
-            })
+            }
+        }
     }
 
     /// The workflow `item_type` moderates its items with, `None` when the
-    /// type is not moderated or does not exist. What every write asks.
-    ///
-    /// Reads the type's settings and the [`moderation::WORKFLOWS_KEY`]
-    /// variable each time, like [`Self::stage_view`] reads the stage
-    /// workflow: a change to either is seen at once by every server.
+    /// type is not moderated or does not exist. What every write asks, on
+    /// the connection of its transaction when it has one: a second one from
+    /// the pool could wait on writes that wait on this one's locks.
     ///
     /// # Errors
     ///
-    /// When either cannot be read. The write fails then: taken for a type
-    /// that is not moderated, it would go past the workflow.
+    /// [`WriteDenied::Workflow`] when the workflow is not valid or not
+    /// stored, and when it cannot be read. The write fails then: taken for a
+    /// type that is not moderated, or for one of another workflow, it would
+    /// go past the one it has.
     pub(crate) async fn load_workflow(
-        pool: &PgPool,
+        conn: &mut sqlx::PgConnection,
         item_type: &str,
     ) -> Result<Option<ModerationWorkflow>> {
-        let Some(row) = crate::models::ItemType::find_by_type(pool, item_type).await? else {
+        let Some((id, value)) = Self::read_workflow(conn, item_type).await? else {
             return Ok(None);
         };
-        if !moderation::is_moderated(&row.settings) {
+        moderation::find_stored(value.as_ref(), &id)
+            .map(Some)
+            .map_err(|problems| WriteDenied::Workflow { id, problems }.into())
+    }
+
+    /// The workflow id a moderated `item_type` names and the stored
+    /// [`moderation::WORKFLOWS_KEY`] value; `None` for any other type.
+    ///
+    /// Read each time, like [`Self::stage_view`] reads the stage workflow: a
+    /// change to either is seen at once by every server.
+    async fn read_workflow(
+        conn: &mut sqlx::PgConnection,
+        item_type: &str,
+    ) -> Result<Option<(String, Option<serde_json::Value>)>> {
+        let row = crate::models::ItemType::find_by_type(&mut *conn, item_type).await?;
+        let Some(row) = row.filter(|row| moderation::is_moderated(&row.settings)) else {
             return Ok(None);
-        }
-        let value = SiteConfig::get(pool, moderation::WORKFLOWS_KEY).await?;
-        let id = moderation::workflow_of(&row.settings);
-        Ok(Some(moderation::resolve(value.as_ref(), &id)))
+        };
+        let value = SiteConfig::get(conn, moderation::WORKFLOWS_KEY).await?;
+        Ok(Some((moderation::workflow_of(&row.settings), value)))
+    }
+
+    /// `load_workflow` for a save that has no transaction yet.
+    async fn workflow_for_write(&self, item_type: &str) -> Result<Option<ModerationWorkflow>> {
+        let mut conn = self.inner.pool.acquire().await?;
+        Self::load_workflow(&mut conn, item_type).await
     }
 
     /// What keeps content of a type from being moderated by the workflow
@@ -1929,7 +1968,16 @@ impl ItemService {
             Some(stage) => Item::pending_revision(&self.inner.pool, stage, item.id).await?,
             None => Item::latest_revision(&self.inner.pool, item.id).await?,
         };
-        let state = Self::moderation_state_of(&workflow, item, latest.as_ref());
+        let state = match &latest {
+            Some(_) => Self::moderation_state_of(&workflow, item, latest.as_ref()),
+            // A stage that has not edited the item yet starts from the item
+            // as it is, in the state its current revision records.
+            None => {
+                let recorded =
+                    Item::revision_state(&self.inner.pool, item.current_revision_id).await?;
+                workflow.state_of(recorded.as_deref(), item.status)
+            }
+        };
         let mut working = item.clone();
         if let Some(latest) = latest.filter(|r| Some(r.id) != item.current_revision_id) {
             working.title = latest.title;
@@ -2787,7 +2835,8 @@ impl ItemService {
     /// On a moderated type the whole save is decided again, up to
     /// `SAVE_ATTEMPTS` times, when another one moves the item between the
     /// read its decisions were taken on and its own write: what the first
-    /// read allowed says nothing about the state the item is in now.
+    /// read allowed says nothing about the state the item is in now. The
+    /// presave tap runs again only when what it is given has changed.
     pub async fn update_moderated_in(
         &self,
         id: Uuid,
@@ -2797,6 +2846,7 @@ impl ItemService {
         user: &UserContext,
     ) -> Result<Option<Item>> {
         let mut attempt = 1;
+        let mut presaved = None;
         loop {
             let saved = Box::pin(self.update_once(
                 id,
@@ -2804,7 +2854,7 @@ impl ItemService {
                 moderation_state,
                 stage,
                 user,
-                attempt == 1,
+                &mut presaved,
             ))
             .await;
             match saved {
@@ -2818,8 +2868,10 @@ impl ItemService {
         }
     }
 
-    /// One attempt of [`Self::update_moderated_in`]; `first` when it is not a
-    /// repeat.
+    /// One attempt of [`Self::update_moderated_in`]. `presaved` is what the
+    /// presave tap was given and answered in the attempt before, if any: a
+    /// plugin's presave may call a paid service, so the same question is not
+    /// asked twice for one save.
     ///
     /// # Errors
     ///
@@ -2832,7 +2884,7 @@ impl ItemService {
         moderation_state: Option<&str>,
         stage: Option<Uuid>,
         user: &UserContext,
-        first: bool,
+        presaved: &mut Option<(String, Vec<TapResult>)>,
     ) -> Result<Option<Item>> {
         Self::refuse_if_too_deep()?;
         // Load existing item
@@ -2894,20 +2946,28 @@ impl ItemService {
         // lock.
         let mut decided_on = None;
         let mut forward = false;
-        if let Some(workflow) = Self::load_workflow(&self.inner.pool, &existing.item_type).await? {
+        if let Some(workflow) = self.workflow_for_write(&existing.item_type).await? {
             // In a stage the edit continues the stage's own revision (none
             // yet: the Live item as it is), never a draft on Live.
             let latest = match in_stage {
                 Some(stage) => Item::pending_revision(&self.inner.pool, stage, id).await?,
                 None => Item::latest_revision(&self.inner.pool, id).await?,
             };
+            let base_state = match (in_stage, &latest) {
+                (Some(_), None) => Item::revision_state(&self.inner.pool, base).await?,
+                _ => None,
+            };
+            let from = match &latest {
+                Some(_) => Self::moderation_state_of(&workflow, &existing, latest.as_ref()),
+                None => workflow.state_of(base_state.as_deref(), existing.status),
+            };
             decided_on = Some(DecidedOn {
                 status: row_status,
                 current: base,
                 stage: in_stage,
                 latest: latest.as_ref().map(|r| r.id),
+                base_state,
             });
-            let from = Self::moderation_state_of(&workflow, &existing, latest.as_ref());
             let saved = moderation::apply_save(
                 &workflow,
                 &from,
@@ -2990,12 +3050,17 @@ impl ItemService {
             "status": input.status.unwrap_or(existing.status),
         });
         let presave_input = serde_json::to_string(&presave_json).context("serialize presave")?;
-        let presave_results = self
-            .dispatch_write_tap("tap_item_presave", &presave_input, user)
-            .await;
+        let first = presaved.is_none();
+        let presave_results = match presaved.take() {
+            Some((given, results)) if given == presave_input => results,
+            _ => {
+                self.dispatch_write_tap("tap_item_presave", &presave_input, user)
+                    .await
+            }
+        };
 
         // Apply presave modifications — merge plugin-returned fields into input.
-        for result in presave_results {
+        for result in &presave_results {
             if let Ok(modified) = serde_json::from_str::<serde_json::Value>(&result.output)
                 && let Some(fields) = modified.get("fields")
                 && let Some(obj) = fields.as_object()
@@ -3008,6 +3073,7 @@ impl ItemService {
                 }
             }
         }
+        *presaved = Some((presave_input, presave_results));
 
         self.validate_page_builder_fields(
             &existing.item_type,

@@ -28,11 +28,11 @@ use super::registry::ThemeInfo;
 use super::settings::{
     HEADER_IMAGE_DECORATIVE, HeaderStyle, SettingsError, ThemeOptions, ThemeSchema, ThemeSettings,
 };
-use crate::content::ItemService;
 use crate::content::file_refs::FileReferences;
 use crate::content::kind::MEDIA_KIND;
 use crate::content::media::{self, Adoption, MediaTypeSettings};
-use crate::content::moderation::{self, ModerationWorkflow};
+use crate::content::moderation;
+use crate::content::{ItemService, WriteDenied};
 use crate::file::FileStorage;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, Item, UpdateItem};
@@ -697,19 +697,9 @@ pub struct Saving<'a> {
     /// The media items of other people the person may edit: only one of these,
     /// or one the person added, can be described anew.
     pub may_edit: &'a [Uuid],
-    /// What decides a new description of a moderated image. Without it a save
-    /// can describe none.
-    pub moderation: Option<Moderation<'a>>,
-}
-
-/// The rules a moderated media item is described by.
-#[derive(Debug, Clone, Copy)]
-pub struct Moderation<'a> {
-    /// The person, with the transitions they hold.
-    pub user: &'a UserContext,
-    /// The workflow of every moderated type
-    /// ([`ItemService::moderation_type_workflows`]).
-    pub workflows: &'a [(String, ModerationWorkflow)],
+    /// The person, with the moderation transitions they hold. Without them a
+    /// save can describe no image.
+    pub person: Option<&'a UserContext>,
 }
 
 /// What a save left behind it.
@@ -765,7 +755,7 @@ pub async fn save(
         user: _,
         theme,
         may_edit: _,
-        moderation: _,
+        person: _,
     } = saving;
     if tenant != crate::tenant_scope::write_tenant() {
         return Err(
@@ -1108,19 +1098,21 @@ async fn describe_media(
     if author != saving.user && !saving.may_edit.contains(&id) {
         return Ok(Described::NotTheirs);
     }
-    let Some(rules) = saving.moderation else {
-        anyhow::bail!("a theme image described without the rules of its type");
+    let Some(person) = saving.person else {
+        anyhow::bail!("a theme image described without the person who does it");
     };
     let Some(item) = Item::lock_row(tx, id).await? else {
         return Ok(Described::Already);
     };
-    let workflow = rules
-        .workflows
-        .iter()
-        .find_map(|(of, workflow)| (*of == item.item_type).then_some(workflow));
+    let workflow = match ItemService::load_workflow(tx, &item.item_type).await {
+        Ok(workflow) => workflow,
+        Err(e) if e.is::<WriteDenied>() => return Ok(Described::Moderated),
+        Err(e) => return Err(e),
+    };
     let decided = match workflow {
         None => None,
         Some(workflow) => {
+            let workflow = &workflow;
             // The save writes the row, so a draft ahead of it would stop being
             // the latest version; and one that has to wait as a draft is not
             // what the person sees this form do.
@@ -1134,7 +1126,7 @@ async fn describe_media(
                 content: (),
             };
             let request = moderation::Request::Unnamed;
-            match moderation::apply_save(workflow, &from, request, rules.user, row, ()) {
+            match moderation::apply_save(workflow, &from, request, person, row, ()) {
                 Ok(saved) if !saved.forward => Some(saved),
                 _ => return Ok(Described::Moderated),
             }

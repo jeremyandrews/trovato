@@ -2017,7 +2017,13 @@ async fn validate_references(
     validate_menu_link_parents(storage, parsed, failures).await;
     validate_role_permissions(pool, parsed, failures).await;
     validate_workflow(pool, parsed, failures).await;
+    let found = failures.len();
     validate_moderation_workflows(pool, parsed, failures).await;
+    // The items are judged by the workflows the set leaves, which must be
+    // usable first.
+    if failures.len() == found {
+        validate_moderated_items(pool, parsed, failures).await;
+    }
     let none = crate::content::field_kinds::FieldKinds::default();
     // A kind counts when its plugin is enabled once the set is imported.
     let incoming: Vec<super::ConfigPluginStatus> = parsed
@@ -3044,6 +3050,86 @@ async fn validate_moderation_workflows(
                 });
             }
         }
+    }
+}
+
+/// Refuse an `item` file that would move an item where the workflow of its
+/// type does not let it go, before anything is written: `--dry-run` says so
+/// too, and a refused item does not leave the ones before it imported. The
+/// save asks again, on the row it has locked.
+///
+/// Judged by the type and the workflows as the import set leaves them.
+async fn validate_moderated_items(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    use crate::content::moderation;
+    let Some(items) = parsed.get(entity_types::ITEM).filter(|i| !i.is_empty()) else {
+        return;
+    };
+    let incoming_value = parsed
+        .get(entity_types::VARIABLE)
+        .into_iter()
+        .flatten()
+        .find_map(|pe| match &pe.entity {
+            ConfigEntity::Variable { key, value } if key == moderation::WORKFLOWS_KEY => {
+                Some(value.clone())
+            }
+            _ => None,
+        });
+    let read = async {
+        let value = match incoming_value {
+            Some(value) => Some(value),
+            None => crate::models::SiteConfig::get(pool, moderation::WORKFLOWS_KEY).await?,
+        };
+        let mut settings: HashMap<String, serde_json::Value> = ItemType::list(pool)
+            .await?
+            .into_iter()
+            .map(|t| (t.type_name, t.settings))
+            .collect();
+        for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+            if let ConfigEntity::ItemType(t) = &pe.entity {
+                settings.insert(t.type_name.clone(), t.settings.clone());
+            }
+        }
+        anyhow::Ok((value, settings))
+    };
+    let (value, settings) = match read.await {
+        Ok(read) => read,
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: "(moderation workflows)".to_string(),
+                error: format!("failed to read what moderates the items: {e:#}"),
+            });
+            return;
+        }
+    };
+    let workflows: HashMap<&str, _> = settings
+        .iter()
+        .filter(|(_, settings)| moderation::is_moderated(settings))
+        .map(|(name, settings)| {
+            let id = moderation::workflow_of(settings);
+            (name.as_str(), moderation::find_stored(value.as_ref(), &id))
+        })
+        .collect();
+    if workflows.is_empty() {
+        return;
+    }
+    for pe in items {
+        let ConfigEntity::Item(item) = &pe.entity else {
+            continue;
+        };
+        let refusal = super::direct::item_refusal(pool, item, |name| workflows.get(name).cloned());
+        let error = match refusal.await {
+            Ok(None) => continue,
+            Ok(Some(refusal)) => refusal,
+            Err(e) => format!("failed to check the item's moderation: {e:#}"),
+        };
+        failures.push(ConfigImportFailure {
+            filename: pe.filename.clone(),
+            error,
+        });
     }
 }
 

@@ -199,7 +199,7 @@ pub struct CreateItem {
 /// The version of a moderated item a save was decided on: its row, and the
 /// revision whose state the save leaves. Read without a lock, so the write
 /// checks it again once it holds the row ([`Item::unmoved`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct DecidedOn {
     /// `item.status`.
     pub status: i16,
@@ -210,6 +210,9 @@ pub(crate) struct DecidedOn {
     /// The latest revision of the item's Live history, or the stage's pending
     /// one.
     pub latest: Option<Uuid>,
+    /// For a stage's first edit, the state the item's current revision
+    /// records, which the edit leaves.
+    pub base_state: Option<String>,
 }
 
 /// A save was decided on a version of the item another save has replaced.
@@ -1209,6 +1212,48 @@ impl Item {
         Ok(locked.is_some())
     }
 
+    /// The moderation state revision `id` records, `None` when it records none
+    /// or there is no such revision.
+    pub(crate) async fn revision_state<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        id: Option<Uuid>,
+    ) -> Result<Option<String>> {
+        let state: Option<Option<String>> =
+            sqlx::query_scalar("SELECT moderation_state FROM item_revision WHERE id = $1")
+                .bind(id)
+                .fetch_optional(executor)
+                .await
+                .context("failed to read a revision's moderation state")?;
+        Ok(state.flatten())
+    }
+
+    /// The latest revision of this item, for a write that says what the item is
+    /// and starts from no draft: an import's.
+    ///
+    /// # Errors
+    ///
+    /// When the latest is a draft waiting beside the version the row holds.
+    /// The write would put it behind a newer revision, unseen by whoever is
+    /// working on it, by a transition the draft's own state may not have.
+    pub(crate) async fn latest_unless_draft_waits(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Option<ItemRevision>> {
+        let latest = Self::latest_revision(conn, self.id).await?;
+        if let Some(draft) = latest
+            .as_ref()
+            .filter(|l| Some(l.id) != self.current_revision_id)
+        {
+            anyhow::bail!(
+                "item {} has a draft waiting beside its current version, in the state '{}': \
+                 publish it, or save the current version again, before changing the item here",
+                self.id,
+                draft.moderation_state.as_deref().unwrap_or("none")
+            );
+        }
+        Ok(latest)
+    }
+
     /// Whether item `id`, whose row the caller holds locked, is still the
     /// version a save was decided on. With `None` there is nothing to check.
     ///
@@ -1223,12 +1268,14 @@ impl Item {
         let Some(was) = decided_on else {
             return Ok(());
         };
-        let (status, current): (i16, Option<Uuid>) =
-            sqlx::query_as("SELECT status, current_revision_id FROM item WHERE id = $1")
-                .bind(id)
-                .fetch_one(&mut *conn)
-                .await
-                .context("failed to read the row a save was decided on")?;
+        let (status, current, state): (i16, Option<Uuid>, Option<String>) = sqlx::query_as(
+            "SELECT i.status, i.current_revision_id, r.moderation_state FROM item i \
+             LEFT JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to read the row a save was decided on")?;
         let latest: Option<Uuid> = match was.stage {
             Some(stage) => {
                 sqlx::query_scalar(
@@ -1252,11 +1299,14 @@ impl Item {
         }
         .context("failed to read the revision a save was decided on")?;
         let same = match was.stage {
-            // A stage's first edit takes its state from the Live item's
-            // status. A Live save that changes no status is not this one's to
-            // see: the stage records the base it read, and its publish finds
-            // the conflict.
-            Some(_) => latest == was.latest && (latest.is_some() || status == was.status),
+            // A stage's first edit takes its state from the Live item. A
+            // Live save that moves it nowhere is not this one's to see: the
+            // stage records the base it read, and its publish finds the
+            // conflict.
+            Some(_) => {
+                latest == was.latest
+                    && (latest.is_some() || (status, &state) == (was.status, &was.base_state))
+            }
             None => (status, current, latest) == (was.status, was.current, was.latest),
         };
         if same {

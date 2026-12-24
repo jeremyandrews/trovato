@@ -692,23 +692,31 @@ async fn draft_overtaken_by(
     title: &str,
     meanwhile: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<Option<Item>> {
-    use trovato_kernel::content::item_checks::test_hooks;
-    let reached = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-    let go = std::sync::Arc::new(tokio::sync::Barrier::new(2));
     app.state.items().invalidate(id);
     let save =
         app.state
             .items()
             .update_moderated_in(id, edit(Some(title)), Some("draft"), stage, by);
-    let held = test_hooks::pause_after_first_check(reached.clone(), go.clone(), save);
-    let other = async {
-        reached.wait().await;
-        meanwhile.await;
-        go.wait().await;
-    };
-    // Boxed: two whole saves in one future overflow a debug test stack.
-    let (saved, ()) = tokio::join!(Box::pin(held), Box::pin(other));
-    saved
+    trovato_kernel::content::item_checks::test_hooks::overtaken(save, meanwhile).await
+}
+
+/// A save refused before it is held is answered with its refusal, so none of
+/// the tests here can wait for ever on one that broke earlier.
+#[test]
+fn a_save_refused_early_is_not_waited_for() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_types(app).await;
+        let author = real(app, "b403earlyauthor", AUTHOR).await;
+        let other = real(app, "b403earlyother", AUTHOR).await;
+        let item = create(app, "Early", &author, None).await.unwrap();
+        let error = draft_overtaken_by(app, item.id, &other, None, "Not theirs", async {
+            panic!("the save never got as far as being overtaken");
+        })
+        .await
+        .expect_err("another author's item");
+        assert!(error.to_string().contains("access denied"), "{error}");
+    });
 }
 
 /// An author's draft that was decided while the item was a draft, and lands

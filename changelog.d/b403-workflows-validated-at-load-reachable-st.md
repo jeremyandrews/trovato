@@ -1,5 +1,5 @@
-A moderation workflow is checked whenever it is loaded, and every write of a
-moderated item asks one model.
+A moderation workflow is checked whenever it is loaded, and every write that
+moves a moderated item asks one model.
 
 The rules of configurable workflows were spread over the item service, the
 importers and the config checks, and each kept its own version. A workflow with
@@ -15,8 +15,13 @@ could archive it.
 `apply_save` and `validate_workflow` in `content/moderation.rs` now hold the
 rules, as pure functions with properties over random workflows and sequences of
 saves. The form, the JSON API, scheduled publishing, `trovato import`,
-`config import` and the alternative text of a theme's images all go through them, and a save is decided again when another
-one has moved the item before it lands. An invalid workflow is refused by
-`config import` and by the content type form with its problems listed, and is not
-used if it is already stored. The shipped `editorial` workflow decides every
+`config import` and the alternative text of a theme's images all go through
+them, and a save is decided again when another one has moved the item before it
+lands. An import leaves an item alone while a draft of it waits, places a new
+one only where its `--as` person could have moved it, and does not take a
+change of type as a way out of a workflow. `config import` checks its items
+before it writes any. An invalid workflow is refused by `config import` and by
+the content type form with its problems listed; if it is already stored, saves
+of its items are refused until it is corrected. The first edit of an item in a
+stage leaves the item's own state. The shipped `editorial` workflow decides every
 save as it always has. `UPGRADING.md` says who has to check something.

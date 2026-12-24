@@ -830,8 +830,11 @@ Each is a follow up; none is part of B458.
   `status` asks the type's workflow for a transition from the state the item
   row is in, and the revision records the state it reaches. A record the
   workflow has no transition for fails, as does one whose `--as` person lacks
-  its permission; an import without `--as` holds them all. A new item is placed
-  in the workflow's first published state or its default state, by its status.
+  its permission; an import without `--as` holds them all. An item with a draft
+  waiting beside its published version is not changed. A new item is placed in
+  the workflow's default state or the first state with its status, and an
+  `--as` person must hold the transitions of a way there. A record that changes
+  an item's type is first a move in the workflow of the type it leaves.
   Past `revision` records carry no state, which reads from their status
   (`docs/design/moderation-workflows.md`, section 4).
 - **No AI embeddings** are queued; the kernel's embed job runs on the next

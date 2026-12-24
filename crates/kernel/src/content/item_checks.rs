@@ -377,15 +377,24 @@ pub mod test_hooks {
         BARRIER.scope(barrier, f).await
     }
 
-    /// Run `f` (an item update) and stop it at the same place: it waits at
-    /// `reached`, so the test knows its decisions are taken, then at `go`,
-    /// which the test meets once it has written what `f` has not seen.
-    pub async fn pause_after_first_check<F: Future>(
-        reached: Arc<tokio::sync::Barrier>,
-        go: Arc<tokio::sync::Barrier>,
-        f: F,
-    ) -> F::Output {
-        PAUSE.scope((reached, go), f).await
+    /// Run `save` (an item update) with `meanwhile` run at the same place:
+    /// once the save has taken its decisions, and before it writes.
+    ///
+    /// A save that ends before it gets there is returned as it ended, with
+    /// `meanwhile` not run, so a test reads its error instead of waiting for
+    /// it for ever.
+    pub async fn overtaken<F: Future>(save: F, meanwhile: impl Future<Output = ()>) -> F::Output {
+        let reached = Arc::new(tokio::sync::Barrier::new(2));
+        let go = Arc::new(tokio::sync::Barrier::new(2));
+        // Boxed: two whole saves in one future overflow a debug test stack.
+        let mut save = Box::pin(PAUSE.scope((reached.clone(), go.clone()), save));
+        tokio::select! {
+            biased;
+            ended = &mut save => return ended,
+            _ = reached.wait() => {}
+        }
+        Box::pin(meanwhile).await;
+        tokio::join!(save, go.wait()).0
     }
 
     /// Run `f` with the judgement under the row lock switched off.

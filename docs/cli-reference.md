@@ -934,8 +934,9 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   rewriting) and no pathauto alias is made.
 - **Moderation holds.** A change to an item of a moderated type is a transition
   of the type's workflow: a record that would publish an item the workflow does
-  not let be published from where it is fails the import. A new item takes the
-  state its `status` names.
+  not let be published from where it is fails the import, as does a change to
+  an item with a draft waiting. A new item takes a state of its `status`; with
+  `--as`, one the person could have moved it to.
 - `--dry-run` checks every record and prints what would change, and writes
   nothing.
 - **Inside the running server.** When a server is serving the site, the

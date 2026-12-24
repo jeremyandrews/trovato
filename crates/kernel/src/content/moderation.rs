@@ -27,6 +27,7 @@
 //! `docs/design/moderation-workflows.md`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -307,12 +308,12 @@ impl ModerationWorkflow {
     }
 
     /// The states a chain of transitions leads to from the default state,
-    /// itself included.
-    fn reachable(&self) -> HashSet<&str> {
+    /// itself included, taking only the transitions `allowed` lets through.
+    fn reachable(&self, allowed: impl Fn(&Transition) -> bool) -> HashSet<&str> {
         let mut reached = HashSet::from([self.default_state.as_str()]);
         let mut pending = vec![self.default_state.as_str()];
         while let Some(from) = pending.pop() {
-            for t in &self.transitions {
+            for t in self.transitions.iter().filter(|t| allowed(t)) {
                 if t.from.iter().any(|f| f == from) && reached.insert(&t.to) {
                     pending.push(&t.to);
                 }
@@ -343,6 +344,13 @@ impl ModerationWorkflow {
                 None
             }
             .unwrap_or_else(|| self.default_state.clone()),
+            // The item has the status asked for, in the state it is in: what
+            // the same save leaves when it is sent again.
+            Request::Status(status)
+                if self.status_of(from) == status && !self.has_shipped_rules() =>
+            {
+                from.to_string()
+            }
             Request::Status(_) | Request::Unnamed => self
                 .default_target(from, user)
                 .filter(|to| to == from || self.may_drift(to, user, row_status))
@@ -359,12 +367,34 @@ impl ModerationWorkflow {
     /// shipped workflow is held to neither: it decides every save as it did
     /// before this rule (`docs/design/moderation-workflows.md`, section 8).
     fn may_drift(&self, to: &str, user: &UserContext, row_status: i16) -> bool {
-        if *self == builtin_editorial() {
+        if self.has_shipped_rules() {
             return true;
         }
         let forward = row_status == 1 && !self.state(to).is_some_and(|s| s.default_revision);
         (forward || self.status_of(to) == row_status)
             && self.default_target(to, user).is_none_or(|next| next == to)
+    }
+
+    /// Whether this is the shipped workflow, whatever its labels say: the
+    /// same id, states, transitions and default state, in the same order.
+    fn has_shipped_rules(&self) -> bool {
+        static SHIPPED: LazyLock<ModerationWorkflow> = LazyLock::new(builtin_editorial);
+        let shipped = &*SHIPPED;
+        self.id == shipped.id
+            && self.default_state == shipped.default_state
+            && self
+                .states
+                .iter()
+                .map(|s| (&s.id, s.published, s.default_revision))
+                .eq(shipped
+                    .states
+                    .iter()
+                    .map(|s| (&s.id, s.published, s.default_revision)))
+            && self
+                .transitions
+                .iter()
+                .map(|t| (&t.id, &t.from, &t.to))
+                .eq(shipped.transitions.iter().map(|t| (&t.id, &t.from, &t.to)))
     }
 
     /// The published status an item in state `id` has.
@@ -503,25 +533,22 @@ pub fn apply_create<C: Default>(
 }
 
 /// The state a record that says what an item is, rather than asking for a
-/// save, puts it in: an import's. `stored` is the state and the status of the
-/// item row, `None` for an item the site does not have.
+/// save, moves a stored item to: an import's. `current` is the state of the
+/// item's latest revision and `row_status` the status of its row.
 ///
-/// A new item is placed in the state its status names, since it moves from
-/// nowhere. A change is a save like any other, except that it must reach the
-/// item row: a draft beside the published item is not what the record says.
+/// A save like any other, except that it must reach the item row: a draft
+/// beside the published item is not what the record says.
 ///
 /// # Errors
 ///
 /// [`Refusal`] as [`apply_save`], and when the save would be a forward draft.
 pub fn apply_record(
     workflow: &ModerationWorkflow,
-    stored: Option<(&str, i16)>,
+    current: &str,
+    row_status: i16,
     status: i16,
     user: &UserContext,
 ) -> Result<String, Refusal> {
-    let Some((current, row_status)) = stored else {
-        return Ok(workflow.state_of(None, status));
-    };
     let row = Row {
         status: row_status,
         content: (),
@@ -536,6 +563,40 @@ pub fn apply_record(
     Ok(saved.state)
 }
 
+/// The state a record puts an item in that the workflow has not moderated
+/// yet: a new one, or one that changes to a type of this workflow.
+///
+/// It is placed there in one step, but only where `user` could have taken it
+/// from the default state by transitions they hold, one after another. The
+/// default state needs none. Of several states with the record's status the
+/// default is preferred, then the first in workflow order.
+///
+/// # Errors
+///
+/// [`Refusal`] when no state with that status is within the user's reach.
+pub fn apply_placement(
+    workflow: &ModerationWorkflow,
+    status: i16,
+    user: &UserContext,
+) -> Result<String, Refusal> {
+    let with_status = || {
+        std::iter::once(&workflow.default_state)
+            .chain(workflow.states.iter().map(|s| &s.id))
+            .filter(|id| workflow.state(id).is_some() && workflow.status_of(id) == status)
+    };
+    let reached = workflow.reachable(|t| user.can(&workflow.permission(&t.id)));
+    with_status()
+        .find(|id| reached.contains(id.as_str()))
+        .cloned()
+        .ok_or_else(|| Refusal {
+            from: workflow.default_state.clone(),
+            to: with_status()
+                .next()
+                .unwrap_or(&workflow.default_state)
+                .clone(),
+        })
+}
+
 /// What keeps the workflow named `workflow_id` in the stored
 /// [`WORKFLOWS_KEY`] value from being used; empty when it may be. `editorial`
 /// needs no stored value: [`builtin_editorial`] stands in for it.
@@ -546,9 +607,14 @@ pub fn stored_problems(value: Option<&serde_json::Value>, workflow_id: &str) -> 
     }
 }
 
-/// The workflow named `workflow_id` in the stored value, or everything that
-/// keeps it from being used.
-fn find_stored(
+/// The workflow named `workflow_id` in the stored [`WORKFLOWS_KEY`] value, for
+/// a write to be decided by.
+///
+/// # Errors
+///
+/// Everything that keeps the workflow from being used. A write is refused
+/// then: another workflow's permissions say nothing about this one's items.
+pub fn find_stored(
     value: Option<&serde_json::Value>,
     workflow_id: &str,
 ) -> Result<ModerationWorkflow, Vec<String>> {
@@ -589,12 +655,15 @@ fn two_workflows(id: &str) -> String {
 /// that id or holds one that is not valid ([`stored_problems`]), each logged,
 /// so an operator can tell why an item is moving on the shipped workflow when
 /// it should not be. An invalid workflow is never used.
+///
+/// What a page shows. A write asks [`find_stored`], which has no fallback.
 pub fn resolve(value: Option<&serde_json::Value>, workflow_id: &str) -> ModerationWorkflow {
     find_stored(value, workflow_id).unwrap_or_else(|problems| {
         warn!(
             workflow_id,
             problems = %problems.join("; "),
-            "a moderation workflow cannot be used: using the built-in editorial workflow"
+            "a moderation workflow cannot be used: pages show the built-in editorial workflow and \
+             saves are refused"
         );
         builtin_editorial()
     })
@@ -930,7 +999,7 @@ pub fn validate_workflow(workflow: &ModerationWorkflow) -> Vec<Problem> {
     // With no state to start from, every state would be unreachable: the
     // default state is the problem, and is already named.
     if states.contains(workflow.default_state.as_str()) {
-        let reachable = workflow.reachable();
+        let reachable = workflow.reachable(|_| true);
         for s in &workflow.states {
             if !reachable.contains(s.id.as_str()) {
                 problems.push(Problem::Unreachable {
@@ -1364,10 +1433,10 @@ mod props {
             prop_assert_eq!(after(&w, &once, &Asks::Nothing, &user, 99).1, once);
         }
 
-        /// A publish or an unpublish sent twice leaves visitors with what it gave
-        /// them once.
+        /// A publish or an unpublish sent twice does what it did once, to the
+        /// state as much as to what visitors see.
         #[test]
-        fn replaying_a_status_save_shows_visitors_the_same(
+        fn replaying_a_status_save_changes_nothing_more(
             w in workflow(), saves in prop::collection::vec(save(), 0..8),
             status in 0i16..=1, holds in any::<u32>()
         ) {
@@ -1378,8 +1447,7 @@ mod props {
             let user = person(&w, holds);
             let asks = Asks::Status(status);
             let once = after(&w, &item, &asks, &user, 99).1;
-            let twice = after(&w, &once, &asks, &user, 99).1;
-            prop_assert_eq!(twice.row.visible(), once.row.visible());
+            prop_assert_eq!(after(&w, &once, &asks, &user, 99).1, once);
         }
 
         /// A save that does not ask for another published status never makes one:
@@ -1397,6 +1465,35 @@ mod props {
             let asks = if names_it { Asks::Status(item.row.status) } else { Asks::Nothing };
             let next = after(&w, &item, &asks, &person(&w, holds), 99).1;
             prop_assert_eq!(next.row.status, item.row.status, "{} -> {}", item.state, next.state);
+        }
+    }
+
+    proptest! {
+        /// An import places an item only where its person could have moved it:
+        /// each step of the way is a transition they hold.
+        #[test]
+        fn a_placement_is_within_the_persons_reach(
+            w in workflow(), status in 0i16..=1, holds in any::<u32>()
+        ) {
+            let held = permissions(&w, holds);
+            let mut reach = vec![w.default_state.clone()];
+            for _ in 0..w.states.len() {
+                for t in &w.transitions {
+                    if t.from.iter().any(|f| reach.contains(f))
+                        && held.contains(&format!("use random transition {}", t.id))
+                    {
+                        reach.push(t.to.clone());
+                    }
+                }
+            }
+            let may: Vec<&String> = reach
+                .iter()
+                .filter(|id| i16::from(flags(&w, id).0) == status)
+                .collect();
+            match apply_placement(&w, status, &person(&w, holds)) {
+                Ok(state) => prop_assert!(may.contains(&&state), "{state} of {may:?}"),
+                Err(_) => prop_assert!(may.is_empty(), "refused with {may:?}"),
+            }
         }
     }
 
@@ -1644,6 +1741,63 @@ mod tests {
             workflow.targets("archived", &editor),
             vec!["published".to_string()]
         );
+    }
+
+    /// What a person calls a state says nothing about how it moves: the
+    /// shipped workflow with other labels decides as it did.
+    #[test]
+    fn a_label_changes_no_decision() {
+        let mut renamed = builtin_editorial();
+        renamed.label = "Redaktion".to_string();
+        renamed.states[0].label = "Entwurf".to_string();
+        renamed.transitions[0].label = "Neuer Entwurf".to_string();
+        let restorer = holding(EDITORIAL, &["archived_published"]);
+        for workflow in [builtin_editorial(), renamed] {
+            let row = Row {
+                status: 0,
+                content: (),
+            };
+            let saved = apply_save(&workflow, "archived", Request::Unnamed, &restorer, row, ());
+            assert_eq!(saved.unwrap().state, "published", "{}", workflow.label);
+        }
+    }
+
+    /// Publishing twice is publishing once, also for a person who may start a
+    /// draft of a published item but not publish it again.
+    #[test]
+    fn publishing_again_starts_no_draft() {
+        let mut w = builtin_editorial();
+        w.id = "news".to_string();
+        w.transitions[1].from = vec!["draft".to_string()];
+        let user = holding("news", &["create_new_draft", "publish"]);
+        let save = |from: &str, status: i16| {
+            let row = Row {
+                status,
+                content: (),
+            };
+            apply_save(&w, from, Request::Status(1), &user, row, ())
+        };
+        assert_eq!(save("draft", 0).unwrap().state, "published");
+        assert_eq!(
+            save("published", 1),
+            Err(Refusal {
+                from: "published".to_string(),
+                to: "published".to_string(),
+            })
+        );
+    }
+
+    /// A record's status is the item's: a workflow whose new items are
+    /// published places an unpublished one in an unpublished state.
+    #[test]
+    fn a_placement_has_the_records_status() {
+        let mut w = builtin_editorial();
+        w.default_state = "published".to_string();
+        let admin = UserContext::administrator(Uuid::nil(), vec![]);
+        assert_eq!(apply_placement(&w, 0, &admin).unwrap(), "draft");
+        assert_eq!(apply_placement(&w, 1, &admin).unwrap(), "published");
+        let nobody = holding(EDITORIAL, &[]);
+        assert!(apply_placement(&w, 0, &nobody).is_err());
     }
 
     #[test]

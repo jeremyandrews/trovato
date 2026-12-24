@@ -15,7 +15,7 @@ use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use crate::theme::choice::{WriteError, Writer};
-use crate::theme::uploads::{self, Change, Moderation, SaveError, Saving, Slot};
+use crate::theme::uploads::{self, Change, SaveError, Saving, Slot};
 
 /// The name of the images save.
 pub const THEME_IMAGES_SET: &str = "theme_images_set";
@@ -174,22 +174,13 @@ fn theme_images_set() -> Tool {
             } else {
                 Vec::new()
             };
-            let workflows = ctx
-                .state
-                .items()
-                .moderation_type_workflows()
-                .await
-                .map_err(ToolError::internal)?;
             let saving = Saving {
                 tenant,
                 writer,
                 user: ctx.user.id,
                 theme: &theme,
                 may_edit: &may_edit,
-                moderation: Some(Moderation {
-                    user: &ctx.user,
-                    workflows: &workflows,
-                }),
+                person: Some(&ctx.user),
             };
             let saved = uploads::save(
                 ctx.state.db(),

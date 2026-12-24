@@ -15,9 +15,11 @@ use super::{
     Outcome, Run, SiteTable, author_of, refuse_other_site, require_flag, require_id,
     require_language, require_order, require_user,
 };
+use crate::content::ItemService;
 use crate::content::file_refs::{self, FileReferences};
 use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
 use crate::content::media::{MediaTypeSettings, adopt_files, fill_metadata};
+use crate::content::moderation::{self, ModerationWorkflow};
 use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -131,55 +133,69 @@ async fn check_fields(
         .await
 }
 
-/// The state a record's `status` puts an item of `item_type` in, `None` when
-/// the type is not moderated: [`crate::content::moderation::apply_record`].
-/// `stored` is what the item is now, as the revision it continues recorded it
-/// and its status; `None` for a new item.
-async fn moderated_state(
-    run: &mut Run<'_>,
-    item_type: &str,
-    stored: Option<(Option<&str>, i16)>,
-    status: i16,
-) -> Result<Option<String>> {
-    if !run.workflows.contains_key(item_type) {
-        let workflow =
-            crate::content::ItemService::load_workflow(run.state.db(), item_type).await?;
-        run.workflows.insert(item_type.to_string(), workflow);
+/// The workflow that moderates items of `item_type`, `None` when nothing does.
+/// Read on the import's own connection, once for each type.
+async fn workflow_of(run: &mut Run<'_>, item_type: &str) -> Result<Option<ModerationWorkflow>> {
+    if let Some(known) = run.workflows.get(item_type) {
+        return Ok(known.clone());
     }
-    let Some(Some(workflow)) = run.workflows.get(item_type) else {
-        return Ok(None);
-    };
-    let current = stored.map(|(state, status)| (workflow.state_of(state, status), status));
-    crate::content::moderation::apply_record(
-        workflow,
-        current
-            .as_ref()
-            .map(|(state, status)| (state.as_str(), *status)),
-        status,
-        &run.mover,
-    )
-    .map(Some)
-    .map_err(|refused| {
-        anyhow::anyhow!(
-            "the moderation workflow '{}' of type '{item_type}' has no transition this import \
-             may use from '{}' to '{}' that leaves the item with status {status}",
-            workflow.id,
-            refused.from,
-            refused.to
-        )
-    })
+    let workflow = ItemService::load_workflow(&mut run.tx, item_type).await?;
+    run.workflows
+        .insert(item_type.to_string(), workflow.clone());
+    Ok(workflow)
 }
 
-/// The state revision `id` recorded, if it recorded one.
-async fn state_of_revision(run: &mut Run<'_>, id: Option<Uuid>) -> Result<Option<String>> {
-    let Some(id) = id else { return Ok(None) };
-    let state: Option<Option<String>> =
-        sqlx::query_scalar("SELECT moderation_state FROM item_revision WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to read the item's moderation state")?;
-    Ok(state.flatten())
+/// The error of a record its type's moderation workflow refuses.
+fn refused(
+    workflow: &ModerationWorkflow,
+    item_type: &str,
+    status: i16,
+    refusal: &moderation::Refusal,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the moderation workflow '{}' of type '{item_type}' has no transition this import may \
+         use from '{}' to '{}' that leaves the item with status {status}",
+        workflow.id,
+        refusal.from,
+        refusal.to
+    )
+}
+
+/// The moderation state a record puts its item in, `None` when its type is
+/// not moderated. `stored` is the item as it is now, `None` for a new one.
+///
+/// A stored item leaves the state it is in, and is not changed while a draft
+/// waits beside its published version. A record that changes the type is
+/// first a move in the workflow the item leaves.
+async fn moderated_state(
+    run: &mut Run<'_>,
+    r: &ItemRecord,
+    stored: Option<&Item>,
+    status: i16,
+) -> Result<Option<String>> {
+    let mut left = None;
+    if let Some(stored) = stored
+        && let Some(workflow) = workflow_of(run, &stored.item_type).await?
+    {
+        let latest = stored.latest_unless_draft_waits(&mut run.tx).await?;
+        let from = ItemService::moderation_state_of(&workflow, stored, latest.as_ref());
+        let state = moderation::apply_record(&workflow, &from, stored.status, status, &run.mover)
+            .map_err(|e| refused(&workflow, &stored.item_type, status, &e))?;
+        left = Some((workflow.id, state));
+    }
+    if stored.is_some_and(|s| s.item_type == r.item_type) {
+        return Ok(left.map(|(_, state)| state));
+    }
+    let Some(workflow) = workflow_of(run, &r.item_type).await? else {
+        return Ok(None);
+    };
+    match left {
+        // Another type of the same workflow: the item is where it was moved.
+        Some((id, state)) if id == workflow.id => Ok(Some(state)),
+        _ => moderation::apply_placement(&workflow, status, &run.mover)
+            .map(Some)
+            .map_err(|e| refused(&workflow, &r.item_type, status, &e)),
+    }
 }
 
 /// Import one `item` record: create it, change it with a new revision, or
@@ -327,16 +343,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         );
     }
 
-    // A moderated item is moved by its workflow, from the state its row is
-    // in: the record says nothing of a draft ahead of it.
-    let state = match &stored {
-        Some(stored) => {
-            let was = state_of_revision(run, stored.current_revision_id).await?;
-            let was = Some((was.as_deref(), stored.status));
-            moderated_state(run, &r.item_type, was, status).await?
-        }
-        None => moderated_state(run, &r.item_type, None, status).await?,
-    };
+    let state = moderated_state(run, &r, stored.as_ref(), status).await?;
 
     // The revision this write adds. A stored one is never rewritten
     // (revisions are immutable), so a given id must be a new one.
@@ -549,14 +556,21 @@ async fn import_pending_revision(
             stored.title.clone(),
             stored.status,
             stored.fields.clone(),
-            state_of_revision(run, stored.current_revision_id).await?,
+            Item::revision_state(&mut *run.tx, stored.current_revision_id).await?,
         ),
     };
     if current.0 == r.title && current.1 == status && &current.2 == fields {
         return Ok(Outcome::Unchanged);
     }
-    let was = Some((current.3.as_deref(), current.1));
-    let state = moderated_state(run, &stored.item_type, was, status).await?;
+    let state = match workflow_of(run, &stored.item_type).await? {
+        Some(workflow) => {
+            let from = workflow.state_of(current.3.as_deref(), current.1);
+            let moved = moderation::apply_record(&workflow, &from, current.1, status, &run.mover)
+                .map_err(|e| refused(&workflow, &stored.item_type, status, &e))?;
+            Some(moved)
+        }
+        None => None,
+    };
     let revision_id = match r.revision_id {
         Some(id) => {
             require_id(id, "revision_id")?;

@@ -34,7 +34,7 @@ use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{Scope, scope};
 use trovato_kernel::theme::choice::{self, WriteError, Writer};
 use trovato_kernel::theme::registry;
-use trovato_kernel::theme::uploads::{self, Change, Moderation, Saving, Slot};
+use trovato_kernel::theme::uploads::{self, Change, Saving, Slot};
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network.theme-uploads-test.invalid";
@@ -2010,7 +2010,6 @@ fn a_moderated_image_is_described_only_by_a_permitted_transition() {
         .await
         .unwrap();
 
-        let workflows = app.state.items().moderation_type_workflows().await.unwrap();
         let describe = async |alt: &str, transitions: &[&str]| {
             let held = transitions
                 .iter()
@@ -2024,10 +2023,7 @@ fn a_moderated_image_is_described_only_by_a_permitted_transition() {
                 user: s.owner,
                 theme: &theme,
                 may_edit: &[],
-                moderation: Some(Moderation {
-                    user: &user,
-                    workflows: &workflows,
-                }),
+                person: Some(&user),
             };
             let change = Change::Describe {
                 alt: alt.to_string(),
@@ -2247,7 +2243,7 @@ fn a_slow_file_store_does_not_hold_up_another_sites_theme() {
                 user,
                 theme: &theme,
                 may_edit: &[],
-                moderation: None,
+                person: None,
             };
             let change = Change::Upload {
                 file: upload,
