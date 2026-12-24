@@ -1,0 +1,1 @@
+A pull request that adds a test file no longer rebuilds every dependency in the Cluster job: cargo-chef's recipe, which keys the image build's dependency layer, listed the test targets, so any new or renamed test file invalidated it.
