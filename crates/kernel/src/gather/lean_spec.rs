@@ -147,8 +147,9 @@ pub fn plan_bare_page(
 /// Filter one projected row as `fetch_access_filtered` does: the gather's
 /// `fields` (none listed means `SELECT item.*`), the item field names
 /// `apply_field_filtering` asks about, the decision `may` gives each, then
-/// `filter_row_fields`. `has_type` false leaves the row undecided, as a row
-/// with no `type` is.
+/// `filter_row_fields`. `has_type` false leaves the row undecided, which the
+/// model covers and the service never does: every row it returns has its
+/// item's type beside it.
 pub fn filter_gather_row(
     row: &mut serde_json::Value,
     fields: &[QueryField],

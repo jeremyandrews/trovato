@@ -867,10 +867,13 @@ impl UserService {
 
     /// What releasing `id`'s content as anonymous would keep and what it would
     /// still delete, for the confirmation screens. Writes nothing.
+    ///
+    /// `None` when there is no account `id` (deleted since the page loaded
+    /// it); an error only when the database fails.
     pub async fn release_preview(
         &self,
         id: Uuid,
-    ) -> Result<super::anonymous_release::ReleaseCounts> {
+    ) -> Result<Option<super::anonymous_release::ReleaseCounts>> {
         let mut conn = self.inner.pool.acquire().await?;
         super::anonymous_release::release(&mut conn, id, &self.inner.release_policies, false).await
     }
@@ -934,8 +937,10 @@ impl UserService {
             User::reattribute_content(&mut tx, id).await?;
         }
         let released = if release && !reassign {
+            // The row is locked above (`FOR UPDATE`), so the account is there.
             super::anonymous_release::release(&mut tx, id, &self.inner.release_policies, true)
                 .await?
+                .ok_or_else(|| anyhow::anyhow!("account {id} vanished under its row lock"))?
         } else {
             Default::default()
         };
