@@ -1,6 +1,6 @@
 query_id: people_ribbon
 label: The team
-description: The team, each person through the card preset: initials in a badge beside the name and role.
+description: "The team, each person through the card preset, initials in a badge beside the name and role."
 definition:
   base_table: item
   fields: []

@@ -2,6 +2,7 @@
    scrolls sideways. Lengths come from the theme's gap tokens. */
 .spread-ribbon__items {
   display: flex;
+  align-items: stretch;
   gap: var(--gap-md, 1rem);
   margin: 0;
   padding: 0 0 var(--gap-sm, 0.5rem);
@@ -39,4 +40,9 @@
 .spread-ribbon__items:focus-visible {
   outline: 2px solid var(--color-accent, currentColor);
   outline-offset: 2px;
+}
+
+/* Every row as tall as the tallest, the separator centred beside it. */
+.spread-ribbon__item > :not(style) {
+  align-self: stretch;
 }
