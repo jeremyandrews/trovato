@@ -15,9 +15,11 @@ use super::{
     Outcome, Run, SiteTable, author_of, refuse_other_site, require_flag, require_id,
     require_language, require_order, require_user,
 };
+use crate::content::ItemService;
 use crate::content::file_refs::{self, FileReferences};
 use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
 use crate::content::media::{MediaTypeSettings, adopt_files, fill_metadata};
+use crate::content::moderation::{self, ModerationWorkflow};
 use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -129,6 +131,71 @@ async fn check_fields(
         .items()
         .check_imported_fields(item_type, fields, previous, titles)
         .await
+}
+
+/// The workflow that moderates items of `item_type`, `None` when nothing does.
+/// Read on the import's own connection, once for each type.
+async fn workflow_of(run: &mut Run<'_>, item_type: &str) -> Result<Option<ModerationWorkflow>> {
+    if let Some(known) = run.workflows.get(item_type) {
+        return Ok(known.clone());
+    }
+    let workflow = ItemService::load_workflow(&mut run.tx, item_type).await?;
+    run.workflows
+        .insert(item_type.to_string(), workflow.clone());
+    Ok(workflow)
+}
+
+/// The error of a record its type's moderation workflow refuses.
+fn refused(
+    workflow: &ModerationWorkflow,
+    item_type: &str,
+    status: i16,
+    refusal: &moderation::Refusal,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the moderation workflow '{}' of type '{item_type}' has no transition this import may \
+         use from '{}' to '{}' that leaves the item with status {status}",
+        workflow.id,
+        refusal.from,
+        refusal.to
+    )
+}
+
+/// The moderation state a record puts its item in, `None` when its type is
+/// not moderated. `stored` is the item as it is now, `None` for a new one.
+///
+/// A stored item leaves the state it is in, and is not changed while a draft
+/// waits beside its published version. A record that changes the type is
+/// first a move in the workflow the item leaves.
+async fn moderated_state(
+    run: &mut Run<'_>,
+    r: &ItemRecord,
+    stored: Option<&Item>,
+    status: i16,
+) -> Result<Option<String>> {
+    let mut left = None;
+    if let Some(stored) = stored
+        && let Some(workflow) = workflow_of(run, &stored.item_type).await?
+    {
+        let latest = stored.latest_unless_draft_waits(&mut run.tx).await?;
+        let from = ItemService::moderation_state_of(&workflow, stored, latest.as_ref());
+        let state = moderation::apply_record(&workflow, &from, stored.status, status, &run.mover)
+            .map_err(|e| refused(&workflow, &stored.item_type, status, &e))?;
+        left = Some((workflow.id, state));
+    }
+    if stored.is_some_and(|s| s.item_type == r.item_type) {
+        return Ok(left.map(|(_, state)| state));
+    }
+    let Some(workflow) = workflow_of(run, &r.item_type).await? else {
+        return Ok(None);
+    };
+    match left {
+        // Another type of the same workflow: the item is where it was moved.
+        Some((id, state)) if id == workflow.id => Ok(Some(state)),
+        _ => moderation::apply_placement(&workflow, status, &run.mover)
+            .map(Some)
+            .map_err(|e| refused(&workflow, &r.item_type, status, &e)),
+    }
 }
 
 /// Import one `item` record: create it, change it with a new revision, or
@@ -276,6 +343,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         );
     }
 
+    let state = moderated_state(run, &r, stored.as_ref(), status).await?;
+
     // The revision this write adds. A stored one is never rewritten
     // (revisions are immutable), so a given id must be a new one.
     let revision_id = match r.revision_id {
@@ -357,8 +426,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     let log_default;
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         tenant_id, retention_days) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+         tenant_id, moderation_state, retention_days) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
                  (SELECT retention_days FROM item WHERE id = $2))",
     )
     .bind(revision_id)
@@ -377,6 +446,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         (None, None) => stored.is_none().then_some("Initial revision"),
     })
     .bind(run.tenant)
+    .bind(&state)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the revision")?;
@@ -470,8 +540,8 @@ async fn import_pending_revision(
     revision_author: Uuid,
     file_ids: &[Uuid],
 ) -> Result<Outcome> {
-    let pending: Option<(String, i16, Value)> = sqlx::query_as(
-        "SELECT rv.title, rv.status, rv.fields FROM stage_item_revision p \
+    let pending: Option<(String, i16, Value, Option<String>)> = sqlx::query_as(
+        "SELECT rv.title, rv.status, rv.fields, rv.moderation_state FROM stage_item_revision p \
          JOIN item_revision rv ON rv.id = p.revision_id \
          WHERE p.stage_id = $1 AND p.item_id = $2 FOR UPDATE OF p",
     )
@@ -480,11 +550,27 @@ async fn import_pending_revision(
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to read the stage's pending revision")?;
-    let current =
-        pending.unwrap_or_else(|| (stored.title.clone(), stored.status, stored.fields.clone()));
+    let current = match pending {
+        Some(pending) => pending,
+        None => (
+            stored.title.clone(),
+            stored.status,
+            stored.fields.clone(),
+            Item::revision_state(&mut *run.tx, stored.current_revision_id).await?,
+        ),
+    };
     if current.0 == r.title && current.1 == status && &current.2 == fields {
         return Ok(Outcome::Unchanged);
     }
+    let state = match workflow_of(run, &stored.item_type).await? {
+        Some(workflow) => {
+            let from = workflow.state_of(current.3.as_deref(), current.1);
+            let moved = moderation::apply_record(&workflow, &from, current.1, status, &run.mover)
+                .map_err(|e| refused(&workflow, &stored.item_type, status, &e))?;
+            Some(moved)
+        }
+        None => None,
+    };
     let revision_id = match r.revision_id {
         Some(id) => {
             require_id(id, "revision_id")?;
@@ -500,8 +586,9 @@ async fn import_pending_revision(
     };
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         tenant_id, stage_id, retention_days) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9, retention_days FROM item WHERE id = $2",
+         tenant_id, stage_id, moderation_state, retention_days) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9, $10, retention_days \
+         FROM item WHERE id = $2",
     )
     .bind(revision_id)
     .bind(stored.id)
@@ -512,6 +599,7 @@ async fn import_pending_revision(
     .bind(r.changed)
     .bind(r.log.as_deref())
     .bind(stage)
+    .bind(&state)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the stage's revision")?;
