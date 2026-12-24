@@ -2,8 +2,8 @@
 #
 # Matches sample CloudTrail events against the event patterns that
 # modules/alerts renders (BG71), with EventBridge's matching rules for the
-# forms the module uses: literals, `wildcard`, `exists` and `anything-but` over
-# `wildcard`. A rule in the default state (ENABLED) is not shown a read-only
+# forms the module uses: literals, `wildcard`, `prefix`, `exists` and
+# `anything-but` over `wildcard`. A rule in the default state (ENABLED) is not shown a read-only
 # call, as in AWS, so the matcher skips such a rule for a `readOnly` event.
 # The input transformers of the targets (BG107) are rendered the way
 # EventBridge does, over sample events, and compared to the expected text.
@@ -90,6 +90,7 @@ rules() {
             ($v | type) == "string" and
             ($v | test("^" + ($x.wildcard | gsub("[.+?^${}()|\\[\\]\\\\]"; "\\\\" + .) | gsub("\\*"; ".*")) + "$"))
           elif $x | has("exists") then ($v != null) == $x.exists
+          elif $x | has("prefix") then ($v | type) == "string" and ($v | startswith($x.prefix))
           elif ($x["anything-but"] | type) == "object" and ($x["anything-but"] | has("prefix")) then
             ($v | type) == "string" and ($v | startswith($x["anything-but"].prefix) | not)
           elif $x | has("anything-but") then
@@ -173,6 +174,21 @@ check "h) and any other tampering it tries" drillkey "r-page-restore" "r-page-re
 check "h) the failover drill's role is exempt from nothing" failoverkey "r-page-audit" "r-page-audit-or-backup-by-other"
 check "h) another role deleting a database pages" otherdelete "-page-" "r-page-audit-or-backup-by-other"
 check "h) the drill role touching an alert rule still pages" drillrule "r-page-" "r-page-alerting-by-other"
+
+# Identity Center's people and their second factors, and a second way into the
+# cluster, by anyone, an admin's own role too.
+event mfa aws.sso-directory "$API" sso-directory.amazonaws.com DeleteMfaDeviceForUser AssumedRole "$SSO" "" '{readOnly: false}'
+event source aws.sso-directory "$API" sso-directory.amazonaws.com DisableDirectory AssumedRole "$SSO" "" '{readOnly: false}'
+event people aws.sso-directory "$API" sso-directory.amazonaws.com ListMfaDevicesForUser AssumedRole "$SSO" "" '{readOnly: true}'
+event search aws.sso-directory "$API" sso-directory.amazonaws.com SearchUsers AssumedRole "$SSO" "" '{readOnly: true}'
+event oidc aws.eks "$API" eks.amazonaws.com AssociateIdentityProviderConfig AssumedRole "$SSO" "" '{readOnly: false}'
+event oidcother aws.eks "$API" eks.amazonaws.com AssociateIdentityProviderConfig AssumedRole "arn:aws:sts::$ACCT:assumed-role/CiRole/run" "" '{readOnly: false}'
+check "i) a second factor taken from an account pages, by an admin too" mfa "-page-" "r-page-identity-source-or-mfa"
+check "i) so does another source of people" source "-page-" "r-page-identity-source-or-mfa"
+check "i) looking at the people alerts nobody" people "" ""
+check "i) nor does a search" search "" ""
+check "i) an admin letting another identity provider into the cluster is a morning item" oidc "" "r-morning-cluster-access-by-operator"
+check "i) by anyone else it pages" oidcother "" "r-page-cluster-access-by-other"
 
 # BG107: root pages on what matters, once per console visit.
 ROOT_ARN="arn:aws:iam::953326304502:root"
