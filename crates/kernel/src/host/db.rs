@@ -14,10 +14,15 @@
 
 use anyhow::Result;
 use regex::Regex;
-use sqlx::postgres::PgArguments;
-use sqlx::{AssertSqlSafe, Column, Executor, PgPool, Row, TypeInfo};
+use sqlx::postgres::types::Oid;
+use sqlx::postgres::{PgArguments, PgTypeInfo};
+use sqlx::{
+    AssertSqlSafe, Column, Executor, PgConnection, PgPool, Postgres, Row, SqlSafeStr, Type,
+    TypeInfo,
+};
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
-use tracing::warn;
+use tracing::{debug, warn};
 use trovato_sdk::host_errors;
 use uuid::Uuid;
 use wasmtime::Linker;
@@ -48,6 +53,54 @@ static VALID_IDENTIFIER: LazyLock<Regex> =
 /// Check if SQL contains semicolons (potential multi-statement injection).
 fn has_semicolons(sql: &str) -> bool {
     sql.contains(';')
+}
+
+/// The type [`bind_json_params`] sends `value` as, a null's left (oid 0) for
+/// Postgres to infer from the statement.
+fn param_type(value: &serde_json::Value) -> PgTypeInfo {
+    match value {
+        serde_json::Value::Null => PgTypeInfo::with_oid(Oid(0)),
+        serde_json::Value::Bool(_) => <bool as Type<Postgres>>::type_info(),
+        serde_json::Value::Number(n) if n.is_i64() => <i64 as Type<Postgres>>::type_info(),
+        serde_json::Value::Number(_) => <f64 as Type<Postgres>>::type_info(),
+        _ => <String as Type<Postgres>>::type_info(),
+    }
+}
+
+/// Prepare `sql` on `conn` so each null among `params` takes the type its place
+/// in the statement needs, and return the text to run. Call it outside a
+/// transaction, which a refused prepare would abort.
+///
+/// The connection caches a statement by its text alone, with the types of its
+/// first run. A null's inferred type must not decide how a later value is read
+/// (`$1::uuid` infers `uuid`, and the next call sends text), so the text names
+/// which parameters are null and each such set is a statement of its own.
+///
+/// Where Postgres can infer no type (`$1 IS NULL`) the prepare fails, and the
+/// run prepares the same text with the text typed null of [`bind_json_params`].
+async fn prepare_nulls<'a>(
+    conn: &mut PgConnection,
+    sql: &'a str,
+    params: &[serde_json::Value],
+) -> Cow<'a, str> {
+    let nulls: Vec<String> = (1..)
+        .zip(params)
+        .filter(|(_, value)| value.is_null())
+        .map(|(n, _): (usize, _)| n.to_string())
+        .collect();
+    if nulls.is_empty() {
+        return Cow::Borrowed(sql);
+    }
+    // On a line of its own: the statement may end in a `--` comment.
+    let sql = [sql, "\n/* null: ", &nulls.join(" "), " */"].concat();
+    let types: Vec<PgTypeInfo> = params.iter().map(param_type).collect();
+    if let Err(e) = conn
+        .prepare_with(AssertSqlSafe(sql.as_str()).into_sql_str(), &types)
+        .await
+    {
+        debug!(error = %e, "no type inferred for a plugin's null parameter; binding it as text");
+    }
+    Cow::Owned(sql)
 }
 
 /// Bind JSON parameter values to a sqlx query dynamically.
@@ -256,6 +309,8 @@ async fn fetch_rows_within(
         host_errors::ERR_SQL_FAILED
     })?;
 
+    let prepared = prepare_nulls(&mut conn, sql, params).await;
+
     // Wrap in explicit transaction so SET LOCAL is properly scoped. The access
     // mode is set by BEGIN itself, before any other statement in the
     // transaction, so there is no window in which a write would be accepted.
@@ -276,7 +331,7 @@ async fn fetch_rows_within(
         return Err(host_errors::ERR_SQL_FAILED);
     }
 
-    let query = sqlx::query(AssertSqlSafe(sql));
+    let query = sqlx::query(AssertSqlSafe(prepared.as_ref()));
     let query = bind_json_params(params, query);
 
     let rows = match query.fetch_all(&mut *conn).await {
@@ -353,6 +408,8 @@ async fn run_execute_checked(
         host_errors::ERR_SQL_FAILED
     })?;
 
+    let prepared = prepare_nulls(&mut conn, sql, params).await;
+
     // Wrap in explicit transaction so SET LOCAL is properly scoped.
     conn.execute("BEGIN").await.map_err(|e| {
         warn!(error = %e, "failed to begin transaction for plugin execute");
@@ -370,7 +427,7 @@ async fn run_execute_checked(
         return Err(host_errors::ERR_SQL_FAILED);
     }
 
-    let query = sqlx::query(AssertSqlSafe(sql));
+    let query = sqlx::query(AssertSqlSafe(prepared.as_ref()));
     let query = bind_json_params(params, query);
 
     let result = match query.execute(&mut *conn).await {
