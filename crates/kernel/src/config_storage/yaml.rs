@@ -2116,18 +2116,6 @@ async fn validate_item_field_values(
 ) {
     use crate::content::field_values;
 
-    let item_types: Vec<String> = parsed
-        .get(entity_types::ITEM)
-        .into_iter()
-        .flatten()
-        .filter_map(|pe| match &pe.entity {
-            ConfigEntity::Item(item) => Some(item.item_type.clone()),
-            _ => None,
-        })
-        .collect();
-    if item_types.is_empty() {
-        return;
-    }
     let Some(first_filename) = parsed
         .get(entity_types::ITEM)
         .and_then(|items| items.first())
@@ -2135,6 +2123,60 @@ async fn validate_item_field_values(
     else {
         return;
     };
+    // An item the target already holds is an update: a value it keeps as
+    // stored is not judged again, as on every other write path. It keeps
+    // its stored type too (the import refuses only a change of kind), so it
+    // is judged by that type's definitions and rules, not the type the set
+    // names.
+    let ids: Vec<Uuid> = parsed
+        .get(entity_types::ITEM)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Item(item) => Some(item.id),
+            _ => None,
+        })
+        .collect();
+    let stored: HashMap<Uuid, (String, String, serde_json::Value, i16)> = match sqlx::query_as::<
+        _,
+        (Uuid, String, String, serde_json::Value, i16),
+    >(
+        "SELECT id, type, title, fields, status FROM item WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, item_type, title, fields, status)| (id, (item_type, title, fields, status)))
+            .collect(),
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: first_filename,
+                error: format!("failed to read the stored items the set updates: {e:#}"),
+            });
+            return;
+        }
+    };
+    let type_of = |item: &ConfigItem| -> String {
+        stored
+            .get(&item.id)
+            .map_or_else(|| item.item_type.clone(), |(t, ..)| t.clone())
+    };
+
+    let item_types: Vec<String> = parsed
+        .get(entity_types::ITEM)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Item(item) => Some(type_of(item)),
+            _ => None,
+        })
+        .collect();
+    if item_types.is_empty() {
+        return;
+    }
 
     let parse_fields = |fields: Option<&serde_json::Value>| -> Vec<FieldDefinition> {
         fields
@@ -2203,7 +2245,7 @@ async fn validate_item_field_values(
 
     for pe in parsed.get_mut(entity_types::ITEM).into_iter().flatten() {
         if let ConfigEntity::Item(item) = &mut pe.entity
-            && let Some((defs, _)) = definitions.get(&item.item_type)
+            && let Some((defs, _)) = definitions.get(&type_of(item))
         {
             crate::content::field_value::canonicalize_field_values(
                 &mut item.fields,
@@ -2260,32 +2302,8 @@ async fn validate_item_field_values(
         }
     }
 
-    // An item the target already holds is an update: a value it keeps as
-    // stored is not judged again, as on every other write path.
-    let ids: Vec<Uuid> = items.iter().map(|(_, item)| item.id).collect();
-    let stored: HashMap<Uuid, (String, serde_json::Value, i16)> =
-        match sqlx::query_as::<_, (Uuid, String, serde_json::Value, i16)>(
-            "SELECT id, title, fields, status FROM item WHERE id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(pool)
-        .await
-        {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|(id, title, fields, status)| (id, (title, fields, status)))
-                .collect(),
-            Err(e) => {
-                failures.push(ConfigImportFailure {
-                    filename: items[0].0.filename.clone(),
-                    error: format!("failed to read the stored items the set updates: {e:#}"),
-                });
-                return;
-            }
-        };
-
     for (pe, item) in items {
-        let Some((defs, type_rules)) = definitions.get(&item.item_type) else {
+        let Some((defs, type_rules)) = definitions.get(&type_of(item)) else {
             continue;
         };
         let stored = stored.get(&item.id);
@@ -2296,12 +2314,12 @@ async fn validate_item_field_values(
             defs,
             type_rules,
             Some(&item.fields),
-            stored.map(|(_, fields, _)| fields),
+            stored.map(|(_, _, fields, _)| fields),
             crate::content::item_checks::Titles {
                 input: &item.title,
-                stored: stored.map(|(title, _, _)| title.as_str()),
+                stored: stored.map(|(_, title, _, _)| title.as_str()),
                 status: Some(item.status),
-                stored_status: stored.map(|(_, _, status)| *status),
+                stored_status: stored.map(|(_, _, _, status)| *status),
             },
             &categories,
             kinds,
