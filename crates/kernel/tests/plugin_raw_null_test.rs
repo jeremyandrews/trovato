@@ -9,11 +9,12 @@
 
 mod common;
 
+use std::str::FromStr;
 use std::sync::Arc;
 
 use common::{defer_cleanup, run_test};
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use trovato_kernel::host;
 use trovato_kernel::plugin::limits::ResourceLimits;
@@ -34,13 +35,17 @@ const WAT: &str = r#"(module
   (func (export "execute") (param i32 i32) (result i64)
     (call $execute (i32.const 0) (local.get 0) (i32.const 4096) (local.get 1))))"#;
 
-async fn pool() -> PgPool {
+/// One connection, keeping up to `statements` prepared statements.
+async fn pool(statements: usize) -> PgPool {
     trovato_test_utils::env::load_dotenv();
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string());
+    let options = PgConnectOptions::from_str(&url)
+        .expect("DATABASE_URL parses")
+        .statement_cache_capacity(statements);
     PgPoolOptions::new()
         .max_connections(1)
-        .connect(&url)
+        .connect_with(options)
         .await
         .expect("connect test DB")
 }
@@ -55,10 +60,16 @@ struct Guest {
 
 impl Guest {
     async fn new() -> Self {
-        let db = pool().await;
+        Self::keeping(100).await
+    }
+
+    /// A guest whose connection keeps up to `statements` prepared statements.
+    async fn keeping(statements: usize) -> Self {
+        let db = pool(statements).await;
         let table = format!("b504_{}", uuid::Uuid::now_v7().simple());
         sqlx::raw_sql(AssertSqlSafe(format!(
-            "CREATE TABLE {table} (flag boolean, n integer, at timestamptz, note text); \
+            "CREATE TABLE {table} (flag boolean, n integer, at timestamptz, note text, \
+             amount double precision); \
              INSERT INTO {table} VALUES (false, 5, '2026-01-02T03:04:05Z', 'kept')"
         )))
         .execute(&db)
@@ -153,21 +164,65 @@ fn a_null_compares_with_a_column_of_any_type() {
 #[test]
 fn a_value_binds_on_the_statement_a_null_ran_first() {
     run_test(async {
-        let mut guest = Guest::new().await;
-        for (predicate, value) in [
-            ("flag = $1", json!(false)),
-            ("n = $1", json!(5)),
-            ("at = $1::timestamptz", json!("2026-01-02T03:04:05Z")),
-            ("note = $1", json!("kept")),
-        ] {
-            for (param, expected) in [
-                (Value::Null, json!([])),
-                (value, json!(["kept"])),
-                (Value::Null, json!([])),
+        for statements in [100, 0] {
+            let mut guest = Guest::keeping(statements).await;
+            for (predicate, value) in [
+                ("flag = $1", json!(false)),
+                ("n = $1", json!(5)),
+                ("at = $1::timestamptz", json!("2026-01-02T03:04:05Z")),
+                ("note = $1", json!("kept")),
             ] {
-                let found = guest.notes(predicate, json!([param])).await;
-                assert_eq!(found, expected, "{predicate} with {param}");
+                for (param, expected) in [
+                    (Value::Null, json!([])),
+                    (value, json!(["kept"])),
+                    (Value::Null, json!([])),
+                ] {
+                    let found = guest.notes(predicate, json!([param])).await;
+                    assert_eq!(
+                        found, expected,
+                        "{predicate} with {param}, keeping {statements} statements"
+                    );
+                }
             }
+        }
+    });
+}
+
+/// The other parameters' types are the statement's too: 5 is sent as `int8` and
+/// 5.5 as `float8`, eight bytes either way.
+#[test]
+fn numbers_of_either_kind_beside_a_null_are_stored_as_sent() {
+    run_test(async {
+        for amounts in [[json!(5), json!(5.5)], [json!(5.5), json!(5)]] {
+            let mut guest = Guest::new().await;
+            for amount in &amounts {
+                let sql = "INSERT INTO {t} (flag, amount) VALUES ($1, $2)";
+                let code = guest.call("execute", sql, &json!([null, amount])).await;
+                assert_eq!(code, 1, "insert {amount}");
+            }
+            let stored: Vec<f64> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT amount FROM {} WHERE amount IS NOT NULL ORDER BY amount",
+                guest.table
+            )))
+            .fetch_all(&guest.db)
+            .await
+            .unwrap();
+            assert_eq!(stored, [5.0, 5.5], "inserted in the order {amounts:?}");
+        }
+    });
+}
+
+/// `flag = $1` takes no text and `$2 IS NULL` no inferred type, so the two nulls
+/// of one statement are typed apart.
+#[test]
+fn nulls_needing_different_types_share_a_statement() {
+    run_test(async {
+        let mut guest = Guest::new().await;
+        for _ in 0..2 {
+            let found = guest
+                .notes("(flag = $1 OR $2 IS NULL)", json!([null, null]))
+                .await;
+            assert_eq!(found, json!(["kept"]));
         }
     });
 }
@@ -223,13 +278,14 @@ fn a_null_stays_text_where_text_is_accepted() {
     });
 }
 
-/// Preparing the statement waits for the table's lock, and must give up at the statement
-/// timeout like any other plugin statement.
+/// Typing a null takes the table's lock, and must give up at the statement
+/// timeout like any other plugin statement: the call is seen waiting for the
+/// lock, and answers while it is still held.
 #[test]
 fn a_null_on_a_locked_table_answers_at_the_statement_timeout() {
     run_test(async {
         let mut guest = Guest::new().await;
-        let locker = pool().await;
+        let locker = pool(0).await;
         let mut held = locker.begin().await.unwrap();
         sqlx::query(AssertSqlSafe(format!(
             "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
@@ -238,11 +294,26 @@ fn a_null_on_a_locked_table_answers_at_the_statement_timeout() {
         .execute(&mut *held)
         .await
         .unwrap();
+        let table = guest.table.clone();
+        let waited = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = $1::regclass AND NOT granted)",
+            )
+            .bind(&table)
+            .fetch_one(&mut *held)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
         let params = json!([null]);
         let blocked = guest.call("query", "SELECT n FROM {t} WHERE n = $1", &params);
-        let code = tokio::time::timeout(std::time::Duration::from_secs(60), blocked)
-            .await
-            .expect("the call gives up on its own");
+        let (code, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(blocked, waited)
+        })
+        .await
+        .expect("the call waits for the lock and gives up on its own");
         assert_eq!(code, i64::from(ERR_SQL_FAILED));
         held.rollback().await.unwrap();
         assert_eq!(guest.notes("n = $1", json!([null])).await, json!([]));
