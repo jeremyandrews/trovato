@@ -3187,3 +3187,13 @@
     gap: 0 1rem;
     grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
 }
+
+/* An account's page: the password reset sits apart from Unlock above it, and
+   what was just done from the card below it. */
+.sign-in-card > p {
+    margin-block-start: var(--space-5);
+}
+
+.notice--status + .admin-card {
+    margin-block-start: var(--space-5);
+}

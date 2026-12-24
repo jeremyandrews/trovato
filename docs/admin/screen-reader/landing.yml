@@ -78,7 +78,7 @@
       - heading "Users" [level=2]:
         - link "Users":
           - /url: /admin/people
-      - paragraph: "Every account: find, edit, block, and sign out of devices."
+      - paragraph: "Every account: find, edit, block and unlock."
       - paragraph: 0 blocked accounts
     - listitem:
       - heading "Roles" [level=2]:

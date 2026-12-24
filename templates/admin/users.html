@@ -8,6 +8,9 @@
 {% block page_actions %}{{ list::add_link(url="/admin/people/add", label=t(s="Add user")) }}{% endblock page_actions %}
 
 {% block content %}
+{% if notice %}
+<div class="notice notice--status" role="status">{{ notice }}</div>
+{% endif %}
 {% if warning %}
 <div class="notice notice--warning" role="status"><strong class="notice__label">{{ t(s="Warning:") }}</strong> {{ t(s=warning) }}</div>
 {% endif %}
@@ -42,10 +45,16 @@
                     <td>{{ user.mail }}</td>
                     <td>
                         {% set state = states[user.id] %}{{ list::status(label=t(s=state.label), kind=state.kind) }}
+                        {% if locked_until[user.id] is defined %}
+                        <p class="sign-in-lock">{{ t(s="Sign in is locked until {time}", time=admin_time_text(ts=locked_until[user.id])) }}</p>
+                        {% endif %}
                     </td>
                     <td>{{ user_roles[user.id] | default(value=[]) | join(sep=", ") }}</td>
                     <td class="operations">
                         {{ list::row_action(href="/admin/people/" ~ user.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ user.id, row_id="row-" ~ user.id) }}
+                        {% if locked_until[user.id] is defined %}
+                        {{ list::row_button(form="user_unlock_form", formaction="/admin/people/" ~ user.id ~ "/unlock", name="from", value="list", text=t(s="Unlock", ctx="row action"), id="act-unlock-" ~ user.id, row_id="row-" ~ user.id) }}
+                        {% endif %}
                         {% if not user.service_kind %}
                         {{ list::delete_link(href="/admin/people/" ~ user.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ user.id, row_id="row-" ~ user.id) }}
                         {% endif %}
@@ -57,6 +66,9 @@
     </div>
     {{ list::pager(list=list, action="/admin/people", label=t(s="Pages of users")) }}
 </div>
+{#- The one form behind every locked row's Unlock button, each posting to its
+    own account's address (formaction). -#}
+{% if unlock_form is defined %}{{ unlock_form | safe }}{% endif %} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 {% elif list.filtered %}
 {{ list::empty(message=t(s="No users match this filter."), add_url="/admin/people", add_label=t(s="Clear filter")) }}
 {% else %}
