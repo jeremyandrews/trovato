@@ -289,7 +289,7 @@ impl UserService {
     }
 
     /// Bind the sign in locks a new password clears
-    /// ([`Self::password_updated`]). The first binding stands.
+    /// (`password_updated`). The first binding stands.
     pub fn set_lockout(&self, lockout: crate::lockout::LockoutService) {
         let _ = self.inner.lockout.set(lockout);
     }

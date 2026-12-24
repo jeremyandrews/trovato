@@ -253,7 +253,7 @@ impl Tool {
     }
 
     /// The permission a caller must hold here: on a site's own host the one
-    /// [`Self::on_a_site`] names, when the tool has one. Every check and
+    /// `on_a_site` names, when the tool has one. Every check and
     /// every descriptor asks this.
     pub fn permission(&self) -> &str {
         match &self.site_permission {
