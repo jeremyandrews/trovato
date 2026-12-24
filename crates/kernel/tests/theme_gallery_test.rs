@@ -973,7 +973,7 @@ fn the_preview_page_is_the_front_page_in_the_unsaved_theme() {
         assert_eq!(header_of(&headers, "x-frame-options"), "SAMEORIGIN");
         let csp = header_of(&headers, "content-security-policy");
         assert!(
-            csp.contains("frame-ancestors 'self'") && !csp.contains("'none'"),
+            csp.contains("frame-ancestors 'self'") && !csp.contains("frame-ancestors 'none'"),
             "{csp}"
         );
 
