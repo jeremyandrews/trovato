@@ -473,20 +473,46 @@ impl GatherQueryBuilder {
         if self.is_item_table() {
             // The whole rule: a governed row by its groups alone, any other
             // by the site rule, as `check_access` splits them.
+            // Groups govern content alone: a content row is decided with
+            // them by the content part of the rule, a media row by the media
+            // part alone (the group predicate admits no media row).
             if let Some(rule) = &self.site_rule {
                 query.and_where(Expr::cust(match &self.group_predicate {
                     None => rule.as_sql().to_string(),
-                    Some(groups) if rule.is_published_only() => {
-                        groups.with_site_rule(rule.as_sql())
+                    Some(groups) => {
+                        let content = if rule.is_published_only() {
+                            groups.with_site_rule(rule.content_sql())
+                        } else {
+                            groups.deciding_governed_rows(rule.content_sql())
+                        };
+                        match rule.media_sql() {
+                            Some(media) => format!("({content} OR {media})"),
+                            None => content,
+                        }
                     }
-                    Some(groups) => groups.deciding_governed_rows(rule.as_sql()),
                 }));
                 return;
             }
+            // A media row is decided by the media rule alone, which no group
+            // and no status reaches (an unpublished media item a published
+            // post uses is visible): the narrowing below is for content rows,
+            // and a media row is left to the post fetch `check_access` pass.
+            let lists_media = self
+                .definition
+                .kinds
+                .iter()
+                .any(|k| k == crate::content::kind::MEDIA_KIND);
+            let content_only = |expr: SimpleExpr| {
+                if lists_media {
+                    Expr::cust(crate::content::kind::media_predicate_qualified()).or(expr)
+                } else {
+                    expr
+                }
+            };
             // Group rules (B298a): exact, not a superset. The post fetch
             // `check_access` pass applies the same rule source again.
             if let Some(predicate) = &self.group_predicate {
-                query.and_where(predicate.expr());
+                query.and_where(content_only(predicate.expr()));
             }
             let Some(viewer) = &self.viewer else {
                 return;
@@ -507,13 +533,13 @@ impl GatherQueryBuilder {
                 .as_ref()
                 .is_some_and(crate::group::GroupPredicate::may_allow_unpublished);
             if !viewer.authenticated && !unpublished_grant_possible {
-                query.and_where(
+                query.and_where(content_only(
                     Expr::col((
                         Alias::new(&self.definition.base_table),
                         Alias::new("status"),
                     ))
                     .eq(1i16),
-                );
+                ));
             }
             return;
         }
@@ -2655,6 +2681,66 @@ mod tests {
             .with_viewer(Some(plain))
             .build_count();
         assert!(sql.contains("\"item\".\"status\" = 1"), "{sql}");
+    }
+
+    /// A media row is decided by the media rule alone: a gather listing media
+    /// narrows content rows by status and by group rules, never media rows
+    /// (an unpublished media item a published post uses is visible, and no
+    /// group governs a media item), and on the exact path decides media rows
+    /// by the rule's media part outside the group predicate.
+    #[test]
+    fn a_media_listing_narrows_content_rows_alone() {
+        use crate::tap::UserContext;
+        let def = QueryDefinition {
+            base_table: "item".to_string(),
+            kinds: vec!["media".to_string()],
+            ..Default::default()
+        };
+        let mut anonymous = UserContext::anonymous();
+        anonymous.permissions = vec!["access content".to_string()];
+        // The scan's narrowing: status and the group predicate hold for
+        // content rows alone.
+        let scan = GatherQueryBuilder::new(def.clone(), LIVE_STAGE_ID)
+            .with_viewer(Some(anonymous.clone()))
+            .with_group_predicate(Some(crate::group::GroupPredicate::nothing()))
+            .build_count();
+        assert!(scan.contains("WHERE ((item.kind = 5) OR (FALSE)) AND ((item.kind = 5) OR \"item\".\"status\" = 1)"), "{scan}");
+        // The exact path, for a holder of `access media overview` and a
+        // group predicate that admits no content row.
+        let overview = UserContext::authenticated(
+            uuid::Uuid::now_v7(),
+            vec!["access media overview".to_string()],
+        );
+        let rule = crate::access::sql::site_rule_sql(
+            &crate::access::ViewerFacts::of(&overview),
+            "view",
+            &[],
+            "NULL",
+        );
+        let exact = GatherQueryBuilder::new(def.clone(), LIVE_STAGE_ID)
+            .with_viewer(Some(overview))
+            .with_group_predicate(Some(crate::group::GroupPredicate::nothing()))
+            .with_site_rule(Some(rule))
+            .build_count();
+        assert!(
+            exact.contains("WHERE ((((FALSE) AND ((FALSE) OR TRUE)) OR item.kind = 5))"),
+            "{exact}"
+        );
+        // A content listing narrows as before.
+        let content = GatherQueryBuilder::new(
+            QueryDefinition {
+                base_table: "item".to_string(),
+                ..Default::default()
+            },
+            LIVE_STAGE_ID,
+        )
+        .with_viewer(Some(anonymous))
+        .with_group_predicate(Some(crate::group::GroupPredicate::nothing()))
+        .build_count();
+        assert!(
+            content.contains("WHERE (FALSE) AND \"item\".\"status\" = 1"),
+            "{content}"
+        );
     }
 
     #[test]

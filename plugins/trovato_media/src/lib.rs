@@ -25,9 +25,36 @@ pub fn tap_item_info() -> Vec<ContentTypeDefinition> {
     }]
 }
 
+/// The media permissions (BG15 part 4), read by the kernel's media rule
+/// (`crates/kernel/src/access/media.rs`), and the four per type permissions of
+/// the older `media` content type, which stay until the files move into media
+/// renames the role grants that hold them.
 #[plugin_tap]
 pub fn tap_perm() -> Vec<PermissionDefinition> {
-    PermissionDefinition::crud_for_type("media")
+    let mut perms = vec![
+        PermissionDefinition::new(
+            "access media overview",
+            "See the media library and every media item of the site, published or not",
+        ),
+        PermissionDefinition::new("create media", "Create media items of any type"),
+        PermissionDefinition::new("edit own media", "Edit the media items you uploaded"),
+        PermissionDefinition::new(
+            "edit any media",
+            "See and edit every media item of the site",
+        ),
+        PermissionDefinition::new("delete own media", "Delete the media items you uploaded"),
+        PermissionDefinition::new("delete any media", "Delete any media item of the site"),
+        PermissionDefinition::new(
+            "administer media",
+            "See, edit and delete every media item of the site",
+        ),
+        PermissionDefinition::new(
+            "administer media types",
+            "Add and edit media types and their fields",
+        ),
+    ];
+    perms.extend(PermissionDefinition::crud_for_type("media"));
+    perms
 }
 
 #[plugin_tap]
@@ -71,9 +98,26 @@ mod tests {
     }
 
     #[test]
-    fn perm_returns_four_permissions() {
+    fn perm_returns_the_media_permissions_and_the_four_old_ones() {
         let perms = __inner_tap_perm();
-        assert_eq!(perms.len(), 4);
+        let names: Vec<&str> = perms.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "access media overview",
+                "create media",
+                "edit own media",
+                "edit any media",
+                "delete own media",
+                "delete any media",
+                "administer media",
+                "administer media types",
+                "view media content",
+                "create media content",
+                "edit media content",
+                "delete media content",
+            ]
+        );
     }
 
     #[test]

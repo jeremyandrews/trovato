@@ -1,0 +1,1 @@
+The `config_import_test` target failed CI's time budget by chance because each of its 48 tests ran every kernel migration in a database of its own; a test process now migrates one template database, each test gets its own copy of it, and the template is dropped when the process exits.
