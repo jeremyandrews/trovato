@@ -2297,10 +2297,10 @@ impl GatherService {
     /// per row), read from `fields.<name>`, or from `<name>` when the
     /// gather projected the field on its own; a row without an `id` gets
     /// nothing. A file is given to a row only when that row's own item
-    /// references it, whatever the row shows as `id`, or to an administrator. The row already passed item access, so this
-    /// is a stricter form of the rule `/files/{path}` serves a file by (any
-    /// viewable referencing item, or the uploader of an orphan), never a way
-    /// round it. A row with no such file gets no `files` key, and a gather's
+    /// references it, whatever the row shows as `id`, or to an administrator.
+    /// The row already passed item access, so this is a stricter form of the
+    /// rule `/files/{path}` serves a file by (any viewable referencing item, or
+    /// the uploader of an orphan), never a way round it. A row with no such file gets no `files` key, and a gather's
     /// own `files` (a column or an include of that name) is never replaced.
     ///
     /// A failed lookup is not fatal: the row keeps its bare file ids, which is

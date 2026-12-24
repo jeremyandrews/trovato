@@ -406,6 +406,12 @@ impl ItemRows {
     }
 }
 
+/// The id of the item a projected row is of, before its reserved columns are
+/// removed.
+pub(crate) fn row_item_id(row: &serde_json::Value) -> Option<Uuid> {
+    parse_uuid(row.as_object()?, ACCESS_ID_COLUMN)
+}
+
 /// Reconstruct the access-relevant slice of an [`Item`] from a projected gather
 /// row (`row_to_json` output). Only the fields [`crate::content::ItemService::check_access`]
 /// reads are populated (id, type, author_id, status, stage_id, kind, and the

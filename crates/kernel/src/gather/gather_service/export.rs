@@ -232,16 +232,17 @@ impl GatherService {
                 }
                 // The cursor is the item's own id, whatever the row shows as
                 // `id`; without it the export cannot go on.
-                let Some(item) = item else {
-                    anyhow::bail!("an export row does not say which item it is");
+                let Some(row_id) = access::row_item_id(&row) else {
+                    anyhow::bail!("an export row carries no item id");
                 };
-                cursor = Some(item.id);
+                cursor = Some(row_id);
                 scanned += 1;
-                if Box::pin(access.allows(Some(item))).await {
-                    access::strip_reserved_columns(&mut row);
-                    kept.push(row, item.into());
-                } else {
-                    skipped += 1;
+                match item {
+                    Some(item) if Box::pin(access.allows(Some(item))).await => {
+                        access::strip_reserved_columns(&mut row);
+                        kept.push(row, item.into());
+                    }
+                    _ => skipped += 1,
                 }
             }
             if truncated {
