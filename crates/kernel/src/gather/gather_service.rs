@@ -1996,18 +1996,6 @@ impl GatherService {
         } else {
             None
         };
-        let page_path = match access_checked {
-            Some(items) if tag_page.is_none() && builder.rows_name_their_item() => {
-                self.page_path(items, &viewer, builder.definition().stage_aware, stage_ids)
-                    .await
-            }
-            _ => access::PagePath::Scan,
-        };
-        let (builder, by_sql) = match page_path {
-            access::PagePath::Sql(rule) => (builder.with_site_rule(rule), true),
-            access::PagePath::Scan => (builder, false),
-        };
-
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
         //
@@ -2034,6 +2022,20 @@ impl GatherService {
         .execute(&mut *tx)
         .await
         .context("failed to set statement timeout")?;
+
+        let page_path = match access_checked {
+            Some(items) if tag_page.is_none() && builder.rows_name_their_item() => {
+                let stage_aware = builder.definition().stage_aware;
+                Self::page_path(&mut tx, items, &viewer, stage_aware, stage_ids).await?
+            }
+            _ => access::PagePath::Scan,
+        };
+        let (builder, by_sql) = match page_path {
+            access::PagePath::Sql(rule) => (builder.with_site_rule(rule), true),
+            access::PagePath::Scan => (builder, false),
+        };
+        // A gather set to no rows a page shows one, as the scan pages it.
+        let per_page = if by_sql { per_page.max(1) } else { per_page };
 
         // The access scan counts what this viewer can see (`fetch_access_filtered`
         // returns the count with the page). Everywhere else the SQL count is
@@ -2101,8 +2103,12 @@ impl GatherService {
             };
             // The field decisions need each row's item; a row without a
             // readable id is dropped, as the scan drops it.
-            rows.retain(|row| row_uuid(row).is_some());
-            let ids: Vec<Uuid> = rows.iter().filter_map(row_uuid).collect();
+            let mut ids = Vec::with_capacity(rows.len());
+            rows.retain(|row| {
+                let id = row_uuid(row);
+                ids.extend(id);
+                id.is_some()
+            });
             Box::pin(self.apply_field_filtering(
                 &mut tx,
                 items,
@@ -2493,29 +2499,33 @@ impl GatherService {
     }
 
     /// How this read of an item gather is paged ([`access::PagePath`]). Only
-    /// a read of a stage other than Live asks the database, for the stages;
-    /// one that cannot be answered takes the scan, which denies row by row.
+    /// a read of a stage other than Live asks the database, for the stages,
+    /// and in the page's own snapshot: a stage made Internal in between would
+    /// otherwise show the items saved to it since.
     async fn page_path(
-        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         items: &ItemService,
         viewer: &UserContext,
         stage_aware: bool,
         stage_ids: &[Uuid],
-    ) -> access::PagePath {
+    ) -> Result<access::PagePath> {
         let plugins_vote = items.plugins_vote_on_access();
         let needs_stages = !plugins_vote
             && stage_aware
             && !viewer.is_admin()
             && stage_ids.iter().any(|id| *id != LIVE_STAGE_ID);
         let known = if needs_stages {
-            Stage::list_all(&self.pool).await.unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "stage lookup failed; the gather checks each row");
-                Vec::new()
-            })
+            Stage::list_all(&mut **tx).await?
         } else {
             Vec::new()
         };
-        access::PagePath::choose(plugins_vote, stage_aware, viewer, stage_ids, &known)
+        Ok(access::PagePath::choose(
+            plugins_vote,
+            stage_aware,
+            viewer,
+            stage_ids,
+            &known,
+        ))
     }
 
     /// One page of rows with no access pass: an item gather whose predicate

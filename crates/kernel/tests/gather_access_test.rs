@@ -20,7 +20,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{TestApp, run_test, shared_app, test_ip_for};
+use common::{TestApp, run_test, scanning_app, shared_app, test_ip_for};
 use std::collections::HashMap;
 use trovato_kernel::gather::{
     DisplayFormat, FilterOperator, FilterValue, JoinType, PagerConfig, PagerStyle, QueryContext,
@@ -49,30 +49,6 @@ fn display(items_per_page: u32) -> QueryDisplay {
         feed: None,
         layout: Default::default(),
     }
-}
-
-/// An app where a plugin votes on item access, so a gather's page is read by
-/// the access scan: with none it is one count and one page query (B507). The
-/// fixture, the only plugin loaded, votes on types of its own.
-async fn scanning_app() -> &'static TestApp {
-    static APP: tokio::sync::OnceCell<TestApp> = tokio::sync::OnceCell::const_new();
-    APP.get_or_init(|| {
-        Box::pin(async {
-            let dir = common::plugin_copy::copy_with_manifest("test_item_grant", str::to_string);
-            let plugins = dir.clone();
-            let app = common::boot_with_plugins_enabled(&["test_item_grant"], move |config| {
-                config.plugins_dirs = vec![plugins];
-            })
-            .await;
-            std::fs::remove_dir_all(&dir).ok();
-            assert!(
-                app.state.tap_registry().has_tap("tap_item_access"),
-                "build the plugins first: ./scripts/ci-build-plugins.sh"
-            );
-            app
-        })
-    })
-    .await
 }
 
 /// Ad-hoc conference gather, optionally title-filtered, run as `viewer`.

@@ -41,7 +41,8 @@ const CASES: usize = 300;
 /// The listing of the walks: KernelTrap's `/latest` had this many rows.
 const LONG: i32 = 3_569;
 
-const VOTING_PLUGIN: &str = "test_item_grant";
+/// The type whose drafts the `test_item_grant` fixture shows to everyone.
+const GRANTED_TYPE: &str = "test_grant_view";
 
 // ---------------------------------------------------------------------------
 // Apps
@@ -85,18 +86,9 @@ fn plain_app() -> &'static TestApp {
 }
 
 /// An app whose one plugin votes on item access, on types of its own only.
-fn voting_app() -> &'static TestApp {
-    static APP: OnceLock<TestApp> = OnceLock::new();
-    app_once(&APP, async {
-        let dir = common::plugin_copy::copy_with_manifest(VOTING_PLUGIN, str::to_string);
-        let plugins = dir.clone();
-        let app = common::boot_with_plugins_enabled(&[VOTING_PLUGIN], move |config| {
-            config.plugins_dirs = vec![plugins];
-        })
-        .await;
-        std::fs::remove_dir_all(&dir).ok();
-        app
-    })
+async fn voting_app() -> &'static TestApp {
+    listen_to_statements();
+    common::scanning_app().await
 }
 
 // ---------------------------------------------------------------------------
@@ -537,9 +529,9 @@ async fn generate(app: &TestApp, rng: &mut StdRng) -> Site {
     }
 }
 
-/// Every page of 300 random gathers, as random viewers, holds the rows and
-/// reports the total that filtering the whole listing with `check_access`
-/// and then cutting pages gives.
+/// The first page, the last, the one past it and one between, of 300 random
+/// gathers as random viewers, hold the rows and report the total that filtering
+/// the whole listing with `check_access` and then cutting pages gives.
 #[test]
 fn a_page_without_an_access_plugin_is_filter_then_paginate() {
     run_test(async {
@@ -730,45 +722,63 @@ async fn long_listing(app: &TestApp) -> (QueryDefinition, Vec<Uuid>) {
 }
 
 /// Follow "next" from page 1 to the end: every row in the order shown, and
-/// every page's result.
+/// every result.
 async fn walk(
     app: &TestApp,
     definition: &QueryDefinition,
     per_page: u32,
+    viewer: UserContext,
 ) -> (Vec<Uuid>, Vec<GatherResult>) {
-    let mut context = as_viewer(anonymous(&["access content"]));
+    let mut context = as_viewer(viewer);
     let (mut seen, mut pages) = (Vec::new(), Vec::new());
     let mut page = 1;
     loop {
         let result = read(app, definition, per_page, page, &[LIVE_STAGE_ID], &context).await;
         seen.extend(ids(&result));
         let more = result.has_next;
-        page += 1;
-        context.page_at = result.page_at.get(&page).cloned();
+        // A page the scan cut short links to the rest of itself.
+        if result.retry_at.is_some() {
+            context.page_at.clone_from(&result.retry_at);
+        } else {
+            page += 1;
+            context.page_at = result.page_at.get(&page).cloned();
+        }
         pages.push(result);
         if !more {
             return (seen, pages);
         }
-        assert!(page <= LONG as u32, "the pager never ends");
+        assert!(pages.len() <= LONG as usize, "the pager never ends");
     }
 }
 
-/// The statements over `item` that reading page `page` of 20 runs, as the
-/// profile keeps them: lower case, every value a `?`.
-async fn item_statements(app: &TestApp, definition: &QueryDefinition, page: u32) -> Vec<String> {
+/// What reading page `page` of 20 from `stages` runs: the reads of its
+/// transaction, and every statement outside it. As the profile keeps them,
+/// lower case and every value a `?`.
+async fn statements(
+    app: &TestApp,
+    definition: &QueryDefinition,
+    page: u32,
+    stages: &[Uuid],
+) -> (Vec<String>, Vec<String>) {
     let request = Arc::new(RequestProfile::new(None, true));
     let context = as_viewer(anonymous(&["access content"]));
     profile::scope(
         request.clone(),
-        read(app, definition, 20, page, &[LIVE_STAGE_ID], &context),
+        read(app, definition, 20, page, stages, &context),
     )
     .await;
-    request
-        .snapshot()
-        .statements
-        .into_iter()
-        .filter(|s| s.contains("from \"item\""))
-        .collect()
+    let mut before = request.snapshot().statements;
+    let begun = before
+        .iter()
+        .position(|s| s.starts_with("set local statement_timeout"))
+        .expect("the page's transaction");
+    let mut inside = before.split_off(begun);
+    let ended = inside
+        .iter()
+        .position(|s| s == "commit")
+        .expect("its commit");
+    before.extend(inside.split_off(ended + 1));
+    (inside[1..ended].to_vec(), before)
 }
 
 #[test]
@@ -776,7 +786,7 @@ fn a_listing_past_the_scan_cap_pages_to_its_end() {
     run_test(async {
         let app = plain_app();
         let (definition, newest_first) = long_listing(app).await;
-        let (seen, pages) = walk(app, &definition, 20).await;
+        let (seen, pages) = walk(app, &definition, 20, anonymous(&["access content"])).await;
         assert!(
             pages
                 .iter()
@@ -794,16 +804,51 @@ fn a_counted_page_is_one_count_and_one_page_query() {
     run_test(async {
         let app = plain_app();
         let (definition, _) = long_listing(app).await;
-        for page in [1, 100] {
-            let statements = item_statements(app, &definition, page).await;
-            let counts = statements
-                .iter()
-                .filter(|s| s.starts_with("select count(*)"))
-                .count();
-            assert_eq!((statements.len(), counts), (2, 1), "{statements:#?}");
+        let sfx = suffix();
+        clean_up_after(app, &sfx);
+        let stage = make_stage(app, &format!("b507count{sfx}"), "accessible").await;
+        let live = [LIVE_STAGE_ID];
+        let staged = [stage, LIVE_STAGE_ID];
+        // Beside the count and the page, a read of another stage looks the
+        // stages up, in the snapshot of the rows it decides about.
+        for (stages, page, want) in [
+            (&live[..], 1, &["select count(*)", "select row_to_json"][..]),
+            (&live, 100, &["select count(*)", "select row_to_json"]),
+            (&live, 180, &["select count(*)"]),
+            (
+                &staged,
+                1,
+                &["select ct.id", "select count(*)", "select row_to_json"],
+            ),
+        ] {
+            let (inside, outside) = statements(app, &definition, page, stages).await;
+            assert!(
+                inside.len() == want.len()
+                    && inside.iter().zip(want).all(|(s, w)| s.starts_with(w)),
+                "page {page}: {inside:#?}"
+            );
+            // Around it, each at most once whatever the rows: the type and
+            // the author when no cache holds them, and the rows' addresses.
+            let mut known = vec!["from item_type ", "from users ", "from url_alias "];
+            for s in &outside {
+                let at = known.iter().position(|k| s.contains(k));
+                known.remove(at.unwrap_or_else(|| panic!("page {page}: {outside:#?}")));
+            }
         }
-        let past_the_end = item_statements(app, &definition, 180).await;
-        assert_eq!(past_the_end.len(), 1, "only the count: {past_the_end:#?}");
+    });
+}
+
+/// A page size of nothing shows one row a page, on this path as on the scan.
+#[test]
+fn a_page_size_of_zero_shows_one_row() {
+    run_test(async {
+        let context = as_viewer(anonymous(&["access content"]));
+        for app in [plain_app(), voting_app().await] {
+            let (definition, newest_first) = long_listing(app).await;
+            let result = read(app, &definition, 0, 1, &[LIVE_STAGE_ID], &context).await;
+            assert_eq!(ids(&result), newest_first[..1]);
+            assert!(result.has_next, "more rows follow");
+        }
     });
 }
 
@@ -864,20 +909,95 @@ fn a_row_that_hides_its_type_never_shows_a_limited_field() {
     });
 }
 
+/// Published items and drafts of a type of the test's own and of the type
+/// whose drafts the plugin shows, read by a member who may see no draft
+/// otherwise.
 #[test]
 fn a_plugin_that_votes_on_access_keeps_the_scan() {
     run_test(async {
-        let app = voting_app();
-        let (definition, newest_first) = long_listing(app).await;
-        let statements = item_statements(app, &definition, 1).await;
+        let app = voting_app().await;
+        let sfx = suffix();
+        clean_up_after(app, &sfx);
+        let own = format!("b507vote{sfx}");
+        make_type(app, &own, "content").await;
+        // As `anonymous_write_access_test` seeds it, and left in place as
+        // there: a neighbour may be using the type.
+        app.state
+            .content_types()
+            .replace(
+                GRANTED_TYPE,
+                "Grant view",
+                Some("A B378 access fixture type"),
+                json!({ "fields": [], "title_label": "Title" }),
+            )
+            .await
+            .expect("the granted type");
+        let marker = format!("vote {sfx}");
+        let (db, like) = (app.db.clone(), format!("{marker} %"));
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE title LIKE $1")
+                .bind(&like)
+                .execute(&db)
+                .await
+                .expect("remove the items");
+        });
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields) \
+             SELECT gen_random_uuid(), CASE WHEN n % 2 = 0 THEN $1 ELSE $2 END, \
+                    $3 || ' ' || n, $4, CASE WHEN n % 7 = 0 THEN 0 ELSE 1 END, n, n, '{}' \
+             FROM generate_series(1, $5) n",
+        )
+        .bind(&own)
+        .bind(GRANTED_TYPE)
+        .bind(&marker)
+        .bind(Uuid::nil())
+        .bind(LONG)
+        .execute(&app.db)
+        .await
+        .expect("seed the listing");
+        let definition: QueryDefinition = serde_json::from_value(json!({
+            "base_table": "item",
+            "filters": [{ "field": "title", "operator": "contains", "value": marker }],
+            "sorts": [{ "field": "created", "direction": "desc", "nulls": null }]
+        }))
+        .expect("the definition");
+
+        let made: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1 ORDER BY created DESC")
+                .bind(format!("{marker} %"))
+                .fetch_all(&app.db)
+                .await
+                .expect("the listing");
+        let items = Item::find_by_ids(&app.db, &made).await.expect("the items");
+        let by_id: HashMap<Uuid, &Item> = items.iter().map(|i| (i.id, i)).collect();
+        let member = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
+        let (mut allowed, mut drafts) = (Vec::new(), 0);
+        for id in &made {
+            let item = by_id[id];
+            let seen = app.state.items().check_access(item, "view", &member);
+            if seen.await.expect("the check") {
+                drafts += usize::from(item.status == 0);
+                allowed.push(*id);
+            }
+        }
         assert!(
-            statements.len() == 2
-                && statements[0].starts_with("select jsonb_build_object")
-                && !statements.iter().any(|s| s.contains("count(*)")),
-            "a scan and a window: {statements:#?}"
+            drafts > 0 && allowed.len() < made.len(),
+            "the plugin shows some drafts and leaves others hidden"
         );
-        let (seen, pages) = walk(app, &definition, 100).await;
-        assert!(pages[0].total_is_lower_bound && pages[0].total == 1_000);
-        assert!(seen == newest_first, "every item once, newest first");
+
+        let (inside, _) = statements(app, &definition, 1, &[LIVE_STAGE_ID]).await;
+        assert!(
+            inside[0].starts_with("select jsonb_build_object")
+                && !inside.iter().any(|s| s.contains("count(*)")),
+            "a scan, then windows: {inside:#?}"
+        );
+        let (seen, pages) = walk(app, &definition, 20, member).await;
+        assert!(pages[0].total_is_lower_bound && pages[0].total < 1_000);
+        assert!(
+            seen == allowed,
+            "every allowed item once, newest first: {} of {}",
+            seen.len(),
+            allowed.len()
+        );
     });
 }
