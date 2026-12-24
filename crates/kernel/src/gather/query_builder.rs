@@ -600,7 +600,7 @@ impl GatherQueryBuilder {
 
     /// Returns `true` when the base table is `"item"` — the only table
     /// that has a corresponding `item_translation` table.
-    fn is_item_table(&self) -> bool {
+    pub(crate) fn is_item_table(&self) -> bool {
         self.definition.base_table == "item"
     }
 
@@ -770,12 +770,10 @@ impl GatherQueryBuilder {
 
     /// Add SELECT fields to the query.
     ///
-    /// The `SELECT item.*` case already includes every access column. For an
-    /// explicit field list, [`add_access_columns`](Self::add_access_columns)
-    /// appends the access-relevant columns (id/type/status/author_id/stage_id)
-    /// so the post-fetch item-access pass (Story 3.4) can reconstruct each
-    /// candidate — the gather layer strips any it did not originally request
-    /// before returning rows.
+    /// An item gather then also selects the base item's access columns, under
+    /// the reserved names of [`ACCESS_COLUMNS`], whatever its own fields are:
+    /// the post-fetch item-access pass (Story 3.4) reconstructs each candidate
+    /// from those alone, and the gather layer strips them before returning rows.
     fn add_select_fields(&self, query: &mut SelectStatement) {
         let agg = &self.definition.aggregation;
         if agg.is_grouped() {
@@ -827,17 +825,18 @@ impl GatherQueryBuilder {
                     query.column((Alias::new(table), Alias::new(&field.field_name)));
                 }
             }
-            self.add_access_columns(query);
         }
         if self.is_item_table() {
-            // The kind the access pass reads, from the base row under its own
-            // name, whatever else the gather projects as `kind` (a joined
-            // item's kind, or a field of that name).
-            query.expr_as(
-                Expr::col((Alias::new(&self.definition.base_table), Alias::new("kind"))),
-                Alias::new(super::access::ACCESS_KIND_COLUMN),
-            );
+            // What the access pass reads, from the base row under names no
+            // field of the gather can take, and after them all.
+            for (reserved, column) in ACCESS_COLUMNS {
+                query.expr_as(
+                    Expr::col((Alias::new(&self.definition.base_table), Alias::new(column))),
+                    Alias::new(reserved),
+                );
+            }
         }
+
         if self.projects_access_fields() {
             let table = &self.definition.base_table;
             let sql = crate::access::sql::declared_fields_sql(
@@ -849,48 +848,6 @@ impl GatherQueryBuilder {
                 Self::cust_or_null(sql),
                 Alias::new(super::access::ACCESS_FIELDS_COLUMN),
             );
-        }
-    }
-
-    /// Whether projecting `field` leaves out the base column `col`
-    /// ([`Self::add_access_columns`]).
-    fn replaces_column(field: &crate::gather::types::QueryField, col: &str) -> bool {
-        field.field_name == col
-            || field.label.as_deref() == Some(col)
-            || field.field_name.strip_prefix("fields.") == Some(col)
-    }
-
-    /// Whether every row carries its item's own `id` and `type`. A field of
-    /// the gather can take either key (a joined table's column, a field
-    /// labelled `type`), and then a row does not say whose fields to decide.
-    pub(crate) fn rows_name_their_item(&self) -> bool {
-        let base = self.definition.base_table.as_str();
-        !self.definition.fields.iter().any(|f| {
-            let own = f.table_alias.as_deref().is_none_or(|t| t == base);
-            ["id", "type"]
-                .into_iter()
-                .any(|col| Self::replaces_column(f, col) && !(own && f.field_name == col))
-        })
-    }
-
-    /// Append the access-relevant base-table columns not already projected, so
-    /// an explicit-field gather's rows can still be item-access-checked. Only
-    /// applies to the `item` base table (other tables have no item-access
-    /// model). Columns a raw projection already selected are skipped to avoid a
-    /// duplicate `row_to_json` key.
-    fn add_access_columns(&self, query: &mut SelectStatement) {
-        if !self.is_item_table() {
-            return;
-        }
-        for col in ACCESS_COLUMNS {
-            let already_projected = self
-                .definition
-                .fields
-                .iter()
-                .any(|f| Self::replaces_column(f, col));
-            if !already_projected {
-                query.column((Alias::new(&self.definition.base_table), Alias::new(col)));
-            }
         }
     }
 
@@ -2578,7 +2535,9 @@ mod tests {
             .build(1, 10);
         assert_eq!(
             sql,
-            "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \
+            "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+         \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
+         \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \
              (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
              AND \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
              '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'blog' \
@@ -2586,27 +2545,43 @@ mod tests {
         );
     }
 
-    /// The kind the access pass reads is the base row's, under its own
-    /// name, whatever the gather projects as `kind`: a joined item's kind
-    /// or a field called `kind` never stands in for it.
+    /// What the access pass reads is the base row's, under the kernel's own
+    /// names and after the gather's fields, whatever the gather calls them:
+    /// no field stands in for one, and the plain columns are selected only
+    /// where the gather asks for them.
     #[test]
-    fn the_access_kind_is_the_base_rows_whatever_else_is_called_kind() {
-        for fields in [
-            serde_json::json!([{"field_name": "title"}, {"field_name": "kind", "table_alias": "other"}]),
-            serde_json::json!([{"field_name": "title"}, {"field_name": "fields.kind"}]),
-            serde_json::json!([{"field_name": "title"}, {"field_name": "kind"}]),
-        ] {
-            let def: QueryDefinition = serde_json::from_value(serde_json::json!({
-                "base_table": "item",
-                "fields": fields,
-            }))
-            .expect("definition");
-            let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID).build(1, 10);
-            assert!(
-                sql.contains("\"item\".\"kind\" AS \"_access_kind\""),
-                "{sql}"
-            );
+    fn the_access_columns_are_the_base_rows_whatever_a_field_is_called() {
+        let access: Vec<String> = ACCESS_COLUMNS
+            .iter()
+            .map(|(reserved, column)| format!("\"item\".\"{column}\" AS \"{reserved}\""))
+            .collect();
+        let access = format!("{} FROM \"item\"", access.join(", "));
+        for (_, column) in ACCESS_COLUMNS {
+            for field in [
+                serde_json::json!({"field_name": column, "table_alias": "other"}),
+                serde_json::json!({"field_name": format!("fields.{column}")}),
+                serde_json::json!({"field_name": "fields.x", "label": column}),
+                serde_json::json!({"field_name": "title", "label": column}),
+                serde_json::json!({"field_name": "title"}),
+            ] {
+                let def: QueryDefinition = serde_json::from_value(serde_json::json!({
+                    "base_table": "item",
+                    "fields": [{"field_name": "title"}, field],
+                }))
+                .expect("definition");
+                let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID).build(1, 10);
+                assert!(sql.contains(&access), "{sql}");
+                assert!(
+                    !sql.contains(&format!("\"item\".\"{column}\", ")),
+                    "{column} is selected twice: {sql}"
+                );
+            }
         }
+        // Another table's rows are not items.
+        let def: QueryDefinition =
+            serde_json::from_value(serde_json::json!({"base_table": "role"})).expect("definition");
+        let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID).build(1, 10);
+        assert!(!sql.contains("_access_"), "{sql}");
     }
 
     /// The sorts of an item gather end on its id (B399), so pages of tied

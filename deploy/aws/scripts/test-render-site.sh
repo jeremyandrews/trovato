@@ -3,7 +3,8 @@
 # Prove render-site.sh against the fixture of `tofu output` (testdata/): a site
 # without `hosted` renders byte for byte what it always did (testdata/golden),
 # a hosted site renders the network's settings and its cron, and a host list
-# with a wildcard and apexes from two zones renders one ingress rule per host.
+# with a wildcard and apexes from two zones renders one ingress rule per host,
+# and a site with an entry in mail-transport.json mails through that plugin.
 # No tofu, no cluster. Run by scripts/ci-infra-check.sh.
 #
 #   deploy/aws/scripts/test-render-site.sh
@@ -71,6 +72,29 @@ if grep -n '\${[A-Z_]*}' "$net"/*.yaml; then bad "a placeholder was left unfille
 if command -v yq >/dev/null 2>&1; then
     for f in "$net"/*.yaml; do yq e '.' "$f" >/dev/null 2>&1 && ok "parses: $(basename "$f")" || bad "does not parse: $f"; done
 fi
+# (e) the mail route: `network` has an entry in the committed mail-transport.json,
+# so no render brings back SES, which has no SMTP endpoint in its region.
+config="$net/30-config.yaml"
+has "network mails through the plugin" "$config" '  SLOT_MAIL_TRANSPORT: "plugin:trovato_mail_postmark"'
+for key in SMTP_HOST SMTP_PORT SMTP_ENCRYPTION; do lacks "network has no $key" "$config" "$key:"; done
+# The committed manifest is what a render writes, as far as mail goes.
+mail_lines() { grep -E '^  (SMTP|SLOT_MAIL)_' "$1"; }
+if diff <(mail_lines "$HERE/../sites/network/30-config.yaml") <(mail_lines "$config") >"$WORK/diff"; then
+    ok "the committed network manifest has the mail settings a render writes"
+else
+    bad "the committed network manifest and a render differ in mail"; sed 's/^/     /' "$WORK/diff"
+fi
+# route <json> <dir>: render network with this routes file.
+route() { printf '%s' "$1" >"$WORK/routes.json"; MAIL_ROUTES="$WORK/routes.json" render network "$2" 2>/dev/null; }
+route '{}' "$WORK/noroute"
+none="$WORK/noroute/network/30-config.yaml"
+has "a hosted site without an entry keeps SES" "$none" '  SMTP_HOST: "email-smtp.eu-south-1.amazonaws.com"'
+lacks "and starts without any plugin" "$none" "SLOT_MAIL_TRANSPORT"
+route '{"network":"plugin:trovato_mail_postmark,builtin"}' "$WORK/chain"
+chain="$WORK/chain/network/30-config.yaml"
+has "a chain is set as written" "$chain" '  SLOT_MAIL_TRANSPORT: "plugin:trovato_mail_postmark,builtin"'
+has "and builtin in it keeps the SMTP host" "$chain" '  SMTP_HOST: "email-smtp.eu-south-1.amazonaws.com"'
+if route '{"network":"postmark"}' "$WORK/badroute"; then bad "a route that names no provider is taken"; else ok "a route that names no provider is refused"; fi
 # Rendering a plain site into a directory that held a hosted one's cron removes it.
 mkdir -p "$WORK/stale/trovato-rs" && echo stale >"$WORK/stale/trovato-rs/85-cron.yaml"
 render trovato-rs "$WORK/stale"

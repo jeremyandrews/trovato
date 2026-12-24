@@ -1,7 +1,8 @@
 # Media, tiles and menu links as items
 
 Status: design and part plan (BG15a). Part 1, the item reference index
-(BG15b), is built; the rest is not yet. Each part in
+(BG15b), and part 2, the media kind and the published image rule (BG15ca and
+BG15cb), are built; the rest is not yet. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
 generic field validation, row effects, aggregate store and Kind access step it
@@ -1330,7 +1331,7 @@ store), BG11u (stages for non content kinds).
 2. **Media kind, types and the published image rule (BG15c), in two pull
    requests.** Split as planned below; BG15d and BG15e need only 2a.
 
-   **2a. Media kind, media types and file ownership (BG15ca).**
+   **2a. Media kind, media types and file ownership (BG15ca).** **Built.**
    Scope: the kind `media` (code 5) as one row of `item_kind`;
    `file_managed.media_id` and its concurrent index, with a file's deletion
    taking the untouched media item made for it; `settings.media` naming a
@@ -1360,11 +1361,18 @@ store), BG11u (stages for non content kinds).
    type). Fails on `main`: no `content::media`, no kind `media`.
    Waits on: BG15b, BG11f. Unblocks: BG15cb, BG15d, BG15e.
 
-   **2b. The rule grammar and the published image rule (BG15cb).**
+   **2b. The rule grammar and the published image rule (BG15cb).** **Built:**
+   `when` takes one condition or a list that must all hold, and `status`
+   (`"1"` published, `"0"` not) is a condition's field
+   (`content::rules::TypeRule`; plugins declare a list through
+   `FieldDefinition::required_when_all`); `trovato_media`'s
+   `006_image_alt_text_rule.sql` adds the rule to the installed `image` type;
+   `trovato generate --media N` seeds media items, each owning its file row.
    Scope: the two additions to BG11c's rule grammar (`when` lists, `status`
    in a condition); the `image` type's rule (a published image has `alt` or
    is decorative); `trovato generate --media N`.
-   Migration: none.
+   Migration: a `trovato_media` plugin migration that adds the rule to the
+   `image` type (the kernel schema is unchanged).
    Tests first: a published image without `alt` and not decorative is
    refused with the `required_when` code through the form, the JSON API, MCP
    and plugin `save-item`; the same unpublished saves, and publishing it is
@@ -1805,7 +1813,7 @@ store), BG11u (stages for non content kinds).
 |---|---|---|---|---|---|
 | 1 BG15b | item reference index | 1.5 h | additive | BG11e | 2, 18 |
 | 2a BG15ca | media kind, types, file ownership | 1.75 h | additive | 1, BG11f | 2b, 3, 4 |
-| 2b BG15cb | rule grammar, published image rule, `--media N` | 1 h | none | 2a, BG11c | none |
+| 2b BG15cb | rule grammar, published image rule, `--media N` | 1 h | additive (plugin) | 2a, BG11c | none |
 | 3 BG15d | media sources for plugins | 1.5 h | none | 2 | plugin sources |
 | 4 BG15e | media access and permissions | 1.5 h | none | 2, BG11g | 5 |
 | 5 BG15f | files move: migration | 1.75 h | `_incompatible_` | 4 | 6 |

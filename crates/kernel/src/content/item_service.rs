@@ -1329,6 +1329,9 @@ impl ItemService {
                 Titles {
                     input: &input.title,
                     stored: None,
+                    // What `Item::create` stores when the write names none.
+                    status: Some(input.status.unwrap_or(1)),
+                    stored_status: None,
                 },
             )
             .await?;
@@ -2960,9 +2963,14 @@ impl ItemService {
         } else {
             (&existing.fields, existing.title.as_str())
         };
+        // The status a rule's condition reads: what the save stores, against
+        // the item's (a forward save keeps the item's, so a rule naming the
+        // status judges the draft as the item is published).
         let titles = Titles {
             input: input.title.as_deref().unwrap_or(stored_title),
             stored: Some(stored_title),
+            status: Some(input.status.unwrap_or(existing.status)),
+            stored_status: Some(existing.status),
         };
         let (refs, locked, media) = match input.fields.as_mut() {
             Some(fields) => {
@@ -2993,8 +3001,11 @@ impl ItemService {
             }
             // A save that gives a title writes it, even one equal to the
             // title it read: judged again under the row lock, it cannot put
-            // back a title a concurrent save changed and break a rule.
-            None if input.title.is_some() => {
+            // back a title a concurrent save changed and break a rule. A
+            // save that gives a status is judged the same way, even one equal
+            // to the status it read: a concurrent unpublish may have cleared
+            // what a published item needs.
+            None if input.title.is_some() || input.status.is_some() => {
                 let mut conn = self.inner.pool.acquire().await?;
                 let (definitions, type_rules, _) =
                     file_refs::load_type_checks(&mut conn, &existing.item_type).await?;

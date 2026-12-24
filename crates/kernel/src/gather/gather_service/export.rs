@@ -95,21 +95,6 @@ impl GatherService {
         if !definition.includes.is_empty() {
             return unsupported("A gather with includes cannot be exported.");
         }
-        // A field that borrows the name of a column the access pass reads
-        // (the item id, type, status, author or stage) would stand in for it.
-        let shadows_access_column = definition.fields.iter().any(|f| {
-            access::ACCESS_COLUMNS.iter().any(|col| {
-                (f.label.as_deref() == Some(col)
-                    || f.field_name.strip_prefix("fields.") == Some(col)
-                    || f.result_key() == *col)
-                    && f.field_name != *col
-            })
-        });
-        if shadows_access_column {
-            return unsupported(
-                "A field of this gather is named like an item column (id, type, status, author_id, stage_id).",
-            );
-        }
         if !definition.relationships.is_empty() {
             return unsupported("A gather that joins other tables cannot be exported.");
         }
@@ -207,8 +192,7 @@ impl GatherService {
             .context("failed to set statement timeout")?;
         let group_aware = items.groups_may_apply(&plan.viewer).await;
 
-        let mut rows: Vec<serde_json::Value> = Vec::new();
-        let mut ids: Vec<Uuid> = Vec::new();
+        let mut kept = access::ItemRows::default();
         let mut cursor = after;
         let mut skipped = 0u64;
         let mut scanned = 0usize;
@@ -221,28 +205,17 @@ impl GatherService {
         // `scan_cap` rows: a viewer who may see almost nothing of a big table
         // gets short parts and a cursor that moves on, not one job that scans
         // the table.
-        while rows.len() < want && scanned < scan_cap {
+        while kept.rows.len() < want && scanned < scan_cap {
             let sql = plan.builder.build_keyset_window(cursor, want as u64);
-            let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT row_to_json(t) FROM ({sql}) t"
             )))
             .fetch_all(&mut *tx)
             .await
             .context("failed to execute export window")?;
             let got = batch.len();
-            // Rebuilt before the internal columns are stripped: the declared
-            // access fields ride in one of them.
             let batch_items: Vec<Option<crate::models::Item>> =
                 batch.iter().map(access::access_item_from_row).collect();
-            let row_ids: Vec<Option<Uuid>> = batch
-                .iter()
-                .map(|row| {
-                    row.get("id")
-                        .and_then(|id| id.as_str())
-                        .and_then(|id| Uuid::parse_str(id).ok())
-                })
-                .collect();
-            strip_copy_column(&mut batch);
 
             let access = Box::pin(access::ViewAccess::prepare(
                 items,
@@ -252,20 +225,22 @@ impl GatherService {
                 group_aware,
             ))
             .await;
-            for ((row, item), row_id) in batch.into_iter().zip(&batch_items).zip(row_ids) {
-                if rows.len() >= want {
+            for (mut row, item) in batch.into_iter().zip(&batch_items) {
+                if kept.rows.len() >= want {
                     truncated = true;
                     break;
                 }
-                let Some(row_id) = row_id else {
+                // The cursor is the item's own id, whatever the row shows as
+                // `id`; without it the export cannot go on.
+                let Some(row_id) = access::row_item_id(&row) else {
                     anyhow::bail!("an export row carries no item id");
                 };
                 cursor = Some(row_id);
                 scanned += 1;
                 match item {
                     Some(item) if Box::pin(access.allows(Some(item))).await => {
-                        ids.push(item.id);
-                        rows.push(row);
+                        access::strip_reserved_columns(&mut row);
+                        kept.push(row, item.into());
                     }
                     _ => skipped += 1,
                 }
@@ -294,8 +269,7 @@ impl GatherService {
             &mut tx,
             items,
             &plan.viewer,
-            &mut rows,
-            &ids,
+            &mut kept,
             plan.is_star,
             &plan.field_map,
             &plan.whole_fields_keys,
@@ -306,7 +280,7 @@ impl GatherService {
             .await
             .context("failed to commit the export window")?;
         Ok(ExportWindow {
-            rows,
+            rows: kept.rows,
             skipped,
             last: cursor,
             exhausted,

@@ -35,7 +35,7 @@ A `QueryDefinition` has these parts. Every one but `base_table` is optional.
 | `base_table` | The table to read: `item` (the default), a registered lightweight record type, or an admin entity table. See [What a gather may read](#what-a-gather-may-read). |
 | `record_type` | Names a lightweight record type, which the service resolves to the record's table and field map. |
 | `item_type` | Restricts an item gather to one content type. |
-| `fields` | The columns to project. A `fields.` prefix reads a key of the item's JSONB `fields`, and a `table_alias` reads a joined table. |
+| `fields` | The columns to project. A `fields.` prefix reads a key of the item's JSONB `fields`, and a `table_alias` reads a joined table. A `label` names the key a `fields.` value takes in the row. An item gather's keys may be named like an item column, but not start with `_access_`: that prefix is the kernel's, and such a gather is refused when it is saved and when it is run. |
 | `filters`, `filter_groups` | The conditions. See [Filter groups and aggregates](#filter-groups-and-aggregates). |
 | `group_by`, `aggregates`, `having`, `distinct` | Summaries of the base rows. |
 | `sorts` | Order, with optional `nulls` placement. |
@@ -78,8 +78,13 @@ values. It is made for one request: the definition, the stages to read, and
 optionally the viewer, the language and the site (tenant). Its steps run in a
 fixed order:
 
-1. **Select.** Project the requested fields, and always the five columns item
-   access needs (`id`, `type`, `status`, `author_id`, `stage_id`).
+1. **Select.** Project the requested fields. An item gather then always
+   projects the base item's `id`, `type`, `status`, `author_id`, `stage_id`
+   and `kind` as well, under names of the kernel's own (`_access_id`,
+   `_access_type` and so on). Everything that decides about a row (item
+   access, the page scan, a page anchor, field access, an export's cursor)
+   reads only those, and they are removed before the row is returned. So a
+   field called `author_id` or `id` is a value the row shows and nothing more.
 2. **From and overlays.** Read the base table. When a language other than the
    default is read and the content translation plugin is enabled, left join
    `item_translation` and prefer the translated title and fields. When a stage
@@ -291,13 +296,9 @@ with a lower bound `total` (`paging_equivalence`, `paging_past_cap`); no row
 the decision denies is returned (`no_denied_row_escapes`); pages 1 to K laid
 end to end are a prefix of the visible rows with no row twice
 (`no_skip_no_repeat_prefix`); and the item rebuilt from the access columns is
-decided as the full item is (`reconstruction_sound`), for a gather none of
-whose projections takes the name of an access column (`id`, `type`, `status`,
-`author_id`, `stage_id`) without being that base column. Where one does,
-`add_access_columns` leaves the base column out and the access pass decides on
-the projection's value instead (`reconstruction_shadowed`); export refuses such
-a gather, the page path does not yet, and this is the one known limit of the
-proof. `verification/Trovato/FieldFilterTheorems.lean` proves, for every
+decided as the full item is (`reconstruction_sound`), for every projection
+list: no name, label or `fields.` path in a gather changes which item a row is
+taken for. `verification/Trovato/FieldFilterTheorems.lean` proves, for every
 gather's own field list, that no field the viewer may not read survives the
 field filter, through `item.*`, a whole `fields` projection or any explicit
 `fields.x` key. `crates/kernel/tests/gather_lean_differential_test.rs`

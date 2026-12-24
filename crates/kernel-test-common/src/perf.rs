@@ -352,6 +352,7 @@ pub fn site_options() -> trovato_kernel::generate::GenerateOptions {
         comments: 120,
         tags: 6,
         users: 7,
+        media: 0,
         seed: 1,
         batch: 1000,
         parallel: 1,

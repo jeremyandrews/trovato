@@ -298,14 +298,14 @@ answer that lists the rows in `ORDER BY key, id` order (`add_sorts` ends every
 Item gather's order on the unique id), so each query may be a different
 answer and the proofs show they are one list.
 
-The same file models how `access_item_from_row` rebuilds an item from the
-access columns of a gather row (`id`, `type`, `status`, `author_id`,
-`stage_id`, `_access_kind` and `_access_fields`), the facts
-`gather_access_facts` reads from an item, and `add_access_columns`' rule for
-those columns: a base column is added only when no projection already takes
-its name (by name, label or `fields.` path), so a projection that takes the
-name of an access column without being that base column stands in for it
-(`Projection.shadows`, `ownColumn`).
+The same file models how `access_item_from_row` rebuilds an item from a
+gather row, and the facts `gather_access_facts` reads from an item. A row is
+its columns in `SELECT` order, two of which may share a name: the gather's own
+fields, under the keys `QueryField::result_key` gives them and holding any
+value at all, and then the columns the kernel adds (`Item.accessColumns`), the
+base row's `id`, `type`, `status`, `author_id`, `stage_id` and `kind` and its
+declared access fields, under reserved names (`_access_id` and so on). The
+rebuild reads the reserved names alone, and a row that lacks one is no item.
 
 `Trovato/FieldFilter.lean` mirrors the field projections and the field filter:
 `QueryField::result_key`, `field_projection_map` (an explicit `fields.x` key,
@@ -346,19 +346,14 @@ positive value, and with none no window would ever be read):
    to K laid end to end are a prefix of the rows the viewer may see, with no
    row twice; where page K is in the region (`no_skip_no_repeat`) they are
    exactly the first `K * size` of them.
-4. **Reconstruction soundness** (`reconstruction_sound`, `reconstruction_facts`).
-   For a gather whose projections leave every access column the item's own
-   (`ownColumn`: no projection takes the name of `id`, `type`, `status`,
-   `author_id` or `stage_id` unless it is that base column; every gather that
-   lists only plain base columns, `SELECT item.*` among them, by
-   `ownColumn_of_plain`), the item rebuilt from the row gives the same access
-   facts, so the same decision, as the full item. Past that
-   (`reconstruction_shadowed`): where a projection takes such a name, say
-   `fields.owner` labelled `author_id`, the rebuilt item carries that
-   projection's value in the column's place and the access pass decides on it.
-   This is the documented limit of the access check of an ordinary gather;
-   export refuses such a gather (`GatherService::prepare_export`), the page path does
-   not yet.
+4. **Reconstruction soundness** (`reconstruction`, `reconstruction_facts`,
+   `reconstruction_sound`). For every projection list, whatever its fields
+   are called and whatever they hold, the item rebuilt from the row has the
+   id, type, author, status, kind, stage and access fields of the full item.
+   So it gives the same access facts and the same decision. None of the
+   six columns is defaulted (`reconstruction_reads`): a row that rebuilds an
+   item holds each of them, and any other row is dropped. A row without the
+   access fields rebuilds with none, as when no plugin declares any.
 5. **No restricted field escapes.** For every gather's own field list
    (`filter_gather_row` over `QueryField`s): through a `SELECT item.*` row's
    nested `fields` (`gather_star_no_restricted_field`), through every

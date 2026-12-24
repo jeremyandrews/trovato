@@ -478,7 +478,11 @@ fn an_image_and_a_document_get_their_metadata_and_own_their_files() {
             .await
             .expect("replace the stored bytes");
         let unreadable = fixture
-            .create("image", json!({ "file": broken.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": broken.to_string(), "alt": "Unreadable" }),
+                None,
+            )
             .await
             .expect("an unreadable image still saves");
         assert!(unreadable.fields.get("width").is_none_or(Value::is_null));
@@ -746,7 +750,11 @@ fn a_media_item_is_refused_in_a_stage() {
             .upload("bg15ca-staged.png", "image/png", &png(4, 4))
             .await;
         let refused = fixture
-            .create("image", json!({ "file": file.to_string() }), Some(stage))
+            .create(
+                "image",
+                json!({ "file": file.to_string(), "alt": "Staged" }),
+                Some(stage),
+            )
             .await;
         let error = refused.expect_err("a media item is not made in a stage");
         assert!(
@@ -758,7 +766,7 @@ fn a_media_item_is_refused_in_a_stage() {
         let live = fixture
             .create(
                 "image",
-                json!({ "file": file.to_string() }),
+                json!({ "file": file.to_string(), "alt": "On Live" }),
                 Some(LIVE_STAGE_ID),
             )
             .await
@@ -899,11 +907,19 @@ fn a_media_item_refuses_another_media_items_file_and_a_file_its_source_does_not_
             .upload("bg15ca-taken.png", "image/png", &png(6, 6))
             .await;
         let first = fixture
-            .create("image", json!({ "file": file.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": file.to_string(), "alt": "Described" }),
+                None,
+            )
             .await
             .expect("create the first image");
         let refused = fixture
-            .create("image", json!({ "file": file.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": file.to_string(), "alt": "Described" }),
+                None,
+            )
             .await
             .expect_err("a second media item cannot take the file");
         assert!(
@@ -918,7 +934,11 @@ fn a_media_item_refuses_another_media_items_file_and_a_file_its_source_does_not_
             .upload("bg15ca-not-an-image.txt", "text/plain", b"plain words")
             .await;
         let refused = fixture
-            .create("image", json!({ "file": text.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": text.to_string(), "alt": "Words" }),
+                None,
+            )
             .await
             .expect_err("a text file is not an image");
         assert!(format!("{refused:#}").contains("text/plain"), "{refused:#}");
@@ -940,6 +960,7 @@ fn every_writer_computes_a_media_items_metadata_and_checks_its_source() {
         fixture.own_item(id);
         let mut fields = wrong.clone();
         fields["file"] = json!(file.to_string());
+        fields["alt"] = json!("Described");
         let line = format!("{}\n", import_line(id, "image", &fields));
         trovato_kernel::import::import(&app.state, line.as_bytes(), false)
             .await
@@ -971,6 +992,7 @@ fn every_writer_computes_a_media_items_metadata_and_checks_its_source() {
         fixture.own_item(id);
         let mut fields = wrong;
         fields["file"] = json!(file.to_string());
+        fields["alt"] = json!("Described");
         app.config_storage()
             .save(&config_item(id, "image", "bg15ca config image", &fields))
             .await
@@ -1020,7 +1042,7 @@ fn a_config_import_saves_media_items_before_the_items_that_use_their_files() {
             dir.path().join(format!("item.{media}.yml")),
             format!(
                 "id: {media}\ntype: image\ntitle: bg15ca owner\nstatus: 1\n\
-                 fields:\n  file: '{file}'\n"
+                 fields:\n  file: '{file}'\n  alt: Described\n"
             ),
         )
         .unwrap();
@@ -1043,6 +1065,57 @@ fn a_config_import_saves_media_items_before_the_items_that_use_their_files() {
             );
             assert!(references_of(app, media).await.is_empty(), "{round}");
         }
+    });
+}
+
+/// A config import that names a stored image as another media type keeps
+/// the image's type (the import refuses only a change of kind), so it is
+/// judged by the image's rules: published without alt text, it is refused,
+/// and the stored image keeps its alt text.
+#[test]
+fn a_config_import_under_another_media_type_is_judged_by_the_stored_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let file = fixture
+            .upload("bg15cb-retyped.png", "image/png", &png(8, 8))
+            .await;
+        let image = fixture
+            .image(file, 1, json!({ "alt": "Described" }))
+            .await
+            .expect("a published image with alt text");
+        let image = image.id;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(
+            dir.path().join(format!("item.{image}.yml")),
+            format!(
+                "id: {image}\ntype: document\ntitle: bg15cb retyped\nstatus: 1\n\
+                 fields:\n  file: '{file}'\n"
+            ),
+        )
+        .unwrap();
+
+        let refused = trovato_kernel::config_storage::yaml::import_config(
+            app.config_storage().as_ref(),
+            &app.db,
+            dir.path(),
+            false,
+        )
+        .await
+        .expect_err("a published image without alt text, imported as a document");
+        let message = format!("{refused:#}");
+        assert!(
+            message.contains("Alternative text is required when"),
+            "refused by the image rule: {message}"
+        );
+        let (item_type, fields): (String, Value) =
+            sqlx::query_as("SELECT type, fields FROM item WHERE id = $1")
+                .bind(image)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(item_type, "image");
+        assert_eq!(fields["alt"], json!("Described"), "{fields}");
     });
 }
 
@@ -1154,7 +1227,11 @@ fn a_files_deletion_takes_only_the_untouched_media_item_made_for_it() {
             .upload("bg15ca-kept.png", "image/png", &png(4, 4))
             .await;
         let published = fixture
-            .create("image", json!({ "file": file.to_string() }), None)
+            .create(
+                "image",
+                json!({ "file": file.to_string(), "alt": "Described" }),
+                None,
+            )
             .await
             .expect("create the image");
         assert!(app.state.files().delete(file).await.unwrap());
@@ -1182,4 +1259,515 @@ fn a_files_deletion_takes_only_the_untouched_media_item_made_for_it() {
         assert!(app.state.files().delete(file).await.unwrap());
         assert!(exists(edited).await, "an edited media item stays");
     });
+}
+
+// =============================================================================
+// The published image rule (BG15 part 2b)
+// =============================================================================
+
+/// The refusal of a published image that has no alternative text and is not
+/// marked decorative.
+const NO_ALT: &str =
+    "Alternative text is required when Decorative is not checked and the item is published.";
+
+/// `host_errors::ERR_ITEM_INVALID_FIELDS`.
+const ERR_ITEM_INVALID_FIELDS: i32 = -65;
+
+/// The `(field, code)` of every refusal `err` carries, and its messages; a
+/// panic when it is not a field value refusal.
+fn refusals(err: &anyhow::Error) -> Vec<(String, String, String)> {
+    let invalid = err
+        .downcast_ref::<trovato_kernel::content::InvalidFieldValues>()
+        .unwrap_or_else(|| panic!("refused as invalid field values: {err:#}"));
+    invalid
+        .0
+        .iter()
+        .map(|e| (e.field.clone(), e.code.to_string(), e.message.clone()))
+        .collect()
+}
+
+fn no_alt() -> Vec<(String, String, String)> {
+    vec![(
+        "alt".to_string(),
+        "required_when".to_string(),
+        NO_ALT.to_string(),
+    )]
+}
+
+impl Fixture {
+    /// Create an `image` media item of `file` with `status` and the other
+    /// `fields`, through `ItemService`, as the administrator.
+    async fn image(&self, file: Uuid, status: i16, mut fields: Value) -> anyhow::Result<Item> {
+        fields["file"] = json!(file.to_string());
+        let created = self
+            .app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "image".to_string(),
+                    title: format!("bg15cb {}", suffix()),
+                    author_id: Uuid::nil(),
+                    status: Some(status),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(fields),
+                    stage_id: None,
+                    language: None,
+                    log: None,
+                },
+                &admin(),
+            )
+            .await;
+        if let Ok(item) = &created {
+            self.own_item(item.id);
+        }
+        created
+    }
+
+    /// The number of `image` items holding `file` in their source field.
+    async fn images_of(&self, file: Uuid) -> usize {
+        media_items_holding(self.app, file).await.len()
+    }
+}
+
+fn publish() -> UpdateItem {
+    UpdateItem {
+        status: Some(1),
+        fields: None,
+        ..set_fields(json!({}))
+    }
+}
+
+/// The `image` type carries the rule, in the stored form the kernel reads.
+#[test]
+fn the_image_type_carries_the_published_alt_text_rule() {
+    run_test(async {
+        let app = shared_app().await;
+        let _fixture = Fixture::new(app).await;
+        let row = ItemType::find_by_type(&app.db, "image")
+            .await
+            .unwrap()
+            .expect("the image type is installed");
+        let rule = json!({ "required_when": { "field": "alt", "when": [
+            { "field": "decorative", "equals": "" },
+            { "field": "status", "equals": "1" }
+        ] } });
+        let rules = row.settings["rules"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the image type has rules: {}", row.settings));
+        assert_eq!(rules.iter().filter(|r| **r == rule).count(), 1, "{rules:?}");
+    });
+}
+
+/// The plugin migration that adds the rule to an `image` type already
+/// installed keeps the site's own rules, adds the rule beside a site rule
+/// whose list holds its two conditions and more (that rule requires less), and
+/// on a second run, the rule now there, writes nothing. Run in a transaction
+/// rolled back, so the installed type is left as it was.
+#[test]
+fn the_alt_text_rule_migration_keeps_a_sites_rules_and_runs_once() {
+    const MIGRATION: &str =
+        include_str!("../../../plugins/trovato_media/migrations/006_image_alt_text_rule.sql");
+    run_test(async {
+        let app = shared_app().await;
+        let _fixture = Fixture::new(app).await;
+        let default = json!({ "required_when": { "field": "alt", "when": [
+            { "field": "decorative", "equals": "" },
+            { "field": "status", "equals": "1" }
+        ] } });
+        let own = json!({ "at_least_one": ["alt", "caption"] });
+        let narrower = json!({ "required_when": { "field": "alt", "when": [
+            { "field": "decorative", "equals": "" },
+            { "field": "status", "equals": "1" },
+            { "field": "caption", "not_empty": true }
+        ] } });
+
+        let mut tx = app.db.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE item_type SET settings = jsonb_set(settings, '{rules}', $1) \
+             WHERE type = 'image' AND plugin = 'trovato_media'",
+        )
+        .bind(json!([own, narrower]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+        assert_eq!(
+            image_rules(&mut tx).await,
+            json!([own, narrower, default]),
+            "the site's rules are kept and the rule is added beside them"
+        );
+        sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+        assert_eq!(
+            image_rules(&mut tx).await,
+            json!([own, narrower, default]),
+            "a second run writes nothing"
+        );
+        tx.rollback().await.unwrap();
+    });
+}
+
+/// Through the item service: a published image without `alt` and with no
+/// `decorative` value at all, or with `decorative` false, is refused; the
+/// same unpublished saves, and publishing it then is refused; a decorative
+/// image saves published without `alt`; and `alt` over 1,024 characters is
+/// refused.
+#[test]
+fn a_published_image_needs_alt_text_or_the_decorative_box() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let file = fixture
+            .upload("bg15cb-alt.png", "image/png", &png(4, 4))
+            .await;
+
+        // No `decorative` value at all is not decorative.
+        let refused = fixture
+            .image(file, 1, json!({}))
+            .await
+            .expect_err("a published image with no alt text and no decorative value");
+        assert_eq!(refusals(&refused), no_alt());
+        let refused = fixture
+            .image(file, 1, json!({ "decorative": false, "alt": "  " }))
+            .await
+            .expect_err("a published image with blank alt text, not decorative");
+        assert_eq!(refusals(&refused), no_alt());
+        assert_eq!(fixture.images_of(file).await, 0, "nothing was stored");
+
+        // Unpublished, it saves; publishing it then is refused.
+        let draft = fixture
+            .image(file, 0, json!({}))
+            .await
+            .expect("an unpublished image saves without alt text");
+        let refused = app
+            .state
+            .items()
+            .update(draft.id, publish(), &admin())
+            .await
+            .expect_err("publishing an image without alt text");
+        assert_eq!(refusals(&refused), no_alt());
+        app.state.items().invalidate(draft.id);
+        let stored = Item::find_by_id(&app.db, draft.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, 0, "the image stayed unpublished");
+
+        // Described, it publishes.
+        app.state
+            .items()
+            .update(
+                draft.id,
+                UpdateItem {
+                    status: Some(1),
+                    ..set_fields(json!({ "file": file.to_string(), "alt": "Four pixels" }))
+                },
+                &admin(),
+            )
+            .await
+            .expect("an image with alt text publishes")
+            .expect("the image exists");
+
+        // A decorative image publishes without alt text.
+        let other = fixture
+            .upload("bg15cb-decorative.png", "image/png", &png(4, 4))
+            .await;
+        fixture
+            .image(other, 1, json!({ "decorative": true }))
+            .await
+            .expect("a decorative image saves published without alt text");
+
+        // `alt` holds 1,024 characters and no more.
+        let long = fixture
+            .upload("bg15cb-long.png", "image/png", &png(4, 4))
+            .await;
+        let refused = fixture
+            .image(long, 1, json!({ "alt": "a".repeat(1025) }))
+            .await
+            .expect_err("alt text over 1,024 characters");
+        let codes: Vec<(String, String)> = refusals(&refused)
+            .into_iter()
+            .map(|(field, code, _)| (field, code))
+            .collect();
+        assert_eq!(codes, vec![("alt".to_string(), "max_length".to_string())]);
+        fixture
+            .image(long, 1, json!({ "alt": "a".repeat(1024) }))
+            .await
+            .expect("alt text of 1,024 characters saves");
+    });
+}
+
+async fn body_string(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+/// Pull a named input's value out of rendered form HTML.
+fn input_value(html: &str, name: &str) -> Option<String> {
+    let needle = format!(r#"name="{name}""#);
+    let at = html.find(&needle)?;
+    let tag_start = html[..at].rfind('<')?;
+    let tag_end = at + html[at..].find('>')?;
+    let tag = &html[tag_start..tag_end];
+    let value_at = tag.find("value=\"")? + 7;
+    let value_end = value_at + tag[value_at..].find('"')?;
+    Some(tag[value_at..value_end].to_string())
+}
+
+/// GET `path` as the session `cookies`, from `bucket`'s address.
+async fn get_as(
+    app: &TestApp,
+    path: &str,
+    cookies: &str,
+    bucket: &str,
+) -> (axum::http::StatusCode, String) {
+    let response = app
+        .request_with_cookies(
+            axum::http::Request::get(path)
+                .header("x-forwarded-for", common::test_ip_for(bucket))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// POST JSON to an item route (`/item/add/{type}` or `/item/{id}/edit`), with
+/// the CSRF token the matching form page hands out.
+async fn json_write(
+    app: &TestApp,
+    cookies: &str,
+    bucket: &str,
+    path: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    let (status, html) = get_as(app, path, cookies, bucket).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{html}");
+    let csrf = input_value(&html, "_token").expect("csrf token");
+    let response = app
+        .request_with_cookies(
+            axum::http::Request::post(path)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header("X-CSRF-Token", &csrf)
+                .header("x-forwarded-for", common::test_ip_for(bucket))
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    let text = body_string(response).await;
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// An administrator's session, removed when the test ends.
+async fn admin_session(fixture: &Fixture) -> (Uuid, String, String) {
+    let app = fixture.app;
+    let name = common::username("bg15cb");
+    let cookies = app
+        .create_and_login_admin(&name, "bg15cb-password-1", &format!("{name}@test.local"))
+        .await;
+    let id = common::user_id_of(app, &name).await;
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM tool_invocation WHERE user_id = $1",
+            "DELETE FROM user_roles WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&pool).await;
+        }
+    });
+    (id, name, cookies)
+}
+
+/// The admin item form, the JSON API, MCP (its proposal, when applied) and a
+/// plugin's `save-item` each refuse a published image without alt text that
+/// is not decorative, with the `required_when` code; the JSON API saves it
+/// unpublished and refuses to publish it.
+#[test]
+fn every_write_path_refuses_a_published_image_without_alt_text() {
+    use trovato_kernel::tools::{Channel, Mode, Principal};
+
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let (admin_id, admin_name, cookies) = admin_session(&fixture).await;
+        // Every item the administrator makes is the fixture's to remove.
+        let made_by_admin = fixture.clone();
+        defer_cleanup(move || async move {
+            let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1")
+                .bind(admin_id)
+                .fetch_all(&made_by_admin.app.db)
+                .await
+                .unwrap_or_default();
+            for id in ids {
+                made_by_admin.own_item(id);
+            }
+            made_by_admin.cleanup().await;
+        });
+        let file = fixture
+            .upload("bg15cb-paths.png", "image/png", &png(4, 4))
+            .await;
+
+        // The admin item form: the message on the page, nothing stored.
+        let add = "/admin/content/add/image";
+        let (status, html) = get_as(app, add, &cookies, &admin_name).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{html}");
+        let form = format!(
+            "_token={}&_form_build_id={}&title=bg15cb+form&file={file}&alt=&_status_rendered=1&status=1",
+            urlencoding::encode(&input_value(&html, "_token").unwrap()),
+            urlencoding::encode(&input_value(&html, "_form_build_id").unwrap()),
+        );
+        let response = app
+            .request_with_cookies(
+                axum::http::Request::post(add)
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .header("x-forwarded-for", common::test_ip_for(&admin_name))
+                    .body(axum::body::Body::from(form))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let html = body_string(response).await;
+        assert!(!status.is_redirection(), "the form must not save it");
+        assert!(html.contains(NO_ALT), "{html}");
+        assert_eq!(fixture.images_of(file).await, 0, "the form stored it");
+
+        // The JSON API: 422 with the `required_when` refusal.
+        let (status, body) = json_write(
+            app,
+            &cookies,
+            &admin_name,
+            "/item/add/image",
+            json!({ "title": "bg15cb api", "status": 1, "fields": { "file": file.to_string() } }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+        let details: Vec<(String, String, String)> = body["details"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a 422 lists its details: {body}"))
+            .iter()
+            .map(|d| {
+                (
+                    d["field"].as_str().unwrap_or_default().to_string(),
+                    d["code"].as_str().unwrap_or_default().to_string(),
+                    d["message"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(details, no_alt());
+        assert_eq!(fixture.images_of(file).await, 0, "the API stored it");
+
+        // MCP `item_create`, as `tools/call` runs it: a write on the MCP
+        // channel is a proposal, and the person who applies it is refused
+        // with the code; the proposal stays open.
+        let proposed = trovato_kernel::tools::invoke(
+            &app.state,
+            &Principal::session(admin_id),
+            Channel::Mcp,
+            "item_create",
+            json!({ "content_type": "image", "title": "bg15cb mcp", "status": 1,
+                    "fields": { "file": file.to_string() } }),
+            Mode::Execute,
+        )
+        .await
+        .map(|out| out.into_value())
+        .unwrap_or_else(|e| panic!("an MCP write is proposed: {e:?}"));
+        let proposal: Uuid = proposed["proposal_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .unwrap_or_else(|| panic!("a proposal receipt: {proposed}"));
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tool_proposal WHERE id = $1")
+                .bind(proposal)
+                .execute(&pool)
+                .await;
+        });
+        match trovato_kernel::tools::proposals::apply(&app.state, admin_id, proposal, true).await {
+            Err(trovato_kernel::tools::proposals::DecideError::Refused(words)) => {
+                assert!(words.contains("/fields/alt"), "{words}");
+                assert!(words.contains("(required_when)"), "{words}");
+                assert!(words.contains(NO_ALT), "{words}");
+            }
+            other => panic!("applying the MCP proposal must be refused: {other:?}"),
+        }
+        assert_eq!(fixture.images_of(file).await, 0, "MCP stored it");
+
+        // A plugin's `save-item`, through `test_item_writer`.
+        let (dispatcher, services, _items) = plugin_writer(app);
+        let payload = json!({
+            "type": "image", "title": "bg15cb plugin", "status": 1,
+            "fields": { "file": file.to_string() }, "keep": true
+        });
+        let result = dispatcher
+            .dispatch_to_plugin(
+                "tap_queue_worker",
+                &payload.to_string(),
+                "test_item_writer",
+                RequestState::new(admin(), services.clone()),
+            )
+            .await
+            .expect("the fixture ran");
+        let out: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(out["create"], json!(ERR_ITEM_INVALID_FIELDS), "{out}");
+        assert_eq!(fixture.images_of(file).await, 0, "save-item stored it");
+
+        // Unpublished through the JSON API, it saves; publishing it is refused.
+        let (status, body) = json_write(
+            app,
+            &cookies,
+            &admin_name,
+            "/item/add/image",
+            json!({ "title": "bg15cb draft", "status": 0, "fields": { "file": file.to_string() } }),
+        )
+        .await;
+        assert!(status.is_success(), "{status}: {body}");
+        let draft = media_items_holding(app, file).await;
+        assert_eq!(draft.len(), 1, "the unpublished image was stored");
+        fixture.own_item(draft[0]);
+        let (status, body) = json_write(
+            app,
+            &cookies,
+            &admin_name,
+            &format!("/item/{}/edit", draft[0]),
+            json!({ "status": 1 }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+        app.state.items().invalidate(draft[0]);
+        let stored = Item::find_by_id(&app.db, draft[0]).await.unwrap().unwrap();
+        assert_eq!(stored.status, 0, "the image stayed unpublished");
+    });
+}
+
+/// The installed `image` type's rules, read in `tx`.
+async fn image_rules(tx: &mut sqlx::PgConnection) -> Value {
+    let (rules,): (Value,) = sqlx::query_as(
+        "SELECT settings -> 'rules' FROM item_type \
+         WHERE type = 'image' AND plugin = 'trovato_media'",
+    )
+    .fetch_one(tx)
+    .await
+    .unwrap();
+    rules
 }

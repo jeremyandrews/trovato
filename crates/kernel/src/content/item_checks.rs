@@ -100,18 +100,24 @@ fn check_values(
     errors
 }
 
-/// The title a write stores, and the title as stored (`None` on a create).
+/// The title a write stores and the title as stored (`None` on a create),
+/// with the status of each, which a rule's condition on `status` reads.
 #[derive(Debug, Clone, Copy)]
 pub struct Titles<'a> {
     /// The title the write stores.
     pub input: &'a str,
     /// The stored title, on an update.
     pub stored: Option<&'a str>,
+    /// The status the write stores (`1` published, `0` not).
+    pub status: Option<i16>,
+    /// The stored status, on an update; the write's own when `None`.
+    pub stored_status: Option<i16>,
 }
 
-/// The rule checks of [`check_write`] ([`rules::check`]): `fields` and
-/// `titles.input` are what the write stores, `previous` and `titles.stored`
-/// the item as stored (both `None` on a create).
+/// The rule checks of [`check_write`] ([`rules::check`]): `fields`,
+/// `titles.input` and `titles.status` are what the write stores, `previous`,
+/// `titles.stored` and `titles.stored_status` the item as stored (`None` on
+/// a create).
 fn check_rules(
     type_rules: &TypeRules,
     definitions: &[FieldDefinition],
@@ -122,6 +128,7 @@ fn check_rules(
     let stored = previous.map(|fields| Values {
         title: titles.stored.unwrap_or(titles.input),
         fields,
+        status: titles.stored_status.or(titles.status),
     });
     rules::check(
         type_rules,
@@ -129,6 +136,7 @@ fn check_rules(
         Values {
             title: titles.input,
             fields,
+            status: titles.status,
         },
         stored,
     )
@@ -224,8 +232,8 @@ pub(crate) async fn check_item(
     })
 }
 
-/// The judgement of a write that changes the title and leaves the fields as
-/// stored: the type's rules and title constraints ([`check_rules`]), with
+/// The judgement of a write that changes the title or the status and leaves
+/// the fields as stored: the type's rules and title constraints ([`check_rules`]), with
 /// what [`LockedCheck`] needs to judge it again under the row lock. `None`
 /// when the type has neither, so there is nothing to judge.
 ///
@@ -278,12 +286,12 @@ impl LockedCheck {
         &self.definitions
     }
 
-    /// Judge the write again over `locked_fields` and `locked_title`, the
-    /// item as read under the row lock: a field the first judgement took as
+    /// Judge the write again over `locked_fields`, `locked_title` and
+    /// `locked_status`, the item as read under the row lock: a field the first judgement took as
     /// unchanged can have changed under it.
     ///
-    /// `fields` and `title` are what the write gives (`None` keeps the
-    /// locked value). Given `fields` are judged as the first judgement judged
+    /// `fields`, `title` and `status` are what the write gives (`None` keeps
+    /// the locked value). Given `fields` are judged as the first judgement judged
     /// them; the type's rules and title constraints are judged on the write
     /// merged over the locked row, whatever it gives.
     ///
@@ -295,13 +303,16 @@ impl LockedCheck {
     ///
     /// [`InvalidFieldValues`] for a refused value, or the lookup's failure;
     /// the caller rolls its transaction back.
+    #[allow(clippy::too_many_arguments)] // The write and the locked row, each part by name; a struct would only rename them.
     pub async fn run(
         &self,
         conn: &mut PgConnection,
         fields: Option<&Value>,
         title: Option<&str>,
+        status: Option<i16>,
         locked_fields: &Value,
         locked_title: &str,
+        locked_status: i16,
     ) -> Result<()> {
         if test_hooks::locked_recheck_disabled() {
             return Ok(());
@@ -326,6 +337,8 @@ impl LockedCheck {
             Titles {
                 input: title.unwrap_or(locked_title),
                 stored: Some(locked_title),
+                status: Some(status.unwrap_or(locked_status)),
+                stored_status: Some(locked_status),
             },
             &categories,
             &self.kinds,

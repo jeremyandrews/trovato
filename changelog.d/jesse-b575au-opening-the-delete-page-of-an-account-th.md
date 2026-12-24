@@ -1,0 +1,1 @@
+An account's delete page no longer answers 500 when the account is deleted while the page loads: the count of what releasing its content would keep required the account to still exist, and now answers that it is gone (404, or the sign in page for one's own account).
