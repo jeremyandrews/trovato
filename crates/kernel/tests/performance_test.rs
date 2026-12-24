@@ -1455,6 +1455,10 @@ fn spread_listing(query_id: &str, items: u32, spread: &str) -> trovato_kernel::g
             } },
             "row": { "lens": "card" },
         }),
+        "ribbon" => serde_json::json!({
+            "spread": { "name": "ribbon", "settings": { "separator": "slash", "show_count": true } },
+            "row": { "lens": "card" },
+        }),
         "gallery" => serde_json::json!({
             "spread": { "name": "gallery", "settings": {
                 "image_field": "field_image", "caption_field": "title",
@@ -1758,9 +1762,273 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
                     visit.body
                 );
             }
+            // Drawing the rows calls no plugin (B478i pins it absolutely).
+            assert_eq!(
+                visit.counts.plugin_calls, 0,
+                "{} called a plugin",
+                visit.key
+            );
             check(visit);
         }
         for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7), (8, 10), (9, 11)] {
+            let (a, b) = (&visits[five].counts, &visits[twenty].counts);
+            assert_eq!(
+                a.statements, b.statements,
+                "{} and {} run different statements",
+                visits[five].key, visits[twenty].key
+            );
+            assert_eq!(a.queries, b.queries, "{}", visits[twenty].key);
+            assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[twenty].key);
+        }
+    });
+}
+
+/// The content type the deep references are measured over: each item
+/// references the next.
+const CHAIN_TYPE: &str = "perf_chain";
+
+/// A spread a plugin adds draws at the cost of a kernel one, and nested
+/// references cost one batch per depth (B478i, `docs/design/display.md`,
+/// section 7). The example plugin's `ribbon` through `card`, at 5 and 20
+/// posts, and a `list` of items each drawing the item it references through
+/// `compact`, which draws the next the same way, to the depth limit of 3:
+/// each page is pinned in absolute counts, 20 rows run the same statements
+/// the same number of times as 5, and no page calls a plugin. The ribbon's
+/// template is the plugin's, linted at load and its output cleaned at
+/// render; neither is a plugin call.
+///
+/// A type with a reference field makes every item page look for referrers,
+/// so the test holds the site alone while the chain exists and removes it
+/// before it lets go. The counts are checked after that.
+#[test]
+fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
+    run_test(async {
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let alone = site.alone().await;
+
+        // Fallbacks should the setup itself fail: the explicit removal below
+        // is what the other tests rely on.
+        app.cleanup_content_type_on_exit(CHAIN_TYPE);
+        {
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(CHAIN_TYPE)
+                    .execute(&pool)
+                    .await;
+                let _ = trovato_kernel::display::store::delete(&pool, CHAIN_TYPE, "compact").await;
+            });
+        }
+        let next = trovato_sdk::types::FieldDefinition::new(
+            "field_next",
+            trovato_sdk::types::FieldType::RecordReference(CHAIN_TYPE.to_string()),
+        );
+        let fields = vec![next];
+        app.state
+            .content_types()
+            .replace(
+                CHAIN_TYPE,
+                "Reference chain probe",
+                None,
+                serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+            )
+            .await
+            .unwrap();
+        // `compact` draws the title and the next item through `compact`.
+        let compact: trovato_kernel::display::lens::LensConfig =
+            serde_json::from_value(serde_json::json!({
+                "fields": [
+                    { "field": "title", "look": "title", "label": "hidden" },
+                    { "field": "field_next", "look": "reference_lens", "label": "hidden",
+                      "settings": { "lens": "compact" } },
+                ]
+            }))
+            .unwrap();
+        trovato_kernel::display::store::save(&app.db, CHAIN_TYPE, "compact", &compact, &fields)
+            .await
+            .unwrap()
+            .unwrap();
+        trovato_kernel::display::store::reload(&app.db)
+            .await
+            .unwrap();
+        // 30 items, each referencing the next: every one of the first 20
+        // reaches three more through `compact` and a fourth as its label, so
+        // both pages load one batch of items for each of those four steps.
+        let mut chain: Vec<uuid::Uuid> = Vec::new();
+        for n in (1..=30).rev() {
+            let fields = match chain.last() {
+                Some(next) => serde_json::json!({ "field_next": [next.to_string()] }),
+                None => serde_json::json!({}),
+            };
+            let id = app
+                .state
+                .items()
+                .create(
+                    trovato_kernel::models::CreateItem {
+                        item_type: CHAIN_TYPE.to_string(),
+                        title: format!("Chain {n:02}"),
+                        author_id: uuid::Uuid::nil(),
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(fields),
+                        stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                        language: Some("en".to_string()),
+                        log: None,
+                    },
+                    &admin,
+                )
+                .await
+                .unwrap()
+                .id;
+            chain.push(id);
+        }
+        let chain_listing = |query_id: &str, items: u32| {
+            let mut query = lens_listing(query_id, items, &format!("/perf-chain/{query_id}.xml"));
+            query.display.feed = None;
+            query.definition.item_type = Some(CHAIN_TYPE.to_string());
+            query.definition.sorts[0].field = "title".to_string();
+            query.definition.sorts[0].direction = trovato_kernel::gather::SortDirection::Asc;
+            query.display.layout = serde_json::from_value(serde_json::json!({
+                "spread": { "name": "list" },
+                "row": { "lens": "compact" },
+            }))
+            .expect("chain layout");
+            query
+        };
+        let queries = [
+            spread_listing("perf_ribbon_5", 5, "ribbon"),
+            spread_listing("perf_ribbon_20", 20, "ribbon"),
+            chain_listing("perf_chain_5", 5),
+            chain_listing("perf_chain_20", 20),
+        ];
+        for query in &queries {
+            let gather = std::sync::Arc::clone(app.state.gather());
+            let id = query.query_id.clone();
+            common::perf::defer_cleanup_alone(move || async move {
+                let _ = gather.delete_query(&id).await;
+            });
+            app.state
+                .gather()
+                .register_query(query.clone())
+                .await
+                .expect("register the spread");
+        }
+        let mut visits = Vec::new();
+        for (page, path) in [
+            ("spread_ribbon_5", "/gather/perf_ribbon_5"),
+            ("spread_ribbon_20", "/gather/perf_ribbon_20"),
+            ("references_depth_3_5", "/gather/perf_chain_5"),
+            ("references_depth_3_20", "/gather/perf_chain_20"),
+        ] {
+            for caches in BOTH {
+                visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
+            }
+        }
+
+        // Remove everything before any other test may visit.
+        for query in &queries {
+            app.state
+                .gather()
+                .delete_query(&query.query_id)
+                .await
+                .expect("remove the spread");
+        }
+        trovato_kernel::display::store::delete(&app.db, CHAIN_TYPE, "compact")
+            .await
+            .unwrap();
+        trovato_kernel::display::store::reload(&app.db)
+            .await
+            .unwrap();
+        for id in chain {
+            app.state.items().delete(id, &admin).await.unwrap();
+        }
+        sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(CHAIN_TYPE)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.content_types().invalidate(CHAIN_TYPE);
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        // ribbon 5 cold, warm; ribbon 20 cold, warm; chain 5 cold, warm;
+        // chain 20 cold, warm.
+        for (i, visit) in visits.iter().enumerate() {
+            let want = if i % 4 < 2 { 5 } else { 20 };
+            if i < 4 {
+                // The plugin's spread, its rows through `card`, its module
+                // attached once by address.
+                assert_eq!(
+                    visit
+                        .body
+                        .matches("<li class=\"spread-ribbon__item\">")
+                        .count(),
+                    want,
+                    "{}: {}",
+                    visit.key,
+                    visit.body
+                );
+                assert_eq!(
+                    visit.body.matches("class=\"lens lens--card ").count(),
+                    want,
+                    "{}",
+                    visit.key
+                );
+                assert_eq!(
+                    visit
+                        .body
+                        .matches("trovato_display_example&#x2F;js&#x2F;ribbon.js")
+                        .count(),
+                    1,
+                    "{}",
+                    visit.key
+                );
+            } else {
+                // Every row through `compact`, and the three items it
+                // reaches through `compact` too, one inside the other; the
+                // fourth, past the depth limit, as its linked label.
+                assert_eq!(
+                    visit
+                        .body
+                        .matches("<li class=\"spread-list__item\">")
+                        .count(),
+                    want,
+                    "{}: {}",
+                    visit.key,
+                    visit.body
+                );
+                assert_eq!(
+                    visit.body.matches("class=\"lens lens--compact ").count(),
+                    want,
+                    "{}",
+                    visit.key
+                );
+                assert_eq!(
+                    visit
+                        .body
+                        .matches("field__item--lens lens lens--compact")
+                        .count(),
+                    want * 3,
+                    "{}: {}",
+                    visit.key,
+                    visit.body
+                );
+            }
+            assert_eq!(
+                visit.counts.plugin_calls, 0,
+                "{} called a plugin",
+                visit.key
+            );
+            check(visit);
+        }
+        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
             let (a, b) = (&visits[five].counts, &visits[twenty].counts);
             assert_eq!(
                 a.statements, b.statements,
