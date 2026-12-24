@@ -1,0 +1,9 @@
+$ curl -sI http://sailing.demo.test:3928/files/ba7cd77c51827d58fefd448bf3594e24/2026/12/01a2a640ba3877b9a08fa2367cc5dae0_gabbiano-logo.png
+HTTP/1.1 200 OK
+content-type: image/png
+cache-control: private, max-age=300
+
+$ curl -sI http://family.demo.test:3928/files/ba7cd77c51827d58fefd448bf3594e24/2026/12/01a2a640ba3877b9a08fa2367cc5dae0_gabbiano-logo.png
+HTTP/1.1 404 Not Found
+content-type: application/json
+
