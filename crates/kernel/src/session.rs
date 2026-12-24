@@ -74,12 +74,9 @@ impl CookieSecure {
     }
 }
 
-/// Create the session layer using Redis as the backend.
-pub async fn create_session_layer(
-    redis_url: &str,
-    same_site: SameSite,
-    cookie_secure: CookieSecure,
-) -> Result<SessionManagerLayer<RedisStore<Pool>>> {
+/// Connect the session pool, without the task that renews its connection
+/// ([`renew_connections`]).
+pub async fn create_session_pool(redis_url: &str) -> Result<Pool> {
     let config = Config::from_url(redis_url).context("failed to parse Redis URL")?;
 
     // Reconnect after Redis restarts, forever, every half second, and give
@@ -87,11 +84,20 @@ pub async fn create_session_layer(
     // Redis connection has (`redis_conn`), rather than wait on a connection
     // that is gone. Without a policy the pool never reconnects, and every
     // request that touches its session hangs from the restart on.
+    //
+    // A failover is covered by two more settings. A primary turned replica
+    // answers a write READONLY, and one that is gone may never close the
+    // connection: the first reconnects by fred's default list (the
+    // `custom-reconnect-errors` feature), the second once a command has waited
+    // `unresponsive.max_timeout`, or the connection would be kept while every
+    // command on it timed out.
     let mut builder = Builder::from_config(config);
     builder
         .set_policy(ReconnectPolicy::new_constant(0, 500))
         .with_connection_config(|connection| {
             connection.connection_timeout = crate::redis_conn::REDIS_CONNECT_TIMEOUT;
+            connection.unresponsive.max_timeout = Some(crate::redis_conn::REDIS_RESPONSE_TIMEOUT);
+            connection.unresponsive.interval = std::time::Duration::from_secs(1);
         })
         .with_performance_config(|performance| {
             performance.default_command_timeout = crate::redis_conn::REDIS_RESPONSE_TIMEOUT;
@@ -103,6 +109,36 @@ pub async fn create_session_layer(
     pool.init()
         .await
         .context("failed to connect to Redis for sessions")?;
+    Ok(pool)
+}
+
+/// Replace the session pool's connection every `every`, for as long as the
+/// runtime lives. Commands sent meanwhile wait for the new one.
+///
+/// The pool (`fred`) has neither a maximum lifetime nor an idle timeout of its
+/// own. Renewing at [`crate::redis_conn::REDIS_IDLE_TIMEOUT`] gives it both: no
+/// connection lives longer than that, so none is idle longer either.
+pub async fn renew_connections(pool: Pool, every: std::time::Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        if let Err(e) = pool.force_reconnection().await {
+            // The reconnect policy goes on trying.
+            tracing::warn!(error = %e, "could not renew the session store's Redis connection");
+        }
+    }
+}
+
+/// Create the session layer using Redis as the backend.
+pub async fn create_session_layer(
+    redis_url: &str,
+    same_site: SameSite,
+    cookie_secure: CookieSecure,
+) -> Result<SessionManagerLayer<RedisStore<Pool>>> {
+    let pool = create_session_pool(redis_url).await?;
+    tokio::spawn(renew_connections(
+        pool.clone(),
+        crate::redis_conn::REDIS_IDLE_TIMEOUT,
+    ));
 
     let store = RedisStore::new(pool);
 

@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # Once per install, after the first apply (README, step 7): the Valkey AUTH
-# token and the SES SMTP credentials, the two secrets every site shares.
-# Each site's own secrets are made by add-site.sh. Only secrets without a
-# value are written (the AUTH token is set again, unchanged), so this is safe to run again; rotating is part of the
-# rotation script (decision 6).
+# token and the Postmark server token, the secrets every site shares (and the
+# SES SMTP credentials when ses_enabled is set). Each site's own secrets are
+# made by add-site.sh. Only secrets without a value are written (the AUTH token
+# is set again, unchanged), so this is safe to run again; rotating is part of
+# the rotation script (decision 6).
 #
-#   deploy/aws/scripts/init-secrets.sh
+#   deploy/aws/scripts/init-secrets.sh                                # asks for the token
+#   deploy/aws/scripts/init-secrets.sh --postmark-token-file <file>
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need aws jq openssl perl
 [[ -n "${INSTALL_JSON:-}" ]] || need tofu
+
+# Bad arguments and a file with no token are refused before anything is made.
+POSTMARK_TOKEN=""
+[[ $# -eq 0 ]] || read_postmark_token "$@"
 
 json="$(install_json)"
 region="$(jq -r .region <<<"$json")"
 redis_secret="$(jq -r .shared_secret_names.redis <<<"$json")"
 mail_secret="$(jq -r .shared_secret_names.mail <<<"$json")"
 group="$(jq -r .cache_replication_group_id <<<"$json")"
-smtp_user="$(jq -r .smtp_user_name <<<"$json")"
+smtp_user="$(jq -r '.smtp_user_name // empty' <<<"$json")"
 
 # The Valkey AUTH token. What the cluster says decides, not whether the
 # secret has a value: a run that stored the token and then failed at the
@@ -70,10 +76,26 @@ else
 fi
 unset token
 
+# What the mail secret holds already: a value there is never written over.
+mail='{}'
 if has_value "$mail_secret"; then
-    echo "$mail_secret already has a value"
+    mail="$(aws secretsmanager get-secret-value --secret-id "$mail_secret" --query SecretString --output text)" || die "could not read $mail_secret"
+fi
+if [[ -n "$(jq -r '.postmark_server_token // empty' <<<"$mail")" ]]; then
+    echo "$mail_secret already has the Postmark token (rotate-postmark-token.sh changes it)"
 else
-    # A key that exists while the secret is empty was made by a run that
+    [[ -n "$POSTMARK_TOKEN" ]] || read_postmark_token "$@"
+    merge_secret "$mail_secret" postmark_server_token "$POSTMARK_TOKEN"
+    echo "stored the Postmark token in $mail_secret"
+fi
+unset POSTMARK_TOKEN
+
+if [[ -z "$smtp_user" ]]; then
+    : # SES is off (ses_enabled): no SMTP key.
+elif [[ -n "$(jq -r '.smtp_username // empty' <<<"$mail")" ]]; then
+    echo "$mail_secret already has the SMTP key"
+else
+    # A key that exists while the secret has none was made by a run that
     # stopped before storing it: its secret is lost and nothing uses it.
     for stray in $(aws iam list-access-keys --user-name "$smtp_user" --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
         echo "deleting $stray, made by a run that stopped before storing it"
@@ -84,11 +106,10 @@ else
     id="$(jq -r .AccessKey.AccessKeyId <<<"$key")"
     secret="$(jq -r .AccessKey.SecretAccessKey <<<"$key")"
     unset key
-    export U="$id"
     P="$(smtp_password "$secret" "$region")"
-    export P
-    put_secret "$mail_secret" "$(jq -nc '{smtp_username: env.U, smtp_password: env.P}')"
-    unset U P
     unset secret
+    merge_secret "$mail_secret" smtp_username "$id" smtp_password "$P"
+    unset P
 fi
+unset mail
 echo "shared secrets ready"

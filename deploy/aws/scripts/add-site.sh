@@ -36,6 +36,17 @@ db="${site//-/_}"
 for shared in redis mail; do
     has_value "$(jq -r --arg k "$shared" '.shared_secret_names[$k]' <<<"$json")" || die "the shared $shared secret is empty: run deploy/aws/scripts/init-secrets.sh first"
 done
+# And the mail credential its route needs, which render-site.sh puts in its
+# Secret: without the property the Secret is never made.
+route="$(mail_route "$site")"
+held="$(aws secretsmanager get-secret-value --secret-id "$(jq -r .shared_secret_names.mail <<<"$json")" --query SecretString --output text)"
+if [[ ",$route," == *,plugin:trovato_mail_postmark,* && -z "$(jq -r '.postmark_server_token // empty' <<<"$held")" ]]; then
+    die "the shared mail secret has no Postmark token: run deploy/aws/scripts/init-secrets.sh first"
+fi
+if [[ ",$route," == *,builtin,* && -z "$(jq -r '.smtp_username // empty' <<<"$held")" ]]; then
+    die "$site mails over SES and the shared mail secret has no SMTP key: run deploy/aws/scripts/init-secrets.sh first (README, Mail over SES)"
+fi
+unset held
 # AuthTokenEnabled is true while the token is still optional (after ROTATE);
 # init-secrets.sh records "required" in the secret once SET is done.
 required="$(aws secretsmanager get-secret-value --secret-id "$(jq -r .shared_secret_names.redis <<<"$json")" --query SecretString --output text | jq -r '.required // false')"
