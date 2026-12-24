@@ -5,11 +5,13 @@ Two kinds of model of Trovato live here:
 - `tla/`: TLA+ specifications of cache generations and the edge cache purge
   drain, model checked by `scripts/tla-check.sh` (B405).
 - The rest of this directory: Lean 4 models of the item access rule (B400a),
-  of the edge cache headers (B400h) and of Gather paging and the field filter
-  (B400b), with proofs of what they guarantee. This README is about those; the
-  edge cache model and the Gather model each have their own section,
-  [The edge cache headers](#the-edge-cache-headers-b400h) and
-  [Gather paging and the field filter](#gather-paging-and-the-field-filter-b400b).
+  of the edge cache headers (B400h), of Gather paging and the field filter
+  (B400b) and of the permission model and token scopes (B400c), with proofs of
+  what they guarantee. This README is about those; the edge cache model, the
+  Gather model and the permission model each have their own section,
+  [The edge cache headers](#the-edge-cache-headers-b400h),
+  [Gather paging and the field filter](#gather-paging-and-the-field-filter-b400b) and
+  [The permission model and token scopes](#the-permission-model-and-token-scopes-b400c).
 
 ## What is modeled
 
@@ -393,6 +395,121 @@ rows, one a page) and its cut short page, and checks `access_item_from_row`
 against the full item on generated items: the same item facts, and every
 plugin sent the same declared fields with the same values.
 
+## The permission model and token scopes (B400c)
+
+### What is modeled
+
+`crates/kernel/src/permission_model.rs` (B402) is the one decision of what a
+principal holds. A principal is the anonymous visitor, a signed in user with
+roles, an administrator (a holder of a role with `is_admin`) or the kernel's
+background principal (the `system` account), each with the scopes of the API
+token it acts through, or none for a session. `effective_permissions` is the
+union of its roles' grants (a signed in user gets the implicit authenticated
+role and never the anonymous one; the visitor gets the anonymous role and
+nothing else), narrowed to the token's scope. `may` is that set, plus the one
+bypass: an administrator with no token or a `full` one holds everything, and an
+administrator through a narrower token holds what that scope grants. The scope
+table is `required_scope` and `scope_grants` in
+`crates/kernel/src/auth_scope.rs` (B419c), which the model mirrors too, its
+parser of per type permission names included. The write classification
+(`WRITE_PERMISSION_MARKERS`, `is_write_permission`) is mirrored as data.
+
+`Trovato/Permissions.lean` mirrors all of it step for step, under the Rust
+names. A `BTreeSet` is a list (the model only asks membership), the role
+grants map is a list of pairs read with `lookup`, and a role id is its
+canonical `Uuid` string.
+
+The access model now takes its permissions from this model. `Trovato.Access.decide`
+takes a principal and the site's role grants with the facts: the viewer's
+permissions are the role grants `may` allows (`heldPermissions`, proven equal
+to `effective_permissions` by `mem_heldPermissions`), its administrator flag is
+`bypassesAccess`, its background flag `isBackground`, and it is signed in
+unless anonymous. That is what the Rust hands the access rule: `ViewerFacts::of`
+reads a `UserContext` whose permissions `effective_rights` has narrowed to the
+token's scope and whose administrator flag it has dropped for a token without
+`full`. `decide` then runs `decide_item_access` unchanged, so every access
+theorem above holds of it. OAuth flows, token storage and expiry are not
+modeled: only the step from scope to permissions.
+
+### What is proven
+
+`Trovato/PermissionsTheorems.lean`:
+
+1. **Never more than roles intersected with scope**
+   (`token_holder_never_exceeds_roles_and_scope`). For every token holder and
+   permission: if the permission is in its effective permissions, a role of
+   its grants it and the token's scope allows it; and if `may` allows it, the
+   same holds, or a named administrator bypass applied. For every principal,
+   token or not, the effective permissions are exactly roles intersected with
+   scope (`effective_is_roles_and_scope`), and a token holder that is not an
+   administrator may do exactly that (`token_user_may_iff_roles_and_scope`).
+2. **Only what is configured, ever** (`only_configured`). For every
+   principal, the anonymous visitor included, each permission `may` allows is
+   granted by the site's configuration to one of the principal's own roles, or
+   a named administrator bypass applied. Nothing else can add one: what a
+   principal may do reads only its own roles' grants
+   (`may_reads_only_own_roles`), so a grant to another role, a default or a
+   plugin's wish for a signed out visitor changes nothing. The anonymous
+   visitor holds exactly what the site configured for the anonymous role,
+   within its token's scope when it has one, writes included
+   (`anonymous_holds_exactly_its_role`,
+   `anonymous_session_holds_exactly_its_role`); a write by the repository's
+   classification reaches it only from that role, and none does when that role
+   has none (`anonymous_writes_only_from_its_role`). A signed in user never
+   holds the anonymous role (`signed_in_never_holds_anonymous_role`).
+3. **Bypasses only where named** (`bypass_only_admin`). The access bypass
+   belongs exactly to an administrator with no token or a `full` one. The
+   background principal has none and may do exactly its effective permissions
+   (`background_has_no_bypass`); neither has any principal that is not an
+   administrator (`no_bypass_outside_admin`); an administrator through a
+   narrower token has no bypass and may do what that scope grants
+   (`narrow_admin_holds_only_its_scope`).
+4. **Narrowing a scope is monotone** (`narrower_scope_never_more`). A token
+   whose scopes are all among another's never yields an effective permission
+   or a `may` the wider one lacks, and no token yields more than the same
+   principal's session (`token_never_widens_session`).
+
+`Trovato/Main.lean` composes the two models:
+
+- **Access is allowed only by roles within scope, or a named path**
+  (`access_allowed_only_by_roles_and_scope`). For any principal, role grants
+  and item facts, when `decide` allows, either the step was the
+  administrator bypass and the principal's bypass is in force, or a group
+  role granted it (`GroupAllow`), or a plugin granted it (`PluginGrant`), or
+  the step that allowed read a site permission (`stepReads`: `access content`
+  for the published fast path, a `ROLE_GRANTS` permission for the role steps,
+  `view own unpublished content` for its step) that one of the principal's
+  roles grants, that its token's scope allows, and that `may` allows. The
+  anonymous visitor has no bypass, so its site permission is always one the
+  site configured for the anonymous role (`anonymous_access_only_by_configured`).
+  Group role grants and plugin grants are configured outside the site role
+  table and are not narrowed by a token's scope inside the access rule; the
+  tool invoker refuses writes to a token without `content:write`
+  (`tools::invoke`), which is not modeled here.
+
+### How it is held to the Rust
+
+`trovato_spec --permissions` reads a principal, role grants, a list of
+permission names and the plugin declared writes, and writes the roles, the
+effective permissions, the ceiling, the flags and, per permission, `may`, the
+scope test, the required scope and the write classification.
+`crates/kernel/tests/permission_lean_differential_test.rs` generates every
+kind of principal with random roles and tokens (an empty token included),
+random role grants and permission names (every name the scope table lists,
+every shape its parser reads and near misses, free text), and compares each
+answer with `Principal`, `effective_permissions`, `may`, `required_scope` and
+`is_write_permission`.
+
+`trovato_spec --access-principal` reads a principal, role grants and access
+facts and writes `decide`'s answer. The access differential test's
+`the_rust_rule_and_the_lean_model_agree_for_generated_principals` generates
+principals and role grants with the facts, builds the Rust viewer from the
+permission model, checks it against the request path itself (the role union
+in a `UserContext`, narrowed by `effective_rights` and read by
+`ViewerFacts::of`), and compares `decide_item_access` on it with the oracle.
+The earlier facts based test stays, so arbitrary viewer facts are still
+compared too.
+
 ## Building and running locally
 
 Install elan (`curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh`);
@@ -408,7 +525,7 @@ cd ..
 TROVATO_SPEC_BIN=$PWD/verification/.lake/build/bin/trovato_spec PROPTEST_CASES=20000 \
   cargo test -p trovato-kernel --test access_lean_differential_test \
   --test edge_cache_lean_differential_test --test gather_lean_differential_test \
-  -- --nocapture
+  --test permission_lean_differential_test -- --nocapture
 ```
 
 Without `TROVATO_SPEC_BIN` the differential test skips itself, so `cargo test`
