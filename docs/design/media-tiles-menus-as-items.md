@@ -1469,7 +1469,7 @@ store), BG11u (stages for non content kinds).
    and derivative routes, `MediaViewer` and `MediaScope` decide by `media_id`,
    the media view rule and `item_reference`, on the exact path alone, with
    `media_stage_id` added and honoured, and the edge purge of file addresses.
-   Migration: additive (`20261231061523_file_media_stage.sql`).
+   Migration: additive (`20261231073006_file_media_stage.sql`).
    As built:
    - A file has holders: its owner, and any older media item whose source field
      names it. It is served when any holder may be viewed.
