@@ -240,6 +240,39 @@ mod tests {
         }
     }
 
+    /// Every script under `static/js/vendor/` is one a library loads with its
+    /// integrity hash, so none is served unpinned or edited unnoticed.
+    #[test]
+    fn every_vendored_script_is_pinned_by_a_library() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<String>, root: &std::path::Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out, root);
+                } else if path.extension().is_some_and(|e| e == "js") {
+                    let relative = path.strip_prefix(root).unwrap().to_string_lossy();
+                    out.push(format!("/{relative}"));
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let mut files = Vec::new();
+        walk(&root.join("static/js/vendor"), &mut files, &root);
+        assert!(!files.is_empty());
+        for file in files {
+            assert!(
+                LIBRARIES
+                    .iter()
+                    .flat_map(|lib| lib.js)
+                    .any(|script| script.src == file && script.integrity.is_some()),
+                "{file} is vendored but no library loads it with a hash"
+            );
+        }
+    }
+
     #[test]
     fn a_blocks_widget_attaches_the_editor_once() {
         let form = Form::new("f")

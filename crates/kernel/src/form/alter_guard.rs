@@ -16,7 +16,13 @@
 //!   changed is put back; a hidden input keeps the value the kernel gave it.
 //! - No element carries an attribute that sends the form somewhere else
 //!   (`formaction` and the rest) or hides a kernel element, unless the kernel
-//!   set it.
+//!   set it, in any case (`FormAction`); nor an attribute key that is not a
+//!   plain name.
+//! - A kernel element stays where it is shown (not under a text field or a
+//!   button, which render no children) and stays enabled or disabled as the
+//!   kernel built it.
+//! - Markup a plugin wrote (a prefix, a suffix, a markup element) is cleaned
+//!   ([`PLUGIN_MARKUP`]): balanced, with no script, input or `formaction`.
 //!
 //! A plugin may still add elements, reorder them, move them into a fieldset,
 //! and change labels, descriptions, placeholders, prefixes and suffixes. Each
@@ -53,6 +59,109 @@ const ELEMENT_ATTRIBUTES: &[&str] = &[
     "formnovalidate",
     "hidden",
 ];
+
+/// The cleaner for markup a plugin writes into a form: an element's prefix or
+/// suffix, or a markup element's HTML. The form templates write these as they
+/// are, so a plugin's markup could otherwise carry a button with its own
+/// `formaction`, an input named like a kernel one, or an unclosed tag that
+/// swallows the controls after it. Ammonia's defaults (balanced, no script,
+/// no form controls), plus a `button` of type `button` or `submit`, and
+/// `class`, `id` and `data-*` on any element, which the in tree plugins'
+/// buttons and status blocks use.
+static PLUGIN_MARKUP: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(|| {
+        let mut builder = ammonia::Builder::default();
+        builder
+            .add_tags(["button"])
+            .add_tag_attributes("button", ["type"])
+            .add_generic_attributes(["class", "id"])
+            .generic_attribute_prefixes(["data-"].into_iter().collect())
+            .attribute_filter(|element, attribute, value| {
+                if element == "button" && attribute == "type" {
+                    return matches!(value, "button" | "submit").then(|| value.into());
+                }
+                Some(value.into())
+            });
+        builder
+    });
+
+/// `html` as [`PLUGIN_MARKUP`] cleans it, and whether that changed it.
+fn clean_markup(html: &mut String) -> bool {
+    let cleaned = PLUGIN_MARKUP.clean(html).to_string();
+    if cleaned == *html {
+        return false;
+    }
+    *html = cleaned;
+    true
+}
+
+/// Clean the markup of `element` (a plugin's, or one it may have changed)
+/// that differs from the kernel's own `kernel` element, returning whether any
+/// was changed by cleaning.
+fn clean_element_markup(element: &mut FormElement, kernel: Option<&FormElement>) -> bool {
+    let mut changed = false;
+    for (theirs, ours) in [
+        (&mut element.prefix, kernel.and_then(|k| k.prefix.as_ref())),
+        (&mut element.suffix, kernel.and_then(|k| k.suffix.as_ref())),
+    ] {
+        if let Some(html) = theirs
+            && Some(&*html) != ours
+        {
+            changed |= clean_markup(html);
+        }
+    }
+    let ours = kernel.and_then(|k| match &k.element_type {
+        ElementType::Markup { value } => Some(value),
+        _ => None,
+    });
+    if let ElementType::Markup { value } = &mut element.element_type
+        && Some(&*value) != ours
+    {
+        changed |= clean_markup(value);
+    }
+    changed
+}
+
+/// Whether an element of this type renders its children.
+fn holds_children(element_type: &ElementType) -> bool {
+    matches!(
+        element_type,
+        ElementType::Fieldset { .. } | ElementType::Container
+    )
+}
+
+/// Take every kernel element out of a parent that would not render it: an
+/// element a plugin put under one that is not a fieldset or container (and
+/// that the kernel did not build there). Each is then missing, and put back
+/// where the kernel built it.
+fn lift_unrendered(
+    elements: &mut BTreeMap<String, FormElement>,
+    kernel: &HashMap<&str, (bool, HashSet<&str>)>,
+    lifted: &mut Vec<String>,
+) {
+    for (name, element) in elements.iter_mut() {
+        let (holds, own) = match kernel.get(name.as_str()) {
+            Some((holds, own)) => (*holds, Some(own)),
+            None => (holds_children(&element.element_type), None),
+        };
+        if !holds {
+            let misplaced: Vec<String> = element
+                .children
+                .keys()
+                .filter(|child| {
+                    kernel.contains_key(child.as_str())
+                        && !own.is_some_and(|own| own.contains(child.as_str()))
+                })
+                .cloned()
+                .collect();
+            for child in misplaced {
+                element.children.remove(&child);
+                lifted.push(child);
+            }
+        }
+        lift_unrendered(&mut element.children, kernel, lifted);
+    }
+}
 
 /// Whether `form_id` is one of the kernel's account forms, whose alterations
 /// are discarded.
@@ -154,21 +263,57 @@ fn attribute<'a>(
     attributes.and_then(|a| a.get(name))
 }
 
+/// Whether `key` is a plain attribute name: letters, digits, `-`, `_`, `:` and
+/// `.`. A template writes an attribute's key as it is, so a key with a space
+/// or `=` in it would write a second attribute.
+fn plain_attribute_name(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+}
+
 /// Set the attributes in `names` on `target` to what `kernel` has (removing
 /// those `kernel` does not set), returning the names that differed.
+///
+/// HTML attribute names are not case sensitive, so a key the kernel did not
+/// set that is one of `names` in another case (`FormAction`) is removed, and
+/// so is one that is not a plain attribute name ([`plain_attribute_name`]).
 fn restore_attributes(
     target: &mut Option<serde_json::Value>,
     kernel: Option<&serde_json::Value>,
-    names: &[&str],
+    names: &[&'static str],
 ) -> Vec<&'static str> {
     let mut changed = Vec::new();
+    if let Some(map) = target.as_mut().and_then(|t| t.as_object_mut()) {
+        let odd: Vec<String> = map
+            .keys()
+            .filter(|key| {
+                attribute(kernel, key).is_none()
+                    && (!plain_attribute_name(key)
+                        || (key.chars().any(|c| c.is_ascii_uppercase())
+                            && names.iter().any(|n| n.eq_ignore_ascii_case(key))))
+            })
+            .cloned()
+            .collect();
+        for key in odd {
+            map.remove(&key);
+            changed.push(
+                names
+                    .iter()
+                    .find(|n| n.eq_ignore_ascii_case(&key))
+                    .copied()
+                    .unwrap_or("a malformed attribute"),
+            );
+        }
+    }
     for &name in names {
         let theirs = attribute(target.as_ref(), name).cloned();
         let ours = attribute(kernel, name).cloned();
         if theirs == ours {
             continue;
         }
-        changed.push(static_name(name));
+        changed.push(name);
         match (ours, target.as_mut().and_then(|t| t.as_object_mut())) {
             (Some(value), Some(map)) => {
                 map.insert(name.to_string(), value);
@@ -185,16 +330,6 @@ fn restore_attributes(
         }
     }
     changed
-}
-
-/// `name` as one of the static attribute names above, for the log.
-fn static_name(name: &str) -> &'static str {
-    FORM_TAG_ATTRIBUTES
-        .iter()
-        .chain(ELEMENT_ATTRIBUTES)
-        .find(|n| **n == name)
-        .copied()
-        .unwrap_or("attribute")
 }
 
 /// `altered`, the form `plugin` returned from `tap_form_alter`, with every
@@ -230,6 +365,23 @@ pub(crate) fn guard(plugin: &str, kernel: &Form, mut altered: Form) -> Form {
     let mut built = Vec::new();
     flatten(&kernel.elements, None, &mut HashMap::new(), &mut built);
     let names: HashSet<&str> = built.iter().map(|((name, _), _, _)| *name).collect();
+
+    // A kernel element under a parent that does not render children (a text
+    // field, a button) would not show, so it goes back where it was built.
+    let mut shapes: HashMap<&str, (bool, HashSet<&str>)> = HashMap::new();
+    for ((name, _), _, element) in &built {
+        let shape = shapes.entry(name).or_default();
+        shape.0 |= holds_children(&element.element_type);
+        shape.1.extend(element.children.keys().map(String::as_str));
+    }
+    let mut lifted = Vec::new();
+    lift_unrendered(&mut altered.elements, &shapes, &mut lifted);
+    for name in lifted {
+        refused(
+            "it moved an element the kernel built where it is not shown",
+            &name,
+        );
+    }
 
     // A kernel element a plugin added again elsewhere is kept once.
     let mut left: HashMap<String, usize> = HashMap::new();
@@ -277,6 +429,13 @@ pub(crate) fn guard(plugin: &str, kernel: &Form, mut altered: Form) -> Form {
             refused("it changed a hidden input's value", name);
             theirs.default_value = ours.default_value.clone();
         }
+        if theirs.disabled != ours.disabled {
+            refused("it changed whether an element is disabled", name);
+            theirs.disabled = ours.disabled;
+        }
+        if clean_element_markup(theirs, Some(ours)) {
+            refused("its markup carried what a form may not", name);
+        }
         for attr in restore_attributes(
             &mut theirs.attributes,
             ours.attributes.as_ref(),
@@ -308,7 +467,11 @@ fn strip_added(
 ) {
     for (name, element) in elements.iter_mut() {
         if !kernel_names.contains(name.as_str()) {
-            let stripped = restore_attributes(&mut element.attributes, None, ELEMENT_ATTRIBUTES);
+            let mut stripped =
+                restore_attributes(&mut element.attributes, None, ELEMENT_ATTRIBUTES);
+            if clean_element_markup(element, None) {
+                stripped.push("markup a form may not carry");
+            }
             if !stripped.is_empty() {
                 added.insert(name.clone(), stripped);
             }
@@ -456,12 +619,12 @@ mod tests {
         let theirs = altered(&kernel, |f| {
             for name in ["title", "field_body"] {
                 f["elements"][name]["suffix"] = serde_json::json!(format!(
-                    r#"<button type="button" class="ai-assist-btn" data-field="{name}">AI Assist</button>"#
+                    r#"<button type="button" class="ai-assist-btn" data-field="{name}" title="AI Assist">AI Assist</button>"#
                 ));
             }
             f["libraries"] = serde_json::json!(["ai_assist"]);
             f["elements"]["doc_ingest_status_field_file"] = serde_json::json!({
-                "type": "markup", "value": "<p>Converted</p>", "weight": 1
+                "type": "markup", "value": "<div id=\"doc-ingest-status-field_file\" class=\"doc-ingest-status\" data-status=\"none\"><p>No conversion has run for this document.</p><button type=\"button\" class=\"button button--secondary\" data-ajax-trigger=\"doc_ingest_reconvert:field_file\">Convert to Markdown again</button></div>", "weight": 1
             });
             f["elements"]["schedule_publishing"] = serde_json::json!({
                 "type": "fieldset",
@@ -522,5 +685,127 @@ mod tests {
             serde_json::to_value(&kept).unwrap(),
             serde_json::to_value(&kernel).unwrap()
         );
+    }
+
+    /// An input a plugin adds under a bracketed name shares its base with a
+    /// password or with the form's own token, and a submitted value is read
+    /// by its base. Neither the password nor the token is then handed on.
+    #[test]
+    fn an_added_bracketed_name_never_carries_a_password_or_the_token() {
+        let kernel = Form::new("plugin_settings_form__p").element(
+            "secret",
+            FormElement::fieldset().child("secret", FormElement::password().title("New value")),
+        );
+        let theirs = altered(&kernel, |f| {
+            f["elements"]["secret[0]"] = serde_json::json!({"type": "textfield"});
+            f["elements"]["_token[0]"] = serde_json::json!({"type": "textfield"});
+            f["elements"]["note"] = serde_json::json!({"type": "textfield"});
+        });
+        let kept = guard("p", &kernel, theirs);
+        let rendered = kept.rendered_inputs();
+        assert_eq!(rendered, vec!["note".to_string()]);
+        let posted = crate::content::submission::PostedForm(vec![
+            ("secret".into(), "hunter2".into()),
+            ("secret[0]".into(), "x".into()),
+            ("_token".into(), "t0ken".into()),
+            ("_token[0]".into(), "y".into()),
+            ("note".into(), "hi".into()),
+        ]);
+        let values = super::super::service::posted_values(&posted, &rendered);
+        let text = serde_json::to_string(&values).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("t0ken"), "{text}");
+        assert_eq!(values["note"], "hi");
+    }
+
+    /// HTML attribute names are not case sensitive, and a template writes a
+    /// key as it is: `FormAction`, or a key with a space that writes a second
+    /// attribute, is refused like `formaction`.
+    #[test]
+    fn an_attribute_in_another_case_or_a_malformed_key_is_refused() {
+        let kernel = login();
+        let theirs = altered(&kernel, |f| {
+            f["attributes"] = serde_json::json!({"Action": "https://example.invalid/"});
+            f["elements"]["op"]["attributes"] = serde_json::json!({
+                "FormAction": "/elsewhere",
+                "x formaction": "/elsewhere",
+                "class": "wide",
+            });
+            f["elements"]["name"]["attributes"] = serde_json::json!({"HIDDEN": "hidden"});
+            f["elements"]["extra"] = serde_json::json!({
+                "type": "submit",
+                "value": "Go",
+                "attributes": {"formAction": "/elsewhere", "data-x": "1"}
+            });
+        });
+        let kept = guard("p", &kernel, theirs);
+        let text = serde_json::to_string(&kept).unwrap().to_ascii_lowercase();
+        assert!(!text.contains("formaction"), "{text}");
+        assert!(!text.contains("hidden"), "{text}");
+        assert!(!text.contains("example.invalid"), "{text}");
+        assert_eq!(kept.elements["op"].attr("class").unwrap(), "wide");
+        assert_eq!(kept.elements["extra"].attr("data-x").unwrap(), "1");
+    }
+
+    /// A plugin's prefix, suffix and markup are cleaned: a button with its
+    /// own `formaction`, an input, an unclosed tag that would swallow the
+    /// controls after it, a script. What the in tree plugins write is kept.
+    #[test]
+    fn plugin_markup_cannot_submit_elsewhere_or_swallow_controls() {
+        let kernel = login().element("intro", FormElement::markup("<p>Kernel</p>"));
+        let theirs = altered(&kernel, |f| {
+            f["elements"]["name"]["suffix"] = serde_json::json!(
+                r#"<button type="submit" formaction="/steal" form="x">Go</button><textarea>"#
+            );
+            f["elements"]["password"]["prefix"] =
+                serde_json::json!(r#"<input name="password"><!--"#);
+            f["elements"]["added"] = serde_json::json!({
+                "type": "markup",
+                "value": r#"<script>alert(1)</script><button type="reset" class="b">x</button>"#
+            });
+        });
+        let kept = guard("p", &kernel, theirs);
+        let suffix = kept.elements["name"].suffix.as_deref().unwrap();
+        assert_eq!(suffix, r#"<button type="submit">Go</button>"#);
+        let prefix = kept.elements["password"].prefix.as_deref().unwrap();
+        assert_eq!(prefix, "");
+        let ElementType::Markup { value } = &kept.elements["added"].element_type else {
+            panic!("still markup");
+        };
+        assert_eq!(value, r#"<button class="b">x</button>"#);
+        // The kernel's own markup is the kernel's, left as it is.
+        let ElementType::Markup { value } = &kept.elements["intro"].element_type else {
+            panic!("still markup");
+        };
+        assert_eq!(value, "<p>Kernel</p>");
+    }
+
+    /// A kernel input moved under an element that does not render children
+    /// would not show, and a disabled one is not submitted: each is put back
+    /// as the kernel built it.
+    #[test]
+    fn a_kernel_input_is_not_hidden_under_a_leaf_or_disabled() {
+        let kernel = login();
+        let theirs = altered(&kernel, |f| {
+            let password = f["elements"]["password"].clone();
+            f["elements"].as_object_mut().unwrap().remove("password");
+            f["elements"]["op"]["children"] = serde_json::json!({"password": password});
+            f["elements"]["box"] = serde_json::json!({
+                "type": "textfield",
+                "children": {"name": f["elements"]["name"].clone()}
+            });
+            f["elements"].as_object_mut().unwrap().remove("name");
+            f["elements"]["op"]["disabled"] = true.into();
+        });
+        let kept = guard("p", &kernel, theirs);
+        assert!(kept.elements["op"].children.is_empty());
+        assert!(kept.elements["box"].children.is_empty());
+        assert!(matches!(
+            kept.elements["password"].element_type,
+            ElementType::Password
+        ));
+        assert!(kept.elements.contains_key("name"));
+        assert!(!kept.elements["op"].disabled);
+        assert!(kept.rendered_inputs().contains(&"name".to_string()));
     }
 }
