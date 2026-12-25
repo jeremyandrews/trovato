@@ -963,7 +963,10 @@ async fn leave_job(pool: &PgPool, job: &ClaimedJob) -> Result<JobOutcome> {
     .execute(pool)
     .await
     .context("failed to give back a later release's job")?;
-    debug!(row_id = job.id, "job written by a later release; left for it");
+    debug!(
+        row_id = job.id,
+        "job written by a later release; left for it"
+    );
     Ok(JobOutcome::Left)
 }
 

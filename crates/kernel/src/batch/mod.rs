@@ -16,12 +16,13 @@ pub use executor::{
     BATCH_QUEUE_NAME, BatchExecutor, CHUNK, INLINE_MAX, KERNEL_BATCH_PLUGIN, Step, SubmitError,
     Submitted,
 };
+#[cfg(test)]
+pub(crate) use gather_export::uris_of;
 pub use gather_export::{
     Download, DownloadStart, EXPORT_RETENTION_HOURS, EXPORT_ROWS_PER_JOB, ExportError,
     GATHER_EXPORT_OPERATION, GATHER_EXPORT_QUEUE_NAME, GatherExportExecutor, JsonLines,
     KERNEL_GATHER_EXPORT_PLUGIN, PartEncoder, Requested, job_of,
 };
-pub(crate) use gather_export::uris_of;
 pub use service::BatchService;
 pub use types::{BatchOperation, BatchProgress, BatchStatus, CreateBatch};
 
