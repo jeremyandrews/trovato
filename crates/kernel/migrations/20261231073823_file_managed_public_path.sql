@@ -13,7 +13,7 @@
 -- Compatible: a nullable column with no default, which the previous release
 -- never reads or writes; `NULL` is a file served at its storage key, as every
 -- file is today. The unique index is
--- 20261231051423_file_managed_public_path_index.sql, built concurrently.
+-- 20261231074936_file_managed_public_path_index.sql, built concurrently.
 -- Reversed by `DROP INDEX idx_file_managed_public_path; ALTER TABLE
 -- file_managed DROP COLUMN public_path;`.
 
