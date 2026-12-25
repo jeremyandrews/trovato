@@ -99,6 +99,37 @@ the path filters skip starts none and cancels none. Runs on `main`, the nightly
 run and runs started by hand are never cancelled by another run and never wait
 for one: each has a group of its own.
 
+### Kubernetes schemas
+
+The Kubernetes manifests job checks `deploy/kubernetes/`, and the
+infrastructure checks the manifests of `deploy/aws/`. Both run
+`scripts/kubeconform.sh`: kubeconform in strict mode against the schemas in
+`deploy/kubernetes-schemas/`, with no download. They are copied from the one
+upstream commit named in `COMMIT` there, and the check fails if a file differs
+from `SHA256SUMS` (source and licence: `SOURCE.md` there).
+
+A manifest of a kind with no schema there fails the check, which names the
+missing file. If the kind and `apiVersion` are right, add it and commit what the
+script wrote:
+
+```sh
+./scripts/refresh-kubernetes-schemas.sh job-batch-v1.json
+```
+
+To take newer schemas, move every file to a later commit of
+[the schema repository](https://github.com/yannh/kubernetes-json-schema), then
+run both checks:
+
+```sh
+./scripts/refresh-kubernetes-schemas.sh --commit <full commit SHA>
+```
+
+With no argument the script fetches every listed file again, which undoes a
+local edit or deletion. To drop a schema no manifest needs any more, delete the
+file and its line in `SHA256SUMS`. A custom resource has no schema upstream;
+`scripts/ci-infra-check.sh` skips the five it knows by kind (`SKIP_KINDS`), and
+the summary line counts them.
+
 ### Site manifest changes
 
 A deploy or a rollback commits new image digests to `deploy/aws/sites/<site>/`,
@@ -114,9 +145,8 @@ and no Rust code or image is built from that directory. So `ci.yml` and
   two tools, each `tofu init`, `tflint --init` and the images) are tried
   three times in all, through curl's own retry and `scripts/ci-retry.sh`,
   and every `tofu init` shares one provider cache, so the AWS provider is
-  fetched once per job; kubeconform, which retries its own schema downloads,
-  keeps them in one cache for both of its runs. A check that fails is never
-  tried again.
+  fetched once per job. kubeconform's schemas are in the repository
+  ([above](#kubernetes-schemas)). A check that fails is never tried again.
 - **Provenance comments**: `scripts/provenance-check.sh`, which reads every
   tracked file.
 

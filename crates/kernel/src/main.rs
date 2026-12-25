@@ -1703,6 +1703,14 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
 
     info!("Database and Redis connections established");
 
+    // Only a server says where the site keeps its files: a command may be run
+    // with other settings, and then must not erase from the wrong store.
+    state
+        .files()
+        .record_site_store()
+        .await
+        .context("failed to record the file store")?;
+
     // The site log (`/admin/reports/log`): warnings and errors from here on
     // are written to `system_log`.
     system_log::spawn_writer(state.db().clone(), log_receiver);

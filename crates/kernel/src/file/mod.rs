@@ -17,9 +17,9 @@ pub use limits::{
 pub use metadata::{MetadataPolicy, has_stripper};
 pub use range::{ByteRange, RangeNotSatisfiable, is_range_not_satisfiable, parse_range_header};
 pub use service::{
-    ALLOWED_MIME_TYPES, EXTENSION_MIME_TYPES, FileInfo, FileService, FileStatus, MIME_TYPE_GROUPS,
-    MediaScope, MediaViewer, MetadataChoice, StoreFile, UploadRejected, UploadResult,
-    administers_files, mime_for_filename, mime_type_group, resolve_mime_type,
+    ALLOWED_MIME_TYPES, EXTENSION_MIME_TYPES, FILE_STORE_KEY, FileInfo, FileService, FileStatus,
+    MIME_TYPE_GROUPS, MediaScope, MediaViewer, MetadataChoice, StoreFile, UploadRejected,
+    UploadResult, administers_files, mime_for_filename, mime_type_group, resolve_mime_type,
 };
 pub use storage::{
     FileStorage, FileStream, LocalFileStorage, REMOTE_STARTUP_CHECK_LIMIT, S3Config, S3FileStorage,

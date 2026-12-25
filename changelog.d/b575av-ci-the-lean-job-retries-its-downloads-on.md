@@ -1,0 +1,1 @@
+Each download the Lean job in CI makes (the elan installer, the elan binary and the Lean toolchain) is tried up to three times. One that keeps failing still fails the job and is named, and a failed proof still fails on its first try. The Pagefind and kubeconform downloads in the other CI jobs are tried up to three times too.
