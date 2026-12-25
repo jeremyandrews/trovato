@@ -285,6 +285,40 @@ fn temporary_failures_stop_at_the_attempt_cap_and_stay_visible() {
     });
 }
 
+/// A secret reference a later release wrote is left for that release's
+/// worker: the row is held, not failed, and the attempt is not counted.
+#[test]
+fn a_secret_from_a_later_release_is_left_for_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let port = ReservedPort::new();
+        let mail = outbox(&app.db, port.port(), MailConfig::default());
+        let tenant = site(&app.db, None).await;
+        let id = mail
+            .queue_now(
+                NewMail::notification("test", &address("later"), "Later", "Body").tenant(tenant),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE mail_outbox SET secret = $2 WHERE id = $1")
+            .bind(id)
+            .bind(serde_json::json!({ "v": 2, "kind": "a_later_kind" }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let stats = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant))
+            .drain()
+            .await
+            .unwrap();
+        assert_eq!(stats.failed, 0, "{stats:?}");
+        let (status, attempts, _, held) = row(&app.db, id).await;
+        assert_eq!((status.as_str(), attempts), ("queued", 0));
+        assert!(held.is_some(), "the row says why it waits");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Same transaction as the event
 // ---------------------------------------------------------------------------

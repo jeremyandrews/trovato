@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use trovato_kernel::timer::{
-    FiredTimer, KernelHandler, MAX_ATTEMPTS, NOTIFY_CHANNEL, TimerRefused, TimerRequest,
-    TimerService, TimerSettings,
+    FiredTimer, KERNEL_OWNER, KernelHandler, MAX_ATTEMPTS, NOTIFY_CHANNEL, TimerRefused,
+    TimerRequest, TimerService, TimerSettings,
 };
 
 /// An owner no other test uses.
@@ -637,6 +637,58 @@ fn a_failing_handler_retries_then_lands_in_failed() {
             Some("broken on attempt 3"),
             "the error is kept"
         );
+    });
+}
+
+/// A kernel timer this server has no handler for was set by a later release:
+/// it is left for a server of that release, scheduled again with its attempt
+/// not counted, never failed.
+#[test]
+fn a_kernel_timer_from_a_later_release_is_left_for_it() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let name = format!("b553_{}", Uuid::now_v7().simple());
+        let pool = app.db.clone();
+        let n = name.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM scheduled_timer WHERE owner = $1 AND name = $2")
+                .bind(KERNEL_OWNER)
+                .bind(n)
+                .execute(&pool)
+                .await;
+        });
+        let timers = service(&app.db, KERNEL_OWNER);
+        timers
+            .set(KERNEL_OWNER, &request(&name, Utc::now().timestamp()))
+            .await
+            .unwrap();
+        let (token, handle) = start(&timers);
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut left = None;
+        while left.is_none() && tokio::time::Instant::now() < until {
+            left = sqlx::query_as::<_, (String, i32)>(
+                "SELECT status, attempts FROM scheduled_timer \
+                 WHERE owner = $1 AND name = $2 AND last_fired_at IS NOT NULL \
+                   AND status <> 'running'",
+            )
+            .bind(KERNEL_OWNER)
+            .bind(&name)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop(token, handle).await;
+        assert_eq!(left, Some(("scheduled".to_string(), 0)));
+        let later: bool = sqlx::query_scalar(
+            "SELECT run_at > now() FROM scheduled_timer WHERE owner = $1 AND name = $2",
+        )
+        .bind(KERNEL_OWNER)
+        .bind(&name)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(later, "not claimed again at once");
     });
 }
 

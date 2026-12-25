@@ -1,0 +1,1 @@
+{"tenant_id":"0193a5a0-0001-7000-8000-000000000001","consent_id":"0193a5a0-0001-7000-8000-00000000b553","client_id":"https://client.example/metadata.json","user_id":"0193a5a0-0001-7000-8000-00000000b553","scope":"content:read","redirect_uri":"https://client.example/callback","code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"}
