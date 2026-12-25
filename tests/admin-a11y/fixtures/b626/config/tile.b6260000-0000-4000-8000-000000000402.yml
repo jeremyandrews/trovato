@@ -1,0 +1,17 @@
+id: b6260000-0000-4000-8000-000000000402
+machine_name: b626_contents
+label: Contents
+region: sidebar_second
+tile_type: section_menu
+config:
+  max_level: 3
+  min_sections: 2
+visibility:
+  paths:
+  - /item/b6260000-0000-4000-8000-000000000201
+weight: 0
+status: 1
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1767225600
+changed: 1767225600

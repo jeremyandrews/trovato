@@ -40,3 +40,6 @@ TROVATO="$TROVATO" "$(dirname "$0")/seed-b627.sh"
 
 # The stages the stage review and publish screens show (B430).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-stages.sh"
+
+# The long pages in sections the section menu checks draw (specs/b626.spec.mjs).
+TROVATO="$TROVATO" "$(dirname "$0")/seed-b626.sh"

@@ -3871,6 +3871,10 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 crate::models::tile::switcher_languages(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             }
+            if tile.tile_type == "section_menu" {
+                crate::models::tile::section_menu_settings(&tile.config)
+                    .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
+            }
             Ok(ParsedFile::plain(ConfigEntity::Tile(tile)))
         }
         entity_types::LENS => {

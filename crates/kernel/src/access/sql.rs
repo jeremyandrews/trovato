@@ -645,9 +645,8 @@ mod tests {
             assert_eq!(rule.as_sql(), rule.content_sql(), "{op} with {p}");
         }
         // The media permissions for each operation. `edit any media` and
-        // `delete any media` are also the `{op} any {type}` grants of the
-        // older `media` content type, which stay until the files move into
-        // media, so they open its content rows too.
+        // `delete any media` also read as the `{op} any {type}` grants of a
+        // content type a site names `media`, so they open its content rows too.
         for (op, any, own_perm) in [
             ("edit", "edit any media", "edit own media"),
             ("update", "edit any media", "edit own media"),

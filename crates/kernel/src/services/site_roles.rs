@@ -95,6 +95,13 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "edit category terms",
     "delete category terms",
     "access files",
+    "access media overview",
+    "create media",
+    "edit own media",
+    "edit any media",
+    "delete own media",
+    "delete any media",
+    "administer media",
     "administer comments",
     "post comments",
     "edit own comments",
@@ -126,6 +133,10 @@ pub const AUTHOR_PERMISSIONS: &[&str] = &[
     "view own unpublished content",
     "access content overview",
     "access files",
+    "access media overview",
+    "create media",
+    "edit own media",
+    "delete own media",
     "post comments",
     "edit own comments",
     "delete own comments",
@@ -1729,6 +1740,9 @@ mod tests {
                     // Granted to existing sites' owners by the part 10
                     // migration, checked in `plugin::site_plugins`.
                     .filter(|p| **p != crate::plugin::site_plugins::ADMINISTER_SITE_PLUGINS)
+                    // Granted to existing sites' owners and authors by the
+                    // files move, checked in `media_move_test`.
+                    .filter(|p| !p.ends_with(" media") && **p != "access media overview")
                     // Granted to existing sites' owners by BG65's migration,
                     // checked below.
                     .filter(|p| **p != crate::models::role::ADMINISTER_SITE_GROUP_TYPES)

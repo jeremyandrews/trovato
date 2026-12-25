@@ -56,9 +56,10 @@ const RAW_TEXT: &[&str] = &[
     "script", "style", "noscript", "iframe", "noembed", "noframes", "xmp", "textarea", "title",
 ];
 
-/// The class of the tile an "On this page" list is drawn in
-/// (`services::tile`): the only links [`settle`] follows a renamed id with.
-const CONTENTS_TILE_CLASS: &str = "tile--page_contents";
+/// The classes of the tiles that list a page's headings (`services::tile`):
+/// an "On this page" list and a section menu. Their links are the only ones
+/// [`settle`] follows a renamed id with.
+const CONTENTS_TILE_CLASSES: &[&str] = &["tile--page_contents", "tile--section_menu"];
 
 /// A start or end tag of the markup, outside raw text.
 struct Tag {
@@ -227,7 +228,9 @@ pub fn settle(page: String, headings: &[Heading]) -> String {
                 in_contents = in_contents.saturating_sub(1);
             } else if in_contents > 0
                 || attribute(&page, &tag, "class").is_some_and(|(_, class)| {
-                    class.split_whitespace().any(|c| c == CONTENTS_TILE_CLASS)
+                    class
+                        .split_whitespace()
+                        .any(|c| CONTENTS_TILE_CLASSES.contains(&c))
                 })
             {
                 in_contents += 1;
@@ -268,6 +271,45 @@ pub fn settle(page: String, headings: &[Heading]) -> String {
     }
     out.push_str(&page[copied..]);
     out
+}
+
+/// The body of a page whose headings are listed only when something asks:
+/// a gather page or a page a plugin draws, whose headings a section menu
+/// tile may list. Asking for [`PageSections::headings`] anchors the body
+/// once ([`anchor_headings`]); a page nothing asks of keeps its body exactly
+/// as it was written, and does no work for it.
+#[derive(Debug)]
+pub struct PageSections {
+    html: parking_lot::Mutex<String>,
+    headings: std::sync::OnceLock<Vec<Heading>>,
+}
+
+impl PageSections {
+    /// The body `html`, not yet read.
+    pub fn new(html: String) -> Self {
+        Self {
+            html: parking_lot::Mutex::new(html),
+            headings: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The body's `h2` and `h3`, its headings given ids the first time this
+    /// is asked.
+    pub fn headings(&self) -> &[Heading] {
+        self.headings.get_or_init(|| {
+            let mut html = self.html.lock();
+            let (anchored, headings) = anchor_headings(&html);
+            *html = anchored;
+            headings
+        })
+    }
+
+    /// The body, anchored when its headings were asked for, and those
+    /// headings, for [`settle`] once the page around it is drawn: `None`
+    /// when nothing asked, and the body is as it came.
+    pub fn into_parts(self) -> (String, Option<Vec<Heading>>) {
+        (self.html.into_inner(), self.headings.into_inner())
+    }
 }
 
 fn is_heading(name: &str) -> bool {
@@ -438,6 +480,37 @@ mod tests {
         assert_eq!(
             ids(r#"<textarea id="body"></textarea><h2>Body</h2>"#),
             ["body-2"]
+        );
+    }
+
+    /// A body nothing asks the headings of is left as written; asked once,
+    /// it is anchored once, and asked again it gives the same list.
+    #[test]
+    fn a_page_body_is_anchored_only_when_its_headings_are_asked_for() {
+        let body = "<h2>One</h2><h2 id=\"own\">Two</h2>".to_string();
+        let untouched = PageSections::new(body.clone());
+        assert_eq!(untouched.into_parts(), (body.clone(), None));
+
+        let asked = PageSections::new(body);
+        let ids: Vec<String> = asked.headings().iter().map(|h| h.id.clone()).collect();
+        assert_eq!(ids, ["one", "own"]);
+        assert_eq!(asked.headings().len(), 2);
+        let (html, headings) = asked.into_parts();
+        assert_eq!(html, "<h2 id=\"one\">One</h2><h2 id=\"own\">Two</h2>");
+        assert_eq!(headings.map(|h| h.len()), Some(2));
+    }
+
+    /// A section menu's links follow a renamed id, as the "On this page"
+    /// list's do.
+    #[test]
+    fn a_section_menu_follows_a_renamed_id() {
+        let (item, headings) = anchor_headings("<h2>Search</h2>");
+        let page = format!(
+            r##"{item}<div class="tile tile--section_menu tile--bar"><nav><a href="#search">Search</a></nav></div><input id="search">"##
+        );
+        assert_eq!(
+            settle(page, &headings),
+            r##"<h2 id="search-2">Search</h2><div class="tile tile--section_menu tile--bar"><nav><a href="#search-2">Search</a></nav></div><input id="search">"##
         );
     }
 }

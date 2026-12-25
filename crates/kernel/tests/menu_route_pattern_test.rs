@@ -11,7 +11,8 @@
 //! These tests boot a `host` mode app whose only plugins are `trovato_blog` and
 //! `trovato_media`, read the stock `templates/page.html` front page on the
 //! network host and on a hosted site's own host, and check the `site-nav`: the
-//! real pages (`/blog`, `/media`) are there, and no link carries a `:` or `{`.
+//! real page (`/blog`) is there, `/media` (no public page since the files moved
+//! into media) is not, and no link carries a `:` or `{`.
 //! A post aliased to `/blog/<slug>` still answers 200: leaving the pattern
 //! out of navigation takes no page away. That the pattern still matches as a
 //! route is the registry's own unit test (`menu::registry`).
@@ -249,8 +250,8 @@ fn assert_nav_has_pages_and_no_patterns(host: &str, html: &str) {
     };
     let links = hrefs(main_nav(html));
     assert!(
-        links.contains(&"/blog") && links.contains(&"/media"),
-        "the plugin entries for real pages are the navigation on {host}: {links:?}"
+        links.contains(&"/blog") && !links.contains(&"/media"),
+        "the plugin entry for a real page, and no media grid, is the navigation on {host}: {links:?}"
     );
     let patterns: Vec<&str> = hrefs(full_nav)
         .into_iter()

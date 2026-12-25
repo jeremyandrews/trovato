@@ -71,11 +71,10 @@ jobs:
           REQUESTED_CASES: ${{ github.event_name == 'schedule' && '1000000' || inputs.cases }}
         run: python3 scripts/lean-case-count.py >> "$GITHUB_ENV"
 
+      # The script tries each download three times in all, and only the
+      # downloads: a failure to install stops at once.
       - name: Install elan
-        run: |
-          curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_VERSION}/elan-init.sh" -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none --no-modify-path
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        run: ./scripts/ci-lean-install.sh elan
 
       - name: Cache the Lean toolchain and build
         uses: actions/cache@v4
@@ -86,6 +85,12 @@ jobs:
           key: lean-${{ runner.os }}-${{ hashFiles('verification/lean-toolchain', 'verification/lakefile.toml', 'verification/**/*.lean') }}
           restore-keys: |
             lean-${{ runner.os }}-
+
+      # Otherwise the first lake command downloads it. A step of its own, so a
+      # retry covers the download and never a proof. It does nothing when the
+      # cache restored the pinned toolchain.
+      - name: Download the Lean toolchain
+        run: ./scripts/ci-lean-install.sh toolchain
 
       - name: Build the model, the proofs and the oracle
         working-directory: verification

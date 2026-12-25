@@ -1,6 +1,6 @@
 ["promoted_front_5.anonymous.warm"]
 queries = 5
-cache_gets = 13
+cache_gets = 12
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0

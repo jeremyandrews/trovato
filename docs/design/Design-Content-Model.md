@@ -162,6 +162,11 @@ source accepts. The usage of a media item is the item reference index: a
 only for now: a media item's save in a stage is refused, and every writer
 puts a new one on Live.
 
+The files of a site older than this were given their media items by the files
+move (BG15f, `UPGRADING.md`), so every permanent file has one. A site's items of
+`trovato_media`'s old `media` content type became media items of a type `media`,
+in place.
+
 Beside the GIN indexes there are B-tree indexes on `type`, `author_id`,
 `status`, `created`, `changed`, `stage_id`, `language` and `item_group_id`.
 
@@ -397,10 +402,10 @@ removing the field, deletes the field's claims in the same statement.
 `source_live_published` and the source's site in `tenant_id`. Both item
 columns reference `item(id)` `ON DELETE CASCADE`, so deleting either side
 deletes its rows. It is a lookup index, rebuildable from the fields, never a
-second source of truth (`content::references`). In this release its rows come
-from `RecordReference` fields; `Media`, `File` and embedded `/files/` paths
-(through the media item that owns the file) and `Link` values that name an
-item join later ([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#the-item-reference-index)).
+second source of truth (`content::references`). Its rows come
+from `RecordReference` fields, and from `File` fields and `/files/` paths
+embedded in any text (through the media item that owns the file); `Media` and
+`Link` values that name an item join later ([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#the-item-reference-index)).
 
 **What a row means.** A reference value is a uuid string, `{"target_id": …}`
 or `{"value": …}`, or a list of those; each names one target. A row is

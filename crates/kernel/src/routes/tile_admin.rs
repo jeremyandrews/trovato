@@ -14,8 +14,9 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::middleware::language::NO_LANGUAGE;
 use crate::models::tile::{
-    CreateTile, GATHER_TILE_DEFAULT_ITEMS, Tile, UpdateTile, gather_tile_items,
-    gather_tile_route_args, parse_gather_tile_items, switcher_languages,
+    CreateTile, GATHER_TILE_DEFAULT_ITEMS, SECTION_MENU_DEFAULT_MIN, SECTION_MENU_LEVEL_ERROR,
+    Tile, UpdateTile, gather_tile_items, gather_tile_route_args, parse_gather_tile_items,
+    parse_section_menu_min, section_menu_settings, switcher_languages,
 };
 use crate::models::{Language, User};
 use crate::state::AppState;
@@ -74,6 +75,11 @@ pub struct TileFormData {
     /// The languages ticked for a `language_switcher` tile, by code; none for
     /// every language.
     pub languages: Vec<String>,
+    /// A `section_menu` tile's deepest heading level, as chosen: "2" or "3".
+    pub section_levels: String,
+    /// A `section_menu` tile's fewest sections, as typed; blank for the
+    /// default.
+    pub section_min: String,
     /// The tile's weight in its region, as typed.
     pub weight: String,
     /// Whether the tile is active.
@@ -98,6 +104,7 @@ const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
             ("language_switcher", "Language switcher"),
             ("user_login", "User login"),
             ("search_form", "Search form"),
+            ("section_menu", "Section menu"),
         ],
     ),
     (
@@ -107,6 +114,13 @@ const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
             ("docs_tree", "Docs tree"),
             ("docs_pager", "Previous and next links"),
             ("page_contents", "On this page"),
+        ],
+    ),
+    (
+        "section_levels_options",
+        &[
+            ("2", "Second level headings"),
+            ("3", "Second and third level headings"),
         ],
     ),
     (
@@ -237,6 +251,8 @@ impl TileFormData {
             format: "filtered_html".to_string(),
             menu_name: "main".to_string(),
             items: GATHER_TILE_DEFAULT_ITEMS.to_string(),
+            section_levels: "2".to_string(),
+            section_min: SECTION_MENU_DEFAULT_MIN.to_string(),
             weight: "0".to_string(),
             status: true,
             ..Self::default()
@@ -252,6 +268,7 @@ impl TileFormData {
                 .unwrap_or(default)
                 .to_string()
         };
+        let section_menu = section_menu_settings(&tile.config).unwrap_or_default();
         Self {
             machine_name: tile.machine_name.clone(),
             label: tile.label.clone(),
@@ -269,6 +286,8 @@ impl TileFormData {
             search_label: config("label", ""),
             search_placeholder: config("placeholder", ""),
             languages: switcher_languages(&tile.config).unwrap_or_default(),
+            section_levels: section_menu.max_level.to_string(),
+            section_min: section_menu.min_sections.to_string(),
             weight: tile.weight.to_string(),
             status: tile.status == 1,
             audience: tile
@@ -314,6 +333,8 @@ impl TileFormData {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+            section_levels: value("section_levels"),
+            section_min: value("section_min"),
             weight: value("weight"),
             status: posted.get("status").is_some(),
             audience: value("audience"),
@@ -382,6 +403,23 @@ impl TileFormData {
                 "label": self.search_label,
                 "placeholder": self.search_placeholder,
             }),
+            "section_menu" => {
+                let max_level: u8 = match self.section_levels.trim() {
+                    "" | "2" => 2,
+                    "3" => 3,
+                    _ => {
+                        return Err(ValidationError::field(
+                            "section_levels",
+                            SECTION_MENU_LEVEL_ERROR,
+                        ));
+                    }
+                };
+                serde_json::json!({
+                    "max_level": max_level,
+                    "min_sections": parse_section_menu_min(&self.section_min)
+                        .map_err(|message| ValidationError::field("section_min", message))?,
+                })
+            }
             // Written even when none is ticked: every language is a choice
             // too, which a config that sets a site's languages for its owner
             // (trovato.rs's setup.sh) then leaves alone.
@@ -657,13 +695,36 @@ async fn tile_form(
             .weight(15),
         )
         .element(
+            "section_levels",
+            FormElement::select(choices("section_levels_options"))
+                .title("Headings")
+                .description(
+                    "A menu of the sections of the page it is shown on, each a link to its heading, the one being read marked. It needs no menu of its own. Place it in the Sticky bar region to keep it in view as the page scrolls, or in any other region.",
+                )
+                .default_value(values.section_levels.clone())
+                .prefix(group_start("section_menu"))
+                .weight(16),
+        )
+        .element(
+            "section_min",
+            FormElement::input("number")
+                .title("Fewest sections")
+                .description("A page with fewer sections than this shows no menu. From 1 to 50.")
+                .default_value(values.section_min.clone())
+                .attribute("min", "1")
+                .attribute("max", "50")
+                .attribute("step", "1")
+                .suffix(GROUP_END)
+                .weight(17),
+        )
+        .element(
             "audience",
             FormElement::select(choices("audience_options"))
                 .title("Show to")
                 .description("Who may see this tile, regardless of its other visibility rules.")
                 .default_value(values.audience.clone())
                 .required()
-                .weight(16),
+                .weight(18),
         )
         .element(
             "item_types",
@@ -676,21 +737,21 @@ async fn tile_form(
                 .default_value(values.item_types.clone())
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
-                .weight(17),
+                .weight(19),
         )
         .element(
             "weight",
             FormElement::input("number")
                 .title("Weight")
                 .default_value(values.weight.clone())
-                .weight(18),
+                .weight(20),
         )
         .element(
             "status",
             FormElement::checkbox()
                 .title("Active")
                 .default_value(values.status)
-                .weight(19),
+                .weight(21),
         )
         .element(
             "op",
@@ -699,7 +760,7 @@ async fn tile_form(
                     r#"<a href="{BASE}" class="button button--secondary">{}</a>"#,
                     text.html("Cancel", &[])
                 ))
-                .weight(21),
+                .weight(23),
         )
 }
 
