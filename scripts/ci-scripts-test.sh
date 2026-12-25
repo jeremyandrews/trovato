@@ -83,6 +83,7 @@ collect() {
   while [ -n "$BACKGROUND" ]; do
     set -- $BACKGROUND
     entry=$1 name=${1%%:*}
+    echo "     (waiting for the $name cases)" # so a hang shows which group it is in
     wait "${entry##*:}" || true
     BACKGROUND=${BACKGROUND# "$entry"}
     cat "$WORK/$name.log"
@@ -96,8 +97,8 @@ collect() {
   done
 }
 
-# However the run ends, a group still running is stopped and what it had
-# printed is shown: a hang is then found in the log of a run cut short.
+# However the run ends, a group still running is stopped and the directory goes.
+# If the rest stopped at an error, what the group had printed is shown too.
 finish() {
   local entry
   for entry in $BACKGROUND; do
@@ -105,9 +106,12 @@ finish() {
     echo "stopped before the ${entry%%:*} cases ended; their output so far:"
     cat "$WORK/${entry%%:*}.log"
   done
-  rm -rf "$WORK"
+  rm -rf "$WORK" || true
 }
 trap finish EXIT
+# bash 3.2 runs no EXIT trap when a signal ends it.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 timings() { # timings <MINE> <input>, writing $WORK/targets and $WORK/tests
   rm -f "$WORK/targets" "$WORK/tests"
