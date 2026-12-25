@@ -2347,8 +2347,13 @@ jobs:
   # build for the runner's four cores: 13 to 22 minutes, median 16. Both missed
   # on the runs cut off at 40. The binary goes to the Flake gate too, which no
   # longer builds it (see "COMPILE ONCE").
+  #
+  # On a push to main it waits for the Cluster dependency layer job, so a new layer
+  # is compiled once, there, and read here. A pull request skips that job, and
+  # this one runs all the same, as it does when that job fails.
   cluster:
-    if: github.event_name != 'schedule'
+    needs: cluster-layer
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     name: Cluster (two nodes)
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
@@ -2359,9 +2364,9 @@ jobs:
     # BUDGET: to catch a hang, not to time a run. A change to a dependency always
     # takes the long path, since the cached layer no longer matches: 24 to 37
     # minutes in ten runs with the Rust cache restored, median 31, about two of
-    # it a disk reclaim that is gone (B575az), so expect 29; 35 on a slow runner
-    # (run 51768766078). With the layer, expect 19 (17 to 26 in seventeen
-    # such runs, median 21, reclaim included).
+    # it a disk reclaim that is gone (B575az); 31 and 35 without it (runs
+    # 51780774298 and 51768766078). With the layer, as on main, expect 19 (17 to
+    # 26 in seventeen such runs, median 21, reclaim included).
     timeout-minutes: 40
     env:
       TROVATO_CLUSTER_URL: http://localhost:8095
@@ -2512,11 +2517,11 @@ jobs:
   # every pull request can read; a pull request writing its own copy would put
   # another gigabyte against the 10 GB the repository's caches share.
   #
-  # A job of its own, not a step of Cluster (B575az): saving a new layer takes
-  # 4 to 5 minutes, and Cluster has just spent 10 to 20 compiling it then, so
-  # the step put main's runs at its limit, and a run cut off there had to start
-  # from nothing again. After a change both jobs compile the layer once; on
-  # every other push this one finds it cached and ends in a minute or two.
+  # A job of its own, not a step of Cluster (B575az): compiling a new layer takes
+  # 10 to 20 minutes and saving it 4 to 5, which put main's runs of Cluster at
+  # their limit, and a run cut off there had to start from nothing again.
+  # Cluster waits for this job and reads what it saved, so the layer is compiled
+  # once; on every other push it is cached and this job ends in a minute or two.
   #
   # The layer is keyed on cargo-chef's recipe, so the Dockerfile's planner
   # stage keeps test targets, and the manifest fields that only describe a

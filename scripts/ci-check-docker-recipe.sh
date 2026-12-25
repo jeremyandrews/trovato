@@ -80,10 +80,11 @@ fi
 
 # What the recipe is made from, as it is in the working tree: manifests and the
 # lockfile, and the names of the Rust files cargo finds targets among. Nothing
-# reads what is in those files, so each is an empty one. The modules under a
+# reads what is in those files, so each is an empty one. And the script the
+# planner stage runs on the manifests. The modules under a
 # crate's src are no target.
 (cd "$root" && git ls-files --cached --others --exclude-standard -- \
-        Cargo.lock rust-toolchain.toml '*Cargo.toml' '*.rs' \
+        Cargo.lock rust-toolchain.toml '*Cargo.toml' '*.rs' scripts/docker-recipe-manifests.pl \
     | awk '!/\.rs$/ || !/\/src\// || /\/src\/(lib|main)\.rs$/ || /\/src\/bin\//' \
     | while IFS= read -r file; do if [ -f "$file" ]; then printf '%s\n' "$file"; fi; done) > "$work/files"
 sed -n "s,/[^/]*\$,,p" "$work/files" | sort -u | tr "\n" "\0" | (cd "$work/tree" && xargs -0 mkdir -p)
@@ -170,26 +171,52 @@ set_field() {
     grep -q "zz recipe" "$2" || { echo "ci-check-docker-recipe.sh: no [$3] in $2" >&2; exit 2; }
 }
 edit_field() { set_field "$1" crates/kernel/Cargo.toml package; set_field "$1" Cargo.toml workspace.package; }
-# All of them there, and the value of each that a manifest has already, so that
-# one written in a form the planner does not delete is found.
-edit_fields() {
-    local field
-    find . -name Cargo.toml -exec sed -E -i.orig \
-        "/^\\[(workspace\\.)?package\\]/,/^\\[/s/^((${fields// /|}) *= *\\[? *[\"'])/\\1zz /" {} +
-    for field in $fields; do edit_field "$field"; done
+edit_fields() { local field; for field in $fields; do edit_field "$field"; done; }
+# And one plugin's in the other spellings TOML has, with text in them that looks
+# like a table and like the end of an array.
+spell_fields() {
+    local manifest=plugins/trovato_media/Cargo.toml
+    grep -vE '^(description|license\.workspace) *=' "$manifest" > "$manifest.new"
+    awk '{ print } $0 == "[package]" { while ((getline line < "/dev/stdin") > 0) print line }' "$manifest.new" > "$manifest" <<'TOML'
+  description = 'zz recipe check'
+authors = [
+    "zz # ] recipe", # check ]
+    'check',
+]
+keywords=["zz"]
+"homepage" = """
+[dependencies]
+zz = "recipe \""""
+license . workspace = true # check
+TOML
+    printf '\n [ package . repository ]\n workspace = true\n' >> "$manifest"
+    grep -q "zz recipe" "$manifest" || { echo "ci-check-docker-recipe.sh: no [package] in $manifest" >&2; exit 2; }
 }
+recipe spelled spell_fields
+if ! cmp -s "$work/unchanged.json" "$work/spelled.json"; then
+    echo "$dockerfile: a descriptive field that is indented, in single quotes, on several lines or in a table of its own changes the recipe, so editing it rebuilds the dependency layer"
+    status=1
+fi
+# Whatever way the manifests in the tree write them, cargo finds none after the
+# planner's commands.
+as_is() { :; }
+recipe left as_is
+left="$(cd "$work/run" && "$REAL_CARGO" metadata --no-deps --offline --format-version 1 | jq -r '.packages[]
+    | . as $p | ("description", "keywords", "categories", "homepage", "documentation", "readme", "authors", "repository", "license", "license_file")
+    | select($p[.] != null and $p[.] != []) | "\($p.name): \(.)"')"
+if [ -n "$left" ]; then
+    echo "$dockerfile: the planner stage leaves descriptive fields in the manifests, so editing one rebuilds the dependency layer: $(printf '%s' "$left" | head -5 | tr '\n' ' ')"
+    status=1
+fi
 recipe described edit_fields
 if ! cmp -s "$work/unchanged.json" "$work/described.json"; then
     status=1
-    named=0
     for field in $fields; do
         edit_one() { edit_field "$field"; }
         recipe one edit_one
         cmp -s "$work/unchanged.json" "$work/one.json" && continue
-        named=1
         echo "$dockerfile: editing a manifest's $field changes the recipe, so it rebuilds the dependency layer (see the planner stage's comment)"
     done
-    [ "$named" = 1 ] || echo "$dockerfile: a manifest writes one of its descriptive fields ($fields) in a form the planner stage does not delete, so editing it rebuilds the dependency layer: write it on one line, in double quotes"
 fi
 
 # And the comparison is not blind: what a dependency is built from must change
@@ -205,8 +232,13 @@ edit_tempfile() {
 change_version() { edit_tempfile '"3.0"'; }
 add_dependency_feature() { edit_tempfile '{ version = "3", features = ["nightly"] }'; }
 add_feature() { printf '\n[features]\nreadme = []\n' >> crates/money/Cargo.toml; }
+# The same with its table's header indented, right after [package].
+add_indented_feature() {
+    awk '/^\[lints\]/ { print "  [features]\nreadme = []" } { print }' crates/money/Cargo.toml > new && mv new crates/money/Cargo.toml
+    grep -q '^  \[features\]' crates/money/Cargo.toml || { echo "ci-check-docker-recipe.sh: no [lints] in crates/money/Cargo.toml" >&2; exit 2; }
+}
 add_profile() { printf '\n[profile.release.package.serde]\nopt-level = 1\n' >> Cargo.toml; }
-for edit in add_dependency change_version add_dependency_feature add_feature add_profile; do
+for edit in add_dependency change_version add_dependency_feature add_feature add_indented_feature add_profile; do
     recipe "$edit" "$edit"
     if cmp -s "$work/unchanged.json" "$work/$edit.json"; then
         echo "$dockerfile: what $edit does to a manifest does not change the recipe, so the dependency layer would go stale"

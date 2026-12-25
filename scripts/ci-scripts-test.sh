@@ -910,11 +910,12 @@ if grep -q 'adding crates/kernel/tests/zz_recipe_check_test.rs changes the recip
 expect "recipe: a planner that splits the paths it finds fails" 1 recipe_with 'for m in $(find . -mindepth 2 -name Cargo.toml); do c=$(dirname "$m"); rm -rf "$c/tests" "$c/benches" "$c/examples" "$c/src/bin"; done && cargo chef prepare --recipe-path recipe.json'
 if grep -q 'deletes a/tests/kept.rs' "$WORK/out"; then pass "recipe: and what it deleted is named"; else fail "recipe: and what it deleted is named"; sed 's/^/     /' "$WORK/out"; fi
 if grep -q 'adding crates/ci-tools/src/main.rs changes the recipe' "$WORK/out"; then pass "recipe: a new main binary the image does not build is named"; else fail "recipe: a new main binary the image does not build is named"; sed 's/^/     /' "$WORK/out"; fi
-grep -vF -e "-exec sed -E -i.orig" -e "package\]/,/^" "$ROOT/Dockerfile" > "$WORK/Dockerfile.fields"
-expect "recipe: a planner that keeps the descriptive manifest fields fails" 1 "$ROOT/scripts/ci-check-docker-recipe.sh" "$WORK/Dockerfile.fields"
+# Planners of its own, not edits of the Dockerfile's: the first keeps every
+# field, the second deletes one's name from any table.
+no_targets='rm -rf crates/*/tests crates/*/benches crates/*/examples crates/*/src/bin crates/ci-tools/src/main.rs plugins/*/tests benchmarks/*/tests'
+expect "recipe: a planner that keeps the descriptive manifest fields fails" 1 recipe_with "$no_targets && cargo chef prepare --recipe-path recipe.json"
 if grep -q "editing a manifest's description changes the recipe" "$WORK/out"; then pass "recipe: and the field is named"; else fail "recipe: and the field is named"; sed 's/^/     /' "$WORK/out"; fi
-sed "s,'/.*{/^(desc,'/^(desc,; s,/d;}',/d'," "$ROOT/Dockerfile" > "$WORK/Dockerfile.fields"
-expect "recipe: a planner that deletes those names from every table fails" 1 "$ROOT/scripts/ci-check-docker-recipe.sh" "$WORK/Dockerfile.fields"
+expect "recipe: a planner that deletes those names from every table fails" 1 recipe_with "$no_targets && find . -name Cargo.toml -exec sed -i.orig '/^readme *=/d' {} + && cargo chef prepare --recipe-path recipe.json"
 if grep -q "what add_feature does" "$WORK/out"; then pass "recipe: and the feature it lost is named"; else fail "recipe: and the feature it lost is named"; sed 's/^/     /' "$WORK/out"; fi
 expect "recipe: a recipe that never changes fails" 1 recipe_with 'true cargo chef prepare; echo x > recipe.json'
 expect "recipe: a Dockerfile with no planner stage fails" 1 "$ROOT/scripts/ci-check-docker-recipe.sh" /dev/null

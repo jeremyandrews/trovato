@@ -1029,7 +1029,7 @@ issues=true`. A pull request's gate ignores these inputs.
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
-| Cluster | 40 minutes: expected 29 (a pull request that changes a dependency; 19 when none does), and a third | `timeout-minutes` on the Cluster job |
+| Cluster | 40 minutes: expected up to 35 (a pull request that changes a dependency: 31 and 35 in two runs; 19 when none does) | `timeout-minutes` on the Cluster job |
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
 `ci` profile, `.config/nextest.toml`). That is a warning; the 30 s line is the

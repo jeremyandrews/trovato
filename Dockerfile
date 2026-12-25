@@ -64,10 +64,9 @@ RUN cargo install cargo-chef --version 0.1.78 --locked
 #
 # The fields of [package] and [workspace.package] that only describe a crate
 # are deleted as well: a reworded `description` in one plugin changed the recipe
-# and rebuilt every dependency (B575az). Only the ten named here, only in those
-# two tables, and only a value written on one line; nothing a dependency build
-# reads is among them. An inherited `authors.workspace = true` goes with the
-# value it names. The builder stage compiles from the manifests as they are.
+# and rebuilt every dependency (B575az). scripts/docker-recipe-manifests.pl says
+# which, and nothing a dependency build reads is among them. The builder stage
+# compiles from the manifests as they are.
 FROM chef AS planner
 COPY . .
 RUN find . -mindepth 2 -name Cargo.toml -exec sh -c 'for manifest; do \
@@ -77,8 +76,7 @@ RUN find . -mindepth 2 -name Cargo.toml -exec sh -c 'for manifest; do \
         grep -q "src/main\.rs" "$manifest" || rm -f "$crate/src/main.rs"; \
       fi; \
     done' sh {} + && \
-    find . -name Cargo.toml -exec sed -E -i.orig \
-      '/^\[(workspace\.)?package\]/,/^\[/{/^(description|keywords|categories|homepage|documentation|readme|authors|repository|license|license-file)(\.workspace)? *= *("([^"\\]|\\.)*"|\[[^]]*\]|true|false) *(#.*)?$/d;}' {} + && \
+    find . -name Cargo.toml -exec perl scripts/docker-recipe-manifests.pl {} + && \
     cargo chef prepare --recipe-path recipe.json
 
 # What a release is built from, and nothing else to fetch: the toolchain and
@@ -99,8 +97,8 @@ ENV CARGO_NET_OFFLINE=true
 RUN --network=none --mount=type=bind,source=.,target=/usr/src/trovato \
     cd /usr/src/trovato && cargo metadata --locked --offline --format-version 1 >/dev/null
 
-# The dependencies alone, as their own target: the Cluster job in ci.yml
-# builds and caches this stage by name.
+# The dependencies alone, as their own target: the Cluster dependency layer job
+# in ci.yml builds and caches this stage by name, and the Cluster job reads it.
 FROM chef AS cook
 COPY --from=planner /usr/src/trovato/recipe.json recipe.json
 RUN cargo chef cook --release --bin trovato --recipe-path recipe.json
