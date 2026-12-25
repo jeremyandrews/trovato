@@ -49,7 +49,7 @@ pub const SVG: &str = "image/svg+xml";
 const RESERVED: &[&str] = &["pagefind", "themes", "plugins"];
 
 /// The directory of a site's prefix that holds its static files.
-const OBJECT_DIR: &str = "site-static";
+pub(crate) const OBJECT_DIR: &str = "site-static";
 
 /// One of a site's static files, as stored.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]

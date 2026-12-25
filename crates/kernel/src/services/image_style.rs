@@ -259,15 +259,28 @@ pub fn segment(name: &str, version: &str) -> String {
     format!("{name}.{version}")
 }
 
-/// The file store URI of `original_path`'s derivative under the style
-/// segment `segment` (versioned, `<style>.<version>`):
-/// `local://styles/<segment>/<path>`, beside the originals, so with an S3
-/// store every server shares one copy, and with a directory it is the same
-/// tree the disk cache always used (`UPLOADS_DIR/styles/...`). The `/files/`
-/// route never serves this tree (`is_original_upload_path`); derivatives are
+/// The file store URI of the derivative of the original stored at
+/// `original_path` (its storage key) under the style segment `segment`
+/// (versioned, `<style>.<version>`), beside the originals, so with an S3 store
+/// every server shares one copy: `local://styles/<segment>/<path>` for an
+/// original under no site prefix, the tree the disk cache always used
+/// (`UPLOADS_DIR/styles/...`), and `local://{site}/styles/<segment>/<rest>`
+/// for one under a site's prefix (hosted tenancy S16), so a site's
+/// derivatives are removed and moved with its prefix. The `/files/` route
+/// never serves either tree (`is_original_upload_path`); derivatives are
 /// served only by the image style route, which checks access against the
 /// original.
 pub fn derivative_uri(segment: &str, original_path: &str) -> String {
+    match crate::file::prefix::split_prefix(original_path) {
+        ("", path) => format!("local://styles/{segment}/{path}"),
+        (site, rest) => format!("local://{site}/styles/{segment}/{rest}"),
+    }
+}
+
+/// Where [`derivative_uri`] put a derivative before S16: always under the
+/// network's `styles/` tree, a site's prefix inside it. Still removed with
+/// its original; never written or read again.
+pub fn legacy_derivative_uri(segment: &str, original_path: &str) -> String {
     format!("local://styles/{segment}/{original_path}")
 }
 

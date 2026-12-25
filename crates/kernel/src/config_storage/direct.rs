@@ -9,6 +9,7 @@ use chrono::Utc;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::plugin_config::{self, PluginConfigSet};
@@ -380,8 +381,12 @@ impl DirectConfigStorage {
     // ---- File helpers ----
 
     /// A `file` entity from its managed row, with its bytes when the storage
-    /// can read them.
-    async fn file_entity(&self, info: crate::file::FileInfo) -> ConfigEntity {
+    /// can read them, its storage URI and its public path (S16).
+    async fn file_entity(
+        &self,
+        info: crate::file::FileInfo,
+        public_path: Option<String>,
+    ) -> ConfigEntity {
         let data = match &self.files {
             Some(files) => files.storage().read(&info.uri).await.ok(),
             None => None,
@@ -395,8 +400,23 @@ impl DirectConfigStorage {
             filename: info.filename,
             filemime: info.filemime,
             alt_text: info.alt_text,
+            uri: Some(info.uri),
+            public_path,
             data,
         })
+    }
+
+    /// The public paths of the files `ids` that have one, in one query.
+    async fn public_paths(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, public_path FROM file_managed \
+             WHERE id = ANY($1) AND public_path IS NOT NULL",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to read the files' public paths")?;
+        Ok(rows.into_iter().collect())
     }
 
     async fn load_file(&self, id: &str) -> Result<Option<ConfigEntity>> {
@@ -404,34 +424,51 @@ impl DirectConfigStorage {
         let Some(info) = self.files()?.get(id).await? else {
             return Ok(None);
         };
-        Ok(Some(self.file_entity(info).await))
+        let public_path = self.public_paths(&[id]).await?.remove(&id);
+        Ok(Some(self.file_entity(info, public_path).await))
     }
 
     /// Store a config set's file under its declared id, `Permanent`, owned by
     /// the anonymous user (config import has no acting user), through the
-    /// same validation as an upload.
+    /// same validation as an upload. In a site's scope (`--site`) a new file
+    /// keeps the storage URI its export carried, under this site's prefix,
+    /// and its public path (S16); outside one it gets a new URI, as before.
     async fn save_file(&self, file: &ConfigFile) -> Result<()> {
         let data = file
             .data
             .as_deref()
             .with_context(|| format!("file {} has no bytes to store", file.id))?;
+        // Under `--site`, the site's, its bytes under its prefix.
+        let tenant_id = crate::tenant_scope::site_host_tenant();
+        let in_scope = crate::tenant_scope::current().is_some();
+        let kept_uri = file
+            .uri
+            .as_deref()
+            .filter(|_| in_scope)
+            .and_then(|uri| crate::file::prefix::rebase_key(uri, tenant_id));
+        let place = crate::file::KeptPlace {
+            uri: kept_uri.as_deref(),
+            public_path: file.public_path.as_deref().filter(|_| in_scope),
+        };
         self.files()?
-            .store_within_ceiling(StoreFile {
-                id: file.id,
-                owner_id: crate::services::system_account::account_id(
-                    &self.pool,
-                    crate::tenant_scope::write_tenant(),
-                )
-                .await?,
-                filename: &file.filename,
-                mime_type: &file.filemime,
-                data,
-                status: FileStatus::Permanent,
-                alt_text: file.alt_text.as_deref(),
-                // Under `--site`, the site's, its bytes under its prefix.
-                tenant_id: crate::tenant_scope::site_host_tenant(),
-                metadata: MetadataChoice::SiteDefault,
-            })
+            .store_within_ceiling_at(
+                StoreFile {
+                    id: file.id,
+                    owner_id: crate::services::system_account::account_id(
+                        &self.pool,
+                        crate::tenant_scope::write_tenant(),
+                    )
+                    .await?,
+                    filename: &file.filename,
+                    mime_type: &file.filemime,
+                    data,
+                    status: FileStatus::Permanent,
+                    alt_text: file.alt_text.as_deref(),
+                    tenant_id,
+                    metadata: MetadataChoice::SiteDefault,
+                },
+                place,
+            )
             .await?;
         Ok(())
     }
@@ -509,9 +546,12 @@ impl DirectConfigStorage {
         let infos = files
             .list_by_status(Some(FileStatus::Permanent), limit, offset)
             .await?;
+        let ids: Vec<Uuid> = infos.iter().map(|info| info.id).collect();
+        let mut public_paths = self.public_paths(&ids).await?;
         let mut out = Vec::with_capacity(infos.len());
         for info in infos {
-            out.push(self.file_entity(info).await);
+            let public_path = public_paths.remove(&info.id);
+            out.push(self.file_entity(info, public_path).await);
         }
         Ok(out)
     }

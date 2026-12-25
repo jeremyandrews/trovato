@@ -228,7 +228,7 @@ directory for a symlink to escape, so that check does not apply there.
 | Key | Required | Meaning |
 |---|---|---|
 | `owner_id` | yes | A user id, stored or on an earlier line. |
-| `path` | yes | Where the bytes already sit, relative to the file store. No absolute path, no `..`, and on a local directory, no symlink leading outside it. |
+| `path` | yes | Where the bytes already sit, relative to the file store, and the address the file is served at (`/files/{path}`). On a `host` mode install, for a site's import (`--site`), relative to the site's prefix: copy the file to `{site id, simple}/{path}`. No absolute path, no `..`, and on a local directory, no symlink leading outside it; on a site, not under `styles/` or `site-static/`. |
 | `filename` | yes | The name shown to users. Its extension must agree with `mime_type` ([`EXTENSION_MIME_TYPES`]). |
 | `mime_type` | yes | Checked against the bytes' magic numbers and the allowlist, exactly as an upload's declared type is ([`FileService::validate_file`]). |
 | `created` | yes | When the file was first stored on the old site. |
@@ -247,6 +247,17 @@ to the content that references it. Size is measured from the bytes the file
 store holds, never trusted from the record. The file's storage path (and so
 its URI) is fixed at creation: a later record for the same id may update its
 owner, name, type and date, but not move it to another path.
+
+**A site's files (hosted tenancy S16).** On a `host` mode install a
+site's record is read from, and stored at, `local://{site}/{path}`, so every
+object the site's files occupy is under its prefix; its `public_path` is
+`/files/{path}`, so the content that names `/files/{path}` keeps working, on
+that site's addresses only, and two sites may each import one `path`. An item's
+`/files/{path}` reference finds the file by that address. Two files of one
+site may not share an address. A file a site imported before this, stored at
+`local://{path}`, keeps that URI on a rerun until `trovato files relocate`
+moves it. The network's own records, and every record on a single site, keep
+`path` as the storage key.
 
 A ported site should also set `SERVE_UNMANAGED_FILES=false` once every file
 has a `file` record: until then, a copied file with no record yet is served to

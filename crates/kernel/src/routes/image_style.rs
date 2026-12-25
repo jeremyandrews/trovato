@@ -114,17 +114,26 @@ async fn serve_derivative(
         .into_response();
     };
 
-    let original_uri = format!("local://{file_path}");
+    let mut original_uri = format!("local://{file_path}");
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
     let mut theme_image = false;
-    let managed = match state.items().file_access(&original_uri, &viewer).await {
+    // The original by its storage key, or by its public path on its own site
+    // (S16), whose bytes and derivatives are under its storage key.
+    let managed = match state.items().file_access_at(&file_path, &viewer).await {
         Ok(crate::content::FileAccess::Allowed {
-            theme_image: is, ..
+            theme_image: is,
+            uri,
+            ..
         }) => {
             theme_image = is;
+            original_uri = uri;
             true
         }
         Ok(crate::content::FileAccess::Unmanaged) => {
+            // S16: a blog's host serves only its own managed files.
+            if crate::tenant_scope::on_site_host() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             // BG16 follow-up: a ported or hosted site with
             // `SERVE_UNMANAGED_FILES=false` never serves a derivative of an
             // original with no `file_managed` row, before storage is read.
@@ -218,7 +227,10 @@ async fn serve_derivative(
     // the originals (`styles/<style>.<version>/<path>`), so every server finds
     // it; one made with other effects is under another version, never read.
     let versioned = crate::services::image_style::segment(style_name, &style.version);
-    let derivative_uri = crate::services::image_style::derivative_uri(&versioned, &file_path);
+    let original_key = original_uri
+        .strip_prefix("local://")
+        .unwrap_or(&original_uri);
+    let derivative_uri = crate::services::image_style::derivative_uri(&versioned, original_key);
     match state
         .files()
         .storage()

@@ -7,6 +7,28 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A hosted site's imported files are read from under its prefix
+
+**Who this affects:** a `host` mode install that loads a site's files with
+`trovato import --site`. A single site install, and the network's own imports,
+need nothing.
+
+**What changed:**
+
+- A site's `file` record is read from `{site id, simple}/{path}` in the file
+  store, not from `{path}`: copy a port's files under the site's prefix before
+  importing. The file is stored there and still served at `/files/{path}` on
+  that site.
+- A path with no `file_managed` row is served on `NETWORK_HOST` only, even with
+  `SERVE_UNMANAGED_FILES` on; a site's host answers `404` for it.
+- Files already stored outside their site's prefix stay where they are and keep
+  serving on their own site; a rerun of their records keeps their URI.
+
+**How to tell:** `SELECT tenant_id, count(*) FROM file_managed WHERE tenant_id <>
+'0193a5a0-0001-7000-8000-000000000001' AND uri NOT LIKE 'local://' ||
+replace(tenant_id::text, '-', '') || '/%' GROUP BY 1` lists the sites with
+files outside their prefix.
+
 ## Plugins: form alterations, raw answers, reserved paths and page templates are narrower
 
 **Who this affects:** a site running a plugin that is not in this repository

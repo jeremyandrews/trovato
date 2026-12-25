@@ -363,6 +363,15 @@ fn is_style_dir_name(name: &str) -> bool {
     crate::services::image_style::split_segment(name).is_some()
 }
 
+/// The style tree of the site prefix `site`, `{site}/styles`, when `site` is
+/// a site prefix (a key component no traversal can come from).
+fn site_styles_root(site: &str) -> Result<String> {
+    if crate::file::prefix::prefix_of(&format!("{site}/styles")) != Some(site) {
+        anyhow::bail!("not a site prefix: {site}");
+    }
+    Ok(format!("{site}/styles"))
+}
+
 /// File storage backend trait.
 #[async_trait]
 pub trait FileStorage: Send + Sync {
@@ -409,6 +418,21 @@ pub trait FileStorage: Send + Sync {
     /// nothing.
     async fn delete_style(&self, style: &str) -> Result<()> {
         let _ = style;
+        Ok(())
+    }
+
+    /// Style directories under the site prefix `site`'s own tree
+    /// (`{site}/styles/<style>/...`, hosted tenancy S16). The default, for a
+    /// store with no style directories, lists none.
+    async fn stored_site_styles(&self, site: &str) -> Result<Vec<String>> {
+        let _ = site;
+        Ok(Vec::new())
+    }
+
+    /// Remove every derivative under `{site}/styles/<style>/`. A directory
+    /// that is not there is removed already. The default does nothing.
+    async fn delete_site_style(&self, site: &str, style: &str) -> Result<()> {
+        let _ = (site, style);
         Ok(())
     }
 
@@ -619,6 +643,40 @@ impl S3FileStorage {
     }
 }
 
+impl S3FileStorage {
+    /// The style directories under the tree `root` (`styles`, or a site's
+    /// `{site}/styles`).
+    async fn styles_under(&self, root: &str) -> Result<Vec<String>> {
+        use object_store::ObjectStore;
+        let root = self.object_path(&format!("local://{root}"))?;
+        let listed = self.store.list_with_delimiter(Some(&root)).await?;
+        Ok(listed
+            .common_prefixes
+            .iter()
+            .filter_map(|path| path.filename().map(str::to_owned))
+            .collect())
+    }
+
+    /// Remove every object under `{root}/{style}/`.
+    async fn delete_style_under(&self, root: &str, style: &str) -> Result<()> {
+        use object_store::{ObjectStore, ObjectStoreExt};
+        use tokio_stream::StreamExt;
+        if !is_style_dir_name(style) {
+            anyhow::bail!("not a style directory: {style}");
+        }
+        let root = self.object_path(&format!("local://{root}/{style}"))?;
+        let mut listed = self.store.list(Some(&root));
+        while let Some(meta) = listed.next().await {
+            let meta = meta?;
+            match self.store.delete(&meta.location).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(Self::map_err(style, e, "delete")),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl FileStorage for S3FileStorage {
     async fn write(&self, uri: &str, data: &[u8]) -> Result<()> {
@@ -720,32 +778,20 @@ impl FileStorage for S3FileStorage {
     }
 
     async fn stored_styles(&self) -> Result<Vec<String>> {
-        use object_store::ObjectStore;
-        let root = self.object_path("local://styles")?;
-        let listed = self.store.list_with_delimiter(Some(&root)).await?;
-        Ok(listed
-            .common_prefixes
-            .iter()
-            .filter_map(|path| path.filename().map(str::to_owned))
-            .collect())
+        self.styles_under("styles").await
     }
 
     async fn delete_style(&self, style: &str) -> Result<()> {
-        use object_store::{ObjectStore, ObjectStoreExt};
-        use tokio_stream::StreamExt;
-        if !is_style_dir_name(style) {
-            anyhow::bail!("not a style directory: {style}");
-        }
-        let root = self.object_path(&format!("local://styles/{style}"))?;
-        let mut listed = self.store.list(Some(&root));
-        while let Some(meta) = listed.next().await {
-            let meta = meta?;
-            match self.store.delete(&meta.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(Self::map_err(style, e, "delete")),
-            }
-        }
-        Ok(())
+        self.delete_style_under("styles", style).await
+    }
+
+    async fn stored_site_styles(&self, site: &str) -> Result<Vec<String>> {
+        self.styles_under(&site_styles_root(site)?).await
+    }
+
+    async fn delete_site_style(&self, site: &str, style: &str) -> Result<()> {
+        self.delete_style_under(&site_styles_root(site)?, style)
+            .await
     }
 
     async fn exists(&self, uri: &str) -> Result<bool> {
@@ -855,6 +901,36 @@ pub struct LocalFileStorage {
 }
 
 impl LocalFileStorage {
+    /// The style directories in the directory `root`.
+    async fn styles_in(root: &std::path::Path) -> Result<Vec<String>> {
+        let mut styles = Vec::new();
+        let mut dirs = match fs::read_dir(root).await {
+            Ok(dirs) => dirs,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(styles),
+            Err(error) => return Err(error.into()),
+        };
+        while let Some(entry) = dirs.next_entry().await? {
+            if entry.file_type().await?.is_dir()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                styles.push(name);
+            }
+        }
+        Ok(styles)
+    }
+
+    /// Remove the style directory `style` in the directory `root`.
+    async fn delete_style_in(root: &std::path::Path, style: &str) -> Result<()> {
+        if !is_style_dir_name(style) {
+            anyhow::bail!("not a style directory: {style}");
+        }
+        match fs::remove_dir_all(root.join(style)).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::Error::new(e).context("failed to delete a style directory")),
+        }
+    }
+
     /// Create a new local file storage.
     pub fn new(base_path: impl Into<PathBuf>, base_url: impl Into<String>) -> Self {
         Self {
@@ -978,33 +1054,20 @@ impl FileStorage for LocalFileStorage {
 
         Ok(())
     }
-
     async fn stored_styles(&self) -> Result<Vec<String>> {
-        let mut styles = Vec::new();
-        let mut dirs = match fs::read_dir(self.base_path.join("styles")).await {
-            Ok(dirs) => dirs,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(styles),
-            Err(error) => return Err(error.into()),
-        };
-        while let Some(entry) = dirs.next_entry().await? {
-            if entry.file_type().await?.is_dir()
-                && let Ok(name) = entry.file_name().into_string()
-            {
-                styles.push(name);
-            }
-        }
-        Ok(styles)
+        Self::styles_in(&self.base_path.join("styles")).await
     }
 
     async fn delete_style(&self, style: &str) -> Result<()> {
-        if !is_style_dir_name(style) {
-            anyhow::bail!("not a style directory: {style}");
-        }
-        match fs::remove_dir_all(self.base_path.join("styles").join(style)).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(anyhow::Error::new(e).context("failed to delete a style directory")),
-        }
+        Self::delete_style_in(&self.base_path.join("styles"), style).await
+    }
+
+    async fn stored_site_styles(&self, site: &str) -> Result<Vec<String>> {
+        Self::styles_in(&self.base_path.join(site_styles_root(site)?)).await
+    }
+
+    async fn delete_site_style(&self, site: &str, style: &str) -> Result<()> {
+        Self::delete_style_in(&self.base_path.join(site_styles_root(site)?), style).await
     }
 
     async fn exists(&self, uri: &str) -> Result<bool> {

@@ -10,8 +10,14 @@
 //! checked ([`FileService::validate_file`]) and to measure its own size, then
 //! writes one `file_managed` row whose `uri` is that same path. An item's File
 //! field or embedded `local://`/`/files/` reference finds it exactly as it
-//! would find an upload, because `file_refs::sync_item_file_references` only
-//! ever looks the file up by `file_managed` id or uri.
+//! would find an upload, because `file_refs::sync_item_file_references` looks
+//! the file up by `file_managed` id, uri or public path.
+//!
+//! On a `host` mode install a site's `path` is under the site's prefix
+//! (hosted tenancy S16): the port copies the file to `{site}/{path}`, the row's
+//! `uri` is `local://{site}/{path}`, and its `public_path` is `/files/{path}`,
+//! the address the imported content names. The network's own files and a
+//! single site's keep `path` as the storage key.
 
 use std::path::{Component, Path};
 
@@ -27,6 +33,9 @@ use crate::file::{FileService, FileStatus, UploadRejected, is_not_found};
 #[derive(Debug, PartialEq, sqlx::FromRow)]
 struct StoredFile {
     uri: String,
+    /// The address it is served at when that is not its storage key: the
+    /// record's own path on a site with a prefix.
+    public_path: Option<String>,
     owner_id: Uuid,
     filename: String,
     filemime: String,
@@ -91,12 +100,37 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
     }
     reject_unsafe_shape(path).with_context(|| format!("'{path}'"))?;
 
-    let uri = format!("local://{path}");
+    // On a `host` mode install a site's file is stored under the site's
+    // prefix, where the port copied it, and served at the record's own path
+    // (hosted tenancy S16). The network and a single site keep the record's
+    // path as the storage key.
+    let prefix =
+        crate::file::prefix::site_prefix(run.state.runtime().tenant_resolution, run.tenant);
+    if prefix.is_some()
+        && path.split('/').next().is_some_and(|first| {
+            first.eq_ignore_ascii_case("styles")
+                || first.eq_ignore_ascii_case(crate::file::site_static::OBJECT_DIR)
+        })
+    {
+        anyhow::bail!(
+            "'{path}': a site's styles/ and {}/ directories are the kernel's own",
+            crate::file::site_static::OBJECT_DIR
+        );
+    }
+    let key = match &prefix {
+        Some(prefix) => format!("{prefix}/{path}"),
+        None => path.to_string(),
+    };
+    let mut uri = format!("local://{key}");
+    let mut public_path = prefix
+        .is_some()
+        .then(|| crate::file::prefix::public_path_of(path));
+    let mut key = key;
 
     // The rows first, the bytes after: a path or an id another site holds is
     // refused before this import reads a byte of it.
     let stored: Option<StoredFile> = sqlx::query_as(
-        "SELECT uri, owner_id, filename, filemime, filesize, status, created FROM file_managed \
+        "SELECT uri, public_path, owner_id, filename, filemime, filesize, status, created FROM file_managed \
          WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
@@ -107,14 +141,24 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
     if stored.is_none() {
         refuse_other_site(run, SiteTable::File, r.id).await?;
     }
+    let legacy_uri = format!("local://{path}");
     if let Some(stored) = &stored
         && stored.uri != uri
     {
-        anyhow::bail!(
-            "file {} is stored at '{}', not '{uri}': a file's path cannot be changed by import",
-            r.id,
-            stored.uri
-        );
+        // A site's file imported before its files had a prefix stays where it
+        // is, served at its key, until `trovato files relocate` moves it
+        // (hosted tenancy S17).
+        if prefix.is_some() && stored.uri == legacy_uri {
+            uri = legacy_uri.clone();
+            key = path.to_string();
+            public_path = stored.public_path.clone();
+        } else {
+            anyhow::bail!(
+                "file {} is stored at '{}', not '{uri}': a file's path cannot be changed by import",
+                r.id,
+                stored.uri
+            );
+        }
     }
 
     // The storage URI is unique: another id cannot already hold this path.
@@ -132,6 +176,24 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
         Some((holder, _)) => anyhow::bail!("'{path}' is already file {holder}"),
         None => {}
     }
+    // One file per address on a site: no other of its files is served at the
+    // record's path, by public path or by a storage key placed before S16.
+    if let Some(address) = &public_path {
+        let other: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM file_managed WHERE tenant_id = $1 AND id <> $2 \
+             AND (public_path = $3 OR uri = $4) LIMIT 1",
+        )
+        .bind(run.tenant)
+        .bind(r.id)
+        .bind(address)
+        .bind(&legacy_uri)
+        .fetch_optional(&mut *run.tx)
+        .await
+        .context("failed to look up the address")?;
+        if let Some(other) = other {
+            anyhow::bail!("'{address}' is already the address of file {other}");
+        }
+    }
 
     let pending: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pending_file_erasure WHERE lower(uri)=lower($1))",
@@ -143,9 +205,9 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
 
     let storage = run.state.files().storage();
     if let Some(root) = storage.local_dir() {
-        check_local_containment(root, path)
+        check_local_containment(root, &key)
             .await
-            .with_context(|| format!("'{path}'"))?;
+            .with_context(|| format!("'{key}'"))?;
     }
     // The limit this record's owner and type would have met as an upload, read in
     // the run's transaction so an owner or role the same file creates counts.
@@ -158,7 +220,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
     // so a refusal costs no more than the size lookup, whatever the file's size.
     let opened = storage.read_stream(&uri, None).await.map_err(|e| {
         if is_not_found(&e) {
-            anyhow::anyhow!("'{path}' not found in the file store")
+            anyhow::anyhow!("'{key}' not found in the file store")
         } else {
             e.context(format!("failed to read '{path}'"))
         }
@@ -194,6 +256,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
 
     let wanted = StoredFile {
         uri: uri.clone(),
+        public_path: public_path.clone(),
         owner_id: r.owner_id,
         filename: filename.to_string(),
         filemime: r.mime_type.clone(),
@@ -238,7 +301,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
         sqlx::query(
             "UPDATE file_managed SET owner_id = $2, filename = $3, filemime = $4, filesize = $5, \
              status = $6, created = $7, changed = $7, scan_verdict = $8, scan_provider = $9, \
-             width = $10, height = $11 WHERE id = $1",
+             width = $10, height = $11, public_path = $12 WHERE id = $1",
         )
         .bind(r.id)
         .bind(wanted.owner_id)
@@ -251,6 +314,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
         .bind(&scanned.provider)
         .bind(width)
         .bind(height)
+        .bind(&wanted.public_path)
         .execute(&mut *run.tx)
         .await
         .context("failed to update the file")?;
@@ -259,8 +323,8 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
 
     sqlx::query(
         "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
-         created, changed, tenant_id, scan_verdict, scan_provider, width, height) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13)",
+         created, changed, tenant_id, scan_verdict, scan_provider, width, height, public_path) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(r.id)
     .bind(wanted.owner_id)
@@ -275,6 +339,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
     .bind(&scanned.provider)
     .bind(width)
     .bind(height)
+    .bind(&wanted.public_path)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the file")?;

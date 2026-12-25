@@ -242,6 +242,18 @@ pub struct ConfigFile {
     #[serde(default)]
     pub path: String,
 
+    /// Where the file store keeps the bytes, `file_managed.uri`, as exported
+    /// (hosted tenancy S16). An import keeps it, under the importing site's
+    /// own prefix, for a file it creates; absent means a new storage URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+
+    /// The address the file is served at when that is not its storage key,
+    /// `file_managed.public_path` (S16). An import keeps it for a file it
+    /// creates, while no other of the site's files answers there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_path: Option<String>,
+
     /// The bytes, read at import or loaded for export. Never serialized.
     #[serde(skip)]
     pub data: Option<Vec<u8>>,

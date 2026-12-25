@@ -3,6 +3,7 @@
 //! Handles file uploads, metadata storage, and cleanup.
 
 use crate::tenant_scope::scoped_sql as tenant_scoped;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -356,6 +357,18 @@ pub struct StoreFile<'a> {
     pub tenant_id: Option<Uuid>,
     /// Which metadata policy applies to an image.
     pub metadata: MetadataChoice,
+}
+
+/// Where a config import asks a new file to be stored and served (S16): the
+/// storage URI and public path its export carried, already placed under the
+/// target site's prefix ([`crate::file::prefix::rebase_key`]). `None` for
+/// either is a new URI, or no public path, as an upload gets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KeptPlace<'a> {
+    /// The storage URI, `local://...`.
+    pub uri: Option<&'a str>,
+    /// The `/files/...` address, `file_managed.public_path`.
+    pub public_path: Option<&'a str>,
 }
 
 /// How an upload chooses what happens to the metadata of an image.
@@ -782,18 +795,35 @@ impl FileService {
     pub async fn store(&self, file: StoreFile<'_>) -> Result<UploadResult> {
         let limit = self.try_upload_limit(file.owner_id, file.mime_type).await?;
         Self::check_size(file.data.len(), limit)?;
-        self.store_checked(file).await
+        self.store_checked(file, KeptPlace::default()).await
     }
 
     /// [`Self::store`] for config import, which has no acting user: the size
     /// is held to the ceiling only, not to the limits of the roles the
     /// file's owner happens to hold.
     pub async fn store_within_ceiling(&self, file: StoreFile<'_>) -> Result<UploadResult> {
-        Self::check_size(file.data.len(), self.upload_ceiling)?;
-        self.store_checked(file).await
+        self.store_within_ceiling_at(file, KeptPlace::default())
+            .await
     }
 
-    async fn store_checked(&self, file: StoreFile<'_>) -> Result<UploadResult> {
+    /// [`Self::store_within_ceiling`] keeping the place a config export
+    /// carried (S16): a new file is stored at `place.uri` and served at
+    /// `place.public_path` when nothing else holds either, and at a new URI
+    /// with no public path otherwise. A file already stored keeps its own.
+    pub async fn store_within_ceiling_at(
+        &self,
+        file: StoreFile<'_>,
+        place: KeptPlace<'_>,
+    ) -> Result<UploadResult> {
+        Self::check_size(file.data.len(), self.upload_ceiling)?;
+        self.store_checked(file, place).await
+    }
+
+    async fn store_checked(
+        &self,
+        file: StoreFile<'_>,
+        place: KeptPlace<'_>,
+    ) -> Result<UploadResult> {
         Self::validate_file(file.filename, file.mime_type, file.data)?;
 
         // The one place metadata is removed: whatever the caller, an image is
@@ -839,7 +869,16 @@ impl FileService {
                 };
                 (uri, changed)
             }
-            None => (self.new_storage_uri(file.filename, file.tenant_id)?, true),
+            None => match self.kept_uri(place.uri, file.data).await? {
+                Some(kept) => (kept, true),
+                None => (self.new_storage_uri(file.filename, file.tenant_id)?, true),
+            },
+        };
+        // The kept address, for a new file only, and only while no other file
+        // of the site answers at it.
+        let public_path = match place.public_path {
+            Some(address) if is_new => self.free_address(tenant, file.id, address).await?,
+            _ => None,
         };
 
         if bytes_changed {
@@ -863,8 +902,8 @@ impl FileService {
         // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
-            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id, scan_verdict, scan_provider, width, height)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11, $12, $13, $14, $15)
+            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id, scan_verdict, scan_provider, width, height, public_path)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11, $12, $13, $14, $15, $16)
             ON CONFLICT (id) DO UPDATE SET
                 filename = EXCLUDED.filename,
                 width = EXCLUDED.width,
@@ -899,6 +938,7 @@ impl FileService {
         .bind(&scanned.provider)
         .bind(dimensions.map(|(w, _)| w))
         .bind(dimensions.map(|(_, h)| h))
+        .bind(public_path.as_deref())
         .execute(&self.pool)
         .await;
         let written = match written {
@@ -944,6 +984,54 @@ impl FileService {
             size: file.data.len() as i64,
             mime_type: file.mime_type.to_string(),
         })
+    }
+
+    /// `uri`, when a new file may be stored there (S16): no row of any site
+    /// names it, no erasure is queued for it, and the store holds nothing
+    /// there or these very bytes, so keeping a config export's URI never
+    /// replaces another object. `None` for no URI, or one that is taken.
+    async fn kept_uri(&self, uri: Option<&str>, data: &[u8]) -> Result<Option<String>> {
+        let Some(uri) = uri else {
+            return Ok(None);
+        };
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM file_managed WHERE lower(uri) = lower($1)) \
+             OR EXISTS(SELECT 1 FROM pending_file_erasure WHERE lower(uri) = lower($1))",
+        )
+        .bind(uri)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to look up a kept storage URI")?;
+        if taken {
+            return Ok(None);
+        }
+        Ok(match self.storage.read(uri).await {
+            Ok(stored) if stored == data => Some(uri.to_string()),
+            Ok(_) => None,
+            Err(e) if super::storage::is_not_found(&e) => Some(uri.to_string()),
+            Err(_) => None,
+        })
+    }
+
+    /// `address`, when no file of `tenant` but `id` answers at it, by public
+    /// path or by a storage key (S16); `None` otherwise.
+    async fn free_address(&self, tenant: Uuid, id: Uuid, address: &str) -> Result<Option<String>> {
+        if !crate::file::prefix::is_public_path(address) {
+            return Ok(None);
+        }
+        let key = address.strip_prefix("/files/").unwrap_or(address);
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM file_managed WHERE tenant_id = $1 AND id <> $2 \
+             AND (public_path = $3 OR uri = $4))",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(address)
+        .bind(format!("local://{key}"))
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to look up a kept address")?;
+        Ok((!held).then(|| address.to_string()))
     }
 
     /// A fresh storage URI for `filename`, under the tenant's prefix if it has
@@ -1408,26 +1496,79 @@ impl FileService {
         // The directories first, then the styles read fresh: a directory is
         // made only after its version was saved, so every directory listed
         // here has its version in what is read next, even one another server
-        // saved a moment ago and this one has not reloaded yet.
-        let dirs = self.storage.stored_styles().await?;
-        crate::services::image_style::reload(&self.pool).await?;
-        for dir in dirs {
-            let Some((style, Some(version))) = crate::services::image_style::split_segment(&dir)
-            else {
-                continue;
-            };
-            let current = crate::services::image_style::resolve(style);
-            if current.is_some_and(|c| c.version == version) {
-                continue;
+        // saved a moment ago and this one has not reloaded yet. The network's
+        // tree, then each site's own (`{site}/styles/`, S16).
+        let mut trees: Vec<(Option<String>, Vec<String>)> =
+            vec![(None, self.storage.stored_styles().await?)];
+        let sites: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tenant WHERE id <> $1")
+            .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list the sites")?;
+        for site in sites {
+            let site = site.simple().to_string();
+            let dirs = self.storage.stored_site_styles(&site).await?;
+            if !dirs.is_empty() {
+                trees.push((Some(site), dirs));
             }
-            match self.storage.delete_style(&dir).await {
-                Ok(()) => removed += 1,
-                Err(e) => {
-                    warn!(error = %format!("{e:#}"), style = %dir, "failed to remove old derivatives");
+        }
+        crate::services::image_style::reload(&self.pool).await?;
+        for (site, dirs) in trees {
+            for dir in dirs {
+                let Some((style, Some(version))) =
+                    crate::services::image_style::split_segment(&dir)
+                else {
+                    continue;
+                };
+                let current = crate::services::image_style::resolve(style);
+                if current.is_some_and(|c| c.version == version) {
+                    continue;
+                }
+                let deleted = match &site {
+                    None => self.storage.delete_style(&dir).await,
+                    Some(site) => self.storage.delete_site_style(site, &dir).await,
+                };
+                match deleted {
+                    Ok(()) => removed += 1,
+                    Err(e) => {
+                        warn!(error = %format!("{e:#}"), style = %dir, site = ?site, "failed to remove old derivatives");
+                    }
                 }
             }
         }
         Ok(removed)
+    }
+
+    /// Every key a derivative of the original at `uri` may be stored at: under
+    /// each style directory of the network's tree, and, for an original under
+    /// a site's prefix, of the site's own tree (S16). `styles` caches the
+    /// listings, by site prefix (`""` for the network's), for a caller that
+    /// asks for many originals.
+    async fn derivative_copies(
+        &self,
+        uri: &str,
+        styles: &mut HashMap<String, Vec<String>>,
+    ) -> Result<Vec<String>> {
+        let path = uri.strip_prefix("local://").unwrap_or(uri);
+        if !styles.contains_key("") {
+            styles.insert(String::new(), self.storage.stored_styles().await?);
+        }
+        let mut copies: Vec<String> = styles[""]
+            .iter()
+            .map(|name| crate::services::image_style::legacy_derivative_uri(name, path))
+            .collect();
+        if let Some(site) = crate::file::prefix::prefix_of(path) {
+            if !styles.contains_key(site) {
+                let listed = self.storage.stored_site_styles(site).await?;
+                styles.insert(site.to_string(), listed);
+            }
+            copies.extend(
+                styles[site]
+                    .iter()
+                    .map(|name| crate::services::image_style::derivative_uri(name, path)),
+            );
+        }
+        Ok(copies)
     }
 
     /// Remove every stored derivative of the original at `uri`, in every
@@ -1435,16 +1576,14 @@ impl FileService {
     /// shows it any more. A failure is logged; the derivative it leaves is
     /// served until the style's next version.
     async fn remove_derivatives(&self, uri: &str) {
-        let styles = match self.storage.stored_styles().await {
-            Ok(styles) => styles,
+        let copies = match self.derivative_copies(uri, &mut HashMap::new()).await {
+            Ok(copies) => copies,
             Err(e) => {
                 warn!(error = %format!("{e:#}"), uri = %uri, "failed to list derivatives to remove");
                 return;
             }
         };
-        let path = uri.strip_prefix("local://").unwrap_or(uri);
-        for name in &styles {
-            let copy = crate::services::image_style::derivative_uri(name, path);
+        for copy in copies {
             if let Err(e) = self.storage.delete(&copy).await {
                 warn!(error = %format!("{e:#}"), uri = %copy, "failed to remove an old derivative");
             }
@@ -1575,14 +1714,12 @@ impl FileService {
                 tx.commit().await?;
                 return Ok(removed);
             }
-            let styles = self.storage.stored_styles().await?;
+            let mut styles = HashMap::new();
             let mut done = Vec::new();
             let mut missing = Vec::new();
             for uri in &uris {
                 let remove = async {
-                    let path = uri.strip_prefix("local://").unwrap_or(uri);
-                    for name in &styles {
-                        let copy = crate::services::image_style::derivative_uri(name, path);
+                    for copy in self.derivative_copies(uri, &mut styles).await? {
                         self.storage.delete(&copy).await?;
                     }
                     self.delete_held(uri).await

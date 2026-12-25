@@ -714,6 +714,10 @@ pub enum FileAccess {
         /// cache may keep. Decided with the access, so what a response says of
         /// caching is true of the request that was let through.
         theme_image: bool,
+        /// `file_managed.uri`: the storage key the bytes are read from, which
+        /// differs from the request's path for a file found by its public
+        /// path ([`ItemService::file_access_at`]).
+        uri: String,
     },
     /// A managed file the viewer may not fetch: answer as if it were absent.
     Denied,
@@ -777,6 +781,16 @@ const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename,
      COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
      FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) GROUP BY f.id";
+
+/// The managed file a `/files/` request names, in one query (S16): the file
+/// whose storage key is `$1`, and the file of the request's site (`$3`)
+/// whose public path is `$2`, the second first. Read by
+/// [`ItemService::file_access_at`].
+const SERVED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, \
+     COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
+     FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
+     WHERE f.uri = $1 OR (f.public_path = $2 AND f.tenant_id = $3) GROUP BY f.id \
+     ORDER BY COALESCE(f.public_path = $2 AND f.tenant_id = $3, false) DESC LIMIT 1";
 
 /// Which of an item's revisions [`ItemService::load_revisions`] loads.
 #[derive(Debug, Clone, Copy)]
@@ -3599,7 +3613,31 @@ impl ItemService {
     /// `servable_files` decides. See [`FileAccess`].
     pub async fn file_access(&self, uri: &str, viewer: &UserContext) -> Result<FileAccess> {
         let managed = self.managed_file_refs(&[uri.to_string()], &[]).await?;
-        let Some(file) = managed.into_iter().next() else {
+        self.access_to(managed.into_iter().next(), viewer).await
+    }
+
+    /// [`Self::file_access`] for the file a `/files/{path}` request names: the
+    /// file stored at `local://{path}`, or the request's site's file served at
+    /// `/files/{path}` (`file_managed.public_path`, hosted tenancy S16), the
+    /// second first. One statement either way, so a request costs what it
+    /// did. [`FileAccess::Allowed`] carries the storage key to read.
+    pub async fn file_access_at(&self, path: &str, viewer: &UserContext) -> Result<FileAccess> {
+        let file: Option<ManagedFileRefs> = sqlx::query_as(SERVED_FILE_REFS_SQL)
+            .bind(format!("local://{path}"))
+            .bind(crate::file::prefix::public_path_of(path))
+            .bind(crate::tenant_scope::tenant())
+            .fetch_optional(&self.inner.pool)
+            .await?;
+        self.access_to(file, viewer).await
+    }
+
+    /// Whether `viewer` may be streamed `file`: see [`FileAccess`].
+    async fn access_to(
+        &self,
+        file: Option<ManagedFileRefs>,
+        viewer: &UserContext,
+    ) -> Result<FileAccess> {
+        let Some(file) = file else {
             // Not a managed file — no ownership/reference model to enforce.
             return Ok(FileAccess::Unmanaged);
         };
@@ -3613,6 +3651,7 @@ impl ItemService {
             FileAccess::Allowed {
                 filemime: file.filemime,
                 theme_image,
+                uri: file.uri,
             }
         } else {
             FileAccess::Denied

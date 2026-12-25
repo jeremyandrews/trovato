@@ -1643,10 +1643,14 @@ fn entity_yaml(entity: &ConfigEntity) -> Option<String> {
             &mut ignored,
         ),
         // Where an export put the bytes (two files of one name take two
-        // paths) is not stored; the bytes are compared by `same_bytes`.
+        // paths) is not stored; the bytes are compared by `same_bytes`. The
+        // storage URI and public path are kept for a new file only (S16): a
+        // stored file keeps its own, so neither is a change.
         ConfigEntity::File(file) => serialize_entity(
             &ConfigEntity::File(super::ConfigFile {
                 path: String::new(),
+                uri: None,
+                public_path: None,
                 ..file.clone()
             }),
             &mut ignored,

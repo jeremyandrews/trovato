@@ -229,8 +229,9 @@ pub(crate) async fn served_file_cache_control(
 /// original upload.
 ///
 /// Each `/`-separated component is checked: an empty component or a `.`
-/// component would let two spellings name one file, and the `styles/` tree
-/// holds image derivatives, which are only served through the image style route
+/// component would let two spellings name one file, and the `styles/` trees
+/// (the network's, and each site's `{site}/styles/`) hold image derivatives,
+/// which are only served through the image style route
 /// (it checks access against the original). Callers still apply their own
 /// traversal guard.
 ///
@@ -244,6 +245,7 @@ pub(crate) async fn served_file_cache_control(
 /// `/static/` address on its own site only ([`crate::file::site_static`]).
 pub(crate) fn is_original_upload_path(path: &str) -> bool {
     !crate::file::site_static::is_object_key(path)
+        && !is_site_derivative_key(path)
         && !path.split('/').next().is_some_and(|first| {
             first.eq_ignore_ascii_case("styles") || first.eq_ignore_ascii_case("data-export")
         })
@@ -328,6 +330,19 @@ pub(crate) fn range_not_satisfiable_response(total: u64) -> Response {
         .into_response()
 }
 
+/// A key in a site's own derivative tree, `{site}/styles/...` (S16): served
+/// only by the image style route, as the network's `styles/` tree is. Any
+/// spelling of a site id counts, for a case-insensitive directory.
+fn is_site_derivative_key(path: &str) -> bool {
+    let mut parts = path.split('/');
+    parts
+        .next()
+        .is_some_and(|site| Uuid::try_parse(site).is_ok())
+        && parts
+            .next()
+            .is_some_and(|dir| dir.eq_ignore_ascii_case("styles"))
+}
+
 /// One of Trovato's own working file names (see [`is_original_upload_path`]).
 fn is_working_name(c: &str) -> bool {
     // Case-blind, for a case-insensitive local filesystem.
@@ -404,7 +419,7 @@ async fn serve_uploaded_file(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let uri = format!("local://{path}");
+    let mut uri = format!("local://{path}");
 
     // FR-8 Story 3.5 — enforce access before streaming bytes (any-referencing
     // policy, D-29). A denied or unresolvable file returns 404, matching this
@@ -414,15 +429,24 @@ async fn serve_uploaded_file(
     // upload; only an unmanaged path falls back to the extension table.
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
     let mut is_theme_image = false;
-    let content_type = match state.items().file_access(&uri, &viewer).await {
+    // A file stored under its site's prefix is found by its public path on
+    // its own site (S16), and its bytes are read from its storage key.
+    let content_type = match state.items().file_access_at(path, &viewer).await {
         Ok(FileAccess::Allowed {
             filemime,
             theme_image,
+            uri: stored,
         }) => {
             is_theme_image = theme_image;
+            uri = stored;
             filemime
         }
         Ok(FileAccess::Unmanaged) => {
+            // S16: a blog's host serves only its own managed files. A path
+            // with no row answers on the network host, or on a single site.
+            if crate::tenant_scope::on_site_host() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             // BG16 follow-up: a ported or hosted site that cannot promise
             // every stored object has a `file_managed` row sets
             // `SERVE_UNMANAGED_FILES=false`, so an unregistered private file

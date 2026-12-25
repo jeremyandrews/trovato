@@ -37,7 +37,8 @@ pub enum ExportKey {
     OwnTenantId,
     /// `tenant_id`, a column the table does not have yet.
     OwnTenantIdToAdd,
-    /// `tenant_id` plus the `uri` prefix (files).
+    /// `tenant_id` plus the `uri` prefix (files). A file's row carries its
+    /// storage URI and its `public_path` (S16), which a move keeps.
     OwnTenantIdAndPrefix,
     /// The `id` of the site itself (the `tenant` table).
     OwnId,
@@ -358,7 +359,7 @@ pub const TABLES: &[TableEntry] = &[
         name: "file_managed",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantIdAndPrefix,
-        violation: Some("V20"),
+        violation: Some("V23"),
         lists: Lists {
             per_site: true,
             ..Lists::NONE
