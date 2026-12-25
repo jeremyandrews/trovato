@@ -40,6 +40,21 @@ impl FacetAccess {
         &self.rows
     }
 
+    /// This rule without the items of `types`: those on which a field an
+    /// option list reads is hidden from the viewer, in a gather of every type.
+    pub(crate) fn without_types(&self, types: &[&str]) -> Self {
+        let mut access = self.clone();
+        if types.iter().any(|t| !is_safe_identifier(t)) {
+            // Written into the SQL as a literal: no such type, no rows.
+            access.rows.push_str(" AND FALSE");
+        } else if !types.is_empty() {
+            access
+                .rows
+                .push_str(&format!(" AND item.type NOT IN ('{}')", types.join("', '")));
+        }
+        access
+    }
+
     /// Whether an option list read under this rule may be kept and given to
     /// whoever has the same rule. The rule's text is the whole of what a
     /// viewer's grants decide (their id is in it only where an own item grant
@@ -203,6 +218,23 @@ mod tests {
             "base_table": "item", "item_type": "page", "filters": filters
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn types_are_left_out_by_name_and_a_strange_name_leaves_out_everything() {
+        let access = FacetAccess {
+            rows: " AND TRUE".to_string(),
+            shareable: true,
+        };
+        assert_eq!(access.without_types(&[]).rows(), " AND TRUE");
+        assert_eq!(
+            access.without_types(&["page", "post"]).rows(),
+            " AND TRUE AND item.type NOT IN ('page', 'post')"
+        );
+        assert_eq!(
+            access.without_types(&["page", "x' OR 'a"]).rows(),
+            " AND TRUE AND FALSE"
+        );
     }
 
     #[test]

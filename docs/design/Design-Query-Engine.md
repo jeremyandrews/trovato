@@ -228,7 +228,8 @@ too: `fetch_distinct_values`, `fetch_faceted_distinct_values` and
   A row whose answer cannot be read is left out the same way.
 - **Fields.** A field the viewer may not see offers nothing, its allowed values
   included, and its value in the address does not narrow the other lists. In a
-  gather of every type, a field hidden on any type that has it offers nothing.
+  gather of every type, the items of a type that hides the field, or a field
+  that narrows the list, are left out of it.
   The question is put about the type, with no item: a `tap_field_access` plugin
   that hides a field on some items only must also hide it when it is asked with
   no item, or that field's values are offered.

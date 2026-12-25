@@ -1058,8 +1058,9 @@ fn two_filters_on_one_vocabulary_list_their_own_terms() {
 }
 
 /// A field a viewer may not see (B531) offers them nothing: not its values,
-/// its terms or its allowed values, also in a gather over every type. A
-/// viewer who may see it is offered them.
+/// its terms or its allowed values. A gather over every type still offers the
+/// terms of a type on which the field is open. A viewer who may see the field
+/// is offered them all.
 #[test]
 fn a_field_hidden_from_the_viewer_offers_nothing() {
     run_test(async {
@@ -1103,6 +1104,45 @@ fn a_field_hidden_from_the_viewer_offers_nothing() {
         let (granted, granted_cookies) = common::user_holding(app, "b436see", &held).await;
         world.users.lock().unwrap().extend([reader, granted]);
         world.seed(reader).await;
+        // A second type with the same field, open to all.
+        let open = format!("b436o{}", world.sfx);
+        let made = open.clone();
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE type = $1")
+                .bind(&made)
+                .execute(&app.db)
+                .await
+                .expect("remove items");
+            ItemType::delete(&app.db, &made).await.expect("remove type");
+        });
+        types
+            .create(
+                &open,
+                "B436 open",
+                None,
+                json!({ "fields": [
+                    { "field_name": "tags",
+                      "field_type": { "CategoryReference": world.category },
+                      "label": "Tags", "required": false, "cardinality": -1,
+                      "settings": {} },
+                ] }),
+            )
+            .await
+            .expect("create the open type");
+        world
+            .insert(
+                &open,
+                &[Entry {
+                    color: None,
+                    tags: vec![world.terms["unused"]],
+                    size: "one",
+                    published: true,
+                    stage: LIVE_STAGE_ID,
+                    author: reader,
+                    group: None,
+                }],
+            )
+            .await;
 
         let mut typed = world.definition();
         typed.filters.push(
@@ -1133,6 +1173,10 @@ fn a_field_hidden_from_the_viewer_offers_nothing() {
             let path = register(app, &format!("b436_{name}_{}", world.sfx), definition).await;
             for (cookies, sees) in [(&granted_cookies, true), (&reader_cookies, false)] {
                 let html = page(app, &path, cookies).await;
+                if name == "every" {
+                    let open_term = world.terms["unused"].to_string();
+                    assert!(select_of(&html, TAGS).contains(&open_term), "{html}");
+                }
                 for (field, value) in &filters {
                     assert_eq!(
                         select_of(&html, field).contains(&format!("value=\"{value}\"")),

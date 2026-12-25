@@ -1475,8 +1475,8 @@ fn option_key(filter_field: &str, source: &str) -> (String, String) {
 /// `stage_ids` ([`crate::gather::FacetAccess`], built once here for every
 /// filter), and never from a field they may not see: such a field offers
 /// nothing, and its value in the request does not narrow the other lists, as
-/// it does not narrow the results. In a gather of every type, a field hidden
-/// on any type that has it is hidden here. When the rule or a list cannot be read the
+/// it does not narrow the results. In a gather of every type, the items of a
+/// type on which such a field is hidden are left out. When the rule or a list cannot be read the
 /// filter offers nothing. A gather over something other than items lists its
 /// vocabulary whole: no item holds its values.
 ///
@@ -1553,6 +1553,9 @@ async fn preload_widget_data(
             })
     };
     let mut hidden_fields: HashSet<String> = HashSet::new();
+    // The same per type, for a gather of every type: a field may be hidden on
+    // one type and open on another.
+    let mut hidden_on: Vec<(String, HashSet<String>)> = Vec::new();
     if draws_on_items
         || all_exposed
             .iter()
@@ -1567,34 +1570,35 @@ async fn preload_widget_data(
         }
         asked.sort();
         asked.dedup();
-        // The type and the fields to ask about: of a gather over every type,
-        // each type that has one of them.
-        let asked_of: Vec<(String, Vec<String>)> = if item_type.is_empty() {
+        let hidden_of = async |item_type: &str, names: &[String]| -> HashSet<String> {
             state
-                .content_types()
-                .list()
-                .into_iter()
-                .map(|t| {
-                    let has = |name: &&String| t.fields.iter().any(|f| &f.field_name == *name);
-                    let names = asked.iter().filter(has).cloned().collect();
-                    (t.machine_name, names)
-                })
-                .filter(|(_, names): &(String, Vec<String>)| !names.is_empty())
-                .collect()
-        } else {
-            vec![(item_type.to_string(), asked)]
-        };
-        for (item_type, names) in asked_of {
-            let decided = state
                 .items()
-                .field_access_decisions(viewer, &item_type, &names, "view")
-                .await;
-            hidden_fields.extend(
-                decided
-                    .into_iter()
-                    .filter(|(_, seen)| !seen)
-                    .map(|(name, _)| name),
-            );
+                .field_access_decisions(viewer, item_type, names, "view")
+                .await
+                .into_iter()
+                .filter(|(_, seen)| !seen)
+                .map(|(name, _)| name)
+                .collect()
+        };
+        if item_type.is_empty() {
+            for t in state.content_types().list() {
+                let names: Vec<String> = asked
+                    .iter()
+                    .filter(|name| t.fields.iter().any(|f| &f.field_name == *name))
+                    .cloned()
+                    .collect();
+                if names.is_empty() {
+                    continue;
+                }
+                let hidden = hidden_of(&t.machine_name, &names).await;
+                if !hidden.is_empty() {
+                    hidden_on.push((t.machine_name, hidden));
+                }
+            }
+            // In the order of the names, so one rule has one cache key.
+            hidden_on.sort_by(|a, b| a.0.cmp(&b.0));
+        } else {
+            hidden_fields = hidden_of(item_type, &asked).await;
         }
     }
     let is_hidden = |path: &str| hidden_fields.contains(&field_name(path));
@@ -1628,6 +1632,17 @@ async fn preload_widget_data(
                 if all_tags.is_empty() {
                     continue;
                 }
+                // In a gather of every type, not from a type on which this
+                // field, or one that narrows the list, is hidden.
+                let left_out: Vec<&str> = hidden_on
+                    .iter()
+                    .filter(|(_, hidden)| {
+                        hidden.contains(&field_name(&filter.field))
+                            || active.keys().any(|f| hidden.contains(&field_name(f)))
+                    })
+                    .map(|(t, _)| t.as_str())
+                    .collect();
+                let access = access.as_ref().map(|a| a.without_types(&left_out));
                 let reachable = match (over_items, access.as_ref()) {
                     (false, _) => None,
                     (true, None) => Some(HashSet::new()),
