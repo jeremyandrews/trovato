@@ -6,6 +6,37 @@
 // page.
 
 /**
+ * A later page's section joined to those here: its rows to the list of the
+ * same group, or, of a group within one already here, the section after that
+ * group's last, without the headings already over it. Returns what was
+ * added; nothing for a group new at every level, which goes at the end.
+ */
+function joinSection(here, section) {
+  const path = (s) => JSON.parse(s.dataset.group || "[]");
+  const same = here.find((s) => s.dataset.group === section.dataset.group);
+  const list = same?.querySelector("[data-rows-list]");
+  const from = section.querySelector("[data-rows-list]");
+  if (list && from) {
+    const items = [...from.children];
+    numberOn(list, items);
+    list.append(...items);
+    return items;
+  }
+  const group = path(section);
+  for (let depth = group.length - 1; depth > 0; depth -= 1) {
+    const within = JSON.stringify(group.slice(0, depth));
+    const last = here.filter((s) => JSON.stringify(path(s).slice(0, depth)) === within).at(-1);
+    if (!last) continue;
+    const headings = [...section.querySelectorAll(":scope > .spread__group-heading")];
+    const own = group.slice(depth).filter((label) => label !== null).length;
+    headings.slice(0, Math.max(0, headings.length - own)).forEach((heading) => heading.remove());
+    last.after(section);
+    return [section];
+  }
+  return [];
+}
+
+/**
  * `items` about to join `list` numbered on from its last row, when its rows
  * are numbered (`data-rows-numbered`): in `data-number` and on the row.
  */
@@ -43,15 +74,9 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
       // it is, and only a new group is appended.
       nodes = nodes.filter((node) => {
         if (!node.hasAttribute?.("data-rows-section")) return true;
-        const here = [...target.children].find((s) => s.hasAttribute("data-rows-section") && s.dataset.group === node.dataset.group);
-        const list = here?.querySelector("[data-rows-list]");
-        const from = node.querySelector("[data-rows-list]");
-        if (!list || !from) return true;
-        const items = [...from.children];
-        numberOn(list, items);
-        list.append(...items);
-        added.push(...items);
-        return false;
+        const joined = joinSection([...target.children].filter((s) => s.hasAttribute("data-rows-section")), node);
+        added.push(...joined);
+        return joined.length === 0;
       });
       // A spread's rows sit in a list or table inside the target: the next
       // page's first list or table continues the last one here when it is

@@ -78,6 +78,29 @@ pub struct PlannedRow {
     pub label: Option<String>,
     /// The row's image, for a spread that shows one (the gallery).
     pub image: Option<RowImage>,
+    /// Where the row is, for the `map` spread: `None` when it has no place
+    /// or the viewer may not see it.
+    pub place: Option<RowPlace>,
+}
+
+/// A row's place as the `map` spread shows it: the pin, and the values its
+/// card's directions menu (`looks/_maps_menu.html`) reads.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RowPlace {
+    /// The place's name.
+    pub label: String,
+    /// Degrees north, to six decimals.
+    pub lat: String,
+    /// Degrees east, to six decimals.
+    pub lon: String,
+    /// The menu's button reads "Directions".
+    pub directions: bool,
+    /// The place's name follows the button's words for screen readers.
+    pub numbered: bool,
+    /// The name of the builder's start for directions.
+    pub origin_label: Option<String>,
+    /// The menu's links, `[{kind, href}]`; none draws no menu.
+    pub links: Vec<Value>,
 }
 
 /// One column of a `fields` spread.
@@ -198,6 +221,11 @@ pub struct SpreadRow {
     pub label: Option<String>,
     /// Its image (a gallery's thumbnail).
     pub image: Option<RowImage>,
+    /// Its place (the `map` spread's pin).
+    pub place: Option<RowPlace>,
+    /// Its number, card and pin alike, when the `map` spread numbers them:
+    /// from 1 in its group, or on from the pages before in one list.
+    pub number: Option<u64>,
 }
 
 /// A run of rows under the headings that open before it.
@@ -205,6 +233,12 @@ pub struct SpreadRow {
 pub struct SpreadSection {
     /// The group headings that open here, outermost first.
     pub headings: Vec<Heading>,
+    /// The group the rows are in, as a JSON list of its headings' text from
+    /// the outermost level (`null` for the rows no heading holds): what a
+    /// later page's rows of the same group are matched by.
+    pub group: String,
+    /// The group's name, its headings' text joined; empty with no group.
+    pub name: String,
     /// The rows.
     pub rows: Vec<SpreadRow>,
 }
@@ -281,8 +315,8 @@ pub struct SpreadTree {
     pub behaviours: BTreeSet<Behaviour>,
     /// What an interactive spread's template reads beyond its settings
     /// (`widget`): its name for screen readers, heading levels, the most
-    /// slides in view, the width below which tabs are an accordion. Empty
-    /// for the other spreads.
+    /// slides in view, the width below which tabs are an accordion, whether
+    /// the `map` spread draws maps. Empty for the other spreads.
     pub widget: Map<String, Value>,
     /// The edge cache tags of the display configuration drawn with.
     pub cache_tags: Vec<String>,
@@ -372,6 +406,10 @@ pub fn classes(
         }
         super::spread::TABS => {
             out.push(format!("spread-tabs--{}", text("orientation")));
+        }
+        super::spread::MAP => {
+            out.push("map-lists".to_string());
+            out.push(format!("map-lists--{}", text("side")));
         }
         super::spread::TABLE => {
             let stack = text("stack_below");
@@ -495,8 +533,13 @@ fn group_level(
     out
 }
 
+/// One section before its rows are placed: the headings that open it, its
+/// group's path (one entry per level) and its rows' indexes.
+type Grouped = (Vec<Heading>, Vec<Option<String>>, Vec<usize>);
+
 /// The sections of `rows` grouped by `levels` from `depth`, each heading at
 /// the level its setting resolves to under `parent`.
+#[allow(clippy::too_many_arguments)] // One recursion's state, passed down.
 fn sections(
     rows: &[usize],
     planned: &[PlannedRow],
@@ -504,10 +547,11 @@ fn sections(
     depth: usize,
     parent: u8,
     opened: Vec<Heading>,
-    out: &mut Vec<(Vec<Heading>, Vec<usize>)>,
+    path: &[Option<String>],
+    out: &mut Vec<Grouped>,
 ) {
     let Some(level) = levels.get(depth) else {
-        out.push((opened, rows.to_vec()));
+        out.push((opened, path.to_vec(), rows.to_vec()));
         return;
     };
     let heading_level = resolve_heading_level(u64::from(level.heading_level), parent);
@@ -515,6 +559,7 @@ fn sections(
     for (label, members) in group_level(rows, planned, depth, level) {
         let mut headings = if first { opened.clone() } else { Vec::new() };
         first = false;
+        let path = [path, std::slice::from_ref(&label)].concat();
         let child_parent = match &label {
             Some(label) => {
                 headings.push(Heading {
@@ -532,6 +577,7 @@ fn sections(
             depth + 1,
             child_parent,
             headings,
+            &path,
             out,
         );
     }
@@ -586,7 +632,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
     };
     let total_rows = input.rows.len();
     let indices: Vec<usize> = (0..total_rows).collect();
-    let mut grouped: Vec<(Vec<Heading>, Vec<usize>)> = Vec::new();
+    let mut grouped: Vec<Grouped> = Vec::new();
     match &input.preset_groups {
         Some(groups) => {
             let level = resolve_heading_level(2, base);
@@ -598,7 +644,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
                         level,
                     })
                     .collect();
-                grouped.push((headings, rows.clone()));
+                grouped.push((headings, vec![label.clone()], rows.clone()));
             }
         }
         None => sections(
@@ -611,6 +657,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
             0,
             base,
             Vec::new(),
+            &[],
             &mut grouped,
         ),
     }
@@ -631,15 +678,34 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
     };
     let mut behaviours = BTreeSet::new();
     let mut position = 0usize;
+    let is_map = spread.name() == super::spread::MAP;
+    let numbered = is_map && settings.get("numbered").and_then(Value::as_bool) == Some(true);
+    // One list numbers on from the pages before it; a group starts from 1,
+    // and `load-more.js` numbers what it joins to a group already there.
+    let in_groups = input.preset_groups.is_some() || !input.grouping.is_empty();
+    let first_number = if in_groups || input.pager.by_cursor {
+        1
+    } else {
+        u64::from(input.pager.page.max(1) - 1) * u64::from(input.pager.per_page) + 1
+    };
+    let any_place = input.rows.iter().any(|r| r.place.is_some());
     let mut rows: Vec<Option<PlannedRow>> = input.rows.into_iter().map(Some).collect();
     let sections: Vec<SpreadSection> = grouped
         .into_iter()
-        .map(|(headings, members)| SpreadSection {
+        .map(|(headings, path, members)| SpreadSection {
             headings,
+            group: Value::from(
+                path.iter()
+                    .map(|l| l.clone().map_or(Value::Null, Value::String))
+                    .collect::<Vec<_>>(),
+            )
+            .to_string(),
+            name: path.into_iter().flatten().collect::<Vec<_>>().join(", "),
             rows: members
                 .into_iter()
                 .filter_map(|i| rows.get_mut(i).and_then(Option::take))
-                .map(|row| {
+                .zip(first_number..)
+                .map(|(row, number)| {
                     let more = pager_kind == PagerKind::ShowMore && position >= show as usize;
                     position += 1;
                     SpreadRow {
@@ -650,6 +716,8 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
                         more,
                         label: row.label,
                         image: row.image,
+                        place: row.place,
+                        number: numbered.then_some(number),
                     }
                 })
                 .collect(),
@@ -724,13 +792,27 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         behaviours.insert(behaviour);
     }
     let title_text = input.title.as_deref().filter(|t| !t.trim().is_empty());
-    let widget = widget(
+    let mut widget = widget(
         spread.name(),
         &settings,
         input.tokens,
         title_text.unwrap_or(input.gather_label),
         row_heading_level(input.grouping, base),
     );
+    if is_map {
+        // A map for a page with a place on it, or whose later rows, loaded
+        // in place, may have one; otherwise neither the module nor the tile
+        // server is asked for.
+        let maps = any_place || pager.next_url.is_some();
+        if maps {
+            behaviours.insert(Behaviour::Map);
+        }
+        widget.insert("maps".into(), Value::Bool(maps));
+        widget.insert(
+            "label".into(),
+            Value::from(title_text.unwrap_or(input.gather_label)),
+        );
+    }
     let cell_widths = spread
         .cell_widths(&cell_settings(spread.name(), &settings), input.tokens)
         .into_iter()
@@ -1009,6 +1091,62 @@ mod tests {
                 .iter()
                 .all(|c| !c.contains(' ') && !c.contains('"'))
         );
+    }
+
+    #[test]
+    fn the_map_spread_numbers_on_in_one_list_and_from_one_in_each_group() {
+        use crate::display::spread::MAP;
+        let map = find(MAP).unwrap();
+        let tokens = ThemeTokens::default();
+        let wrapper = WrapperConfig::default();
+        let settings = serde_json::json!({ "place_field": "field_geo" });
+        let rows = || {
+            ["b", "a", "b"]
+                .iter()
+                .enumerate()
+                .map(|(n, key)| row(n, vec![serde_json::json!(key)]))
+                .collect::<Vec<_>>()
+        };
+        let numbers = |tree: &SpreadTree| {
+            tree.sections
+                .iter()
+                .map(|s| {
+                    let numbers: Vec<u64> = s.rows.iter().filter_map(|r| r.number).collect();
+                    (s.group.clone(), s.name.clone(), numbers)
+                })
+                .collect::<Vec<_>>()
+        };
+        // The second page of ten: 11, 12, 13.
+        let tree = plan_spread(input(map, &settings, &tokens, &wrapper, &[], rows()));
+        assert_eq!(
+            numbers(&tree),
+            [("[]".to_string(), String::new(), vec![11, 12, 13])]
+        );
+        // No row has a place and no page follows: no map, no module.
+        assert_eq!(tree.widget["maps"], false);
+        assert!(!tree.behaviours.contains(&Behaviour::Map));
+
+        let levels = [level("k", GroupTransform::None)];
+        let mut planned = rows();
+        planned[1].place = Some(RowPlace {
+            label: "A place".into(),
+            lat: "43.1".into(),
+            lon: "11.5".into(),
+            directions: true,
+            numbered: true,
+            origin_label: None,
+            links: Vec::new(),
+        });
+        let tree = plan_spread(input(map, &settings, &tokens, &wrapper, &levels, planned));
+        assert_eq!(
+            numbers(&tree),
+            [
+                ("[\"b\"]".to_string(), "b".to_string(), vec![1, 2]),
+                ("[\"a\"]".to_string(), "a".to_string(), vec![1]),
+            ]
+        );
+        assert_eq!(tree.widget["maps"], true);
+        assert!(tree.behaviours.contains(&Behaviour::Map));
     }
 
     #[test]

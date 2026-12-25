@@ -40,8 +40,10 @@ pub enum Behaviour {
     OpenInMaps,
     /// A list of places becomes a movable, zoomable map with a marker for
     /// each (`static/js/behaviours/map.js`, over Leaflet in
-    /// `static/vendor/leaflet/`). Its popups hold the `open_in_maps` menu,
-    /// so it brings that behaviour with it.
+    /// `static/vendor/leaflet/`), and a list of cards is tied to the map
+    /// beside it (the `map` spread, or a plugin's page). Its popups and those
+    /// cards hold the `open_in_maps` menu, so it brings that behaviour with
+    /// it.
     Map,
 }
 
