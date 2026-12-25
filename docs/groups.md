@@ -399,6 +399,7 @@ membership as the acting user, and the group's rules decide every call:
 | `my-groups`, `group-members` | Paged lists (at most 100 a page; a reply too large for the caller's buffer is `-103`, never cut short). `group-members` lists active members, and everyone to a user who may administer members |
 | `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join or a request by the group's policy, or, with `op` `accept`, an acceptance (joining an `open` group one is already in, as its creator is, changes nothing and answers `join`); for another user an addition (by `target_id`, or with `op` `add` by `name_or_email`), an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create`. Removing one's own membership with `op` `decline`, `withdraw` or `leave` ends it only while it is an invitation, a request or an active membership, so a stale form cannot end one that changed; without `op` it ends it in any state. A background principal gets `-112` from both calls |
 | `group-info` | The group, its policy, the user's standing and what they may do; refused to a user who may not view the group |
+| `group-directory` | The directory as the user sees it on the current site: the group types the site sees (the network's and, on a site's host, its own), by label, with `machine_name`, `label`, `join_policy`, `visibility` and `groups`, the first 100 published groups of the type the user may view, each with `group_id`, `title`, `member_count` and `content_count`. The groups are decided by the item check and their counts read once a type. A reply too large for the caller's buffer is `-103`, never cut short; a background principal gets `-112` |
 | `group-types`, `save-group-type` | Read and save group types, for a user holding `administer group types` (on a site's own host `administer site group types`, and only the site's own types) |
 
 Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
@@ -510,12 +511,15 @@ join, count, list or reason about another site's group or grouped item.
   holds `bypass group access` on their site and not on any other. The rule
   itself is unchanged: it reads the site role names and permissions of the
   viewer it is given, which are the site's.
-- **Plugins.** A plugin's own SQL over the group tables is refused on a site
-  host, as over every per site table; the `group-api` host calls answer per
-  site. The `trovato_groups` directory, content tab and counts read the
-  tables with their own SQL, so on a site host they show nothing until they
-  move to host calls; on the main site the directory lists the network's
-  types only.
+- **Plugins.** A plugin's own SQL over `group_type` and `group_relationship`
+  is scoped to the site on a site host, as over every per site table, and
+  over `group_stats` and `group_membership_role`, which carry no site column
+  of their own, it is refused; the `group-api` host calls answer per site.
+  The `trovato_groups` directory reads `group-directory`, so a site's
+  `/groups` lists the site's own types and its groups of the network's types
+  with their counts, and the main site's lists the network's types only. A
+  group's content tab reads `group_relationship` with its own SQL, which the
+  site scope narrows to the group's site, and pages it at 25.
 
 ## Known limits
 
