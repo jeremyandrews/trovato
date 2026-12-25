@@ -34,9 +34,31 @@
 //   keyboard's and a popup's too) and the glide after a drag.
 // - Maps in rows a pager appends later (`display:rows-added`) are watched
 //   as the page's first ones are.
+//
+// A list with its map (docs/design/display.md, "A list with its map"): a map
+// whose nearest `[data-map-list]` ancestor also holds cards, `[data-map-card]`,
+// takes its places from them instead of a list of its own, in the `map`
+// spread and on a plugin's page alike. A card has `data-lat` and `data-lon`
+// (none: it has no pin), `data-name`, an optional `data-number`, and a button
+// `[data-map-show]`; the map and those buttons are `hidden` in the markup, so
+// without this module no map is offered.
+//
+// - One place of the map is selected at a time, the first when it is drawn:
+//   its pin and its card have `aria-current="true"`, and a line under the map
+//   (a polite live region) names it.
+// - "Show on map" centres the pin and brings the map into view; choosing a
+//   pin scrolls its card into view. A pin here opens no popup: the card holds
+//   the place's menu.
+// - Pins that would overlap are drawn just far enough apart to tap, worked
+//   out again on each zoom and selection; the selected one never leaves its
+//   place (`separate`).
+// - Cards a pager appends or reveals (`display:rows-added`,
+//   `display:rows-shown`) gain their pins, and the map moves to show them.
 
 const MAP = '[data-behaviour="map"]';
 const MENU = 'details[data-behaviour="open_in_maps"]';
+const LIST = "[data-map-list]";
+const CARD = "[data-map-card]";
 
 const tr = (source) => (typeof window.trovatoText === "function" ? window.trovatoText(source) : source);
 
@@ -85,15 +107,34 @@ function attributionHtml(server) {
   return element.outerHTML;
 }
 
-/** The places of a map's list that hold a point in range. */
+/**
+ * The list a map is tied to, or null. A map drawn inside a card is that
+ * card's own, not its list's.
+ */
+function listOf(root) {
+  const around = root.parentElement?.closest(`${LIST}, ${CARD}`);
+  return around?.matches(LIST) ? around : null;
+}
+
+/** The cards of a list, those of a list inside it left out. */
+const cardsOf = (list) => [...list.querySelectorAll(CARD)].filter((card) => card.closest(LIST) === list);
+
+/**
+ * The places of a map that hold a point in range: its own list's, or those
+ * of the cards on show in the list it is tied to.
+ */
 function places(root) {
-  return [...root.querySelectorAll(".map__places > .map__place")]
+  const list = listOf(root);
+  const items = list
+    ? cardsOf(list).filter((card) => !card.closest("[hidden]"))
+    : [...root.querySelectorAll(".map__places > .map__place")];
+  return items
     .map((item) => ({
       item,
       lat: Number.parseFloat(item.dataset.lat),
       lon: Number.parseFloat(item.dataset.lon),
       number: item.dataset.number || "",
-      name: (item.querySelector(".map__name")?.textContent || "").trim(),
+      name: (item.dataset.name || item.querySelector(".map__name")?.textContent || "").trim(),
     }))
     .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon) && Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180);
 }
@@ -138,24 +179,20 @@ function popupContent(L, place) {
   return content;
 }
 
-async function draw(root) {
-  if (root.dataset.mapDrawn) return;
-  root.dataset.mapDrawn = "pending";
-  const server = tileServer();
-  const found = places(root);
-  if (!server || found.length === 0) return;
-  let L;
-  try {
-    L = await leaflet(server.leaflet);
-  } catch {
-    return; // The list stays: names and links.
-  }
-  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** The box a map is drawn in, the first thing in its region. */
+function canvasIn(root) {
   const canvas = document.createElement("div");
   canvas.className = "map__canvas";
   canvas.setAttribute("role", "group");
   canvas.setAttribute("aria-label", root.getAttribute("aria-label") || tr("Map"));
   root.prepend(canvas);
+  return canvas;
+}
+
+/** The map itself in `canvas`: its controls, attribution and tiles. */
+function createMap(L, root, canvas, server, reduced) {
   const map = L.map(canvas, {
     scrollWheelZoom: false,
     doubleClickZoom: true,
@@ -200,7 +237,24 @@ async function draw(root) {
     canvas.after(note);
   });
   tiles.addTo(map);
+  return map;
+}
 
+/** The map moved to show all of `found`, or its one place. */
+function fit(L, map, root, found) {
+  if (found.length === 1) {
+    const zoom = Number.parseInt(root.dataset.zoom, 10);
+    map.setView([found[0].lat, found[0].lon], Number.isFinite(zoom) ? Math.min(Math.max(zoom, 1), 19) : 15);
+  } else {
+    const bounds = L.latLngBounds(found.map((p) => [p.lat, p.lon]));
+    // Clear of the zoom buttons (top left) and the attribution (bottom
+    // right), so no marker lies under a control.
+    map.fitBounds(bounds, { paddingTopLeft: [72, 72], paddingBottomRight: [48, 48], maxZoom: 17 });
+  }
+}
+
+/** A marker for each place, opening a popup with the place's menu. */
+function drawPopups(L, map, root, canvas, found) {
   const close = word(root, "labelClose", "Close");
   let byKeyboard = false;
   for (const place of found) {
@@ -269,20 +323,227 @@ async function draw(root) {
     button.setAttribute("aria-expanded", "false");
     marker.addTo(map);
   }
+}
 
-  if (found.length === 1) {
-    const zoom = Number.parseInt(root.dataset.zoom, 10);
-    map.setView([found[0].lat, found[0].lon], Number.isFinite(zoom) ? Math.min(Math.max(zoom, 1), 19) : 15);
-  } else {
-    const bounds = L.latLngBounds(found.map((p) => [p.lat, p.lon]));
-    // Clear of the zoom buttons (top left) and the attribution (bottom
-    // right), so no marker lies under a control.
-    map.fitBounds(bounds, { paddingTopLeft: [72, 72], paddingBottomRight: [48, 48], maxZoom: 17 });
+async function draw(root) {
+  if (root.dataset.mapDrawn) return;
+  root.dataset.mapDrawn = "pending";
+  const server = tileServer();
+  const found = places(root);
+  if (!server || found.length === 0) return;
+  let L;
+  try {
+    L = await leaflet(server.leaflet);
+  } catch {
+    return; // The list stays: names and links.
   }
+  const canvas = canvasIn(root);
+  const map = createMap(L, root, canvas, server, reducedMotion());
+  drawPopups(L, map, root, canvas, found);
+  fit(L, map, root, found);
   root.querySelector(".map__places")?.setAttribute("hidden", "");
   root.classList.add("map--drawn");
   root.dataset.mapDrawn = "true";
 }
+
+// ---- a list with its map ---------------------------------------------------
+
+/** The radius of a pin, and of the selected one, in pixels (base.css). */
+const PIN = 16;
+const SELECTED_PIN = 22;
+/** The space kept between two pins moved apart: drawn on whole pixels, two
+ * still have 24 by 24 pixel targets clear of each other at any angle. */
+const PIN_GAP = 3;
+
+/**
+ * Where to draw the pins of `points`, `[{x, y}]` in pixels, so no two
+ * overlap: the first (the selected one, larger) on its own place always,
+ * each other on its own when that is free, else at the nearest free point.
+ *
+ * Every pin keeps the next ones' centres out of a circle around it. The
+ * nearest free point to a place inside such circles is on the edge of one,
+ * straight out from its centre, or where two edges cross; so only those are
+ * tried, and a crossing no circle covers always exists.
+ */
+export function separate(points) {
+  const placed = []; // {x, y, reach}
+  let crossings = [];
+  const free = (at) => placed.every((p) => Math.hypot(p.x - at.x, p.y - at.y) >= p.reach - 1e-6);
+  points.forEach((point, index) => {
+    let at = point;
+    if (index > 0 && !free(point)) {
+      let best = Infinity;
+      const consider = (x, y, known) => {
+        const distance = Math.hypot(x - point.x, y - point.y);
+        if (distance >= best || !(known || free({ x, y }))) return;
+        best = distance;
+        at = { x, y };
+      };
+      for (const c of crossings) consider(c.x, c.y, true);
+      for (const p of placed) {
+        const away = Math.hypot(point.x - p.x, point.y - p.y);
+        // Two places on one point: to the side.
+        const [ux, uy] = away > 0 ? [(point.x - p.x) / away, (point.y - p.y) / away] : [1, 0];
+        consider(p.x + ux * p.reach, p.y + uy * p.reach, false);
+      }
+    }
+    const pin = { x: at.x, y: at.y, reach: (index === 0 ? SELECTED_PIN : PIN) + PIN + PIN_GAP };
+    crossings = crossings.filter((c) => Math.hypot(pin.x - c.x, pin.y - c.y) >= pin.reach - 1e-6);
+    const others = placed.slice();
+    placed.push(pin);
+    for (const p of others) {
+      const apart = Math.hypot(p.x - pin.x, p.y - pin.y);
+      if (apart === 0 || apart > pin.reach + p.reach) continue;
+      const along = (pin.reach ** 2 - p.reach ** 2 + apart ** 2) / (2 * apart);
+      const up = Math.sqrt(Math.max(0, pin.reach ** 2 - along ** 2));
+      const [vx, vy] = [(p.x - pin.x) / apart, (p.y - pin.y) / apart];
+      for (const side of [up, -up]) {
+        const c = { x: pin.x + vx * along - vy * side, y: pin.y + vy * along + vx * side };
+        if (free(c)) crossings.push(c);
+      }
+    }
+  });
+  return placed.map(({ x, y }) => ({ x, y }));
+}
+
+/** Each map tied to a list, by its region. */
+const tied = new WeakMap();
+
+/**
+ * Tie `root` to the cards of `list`. The map's box and the cards' buttons
+ * show at once, so nothing moves when the map is drawn into it later; if
+ * Leaflet cannot load they are hidden again and the list is the page.
+ */
+function tie(root, list) {
+  const pins = new Map(); // card -> { place, marker, button }
+  let selected = null;
+  let L = null;
+  let map = null;
+  let drawing = null;
+
+  const canvas = canvasIn(root);
+  const status = document.createElement("p");
+  status.className = "map__selected";
+  canvas.after(status);
+
+  const show = (visible) => {
+    root.hidden = !visible;
+    const placed = new Set(places(root).map((p) => p.item));
+    for (const card of cardsOf(list)) {
+      const button = card.querySelector("[data-map-show]");
+      if (button) button.hidden = !visible || !placed.has(card);
+    }
+  };
+
+  /** The pins drawn apart, the selected one on its place. */
+  const spread = () => {
+    const order = [...pins.values()].sort((a, b) => (b.place.item === selected) - (a.place.item === selected));
+    const points = order.map((pin) => map.latLngToLayerPoint(pin.marker.getLatLng()).round());
+    separate(points).forEach((at, i) => {
+      const [dx, dy] = [Math.round(at.x - points[i].x), Math.round(at.y - points[i].y)];
+      order[i].button.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : "";
+    });
+  };
+
+  const select = (card) => {
+    const pin = pins.get(card);
+    if (!pin) return;
+    if (card !== selected) {
+      const before = pins.get(selected);
+      before?.button.removeAttribute("aria-current");
+      before?.marker.setZIndexOffset(0);
+      selected?.removeAttribute("aria-current");
+      selected = card;
+      card.setAttribute("aria-current", "true");
+      pin.button.setAttribute("aria-current", "true");
+      pin.marker.setZIndexOffset(1000);
+      const { number, name } = pin.place;
+      status.textContent = word(root, "labelSelected", "Selected: {name}")
+        .replace("{name}", () => (number ? `${number}. ${name}` : name));
+    }
+    spread();
+  };
+
+  const intoView = (element) =>
+    element.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "instant" : "smooth" });
+
+  /** Pins for the cards that have none yet. Returns whether any were added. */
+  const addPins = () => {
+    let added = false;
+    for (const place of places(root)) {
+      if (pins.has(place.item)) continue;
+      added = true;
+      const button = markerButton(place);
+      const icon = L.divIcon({ html: button, className: "map__pin map__pin--card", iconSize: [32, 32], iconAnchor: [16, 16] });
+      const marker = L.marker([place.lat, place.lon], { icon, keyboard: false, title: "", riseOnHover: true });
+      // Leaflet reads Enter as a click of its own; the button's native one is
+      // the one kept.
+      button.addEventListener("keypress", (event) => {
+        if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+      });
+      // A pin reached by keyboard is moved into the map's view.
+      button.addEventListener("focus", () => {
+        if (button.matches(":focus-visible")) map.panInside(marker.getLatLng(), { padding: [32, 32], animate: false });
+      });
+      // Leaflet's click, not the button's: it leaves out the end of a drag.
+      marker.on("click", () => {
+        select(place.item);
+        intoView(place.item);
+      });
+      marker.addTo(map);
+      pins.set(place.item, { place, marker, button });
+    }
+    return added;
+  };
+
+  const drawTied = async () => {
+    try {
+      const server = tileServer();
+      L = await leaflet(server.leaflet);
+      root.classList.add("map--drawn");
+      map = createMap(L, root, canvas, server, reducedMotion());
+    } catch {
+      show(false);
+      return false;
+    }
+    fit(L, map, root, places(root));
+    addPins();
+    select(places(root)[0].item);
+    // After the first selection, so only a change is announced.
+    status.setAttribute("role", "status");
+    map.on("zoomend", spread);
+    root.dataset.mapDrawn = "true";
+    return true;
+  };
+
+  list.addEventListener("click", async (event) => {
+    const button = event.target instanceof Element && event.target.closest("[data-map-show]");
+    const card = button && button.closest(CARD);
+    if (!card || card.closest(LIST) !== list) return;
+    if (!(await controller.draw())) return;
+    const pin = pins.get(card);
+    if (!pin) return;
+    select(card);
+    map.panTo(pin.marker.getLatLng(), { animate: !reducedMotion() });
+    intoView(root);
+  });
+
+  const controller = {
+    draw: () => (drawing ??= drawTied()),
+    /** The list gained or revealed cards. */
+    sync: () => {
+      show(true);
+      if (!map || !addPins()) return;
+      const found = places(root);
+      if (!found.every((p) => map.getBounds().contains([p.lat, p.lon]))) fit(L, map, root, found);
+      spread();
+    },
+  };
+  show(true);
+  return controller;
+}
+
+const drawAny = (root) => (tied.has(root) ? tied.get(root).draw() : draw(root));
 
 // Drawn when it comes near the window, not before: a map below the fold
 // loads neither Leaflet nor a tile until the visitor scrolls towards it.
@@ -293,7 +554,7 @@ const observer =
           for (const entry of entries) {
             if (!entry.isIntersecting) continue;
             observer.unobserve(entry.target);
-            draw(entry.target);
+            drawAny(entry.target);
           }
         },
         { rootMargin: "300px 0px" },
@@ -304,9 +565,15 @@ const observer =
 function watch(roots) {
   for (const root of roots) {
     if (root.dataset.mapWatched) continue;
+    const list = listOf(root);
+    if (list) {
+      // No place on show yet: hidden, until cards that have one arrive.
+      if (!tileServer() || places(root).length === 0) continue;
+      tied.set(root, tie(root, list));
+    }
     root.dataset.mapWatched = "true";
     if (observer) observer.observe(root);
-    else draw(root);
+    else drawAny(root);
   }
 }
 
@@ -316,11 +583,24 @@ if (document.readyState === "loading") {
   watch(document.querySelectorAll(MAP));
 }
 
-// Rows a pager appended in place (`load-more.js`) may hold maps of their
-// own: watched as the first page's are.
-document.addEventListener("display:rows-added", (event) => {
+// Rows a pager appended in place (`load-more.js`) or revealed
+// (`show-more.js`) may hold maps of their own, watched as the first page's
+// are, and cards that join a list whose map is already here.
+function rowsChanged(event) {
+  const lists = new Set();
   for (const node of event.detail?.rows ?? []) {
     if (!(node instanceof Element)) continue;
     watch(node.matches(MAP) ? [node] : node.querySelectorAll(MAP));
+    const list = node.closest(LIST);
+    if (list) lists.add(list);
   }
-});
+  for (const list of lists) {
+    for (const root of list.querySelectorAll(MAP)) {
+      if (listOf(root) !== list) continue;
+      if (tied.has(root)) tied.get(root).sync();
+      else watch([root]);
+    }
+  }
+}
+document.addEventListener("display:rows-added", rowsChanged);
+document.addEventListener("display:rows-shown", rowsChanged);

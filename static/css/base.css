@@ -2158,6 +2158,152 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
     color: var(--gray-700, #374151);
 }
 
+/* A list with its map (docs/design/display.md, "A list with its map"): the
+   `map` spread, and a plugin's page that writes the same markup. The map
+   comes first and is `hidden` until its module draws it; hidden, the cards
+   take the whole width. The columns follow the width the list has, not the
+   window's, so a list in a narrow region stacks. */
+.map-lists { container-type: inline-size; }
+
+.map-list {
+    display: grid;
+    gap: 1rem;
+    align-items: start;
+    margin-block-end: 2rem;
+}
+
+.map-list__map { margin-block: 0; min-inline-size: 0; }
+.map-list__map[hidden],
+.map-list__show[hidden] { display: none; }
+
+/* Its own stacking order: the map's controls stay under the sticky bar. */
+.map-list__map .map__canvas { isolation: isolate; max-block-size: 50vh; }
+
+.map-list__cards {
+    display: grid;
+    gap: 0.75rem;
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.map-list__card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.75rem;
+    padding: 0.75rem;
+    border: 1px solid var(--gray-300, #d1d5db);
+    border-radius: var(--radius-lg, 0.5rem);
+    scroll-margin-block: 0.5rem;
+}
+
+.map-list__map { scroll-margin-block: 0.5rem; }
+
+/* Without a number the card is its body alone. */
+.map-list__body:only-child { grid-column: 1 / -1; }
+
+/* The selected card: a thick edge and a filled, squared number, so it does
+   not differ in colour alone. The padding gives back the edge's width. */
+.map-list__card[aria-current="true"] {
+    border-color: var(--gray-900, #111827);
+    border-inline-start-width: 6px;
+    padding-inline-start: calc(0.75rem - 5px);
+}
+
+.map-list__number {
+    display: grid;
+    place-items: center;
+    min-inline-size: 2rem;
+    block-size: 2rem;
+    padding-inline: 0.25rem;
+    border: 2px solid var(--gray-900, #111827);
+    border-radius: var(--radius-full, 999px);
+    font-size: 0.875rem;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.map-list__card[aria-current="true"] .map-list__number {
+    border-radius: 0.375rem;
+    background: var(--gray-900, #111827);
+    color: var(--surface, #fff);
+}
+
+.map-list__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: start;
+    gap: 0.5rem;
+    margin-block-start: 0.5rem;
+}
+
+.map-list__show {
+    min-block-size: 44px;
+    padding: 0 0.875rem;
+    border: 1px solid var(--gray-500, #6b7280);
+    border-radius: var(--radius-full, 999px);
+    background: var(--surface, #fff);
+    color: var(--gray-900, #111827);
+    font: inherit;
+    cursor: pointer;
+}
+
+.map-list__show:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+/* The line under the map naming the selected place. */
+.map__selected {
+    min-block-size: 1.5em;
+    margin: 0.5rem 0 0;
+    font-weight: 600;
+    line-height: 1.5;
+}
+
+/* A pin of a list: only its round button takes a tap, wherever it was moved
+   to, never the square Leaflet keeps on the place. */
+.map__pin--card.leaflet-marker-icon.leaflet-interactive { pointer-events: none; }
+.map__pin--card .map__marker { pointer-events: auto; }
+
+/* The selected pin is larger, dark and ringed (44 px with its ring:
+   SELECTED_PIN in map.js), centred on its place. */
+.map__marker[aria-current="true"] {
+    position: relative;
+    inset-block-start: -4px;
+    inset-inline-start: -4px;
+    inline-size: 40px;
+    block-size: 40px;
+    border-width: 3px;
+    background: #111827;
+    box-shadow: 0 0 0 2px #111827;
+}
+
+.map__marker[aria-current="true"] .map__marker-number { font-size: 1rem; }
+
+@container (min-width: 44rem) {
+    .map-list { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .map-list__map,
+    .map-list__cards { grid-row: 1; }
+    .map-list__map { grid-column: 2; }
+    .map-list__cards { grid-column: 1; }
+    .map-lists--start .map-list__map { grid-column: 1; }
+    .map-lists--start .map-list__cards { grid-column: 2; }
+    .map-list__map[hidden] ~ .map-list__cards { grid-column: 1 / -1; }
+
+    /* In view while its own list scrolls, and no further: it sticks inside
+       its list's grid, clear of the sticky bar, never taller than the
+       window beside it. */
+    .map-list__map {
+        position: sticky;
+        inset-block-start: calc(var(--sticky-bar-height, 0px) + 1rem);
+    }
+    .map-list__map .map__canvas {
+        max-block-size: calc(100vh - var(--sticky-bar-height, 0px) - 5rem);
+    }
+}
+
 .lens-tabs {
     display: flex;
     gap: 0.25rem;

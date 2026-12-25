@@ -4,6 +4,22 @@
 // selector), moving focus to the first new row and recounting the gather's
 // result summary. Without this module it is an ordinary link to the next
 // page.
+
+/**
+ * `items` about to join `list` numbered on from its last row, when its rows
+ * are numbered (`data-rows-numbered`): in `data-number` and on the row.
+ */
+function numberOn(list, items) {
+  if (!list.hasAttribute("data-rows-numbered")) return;
+  let number = Number.parseInt(list.lastElementChild?.dataset.number, 10) || 0;
+  for (const item of items) {
+    number += 1;
+    item.dataset.number = String(number);
+    const shown = item.querySelector("[data-row-number]");
+    if (shown) shown.textContent = String(number);
+  }
+}
+
 // Only a page of this site is loaded in place: a link elsewhere is followed.
 for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
   const target = link.dataset.target && document.querySelector(link.dataset.target);
@@ -20,8 +36,23 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
       if (!response.ok) throw new Error(String(response.status));
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const rows = page.querySelector(link.dataset.target);
-      const nodes = rows ? [...rows.children] : [];
+      let nodes = rows ? [...rows.children] : [];
       const added = [];
+      // Sections that each hold a list (`[data-rows-section]`, the `map`
+      // spread's): the rows of a group already here join its list, wherever
+      // it is, and only a new group is appended.
+      nodes = nodes.filter((node) => {
+        if (!node.hasAttribute?.("data-rows-section")) return true;
+        const here = [...target.children].find((s) => s.hasAttribute("data-rows-section") && s.dataset.group === node.dataset.group);
+        const list = here?.querySelector("[data-rows-list]");
+        const from = node.querySelector("[data-rows-list]");
+        if (!list || !from) return true;
+        const items = [...from.children];
+        numberOn(list, items);
+        list.append(...items);
+        added.push(...items);
+        return false;
+      });
       // A spread's rows sit in a list or table inside the target: the next
       // page's first list or table continues the last one here when it is
       // the same kind (no group heading between them), so the rows stay one

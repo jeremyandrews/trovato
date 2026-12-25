@@ -1,0 +1,46 @@
+{#
+  The `map` spread (crates/kernel/spreads/map.spread.toml;
+  docs/design/display.md, "A list with its map"): numbered cards, each row
+  through its lens, beside a map with a pin for each place. Each group has
+  a list and a map of its own, tied by the `data-map-list` element around
+  both. The kernel `map` behaviour (static/js/behaviours/map.js) draws the
+  map from the cards' data attributes; until it does the map's box and each
+  "Show on map" are `hidden`, so without script, or with maps switched off,
+  the page is the numbered list with its links. A row with no place the
+  viewer may see has neither attributes nor buttons. `data-rows-section`,
+  `data-group`, `data-rows-list` and `data-rows-numbered` tell the
+  `load_more` behaviour which list a later page's rows join and to number
+  them on. The side and height arrive as classes.
+#}
+{%- set s = display.settings -%}
+<div class="{{ display.classes | join(sep=" ") }}" id="{{ display.rows_id }}">
+{% for section in display.sections %}
+<div class="map-lists__group" data-rows-section data-group="{{ section.group }}">
+    {% for heading in section.headings %}
+    <h{{ heading.level }} class="spread__group-heading">{{ heading.label }}</h{{ heading.level }}>
+    {% endfor %}
+    {% if section.name %}{% set name = section.name %}{% else %}{% set name = display.widget.label %}{% endif %}
+    <div class="map-list" data-map-list>
+        {% if display.widget.maps %}
+        <div class="map map--{{ s.height }} map-list__map" data-behaviour="map" role="region" aria-label="{{ t(s="Map: {name}", name=name) }}" data-label-zoom-in="{{ t(s="Zoom in") }}" data-label-zoom-out="{{ t(s="Zoom out") }}" data-label-selected="{{ t(s="Selected: {name}", name="{name}") }}" data-label-tiles-failed="{{ t(s="The map's background could not be loaded. The places and their links still work.") }}" hidden></div>
+        {% endif %}
+        <ol class="map-list__cards" role="list" data-rows-list{% if s.numbered %} data-rows-numbered start="{{ section.rows.0.number }}"{% endif %} data-lightbox-group="{{ name }}">
+            {% for row in section.rows %}
+            <li class="map-list__card" data-map-card{% if row.number %} data-number="{{ row.number }}"{% endif %}{% if row.place %} data-name="{{ row.place.label }}" data-lat="{{ row.place.lat }}" data-lon="{{ row.place.lon }}"{% endif %}{% if row.more %} data-more{% endif %}>
+                {% if row.number %}<span class="map-list__number" data-row-number>{{ row.number }}</span>{% endif %}
+                <div class="map-list__body">
+                    {{ row.html | safe }} {# SAFE: plan produced row html (lens template or looks) #}
+                    {% if row.place %}
+                    <div class="map-list__actions">
+                        <button type="button" class="map-list__show" data-map-show hidden>{{ t(s="Show on map") }}<span class="visually-hidden">: {{ row.place.label }}</span></button>
+                        {% if row.place.links %}{% set value = row.place %}{% include "looks/_maps_menu.html" %}{% endif %}
+                    </div>
+                    {% endif %}
+                </div>
+            </li>
+            {% endfor %}
+        </ol>
+    </div>
+</div>
+{% endfor %}
+</div>

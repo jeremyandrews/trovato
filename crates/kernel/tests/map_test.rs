@@ -356,6 +356,32 @@ fn a_plugin_page_with_the_map_markup_loads_tiles_and_no_other_does() {
     });
 }
 
+/// A plugin's page that ties its own cards to a map (B628,
+/// `docs/design/display.md`, "A list with its map"): it gets the one map
+/// module and the tile server, its card without a place offers no map, and
+/// before script runs the map and "Show on map" are hidden.
+#[test]
+fn a_plugin_page_ties_its_own_cards_to_a_map() {
+    run_test(async {
+        let app = app(|_| {}).await;
+        let page = get(&app, "/tpa/map?cards").await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let p = policy(&page);
+        let html = body(page).await;
+        assert_map_page(&p, &html, "the plugin's list with its map");
+        assert_eq!(html.matches("behaviours/map.js").count(), 1, "one module");
+        assert_eq!(
+            html.matches("<div class=\"map-list\" data-map-list>")
+                .count(),
+            1
+        );
+        assert_eq!(html.matches("data-map-card").count(), 5);
+        assert_eq!(html.matches("data-map-show hidden>").count(), 4);
+        assert_eq!(html.matches(" data-lat=\"").count(), 4);
+        assert!(html.contains("aria-label=\"Map: places to visit\" hidden></div>"));
+    });
+}
+
 /// Markup that only looks like a map (in a comment, a script's text, another
 /// attribute's value) makes no page with a map: no module, no stylesheet, no
 /// tile server and no tile origin. Nor does the map markup on a plugin's
