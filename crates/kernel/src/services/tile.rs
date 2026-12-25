@@ -858,6 +858,10 @@ fn page_headings<'a>(
 /// The address of the module that marks the section being read.
 pub const SECTION_MENU_MODULE: &str = "/static/js/section-menu.js";
 
+/// The address of the section menu's stylesheet, linked, like its module,
+/// only on a page that draws the tile.
+pub const SECTION_MENU_STYLESHEET: &str = "/static/css/section-menu.css";
+
 /// The headings of `headings` a section menu set to `settings` lists: the
 /// second level ones, and the third level ones when it is set to two levels.
 /// Empty when that leaves fewer than its minimum, and no menu is drawn.
@@ -904,7 +908,10 @@ fn render_section_menu_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
     if body.trim().is_empty() {
         return None;
     }
-    render.assets.add(&[], &[SECTION_MENU_MODULE.to_string()]);
+    render.assets.add(
+        &[SECTION_MENU_STYLESHEET.to_string()],
+        &[SECTION_MENU_MODULE.to_string()],
+    );
     Some(tile_box(tile, &tile.tile_type, &body))
 }
 

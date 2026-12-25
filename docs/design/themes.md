@@ -4870,9 +4870,13 @@ page, a page a plugin draws, the stock front page's listing.
   bar holding a section menu is drawn a second time in a `<noscript>` under
   the header (`.sticky-bar-noscript`, `templates/page.html`): a menu placed
   in the bar alone still gives a visitor without script its list of links.
-- *Styles* are in `static/css/base.css` ("The section menu", and the bar's
-  own block), through the colour tokens, so every built in theme and its
-  dark scheme draw it with no change.
+- *Styles* are in `static/css/section-menu.css`, attached with the module
+  only to a page that draws the tile, so a page without one carries none of
+  it (the theme checks hold every first view to 30 KB of gzipped
+  stylesheets). They go through the colour tokens, so every built in theme
+  and its dark scheme draw it with no change. The sheet is linked after the
+  site's own, so a theme that restyles the menu uses a selector at least as
+  specific as the sheet's (`.sticky-bar__region .tile .section-menu__link`).
 - *A theme with its own `page.html`* gets the menu in the bar by copying the
   sticky bar block above: the `sticky_bar` region include inside
   `.sticky-bar__region` is where the tile is drawn, and the

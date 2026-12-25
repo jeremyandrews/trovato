@@ -299,6 +299,7 @@ fn an_item_page_gets_a_menu_of_its_sections() {
         assert!(menu.contains("section-menu__item--h3"), "{menu}");
         // The module that marks the section on screen comes with the tile.
         assert!(html.contains("/static/js/section-menu.js"), "{html}");
+        assert!(html.contains("/static/css/section-menu.css"), "{html}");
     });
 }
 
@@ -321,6 +322,7 @@ fn fewer_sections_than_the_minimum_draw_nothing() {
         let html = get(app, &one).await;
         assert_eq!(tile_html(&html, &plain), "", "{html}");
         assert!(!html.contains("/static/js/section-menu.js"), "{html}");
+        assert!(!html.contains("/static/css/section-menu.css"), "{html}");
 
         let three = item(
             app,
@@ -546,6 +548,7 @@ fn a_menu_in_a_sticky_bar_that_is_off_does_no_work() {
             "headings untouched: {html}"
         );
         assert!(!html.contains("/static/js/section-menu.js"), "{html}");
+        assert!(!html.contains("/static/css/section-menu.css"), "{html}");
     });
 }
 
@@ -575,6 +578,7 @@ fn the_front_page_gets_a_menu_of_its_sections() {
         }
         assert!(html.contains(&format!("id=\"front-{m}-one\"")), "{html}");
         assert!(html.contains("/static/js/section-menu.js"), "{html}");
+        assert!(html.contains("/static/css/section-menu.css"), "{html}");
     });
 }
 
