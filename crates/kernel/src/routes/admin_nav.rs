@@ -196,6 +196,10 @@ pub enum Gate {
     /// own host `administer site members`
     /// ([`crate::services::people::permission_here`]).
     ManagesPeople,
+    /// Whoever changes the settings here: `administer site`, or on a site's
+    /// own host `administer site settings`, for that site's own five
+    /// ([`crate::services::site_settings::permission_here`]).
+    ManagesSettings,
     /// The site administrator (a holder of a role with `is_admin`), as `require_admin` asks.
     Administrator,
 }
@@ -213,6 +217,7 @@ impl Gate {
                         .any(|p| p.starts_with("create ") && p.ends_with(" content"))
             }
             Self::ManagesPeople => viewer.can(crate::services::people::permission_here()),
+            Self::ManagesSettings => viewer.can(crate::services::site_settings::permission_here()),
             Self::Administrator => viewer.is_admin(),
         }
     }
@@ -226,6 +231,7 @@ impl Gate {
             // And any `create {type} content`, which no static list can name.
             Self::CreatesContent => vec!["create content"],
             Self::ManagesPeople => vec![crate::services::people::permission_here()],
+            Self::ManagesSettings => vec![crate::services::site_settings::permission_here()],
             Self::Administrator => Vec::new(),
         }
     }
@@ -305,6 +311,14 @@ const ON_EVERY_HOST: &[&str] = &[
     "/admin/stage/current",
 ];
 
+/// Addresses below a page that exists on every host which are the install's
+/// alone, so not found on a site's own host: the network's test email and
+/// maintenance mode, posted from its settings page.
+const INSTALL_ONLY: &[&str] = &[
+    "/admin/config/site/test-email",
+    "/admin/config/site/maintenance",
+];
+
 /// The kernel page `path` belongs to, among every [`LINKS`] entry whoever
 /// asks: the longest matching address or `also` prefix, as the sidebar's
 /// highlight finds it ([`current_page`]), with no allocation.
@@ -353,6 +367,9 @@ where
 pub fn path_exists_here(path: &str) -> bool {
     if ON_EVERY_HOST.contains(&path) {
         return true;
+    }
+    if INSTALL_ONLY.iter().any(|only| under(path, only)) && !At::Install.on(Here::now()) {
+        return false;
     }
     kernel_page(path).is_none_or(Link::exists_here)
 }
@@ -442,7 +459,9 @@ const fn page(
     }
 }
 
-use Gate::{Administrator, AnyPermission, CreatesContent, ManagesPeople, Permission};
+use Gate::{
+    Administrator, AnyPermission, CreatesContent, ManagesPeople, ManagesSettings, Permission,
+};
 use Group::{Appearance, Configuration, Content, Extend, Network, People, Reports, Structure};
 
 /// The comments plugin, by the name `AppState::enabled_plugins` holds it under.
@@ -892,8 +911,9 @@ pub const LINKS: &[Link] = &[
             "Turn on or off the optional plugins this site is offered.",
         )
     },
+    // One address, two pages: the install's settings, and on a site's own
+    // host the site's own (`routes::admin_site_settings`).
     Link {
-        at: At::Install,
         synonyms: &[
             "name",
             "slogan",
@@ -906,8 +926,8 @@ pub const LINKS: &[Link] = &[
             Configuration,
             "Site settings",
             "/admin/config/site",
-            Permission("administer site"),
-            "The site's name, front page, email and maintenance mode.",
+            ManagesSettings,
+            "The site's name, slogan, email, front page and other basics.",
         )
     },
     Link {
@@ -3430,6 +3450,35 @@ mod tests {
         assert!(!placement_here("/admin/network/overview", &[], &[]).known);
     }
 
+    /// The settings page is on every host, for the install's administrators
+    /// or for the site's own permission; what the install's page alone posts
+    /// to is not on a site.
+    #[tokio::test]
+    async fn the_settings_page_is_the_sites_own_on_a_site() {
+        let href = "/admin/config/site";
+        let site = "administer site";
+        let own = crate::services::site_settings::ADMINISTER_SITE_SETTINGS;
+        let offered_to = |permission: &'static str| {
+            let viewer = UserContext::authenticated(Uuid::now_v7(), vec![permission.to_string()]);
+            offered_pages(&viewer, &[], &[], &[])
+                .iter()
+                .any(|p| p.href == href)
+        };
+        for (network_host, opens, closed) in [(true, site, own), (false, own, site)] {
+            assert!(on_host(network_host, || offered_to(opens)).await);
+            assert!(!on_host(network_host, || offered_to(closed)).await);
+            let who = on_host(network_host, || placement_here(href, &[], &[])).await;
+            assert_eq!(who.permissions, [opens]);
+        }
+        assert!(offered_to(site), "a single site");
+        assert!(!offered_to(own), "a single site");
+        for path in INSTALL_ONLY {
+            assert!(path_exists_here(path), "{path}: a single site");
+            assert!(on_host(true, || path_exists_here(path)).await, "{path}");
+            assert!(!on_host(false, || path_exists_here(path)).await, "{path}");
+        }
+    }
+
     // --- install pages (BG102) ---
 
     /// The pages whose data or setting belongs to the whole install: on a
@@ -3451,7 +3500,6 @@ mod tests {
         "/admin/config/media",
         "/admin/config/languages",
         "/admin/config/people/security",
-        "/admin/config/site",
         "/admin/config/webhooks",
         "/admin/recovery",
         "/admin/people/rules",

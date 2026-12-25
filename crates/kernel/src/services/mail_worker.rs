@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -67,6 +68,16 @@ const LIMIT_REFRESH: Duration = Duration::from_secs(5);
 const HOLD_FOR: Duration = Duration::from_secs(60);
 /// How long a site's `From` name and `Reply-To` are cached.
 const SENDER_TTL: Duration = Duration::from_secs(60);
+
+/// Raised by [`forget_senders`]. A worker drops what it cached under an
+/// earlier count, and a read that began under one is not cached.
+static SENDERS_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Make every worker of this process read each site's `From` name and
+/// `Reply-To` again: a site's name or email address changed.
+pub fn forget_senders() {
+    SENDERS_FORGOTTEN.fetch_add(1, Ordering::SeqCst);
+}
 
 /// Which messages a worker takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +185,9 @@ pub struct MailWorker {
     lane: Lane,
     scope: DrainScope,
     limits: Mutex<Limits>,
-    senders: Mutex<HashMap<Uuid, (Instant, Sender)>>,
+    /// Each site's sender, when it was read and the [`SENDERS_FORGOTTEN`]
+    /// count it was read under.
+    senders: Mutex<HashMap<Uuid, (Instant, u64, Sender)>>,
 }
 
 impl MailWorker {
@@ -790,10 +803,13 @@ impl MailWorker {
         })
     }
 
-    /// The site's `From` name and `Reply-To`, cached for a minute.
+    /// The site's `From` name and `Reply-To`, cached for a minute or until
+    /// [`forget_senders`].
     async fn sender(&self, tenant: Uuid) -> Sender {
-        if let Some((at, sender)) = self.senders.lock().get(&tenant)
+        let forgotten = SENDERS_FORGOTTEN.load(Ordering::SeqCst);
+        if let Some((at, under, sender)) = self.senders.lock().get(&tenant)
             && at.elapsed() < SENDER_TTL
+            && *under == forgotten
         {
             return sender.clone();
         }
@@ -826,7 +842,7 @@ impl MailWorker {
         };
         self.senders
             .lock()
-            .insert(tenant, (Instant::now(), sender.clone()));
+            .insert(tenant, (Instant::now(), forgotten, sender.clone()));
         sender
     }
 }

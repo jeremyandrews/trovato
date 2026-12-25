@@ -91,5 +91,9 @@
     "db_subnet_group": "trovato",
     "db_parameter_group": "trovato-pg16",
     "db_security_group": "sg-0123456789abcdef1"
+  },
+  "observability": {
+    "secret_name": "trovato/observability/collector",
+    "secrets_reader_role": "arn:aws:iam::111122223333:role/trovato-secrets-observability"
   }
 }

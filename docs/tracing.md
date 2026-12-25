@@ -128,6 +128,15 @@ template, statements per request, cache hits, misses and sets per cache,
 statement and plugin tap durations, the connection pool and circuit breaker
 states.
 
+With `WRITE_PROBE=true` (off by default) each server also writes, reads back
+and deletes one small row in the database and one small file in the file store
+every minute, and reports the result as `trovato_write_probe_ok`, once with
+`store="database"` and once with `store="files"`: 1 when it worked, 0 when it
+did not. An alert on it finds a site that can no longer save anything before a
+visitor does. A bucket with versioning keeps each small file as an old
+version until the bucket's own rules remove it: about 43,000 a month for each
+server.
+
 It answers an operator only:
 
 - a request from a loopback address that carries no `Forwarded`,

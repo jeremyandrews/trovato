@@ -1,0 +1,14 @@
+{% extends "page--admin.html" %}
+
+{#- A hosted site's own settings (routes::admin_site_settings), on the site's
+    own host: `site_form`, built and rendered by the form pipeline. The
+    network's settings page is admin/config/site.html. -#}
+
+{% block page_title %}{{ t(s="Site settings") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="These settings are for this site only. A change shows on the site at once.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<div class="admin-card">
+    {{ site_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

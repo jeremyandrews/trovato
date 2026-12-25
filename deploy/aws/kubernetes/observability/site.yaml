@@ -1,0 +1,36 @@
+# In each site's namespace: the collector may find its servers and reach
+# their port. The site's own policies let only the load balancer in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: trovato-find-servers
+  namespace: ${SITE}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: trovato-find-servers
+subjects:
+  - kind: ServiceAccount
+    name: alloy
+    namespace: trovato-observability
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trovato-metrics-in
+  namespace: ${SITE}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: server
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: trovato-observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alloy
+      ports:
+        - port: 3000

@@ -1,0 +1,259 @@
+# The metrics collector (decision 11 (part 3)): Grafana Alloy reads each
+# server's /metrics and what kube-state-metrics says of pods and nodes, and
+# sends the few series the rules use to Grafana Cloud. It holds no data of
+# the sites. setup-observability.sh renders and applies this directory.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: trovato-observability
+  labels:
+    app.kubernetes.io/part-of: trovato
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: aws
+  namespace: trovato-observability
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: ${AWS_REGION}
+      role: ${COLLECTOR_SECRETS_ROLE}
+---
+# url, user and token of Grafana Cloud's Prometheus, and metrics-<site>: each
+# site's METRICS_TOKEN.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: collector
+  namespace: trovato-observability
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: aws
+  target:
+    name: collector
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: ${COLLECTOR_SECRET}
+---
+# Nobody calls the collector, whose page has no password; it calls the servers,
+# kube-state-metrics, the API server and Grafana.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: collector
+  namespace: trovato-observability
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alloy
+      ports:
+        - port: 8080
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+        - port: 443
+        - port: 3000
+        - port: 8080
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alloy
+  namespace: trovato-observability
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kube-state-metrics
+  namespace: trovato-observability
+automountServiceAccountToken: false
+---
+# What kube-state-metrics counts: no Secret and no ConfigMap.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: trovato-kube-state-metrics
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "nodes"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: trovato-kube-state-metrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: trovato-kube-state-metrics
+subjects:
+  - kind: ServiceAccount
+    name: kube-state-metrics
+    namespace: trovato-observability
+---
+# Alloy finds the servers' pods; it reads nothing else of the cluster. Bound
+# in each site's namespace (site.yaml).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: trovato-find-servers
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-state-metrics
+  namespace: trovato-observability
+  labels:
+    app.kubernetes.io/name: kube-state-metrics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kube-state-metrics
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kube-state-metrics
+    spec:
+      serviceAccountName: kube-state-metrics
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kube-state-metrics
+          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.21.0@sha256:f087de8d12aa88c73469aaec9e72371c299bab95ee662144ba7a31ce848b0b47
+          args:
+            - --resources=pods,nodes,deployments,horizontalpodautoscalers,cronjobs
+            - --metric-allowlist=kube_pod_container_status_restarts_total,kube_node_status_condition,kube_deployment_spec_replicas,kube_deployment_status_replicas_available,kube_horizontalpodautoscaler_spec_max_replicas,kube_horizontalpodautoscaler_status_current_replicas,kube_cronjob_created,kube_cronjob_status_last_successful_time
+          ports:
+            - name: metrics
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+          resources:
+            requests:
+              cpu: 10m
+              memory: 48Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kube-state-metrics
+  namespace: trovato-observability
+spec:
+  selector:
+    app.kubernetes.io/name: kube-state-metrics
+  ports:
+    - port: 8080
+      targetPort: metrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy
+  namespace: trovato-observability
+  labels:
+    app.kubernetes.io/name: alloy
+spec:
+  # One: two would send every series twice.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: alloy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: alloy
+      annotations:
+        # A changed config makes a new pod.
+        trovato.io/config: "${CONFIG_HASH}"
+    spec:
+      serviceAccountName: alloy
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alloy
+          image: docker.io/grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74
+          args: ["run", "--server.http.listen-addr=0.0.0.0:12345", "--storage.path=/data", "--disable-reporting", "/etc/alloy"]
+          ports:
+            - name: http
+              containerPort: 12345
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+          resources:
+            requests:
+              cpu: 50m
+              memory: 192Mi
+            limits:
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - { name: config, mountPath: /etc/alloy, readOnly: true }
+            - { name: secret, mountPath: /etc/collector, readOnly: true }
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: config
+          configMap:
+            name: alloy
+        - name: secret
+          secret:
+            secretName: collector
+        # What it could not send yet; lost with the pod.
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi

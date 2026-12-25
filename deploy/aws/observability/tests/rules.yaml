@@ -1,0 +1,275 @@
+# promtool test rules tests/rules.yaml: what each rule says of an outage, of
+# something that heals itself, and of a quiet night.
+rule_files: [../rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: every write fails
+    interval: 1m
+    input_series:
+      - { series: 'http_requests_total{site="a",slo="write",method="POST",path="/x",status="500",pod="1"}', values: '0+0x60 0+3x60' }
+      - { series: 'http_requests_total{site="a",slo="write",method="POST",path="/x",status="303",pod="1"}', values: '0+3x60 180+0x60' }
+    alert_rule_test:
+      - { eval_time: 60m, alertname: WritesFailing, exp_alerts: [] }
+      - eval_time: 90m
+        alertname: WritesFailing
+        exp_alerts:
+          - exp_labels: { severity: page, site: a }
+            exp_annotations: { summary: "a: writes or the admin are failing" }
+
+  - name: one failure among the few writes of a night, and a two minute failover, page nobody
+    interval: 1m
+    input_series:
+      - { series: 'http_requests_total{site="night",slo="write",method="POST",path="/x",status="500",pod="1"}', values: '0x60 1x60' }
+      - { series: 'http_requests_total{site="night",slo="write",method="POST",path="/x",status="303",pod="1"}', values: '0x30 1x30 2x60' }
+      # 60 to 120 seconds with no database at the launch load of writes.
+      - { series: 'http_requests_total{site="failover",slo="write",method="POST",path="/x",status="500",pod="1"}', values: '0x60 60 120x59' }
+      - { series: 'http_requests_total{site="failover",slo="write",method="POST",path="/x",status="303",pod="1"}', values: '0+60x60 3600x1 3660+60x58' }
+      - { series: 'trovato_write_probe_ok{site="failover",store="database",pod="1"}', values: '1x60 0x3 1x60' }
+      - { series: 'probe_success{job="origin",instance="o",probe="Frankfurt"}', values: '1x60 0x3 1x60' }
+      - { series: 'probe_success{job="origin",instance="o",probe="Paris"}', values: '1x60 0x3 1x60' }
+    alert_rule_test:
+      - { eval_time: 61m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 63m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 66m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 70m, alertname: WritesFailing, exp_alerts: [] }
+      # While it lasts, and once healed.
+      - { eval_time: 63m, alertname: WriteProbeFailing, exp_alerts: [] }
+      - { eval_time: 63m, alertname: OriginDown, exp_alerts: [] }
+      - { eval_time: 65m, alertname: WriteProbeFailing, exp_alerts: [] }
+      - { eval_time: 65m, alertname: OriginDown, exp_alerts: [] }
+
+  # Three attempts every five minutes: most three minute windows hold none.
+  - name: every write of a quiet site fails, for hours
+    interval: 1m
+    input_series:
+      - { series: 'http_requests_total{site="quiet",slo="write",method="POST",path="/x",status="500",pod="1"}', values: '0x59 3x4 6x4 9x4 12x4 15x4 18x4 21x4 24x4 27x4 30x4 33x4 36x4 39x4 42x4 45x4 48x4 51x4 54x4 57x4 60x4 63x4 66x4 69x4 72x4' }
+      - { series: 'http_requests_total{site="quiet",slo="write",method="POST",path="/x",status="303",pod="1"}', values: '1x180' }
+      # Thirty failures in two minutes, and then no one tries again.
+      - { series: 'http_requests_total{site="burst",slo="write",method="POST",path="/x",status="500",pod="1"}', values: '0x59 15 30x120' }
+      - { series: 'http_requests_total{site="burst",slo="write",method="POST",path="/x",status="303",pod="1"}', values: '1x180' }
+    alert_rule_test:
+      - { eval_time: 65m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 72m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 76m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 82m, alertname: WritesFailing, exp_alerts: [] }
+      - eval_time: 120m
+        alertname: WritesFailing
+        exp_alerts:
+          - exp_labels: { severity: page, site: quiet }
+            exp_annotations: { summary: "quiet: writes or the admin are failing" }
+
+  # Its servers' own series go with them, and the outside checks ask one host.
+  - name: a site with no server left
+    interval: 1m
+    input_series:
+      - { series: 'kube_deployment_status_replicas_available{namespace="b",deployment="trovato"}', values: '3x5 0x30' }
+      - { series: 'kube_deployment_spec_replicas{namespace="b",deployment="trovato"}', values: '3x35' }
+      - { series: 'kube_deployment_status_replicas_available{namespace="fewer",deployment="trovato"}', values: '1x35' }
+      - { series: 'kube_deployment_spec_replicas{namespace="fewer",deployment="trovato"}', values: '3x35' }
+      - { series: 'kube_deployment_status_replicas_available{namespace="stopped",deployment="trovato"}', values: '0x35' }
+      - { series: 'kube_deployment_spec_replicas{namespace="stopped",deployment="trovato"}', values: '0x35' }
+    alert_rule_test:
+      - { eval_time: 14m, alertname: SiteDown, exp_alerts: [] }
+      - eval_time: 17m
+        alertname: SiteDown
+        exp_alerts:
+          - exp_labels: { severity: page, namespace: b }
+            exp_annotations: { summary: "b: no server is ready" }
+
+  # The monthly drill on a quiet site: its own load is all the writes there
+  # are, so its cache and database failovers, 1 and 2 minutes and 3 apart, are
+  # a large part of the hour's.
+  - name: the failover drill, healed as it should, pages nobody
+    interval: 1m
+    input_series:
+      - { series: 'http_requests_total{site="drill",slo="write",method="POST",path="/x",status="500",pod="1"}', values: '0x65 120x3 240 360x60' }
+      - { series: 'http_requests_total{site="drill",slo="write",method="POST",path="/x",status="303",pod="1"}', values: '0x60 0+120x5 600 720 840 960 960 960 1080+120x20' }
+    alert_rule_test:
+      - { eval_time: 70m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 73m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 75m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 78m, alertname: WritesFailing, exp_alerts: [] }
+
+  - name: reads that fail are not writes
+    interval: 1m
+    input_series:
+      - { series: 'http_requests_total{site="a",method="GET",path="/x",status="500",pod="1"}', values: '0+9x120' }
+    alert_rule_test:
+      - { eval_time: 90m, alertname: WritesFailing, exp_alerts: [] }
+
+  - name: the bucket refuses writes while no one writes
+    interval: 1m
+    input_series:
+      - { series: 'trovato_write_probe_ok{site="a",store="files",pod="1"}', values: '1x5 0x30' }
+      - { series: 'trovato_write_probe_ok{site="a",store="files",pod="2"}', values: '1x5 0x30' }
+      - { series: 'trovato_write_probe_ok{site="a",store="database",pod="1"}', values: '1x35' }
+      - { series: 'trovato_write_probe_ok{site="b",store="files",pod="1"}', values: '0x35' }
+      - { series: 'trovato_write_probe_ok{site="b",store="files",pod="2"}', values: '1x35' }
+    alert_rule_test:
+      - { eval_time: 14m, alertname: WriteProbeFailing, exp_alerts: [] }
+      - eval_time: 17m
+        alertname: WriteProbeFailing
+        exp_alerts:
+          - exp_labels: { severity: page, site: a, store: files }
+            exp_annotations: { summary: "a: no server can write to the files store" }
+      - eval_time: 30m
+        alertname: OneServerCannotWrite
+        exp_alerts:
+          - exp_labels: { severity: morning, site: b, store: files }
+            exp_annotations: { summary: "b: a server cannot write to the files store while others can" }
+
+  - name: the origin is down
+    interval: 1m
+    input_series:
+      - { series: 'probe_success{job="origin",instance="o",probe="Frankfurt"}', values: '0x30' }
+      - { series: 'probe_success{job="origin",instance="o",probe="Paris"}', values: '0x30' }
+      - { series: 'probe_success{job="cloudflare",instance="c",probe="Paris"}', values: '0x30' }
+      - { series: 'probe_success{job="dns",instance="d",probe="Paris"}', values: '0x30' }
+    alert_rule_test:
+      - { eval_time: 9m, alertname: OriginDown, exp_alerts: [] }
+      - { eval_time: 9m, alertname: DnsFailing, exp_alerts: [] }
+      - eval_time: 11m
+        alertname: OriginDown
+        exp_alerts:
+          - exp_labels: { severity: page, instance: o }
+            exp_annotations: { summary: "the origin does not answer /health/ready from any location" }
+      - eval_time: 11m
+        alertname: DnsFailing
+        exp_alerts:
+          - exp_labels: { severity: page, instance: d }
+            exp_annotations: { summary: "d does not resolve" }
+      # The same outage is not said twice.
+      - { eval_time: 20m, alertname: CloudflareFailing, exp_alerts: [] }
+
+  - name: the one resolver the DNS check asks has trouble, and visitors have none
+    interval: 1m
+    input_series:
+      - { series: 'probe_success{job="dns",instance="d",probe="Paris"}', values: '0x30' }
+      - { series: 'probe_success{job="cloudflare",instance="c",probe="Paris"}', values: '1x30' }
+      - { series: 'probe_success{job="cloudflare",instance="c",probe="Frankfurt"}', values: '0x30' }
+    alert_rule_test:
+      - { eval_time: 20m, alertname: DnsFailing, exp_alerts: [] }
+
+  - name: one location, or Cloudflare alone, pages nobody
+    interval: 1m
+    input_series:
+      - { series: 'probe_success{job="origin",instance="o",probe="Frankfurt"}', values: '0x30' }
+      - { series: 'probe_success{job="origin",instance="o",probe="Paris"}', values: '1x30' }
+      - { series: 'probe_success{job="cloudflare",instance="c",probe="Frankfurt"}', values: '0x30' }
+      - { series: 'probe_success{job="cloudflare",instance="c",probe="Paris"}', values: '0x30' }
+      - { series: 'probe_success{job="dns",instance="d",probe="Paris"}', values: '1x30' }
+    alert_rule_test:
+      - { eval_time: 20m, alertname: OriginDown, exp_alerts: [] }
+      - eval_time: 20m
+        alertname: CloudflareFailing
+        exp_alerts:
+          - exp_labels: { severity: morning }
+            exp_annotations: { summary: "the site answers at its origin and not through Cloudflare: put a note on the status page" }
+
+  - name: slow failures and slow answers
+    interval: 1m
+    input_series:
+      - { series: 'http_requests_total{site="a",slo="write",method="POST",path="/x",status="502",pod="1"}', values: '0+1x500' }
+      - { series: 'http_requests_total{site="a",slo="write",method="POST",path="/x",status="303",pod="1"}', values: '0+19x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="a",slo="write",method="POST",path="/x",status="303",pod="1",le="1.024"}', values: '0+9x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="a",slo="write",method="POST",path="/x",status="303",pod="1",le="+Inf"}', values: '0+10x500' }
+    alert_rule_test:
+      - eval_time: 420m
+        alertname: WritesFailingSlowly
+        exp_alerts:
+          - exp_labels: { severity: morning, site: a }
+            exp_annotations: { summary: "a: more writes fail than the month's budget allows" }
+      - { eval_time: 420m, alertname: WritesFailing, exp_alerts: [] }
+      - eval_time: 420m
+        alertname: WritesSlow
+        exp_alerts:
+          - exp_labels: { severity: morning, site: a }
+            exp_annotations: { summary: "a: fewer than 95% of writes and admin pages answer within a second" }
+
+  - name: what heals itself is a morning item
+    interval: 1m
+    input_series:
+      - { series: 'kube_pod_container_status_restarts_total{namespace="a",pod="p",container="trovato"}', values: '0x10 1x60' }
+      - { series: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="a",horizontalpodautoscaler="trovato"}', values: '4x90' }
+      - { series: 'kube_horizontalpodautoscaler_spec_max_replicas{namespace="a",horizontalpodautoscaler="trovato"}', values: '4x90' }
+      - { series: 'kube_deployment_status_replicas_available{namespace="a",deployment="trovato"}', values: '2x90' }
+      - { series: 'kube_deployment_spec_replicas{namespace="a",deployment="trovato"}', values: '3x90' }
+      - { series: 'kube_node_status_condition{node="n",condition="Ready",status="true"}', values: '0x90' }
+      - { series: 'probe_ssl_earliest_cert_expiry{job="origin",instance="o",probe="Paris"}', values: '1728000x90' }
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ServerRestarted
+        exp_alerts:
+          - exp_labels: { severity: morning, namespace: a }
+            exp_annotations: { summary: "a: a container restarted" }
+      - eval_time: 61m
+        alertname: ServersAtMaximum
+        exp_alerts:
+          - exp_labels: { severity: morning, namespace: a, horizontalpodautoscaler: trovato }
+            exp_annotations: { summary: "a: as many servers as allowed for an hour" }
+      - eval_time: 31m
+        alertname: ServersMissing
+        exp_alerts:
+          - exp_labels: { severity: morning, namespace: a, deployment: trovato }
+            exp_annotations: { summary: "a/trovato has had fewer servers than it should for half an hour" }
+      - eval_time: 16m
+        alertname: NodeNotReady
+        exp_alerts:
+          - exp_labels: { severity: morning, node: n, condition: Ready, status: "true" }
+            exp_annotations: { summary: "node n has not been ready for a quarter of an hour" }
+      - eval_time: 60m
+        alertname: CertificateExpires
+        exp_alerts:
+          - exp_labels: { severity: morning }
+            exp_annotations: { summary: "the origin's certificate expires in 19d 23h 0m 0s" }
+
+  - name: a job that never starts
+    interval: 5m
+    input_series:
+      - { series: 'kube_cronjob_created{namespace="trovato-drill",cronjob="restore-drill"}', values: '0x4800' }
+      - { series: 'kube_cronjob_created{namespace="trovato-drill",cronjob="failover-drill"}', values: '0x4800' }
+      - { series: 'kube_cronjob_status_last_successful_time{namespace="trovato-drill",cronjob="failover-drill"}', values: '_x2015 604800x2785' }
+      - { series: 'kube_cronjob_created{namespace="trovato-break-glass",cronjob="expire-tokens"}', values: '0x4800' }
+      - { series: 'kube_cronjob_status_last_successful_time{namespace="trovato-break-glass",cronjob="expire-tokens"}', values: '0+300x4800' }
+    alert_rule_test:
+      - eval_time: 370h
+        alertname: JobNotRunning
+        exp_alerts:
+          - exp_labels: { severity: morning, namespace: trovato-drill, cronjob: restore-drill }
+            exp_annotations: { summary: "trovato-drill/restore-drill has not finished in 15d 10h 0m 0s" }
+
+  - name: one site's metrics stop, refused or gone, while another's arrive
+    interval: 1m
+    input_series:
+      - { series: 'up{job="trovato",site="fine",pod="1"}', values: '1x60' }
+      - { series: 'up{job="trovato",site="refused",pod="1"}', values: '0x60' }
+      - { series: 'kube_deployment_spec_replicas{namespace="fine",deployment="trovato"}', values: '3x60' }
+      - { series: 'kube_deployment_spec_replicas{namespace="refused",deployment="trovato"}', values: '3x60' }
+      - { series: 'kube_deployment_spec_replicas{namespace="gone",deployment="trovato"}', values: '3x60' }
+      - { series: 'kube_deployment_spec_replicas{namespace="trovato-observability",deployment="alloy"}', values: '1x60' }
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: MetricsMissing
+        exp_alerts:
+          - exp_labels: { severity: morning, namespace: refused }
+            exp_annotations: { summary: "refused: no server's metrics reach Grafana, writes are watched from outside only" }
+          - exp_labels: { severity: morning, namespace: gone }
+            exp_annotations: { summary: "gone: no server's metrics reach Grafana, writes are watched from outside only" }
+
+  - name: the watchers stop
+    interval: 1m
+    input_series:
+      - { series: 'up{job="trovato",site="a",pod="1"}', values: '0x60' }
+      - { series: 'probe_success{job="origin",instance="o",probe="Paris"}', values: '1x60' }
+      - { series: 'probe_success{job="cloudflare",instance="c",probe="Paris"}', values: '1x60' }
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: MetricsMissing
+        exp_alerts:
+          - exp_labels: { severity: morning }
+            exp_annotations: { summary: "every site: no server's metrics reach Grafana, writes are watched from outside only" }
+      - eval_time: 31m
+        alertname: ChecksMissing
+        exp_alerts:
+          - exp_labels: { severity: morning, job: dns }
+            exp_annotations: { summary: "an outside check has stopped: dns" }

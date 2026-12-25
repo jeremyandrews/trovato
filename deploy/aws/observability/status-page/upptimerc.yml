@@ -1,0 +1,32 @@
+# The status page (docs/design/production-hosting.md, decision 12): Upptime, in
+# a public repository of its own. This file is that repository's
+# .upptimerc.yml; deploy/aws/README.md, The status page, has the steps. Nothing
+# of it runs on AWS or behind Cloudflare: GitHub Actions checks, GitHub issues
+# are the incidents, GitHub Pages serves the page.
+owner: trovato-status
+repo: trovato-status.github.io
+
+sites:
+  - name: Sites
+    url: https://trovato.site
+  - name: A hosted site
+    url: https://trovato.rs
+  - name: Signing in
+    url: https://trovato.site/user/login
+  - name: Saving and editing
+    url: https://trovato.site/health/ready
+
+assignees:
+  - jeremyandrews
+
+status-website:
+  # A CNAME in Cloudflare to trovato-status.github.io, DNS only (grey cloud):
+  # proxied, the page would be down with Cloudflare.
+  cname: status.trovato.site
+  name: Trovato status
+  introTitle: "Is trovato.site up?"
+  introMessage: Checked every five minutes, from outside.
+  publish: true
+
+workflowSchedule:
+  uptime: "*/5 * * * *"

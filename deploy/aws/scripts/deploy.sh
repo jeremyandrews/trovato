@@ -6,7 +6,7 @@
 #
 # Calls kubectl only, no AWS CLI and no provider API (decision 8); the
 # kubeconfig platform.sh writes needs an Identity Center session, the
-# break-glass one (part 3) does not.
+# break-glass one (break-glass.sh) does not.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need kubectl awk jq

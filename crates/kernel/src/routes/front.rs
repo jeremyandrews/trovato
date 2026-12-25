@@ -260,19 +260,40 @@ impl FrontPageConfig {
         true
     }
 
-    /// The status an anonymous `GET` of `path` answers with, through the whole
-    /// application, or `None` when there is no application to ask (a state
-    /// built without [`with_front_page`]).
+    /// The status an anonymous `GET` of `path` on `site` (`None`: the network
+    /// or a single site) answers with, through the whole application, or
+    /// `None` when there is no application to ask (a state built without
+    /// [`with_front_page`]).
+    ///
+    /// In `host` mode the request names that site's own host, since a path
+    /// exists on one site and not another and a request with no `Host` is an
+    /// unknown host's. A site with no address has no path either.
     ///
     /// What the admin form uses to tell whether a path resolves: the router is
     /// the only thing that knows every route, so it is asked rather than
     /// second-guessed with a list of route types.
-    pub(crate) async fn probe(&self, path: &str) -> Option<StatusCode> {
+    pub(crate) async fn probe(
+        &self,
+        state: &AppState,
+        site: Option<Uuid>,
+        path: &str,
+    ) -> Option<StatusCode> {
         let app = self.app.read().upgrade()?;
-        let mut request = Request::get(path)
-            .header(axum::http::header::ACCEPT, "text/html")
-            .body(Body::empty())
-            .ok()?;
+        let mut request = Request::get(path).header(axum::http::header::ACCEPT, "text/html");
+        let runtime = state.runtime();
+        if runtime.tenant_resolution == crate::middleware::TenantResolution::Host {
+            let host = match site {
+                Some(site) => match state.tenant_domains().address_of(site) {
+                    Some(address) => Some(address.to_string()),
+                    None => return Some(StatusCode::NOT_FOUND),
+                },
+                None => runtime.network_host.clone(),
+            };
+            if let Some(host) = host {
+                request = request.header(axum::http::header::HOST, host);
+            }
+        }
+        let mut request = request.body(Body::empty()).ok()?;
         request
             .extensions_mut()
             .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((

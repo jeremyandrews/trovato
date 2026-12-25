@@ -1211,6 +1211,13 @@ pub const TABLES: &[TableEntry] = &[
         violation: Some("V26"),
         lists: Lists::NONE,
     },
+    TableEntry {
+        name: "write_probe",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
 ];
 
 /// The `Site` and `Both` tables in the order a move writes them: a table
@@ -1707,10 +1714,11 @@ mod tests {
         // part 15) is a both table, and so is `site_static_file` (BG85h);
         // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
         // beside `image_style`, and so are the three OAuth tables beside
-        // `oauth_client` (B419g).
+        // `oauth_client` (B419g); `write_probe` is an operator
+        // table.
         assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 21);
-        assert_eq!(count(TableKind::Operator), 18);
+        assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

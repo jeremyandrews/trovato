@@ -84,3 +84,9 @@ variable "kubernetes_version" {
   type        = string
   default     = "1.35"
 }
+
+variable "day_emails" {
+  description = "What must be acted on within the day but not at night. Empty: morning_emails."
+  type        = list(string)
+  default     = []
+}

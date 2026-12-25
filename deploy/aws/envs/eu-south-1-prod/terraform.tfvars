@@ -35,3 +35,10 @@ cloudflare_ipv6 = [
 # Each admin's Pushover email alias with emergency priority (README, step 9).
 page_emails    = []
 morning_emails = []
+# The same Pushover accounts' aliases with normal priority: backups that need
+# a look before the night (README, Alerts). Empty: morning_emails.
+day_emails = []
+
+# Where the outside checks come from, let past the Cloudflare only rule (README,
+# Alerts): Grafana's probe ranges, https://allowlists.grafana.com/synthetics .
+origin_checker_cidrs = []
