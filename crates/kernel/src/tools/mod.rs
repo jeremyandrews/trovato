@@ -20,6 +20,7 @@ mod principal;
 pub mod proposals;
 mod registry;
 pub mod role_ops;
+pub mod site_settings_ops;
 pub mod surface_allowlist;
 pub mod theme_ops;
 pub mod user_ops;

@@ -2284,9 +2284,8 @@ impl AppState {
             CacheKind::SiteConfig => {
                 services::ai_switch::invalidate();
                 services::ai_profile::invalidate();
-                self.front_page().clear();
-                self.gather().clear_site_settings();
-                self.items().view_counter().clear();
+                services::mail_worker::forget_senders();
+                self.clear_site_config_caches();
                 self.not_found_log().reload_settings(self.db()).await;
             }
             CacheKind::Themes => {
@@ -2982,6 +2981,15 @@ impl AppState {
             .entries()
             .iter()
             .any(|entry| entry.matches(plugin, url))
+    }
+
+    /// Drop what this server cached of the settings a settings form saves:
+    /// the front page paths, the gathers' page size and the view counter's
+    /// switch.
+    pub(crate) fn clear_site_config_caches(&self) {
+        self.front_page().clear();
+        self.gather().clear_site_settings();
+        self.items().view_counter().clear();
     }
 
     /// The configured front page path, cached (`routes::front`).

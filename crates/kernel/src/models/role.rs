@@ -143,6 +143,12 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // upgrade or remove plugin code, which stays the operator's. Granted by
     // no migration but the site owner seeding.
     "administer site plugins",
+    // A site's own settings on the site's own host (BG146,
+    // `services::site_settings`): its name, slogan, email address for
+    // replies, front page and llms.txt text, and nothing of the network's.
+    // Granted by a migration to every site's owner, and by the site owner
+    // seeding.
+    "administer site settings",
     // Content moderation (B158, `content::moderation`): one permission per
     // Content moderation (B158, B301, `content::moderation`): the latest
     // moderated content list. Granted by no migration; an administrator

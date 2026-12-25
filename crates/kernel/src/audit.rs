@@ -269,6 +269,12 @@ pub enum SecurityEventKind {
     /// `/admin/config/people/security`. `details.before` and `details.after`
     /// hold the policy either side.
     PasswordPolicyChanged,
+
+    // ── A site's own settings (BG146) ───────────────────────────────────────
+    /// A hosted site's own settings changed: `details.site` is the site and
+    /// `details.keys` the names of the changed settings, never their values.
+    SiteSettingsChanged,
+
     // ── TOTP (B350) ──────────────────────────────────────────────────────────
     /// A TOTP factor was confirmed: `details.recovery_codes_issued` is how
     /// many recovery codes came with it. Never the secret, a code, or a
@@ -332,6 +338,7 @@ impl SecurityEventKind {
             Self::TimerChanged => "timer.changed",
             Self::TimerSettingsChanged => "timer.settings_changed",
             Self::PasswordPolicyChanged => "password.policy_changed",
+            Self::SiteSettingsChanged => "site.settings_changed",
             Self::TotpEnrolled => "totp.enrolled",
             Self::TotpRemoved => "totp.removed",
 
@@ -949,6 +956,7 @@ mod tests {
             SecurityEventKind::TimerChanged,
             SecurityEventKind::TimerSettingsChanged,
             SecurityEventKind::PasswordPolicyChanged,
+            SecurityEventKind::SiteSettingsChanged,
             SecurityEventKind::FileUploadRefused,
         ];
         let mut seen = std::collections::HashSet::new();

@@ -94,6 +94,27 @@ const SEARCH_SETTINGS: &str = "/admin/config/search";
 const RECOVERY: &str = "/admin/recovery";
 const PREFERENCES: &str = "/admin/preferences";
 
+/// The fields of a hosted site's own settings form.
+const OWN_SETTINGS: &[Setting] = &[
+    setting(SITE, "site_name", "Site name", "", "title name of the site"),
+    setting(SITE, "site_slogan", "Site slogan", "", "tagline motto"),
+    setting(
+        SITE,
+        "site_mail",
+        "Email address for replies",
+        "",
+        "email address reply-to contact",
+    ),
+    setting(
+        SITE,
+        "front_page",
+        "Default front page",
+        "",
+        "home page homepage start",
+    ),
+    setting(SITE, "llms_txt", "llms.txt", "", "ai assistants text"),
+];
+
 /// The setting fields of the settings forms. A test opens each page and
 /// checks that its anchor is a field id there.
 pub const SETTINGS: &[Setting] = &[
@@ -229,8 +250,16 @@ pub const SETTINGS: &[Setting] = &[
 
 /// Every setting the search knows: the list above, and each of the search
 /// form's numeric settings, named as that form names them.
+///
+/// On a site's own host the settings page is the site's own form
+/// (`routes::admin_site_settings`), so its fields stand in for the
+/// network's.
 pub fn settings() -> Vec<Setting> {
     let mut all = SETTINGS.to_vec();
+    if crate::services::people::site().is_some() {
+        all.retain(|s| s.page != SITE);
+        all.extend_from_slice(OWN_SETTINGS);
+    }
     for range in crate::search::settings::NUMBER_RANGES {
         all.push(setting(
             SEARCH_SETTINGS,
