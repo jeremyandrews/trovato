@@ -4097,7 +4097,7 @@ impl ItemService {
     ) -> crate::search::SearchVisibility {
         // The viewer's id is bound as `$3`, never written into the text, so
         // every viewer holding the same grants runs the same statement.
-        self.item_visibility(viewer, requested_stage_ids, "$3")
+        self.item_visibility(viewer, requested_stage_ids, "$3", None)
             .await
     }
 
@@ -4119,7 +4119,7 @@ impl ItemService {
         // The media statements bind the viewer's id at `$1` and the stage
         // list at `$2`.
         let visibility = self
-            .item_visibility(viewer, requested_stage_ids, "$1")
+            .item_visibility(viewer, requested_stage_ids, "$1", None)
             .await;
         let item_rule = visibility
             .item_rule_with_plugins(
@@ -4134,12 +4134,15 @@ impl ItemService {
     }
 
     /// [`Self::search_visibility`] with the viewer's id bound at
-    /// `author_param` in the site rule.
-    async fn item_visibility(
+    /// `author_param` in the site rule, for a listing of `item_types`
+    /// (`None` meaning every type): no group predicate when no group type
+    /// governs any of them.
+    pub(crate) async fn item_visibility(
         &self,
         viewer: &UserContext,
         requested_stage_ids: &[Uuid],
         author_param: &str,
+        item_types: Option<&[String]>,
     ) -> crate::search::SearchVisibility {
         use crate::search::SearchVisibility;
 
@@ -4195,7 +4198,7 @@ impl ItemService {
         // Group rules (B298b) inside both statements, so a grouped item the
         // viewer may not see is neither shown nor counted, and one a group
         // grants them is found.
-        let group = self.listing_group_predicate(viewer, None).await;
+        let group = self.listing_group_predicate(viewer, item_types).await;
 
         // Plugins answer per row; search asks them about the rows they may
         // decide, once per search, when one answers at all.
@@ -4752,7 +4755,9 @@ impl ItemService {
     /// Where the plugins change the item check's answer to `viewer` viewing
     /// `rows`, rows no group governs and the published fast path leaves
     /// open: [`crate::access::decide_item_access`] over each row's facts,
-    /// once with the plugins' answers and once without (B401).
+    /// once with the plugins' answers and once without (B401). A row that
+    /// cannot be decided counts as denied: a list of filter options drawn
+    /// from these rows (B436) has no later check of its own.
     async fn search_plugin_correction(
         &self,
         rows: Vec<crate::search::RegionRow>,
@@ -4764,7 +4769,8 @@ impl ItemService {
         let stages = match self.stage_view().await {
             Ok(v) => v,
             Err(e) => {
-                warn!(error = %e, "stage lookup failed; search leaves plugin answers to the page check");
+                warn!(error = %e, "stage lookup failed; the rows plugins may decide are left out");
+                correction.denied = rows.into_iter().map(|row| row.id).collect();
                 return correction;
             }
         };
@@ -4775,7 +4781,10 @@ impl ItemService {
             } else {
                 match stages.stage(row.stage_id) {
                     Some(stage) => StageFacts::of(stage),
-                    None => continue,
+                    None => {
+                        correction.denied.push(row.id);
+                        continue;
+                    }
                 }
             };
             let id = row.id;
@@ -4788,6 +4797,7 @@ impl ItemService {
                 Ok(_) => {}
                 Err(e) => {
                     warn!(item_id = %id, error = %e, "plugin access answers could not be asked");
+                    correction.denied.push(id);
                 }
             }
         }
@@ -6763,6 +6773,41 @@ fn log_ignored_grant(seen: &IgnoredGrants, plugin: &str, operation: &str) -> boo
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// When the stages cannot be read, every row the plugins were to decide
+    /// is denied: a filter's options (B436) have no later check.
+    #[tokio::test]
+    async fn rows_whose_stages_cannot_be_read_are_denied() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let runtime = Arc::new(
+            crate::plugin::PluginRuntime::new(&crate::plugin::PluginConfig::default()).unwrap(),
+        );
+        let registry = Arc::new(crate::tap::TapRegistry::from_plugins(&runtime));
+        let items = ItemService::new(
+            pool.clone(),
+            Arc::new(TapDispatcher::new(runtime, registry)),
+            RequestServices::for_background(pool, None, None, reqwest::Client::new()),
+            Duration::from_secs(60),
+            Default::default(),
+        );
+        let row = crate::search::RegionRow {
+            id: Uuid::now_v7(),
+            item_type: "page".to_string(),
+            author_id: Uuid::now_v7(),
+            status: 0,
+            stage_id: LIVE_STAGE_ID,
+            kind: 0,
+            fields: serde_json::Value::Null,
+        };
+        let id = row.id;
+        let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["view any content".into()]);
+        let correction = items.search_plugin_correction(vec![row], &viewer).await;
+        assert_eq!(correction.denied, [id]);
+        assert!(correction.granted.is_empty());
+    }
 
     /// The variant names, sorted, of `pub enum {name}` in the SDK's `types.rs`, read
     /// from its source so a variant added there without a mapping update here
