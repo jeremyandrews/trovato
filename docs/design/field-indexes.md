@@ -196,7 +196,11 @@ shape was not run for it. What it costs to set up, at 1M items of the type:
   fields a gather uses that have no ready index.
 - Facets ask once per option whether any item in scope has it (each answered
   by an index and stopping at the first match), with the option list from a
-  walk down the field's index, one probe per distinct value.
+  walk down the field's index, one probe per distinct value. Both read only
+  items the viewer may open
+  ([Design-Query-Engine.md](Design-Query-Engine.md#the-options-of-an-exposed-filter)),
+  so the walk also passes over the items a viewer may not see: a value held by
+  many hidden items costs one step per hidden item.
 
 ## Consequences
 
