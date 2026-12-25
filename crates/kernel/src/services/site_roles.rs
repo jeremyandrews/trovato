@@ -118,6 +118,7 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer site group types",
     "administer site plugins",
     "administer site settings",
+    "administer site tiles",
     "use filtered_html",
     "use page builder",
 ];
@@ -1749,6 +1750,9 @@ mod tests {
                     // Granted to existing sites' owners by BG146's migration,
                     // which `tests/site_settings_test.rs` runs.
                     .filter(|p| **p != crate::services::site_settings::ADMINISTER_SITE_SETTINGS)
+                    // Granted to existing sites' owners by BG151's migration,
+                    // which `tests/site_tiles_test.rs` runs.
+                    .filter(|p| **p != crate::services::tile_edit::ADMINISTER_SITE_TILES)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
@@ -1771,11 +1775,13 @@ mod tests {
         )));
         assert!(group_types.contains(&DEFAULT_TENANT_ID.to_string()));
         assert!(OWNER_PERMISSIONS.contains(&crate::models::role::ADMINISTER_SITE_GROUP_TYPES));
-        let held = |permissions: &[&str]| {
-            permissions.contains(&crate::services::site_settings::ADMINISTER_SITE_SETTINGS)
-        };
-        for (role, permissions) in SEEDED_ROLES {
-            assert_eq!(held(permissions), *role == OWNER, "{role}");
+        for own in [
+            crate::services::site_settings::ADMINISTER_SITE_SETTINGS,
+            crate::services::tile_edit::ADMINISTER_SITE_TILES,
+        ] {
+            for (role, permissions) in SEEDED_ROLES {
+                assert_eq!(permissions.contains(&own), *role == OWNER, "{role} {own}");
+            }
         }
     }
 

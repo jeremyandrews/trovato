@@ -1987,7 +1987,8 @@ with roles and assignments optionally scoped to a site:
 - **Seeded roles.** `trovato site create` seeds `owner` (everything on the
   site's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer site members`, `administer site settings` for
-  the site's own settings (BG146), and `administer site group
+  the site's own settings (BG146), `administer site tiles` for its own tiles
+  (BG151), and `administer site group
   types` for the site's own group types (BG65); not `administer group
   types`, which stays network only because a network group type reaches every
   site), `author` (create
@@ -3479,6 +3480,34 @@ no site role may hold.
 **What stays the network's.** Registration, SMTP and the From address, the
 session cookie, maintenance mode, the update check, audit handling, items per
 page, view counting and `robots.txt`.
+
+## What BG151 built: site owners manage their site's tiles
+
+The rows were ready: `Tile` reads and writes the current site's alone, and a
+theme places its default tiles on each site. Only `administer site`, which no
+site role may hold, opened the screens. Now:
+
+- **One permission**, `administer site tiles`, in every site's seeded `owner`
+  role; the migration `site_owner_tiles` gives it to the owner role of every
+  site there was. It is not a counterpart of `administer site`
+  (`models::role::SITE_COUNTERPARTS`), which would open every other screen
+  that asks for that.
+- **One set of screens and tools**, with the permission chosen by the host
+  (`services::tile_edit::permission_here`, `Tool::on_a_site`). None takes a
+  site, and a tile of elsewhere answers as an id that does not exist.
+- **One check**, `services::tile_edit`, under the form and the tools
+  (`tile_list`, `tile_get`, `tile_create`, `tile_update`, `tile_delete`). A
+  change names only what it changes, is laid over the stored config and
+  visibility, and is written only if those are still what was read. A value
+  equal to the stored one is never refused.
+- **Stricter on a site.** There a text format must be one the person may use,
+  and a gather, menu or content type one the site has; a refusal does not say
+  whether another site has it. The network's administrator may still name one
+  that does not exist yet. A tile in a format its editor may not use keeps its
+  body, format and type.
+- **One name, one tile.** `tile` has no unique index, and existing installs may
+  hold duplicates, so an add looks for the name and inserts under the lock
+  default tiles are placed under (`theme::default_tiles::lock_names`).
 
 ## What BG85h built: a site's own static files
 

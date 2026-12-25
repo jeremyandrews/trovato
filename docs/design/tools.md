@@ -289,6 +289,11 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `user_password_reset_send` | write | `administer site members`, on a site's own host only (the same accounts) |
 | `site_settings_get` | read | `administer site settings`, on a site's own host only |
 | `site_settings_save` | write | `administer site settings`, on a site's own host only (that site's name, slogan, email address for replies, front page and `llms.txt` text; no input names a site) |
+| `tile_list` | read | `administer site`; on a site's own host `administer site tiles`, that site's own tiles only |
+| `tile_get` | read | as `tile_list` (a tile of another site is no such tile) |
+| `tile_create` | write | as `tile_list` (on a site, only a text format the caller may use, and a gather, menu and content types the site has) |
+| `tile_update` | write | as `tile_create` (a field left out stays as it is; the body, format and type of a tile whose format the caller may not use are kept) |
+| `tile_delete` | destructive | as `tile_list` |
 | `proposal_get` | read | `access content` (a caller sees only its own proposals) |
 
 ## JSON routes as adapters (B419d, in progress)
