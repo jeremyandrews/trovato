@@ -1130,7 +1130,16 @@ fn an_admin_deletion_ends_the_accounts_sessions_and_empties_its_index() {
 #[test]
 fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
     run_test(async {
-        let app = shared_app().await;
+        // A database of its own: the queue of files to erase is one per
+        // database, and an app with another store that deletes an account
+        // meanwhile would take this deletion's row.
+        let db = common::migrated_db::migrated_scratch_db("del_batch").await;
+        let url = db.url();
+        common::defer_cleanup(move || async move { drop(db) });
+        let app = &Box::pin(TestApp::with_config(move |config| {
+            config.database_url = url;
+        }))
+        .await;
         let author = seed_account(app, "delbatch", false).await;
         let neighbor = seed_account(app, "delneighbor", false).await;
         let word = format!("erasure{}", author.id.simple());

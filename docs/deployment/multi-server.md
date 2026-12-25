@@ -36,6 +36,14 @@ and deletes a uniquely named file there, and refuses to start, naming the
 directory, if it cannot. A broken mount fails the deploy, not the first
 upload.
 
+Commands need the same storage settings as the servers: `trovato user
+replay-erasures` deletes files. Each server records its store as it starts, and
+a process set to another kind of store, or another bucket or prefix, removes no
+files and logs that it is "not set to the file store the site's servers use".
+Two directories cannot be told apart that way. "files to erase are not in this
+store" in a log means that the directory is not the one the files were uploaded
+to, or that they were already gone; they stay queued.
+
 ### Uploads in an S3 bucket
 
 Instead of the shared directory, uploads and their image derivatives can live
