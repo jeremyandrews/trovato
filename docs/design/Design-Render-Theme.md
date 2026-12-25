@@ -378,8 +378,8 @@ Every config menu reaches templates, by name, as a tree:
 |---|---|
 | `menus_by_name` | Menu name to the menu's links as a tree. Each link is `{title, path, active, children}`, weight ordered, filtered for the viewer, localized. Every menu the stage has is present, empty when the viewer may follow none of its links. |
 | `menus_by_parent` | Parent path to the plugin entries registered under it that this viewer may see, as trees of the same shape. `menus_by_parent["/user"]` is the account menu. |
-| `menus_tree` | The plugin root entries as a tree of the same shape. |
-| `main_menu`, `footer_menu`, `main_menu_owned`, `menus` | Also present: the `main` and `footer` menus flat, whether a `main` menu exists, and the plugin root entries flat. |
+| `menus_tree` | The plugin root entries as a tree of the same shape. Empty on a hosted network, where they are never a site's navigation. |
+| `main_menu`, `footer_menu`, `main_menu_owned`, `menus` | Also present: the `main` and `footer` menus flat, whether a `main` menu exists, and the plugin root entries flat (none on a hosted network). On a hosted site whose main menu a tile draws, `main_menu` is empty and `main_menu_owned` false, so a header draws none; `menus_by_name.main` has the links. |
 
 **One active rule.** `active` is computed in Rust (`menu::navigation::is_active`):
 the requested path is the link path, or starts with the link path followed by

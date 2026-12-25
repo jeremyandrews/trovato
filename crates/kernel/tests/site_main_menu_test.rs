@@ -90,6 +90,7 @@ async fn build_app(mode: TenantResolution) -> TestApp {
         config.database_url = url;
         config.plugins_dirs = vec![dir];
         config.disabled_plugins = Vec::new();
+        config.themes_dirs = vec![common::project_root().join("themes")];
         config.database_max_connections = 8;
         if mode == TenantResolution::Host {
             config.runtime.tenant_resolution = mode;
@@ -615,6 +616,70 @@ fn a_menu_without_a_tile_stays_in_the_header() {
     });
 }
 
+/// Every theme that draws the header itself leaves the menu to the tile, and
+/// the sticky bar's panel, a second way to the same links, still lists them.
+#[test]
+fn every_theme_draws_the_menu_once() {
+    use trovato_kernel::theme::choice::{self, Writer};
+    run_test(async {
+        let a = seed_site("bg79theme").await;
+        put_link(a.tenant, "main", "/only-in-the-menu").await;
+        let visitor = Browser::anonymous(app(), &a.host);
+        let link = "href=\"/only-in-the-menu\"";
+        let themes = common::project_root().join("themes");
+        let mut names = vec!["stock".to_string()];
+        for entry in std::fs::read_dir(themes).unwrap() {
+            let dir = entry.unwrap().path();
+            if dir.join("templates/page.html").exists() {
+                names.push(dir.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        }
+        assert!(names.len() > 1, "{names:?}");
+        choice::write(
+            &app().db,
+            app().state.theme(),
+            a.tenant,
+            Writer::NetworkAdmin,
+            "themes_extra",
+            json!(names[1..]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("offer the themes: {e}"));
+        for name in &names {
+            for sticky in [false, true] {
+                for (key, value) in [
+                    (
+                        format!("theme_settings.{name}"),
+                        json!({ "sticky_bar": sticky }),
+                    ),
+                    ("theme_default".to_string(), json!(name)),
+                ] {
+                    choice::write(
+                        &app().db,
+                        app().state.theme(),
+                        a.tenant,
+                        Writer::NetworkAdmin,
+                        &key,
+                        value,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{key} for {name}: {e}"));
+                }
+                let page = visitor.page("/").await;
+                // Locanda's own header has no sticky bar.
+                let panels = page.matches("id=\"sticky-bar-menu\"").count();
+                assert_eq!(panels, usize::from(sticky && name != "locanda"), "{name}");
+                assert_eq!(
+                    page.matches(link).count(),
+                    1 + panels,
+                    "{name}, sticky bar {sticky}: {page}"
+                );
+                assert_eq!(page.matches("tile-menu__list").count(), 1, "{name}");
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The owner's screens
 // ---------------------------------------------------------------------------
@@ -942,6 +1007,38 @@ fn an_imported_main_menu_replaces_the_seeded_links() {
         assert_eq!((again.total(), again.unchanged), (0, 3));
         assert_eq!(a.main().await, wanted);
         assert_eq!(b.main().await, [home(), posts()]);
+    });
+}
+
+/// An imported tile that shows the `main` menu takes the seeded tile's place,
+/// so the menu is still drawn once.
+#[test]
+fn an_imported_menu_tile_replaces_the_seeded_one() {
+    run_test(async {
+        let a = seed_site("bg79tiles").await;
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::now_v7();
+        let name = format!("own_nav_{}", suffix());
+        std::fs::write(
+            dir.path().join(format!("tile.{id}.yml")),
+            json!({
+                "id": id, "machine_name": name, "label": "Ours", "region": "header",
+                "tile_type": "menu", "config": { "menu_name": "main" }, "visibility": {},
+                "weight": 0, "status": 1, "plugin": "core", "stage_id": LIVE_STAGE_ID,
+                "created": 0, "changed": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        import_into(&a.machine, dir.path()).await;
+        assert_eq!(
+            main_tiles(&app().db, a.tenant).await,
+            [(name, "header".to_string())]
+        );
+        assert_eq!(
+            Browser::anonymous(app(), &a.host).nav("/").await,
+            ["/", "/blog"]
+        );
     });
 }
 
