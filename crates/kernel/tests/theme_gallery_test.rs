@@ -92,12 +92,14 @@ struct Blog {
 /// The network keys (`themes_offered` and the rest) are shared with the other
 /// theme tests, which change them alone under this name. No test here writes
 /// them: each writes only its own site's keys (`theme_default`,
-/// `theme_settings.*`, `themes_extra`, `site_front_page`), which no other
-/// test reads. So a test here needs only the network keys to stay still for
-/// its turn, and the tests of this file run beside each other instead of
-/// queueing behind one exclusive turn. The reload runs under the kernel's own
-/// `lock_applying`, as every theme write here does, so one test's reload
-/// never undoes another's write.
+/// `theme_settings.*`, `themes_extra`, `site_front_page`). Every reload
+/// reads all sites' theme rows into the shared map, so a test does read the
+/// rows of the others, but it asserts only on its own site, and another
+/// site's rows never change how its own site resolves. So a test here needs
+/// only the network keys to stay still for its turn, and the tests of this
+/// file run beside each other instead of queueing behind one exclusive turn.
+/// The reload runs under the kernel's own `lock_applying`, as every theme
+/// write here does, so one test's reload never undoes another's write.
 async fn take_turn(app: &'static TestApp) {
     THEME_KEYS.hold_shared().await;
     registry::load_active(&app.db, app.state.theme()).await;
