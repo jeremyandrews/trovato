@@ -40,8 +40,10 @@ pub enum Behaviour {
     OpenInMaps,
     /// A list of places becomes a movable, zoomable map with a marker for
     /// each (`static/js/behaviours/map.js`, over Leaflet in
-    /// `static/vendor/leaflet/`). Its popups hold the `open_in_maps` menu,
-    /// so it brings that behaviour with it.
+    /// `static/vendor/leaflet/`), and a list of cards is tied to the map
+    /// beside it (the `map` spread, or a plugin's page). Its popups and those
+    /// cards hold the `open_in_maps` menu, so it brings that behaviour with
+    /// it.
     Map,
 }
 
@@ -107,6 +109,20 @@ impl Behaviour {
 
 /// Leaflet's stylesheet, served from the site (`static/vendor/leaflet/`).
 pub const MAP_STYLESHEET: &str = "/static/vendor/leaflet/leaflet.css";
+
+/// The styles of a list with its map (the `map` spread declares them too).
+const MAP_LIST_STYLESHEET: &str = "/static/css/spreads/map.css";
+
+/// The stylesheets a plugin's markup needs beside its behaviours' own: those
+/// of a list with its map, when it writes one (`data-map-list`). They come
+/// with maps switched off too, when the numbered list is the page.
+pub fn stylesheets_named_in(html: &str) -> Vec<String> {
+    if html.contains("data-map-list") {
+        vec![MAP_LIST_STYLESHEET.to_string()]
+    } else {
+        Vec::new()
+    }
+}
 
 /// Leaflet's script, which the map module loads itself, from the address
 /// the kernel writes with its version on a page with a map.

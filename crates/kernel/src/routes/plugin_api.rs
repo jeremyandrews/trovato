@@ -2135,10 +2135,13 @@ async fn themed_response(
     // so it attaches none and gains no tile server: a map there stays its
     // list of places.
     let admin_page = crate::theme::ThemeEngine::is_admin_path(path);
-    let named = if admin_page {
-        std::collections::BTreeSet::new()
+    let (named, stylesheets) = if admin_page {
+        Default::default()
     } else {
-        crate::display::behaviour::named_in(&parsed.body)
+        (
+            crate::display::behaviour::named_in(&parsed.body),
+            crate::display::behaviour::stylesheets_named_in(&parsed.body),
+        )
     };
     // The plugin's body goes in with the context, so a section menu tile can
     // list its headings; it is read, and given ids, only if one does.
@@ -2157,7 +2160,7 @@ async fn themed_response(
         crate::routes::helpers::merge_page_assets(
             state.theme(),
             &mut context,
-            &[],
+            &stylesheets,
             &crate::display::behaviour::scripts(&named),
             state.runtime().map_tiles.as_ref(),
         );

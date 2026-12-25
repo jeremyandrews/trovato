@@ -1,0 +1,42 @@
+query_id: b628_show
+label: Five places first
+description: The same places in one list, five shown first.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: b628_place
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 30
+  pager:
+    enabled: true
+    show_count: false
+    style: full
+  spread:
+    name: map
+    settings:
+      place_field: field_lat
+      longitude_field: field_lon
+  wrapper:
+    pager: show_more
+    show_more_count: 5
+  row:
+    lens: summary
+plugin: core

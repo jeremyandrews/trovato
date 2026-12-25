@@ -1,0 +1,120 @@
+# The `map` spread (docs/design/display.md, "A list with its map"): the rows
+# as numbered cards beside a map with a numbered pin for each. A grouped
+# gather gets a list and a map for each group. The place settings are the
+# `map` look's (looks/map.look.toml): a plugin field kind's value with `lat`
+# and `lon` parts, or a Float field holding the latitude with
+# `longitude_field` naming the one beside it. Without script, or with maps
+# switched off, the numbered list and its links are the page.
+label = "Map"
+description = "Numbered cards beside a map of their places, one list and map per group."
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+stylesheets = ["css/spreads/map.css"]
+
+[[settings]]
+name = "place_field"
+label = "Place field"
+help = "A field holding a point, or a number field holding the latitude. A row without a place keeps its card and has no pin."
+type = "field"
+types = ["plugin", "float"]
+default = ""
+
+[[settings]]
+name = "longitude_field"
+label = "Longitude field"
+help = "Needed when the place field is a number."
+type = "field"
+types = ["float"]
+default = ""
+
+[[settings]]
+name = "latitude_field"
+label = "Latitude field"
+help = "Empty is the place field."
+type = "field"
+types = ["float"]
+default = ""
+
+[[settings]]
+name = "label_field"
+label = "Place name field"
+help = "Empty is the point's own name, else the item's title."
+type = "field"
+types = ["text"]
+default = ""
+
+[[settings]]
+name = "side"
+label = "The map on wide screens"
+help = "On a narrow screen the map is above its list."
+type = "select"
+default = "end"
+options = [
+  { value = "end", label = "After the list" },
+  { value = "start", label = "Before the list" },
+]
+
+[[settings]]
+name = "height"
+label = "Map height"
+type = "select"
+default = "large"
+options = [
+  { value = "small", label = "Small" },
+  { value = "medium", label = "Medium" },
+  { value = "large", label = "Large" },
+]
+
+[[settings]]
+name = "numbered"
+label = "Number the cards and their pins"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "menu"
+label = "Show the directions menu"
+help = "Each card offers directions to its place in maps apps."
+type = "boolean"
+default = true
+
+[[settings]]
+name = "apple"
+label = "Link to Apple Maps"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "google"
+label = "Link to Google Maps"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "openstreetmap"
+label = "Link to OpenStreetMap"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "origin_latitude"
+label = "Directions start: latitude"
+help = "Where directions start (the house, the station). Empty: the visitor's own place."
+type = "number"
+min = -90
+max = 90
+
+[[settings]]
+name = "origin_longitude"
+label = "Directions start: longitude"
+type = "number"
+min = -180
+max = 180
+
+[[settings]]
+name = "origin_label"
+label = "Directions start: name"
+type = "text"
+max_length = 120
+default = ""
