@@ -923,6 +923,17 @@ async fn import_set(
         .into());
     }
 
+    // The main menu a site was made with gives way to one the set brings.
+    // Read off the whole set, unchanged files included.
+    let mut main_menu = crate::services::site_menu::Replacement::default();
+    for pe in parsed.values().flatten() {
+        match &pe.entity {
+            ConfigEntity::MenuLink(link) => main_menu.link(link),
+            ConfigEntity::Tile(tile) => main_menu.tile(tile),
+            _ => {}
+        }
+    }
+
     if site.is_some() || skip_unchanged {
         drop_unchanged(storage, pool, &mut parsed, &mut result).await?;
     }
@@ -936,6 +947,13 @@ async fn import_set(
         info!(total = result.total(), "Config import dry run complete");
         return Ok(result);
     }
+
+    main_menu
+        .apply(
+            pool,
+            site.unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
+        )
+        .await?;
 
     // Phase 3: save in dependency order. Everything here has already been
     // validated, so a failure means the storage layer rejected a valid entity.
