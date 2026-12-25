@@ -6,6 +6,7 @@
 // wide, in Chromium (the `light` project) and WebKit (`npm run test:webkit`).
 import { test, expect } from '@playwright/test';
 import { expectNoAxeViolations, open } from './map-helpers.mjs';
+import { setStickyBar } from './sticky-bar-setting.mjs';
 
 const WIDTHS = [390, 1440];
 const TOWNS = '/gather/b628_places';
@@ -39,21 +40,29 @@ async function expectSelected(list, number, name) {
   await expect(list.locator('.map__selected')).toHaveText(`Selected: ${number}. ${name}`);
 }
 
-/** The map's pins, once it has stopped moving, clear of each other. */
+/**
+ * The map's pins come to rest at least 24 pixels wide and clear of each
+ * other (a zoom moves them for a moment first).
+ */
 async function expectPinsApart(list) {
-  const boxes = await list.locator('.map__marker').evaluateAll((all) =>
-    all.map((m) => {
-      const b = m.getBoundingClientRect();
-      return { x: b.x + b.width / 2, y: b.y + b.height / 2, w: b.width };
-    }),
-  );
-  for (let i = 0; i < boxes.length; i += 1) {
-    expect(boxes[i].w).toBeGreaterThanOrEqual(24);
-    for (let j = i + 1; j < boxes.length; j += 1) {
-      const apart = Math.hypot(boxes[i].x - boxes[j].x, boxes[i].y - boxes[j].y);
-      expect(apart, `pins ${i} and ${j}`).toBeGreaterThanOrEqual((boxes[i].w + boxes[j].w) / 2);
-    }
-  }
+  await expect
+    .poll(() =>
+      list.locator('.map__marker').evaluateAll((all) => {
+        const pins = all.map((m) => {
+          const b = m.getBoundingClientRect();
+          return { name: m.textContent, x: b.x + b.width / 2, y: b.y + b.height / 2, r: b.width / 2 };
+        });
+        if (all[0].closest('.leaflet-zoom-anim')) return ['the map is still zooming'];
+        const wrong = pins.filter((p) => p.r < 12).map((p) => `${p.name} is small`);
+        pins.forEach((p, i) => {
+          for (const q of pins.slice(i + 1)) {
+            if (Math.hypot(p.x - q.x, p.y - q.y) < p.r + q.r) wrong.push(`${p.name} overlaps ${q.name}`);
+          }
+        });
+        return wrong;
+      }),
+    )
+    .toEqual([]);
 }
 
 /** The selected pin lies at the centre of the map, where "Show on map" put it. */
@@ -99,7 +108,7 @@ for (const width of WIDTHS) {
       const { context, page } = await open(browser, info, TOWNS, { width });
       const list = await drawn(page);
       await expect(list.locator('.map__selected')).toHaveAttribute('role', 'status');
-      await card(list, 6).getByRole('button', { name: "Show on map: Chiesa di Sant'Agostino" }).click();
+      await card(list, 6).getByRole('button', { name: /^Show on map\s*: Chiesa di Sant'Agostino$/ }).click();
       await expectSelected(list, 6, "Chiesa di Sant'Agostino");
       await expectCentred(list, 6);
       await expect(list.locator('.map__canvas')).toBeInViewport({ ratio: 0.99 });
@@ -166,6 +175,7 @@ for (const width of WIDTHS) {
       await expect(siena.locator('[data-row-number]')).toHaveText(['1', '2', '3', '4', '5', '6', '7']);
       await expect(page.locator('[data-map-list]')).toHaveCount(2);
       expect(errors).toEqual([]);
+      for (const each of [list, siena]) await expectPinsApart(each);
       await expectNoAxeViolations(page, `load more at ${width}`);
       await context.close();
     });
@@ -219,43 +229,69 @@ for (const width of WIDTHS) {
   });
 }
 
-test('on a wide screen the map stays beside its own list, clear of the sticky bar, and stops at its end', async ({ browser }, info) => {
-  const { context, page } = await open(browser, info, TOWNS, { width: 1440 });
-  const lists = [await drawn(page, 1), await drawn(page, 0)];
-  lists.reverse();
-  const boxes = async () => {
-    const out = [];
-    for (const list of lists) {
-      out.push({
-        list: await list.locator('[data-rows-list]').boundingBox(),
-        map: await list.locator('[data-behaviour="map"]').boundingBox(),
-      });
-    }
-    return out;
-  };
-  const start = await boxes();
-  expect(start[0].map.x, 'beside the list').toBeGreaterThanOrEqual(start[0].list.x + start[0].list.width);
-  const height = await page.evaluate(() => document.documentElement.scrollHeight);
-  let stuck = 0;
-  for (let y = 0; y <= height; y += 150) {
-    await page.evaluate((top) => window.scrollTo({ top, behavior: 'instant' }), y);
-    // The bar shows or hides on an intersection, a frame after the scroll.
-    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
-    const bar = await page.locator('[data-sticky-bar]').evaluate((b) => (b.hidden ? 0 : b.getBoundingClientRect().bottom));
-    for (const { list, map } of await boxes()) {
-      // Never beside another town's list, whatever the scroll.
-      expect(map.y).toBeGreaterThanOrEqual(list.y - 1);
-      expect(map.y + map.height).toBeLessThanOrEqual(list.y + list.height + 1);
-      // Its list scrolled past the bar with room left: the map is in view.
-      if (bar > 0 && list.y < bar && list.y + list.height > bar + 16 + map.height) {
-        stuck += 1;
-        expect(map.y).toBeGreaterThanOrEqual(bar);
-        expect(map.y + map.height).toBeLessThanOrEqual(900);
+test.describe('with the sticky bar on', () => {
+  test.afterAll(async ({ browser }, info) => {
+    if (['light', 'webkit'].includes(info.project.name)) await setStickyBar(browser, info, false);
+  });
+
+  test('on a wide screen the map stays beside its own list, clear of the sticky bar, and stops at its end', async ({ browser }, info) => {
+    await setStickyBar(browser, info, true);
+    const { context, page } = await open(browser, info, TOWNS, { width: 1440 });
+    const lists = [await drawn(page, 1), await drawn(page, 0)];
+    lists.reverse();
+    const boxes = async () => {
+      const out = [];
+      for (const list of lists) {
+        out.push({
+          list: await list.locator('[data-rows-list]').boundingBox(),
+          map: await list.locator('[data-behaviour="map"]').boundingBox(),
+        });
+      }
+      return out;
+    };
+    const start = await boxes();
+    expect(start[0].map.x, 'beside the list').toBeGreaterThanOrEqual(start[0].list.x + start[0].list.width);
+    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    let stuck = 0;
+    for (let y = 0; y <= height; y += 150) {
+      await page.evaluate((top) => window.scrollTo({ top, behavior: 'instant' }), y);
+      // The bar shows or hides on an intersection, a frame after the scroll.
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      const bar = await page.locator('[data-sticky-bar]').evaluate((b) => (b.hidden ? 0 : b.getBoundingClientRect().bottom));
+      for (const { list, map } of await boxes()) {
+        // Never beside another town's list, whatever the scroll.
+        expect(map.y).toBeGreaterThanOrEqual(list.y - 1);
+        expect(map.y + map.height).toBeLessThanOrEqual(list.y + list.height + 1);
+        // Its list scrolled past the bar with room left: the map is in view.
+        if (bar > 0 && list.y < bar && list.y + list.height > bar + 16 + map.height) {
+          stuck += 1;
+          expect(map.y).toBeGreaterThanOrEqual(bar);
+          expect(map.y + map.height).toBeLessThanOrEqual(900);
+        }
       }
     }
-  }
-  expect(stuck, 'the map was seen stuck beside its list').toBeGreaterThan(0);
-  await context.close();
+    expect(stuck, 'the map was seen stuck beside its list').toBeGreaterThan(0);
+    await context.close();
+  });
+
+  test('on a phone "Show on map" brings the map clear of the bar', async ({ browser }, info) => {
+    await setStickyBar(browser, info, true);
+    const { context, page } = await open(browser, info, TOWNS, { width: 390 });
+    const list = await drawn(page);
+    await card(list, 6).locator('[data-map-show]').scrollIntoViewIfNeeded();
+    const bar = page.locator('[data-sticky-bar]');
+    await expect(bar).toBeVisible();
+    await card(list, 6).locator('[data-map-show]').click();
+    await expectSelected(list, 6, "Chiesa di Sant'Agostino");
+    await expect(list.locator('.map__canvas')).toBeInViewport({ ratio: 0.99 });
+    await expect
+      .poll(async () => {
+        const [map, over] = [await list.locator('.map__canvas').boundingBox(), await bar.boundingBox()];
+        return map.y - over.y - over.height;
+      })
+      .toBeGreaterThanOrEqual(0);
+    await context.close();
+  });
 });
 
 test('on a phone the map is above its list', async ({ browser }, info) => {

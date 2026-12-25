@@ -12,6 +12,7 @@
 // site builder would, and off again after.
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { setStickyBar } from './sticky-bar-setting.mjs';
 
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'];
 const TOTAL = 21;
@@ -46,25 +47,6 @@ async function open(browser, info, path, { width = 1440, blockScripts = false, .
   const response = await page.goto(path, { waitUntil: 'networkidle' });
   expect(response.status(), path).toBe(200);
   return { context, page, errors };
-}
-
-/** The sticky bar on or off, through the customise screen. */
-async function setStickyBar(browser, info, on) {
-  const context = await browser.newContext({ baseURL: info.project.use.baseURL, storageState: '.auth/admin.json' });
-  const page = await context.newPage();
-  const response = await page.goto('/admin/appearance/customise?theme=stock');
-  expect(response.status()).toBe(200);
-  const box = page.locator('#customise-sticky-bar');
-  if ((await box.isChecked()) !== on) await box.setChecked(on);
-  // The save answers with a redirect to the screen saying so; wait for it,
-  // or the next visit races the post.
-  await Promise.all([
-    page.waitForURL(/said=saved/),
-    page.locator('button[name="op"][value^="save"]').first().click(),
-  ]);
-  await page.goto('/admin/appearance/customise?theme=stock');
-  await expect(page.locator('#customise-sticky-bar')).toBeChecked({ checked: on });
-  await context.close();
 }
 
 test.beforeAll(async ({ browser }, info) => {

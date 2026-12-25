@@ -2200,6 +2200,10 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 
 .map-list__map { scroll-margin-block: 0.5rem; }
 
+/* The card is the frame: a lens that spaces and rules its rows (`summary`)
+   adds none of its own inside it. */
+.map-list__body > .lens { padding-block: 0; border-block: 0; }
+
 /* Without a number the card is its body alone. */
 .map-list__body:only-child { grid-column: 1 / -1; }
 
@@ -2265,7 +2269,9 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 /* A pin of a list: only its round button takes a tap, wherever it was moved
    to, never the square Leaflet keeps on the place. */
 .map__pin--card.leaflet-marker-icon.leaflet-interactive { pointer-events: none; }
-.map__pin--card .map__marker { pointer-events: auto; }
+/* Moved apart at once: a theme's button transition would slide the pins
+   through each other. */
+.map__pin--card .map__marker { pointer-events: auto; transition: none; }
 
 /* The selected pin is larger, dark and ringed (44 px with its ring:
    SELECTED_PIN in map.js), centred on its place. */
