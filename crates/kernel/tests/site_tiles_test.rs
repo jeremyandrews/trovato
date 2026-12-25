@@ -584,6 +584,8 @@ fn shows(html: &str, name: &str) -> bool {
 #[test]
 fn an_owner_manages_a_tile_and_only_that_site_shows_it() {
     run_test(async {
+        common::ensure_plugin_tables(app(), "trovato_audit_log");
+        app().ensure_plugin_enabled("trovato_audit_log").await;
         let (a, b) = (seed_site("bg151a").await, seed_site("bg151b").await);
         let name = format!("notice_{}", suffix());
         let body = |text: &str| json!({ "body": text, "format": "filtered_html" });
