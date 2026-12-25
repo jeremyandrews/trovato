@@ -44,8 +44,6 @@ use crate::state::AppState;
 use crate::tap::UserContext;
 use crate::theme::settings::{Sidebar, Signature};
 
-use super::helpers::inject_site_context;
-
 /// How long a server trusts its cached front page path without a cache
 /// generation bump: the bound on staleness when Redis cannot be reached, or
 /// when the value was written straight into `site_config`.
@@ -107,7 +105,20 @@ pub(crate) async fn render_front_page(
     if let Some(ref requested_path) = requested_path {
         context.insert("requested_path", requested_path);
     }
-    inject_site_context(state, session, &mut context, "/").await;
+    // The listing goes in with the context, so a section menu tile can list
+    // its headings (a grouped listing's group labels); it is read, and given
+    // ids, only if one does.
+    let sections = crate::content::headings::PageSections::new(content);
+    super::helpers::inject_site_context_with_sections(
+        state,
+        session,
+        &viewer,
+        &mut context,
+        "/",
+        Some(&sections),
+    )
+    .await;
+    let (content, headings) = sections.into_parts();
     if let Some(aside) = aside {
         prepend_to_region(&mut context, "sidebar", &aside);
     }
@@ -125,7 +136,12 @@ pub(crate) async fn render_front_page(
         &content,
         &mut context,
     ) {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => match &headings {
+            Some(headings) => {
+                Html(crate::content::headings::settle(html, headings)).into_response()
+            }
+            None => Html(html).into_response(),
+        },
         Err(e) => {
             tracing::error!(error = %e, "failed to render the front page");
             super::helpers::render_server_error("The front page could not be displayed.")

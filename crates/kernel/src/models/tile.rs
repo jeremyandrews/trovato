@@ -463,6 +463,95 @@ pub fn parse_gather_tile_items(typed: &str) -> std::result::Result<u32, &'static
         .ok_or(GATHER_TILE_ITEMS_ERROR)
 }
 
+/// A `section_menu` tile's settings (B626), read from its config:
+/// `max_level`, the deepest heading it lists (2, the default, or 3), and
+/// `min_sections`, the fewest headings a page must have for it to be drawn
+/// (default 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionMenuSettings {
+    /// 2 for second level headings only, 3 for second and third.
+    pub max_level: u8,
+    /// The fewest sections that draw the menu.
+    pub min_sections: u32,
+}
+
+impl Default for SectionMenuSettings {
+    fn default() -> Self {
+        Self {
+            max_level: 2,
+            min_sections: SECTION_MENU_DEFAULT_MIN,
+        }
+    }
+}
+
+/// The fewest sections a `section_menu` tile draws for when its config
+/// names none.
+pub const SECTION_MENU_DEFAULT_MIN: u32 = 2;
+
+/// The values a `section_menu` tile's `min_sections` may take.
+const SECTION_MENU_MIN: std::ops::RangeInclusive<u32> = 1..=50;
+
+/// Why a section menu's heading levels were refused, worded for whoever set
+/// them.
+pub const SECTION_MENU_LEVEL_ERROR: &str =
+    "Headings must be 2 (second level only) or 3 (second and third level).";
+
+/// Why a section menu's fewest sections was refused, worded for whoever set
+/// it.
+pub const SECTION_MENU_MIN_ERROR: &str =
+    "The fewest sections must be a whole number between 1 and 50.";
+
+/// A `section_menu` tile's settings from its config, each absent one its
+/// default.
+///
+/// # Errors
+///
+/// [`SECTION_MENU_LEVEL_ERROR`] or [`SECTION_MENU_MIN_ERROR`] when a value
+/// is out of range or not a whole number.
+pub fn section_menu_settings(
+    config: &serde_json::Value,
+) -> std::result::Result<SectionMenuSettings, &'static str> {
+    let mut settings = SectionMenuSettings::default();
+    match config.get("max_level") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(value) => {
+            settings.max_level = value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| matches!(n, 2 | 3))
+                .ok_or(SECTION_MENU_LEVEL_ERROR)?;
+        }
+    }
+    match config.get("min_sections") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(value) => {
+            settings.min_sections = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| SECTION_MENU_MIN.contains(n))
+                .ok_or(SECTION_MENU_MIN_ERROR)?;
+        }
+    }
+    Ok(settings)
+}
+
+/// The fewest sections typed into the tile form; left blank, the default.
+///
+/// # Errors
+///
+/// [`SECTION_MENU_MIN_ERROR`] when the text is not a whole number from 1 to 50.
+pub fn parse_section_menu_min(typed: &str) -> std::result::Result<u32, &'static str> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Ok(SECTION_MENU_DEFAULT_MIN);
+    }
+    typed
+        .parse::<u32>()
+        .ok()
+        .filter(|n| SECTION_MENU_MIN.contains(n))
+        .ok_or(SECTION_MENU_MIN_ERROR)
+}
+
 /// Simple glob-style path matching (supports trailing `*` only).
 fn path_matches(pattern: &str, path: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix('*') {
@@ -714,5 +803,35 @@ mod tests {
         for bad in ["0", "51", "-3", "five", "2.5"] {
             assert!(parse_gather_tile_items(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_section_menu_lists_second_level_headings_and_needs_two_by_default() {
+        assert_eq!(
+            section_menu_settings(&serde_json::json!({})).unwrap(),
+            SectionMenuSettings {
+                max_level: 2,
+                min_sections: 2
+            }
+        );
+        assert_eq!(
+            section_menu_settings(&serde_json::json!({ "max_level": 3, "min_sections": 5 }))
+                .unwrap(),
+            SectionMenuSettings {
+                max_level: 3,
+                min_sections: 5
+            }
+        );
+        for bad in [
+            serde_json::json!({ "max_level": 4 }),
+            serde_json::json!({ "max_level": "3" }),
+            serde_json::json!({ "min_sections": 0 }),
+            serde_json::json!({ "min_sections": 51 }),
+        ] {
+            assert!(section_menu_settings(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_section_menu_min(" "), Ok(2));
+        assert_eq!(parse_section_menu_min("3"), Ok(3));
+        assert!(parse_section_menu_min("0").is_err());
     }
 }

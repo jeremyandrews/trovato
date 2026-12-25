@@ -44,6 +44,65 @@ form alteration`, `discarded a plugin's alteration of an account form`,
 plugin template`, each of which names the plugin. `trovato plugin list` also
 lists every skipped route with its reason.
 
+## Every file belongs to a media item: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back.
+
+**What changed:**
+
+- Every permanent file now belongs to one media item: an image, a document, a
+  video or an audio item. The upgrade makes the items: titled with the file's
+  name, authored by the person who uploaded the file, and carrying its alt
+  text. A file whose uploader has no account on its site gets that site's
+  `system` account as the author. An image with no alt text, or marked
+  decorative with an empty one, starts unpublished. That hides it nowhere: a
+  file still shows wherever an item uses it. Temporary uploads are left alone.
+- Items of the `media` content type that `trovato_media` used to add become
+  media items in place, with their ids and revisions. The plugin adds that
+  content type to no new site. If the last release made an image item for a file
+  that an old `media` item already had, and nobody changed or used it, that item
+  is removed.
+- The media permissions have new names, and every role that held an old one
+  holds the new one: `create media content` is `create media`, `edit media
+  content` is `edit any media`, `delete media content` is `delete any media`,
+  and `view media content` is gone. Roles with `access files`, roles that write
+  content, and each site's `owner` are also given the media permissions that
+  match what they could do with files before. Check them under
+  **People > Permissions**; a role that is not to have one can have it taken
+  away.
+- The public grid at `/media` is gone, and so is its gather `media_browser`, so
+  the address answers 404. The media library will take it in a later release.
+  Remove any menu link to it.
+- A published item of the old `media` type that no other item uses is no longer
+  public, and neither is its file: a media item shows through the items that
+  use it, and has no public page of its own. An image placed only in a tile, by
+  its address, is one. The upgrade warns with the number of such items.
+- Until the release that serves files through their media items, a page that
+  shows an item of the old `media` type through a reference field loses the
+  picture for visitors when the page is next saved, and a page made after the
+  upgrade does not show it to them. Until then, put the image in a File field
+  of the page, or do not edit such pages. Pages with File fields and with
+  images in their text are not affected.
+- If a site had a content type of its own named `image`, `document`, `video` or
+  `audio`, it is untouched, and the media type is named `media_image` and so
+  on. The upgrade warns about it.
+
+**What to do:**
+
+1. Take a backup of the database.
+2. Stop every server, then run `trovato migrate` with the new version and start
+   it. The old version refuses to become ready once the new one has migrated.
+   Files are moved in batches of 10,000. If the upgrade is interrupted, run it
+   again: it starts over from the first file, and what was already moved stays
+   moved.
+3. If it fails on its last check, it names what is wrong. Correct it and run
+   it again.
+
+There is no need to run `trovato references rebuild` after this upgrade: it
+fills the index of which items use which, including images placed in text by
+their `/files/` address.
+
 ## A moderation workflow with a state nothing leads to is no longer used
 
 **Who this affects:** a site that has imported a `moderation.workflows` variable

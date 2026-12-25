@@ -60,6 +60,10 @@ pub(crate) fn check(
             crate::models::tile::switcher_languages(&tile.config)
                 .map_err(|message| format!("the tile {}: {message}", tile.machine_name))?;
         }
+        if tile.tile_type == "section_menu" {
+            crate::models::tile::section_menu_settings(&tile.config)
+                .map_err(|message| format!("the tile {}: {message}", tile.machine_name))?;
+        }
     }
     Ok(())
 }

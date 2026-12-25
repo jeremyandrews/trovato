@@ -22,7 +22,7 @@ and `trovato plugin disable <name>`.
 | `trovato_content_translation` | Translations of an item's fields | [Content translation](content-translation.md) |
 | `trovato_image_styles` | Resized copies of images, made on demand | [Image styles](image-styles.md) |
 | `trovato_locale` | Translations of the interface's strings | [Interface translation](locale.md) |
-| `trovato_media` | Media items wrapping uploaded files | [Media items](../media.md) |
+| `trovato_media` | Media types and the media permissions | [Media items](../media.md) |
 | `trovato_page_builder` | Visual page composition | [Page builder](../page-builder.md) |
 | `trovato_redirects` | Redirects from old addresses to new ones | [Redirects](redirects.md) |
 | `trovato_scheduled_publishing` | Publish and unpublish items at a set time | [Scheduled publishing](../scheduled-publishing.md) |

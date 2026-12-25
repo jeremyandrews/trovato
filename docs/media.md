@@ -1,8 +1,21 @@
 # Media items
 
-The `trovato_media` plugin declares the `media` item type: `field_file` (File,
-required), `field_alt_text` (Text), `field_caption` (Text, long) and
-`field_credit` (Text).
+Every permanent file belongs to one media item: an item of kind `media` with a
+title, an author, revisions and fields of its own. The `trovato_media` plugin
+ships five types: `image`, `document`, `video`, `audio` and `remote_video`. A
+file attached to an item through a File field gets its media item when the item
+is saved. Who may see and change media items is in
+[Admin permissions](admin-permissions.md#media-items).
+
+A published image needs alt text or the decorative mark.
+
+## The `media` type of an older site
+
+Before media items, the plugin declared a content type named `media`. A site
+that had it keeps it as a sixth media type, which accepts any file:
+`field_file` (File, required), `field_alt_text` (Text), `field_caption` (Text,
+long), `field_credit` (Text) and `decorative`. A new site does not have it. The
+two sections below are about this type.
 
 ## How a media item's page renders
 
@@ -26,7 +39,7 @@ These come from the `media_figure` look and its `alt_field`,
 
 ## Referenced media items
 
-A page whose `RecordReference` field points at a media item gets one
+A page whose `RecordReference` field points at an item of this type gets one
 `referenced_items.<field>` entry per item the viewer may view, with the keys
 `id`, `title`, `type`, `url`, `files`, `image`, `caption` and `credit`.
 `caption` is filtered HTML and `credit` is plain text; each is null when empty.

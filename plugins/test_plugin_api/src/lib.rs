@@ -89,6 +89,8 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         // `/tpa/form`, which does not ask: the two together are what proves
         // theming is opt-in rather than the new default.
         MenuRoute::route("GET", "/tpa/themed", "show_themed").title("A themed page"),
+        // A themed page with sections, for a section menu tile (B626).
+        MenuRoute::route("GET", "/tpa/sections", "show_sections").title("A page with sections"),
         // A themed page holding the kernel's map markup (B627): the kernel
         // attaches the map behaviour and lets this page load tiles.
         MenuRoute::route("GET", "/tpa/map", "show_map").title("Places to visit"),
@@ -158,6 +160,7 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
         "submit_pipeline_form" => submit_pipeline_form(&request),
         "show_tree" => show_tree(),
         "show_themed" => show_themed(),
+        "show_sections" => show_sections(),
         "show_map" => show_map(&request),
         "send_message" => send_message(),
         "show_themed_message" => show_themed_message(),
@@ -288,6 +291,18 @@ fn show_themed() -> ApiResponse {
     ApiResponse::themed(
         "A Themed Plugin Page",
         "<p id=\"plugin-content\">content from the plugin</p>",
+    )
+}
+
+/// A themed page with three second level headings and a third level one,
+/// one of them with an id of its own, for a section menu tile (B626).
+fn show_sections() -> ApiResponse {
+    ApiResponse::themed(
+        "A Page With Sections",
+        "<h2>Getting there</h2><p>By train.</p>\
+         <h3>From the station</h3><p>On foot.</p>\
+         <h2 id=\"where-to-stay\">Staying</h2><p>A hotel.</p>\
+         <h2>Going home</h2><p>By train again.</p>",
     )
 }
 
@@ -802,8 +817,9 @@ mod tests {
     fn the_menu_declares_its_page_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "route").collect();
-        // 18, the map page (B627), and the script and SVG answers (B364).
-        assert_eq!(api.len(), 21);
+        // 18, the map page (B627), the section page (B626), and the script and
+        // SVG answers (B364).
+        assert_eq!(api.len(), 22);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
         assert!(api.iter().any(|m| m.callback == "show_map"));
         assert_eq!(

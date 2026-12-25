@@ -1,37 +1,22 @@
 //! Media plugin for Trovato.
 //!
-//! Provides a "media" content type wrapping file_managed with
-//! alt text, caption, and credit fields.
+//! Ships the default media types (image, document, video, audio and remote
+//! video), as configuration in its migrations, and declares the media
+//! permissions. A media item is an item of kind `media`, decided by the
+//! kernel's media rule (`crates/kernel/src/access/media.rs`), which no plugin's
+//! `tap_item_access` answer reaches, so this plugin gives none.
+//!
+//! It used to declare a content type `media`. The files move (BG15 part 5)
+//! made that type of a site that had it a media type, in place, so it is
+//! declared no more: a new install has the five default types only.
 
 use trovato_sdk::prelude::*;
 
-#[plugin_tap]
-pub fn tap_item_info() -> Vec<ContentTypeDefinition> {
-    vec![ContentTypeDefinition {
-        machine_name: "media".into(),
-        label: "Media".into(),
-        description: "A media entity with file, alt text, caption, and credit".into(),
-        title_label: None,
-        fields: vec![
-            FieldDefinition::new("field_file", FieldType::File)
-                .required()
-                .label("File"),
-            FieldDefinition::new("field_alt_text", FieldType::Text { max_length: None })
-                .label("Alt Text"),
-            FieldDefinition::new("field_caption", FieldType::TextLong).label("Caption"),
-            FieldDefinition::new("field_credit", FieldType::Text { max_length: None })
-                .label("Credit"),
-        ],
-    }]
-}
-
 /// The media permissions (BG15 part 4), read by the kernel's media rule
-/// (`crates/kernel/src/access/media.rs`), and the four per type permissions of
-/// the older `media` content type, which stay until the files move into media
-/// renames the role grants that hold them.
+/// (`crates/kernel/src/access/media.rs`).
 #[plugin_tap]
 pub fn tap_perm() -> Vec<PermissionDefinition> {
-    let mut perms = vec![
+    vec![
         PermissionDefinition::new(
             "access media overview",
             "See the media library and every media item of the site, published or not",
@@ -52,34 +37,17 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
             "administer media types",
             "Add and edit media types and their fields",
         ),
-    ];
-    perms.extend(PermissionDefinition::crud_for_type("media"));
-    perms
+    ]
 }
 
-#[plugin_tap]
-pub fn tap_item_access(input: ItemAccessInput) -> AccessResult {
-    if input.item_type != "media" {
-        return AccessResult::Neutral;
-    }
-    // The author's own media, for a signed-in author only. The anonymous
-    // visitor's id is the nil uuid, which is also the author of every media
-    // item written without one (config import, the CLI), so comparing ids
-    // alone granted every such draft, and its file, to anonymous visitors.
-    // The explicit unpublished grant: the author's own drafts too, which a
-    // plain Grant does not open (B411).
-    if input.user_authenticated && input.user_id == input.author_id {
-        return AccessResult::GrantUnpublished;
-    }
-    AccessResult::Neutral
-}
-
+/// The kernel's file list, under the permission its route asks for. `/media`
+/// is not listed: the public grid went with the files move, and the media
+/// library takes the path later.
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuDefinition> {
     vec![
-        MenuDefinition::new("/media", "Media").permission("access content"),
         MenuDefinition::new("/admin/media", "Media")
-            .permission("view media content")
+            .permission("access files")
             .parent("/admin"),
     ]
 }
@@ -91,14 +59,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn item_info_returns_one_type() {
-        let types = __inner_tap_item_info();
-        assert_eq!(types.len(), 1);
-        assert_eq!(types[0].machine_name, "media");
-    }
-
-    #[test]
-    fn perm_returns_the_media_permissions_and_the_four_old_ones() {
+    fn perm_returns_the_eight_media_permissions() {
         let perms = __inner_tap_perm();
         let names: Vec<&str> = perms.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
@@ -112,75 +73,15 @@ mod tests {
                 "delete any media",
                 "administer media",
                 "administer media types",
-                "view media content",
-                "create media content",
-                "edit media content",
-                "delete media content",
             ]
         );
     }
 
     #[test]
-    fn fields_has_file_required() {
-        let types = __inner_tap_item_info();
-        let file_field = types[0]
-            .fields
-            .iter()
-            .find(|f| f.field_name == "field_file")
-            .unwrap();
-        assert!(file_field.required);
-    }
-
-    fn access_input(
-        item_type: &str,
-        operation: &str,
-        author_id: Uuid,
-        user_id: Uuid,
-    ) -> ItemAccessInput {
-        ItemAccessInput {
-            item_id: Uuid::nil(),
-            item_type: item_type.into(),
-            author_id,
-            operation: operation.into(),
-            user_id,
-            user_authenticated: true,
-            user_permissions: vec![],
-            stage_id: None,
-            stage_machine_name: None,
-            status: Some(0),
-            fields: Default::default(),
-        }
-    }
-
-    #[test]
-    fn access_grant_for_author() {
-        let author = Uuid::nil();
-        let input = access_input("media", "edit", author, author);
-        assert_eq!(
-            __inner_tap_item_access(input),
-            AccessResult::GrantUnpublished
-        );
-    }
-
-    #[test]
-    fn access_neutral_for_anonymous_on_media_without_an_author() {
-        // Anonymous carries the nil id, the author of media written with no
-        // author: that is no authorship, so the role rules decide.
-        let mut input = access_input("media", "view", Uuid::nil(), Uuid::nil());
-        input.user_authenticated = false;
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Neutral);
-    }
-
-    #[test]
-    fn access_neutral_for_non_media() {
-        let input = access_input("blog", "edit", Uuid::nil(), Uuid::nil());
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Neutral);
-    }
-
-    #[test]
-    fn menu_returns_two_routes() {
+    fn menu_returns_the_file_list_only() {
         let menus = __inner_tap_menu();
-        assert_eq!(menus.len(), 2);
-        assert_eq!(menus[0].path, "/media");
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0].path, "/admin/media");
+        assert_eq!(menus[0].permission, "access files");
     }
 }
