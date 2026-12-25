@@ -187,10 +187,10 @@ implicitly, like every permission here.
 A media item (an image, a document, a video, an audio file or a remote video,
 an item of kind `media`) is decided by its own rule, never by the content
 permissions: `view any content` and `edit any content` do not reach it. The
-`trovato_media` plugin declares the eight media permissions. No role holds
-them by default yet; the files move into media later, and that change grants
-them in place of the older `view media content`, `create media content`,
-`edit media content` and `delete media content`, which stay until then.
+`trovato_media` plugin declares the eight media permissions. On a hosted site
+the `owner` role holds all but `administer media types`, and the `author` role
+holds the four of someone who uploads: `access media overview`, `create media`,
+`edit own media` and `delete own media`.
 
 | Permission | Grants |
 |---|---|

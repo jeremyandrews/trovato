@@ -6,8 +6,9 @@
 //! holding nothing, plus a hosted network with one site and an account of that
 //! site. It is then migrated on. Every account's effective permissions must be
 //! the same before and after: the two administrators hold the `administrator`
-//! role and the column is gone, everyone else holds exactly what they held. The
-//! table of before and after is printed (`--nocapture`).
+//! role and the column is gone, everyone else holds exactly what they held,
+//! and the two media permissions the files move (BG15f) gives a role that
+//! writes content. The table of before and after is printed (`--nocapture`).
 //!
 //! Requires Postgres (a user allowed to create a database). Touches no other
 //! database, and drops the scratch one when it ends.
@@ -280,8 +281,12 @@ async fn run(database: &str, existing: Existing) {
         };
         // An administrator holds everything, so what a role lists on top of that
         // (a reused role's own grant) changes nothing for them.
-        let equal = now.everything == was.everything
-            && (now.everything || now.from_roles == was.from_roles);
+        let mut expected = was.from_roles.clone();
+        if expected.contains("edit any content") {
+            expected.extend(["create media", "edit own media"].map(String::from));
+        }
+        let equal =
+            now.everything == was.everything && (now.everything || now.from_roles == expected);
         println!(
             "{:<8} {:<34} {:<34} {}",
             name,
