@@ -160,7 +160,20 @@ async fn make_user(db: &PgPool, made: &Arc<Mutex<Vec<Uuid>>>) -> Uuid {
 }
 
 impl World {
+    /// A world on a database other tests share. Its fields are not marked
+    /// filterable: the statistics built for such a field are dropped with the
+    /// type, and a query another process is planning on `item` at that moment
+    /// fails ("cache lookup failed for statistics object").
     async fn new(app: &'static TestApp) -> Self {
+        Self::build(app, false).await
+    }
+
+    /// A world whose fields are indexed, for a database of its own.
+    async fn indexed(app: &'static TestApp) -> Self {
+        Self::build(app, true).await
+    }
+
+    async fn build(app: &'static TestApp, filterable: bool) -> Self {
         let sfx = Uuid::now_v7().simple().to_string();
         let sfx = sfx[sfx.len() - 12..].to_string();
         let mut world = Self {
@@ -190,14 +203,14 @@ impl World {
                 json!({ "fields": [
                     { "field_name": "color", "field_type": { "Text": { "max_length": 60 } },
                       "label": "Colour", "required": false, "cardinality": 1,
-                      "settings": { "filterable": true } },
+                      "settings": { "filterable": filterable } },
                     { "field_name": "size", "field_type": { "Text": { "max_length": 60 } },
                       "label": "Size", "required": false, "cardinality": 1,
-                      "settings": { "filterable": true } },
+                      "settings": { "filterable": filterable } },
                     { "field_name": "tags",
                       "field_type": { "CategoryReference": world.category },
                       "label": "Tags", "required": false, "cardinality": -1,
-                      "settings": { "filterable": true } },
+                      "settings": { "filterable": filterable } },
                 ] }),
             )
             .await
@@ -679,7 +692,7 @@ fn the_indexed_lists_follow_the_same_rule() {
             app.db.close().await;
             drop(db);
         });
-        let world = World::new(app).await;
+        let world = World::indexed(app).await;
         field_index::reconcile_and_drain(&app.db, app.state.content_types(), app.state.gather())
             .await
             .expect("build the indexes");
