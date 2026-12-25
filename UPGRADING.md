@@ -23,7 +23,9 @@ cannot be undone by putting the old version back.
   file still shows wherever an item uses it. Temporary uploads are left alone.
 - Items of the `media` content type that `trovato_media` used to add become
   media items in place, with their ids and revisions. The plugin adds that
-  content type to no new site.
+  content type to no new site. If the last release made an image item for a file
+  that an old `media` item already had, and nobody changed or used it, that item
+  is removed.
 - The media permissions have new names, and every role that held an old one
   holds the new one: `create media content` is `create media`, `edit media
   content` is `edit any media`, `delete media content` is `delete any media`,
@@ -55,7 +57,8 @@ cannot be undone by putting the old version back.
 2. Stop every server, then run `trovato migrate` with the new version and start
    it. The old version refuses to become ready once the new one has migrated.
    Files are moved in batches of 10,000. If the upgrade is interrupted, run it
-   again and it goes on where it stopped.
+   again: it starts over from the first file, and what was already moved stays
+   moved.
 3. If it fails on its last check, it names what is wrong. Correct it and run
    it again.
 

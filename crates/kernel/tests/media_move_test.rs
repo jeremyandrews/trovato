@@ -367,6 +367,32 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
     let db = before_the_move("bg15f_move", true).await;
     let pool = db.pool();
     let old_site = site(pool, "bg15f_before").await;
+    // As the release before the move made a site: no role of it has a media
+    // permission, and one of its own types is named like a permission's end.
+    sqlx::query(
+        "DELETE FROM role_permissions p USING roles r WHERE r.id = p.role_id \
+           AND r.tenant_id = $1 AND (p.permission LIKE '% media' OR p.permission = 'access media overview')",
+    )
+    .bind(old_site)
+    .execute(pool)
+    .await
+    .unwrap();
+    for name in ["owner", "author"] {
+        assert!(
+            !grants(pool, old_site, name)
+                .await
+                .iter()
+                .any(|p| p.contains("media")),
+            "{name} before the move"
+        );
+    }
+    sqlx::query(
+        "INSERT INTO site_item_type (tenant_id, type, label) VALUES ($1, 'comments', 'Comments')",
+    )
+    .bind(old_site)
+    .execute(pool)
+    .await
+    .unwrap();
     let ann = account(pool, "bg15f_ann", NETWORK).await;
 
     let seed = |name, mime, alt| Seed {
@@ -728,7 +754,11 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
             "{name}"
         );
     }
-    assert_eq!(media_grants(pool, "bg15f_reader").await, set(&[]));
+    assert_eq!(
+        media_grants(pool, "bg15f_reader").await,
+        set(&[]),
+        "`edit own comments` writes no content here, whatever a site names its types"
+    );
     let old: i64 =
         sqlx::query_scalar("SELECT count(*) FROM role_permissions WHERE permission = ANY($1)")
             .bind(
@@ -1052,6 +1082,245 @@ async fn the_move_makes_the_types_it_needs_and_leaves_a_sites_own_alone() {
             .unwrap();
     }
     assert_eq!(rules("image").await, before);
+}
+
+/// The release before the move gave a file a media item of its own whenever an
+/// old `media` item holding it was saved. The `media` item takes the file back,
+/// that one goes, and every old item is still saved. The move runs here one
+/// row at a time, is started again, and leaves no reference nothing holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_media_items_take_their_files_back_and_still_save() {
+    let db = before_the_move("bg15f_back", true).await;
+    let pool = db.pool();
+    let ann = account(pool, "bg15f_ann", NETWORK).await;
+    let picture = |name| Seed {
+        name,
+        mime: "image/png",
+        status: 1,
+        alt: None,
+        owner: ann,
+        tenant: NETWORK,
+    };
+    let old = |id: Uuid| json!({ "field_file": id.to_string(), "field_alt_text": "Words" });
+    let adopted = file(pool, picture("adopted.png")).await;
+    let edited = file(pool, picture("edited.png")).await;
+    let shared = file(pool, picture("shared.png")).await;
+    let logo = file(pool, picture("logo.png")).await;
+    let hidden = file(pool, picture("hidden.png")).await;
+    let malformed = file(pool, picture("malformed.png")).await;
+
+    let mut items = Vec::new();
+    for id in [adopted, edited, shared, shared, logo] {
+        items.push(item(pool, "media", ann, NETWORK, 1, &[old(id)], &[id]).await);
+    }
+    let secret = item(pool, "media", ann, NETWORK, 0, &[old(hidden)], &[hidden]).await;
+    let broken = item(
+        pool,
+        "media",
+        ann,
+        NETWORK,
+        1,
+        &[json!({ "field_file": format!("{{{malformed}") })],
+        &[],
+    )
+    .await;
+    // What the earlier release made: untouched, given words since, and chosen
+    // as a site's image.
+    let mut made = Vec::new();
+    for (id, fields) in [
+        (adopted, json!({ "file": adopted.to_string() })),
+        (edited, json!({ "file": edited.to_string(), "alt": "Mine" })),
+        (logo, json!({ "file": logo.to_string() })),
+    ] {
+        let revisions = vec![fields; if id == edited { 2 } else { 1 }];
+        let owner = item(pool, "image", ann, NETWORK, 0, &revisions, &[id]).await;
+        sqlx::query("UPDATE file_managed SET media_id = $1 WHERE id = $2")
+            .bind(owner)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        made.push(owner);
+    }
+    sqlx::query("INSERT INTO site_config (key, value) VALUES ('theme_settings.stock', $1)")
+        .bind(json!({ "values": { "logo": made[2].to_string() } }))
+        .execute(pool)
+        .await
+        .unwrap();
+
+    item_type(
+        pool,
+        "bg15f_page",
+        "core",
+        json!([
+            { "field_name": "field_files", "field_type": "File", "label": "Files", "cardinality": -1 },
+            { "field_name": "field_media", "field_type": { "RecordReference": "media" }, "label": "Media" }
+        ]),
+    )
+    .await;
+    let page = item(
+        pool,
+        "bg15f_page",
+        ann,
+        NETWORK,
+        1,
+        &[json!({
+            "field_files": [adopted.to_string()],
+            "field_media": format!("{{{secret}")
+        })],
+        &[adopted],
+    )
+    .await;
+    // The rows as they were, and one the page's values no longer hold.
+    for (target, field) in [(made[0], "field_files"), (secret, "field_media")] {
+        sqlx::query(
+            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                         source_live_published, tenant_id) \
+             VALUES ($1, $2, $3, $4, true, $5)",
+        )
+        .bind(target)
+        .bind(page)
+        .bind(field)
+        .bind(LIVE)
+        .bind(NETWORK)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // The first file, then the move in batches of one, then the whole upgrade,
+    // which runs the move again.
+    let mut first = Migrator::new(
+        common::project_root()
+            .join("crates/kernel/migrations")
+            .as_path(),
+    )
+    .await
+    .unwrap();
+    let version: i64 = move_files()[0]
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.split('_').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap();
+    first.migrations = Cow::Owned(
+        first
+            .migrations
+            .iter()
+            .filter(|m| m.version <= version)
+            .cloned()
+            .collect(),
+    );
+    first.run(pool).await.unwrap();
+    sqlx::raw_sql("CALL files_into_media(1)")
+        .execute(pool)
+        .await
+        .unwrap();
+    trovato_kernel::db::run_migrations(pool).await.unwrap();
+
+    assert_eq!(owner(pool, adopted).await.unwrap().id, items[0]);
+    assert_eq!(
+        owner(pool, edited).await.unwrap().id,
+        made[1],
+        "someone's work stays"
+    );
+    assert_eq!(owner(pool, shared).await.unwrap().id, items[2]);
+    assert_eq!(
+        owner(pool, logo).await.unwrap().id,
+        made[2],
+        "a site's logo stays"
+    );
+    assert_ne!(
+        owner(pool, malformed).await.unwrap().id,
+        broken,
+        "a value the kernel reads as no id names no file"
+    );
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE id = ANY($1) ORDER BY id")
+        .bind(&made)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(left, made[1..], "only the untouched one goes");
+    let wanted: BTreeSet<ReferenceRow> =
+        [(page, items[0], "field_files".to_string(), LIVE, true)].into();
+    let of_page = async || -> BTreeSet<ReferenceRow> {
+        references(pool)
+            .await
+            .into_iter()
+            .filter(|r| r.0 == page)
+            .collect()
+    };
+    assert_eq!(of_page().await, wanted, "a row nothing holds goes");
+
+    let plugins = tempfile::tempdir().unwrap();
+    let state = state_on(&db, &plugins).await;
+    let mut visitor = UserContext::anonymous();
+    visitor.permissions = vec!["access content".to_string()];
+    let secret_item = state.items().load(secret).await.unwrap().unwrap();
+    assert!(
+        !state
+            .items()
+            .check_access(&secret_item, "view", &visitor)
+            .await
+            .unwrap(),
+        "a draft no page uses is not shown"
+    );
+    trovato_kernel::content::references::rebuild_sites(pool, None)
+        .await
+        .unwrap();
+    assert_eq!(of_page().await, wanted, "a rebuild agrees");
+
+    // Every old item is saved with the file it has; a new one may not take it.
+    let admin = UserContext::administrator(ann, vec!["administer site".to_string()]);
+    let ids = [adopted, edited, shared, shared, logo];
+    for (id, held) in items.iter().zip(ids) {
+        let mut fields = old(held);
+        fields["field_caption"] = json!("A caption");
+        state
+            .items()
+            .update(
+                *id,
+                UpdateItem {
+                    title: None,
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: Some(fields),
+                    log: None,
+                    stage_id: None,
+                    author_id: None,
+                    created: None,
+                },
+                &admin,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("save {id}: {e:#}"))
+            .expect("the media item");
+    }
+    assert_eq!(
+        owner(pool, shared).await.unwrap().id,
+        items[2],
+        "the owner stays"
+    );
+    let refused = state
+        .items()
+        .update(
+            secret,
+            UpdateItem {
+                title: None,
+                status: None,
+                promote: None,
+                sticky: None,
+                fields: Some(old(shared)),
+                log: None,
+                stage_id: None,
+                author_id: None,
+                created: None,
+            },
+            &admin,
+        )
+        .await;
+    assert!(refused.is_err(), "a file the item never held is another's");
 }
 
 /// A database with no files gains no media types from the kernel, and one that

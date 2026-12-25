@@ -1436,7 +1436,7 @@ store), BG11u (stages for non content kinds).
    **Split if needed**: the converted `media` type and its revisions first;
    new media items for the other files, references and permissions second.
    As built, in one pull request
-   (`20261231032146_incompatible_files_into_media.sql` and the two after it):
+   (`20261231045156_incompatible_files_into_media.sql` and the two after it):
    - The reference index takes embedded `/files/` paths at every write too, not
      only in the move: otherwise the next save, or a rebuild, would delete the
      rows the move wrote.
@@ -1448,6 +1448,11 @@ store), BG11u (stages for non content kinds).
      type is `media_{name}`.
    - An uploader with no account on the file's site is replaced as author by
      that site's `system` account.
+   - The release before the move gave a file an `image` item whenever an old
+     `media` item holding it was saved. The `media` item takes such a file back,
+     and the other is deleted when nobody touched it and nothing names it. Two
+     old items that share a file both keep showing it: the lower id owns it, and
+     a media item is not refused a file an earlier revision of it holds.
    - Serving is unchanged, and it counts no media item as a use of a file. So
      the move records in `file_reference` that content using a published old
      `media` item uses its file, or the page would lose its picture. That row

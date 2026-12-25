@@ -196,9 +196,10 @@ WHERE NOT EXISTS (SELECT 1 FROM item_type t WHERE t.type = 'media' AND t.kind = 
 
 -- The roles that may create or edit content (the selection of
 -- `20261231000400_grant_use_page_builder.sql`, over the content types and the
--- sites' own): read before the rename, so an old media permission is not one.
+-- site's own, which count for that site's roles only): read before the rename, so
+-- an old media permission is not one.
 CREATE TEMPORARY TABLE files_into_media_writer ON COMMIT DROP AS
-SELECT DISTINCT p.role_id AS id FROM role_permissions p
+SELECT DISTINCT p.role_id AS id FROM role_permissions p JOIN roles r ON r.id = p.role_id
 WHERE (p.permission NOT IN ('create media content', 'edit media content')
        OR EXISTS (SELECT 1 FROM item_type t WHERE t.type = 'media' AND t.kind = 'content'))
   AND (p.permission IN ('create content', 'edit own content', 'edit any content')
@@ -206,7 +207,8 @@ WHERE (p.permission NOT IN ('create media content', 'edit media content')
        OR p.permission LIKE 'edit % content'
        OR EXISTS (
            SELECT 1 FROM (SELECT type FROM item_type WHERE kind = 'content'
-                          UNION SELECT type FROM site_item_type) AS t
+                          UNION ALL
+                          SELECT s.type FROM site_item_type s WHERE s.tenant_id = r.tenant_id) AS t
            WHERE p.permission IN ('edit own ' || t.type, 'edit any ' || t.type)));
 
 INSERT INTO role_permissions (role_id, permission)
@@ -267,17 +269,25 @@ JOIN item i ON i.id = r.item_id JOIN item_type t ON t.type = i.type WHERE t.kind
 UNION ALL
 SELECT 'media items made', 0;
 
+-- The media items made for a file an old `media` item holds, which gives way to
+-- it as the file's owner, and the revisions each has.
+CREATE TABLE files_into_media_spare (id UUID PRIMARY KEY, revisions BIGINT NOT NULL);
+
 -- The uuids a stored `File` value holds, as `file_refs::uuid_values` reads it:
--- a uuid string, or an array of them; anything else names nothing.
+-- a uuid string, or an array of them; anything else names nothing. A uuid is
+-- written as the kernel's parser reads it: 32 digits, hyphenated, hyphenated
+-- after `urn:uuid:`, or hyphenated in braces.
 CREATE FUNCTION files_into_media_uuids(v JSONB) RETURNS SETOF UUID
 LANGUAGE sql IMMUTABLE AS $$
     SELECT DISTINCT (regexp_match(e.s,
-        '^\s*(?:urn:uuid:)?\{?([0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12})\}?\s*$', 'i'))[1]::uuid
+        '([0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\}?\s*$', 'i'))[1]::uuid
     FROM (SELECT x #>> '{}' AS s
           FROM jsonb_array_elements(CASE jsonb_typeof(v) WHEN 'array' THEN v
                                     ELSE jsonb_build_array(v) END) AS x
           WHERE jsonb_typeof(x) = 'string') e
-    WHERE e.s ~* '^\s*(?:urn:uuid:)?\{?[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}\}?\s*$'
+    WHERE e.s ~* ('^\s*(?:[0-9a-f]{32}'
+                  '|(?:urn:uuid:)?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+                  '|\{[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\})\s*$')
 $$;
 
 -- The ids a stored reference value holds, as `references::ids_in` reads it:
@@ -318,8 +328,8 @@ LANGUAGE sql IMMUTABLE AS $$
 $$;
 
 -- The move. Each step walks its rows by keyset, `batch` at a time, and commits
--- after each batch; every step does only what is not done, so an interrupted
--- move carries on where it stopped when the upgrade is started again.
+-- after each batch. No position is kept: an interrupted move, started again,
+-- walks each step from its first row and changes only what is not done.
 CREATE PROCEDURE files_into_media(batch INT)
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -330,17 +340,25 @@ DECLARE
     after UUID;
     last UUID;
     moved BIGINT;
-    pass TEXT;
+    from_item UUID;
+    from_rev UUID;
+    to_item UUID;
+    to_rev UUID;
 BEGIN
     -- The items of the converted type: their kind, and what only content has.
     -- Media are not searched and are in no tag's listing.
+    after := '00000000-0000-0000-0000-000000000000';
     LOOP
+        SELECT b.id INTO last FROM (
+            SELECT i.id FROM item i WHERE i.id > after ORDER BY i.id LIMIT batch
+        ) b ORDER BY b.id DESC LIMIT 1;
+        EXIT WHEN last IS NULL;
         PERFORM set_config('trovato.media_move', 'on', true);
         WITH chosen AS (
             SELECT i.id FROM item i
-            WHERE i.type IN (SELECT t.type FROM item_type t WHERE t.kind = 'media')
-              AND i.kind <> media_code
-            LIMIT batch FOR UPDATE
+            WHERE i.id > after AND i.id <= last AND i.kind <> media_code
+              AND i.type IN (SELECT t.type FROM item_type t WHERE t.kind = 'media')
+            FOR UPDATE
         ), untagged AS (
             DELETE FROM item_tag_index x USING chosen c WHERE x.item_id = c.id RETURNING x.tag_id
         ), recounted AS (
@@ -350,43 +368,96 @@ BEGIN
         )
         UPDATE item i SET kind = media_code, search_vector = ''::tsvector
         FROM chosen c WHERE i.id = c.id;
-        GET DIAGNOSTICS moved = ROW_COUNT;
         PERFORM set_config('trovato.media_move', 'off', true);
         COMMIT;
-        EXIT WHEN moved = 0;
+        after := last;
     END LOOP;
 
     -- A media item owns the files of its source field: what it holds now
-    -- first, then what its earlier and staged revisions held. A file two
-    -- media items hold is the lower id's.
-    FOREACH pass IN ARRAY ARRAY['now', 'revisions'] LOOP
-        after := '00000000-0000-0000-0000-000000000000';
+    -- first. A file two media items hold is the lower id's. The files the
+    -- release before this gave a media item when an old `media` item was saved
+    -- go to the `media` item, which has the words and the history: the one
+    -- made for the file gives way when nobody touched it (unpublished, one
+    -- revision, no setting of a site names it).
+    after := '00000000-0000-0000-0000-000000000000';
+    LOOP
+        SELECT b.id INTO last FROM (
+            SELECT i.id FROM item i WHERE i.id > after ORDER BY i.id LIMIT batch
+        ) b ORDER BY b.id DESC LIMIT 1;
+        EXIT WHEN last IS NULL;
+        WITH own AS (
+            SELECT DISTINCT ON (u.id) u.id AS file_id, i.id AS item_id, i.type
+            FROM item i
+            JOIN item_type t ON t.type = i.type
+            CROSS JOIN LATERAL files_into_media_uuids(
+                i.fields -> (t.settings -> 'media' ->> 'source_field')) AS u(id)
+            JOIN file_managed held ON held.id = u.id AND held.tenant_id = i.tenant_id
+            WHERE i.kind = media_code AND i.id > after AND i.id <= last
+            ORDER BY u.id, i.id
+        ), target AS (
+            SELECT f.id, own.item_id, spare.id AS spare, spare.revisions
+            FROM own
+            JOIN file_managed f ON f.id = own.file_id AND f.status = 1
+            LEFT JOIN LATERAL (
+                SELECT a.id, (SELECT count(*) FROM item_revision r WHERE r.item_id = a.id) AS revisions
+                FROM item a JOIN item_type t ON t.type = a.type
+                WHERE own.type = 'media' AND a.type <> 'media' AND a.id = f.media_id
+                  AND a.kind = media_code AND a.status = 0
+                  AND a.fields ->> (t.settings -> 'media' ->> 'source_field') = f.id::text
+                  AND NOT EXISTS (SELECT 1 FROM site_config c
+                                  WHERE c.tenant_id = a.tenant_id
+                                    AND strpos(c.value::text, a.id::text) > 0)
+            ) spare ON spare.revisions <= 1
+            WHERE f.media_id IS NULL OR spare.id IS NOT NULL
+        ), given_up AS (
+            INSERT INTO files_into_media_spare
+            SELECT spare, revisions FROM target WHERE spare IS NOT NULL
+            ON CONFLICT DO NOTHING
+        )
+        UPDATE file_managed f SET media_id = target.item_id FROM target WHERE f.id = target.id;
+        COMMIT;
+        after := last;
+    END LOOP;
+
+    -- Then what its earlier and staged revisions held, `batch` revisions at a
+    -- time, however many one item has.
+    after := '00000000-0000-0000-0000-000000000000';
+    LOOP
+        SELECT b.id INTO last FROM (
+            SELECT i.id FROM item i WHERE i.id > after ORDER BY i.id LIMIT batch
+        ) b ORDER BY b.id DESC LIMIT 1;
+        EXIT WHEN last IS NULL;
+        from_item := after;
+        from_rev := '00000000-0000-0000-0000-000000000000';
         LOOP
-            SELECT b.id INTO last FROM (
-                SELECT i.id FROM item i WHERE i.kind = media_code AND i.id > after
-                ORDER BY i.id LIMIT batch) b ORDER BY b.id DESC LIMIT 1;
-            EXIT WHEN last IS NULL;
+            SELECT b.item_id, b.id INTO to_item, to_rev FROM (
+                SELECT r.item_id, r.id FROM item_revision r
+                JOIN item i ON i.id = r.item_id AND i.kind = media_code
+                WHERE r.item_id > after AND r.item_id <= last
+                  AND (r.item_id, r.id) > (from_item, from_rev)
+                ORDER BY r.item_id, r.id LIMIT batch
+            ) b ORDER BY b.item_id DESC, b.id DESC LIMIT 1;
+            EXIT WHEN to_item IS NULL;
             UPDATE file_managed f SET media_id = own.item_id
             FROM (
-                SELECT DISTINCT ON (u.id) u.id AS file_id, h.item_id, h.tenant_id
-                FROM (
-                    SELECT i.id AS item_id, i.tenant_id, i.type, i.fields FROM item i
-                    WHERE pass = 'now' AND i.kind = media_code AND i.id > after AND i.id <= last
-                    UNION ALL
-                    SELECT i.id, i.tenant_id, i.type, r.fields
-                    FROM item i JOIN item_revision r ON r.item_id = i.id
-                    WHERE pass = 'revisions' AND i.kind = media_code AND i.id > after AND i.id <= last
-                ) h
-                JOIN item_type t ON t.type = h.type
+                SELECT DISTINCT ON (u.id) u.id AS file_id, i.id AS item_id
+                FROM item_revision r
+                JOIN item i ON i.id = r.item_id AND i.kind = media_code
+                JOIN item_type t ON t.type = i.type
                 CROSS JOIN LATERAL files_into_media_uuids(
-                    h.fields -> (t.settings -> 'media' ->> 'source_field')) AS u(id)
-                JOIN file_managed held ON held.id = u.id AND held.tenant_id = h.tenant_id
-                ORDER BY u.id, h.item_id
+                    r.fields -> (t.settings -> 'media' ->> 'source_field')) AS u(id)
+                JOIN file_managed held ON held.id = u.id AND held.tenant_id = i.tenant_id
+                WHERE r.item_id > after AND r.item_id <= last
+                  AND (r.item_id, r.id) > (from_item, from_rev)
+                  AND (r.item_id, r.id) <= (to_item, to_rev)
+                ORDER BY u.id, i.id
             ) own
             WHERE f.id = own.file_id AND f.status = 1 AND f.media_id IS NULL;
             COMMIT;
-            after := last;
+            from_item := to_item;
+            from_rev := to_rev;
         END LOOP;
+        after := last;
     END LOOP;
 
     -- Every other permanent file gets a media item of its own, with one
@@ -465,7 +536,8 @@ BEGIN
 
     -- The reference index, for every item: what its row holds, and what each
     -- open stage revision holds, as `trovato references rebuild` writes it,
-    -- so an operator who never ran that needs not run it now.
+    -- so an operator who never ran that needs not run it now. Rows nothing
+    -- holds any more go: a row is what lets a reader see a media item.
     after := '00000000-0000-0000-0000-000000000000';
     LOOP
         SELECT b.id INTO last FROM (
@@ -517,14 +589,23 @@ BEGIN
             CROSS JOIN LATERAL files_into_media_uris(e.value) AS u(uri)
             JOIN file_managed f ON f.uri = u.uri AND f.tenant_id = h.tenant_id
             WHERE h.fields::text ~ '/files/|local://' AND length(e.key) <= 64
+        ), rows AS MATERIALIZED (
+            SELECT w.target_id, w.id AS source_id, w.field, w.stage_id,
+                   bool_or(w.published) AS published, w.tenant_id
+            FROM wanted w
+            JOIN item target ON target.id = w.target_id AND target.tenant_id = w.tenant_id
+            WHERE w.target_id <> w.id
+            GROUP BY w.target_id, w.id, w.field, w.stage_id, w.tenant_id
+        ), gone AS (
+            DELETE FROM item_reference r
+            WHERE r.source_id > after AND r.source_id <= last
+              AND NOT EXISTS (SELECT 1 FROM rows w
+                              WHERE w.target_id = r.target_id AND w.source_id = r.source_id
+                                AND w.field = r.field AND w.stage_id = r.stage_id)
         )
         INSERT INTO item_reference (target_id, source_id, field, stage_id,
                                     source_live_published, tenant_id)
-        SELECT w.target_id, w.id, w.field, w.stage_id, bool_or(w.published), w.tenant_id
-        FROM wanted w
-        JOIN item target ON target.id = w.target_id AND target.tenant_id = w.tenant_id
-        WHERE w.target_id <> w.id
-        GROUP BY w.target_id, w.id, w.field, w.stage_id, w.tenant_id
+        SELECT target_id, source_id, field, stage_id, published, tenant_id FROM rows
         ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE
             SET source_live_published = EXCLUDED.source_live_published
             WHERE item_reference.source_live_published
@@ -549,6 +630,19 @@ BEGIN
         ON CONFLICT DO NOTHING;
         COMMIT;
         after := last;
+    END LOOP;
+
+    -- The media items that gave way, now that every use of their files names the
+    -- `media` item: gone, unless an item names one itself.
+    LOOP
+        DELETE FROM item a USING (
+            SELECT s.id FROM files_into_media_spare s JOIN item i ON i.id = s.id
+            WHERE NOT EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = s.id)
+            LIMIT batch) gone
+        WHERE a.id = gone.id;
+        GET DIAGNOSTICS moved = ROW_COUNT;
+        COMMIT;
+        EXIT WHEN moved = 0;
     END LOOP;
 END;
 $$;

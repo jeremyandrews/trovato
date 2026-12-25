@@ -5,10 +5,11 @@
 --   - every permanent file has a media item of its own site as its owner;
 --   - every item of a media type is of kind media, and no other item is;
 --   - the media items are those there were and those the move made, and the old
---     ones have the revisions they had, one more for each item made.
+--     ones have the revisions they had, one more for each item made, less those
+--     that gave way to an old `media` item.
 --
 -- Then it removes what only the move used: the procedure, its functions and its
--- two working tables; and puts back the two trigger functions the first file
+-- three working tables; and puts back the two trigger functions the first file
 -- lifted (`item_set_kind`, `item_type_keep_kind`), as
 -- `20261231003300_item_kinds.sql` defines them, so no setting changes an
 -- item's kind any more.
@@ -43,15 +44,18 @@ BEGIN
                               max(n) FILTER (WHERE what = 'media revisions') AS revisions,
                               max(n) FILTER (WHERE what = 'media items made') AS made
                        FROM files_into_media_count)
+                 , gone AS (SELECT count(*) AS items, COALESCE(sum(s.revisions), 0) AS revisions
+                          FROM files_into_media_spare s
+                          WHERE NOT EXISTS (SELECT 1 FROM item i WHERE i.id = s.id))
             SELECT 'permanent files' AS what, c.files AS wanted,
                    (SELECT count(*) FROM file_managed WHERE status = 1) AS found FROM c
             UNION ALL
-            SELECT 'media items', c.items + c.made,
-                   (SELECT count(*) FROM item WHERE kind = item_kind_code('media')) FROM c
+            SELECT 'media items', c.items + c.made - gone.items,
+                   (SELECT count(*) FROM item WHERE kind = item_kind_code('media')) FROM c, gone
             UNION ALL
-            SELECT 'media revisions', c.revisions + c.made,
+            SELECT 'media revisions', (c.revisions + c.made - gone.revisions)::bigint,
                    (SELECT count(*) FROM item_revision r JOIN item i ON i.id = r.item_id
-                    WHERE i.kind = item_kind_code('media')) FROM c
+                    WHERE i.kind = item_kind_code('media')) FROM c, gone
         $q$ LOOP
             IF expected.wanted <> expected.found THEN
                 RAISE EXCEPTION 'the files move expected % % and found %',
@@ -78,6 +82,7 @@ DROP FUNCTION IF EXISTS files_into_media_ids(JSONB);
 DROP FUNCTION IF EXISTS files_into_media_uuids(JSONB);
 DROP TABLE IF EXISTS files_into_media_type;
 DROP TABLE IF EXISTS files_into_media_count;
+DROP TABLE IF EXISTS files_into_media_spare;
 
 -- Set `item.kind` from the item's type, whatever the writer sent. Changing an
 -- item's type to a type of another kind is refused.

@@ -4,9 +4,10 @@
 //! A scratch database is migrated to the release before it and filled with
 //! roles whose labels collide once slugged, a role named like a built in one,
 //! a site with its own roles, and every stored reference to a role by its
-//! label. After the migrations up to the files move each role has a machine name, the duplicate
+//! label. After the migration each role has a machine name, the duplicate
 //! built in role is merged, each reference names a machine name, and no
-//! account holds a permission it did not hold before.
+//! account holds a permission it did not hold before, but for the two media
+//! permissions the files move (BG15f) gives a role that writes content.
 //!
 //! Requires Postgres (a user allowed to create a database). Touches no other
 //! database, and drops the scratch one when it ends.
@@ -22,10 +23,6 @@ use uuid::Uuid;
 
 /// The version of the migration under test.
 const MINE: i64 = 20261231003401;
-/// The files move (BG15f), which grants media permissions to the roles that
-/// write content. The comparison stops before it: those grants are its own
-/// test's (`media_move_test`).
-const FILES_MOVE: i64 = 20261231032146;
 const SITE: &str = "11111111-0000-7000-8000-0000000000b1";
 const ACCOUNT: &str = "0193a5a0-0001-7000-8000-000000000001";
 
@@ -33,16 +30,18 @@ fn migrations_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")
 }
 
-async fn migrator(limit: i64) -> Migrator {
+async fn migrator(limit: Option<i64>) -> Migrator {
     let mut migrator = Migrator::new(migrations_dir().as_path()).await.unwrap();
-    migrator.migrations = Cow::Owned(
-        migrator
-            .migrations
-            .iter()
-            .filter(|m| m.version < limit)
-            .cloned()
-            .collect(),
-    );
+    if let Some(limit) = limit {
+        migrator.migrations = Cow::Owned(
+            migrator
+                .migrations
+                .iter()
+                .filter(|m| m.version < limit)
+                .cloned()
+                .collect(),
+        );
+    }
     migrator
 }
 
@@ -109,7 +108,7 @@ async fn run(database: &str) {
         .connect(&url_for(database))
         .await
         .expect("connect to the scratch database");
-    migrator(MINE)
+    migrator(Some(MINE))
         .await
         .run(&pool)
         .await
@@ -177,7 +176,7 @@ async fn run(database: &str) {
     }
     let before = permissions(&pool).await;
 
-    migrator(FILES_MOVE)
+    migrator(None)
         .await
         .run(&pool)
         .await
@@ -325,9 +324,20 @@ async fn run(database: &str) {
         "one authenticated entry, the more generous"
     );
 
+    let mut expected = before;
+    let writers: Vec<String> = expected
+        .iter()
+        .filter(|(_, p)| p == "edit any content")
+        .map(|(who, _)| who.clone())
+        .collect();
+    for who in writers {
+        for permission in ["create media", "edit own media"] {
+            expected.insert((who.clone(), permission.to_string()));
+        }
+    }
     assert_eq!(
-        before,
+        expected,
         permissions(&pool).await,
-        "nobody gained or lost a permission"
+        "nobody gained or lost any other permission"
     );
 }
