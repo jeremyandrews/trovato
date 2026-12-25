@@ -1,0 +1,13 @@
+type: b626_guide
+label: Guide
+description: A long page in sections, for the section menu checks (B626).
+has_title: true
+title_label: Title
+plugin: core
+settings:
+  fields:
+  - cardinality: 1
+    field_name: field_body
+    field_type: TextLong
+    label: Body
+    required: false

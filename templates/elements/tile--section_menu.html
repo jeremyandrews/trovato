@@ -1,0 +1,20 @@
+{#
+  A `section_menu` tile: a menu of the sections of the page it is drawn on,
+  its second level headings (and third level ones, when the tile is set to
+  two levels), each a link to its heading. Without script it is a plain list
+  of links; static/js/section-menu.js marks the section being read with
+  `aria-current="true"`. In the sticky bar it is one line that scrolls
+  sideways (static/css/base.css, "The section menu"). Override it for one
+  tile with `elements/tile--section_menu--{machine_name}.html`, keeping the
+  `data-section-menu` attribute for the marking.
+
+  Given: `tile` (the tile row) and `headings`, each `{ level, id, text }`.
+#}
+<nav class="section-menu" aria-label="{{ tile.label }}" data-section-menu>
+<p class="section-menu__title" aria-hidden="true">{{ tile.label }}</p>
+<ul class="section-menu__list">
+{%- for heading in headings %}
+<li class="section-menu__item section-menu__item--h{{ heading.level }}"><a class="section-menu__link" href="#{{ heading.id }}">{{ heading.text }}</a></li>
+{%- endfor %}
+</ul>
+</nav>
