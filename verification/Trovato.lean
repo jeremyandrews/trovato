@@ -11,3 +11,7 @@ import Trovato.GatherPagingTheorems
 import Trovato.FieldFilter
 import Trovato.FieldFilterTheorems
 import Trovato.GatherPagingJson
+import Trovato.Permissions
+import Trovato.PermissionsTheorems
+import Trovato.PermissionsJson
+import Trovato.Main

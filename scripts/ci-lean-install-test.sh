@@ -137,7 +137,7 @@ once 'run: ./scripts/ci-lean-install.sh elan'
 once 'run: ./scripts/ci-lean-install.sh toolchain'
 once 'run: lake build'
 once 'run: lake env lean scripts/check_axioms.lean'
-once 'run: cargo test -p trovato-kernel --test access_lean_differential_test --test edge_cache_lean_differential_test --test gather_lean_differential_test -- --nocapture'
+once 'run: cargo test -p trovato-kernel --test access_lean_differential_test --test edge_cache_lean_differential_test --test gather_lean_differential_test --test permission_lean_differential_test -- --nocapture'
 same "lean.yml: nothing is retried or optional in the workflow itself" "" \
     "$(grep -nE 'retry|continue-on-error' "$LEAN" | grep -vE '^[0-9]+: *#' || true)"
 
