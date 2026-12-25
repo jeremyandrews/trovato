@@ -214,9 +214,8 @@ fn images(
                 });
             // Two items may show one photo: a link to the item is named by
             // its title too, after what the photo shows.
-            let item_title =
-                (link == "item" && !href.is_null() && alt != input.item.title)
-                    .then(|| input.item.title.clone());
+            let item_title = (link == "item" && !href.is_null() && alt != input.item.title)
+                .then(|| input.item.title.clone());
             // The image set's picture, or the named style's derivative,
             // only when there is something to serve them; otherwise the
             // original file alone (`docs/design/display.md`, "Without the
