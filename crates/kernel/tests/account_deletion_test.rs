@@ -1137,7 +1137,7 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
         let url = db.url();
         common::defer_cleanup(move || async move { drop(db) });
         let app = &Box::pin(TestApp::with_config(move |config| {
-            config.database_url = url
+            config.database_url = url;
         }))
         .await;
         let author = seed_account(app, "delbatch", false).await;
