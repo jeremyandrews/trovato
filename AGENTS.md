@@ -207,7 +207,7 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `db`: `batch`, `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `similarity-search`, `store-embedding`, `update`, `upsert`
   - `doc-convert`: `convert-file`
   - `geo`: `geocode`
-  - `group-api`: `add-relationship`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
+  - `group-api`: `add-relationship`, `group-directory`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
   - `http`: `http-close`, `http-open`, `http-read`, `request`
   - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`, `search-items`, `visible-items`
   - `logging`: `log`

@@ -405,35 +405,64 @@ fn pager(base: &str, page: u32, total: i64) -> String {
 
 // ─── Public pages ────────────────────────────────────────────────────
 
-/// The member and content counts of the groups `ids` only.
-fn counts(ids: &[String]) -> HashMap<String, (i64, i64)> {
-    if ids.is_empty() {
-        return HashMap::new();
+/// A name no group type has (a machine name holds no `-`): the directory
+/// read with it lists the types alone, each with no groups.
+const TYPES_ALONE: &str = "-";
+
+/// The kernel's directory (`group-directory`) for `type_name`, parsed.
+fn read_directory(type_name: &str) -> Result<Vec<Value>, i32> {
+    let json = host::group_directory(type_name)?;
+    serde_json::from_str(&json).map_err(|_| host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Log a directory read that failed.
+fn directory_failed(code: i32) {
+    host::log(
+        PLUGIN_NAME,
+        "error",
+        &format!("group-directory failed: {code}"),
+    );
+}
+
+/// The directory's types, with the groups of `wanted` (of every type when
+/// it is empty). The kernel reads it in the request's site scope as the
+/// viewer: the types this site sees, the groups of each the viewer may view,
+/// and their counts. When the whole directory is too large for one reply,
+/// the types are read alone and then each type's groups on their own.
+fn directory_types(wanted: &str) -> Vec<Value> {
+    match read_directory(wanted) {
+        Ok(types) => types,
+        Err(host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED) if wanted.is_empty() => {
+            let mut types = read_directory(TYPES_ALONE).unwrap_or_else(|code| {
+                directory_failed(code);
+                Vec::new()
+            });
+            for t in &mut types {
+                let name = text(t, "machine_name");
+                match read_directory(&name) {
+                    Ok(one) => {
+                        if let Some(mut found) =
+                            one.into_iter().find(|o| text(o, "machine_name") == name)
+                        {
+                            t["groups"] = found["groups"].take();
+                        }
+                    }
+                    Err(code) => directory_failed(code),
+                }
+            }
+            types
+        }
+        Err(code) => {
+            directory_failed(code);
+            Vec::new()
+        }
     }
-    rows(
-        "SELECT group_id::text AS id, member_count, content_count FROM group_stats \
-         WHERE group_id::text IN (SELECT jsonb_array_elements_text($1::text::jsonb))",
-        &[json!(ids)],
-    )
-    .iter()
-    .map(|r| {
-        (
-            text(r, "id"),
-            (num(r, "member_count"), num(r, "content_count")),
-        )
-    })
-    .collect()
 }
 
 /// The directory: every group the viewer may see, by type.
 fn directory(request: &ApiRequest) -> ApiResponse {
-    let types = rows(
-        "SELECT machine_name, label, config->>'join_policy' AS policy, \
-         config->>'visibility' AS visibility FROM group_type \
-         WHERE tenant_id IS NULL ORDER BY label",
-        &[],
-    );
     let wanted = request.query.get("type").cloned().unwrap_or_default();
+    let types = directory_types(&wanted);
     let mut body = String::from("<nav aria-label=\"Group types\"><ul class=\"group-types\">");
     body.push_str("<li><a href=\"/groups\">All</a></li>");
     for t in &types {
@@ -446,31 +475,31 @@ fn directory(request: &ApiRequest) -> ApiResponse {
     body.push_str("</ul></nav>");
     let mut shown = 0;
     for t in &types {
-        let name = text(t, "machine_name");
-        if !wanted.is_empty() && wanted != name {
+        if !wanted.is_empty() && wanted != text(t, "machine_name") {
             continue;
         }
-        let items = host::query_items(&json!({"type": name, "status": 1, "limit": 100}))
-            .unwrap_or_default();
-        if items.is_empty() {
-            continue;
-        }
-        let ids: Vec<String> = items.iter().map(|i| i.id.to_string()).collect();
-        let stats = counts(&ids);
+        let groups = match t["groups"].as_array() {
+            Some(groups) if !groups.is_empty() => groups,
+            _ => continue,
+        };
         body.push_str(&format!(
             "<section><h2>{}</h2><p>Join policy: {}</p><table class=\"group-directory\">\
              <thead><tr><th scope=\"col\">Group</th><th scope=\"col\">Members</th>\
              <th scope=\"col\">Items</th></tr></thead><tbody>",
             esc(&text(t, "label")),
-            esc(&text(t, "policy"))
+            esc(&text(t, "join_policy"))
         ));
-        for item in items {
-            let (members, content) = stats.get(&item.id.to_string()).copied().unwrap_or((0, 0));
+        for g in groups {
+            let id = text(g, "group_id");
+            if !valid_uuid(&id) {
+                continue;
+            }
             body.push_str(&format!(
                 "<tr><td><a href=\"/group/{id}\">{title}</a></td><td>{members}</td>\
                  <td>{content}</td></tr>",
-                id = item.id,
-                title = esc(&item.title)
+                title = esc(&text(g, "title")),
+                members = num(g, "member_count"),
+                content = num(g, "content_count"),
             ));
             shown += 1;
         }
