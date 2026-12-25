@@ -18,9 +18,9 @@ mod handlers;
 pub mod joinable;
 #[doc(hidden)]
 pub mod lean_spec;
+pub mod page_size;
 mod paging;
 mod query_builder;
-pub mod page_size;
 pub mod ranked;
 mod tag_cursor;
 pub mod term_taps;

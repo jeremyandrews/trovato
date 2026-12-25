@@ -230,7 +230,9 @@ fn linked_titles(tile: &str, marker: &str) -> Vec<String> {
         .filter_map(|a| {
             let text = &a[a.find('>')? + 1..];
             let title = &text[..text.find("</a>")?];
-            title.contains(marker).then(|| title.trim().to_string())
+            // The "More" link names the tile, whose label may carry the marker.
+            (title.contains(marker) && !title.starts_with("More<"))
+                .then(|| title.trim().to_string())
         })
         .collect()
 }
@@ -1008,5 +1010,179 @@ fn the_tile_form_refuses_an_invalid_item_type() {
             stored_config(app, &machine).await.is_none(),
             "an invalid item type saved nothing"
         );
+    });
+}
+
+// -----------------------------------------------------------------------------
+// The tile's title.
+// -----------------------------------------------------------------------------
+
+/// The heading levels on `html`, in page order.
+fn heading_levels(html: &str) -> Vec<u8> {
+    html.match_indices("<h")
+        .filter_map(|(at, _)| {
+            let digit = *html.as_bytes().get(at + 2)?;
+            let after = *html.as_bytes().get(at + 3)?;
+            ((b'1'..=b'6').contains(&digit) && matches!(after, b' ' | b'>')).then_some(digit - b'0')
+        })
+        .collect()
+}
+
+/// A tile's title is an `h2` unless its config says otherwise, with the same
+/// class at every level; `none` shows no title; and what is drawn in the tile
+/// starts one level under the title, whatever that is.
+#[test]
+fn a_tile_title_is_drawn_at_the_level_its_config_names() {
+    run_test(async {
+        COUNTS.hold_shared().await;
+        let app = shared_app().await;
+        let marker = stamp();
+        conference(app, &format!("Level conf {marker}"), Uuid::nil()).await;
+        let query_id = gather(app, &marker, serde_json::json!({})).await;
+        let page = sidebar_page(app).await;
+
+        for (name, heading, title, row) in [
+            ("default", None, Some(2), 3),
+            ("two", Some("h2"), Some(2), 3),
+            ("three", Some("h3"), Some(3), 4),
+            ("four", Some("h4"), Some(4), 5),
+            ("none", Some("none"), None, 2),
+            // Neither the form nor an import stores this; a row that has it
+            // is drawn as the default.
+            ("bad", Some("h1"), Some(2), 3),
+        ] {
+            let machine = format!("b478l_level_{name}_{marker}");
+            let mut config = serde_json::json!({
+                "query_id": query_id,
+                "spread": { "name": "list" },
+                "row": { "lens": "card" },
+            });
+            if let Some(heading) = heading {
+                config["title_heading"] = heading.into();
+            }
+            tile(app, &machine, config).await;
+            let html = get(app, &page, "").await;
+            let drawn = tile_html(&html, &machine).unwrap_or_else(|| panic!("{html}"));
+            match title {
+                Some(level) => assert!(
+                    drawn.contains(&format!(
+                        "<h{level} class=\"tile__title\">Tile {machine}</h{level}>"
+                    )),
+                    "{name}: {drawn}"
+                ),
+                None => assert!(!drawn.contains("tile__title"), "{name}: {drawn}"),
+            }
+            let expected: Vec<u8> = title.into_iter().chain([row]).collect();
+            assert_eq!(heading_levels(drawn), expected, "{name}: {drawn}");
+        }
+    });
+}
+
+/// A tile set to can leave its title out while its gather has no rows, and
+/// shows it again with the first one; without the setting it always shows it.
+#[test]
+fn a_tile_hides_its_title_only_while_its_gather_is_empty() {
+    run_test(async {
+        COUNTS.hold_shared().await;
+        let app = shared_app().await;
+        let marker = stamp();
+        let query_id = gather(app, &marker, serde_json::json!({})).await;
+        let page = sidebar_page(app).await;
+        let hides = format!("b478l_hides_{marker}");
+        let keeps = format!("b478l_keeps_{marker}");
+        let config = serde_json::json!({ "query_id": query_id, "spread": { "name": "list" } });
+        let mut hiding = config.clone();
+        hiding["hide_title_when_empty"] = true.into();
+        tile(app, &hides, hiding).await;
+        tile(app, &keeps, config).await;
+
+        let html = get(app, &page, "").await;
+        let hidden = tile_html(&html, &hides).unwrap_or_else(|| panic!("{html}"));
+        assert!(!hidden.contains("tile__title"), "{hidden}");
+        assert!(hidden.contains("tile__content"), "{hidden}");
+        let kept = tile_html(&html, &keeps).unwrap_or_else(|| panic!("{html}"));
+        assert!(kept.contains("tile__title"), "{kept}");
+
+        conference(app, &format!("Shown conf {marker}"), Uuid::nil()).await;
+        let html = get(app, &page, "").await;
+        for machine in [&hides, &keeps] {
+            let drawn = tile_html(&html, machine).unwrap_or_else(|| panic!("{html}"));
+            assert!(drawn.contains("tile__title"), "{drawn}");
+            assert!(drawn.contains(&format!("Shown conf {marker}")), "{drawn}");
+        }
+    });
+}
+
+/// The tile form offers both title settings, stores what was chosen, refuses
+/// a level it does not offer, and keeps the keys of an imported tile it has
+/// no control for.
+#[test]
+fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
+    run_test(async {
+        COUNTS.hold_shared().await;
+        let app = shared_app().await;
+        let cookies = admin_session(app).await;
+        let machine = format!("b478l_form_{}", stamp());
+        let id = tile(
+            app,
+            &machine,
+            serde_json::json!({
+                "query_id": "b478l_form_gather",
+                "items": 5,
+                "spread": { "name": "grid" },
+            }),
+        )
+        .await;
+        let path = format!("/admin/structure/tiles/{id}/edit");
+        let submit = async |heading: &str| {
+            let html = get(app, &path, &cookies).await;
+            for control in ["name=\"title_heading\"", "name=\"hide_title_when_empty\""] {
+                assert!(html.contains(control), "{control}:\n{html}");
+            }
+            let body = std::iter::once(common::form_fields(&html, TILE_FORM_ID))
+                .chain(
+                    [
+                        ("label", "Titled tile"),
+                        ("region", "sidebar"),
+                        ("tile_type", "gather_query"),
+                        ("query_id", "b478l_form_gather"),
+                        ("items", "5"),
+                        ("weight", "0"),
+                        ("title_heading", heading),
+                        ("hide_title_when_empty", "1"),
+                    ]
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", urlencoding::encode(v))),
+                )
+                .collect::<Vec<_>>()
+                .join("&");
+            app.request_with_cookies(
+                Request::post(&path)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", common::test_ip_for("b478ltileform"))
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await
+        };
+
+        let response = submit("h3").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let config = stored_config(app, &machine).await.expect("tile saved");
+        assert_eq!(config["title_heading"], "h3", "{config}");
+        assert_eq!(config["hide_title_when_empty"], true, "{config}");
+        assert_eq!(config["spread"]["name"], "grid", "{config}");
+
+        let response = submit("h1").await;
+        assert_ne!(response.status(), StatusCode::SEE_OTHER);
+        let config = stored_config(app, &machine).await.expect("tile kept");
+        assert_eq!(config["title_heading"], "h3", "{config}");
+
+        // The default is not written.
+        let response = submit("h2").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let config = stored_config(app, &machine).await.expect("tile saved");
+        assert!(config.get("title_heading").is_none(), "{config}");
     });
 }

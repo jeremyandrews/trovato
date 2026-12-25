@@ -830,9 +830,7 @@ pub async fn execute_and_render(
     // The page sizes the gather offers the visitor, if any, and the rows a
     // page of this request shows. A gather that offers none reads nothing.
     let page_sizes = page_size_offer(state, &gather_query).await;
-    let per_page = page_sizes
-        .as_ref()
-        .map(|offer| offer.rows(&params.filters));
+    let per_page = page_sizes.as_ref().map(|offer| offer.rows(&params.filters));
 
     let user_id = viewer.authenticated.then_some(viewer.id);
     let query_context = QueryContext {
@@ -2105,6 +2103,7 @@ fn exposed_filter_form(
             page_size::PARAM,
             FormElement::select(options)
                 .title("Results per page")
+                .placeholder("")
                 .default_value(chosen)
                 .weight(i32::MAX - 1),
         );

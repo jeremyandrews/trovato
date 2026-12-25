@@ -195,7 +195,7 @@ fn cases() -> Vec<Case> {
             .absent(&["three"]),
         case("text_linked", text(), json!("Go <home>"))
             .plan(&["\"href\":\"/harbour\""])
-            .html(&["<a href=\"/harbour\">Go &lt;home&gt;</a>"]),
+            .html(&["<a href=\"/harbour\">Go &lt;home&gt;<span class=\"visually-hidden\">: Item 0193</span></a>"]),
         case("text_trimmed_formatted", FieldType::TextLong, long(body))
             .settings(json!({ "length": 4, "unit": "words" }))
             .html(&["<p>The harbour at <strong>dawn</strong>…</p>"])

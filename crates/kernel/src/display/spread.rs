@@ -882,10 +882,7 @@ mod tests {
         assert!(!one("template = \"gather/x.html\"\n").1.is_empty());
         let (_, errors) = load(&[SpreadSource {
             origin: "t".into(),
-            files: vec![(
-                "x.spread.toml".into(),
-                base.replace("1/1", "1/nothing"),
-            )],
+            files: vec![("x.spread.toml".into(), base.replace("1/1", "1/nothing"))],
         }]);
         assert!(errors[0].contains("not an integer setting"), "{errors:?}");
     }

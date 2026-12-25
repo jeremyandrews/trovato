@@ -18,7 +18,8 @@
         {% if element.attributes %}{% for key, value in element.attributes %}{% if admin_render() and key == "aria-describedby" %}{% else %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %}
         {% if element.ajax %}data-ajax-trigger="{{ element.ajax.callback }}" data-ajax-event="{{ element.ajax.event | default(value='change') }}"{% endif %}
     >
-        {% if not element.required and not element.multiple %}
+        {# An empty placeholder is a select with no blank choice: one of its options always holds. #}
+        {% if not element.required and not element.multiple and element.placeholder | default(value="-") != "" %}
         <option value="">{% if element.placeholder %}{{ t(s=element.placeholder) }}{% else %}{{ t(s="- Select -") }}{% endif %}</option>
         {% endif %}
         {% for option in element.options %}

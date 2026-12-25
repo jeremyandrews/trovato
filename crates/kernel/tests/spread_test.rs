@@ -1353,3 +1353,445 @@ fn every_spread_says_the_group_label_an_image_lightbox_shows() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------
+// Page sizes a visitor chooses.
+// ---------------------------------------------------------------------------
+
+/// The site's cap on rows a visitor may ask for: one test changes it, the
+/// others read a choice under it.
+static SHOW_ALL_CAP: common::SiteLock = common::SiteLock::new("spread:gather_show_all_cap");
+
+/// `n` conferences titled with `marker`, numbered so they sort in order.
+async fn conferences(app: &TestApp, marker: &str, n: usize) {
+    for i in 1..=n {
+        conference(
+            app,
+            &format!("Sized conf {marker} {i:02}"),
+            serde_json::json!({}),
+        )
+        .await;
+    }
+}
+
+/// The numbers of the marked conferences `drawn` links, in order.
+fn listed(drawn: &str, marker: &str) -> Vec<usize> {
+    drawn
+        .match_indices(&format!("Sized conf {marker} "))
+        .filter_map(|(at, found)| drawn[at + found.len()..].get(..2)?.parse().ok())
+        .fold(Vec::new(), |mut seen, n: usize| {
+            if seen.last() != Some(&n) {
+                seen.push(n);
+            }
+            seen
+        })
+}
+
+/// The `(value, selected)` of every option of the page size choice.
+fn size_options(drawn: &str) -> Vec<(String, bool)> {
+    let at = drawn
+        .find("name=\"per_page\"")
+        .unwrap_or_else(|| panic!("no page size choice:\n{drawn}"));
+    let select = &drawn[at..at + drawn[at..].find("</select>").expect("a select")];
+    select
+        .split("<option")
+        .skip(1)
+        .map(|option| {
+            let tag = &option[..option.find('>').expect("an option")];
+            let value = tag.split("value=\"").nth(1).expect("a value");
+            (
+                value[..value.find('"').unwrap()].to_string(),
+                tag.contains("selected"),
+            )
+        })
+        .collect()
+}
+
+/// A visitor chooses how many results a page shows from the gather's closed
+/// list, through the exposed form's own request: the rows change, the pager
+/// keeps the choice, "all" shows every row, and a number nobody offered is
+/// the gather's own.
+#[test]
+fn a_visitor_chooses_how_many_results_a_page_shows() {
+    run_test(async {
+        SHOW_ALL_CAP.hold_shared().await;
+        let app = shared_app().await;
+        let marker = stamp();
+        conferences(app, &marker, 12).await;
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "items_per_page": 5,
+                "spread": { "name": "list" },
+                "row": { "lens": "card" },
+                "pager": { "enabled": true, "style": "full", "show_count": true },
+                "page_sizes": { "sizes": [10], "all": true }
+            }),
+        )
+        .await;
+        let path = format!("/gather/{query_id}");
+        let page = async |query: &str| {
+            let html = get(app, &format!("{path}{query}")).await;
+            main_part(&html, &query_id).to_string()
+        };
+        let chosen = |of: &str| {
+            [("5", "5"), ("10", "10"), ("all", "all")]
+                .map(|(value, name)| (value.to_string(), name == of))
+                .to_vec()
+        };
+
+        let own = page("").await;
+        assert_eq!(listed(&own, &marker), (1..=5).collect::<Vec<_>>(), "{own}");
+        assert_eq!(size_options(&own), chosen("5"), "{own}");
+        assert!(own.contains("Results per page"), "{own}");
+        assert!(own.contains("page=2"), "{own}");
+        assert!(!own.contains("per_page=5"), "one page, one address:\n{own}");
+
+        let ten = page("?per_page=10").await;
+        assert_eq!(listed(&ten, &marker), (1..=10).collect::<Vec<_>>(), "{ten}");
+        assert_eq!(size_options(&ten), chosen("10"), "{ten}");
+        assert!(ten.contains("per_page=10"), "the pager keeps it:\n{ten}");
+        let second = page("?per_page=10&page=2").await;
+        assert_eq!(listed(&second, &marker), [11, 12], "{second}");
+
+        let all = page("?per_page=all").await;
+        assert_eq!(listed(&all, &marker), (1..=12).collect::<Vec<_>>(), "{all}");
+        assert_eq!(size_options(&all), chosen("all"), "{all}");
+        assert!(!all.contains("page=2"), "nothing is left to page:\n{all}");
+
+        for unknown in ["?per_page=7", "?per_page=0", "?per_page=lots"] {
+            let html = page(unknown).await;
+            assert_eq!(listed(&html, &marker).len(), 5, "{unknown}:\n{html}");
+            assert_eq!(size_options(&html), chosen("5"), "{unknown}:\n{html}");
+            assert!(!html.contains("per_page=7"), "{unknown}:\n{html}");
+        }
+    });
+}
+
+/// "All" is said only when it is true. On a list longer than the site's cap
+/// the choice is the cap's own number, asking for all shows that many, and
+/// the pager reaches the rest.
+#[test]
+fn all_is_offered_only_when_it_shows_every_row() {
+    run_test(async {
+        SHOW_ALL_CAP.hold().await;
+        // An app of its own reads the changed cap; the shared one keeps the
+        // value it has.
+        shared_app().await.state.gather().site_show_all_cap().await;
+        let app = &TestApp::new().await;
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM site_config WHERE key = 'gather_show_all_cap'")
+                .execute(&pool)
+                .await;
+        });
+        trovato_kernel::models::SiteConfig::set(
+            &app.db,
+            "gather_show_all_cap",
+            serde_json::json!(8),
+        )
+        .await
+        .expect("set the cap");
+        let marker = stamp();
+        conferences(app, &marker, 9).await;
+        let display = serde_json::json!({
+            "format": "list",
+            "items_per_page": 5,
+            "spread": { "name": "list" },
+            "row": { "lens": "card" },
+            "pager": { "enabled": true, "style": "full", "show_count": true },
+            "page_sizes": { "sizes": [], "all": true }
+        });
+        let long = gather(
+            app,
+            &format!("{marker}long"),
+            serde_json::json!({ "filters": [
+                { "exposed": false, "field": "title", "operator": "contains", "value": marker },
+            ] }),
+            display.clone(),
+        )
+        .await;
+        let path = |query: &str| format!("/gather/{long}{query}");
+        let html = get(app, &path("?per_page=all")).await;
+        let drawn = main_part(&html, &long);
+        assert_eq!(
+            size_options(drawn),
+            [("5".to_string(), false), ("8".to_string(), true)],
+            "{drawn}"
+        );
+        assert_eq!(listed(drawn, &marker).len(), 8, "{drawn}");
+        assert!(drawn.contains("per_page=8"), "{drawn}");
+        let html = get(app, &path("?per_page=8&page=2")).await;
+        assert_eq!(listed(main_part(&html, &long), &marker), [9], "{html}");
+
+        // Eight of them fit, so the same choice is every row again.
+        let fits = gather(
+            app,
+            &marker,
+            serde_json::json!({ "filters": [
+                { "exposed": false, "field": "title", "operator": "contains", "value": marker },
+                { "exposed": false, "field": "title", "operator": "not_equals",
+                  "value": format!("Sized conf {marker} 09") },
+            ] }),
+            display,
+        )
+        .await;
+        let html = get(app, &format!("/gather/{fits}?per_page=all")).await;
+        let drawn = main_part(&html, &fits);
+        assert_eq!(
+            size_options(drawn),
+            [("5".to_string(), false), ("all".to_string(), true)],
+            "{drawn}"
+        );
+        assert_eq!(listed(drawn, &marker).len(), 8, "{drawn}");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The two empty texts.
+// ---------------------------------------------------------------------------
+
+/// A list with nothing in it and a search that matches nothing say different
+/// things, each filtered as `filtered_html`; an address that names a filter
+/// with no value is no search.
+#[test]
+fn a_search_with_no_matches_says_so_and_an_empty_list_says_it_is_empty() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        conference(app, &format!("Empty conf {marker}"), serde_json::json!({})).await;
+        let display = serde_json::json!({
+            "format": "list",
+            "items_per_page": 5,
+            "spread": { "name": "list" },
+            "row": { "lens": "card" },
+            "empty_text": "No conferences <em>yet</em>.<script>x()</script>",
+            "no_matches_text": "No conference <strong>matches</strong>.<script>x()</script>"
+        });
+        let with_filter = |marker: &str| {
+            serde_json::json!({ "filters": [
+                { "exposed": false, "field": "title", "operator": "contains", "value": marker },
+                { "exposed": true, "field": "fields.field_city", "operator": "equals",
+                  "value": null, "exposed_label": "City" },
+            ] })
+        };
+        const NOTHING: &str = "No conferences <em>yet</em>.";
+        const NO_MATCH: &str = "No conference <strong>matches</strong>.";
+
+        let some = gather(app, &marker, with_filter(&marker), display.clone()).await;
+        let html = get(app, &format!("/gather/{some}?fields.field_city=Atlantis")).await;
+        let drawn = main_part(&html, &some);
+        assert!(
+            drawn.contains(NO_MATCH) && !drawn.contains(NOTHING),
+            "{drawn}"
+        );
+        assert!(drawn.contains("gather-empty--filtered"), "{drawn}");
+        assert!(!drawn.contains("x()"), "{drawn}");
+        let html = get(app, &format!("/gather/{some}?fields.field_city=")).await;
+        assert!(
+            main_part(&html, &some).contains(&format!("Empty conf {marker}")),
+            "{html}"
+        );
+
+        let none = gather(
+            app,
+            &format!("{marker}none"),
+            with_filter(&format!("{marker}none")),
+            display,
+        )
+        .await;
+        for query in ["", "?fields.field_city="] {
+            let html = get(app, &format!("/gather/{none}{query}")).await;
+            let drawn = main_part(&html, &none);
+            assert!(
+                drawn.contains(NOTHING) && !drawn.contains(NO_MATCH),
+                "{drawn}"
+            );
+            assert!(!drawn.contains("gather-empty--filtered"), "{drawn}");
+        }
+
+        // A gather that wrote neither still tells the two apart.
+        let plain = gather(
+            app,
+            &format!("{marker}plain"),
+            with_filter(&marker),
+            serde_json::json!({ "format": "list", "items_per_page": 5, "spread": { "name": "list" } }),
+        )
+        .await;
+        let html = get(app, &format!("/gather/{plain}?fields.field_city=Atlantis")).await;
+        assert!(
+            main_part(&html, &plain).contains("Nothing matches your filters."),
+            "{html}"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Links that name their item.
+// ---------------------------------------------------------------------------
+
+/// The links of `drawn`: each one's `href` and its text without tags, what a
+/// screen reader reads less what is hidden from it.
+fn links(drawn: &str) -> Vec<(String, String)> {
+    drawn
+        .split("<a ")
+        .skip(1)
+        .map(|part| {
+            let part = &part[..part.find("</a>").expect("a closed link")];
+            let (tag, inner) = part.split_once('>').expect("a link's tag");
+            let href = tag.split("href=\"").nth(1).expect("an href");
+            let href = href[..href.find('"').unwrap()].to_string();
+            let mut text = String::new();
+            let mut rest = inner.replace("<span aria-hidden=\"true\">&rarr;</span>", "");
+            while let Some(open) = rest.find('<') {
+                text.push_str(&rest[..open]);
+                let close = rest[open..].find('>').expect("a closed tag");
+                rest = rest[open + close + 1..].to_string();
+            }
+            text.push_str(&rest);
+            (href, text.trim().to_string())
+        })
+        .collect()
+}
+
+/// Twenty rows, twenty "Read more" links, twenty names: each one's text ends
+/// in its item's title (WCAG 2.4.4), with no `aria-label` doing it.
+#[test]
+fn every_read_more_in_a_list_has_its_own_name() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        conferences(app, &marker, 20).await;
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "items_per_page": 20,
+                "spread": { "name": "list" },
+                "row": { "lens": "teaser" }
+            }),
+        )
+        .await;
+        let html = get(app, &format!("/gather/{query_id}")).await;
+        let drawn = main_part(&html, &query_id);
+        let names: Vec<String> = links(drawn)
+            .into_iter()
+            .map(|(_, name)| name)
+            .filter(|name| name.starts_with("Read more"))
+            .collect();
+        assert_eq!(names.len(), 20, "one a row: {names:?}\n{drawn}");
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(
+                *name,
+                format!("Read more: Sized conf {marker} {:02}", i + 1),
+                "{drawn}"
+            );
+        }
+        assert!(!drawn.contains("aria-label=\"Read more"), "{drawn}");
+    });
+}
+
+/// A card that is one link has exactly one link to its item, its title's,
+/// with no link inside another; without the setting it keeps the ones its
+/// lens draws.
+#[test]
+fn a_card_link_is_the_only_link_to_its_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        conferences(app, &marker, 3).await;
+        let page = async |key: &str, row: serde_json::Value| {
+            let query_id = gather(
+                app,
+                &format!("{marker}{key}"),
+                serde_json::json!({ "filters": [
+                    { "exposed": false, "field": "title", "operator": "contains", "value": marker },
+                ] }),
+                serde_json::json!({
+                    "format": "grid",
+                    "items_per_page": 5,
+                    "spread": { "name": "grid" },
+                    "row": row
+                }),
+            )
+            .await;
+            let html = get(app, &format!("/gather/{query_id}")).await;
+            main_part(&html, &query_id).to_string()
+        };
+
+        let plain = page("a", serde_json::json!({ "lens": "teaser" })).await;
+        assert!(!plain.contains("lens__card-link"), "{plain}");
+        assert_eq!(links(&plain).len(), 6, "title and Read more: {plain}");
+
+        let card = page(
+            "b",
+            serde_json::json!({ "lens": "teaser", "card_link": true }),
+        )
+        .await;
+        assert!(card.contains("spread--card-links"), "{card}");
+        for cell in card.split("spread-grid__cell").skip(1) {
+            let found = links(cell);
+            assert_eq!(found.len(), 1, "one link a card: {found:?}\n{cell}");
+            assert!(
+                found[0].1.starts_with("Sized conf"),
+                "named by the title: {found:?}"
+            );
+            assert_eq!(cell.matches("lens__card-link").count(), 1, "{cell}");
+            assert!(!cell.contains("Read more"), "{cell}");
+        }
+        assert_eq!(card.matches("spread-grid__cell").count(), 3, "{card}");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The width of a cell.
+// ---------------------------------------------------------------------------
+
+/// A stored `cell_width` that is not in the grammar does not break its page:
+/// the gather draws, its cells read as the whole content width, and the next
+/// save through the builder drops it.
+#[test]
+fn a_gather_with_an_unreadable_cell_width_still_draws() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        conferences(app, &marker, 2).await;
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "grid",
+                "items_per_page": 5,
+                "spread": { "name": "grid" },
+                "row": { "lens": "card" }
+            }),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE gather_query SET display = jsonb_set(display, '{cell_width}', $2) \
+             WHERE query_id = $1",
+        )
+        .bind(&query_id)
+        .bind(serde_json::json!("calc(50vw - 1rem)"))
+        .execute(&app.db)
+        .await
+        .expect("store the old text");
+        app.state
+            .gather()
+            .reload_from_db()
+            .await
+            .expect("reload gathers");
+        let html = get(app, &format!("/gather/{query_id}")).await;
+        assert_eq!(
+            listed(main_part(&html, &query_id), &marker),
+            [1, 2],
+            "{html}"
+        );
+    });
+}

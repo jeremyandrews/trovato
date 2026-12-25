@@ -509,7 +509,11 @@ async fn render_gather_tile(
     // The rows drawn through the tile's spread: the gather's display unless
     // the tile overrides it, under the tile's title.
     let empty = result.items.is_empty();
-    let empty_html = crate::display::spread_render::empty_html(&query, false, language.as_deref().unwrap_or(render.language));
+    let empty_html = crate::display::spread_render::empty_html(
+        &query,
+        false,
+        language.as_deref().unwrap_or(render.language),
+    );
     let mut context = tera::Context::new();
     // No rows and no empty text of its own: the tile draws nothing under its
     // title, as before spreads, rather than the wrapper's generic text.
@@ -1112,7 +1116,11 @@ mod tests {
         let tile = make_tile("chat", serde_json::json!({}));
         let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
         let theme = crate::theme::ThemeEngine::new(&[templates], None, Default::default()).unwrap();
-        let html = wrap_tile(&tile, title_level(&tile), &chat_widget(&tile.machine_name, &theme));
+        let html = wrap_tile(
+            &tile,
+            title_level(&tile),
+            &chat_widget(&tile.machine_name, &theme),
+        );
         assert!(html.contains("tile--chat"));
         assert!(html.contains("chat-widget"));
         assert!(html.contains("chat-messages"));

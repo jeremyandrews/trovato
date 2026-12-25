@@ -28,8 +28,7 @@ use crate::theme::tokens::{Breakpoint, ThemeTokens};
 pub const MAX_DENOMINATOR: u32 = 12;
 
 /// What a refused value is told.
-const GRAMMAR: &str =
-    "must be a fraction of the content region (1/3), 1/<an integer setting>, or a fraction per breakpoint ({ base = \"1/1\", md = \"1/2\" })";
+const GRAMMAR: &str = "must be a fraction of the content region (1/3), 1/<an integer setting>, or a fraction per breakpoint ({ base = \"1/1\", md = \"1/2\" })";
 
 /// A part of a width: `numerator / denominator`, more than none and at most
 /// the whole.

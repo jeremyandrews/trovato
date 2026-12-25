@@ -1346,7 +1346,16 @@ mod tests {
         let settings = serde_json::json!({});
         let own = serde_json::json!("1/2");
         let legacy = serde_json::json!("100vw / columns");
-        let base = || input(grid, &settings, &tokens, &wrapper, &[], vec![row(0, vec![])]);
+        let base = || {
+            input(
+                grid,
+                &settings,
+                &tokens,
+                &wrapper,
+                &[],
+                vec![row(0, vec![])],
+            )
+        };
         let key = |input: &SpreadInput<'_>| cache_key(input, &Context::default());
         let plain = key(&base());
         assert_eq!(plain, key(&base()));
@@ -1366,16 +1375,17 @@ mod tests {
         assert_eq!(plain, key(&same));
 
         // The region the cell is in reaches the key through the context.
-        let sizes = |region| {
-            Some(cell_sizes(grid, &settings, None, &tokens, "g.one", region))
-        };
+        let sizes = |region| Some(cell_sizes(grid, &settings, None, &tokens, "g.one", region));
         let context = |region| Context {
             image_sizes: sizes(region),
             ..Context::default()
         };
         assert_ne!(
             cache_key(&base(), &context(ContentRegion::viewport())),
-            cache_key(&base(), &context(ContentRegion::page(Some(1200), &[(769, 340)]))),
+            cache_key(
+                &base(),
+                &context(ContentRegion::page(Some(1200), &[(769, 340)]))
+            ),
         );
         let card = Context {
             card_link: true,
@@ -1399,7 +1409,10 @@ mod tests {
         none_match.empty_html = Some("<p>Try fewer filters.</p>".into());
         let tree = plan_spread(none_match);
         assert!(tree.empty && tree.filtered);
-        assert_eq!(tree.empty_html.as_deref(), Some("<p>Try fewer filters.</p>"));
+        assert_eq!(
+            tree.empty_html.as_deref(),
+            Some("<p>Try fewer filters.</p>")
+        );
     }
 
     #[test]

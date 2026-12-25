@@ -122,8 +122,10 @@ impl Offer {
             sizes.push(self.cap);
             sizes.sort_unstable();
         }
-        let mut options: Vec<(String, String)> =
-            sizes.iter().map(|n| (n.to_string(), n.to_string())).collect();
+        let mut options: Vec<(String, String)> = sizes
+            .iter()
+            .map(|n| (n.to_string(), n.to_string()))
+            .collect();
         if every {
             options.push((ALL.to_string(), all_label.to_string()));
         }
