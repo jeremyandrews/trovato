@@ -351,6 +351,18 @@ impl MenuLink {
         Ok(deleted)
     }
 
+    /// The names of the menus with a live link, in order.
+    pub async fn menu_names(pool: &PgPool) -> Result<Vec<String>> {
+        sqlx::query_scalar(AssertSqlSafe(scoped(
+            "SELECT DISTINCT menu_name FROM menu_link WHERE stage_id = $1 /*TENANT*/ \
+             ORDER BY menu_name",
+        )))
+        .bind(LIVE_STAGE_ID)
+        .fetch_all(pool)
+        .await
+        .context("failed to list the menus")
+    }
+
     /// List menu links for a given menu with pagination.
     pub async fn list_by_menu(
         pool: &PgPool,

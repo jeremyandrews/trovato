@@ -200,6 +200,10 @@ pub enum Gate {
     /// own host `administer site settings`, for that site's own five
     /// ([`crate::services::site_settings::permission_here`]).
     ManagesSettings,
+    /// Whoever manages the tiles here: `administer site`, or on a site's own
+    /// host `administer site tiles`, for that site's own
+    /// ([`crate::services::tile_edit::permission_here`]).
+    ManagesTiles,
     /// The site administrator (a holder of a role with `is_admin`), as `require_admin` asks.
     Administrator,
 }
@@ -218,6 +222,7 @@ impl Gate {
             }
             Self::ManagesPeople => viewer.can(crate::services::people::permission_here()),
             Self::ManagesSettings => viewer.can(crate::services::site_settings::permission_here()),
+            Self::ManagesTiles => viewer.can(crate::services::tile_edit::permission_here()),
             Self::Administrator => viewer.is_admin(),
         }
     }
@@ -232,6 +237,7 @@ impl Gate {
             Self::CreatesContent => vec!["create content"],
             Self::ManagesPeople => vec![crate::services::people::permission_here()],
             Self::ManagesSettings => vec![crate::services::site_settings::permission_here()],
+            Self::ManagesTiles => vec![crate::services::tile_edit::permission_here()],
             Self::Administrator => Vec::new(),
         }
     }
@@ -460,7 +466,8 @@ const fn page(
 }
 
 use Gate::{
-    Administrator, AnyPermission, CreatesContent, ManagesPeople, ManagesSettings, Permission,
+    Administrator, AnyPermission, CreatesContent, ManagesPeople, ManagesSettings, ManagesTiles,
+    Permission,
 };
 use Group::{Appearance, Configuration, Content, Extend, Network, People, Reports, Structure};
 
@@ -686,7 +693,7 @@ pub const LINKS: &[Link] = &[
             Structure,
             "Tiles",
             "/admin/structure/tiles",
-            Permission("administer site"),
+            ManagesTiles,
             "What appears in each region of the site's pages.",
         )
     },
@@ -3477,6 +3484,29 @@ mod tests {
             assert!(on_host(true, || path_exists_here(path)).await, "{path}");
             assert!(!on_host(false, || path_exists_here(path)).await, "{path}");
         }
+    }
+
+    /// The tiles are on every host, for whoever holds `administer site` or,
+    /// on a site's own host, for the site's own permission.
+    #[tokio::test]
+    async fn the_tiles_are_the_sites_own_on_a_site() {
+        let href = "/admin/structure/tiles";
+        let site = "administer site";
+        let own = crate::services::tile_edit::ADMINISTER_SITE_TILES;
+        let offered_to = |permission: &'static str| {
+            let viewer = UserContext::authenticated(Uuid::now_v7(), vec![permission.to_string()]);
+            offered_pages(&viewer, &[], &[], &[])
+                .iter()
+                .any(|p| p.href == href)
+        };
+        for (network_host, opens, closed) in [(true, site, own), (false, own, site)] {
+            assert!(on_host(network_host, || offered_to(opens)).await);
+            assert!(!on_host(network_host, || offered_to(closed)).await);
+            let who = on_host(network_host, || placement_here(href, &[], &[])).await;
+            assert_eq!(who.permissions, [opens]);
+        }
+        assert!(offered_to(site), "a single site");
+        assert!(!offered_to(own), "a single site");
     }
 
     // --- install pages (BG102) ---

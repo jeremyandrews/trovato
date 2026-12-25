@@ -59,6 +59,7 @@ pub mod system_account;
 pub mod tenant_service;
 pub mod text_translate;
 pub mod tile;
+pub mod tile_edit;
 pub mod totp;
 pub mod url_alias;
 pub mod user;
