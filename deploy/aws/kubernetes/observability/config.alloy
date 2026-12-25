@@ -1,0 +1,54 @@
+// What Alloy does, whatever the sites; each site adds a file (site.alloy).
+
+// Only what rules.yaml names. Of the request times, the bucket the target asks
+// about (a second) and the count: with every bucket a site would near the free
+// tier's 10,000 series by itself.
+prometheus.relabel "keep" {
+  forward_to = [prometheus.remote_write.grafana.receiver]
+
+  rule {
+    source_labels = ["__name__", "le"]
+    regex         = "(http_requests_total|trovato_write_probe_ok|up|kube_.+);|http_request_duration_seconds_bucket;(1\\.024|\\+Inf)"
+    action        = "keep"
+  }
+  // What the writes' target counts: a change, or any request to the admin.
+  rule {
+    source_labels = ["method", "path"]
+    regex         = "(POST|PUT|PATCH|DELETE);.*|[^;]*;/admin(/.*)?"
+    target_label  = "slo"
+    replacement   = "write"
+  }
+  // The rest of the requests by number only: which page a visitor read is not
+  // Grafana's to know, and no rule asks.
+  rule {
+    source_labels = ["__name__", "slo"]
+    regex         = "http_request.*;"
+    action        = "drop"
+  }
+}
+
+prometheus.scrape "kubernetes" {
+  targets         = [{ __address__ = "kube-state-metrics.trovato-observability.svc:8080" }]
+  job_name        = "kubernetes"
+  honor_labels    = true
+  scrape_interval = "60s"
+  forward_to      = [prometheus.relabel.keep.receiver]
+}
+
+local.file "url" {
+  filename = "/etc/collector/url"
+}
+
+local.file "user" {
+  filename = "/etc/collector/user"
+}
+
+prometheus.remote_write "grafana" {
+  endpoint {
+    url = local.file.url.content
+    basic_auth {
+      username      = local.file.user.content
+      password_file = "/etc/collector/token"
+    }
+  }
+}

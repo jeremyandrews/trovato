@@ -56,6 +56,10 @@ env:
     pgvector/pgvector:pg16
     pgvector/pgvector:pg17
     moby/buildkit:buildx-stable-1
+    # The infrastructure check: the collector deploy/aws runs, at the digest it
+    # pins, and an API server to ask the platform's policies of.
+    grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74
+    rancher/k3s:v1.35.0-k3s1@sha256:10464930d9bad0c06aef9830e84cd4019c24ed44d5eab594efb7416119097248
     # The Dockerfile's base images, at the digests it pins.
     library/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
     library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e

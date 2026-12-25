@@ -1,0 +1,197 @@
+# The alert rules (docs/design/production-hosting.md, decision 11), in
+# Prometheus' own format so that promtool can test them (tests/rules.yaml).
+# main.tf makes each one a Grafana Cloud rule. What to do about each is in
+# docs/deployment/on-call.md, one heading per alert name.
+#
+# severity: page     a phone, repeating until acknowledged. Only for what does
+#                    not heal itself, once it has lasted ten minutes.
+#           morning  an email, never a push.
+#
+# What AWS itself reports (a failed backup, the database's disk, a failover)
+# reaches the same people from modules/alerts, without Grafana.
+#
+# The label slo="write" is Alloy's (kubernetes/observability): a POST, PUT,
+# PATCH or DELETE, or any request to /admin.
+groups:
+  - name: page
+    rules:
+      # 99.5% of writes and admin requests answer without a 5xx: this burns 2%
+      # of a month's budget in an hour. The last three minutes must be as bad,
+      # and stay so for ten: a failover fails every write for two minutes and
+      # heals, and on a quiet site, or in the monthly drill, those two minutes
+      # are a large part of the hour. And twenty failures, so that one bad
+      # request in a quiet night wakes nobody (WritesFailingSlowly).
+      #
+      # Or, where three minutes often pass with no write at all: most of the
+      # last half hour's failed, some of them in the last ten minutes and some
+      # before those, which one burst that healed is not for long enough.
+      - alert: WritesFailing
+        expr: |
+          (
+            (
+              sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[1h]))
+                / sum by (site) (rate(http_requests_total{slo="write"}[1h])) > 14.4 * 0.005
+              and
+              sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[3m]))
+                / sum by (site) (rate(http_requests_total{slo="write"}[3m])) > 14.4 * 0.005
+            )
+            or
+            (
+              sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[30m]))
+                / sum by (site) (rate(http_requests_total{slo="write"}[30m])) > 0.5
+              and
+              sum by (site) (increase(http_requests_total{slo="write",status=~"5.."}[10m])) > 0
+              and
+              sum by (site) (increase(http_requests_total{slo="write",status=~"5.."}[20m] offset 10m)) > 0
+            )
+          )
+          and
+          sum by (site) (increase(http_requests_total{slo="write",status=~"5.."}[1h])) >= 20
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.site }}: writes or the admin are failing"
+      # No visitor needed: every server writes, reads back and deletes a row
+      # and a file each minute. max: one server that can still write is a
+      # morning item.
+      - alert: WriteProbeFailing
+        expr: max by (site, store) (trovato_write_probe_ok) == 0
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.site }}: no server can write to the {{ $labels.store }} store"
+      # The two above come from the servers, and go silent with the last one;
+      # the outside checks ask one host. This is for every other site.
+      - alert: SiteDown
+        expr: |
+          max by (namespace) (kube_deployment_status_replicas_available{deployment="trovato"}) == 0
+          and max by (namespace) (kube_deployment_spec_replicas{deployment="trovato"}) > 0
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.namespace }}: no server is ready"
+      # From outside, straight to the load balancer, over TLS: down, or a
+      # certificate that does not verify. max: from every location.
+      - alert: OriginDown
+        expr: max by (instance) (probe_success{job="origin"}) == 0
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: "the origin does not answer /health/ready from any location"
+      # One location asks one resolver, and either can have trouble of its own:
+      # a name that is gone fails the check through Cloudflare as well.
+      - alert: DnsFailing
+        expr: |
+          max by (instance) (probe_success{job="dns"}) == 0
+          and on () max(probe_success{job="cloudflare"}) == 0
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.instance }} does not resolve"
+
+  - name: morning
+    rules:
+      # Cloudflare's own trouble, which no one here can fix. The origin must
+      # answer, or OriginDown says it.
+      - alert: CloudflareFailing
+        expr: |
+          max(probe_success{job="cloudflare"}) == 0
+          and on () max(probe_success{job="origin"}) == 1
+        for: 10m
+        labels: { severity: morning }
+        annotations:
+          summary: "the site answers at its origin and not through Cloudflare: put a note on the status page"
+      - alert: WritesFailingSlowly
+        expr: |
+          sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[6h]))
+            / sum by (site) (rate(http_requests_total{slo="write"}[6h])) > 6 * 0.005
+          and
+          sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[30m]))
+            / sum by (site) (rate(http_requests_total{slo="write"}[30m])) > 6 * 0.005
+        for: 15m
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ $labels.site }}: more writes fail than the month's budget allows"
+      - alert: WritesSlow
+        expr: |
+          sum by (site) (rate(http_request_duration_seconds_bucket{slo="write",le!="+Inf"}[6h]))
+            / sum by (site) (rate(http_request_duration_seconds_bucket{slo="write",le="+Inf"}[6h])) < 0.95
+        for: 30m
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ $labels.site }}: fewer than 95% of writes and admin pages answer within a second"
+      - alert: OneServerCannotWrite
+        expr: |
+          min by (site, store) (trovato_write_probe_ok) == 0
+          and max by (site, store) (trovato_write_probe_ok) == 1
+        for: 15m
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ $labels.site }}: a server cannot write to the {{ $labels.store }} store while others can"
+      - alert: ServerRestarted
+        expr: sum by (namespace) (increase(kube_pod_container_status_restarts_total[1h])) >= 1
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ $labels.namespace }}: a container restarted"
+      - alert: ServersMissing
+        expr: |
+          kube_deployment_status_replicas_available
+            < on (namespace, deployment) kube_deployment_spec_replicas
+        for: 30m
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.deployment }} has had fewer servers than it should for half an hour"
+      - alert: ServersAtMaximum
+        expr: |
+          kube_horizontalpodautoscaler_status_current_replicas
+            >= on (namespace, horizontalpodautoscaler) kube_horizontalpodautoscaler_spec_max_replicas
+        for: 1h
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ $labels.namespace }}: as many servers as allowed for an hour"
+      - alert: NodeNotReady
+        expr: kube_node_status_condition{condition="Ready",status="true"} == 0
+        for: 15m
+        labels: { severity: morning }
+        annotations:
+          summary: "node {{ $labels.node }} has not been ready for a quarter of an hour"
+      # The drills' jobs start every week (only the month's first does the
+      # work), the one that ends old break-glass tokens every hour. A drill
+      # that ran and failed says so itself: this is for one that never starts.
+      - alert: JobNotRunning
+        expr: |
+          time() - (kube_cronjob_status_last_successful_time{namespace="trovato-drill"}
+            or kube_cronjob_created{namespace="trovato-drill"}) > 15 * 86400
+          or
+          time() - (kube_cronjob_status_last_successful_time{namespace="trovato-break-glass"}
+            or kube_cronjob_created{namespace="trovato-break-glass"}) > 86400
+        for: 1h
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.cronjob }} has not finished in {{ $value | humanizeDuration }}"
+      - alert: CertificateExpires
+        expr: min(probe_ssl_earliest_cert_expiry{job="origin"}) - time() < 21 * 86400
+        for: 1h
+        labels: { severity: morning }
+        annotations:
+          summary: "the origin's certificate expires in {{ $value | humanizeDuration }}"
+      # The watchers themselves. The outside checks and the servers' metrics
+      # reach Grafana by different ways, so each stands in for the other
+      # until the morning. Of all sites, or of one that has servers.
+      - alert: MetricsMissing
+        expr: |
+          absent(up{job="trovato"} == 1)
+          or
+          max by (namespace) (kube_deployment_spec_replicas{deployment="trovato"} > 0)
+            unless on (namespace) label_replace(up{job="trovato"} == 1, "namespace", "$1", "site", "(.*)")
+        for: 30m
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ with $labels.namespace }}{{ . }}{{ else }}every site{{ end }}: no server's metrics reach Grafana, writes are watched from outside only"
+      - alert: ChecksMissing
+        expr: |
+          absent(probe_success{job="origin"}) or absent(probe_success{job="cloudflare"}) or absent(probe_success{job="dns"})
+        for: 30m
+        labels: { severity: morning }
+        annotations:
+          summary: "an outside check has stopped: {{ $labels.job }}"

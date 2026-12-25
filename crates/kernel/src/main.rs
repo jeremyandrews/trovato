@@ -1883,6 +1883,17 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         tokio::spawn(async move { trovato_kernel::import::job::run_worker(state, token).await })
     };
 
+    // The write probe: this server writes to the database and the file store
+    // once a minute and says on `/metrics` whether it could.
+    if state.runtime().write_probe {
+        tokio::spawn(trovato_kernel::write_probe::run(
+            state.db().clone(),
+            state.files().storage().clone(),
+            state.metrics().clone(),
+            workers_token.clone(),
+        ));
+    }
+
     // The edge cache purge drain (B303): turns pending tags into one
     // `tap_cache_purge` dispatch a second, for as long as the process runs.
     trovato_kernel::edge_cache::spawn_drain(state.clone());

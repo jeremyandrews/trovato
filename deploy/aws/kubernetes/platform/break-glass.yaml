@@ -1,0 +1,144 @@
+# Break glass (decision 8 (part 3)): what an admin's break-glass token may do.
+# Deploy, roll back and look, in the sites' namespaces, and nothing else. No
+# right to read a Secret, though whoever may start a pod in a namespace can
+# have that pod read one: treat the token as the site's own secrets.
+# break-glass.sh applies this, then one account and token per admin.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: trovato-break-glass
+  labels:
+    app.kubernetes.io/part-of: trovato
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+# Bound in each site's namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: trovato-break-glass
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
+  # The migrate Job of a release; a failed one is deleted and made again.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  # A hosted site's cron follows the release (85-cron.yaml).
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get", "list", "watch", "patch"]
+  # In the same file: the two policies of its own pods, by name.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    resourceNames: ["trovato-cron-out", "trovato-cron-in"]
+    verbs: ["get", "patch"]
+  # Patch: the order the old servers leave in (lib.sh, zone_by_zone).
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/log", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch"]
+---
+# Where the servers stand.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: trovato-break-glass-nodes
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+# A token lives 30 days: this deletes the ones past it, every hour. Kubernetes
+# has no expiry for a token kept in a Secret, and one asked for with an expiry
+# (kubectl create token) is cut to what the API server allows, which on EKS is
+# not documented and reported as 24 hours.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: expire-tokens
+  namespace: trovato-break-glass
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: expire-tokens
+  namespace: trovato-break-glass
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: expire-tokens
+  namespace: trovato-break-glass
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: expire-tokens
+subjects:
+  - kind: ServiceAccount
+    name: expire-tokens
+    namespace: trovato-break-glass
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: expire-tokens
+  namespace: trovato-break-glass
+spec:
+  schedule: "17 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 120
+      ttlSecondsAfterFinished: 7200
+      template:
+        spec:
+          serviceAccountName: expire-tokens
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: expire
+              image: ${OPS_IMAGE}
+              command:
+                - bash
+                - -euo
+                - pipefail
+                - -c
+                - >-
+                  kubectl -n trovato-break-glass get secrets -l trovato.io/break-glass -o json |
+                  jq -r '.items[] | select((.metadata.creationTimestamp | fromdate) < now - 30 * 86400) | .metadata.name' |
+                  xargs -r kubectl -n trovato-break-glass delete secret
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]

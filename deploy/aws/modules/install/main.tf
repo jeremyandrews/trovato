@@ -29,6 +29,7 @@ locals {
   # and the sites' buckets need the role.
   drill_restore_role_arn = "arn:${local.partition}:iam::${local.account_id}:role/${var.name}-drill-restore"
   drill_session_patterns = ["arn:${local.partition}:sts::${local.account_id}:assumed-role/${var.name}-drill-restore/*"]
+  release_repository     = "jeremyandrews/trovato"
 }
 
 # The admins' Identity Center role in this account, for cluster access. It
@@ -160,10 +161,24 @@ moved {
 module "github_oidc" {
   source = "../github-oidc"
   name   = var.name
+  # Each site's repository pushes its own images; Trovato's own also copies
+  # each release here (docker-publish.yml, job ecr).
   push_access = {
-    for repo in distinct([for s in values(var.sites) : s.github_repository]) :
-    repo => [for k, s in var.sites : module.site[k].repository_arn if s.github_repository == repo]
+    for repo in distinct(concat([local.release_repository], [for s in values(var.sites) : s.github_repository])) :
+    repo => concat(
+      [for k, s in var.sites : module.site[k].repository_arn if s.github_repository == repo],
+      repo == local.release_repository ? module.releases.repository_arns : [],
+    )
   }
+}
+
+# Trovato's releases and builder images, so that a deploy needs neither GitHub
+# nor GHCR (decision 9 (part 3)).
+module "releases" {
+  source      = "../releases"
+  name        = var.name
+  kms_key_arn = module.shared.files_kms_key_arn
+  scratch     = var.scratch
 }
 
 # GuardDuty: the detector stays on in both profiles (CloudTrail, VPC flow and
@@ -203,7 +218,32 @@ module "alerts_home" {
   drill_role_patterns    = local.drill_session_patterns
   smtp_user_name         = one(module.mail[*].smtp_user_name)
   page_emails            = var.page_emails
+  day_emails             = length(var.day_emails) > 0 ? var.day_emails : var.morning_emails
   morning_emails         = var.morning_emails
+}
+
+# What AWS itself says of the database, the cache, the backups and the file
+# copies: alarms that need neither the cluster nor Grafana (decision 11 (part 3)).
+module "observability" {
+  source                     = "../observability"
+  name                       = var.name
+  region                     = local.region
+  topic_arns                 = module.alerts_home.topic_arns
+  db_identifier              = module.database.identifier
+  db_storage_gb              = module.database.allocated_storage_gb
+  backup_vault_name          = module.backup.vault_name
+  cache_replication_group_id = module.cache.replication_group_id
+  cache_nodes                = local.size.cache_nodes
+  file_buckets = {
+    for k in keys(var.sites) : k => {
+      bucket  = module.site[k].bucket
+      replica = module.site[k].replica_bucket
+      rule    = module.site[k].replication_rule_id
+    }
+  }
+  external_secrets_role_arn = module.shared.external_secrets_role_arn
+  secrets_kms_key_arn       = module.shared.secrets_kms_key_arn
+  scratch                   = var.scratch
 }
 
 module "alerts_global" {
