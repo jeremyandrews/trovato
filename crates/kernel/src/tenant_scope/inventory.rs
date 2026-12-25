@@ -1704,6 +1704,27 @@ mod tests {
     }
 
     #[test]
+    fn file_managed_carries_its_public_path_under_its_export_key() {
+        // S16: a file's bytes are under its site's prefix and its address is
+        // `public_path`; a move finds the rows by `tenant_id` and the prefix,
+        // and carries both columns. V20 is closed; the files placed before it
+        // (V23) stay outside their prefix until S17.
+        let file = entry("file_managed").expect("file_managed is registered");
+        assert_eq!(file.kind, TableKind::Both);
+        assert_eq!(file.export, ExportKey::OwnTenantIdAndPrefix);
+        assert_eq!(file.violation, Some("V23"));
+        assert!(EXPORT_ORDER.contains(&"file_managed"));
+        let adds = Regex::new(
+            r"(?is)alter\s+table\s+(if\s+exists\s+)?file_managed\s+add\s+column\s+(if\s+not\s+exists\s+)?public_path\b",
+        )
+        .expect("regex");
+        assert!(
+            sources().iter().any(|text| adds.is_match(text)),
+            "a migration adds file_managed.public_path"
+        );
+    }
+
+    #[test]
     fn the_registry_counts_are_the_designs_with_its_corrections() {
         // The design's Inventory said 82 site, 17 both (18 with `gather_export_job`), 15 operator (16 with `background_turn`) and 9
         // fixtures; `item_embed_state` (plugin `trovato_semantic`) is the
