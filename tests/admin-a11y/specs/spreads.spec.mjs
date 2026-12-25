@@ -715,6 +715,42 @@ test.describe('page sizes, empty texts and card links (B478l)', () => {
     await context.close();
   });
 
+  test('the builder shows the page sizes, texts and card link and saves them as they are', async ({ browser }, info) => {
+    const { context, page } = await open(browser, info, '/admin/gather/stories_sized/edit');
+    // What Save submits, kept from the server: nothing here is written.
+    const saved = async () => {
+      let posted;
+      await page.route('**/admin/gather/stories_sized/save', async (route) => {
+        if (route.request().method() !== 'POST') return route.continue();
+        posted = new URLSearchParams(route.request().postData());
+        return route.fulfill({ status: 204 });
+      });
+      await page.locator('#gather-form button[type="submit"]').first().click();
+      await expect.poll(() => posted?.get('display_json') ?? null).not.toBeNull();
+      await page.unroute('**/admin/gather/stories_sized/save');
+      return JSON.parse(posted.get('display_json'));
+    };
+    await expect(page.locator('#page_sizes')).toHaveValue('12');
+    await expect(page.locator('#page_sizes_all')).toBeChecked();
+    await expect(page.locator('#row_card_link')).toBeChecked();
+    await expect(page.locator('#no_matches_text')).toHaveValue(/No story has that in its title/);
+    const kept = await saved();
+    expect(kept.page_sizes).toEqual({ sizes: [12], all: true });
+    expect(kept.row).toMatchObject({ lens: 'card', card_link: true });
+    expect(kept.no_matches_text).toContain('No story has that in its title');
+
+    await page.locator('#page_sizes').fill('24, 12');
+    await page.locator('#page_sizes_all').uncheck();
+    await page.locator('#row_card_link').uncheck();
+    await page.locator('#no_matches_text').fill('');
+    const changed = await saved();
+    expect(changed.page_sizes.sizes.toSorted((a, b) => a - b)).toEqual([12, 24]);
+    expect(changed.page_sizes.all ?? false).toBe(false);
+    expect(changed.row.card_link ?? false).toBe(false);
+    expect(changed.no_matches_text ?? null).toBeNull();
+    await context.close();
+  });
+
   test('a sidebar that holds a tile narrows the images beside it, an empty one does not', async ({ browser }, info) => {
     const { context, page } = await open(browser, info, SIZED);
     const sizes = () => page.locator('main .lens img[sizes]').first().getAttribute('sizes');
