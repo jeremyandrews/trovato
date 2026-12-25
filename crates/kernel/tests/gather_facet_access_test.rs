@@ -682,6 +682,19 @@ fn the_indexed_lists_follow_the_same_rule() {
         field_index::reconcile_and_drain(&app.db, app.state.content_types(), app.state.gather())
             .await
             .expect("build the indexes");
+        // The app reconciles in the background too, when a cache bump tells it
+        // to, and a job it claimed is not in the drain above: wait for it.
+        while sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item_field_index \
+             WHERE item_type = $1 AND state IN ('queued', 'building'))",
+        )
+        .bind(&world.doc)
+        .fetch_one(&app.db)
+        .await
+        .expect("read the index jobs")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         world.gather.refresh_served().await;
         let (served, _) = world.gather.served(&world.doc);
         assert!(
