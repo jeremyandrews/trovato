@@ -46,7 +46,9 @@ const PREVIEW_SHEET: &str = "/_theme/preview.css";
 /// scheme.
 const DARK_BURRASCA: &str = "theme=harbour&palette=burrasca&accent=&scheme=dark";
 
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The theme keys' turn, under the name every theme test takes for them
+/// (`take_turn`).
+static THEME_KEYS: common::SiteLock = common::SiteLock::new("theme_test:site_config_theme_keys");
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 fn app() -> &'static TestApp {
@@ -84,11 +86,20 @@ struct Blog {
     cookies: String,
 }
 
-/// Take the file's turn, and across processes the theme keys' turn: the
-/// network keys (`themes_offered`) are shared with the other theme tests.
+/// Hold the theme keys shared, in this process and across processes, then
+/// read them into this app.
+///
+/// The network keys (`themes_offered` and the rest) are shared with the other
+/// theme tests, which change them alone under this name. No test here writes
+/// them: each writes only its own site's keys (`theme_default`,
+/// `theme_settings.*`, `themes_extra`, `site_front_page`), which no other
+/// test reads. So a test here needs only the network keys to stay still for
+/// its turn, and the tests of this file run beside each other instead of
+/// queueing behind one exclusive turn. The reload runs under the kernel's own
+/// `lock_applying`, as every theme write here does, so one test's reload
+/// never undoes another's write.
 async fn take_turn(app: &'static TestApp) {
-    common::hold_until_cleanup(TURN.lock().await);
-    common::hold_across_processes(&app.db, "theme_test:site_config_theme_keys").await;
+    THEME_KEYS.hold_shared().await;
     registry::load_active(&app.db, app.state.theme()).await;
 }
 
