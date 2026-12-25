@@ -230,6 +230,9 @@ async fn body(response: Response) -> String {
     String::from_utf8_lossy(&bytes).replace("&#x2F;", "/")
 }
 
+/// The styles of a list with its map.
+const LIST_STYLES: &str = "/static/css/spreads/map.css?v=";
+
 /// What a page with a map carries and a page without one does not.
 fn assert_map_page(policy: &str, html: &str, what: &str) {
     assert!(policy.contains(IMG_SRC_MAP), "{what}: {policy}");
@@ -340,6 +343,29 @@ fn a_plugin_page_with_the_map_markup_loads_tiles_and_no_other_does() {
         );
         assert!(html.contains("Torre &quot;Grossa&quot; &lt;b&gt;viewpoint&lt;/b&gt;"));
 
+        assert!(!html.contains(LIST_STYLES), "no cards, no styles for them");
+
+        // Cards of the plugin's own tied to a map (B628,
+        // `docs/design/display.md`, "A list with its map"): the one map
+        // module, the cards' styles, the card without a place offering no
+        // map, and the map and "Show on map" hidden until script runs.
+        let cards = get(&app, "/tpa/map?cards").await;
+        assert_eq!(cards.status(), StatusCode::OK);
+        let p = policy(&cards);
+        let html = body(cards).await;
+        assert_map_page(&p, &html, "the plugin's list with its map");
+        assert!(html.contains(LIST_STYLES), "the cards' styles");
+        for (needle, count) in [
+            ("behaviours/map.js", 1),
+            ("<div class=\"map-list\" data-map-list>", 1),
+            ("data-map-card", 5),
+            ("data-map-show hidden>", 4),
+            (" data-lat=\"", 4),
+            ("aria-label=\"Map: places to visit\" hidden></div>", 1),
+        ] {
+            assert_eq!(html.matches(needle).count(), count, "{needle}");
+        }
+
         let plain = get(&app, "/tpa/themed").await;
         assert_eq!(plain.status(), StatusCode::OK);
         let p = policy(&plain);
@@ -353,32 +379,6 @@ fn a_plugin_page_with_the_map_markup_loads_tiles_and_no_other_does() {
             "an error page loads no tiles: {p}"
         );
         assert!(!p.contains(TILES), "{p}");
-    });
-}
-
-/// A plugin's page that ties its own cards to a map (B628,
-/// `docs/design/display.md`, "A list with its map"): it gets the one map
-/// module and the tile server, its card without a place offers no map, and
-/// before script runs the map and "Show on map" are hidden.
-#[test]
-fn a_plugin_page_ties_its_own_cards_to_a_map() {
-    run_test(async {
-        let app = app(|_| {}).await;
-        let page = get(&app, "/tpa/map?cards").await;
-        assert_eq!(page.status(), StatusCode::OK);
-        let p = policy(&page);
-        let html = body(page).await;
-        assert_map_page(&p, &html, "the plugin's list with its map");
-        assert_eq!(html.matches("behaviours/map.js").count(), 1, "one module");
-        assert_eq!(
-            html.matches("<div class=\"map-list\" data-map-list>")
-                .count(),
-            1
-        );
-        assert_eq!(html.matches("data-map-card").count(), 5);
-        assert_eq!(html.matches("data-map-show hidden>").count(), 4);
-        assert_eq!(html.matches(" data-lat=\"").count(), 4);
-        assert!(html.contains("aria-label=\"Map: places to visit\" hidden></div>"));
     });
 }
 
@@ -515,5 +515,13 @@ fn with_maps_off_a_map_page_shows_its_places_and_loads_no_tiles() {
         assert!(html.contains("<span class=\"map__name\">Monteriggioni</span>"));
         assert!(html.contains("behaviours/open-in-maps.js"));
         assert!(html.contains("https://maps.apple.com/directions?destination=43.3896,11.2235"));
+
+        // Cards tied to a map (B628) keep their styles and links, and the map
+        // and "Show on map" stay hidden: nothing is there to show them.
+        let html = body(get(&app, "/tpa/map?cards").await).await;
+        assert!(html.contains(LIST_STYLES), "the cards' styles");
+        assert!(!html.contains("behaviours/map.js"));
+        assert_eq!(html.matches("data-map-show hidden>").count(), 4);
+        assert!(html.contains("role=\"list\"><li class=\"map-list__card\""));
     });
 }

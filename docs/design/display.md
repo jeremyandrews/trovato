@@ -1297,7 +1297,8 @@ tile origin to `img-src` on a success only, beside the frame exception when
 both apply, keeping report only mode and the report address. An error page
 that replaced a map page's body, and a `304`, get the plain policy. Leaflet's
 own script is loaded by the module from the site; the map's rules, with and
-without script, are in `static/css/base.css`. A page without a map gains no
+without script, are in `static/css/base.css`, and those of a list with its
+map in `static/css/spreads/map.css`. A page without a map gains no
 source, script or stylesheet.
 
 **Plugin pages.** A themed page a plugin answers with
@@ -1426,7 +1427,9 @@ is escaped by whoever writes it:
 
 - `data-map-list` ties one map to the `data-map-card` elements inside the
   same element. No ids are needed, and a page may hold several. The classes
-  give the layout and the marking; the module reads only the attributes.
+  give the layout and the marking, from `static/css/spreads/map.css`, which
+  the kernel attaches to a page whose markup holds `data-map-list`; the
+  module reads only the attributes.
 - A card with `data-lat` and `data-lon` in range has a pin; `data-name` names
   it and `data-number`, when there is one, is what it shows. The kernel
   computes nothing for a plugin: it writes the same number in both places.

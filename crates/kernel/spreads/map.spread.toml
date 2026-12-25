@@ -10,6 +10,7 @@ description = "Numbered cards beside a map of their places, one list and map per
 rows = "items"
 row_mode = "lens"
 cell_width = "100vw"
+stylesheets = ["css/spreads/map.css"]
 
 [[settings]]
 name = "place_field"
