@@ -789,8 +789,15 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
 /// one item. Two pages of a gather that differ in how many rows a visitor
 /// asked for (`pager.per_page`, and `all` with the total), in whether a
 /// filter emptied them, or in the width of a cell have different keys, even
-/// where their rows are the same. Computed only when asked for.
-pub fn cache_key(input: &SpreadInput<'_>, context: &super::plan::Context) -> String {
+/// where their rows are the same. `language` is the page's, whose words the
+/// wrapper's own texts (the empty ones, the pager's) are in. The exposed form
+/// is no part of the fragment: it is drawn for each request. Computed only
+/// when asked for.
+pub fn cache_key(
+    input: &SpreadInput<'_>,
+    context: &super::plan::Context,
+    language: &str,
+) -> String {
     use sha2::{Digest, Sha256};
     let material = serde_json::json!({
         "spread": input.spread.name(),
@@ -815,6 +822,7 @@ pub fn cache_key(input: &SpreadInput<'_>, context: &super::plan::Context) -> Str
         "extra_classes": input.extra_classes,
         "gather_label": input.gather_label,
         "context": context,
+        "language": language,
         "theme_settings": context.theme_settings.as_deref(),
     });
     let mut hasher = Sha256::new();
@@ -1356,7 +1364,7 @@ mod tests {
                 vec![row(0, vec![])],
             )
         };
-        let key = |input: &SpreadInput<'_>| cache_key(input, &Context::default());
+        let key = |input: &SpreadInput<'_>| cache_key(input, &Context::default(), "en");
         let plain = key(&base());
         assert_eq!(plain, key(&base()));
 
@@ -1381,17 +1389,23 @@ mod tests {
             ..Context::default()
         };
         assert_ne!(
-            cache_key(&base(), &context(ContentRegion::viewport())),
+            cache_key(&base(), &context(ContentRegion::viewport()), "en"),
             cache_key(
                 &base(),
                 &context(ContentRegion::page(Some(1200), &[(769, 340)]))
+                "en",
             ),
         );
         let card = Context {
             card_link: true,
             ..Context::default()
         };
-        assert_ne!(plain, cache_key(&base(), &card));
+        assert_ne!(plain, cache_key(&base(), &card, "en"));
+        assert_ne!(
+            plain,
+            cache_key(&base(), &Context::default(), "it"),
+            "the wrapper's own words are in the page's language"
+        );
     }
 
     #[test]

@@ -1179,7 +1179,9 @@ pub fn chosen_sort(
 
 /// The page sizes `query` offers its visitors, `None` when it offers none.
 async fn page_size_offer(state: &AppState, query: &GatherQuery) -> Option<page_size::Offer> {
-    query.display.layout.page_sizes.as_ref()?;
+    if !page_size::offered(query) {
+        return None;
+    }
     let gather = state.gather();
     let own = match query.display.items_per_page {
         Some(own) => own,
@@ -1228,7 +1230,11 @@ async fn content_region(
     if !layout.has_sidebars(sidebar) {
         return layout.main_column(sidebar, &|_| false);
     }
-    let loaded = tiles.insert(state.tiles().active().await.unwrap_or_default());
+    // Tiles that cannot be read are the page's to report when it draws them.
+    let Ok(active) = state.tiles().active().await else {
+        return layout.main_column(sidebar, &|_| false);
+    };
+    let loaded = tiles.insert(active);
     let filled = crate::services::tile::filled_regions(state, loaded, path, viewer);
     layout.main_column(sidebar, &|region| filled.contains(region))
 }
@@ -1241,7 +1247,7 @@ fn without_choices(
 ) -> HashMap<String, String> {
     let layout = &query.display.layout;
     let sorts = !layout.exposed_sorts.is_empty();
-    let sizes = layout.page_sizes.is_some();
+    let sizes = page_size::offered(query);
     params
         .iter()
         .filter(|(k, _)| match k.as_str() {

@@ -588,3 +588,116 @@ test.describe('tabs', () => {
     await context.close();
   });
 });
+
+test.describe('page sizes, empty texts and card links (B478l)', () => {
+  const SIZED = '/gather/stories_sized';
+  const cards = (page) => page.locator('main .spread--grid .lens--card');
+  /** The page's links outside the pager and the form, by address. */
+  const cardLinks = (page) => cards(page).evaluateAll((all) =>
+    all.map((card) => [...card.querySelectorAll('a[href]')].map((a) => a.textContent.trim())));
+
+  for (const width of [390, 1440]) {
+    test(`a reader without script chooses the page's size, at ${width}`, async ({ browser }, info) => {
+      const { context, page } = await open(browser, info, SIZED, {
+        blockScripts: true, viewport: { width, height: 900 },
+      });
+      await expect(cards(page)).toHaveCount(6);
+      const size = page.getByLabel('Results per page');
+      await expect(size).toHaveValue('6');
+      expect(await size.locator('option').allTextContents()).toEqual(['6', '12', 'All']);
+      await expectNoAxeViolations(page, `the default size at ${width}`);
+
+      await size.selectOption('12');
+      await page.locator('.gather-query button[type="submit"], .gather-query input[type="submit"]').first().click();
+      await page.waitForURL(/per_page=12/);
+      await expect(cards(page)).toHaveCount(12);
+      await page.locator('.pager a[rel="next"], .pager a').last().click();
+      await page.waitForURL(/per_page=12/);
+      await expect(cards(page)).toHaveCount(STORIES - 12);
+      await expect(page.getByLabel('Results per page')).toHaveValue('12');
+
+      await page.goto(`${SIZED}?per_page=all`);
+      await expect(cards(page)).toHaveCount(STORIES);
+      await expect(page.getByLabel('Results per page')).toHaveValue('all');
+      await expect(page.locator('main .pager')).toHaveCount(0);
+      await expectNoAxeViolations(page, `every story at ${width}`);
+      await context.close();
+    });
+
+    test(`a filter that finds none says so, at ${width}`, async ({ browser }, info) => {
+      const { context, page } = await open(browser, info, `${SIZED}?title=zeppelin`, {
+        viewport: { width, height: 900 },
+      });
+      await expect(page.getByText('No story has that in its title.')).toBeVisible();
+      await expect(page.getByText('No stories have been told yet.')).toHaveCount(0);
+      await expectNoAxeViolations(page, `no matches at ${width}`);
+      await page.goto('/gather/stories_none', { waitUntil: 'networkidle' });
+      await expect(page.locator('main').getByText('Nothing to list yet.')).toBeVisible();
+      await expectNoAxeViolations(page, `no content at ${width}`);
+      await context.close();
+    });
+  }
+
+  test('a card is one link, which covers it and leaves its other links reachable', async ({ browser }, info) => {
+    const { context, page } = await open(browser, info, SIZED);
+    const links = await cardLinks(page);
+    expect(links.map((names) => names.length)).toEqual([1, 1, 1, 1, 1, 1]);
+    const names = links.flat();
+    expect(new Set(names).size).toBe(names.length);
+
+    // Another link in the card, as a byline or a category draws one.
+    const card = cards(page).first();
+    await card.evaluate((el) => {
+      const p = document.createElement('p');
+      p.innerHTML = '<a href="/other" class="other-link">Another page</a>';
+      el.append(p);
+    });
+    await card.scrollIntoViewIfNeeded();
+    // What a pointer meets at the middle of the photo, at the card's own
+    // corner and on the other link.
+    const met = await card.evaluate((el) => {
+      const at = (x, y) => document.elementFromPoint(x, y)?.closest('a')?.className ?? null;
+      const middle = (box) => [box.left + box.width / 2, box.top + box.height / 2];
+      const box = el.getBoundingClientRect();
+      return {
+        photo: at(...middle(el.querySelector('img').getBoundingClientRect())),
+        corner: at(box.left + 12, box.top + 12),
+        other: at(...middle(el.querySelector('.other-link').getBoundingClientRect())),
+      };
+    });
+    expect(met).toEqual({ photo: 'lens__card-link', corner: 'lens__card-link', other: 'other-link' });
+
+    // One stop for the card by keyboard, its ring drawn round the card.
+    const link = card.locator('.lens__card-link');
+    await link.focus();
+    await page.keyboard.press('Tab');
+    await expect(card.locator('.other-link')).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(link).toBeFocused();
+    const ring = await link.evaluate((el) => {
+      const style = getComputedStyle(el, '::after');
+      const card = el.closest('.lens').getBoundingClientRect();
+      return {
+        style: style.outlineStyle,
+        width: parseFloat(style.outlineWidth),
+        covers: Math.abs(parseFloat(style.width) - card.width) < 4 && Math.abs(parseFloat(style.height) - card.height) < 4,
+      };
+    });
+    expect(ring).toEqual({ style: 'solid', width: 3, covers: true });
+    await expectNoAxeViolations(page, 'a card in focus');
+    await context.close();
+  });
+
+  test('tile titles keep the page\'s headings in order, and an empty tile can leave its own out', async ({ browser }, info) => {
+    const { context, page } = await open(browser, info, SIZED);
+    await expect(page.locator('#tile-stories_first > h2.tile__title')).toHaveText('First stories');
+    await expect(page.locator('#tile-stories_third > h3.tile__title')).toHaveText('More stories');
+    await expect(page.locator('#tile-stories_first h3')).toHaveCount(3);
+    await expect(page.locator('#tile-stories_third h4')).toHaveCount(2);
+    await expect(page.locator('#tile-stories_silent')).toBeVisible();
+    await expect(page.locator('#tile-stories_silent .tile__title')).toHaveCount(0);
+    const { violations } = await new AxeBuilder({ page }).withRules(['heading-order']).analyze();
+    expect(violations.flatMap((v) => v.nodes.map((n) => n.html))).toEqual([]);
+    await context.close();
+  });
+});

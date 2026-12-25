@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use super::types::{GatherResult, QueryDisplay};
+use super::types::{GatherQuery, GatherResult, QueryDisplay};
 
 /// The query parameter naming the choice.
 pub const PARAM: &str = "per_page";
@@ -28,6 +28,18 @@ pub const DEFAULT_CAP: u32 = 200;
 pub const MAX_CAP: u32 = 1000;
 /// The most page sizes one gather may offer.
 pub const MAX_OFFERED: usize = 10;
+
+/// Whether `query` offers its visitors a page size. One with an exposed
+/// filter of the parameter's own name does not, whatever its display says
+/// (only a configuration import stores both): the filter keeps its parameter.
+pub fn offered(query: &GatherQuery) -> bool {
+    query.display.layout.page_sizes.is_some()
+        && !query
+            .definition
+            .filters
+            .iter()
+            .any(|filter| filter.exposed && filter.field == PARAM)
+}
 
 /// The page sizes one gather offers its visitors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +242,25 @@ mod tests {
         // A window of 200 rows after an offset cannot tell 200 from more.
         assert_eq!(offer.value(200, &result(200), 3).as_deref(), Some("200"));
         assert_eq!(offer.value(200, &result(199), 3).as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn a_filter_of_the_parameters_name_keeps_it() {
+        let mut query = GatherQuery {
+            display: display(&[25], true),
+            ..GatherQuery::default()
+        };
+        assert!(offered(&query));
+        query.definition.filters = vec![
+            serde_json::from_value(serde_json::json!({
+                "field": PARAM, "operator": "equals", "value": null, "exposed": true
+            }))
+            .unwrap(),
+        ];
+        assert!(!offered(&query));
+        query.definition.filters.clear();
+        query.display.layout.page_sizes = None;
+        assert!(!offered(&query));
     }
 
     #[test]
