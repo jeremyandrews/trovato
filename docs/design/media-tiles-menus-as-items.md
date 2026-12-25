@@ -1456,15 +1456,43 @@ store), BG11u (stages for non content kinds).
    - Serving is unchanged, and it counts no media item as a use of a file. So
      the move records in `file_reference` that content using a published old
      `media` item uses its file, or the page would lose its picture. That row
-     lasts until the page's next save, which writes only its own files: BG15ga
-     closes this by serving through `media_id`. For the same reason a file no
+     lasts until the page's next save, which writes only its own files. BG15ga
+     closed this by serving through `media_id`. For the same reason a file no
      item uses gets no `file_reference` row for its new media item, since the
      row would take the file from its uploader.
    - A published old `media` item that nothing uses is not public any more, by
      the media rule of part 4. The checks warn with the count.
    Waits on: BG15e. Unblocks: BG15g.
 
-6. **Files move into media: serving (BG15g).**
+6. **Files move into media: serving (BG15g).** **Split in two; 6a built.**
+   **6a. Files served through their media item (BG15ga).** **Built.** The file
+   and derivative routes, `MediaViewer` and `MediaScope` decide by `media_id`,
+   the media view rule and `item_reference`, on the exact path alone, with
+   `media_stage_id` added and honoured, and the edge purge of file addresses.
+   Migration: additive (`20261231061523_file_media_stage.sql`).
+   As built:
+   - A file has holders: its owner, and any older media item whose source field
+     names it. It is served when any holder may be viewed.
+   - The media view rule is wider than the rule of files was. A media item's
+     author, and a holder of `administer media`, `edit any media` or
+     `access media overview`, open its file whatever uses it, a draft or a
+     private group's post included. Before, only `access files` did that.
+   - A file with no owner keeps the earlier rule, `file_reference` included, so
+     one named in text by its address before it had an owner is not lost. When
+     it gets an owner, the references of every item naming it are written.
+   - One statement decides, whatever the number of uses. A file used in a group
+     takes one statement fewer per viewer asked about: the viewer's standing in
+     the group is read inside it.
+   - The holders are found first, in a materialized subquery. In one flat query
+     the planner prices the uses of a holder once for each use of the owner,
+     which made PostgreSQL compile the statement on every request.
+   - One cache tag per file, `/files/{path}`, is on the file and on all its
+     derivatives, so a purge need not know which derivatives exist.
+   **6b. The rest (BG15gb).** Not built: the `media_public_uses` fast path, an
+   owner for files that have none, the file alt form's removal,
+   `/admin/media` through `media_id`, the `trovato_media` rewrite, and the drop
+   of `file_reference` and `file_managed.alt_text`.
+   The plan of both parts:
    Scope: file and derivative serving through `media_id`, the media view rule
    and `item_reference` (the `media_public_uses` fast path, then the exact
    `EXISTS` stopping at the first visible source); `MediaViewer` and `MediaScope` on media items; the edge cache
@@ -1489,8 +1517,6 @@ store), BG11u (stages for non content kinds).
    count of a file request is unchanged; `/admin/media` lists the moved files
    and their alt text is edited on the media item's form. Fails on `main` for
    the revision case.
-   **Split if needed**: serving through `media_id` and the view rule first;
-   `media_public_uses`, the file form's removal and the drops second.
    Waits on: BG15f. Unblocks: BG15h, BG15k.
 
 7. **The media library list (BG15h).**
@@ -1846,7 +1872,8 @@ store), BG11u (stages for non content kinds).
 | 3 BG15d | media sources for plugins | 1.5 h | none | 2 | plugin sources |
 | 4 BG15e | media access and permissions | 1.5 h | none | 2, BG11g | 5 |
 | 5 BG15f | files move: migration | 1.75 h | `_incompatible_` | 4 | 6 |
-| 6 BG15g | files move: serving | 1.75 h | `_incompatible_` | 5 | 7, 10, 25 |
+| 6a BG15ga | files move: serving through the media item | 1.75 h | additive | 5 | 6b |
+| 6b BG15gb | files move: fast path, old form and columns removed | 1.75 h | `_incompatible_` | 6a | 7, 10, 25 |
 | 7 BG15h | media library list | 1.75 h | indexes | 6 | 8, 9, 11 |
 | 8 BG15i | library filters, browse API | 1.5 h | one index | 7 | 12 |
 | 9 BG15j | media add, edit, delete, bulk | 1.75 h | none | 7, BG11h | crop centre |

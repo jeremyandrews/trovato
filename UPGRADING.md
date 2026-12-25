@@ -41,12 +41,17 @@ cannot be undone by putting the old version back.
   public, and neither is its file: a media item shows through the items that
   use it, and has no public page of its own. An image placed only in a tile, by
   its address, is one. The upgrade warns with the number of such items.
-- Until the release that serves files through their media items, a page that
-  shows an item of the old `media` type through a reference field loses the
-  picture for visitors when the page is next saved, and a page made after the
-  upgrade does not show it to them. Until then, put the image in a File field
-  of the page, or do not edit such pages. Pages with File fields and with
-  images in their text are not affected.
+- A file is served to whoever may see its media item: to anyone who may view an
+  item that uses it, to the media item's author, and to every role with
+  `administer media`, `edit any media` or `access media overview`. Those roles
+  open every file of the site, the pictures in drafts and in private groups
+  included. A role with `access files` had that already; each site's `owner`
+  role gains it. A page that shows an item of the old `media` type through a
+  reference field keeps its picture for visitors.
+- Behind a CDN, the answers for public files and images carry a cache tag, and
+  unpublishing or deleting a media item, or deleting its author's account,
+  purges its files. A copy a CDN stored before the upgrade has no tag: it stays
+  until it expires, or until you purge everything.
 - If a site had a content type of its own named `image`, `document`, `video` or
   `audio`, it is untouched, and the media type is named `media_image` and so
   on. The upgrade warns about it.
