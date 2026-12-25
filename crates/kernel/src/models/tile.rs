@@ -69,7 +69,7 @@ impl Tile {
     /// calls at once store one tile.
     ///
     /// Takes the lock a theme takes to place its tiles
-    /// ([`crate::theme::default_tiles::lock_names`]).
+    /// (`crate::theme::default_tiles::lock_names`).
     pub async fn create_named(pool: &PgPool, input: CreateTile) -> Result<Option<Self>> {
         let tenant = crate::tenant_scope::write_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
