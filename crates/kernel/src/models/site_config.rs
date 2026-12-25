@@ -180,6 +180,9 @@ pub(crate) fn bump_for_key(key: &str) {
     if key == crate::services::ai_profile::CONFIG_KEY {
         crate::services::ai_profile::invalidate();
     }
+    if matches!(key, "site_name" | "site_mail") {
+        crate::services::mail_worker::forget_senders();
+    }
     crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
     if crate::theme::choice::is_theme_key(key) {
         crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
@@ -432,6 +435,23 @@ impl SiteConfig {
         Ok(result.rows_affected() > 0)
     }
 
+    /// [`Self::delete_in`] for a hosted site's own row, so the site shows
+    /// what it inherits again, or nothing.
+    pub(crate) async fn delete_own_in<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        key: &str,
+        tenant_id: uuid::Uuid,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
+            .bind(key)
+            .bind(tenant_id)
+            .execute(executor)
+            .await
+            .context("failed to delete a site's own config")?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn is_installed(pool: &PgPool) -> Result<bool> {
         let value = Self::get(pool, "installed").await?;
         Ok(value.map(|v| v.as_bool().unwrap_or(false)).unwrap_or(false))
@@ -624,15 +644,15 @@ pub const SITE_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan", "venue"];
 /// and the variables of the plugins the site runs
 /// ([`crate::config_storage::site::variable_not_per_site`]).
 ///
-/// An import and export rule, not a write right: a site role may still write
-/// only [`SITE_ROLE_KEYS`] and [`SITE_ROLE_KEY_PREFIXES`] from a screen. The
-/// network loads a site's name and front page (a hosted move); a screen for a
-/// site's owner to change them is a later part, and widening the role list
-/// here would let every site role write them before that screen decides who
-/// may.
+/// An import and export rule, not a write right: the theme screens' writers
+/// may still write only [`SITE_ROLE_KEYS`] and [`SITE_ROLE_KEY_PREFIXES`]. A
+/// site's owner changes the first five here through
+/// [`crate::services::site_settings`], whose own permission decides who may
+/// (BG146); widening the role list would let the theme screens set them.
 pub const SITE_CONFIG_KEYS: &[&str] = &[
     "site_name",
     "site_slogan",
+    "site_mail",
     "site_front_page",
     LLMS_TXT_KEY,
     "venue",
