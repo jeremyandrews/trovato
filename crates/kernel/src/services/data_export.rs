@@ -336,7 +336,7 @@ pub(crate) async fn write_document(
 }
 
 #[derive(Serialize, Deserialize)]
-struct Part {
+pub(crate) struct Part {
     uri: String,
     size: u64,
 }

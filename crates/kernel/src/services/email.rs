@@ -81,6 +81,19 @@ pub const PRIORITY_NOTIFICATION: i16 = 1;
 /// Priority of bulk mail.
 pub const PRIORITY_BULK: i16 = 2;
 
+/// The format of a stored [`MailSecret`], its `"v"` field (missing in one
+/// written before it was numbered: 1). A worker leaves mail whose secret is in
+/// a later format for a worker of the release that wrote it.
+pub const SECRET_FORMAT: u64 = 1;
+
+/// Whether a later release wrote the stored secret reference `secret`.
+pub fn is_later_secret(secret: &serde_json::Value) -> bool {
+    secret
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|v| v > SECRET_FORMAT)
+}
+
 /// A one time secret the worker mints at send time.
 ///
 /// Reset links, verification links and recovery codes are stored hashed so a
@@ -472,7 +485,13 @@ impl EmailService {
             .as_ref()
             .map(serde_json::to_value)
             .transpose()
-            .context("failed to encode the mail secret reference")?;
+            .context("failed to encode the mail secret reference")?
+            .map(|mut secret| {
+                if let Some(fields) = secret.as_object_mut() {
+                    fields.insert("v".into(), SECRET_FORMAT.into());
+                }
+                secret
+            });
         let id: Option<i64> = sqlx::query_scalar(
             r#"
             INSERT INTO mail_outbox
