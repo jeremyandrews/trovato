@@ -105,6 +105,8 @@ async fn build_app() -> TestApp {
                 config.runtime.network_host = Some(NETWORK_HOST.to_string());
                 config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
                 config.database_max_connections = 8;
+                // The statement count test says which statements differ.
+                config.runtime.profile_fingerprints = true;
             }))
             .await;
             restore_plugin_row(&pool, prior.as_ref()).await;
@@ -204,7 +206,7 @@ async fn get_counted(
     host: &str,
     cookies: &str,
     path: &str,
-) -> (StatusCode, String, u32) {
+) -> (StatusCode, String, u32, Vec<String>) {
     let request = Request::get(path)
         .header("accept", "text/html")
         .header(header::HOST, host);
@@ -212,16 +214,16 @@ async fn get_counted(
         .request_with_cookies(request.body(Body::empty()).unwrap(), cookies)
         .await;
     let status = response.status();
-    let queries = response
+    let (queries, statements) = response
         .extensions()
         .get::<trovato_kernel::telemetry::RequestProfileSnapshot>()
-        .map_or(0, |s| s.queries);
-    (status, text_of(response).await, queries)
+        .map_or((0, Vec::new()), |s| (s.queries, s.statements.clone()));
+    (status, text_of(response).await, queries, statements)
 }
 
 /// GET `path` on `host`.
 async fn get(app: &TestApp, host: &str, cookies: &str, path: &str) -> (StatusCode, String) {
-    let (status, body, _) = get_counted(app, host, cookies, path).await;
+    let (status, body, _, _) = get_counted(app, host, cookies, path).await;
     (status, body)
 }
 
@@ -231,12 +233,6 @@ async fn doc_type(app: &'static TestApp) -> String {
     let name = format!("bg118d_{}", suffix());
     let (db, t) = (app.db.clone(), name.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query(
-            "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
-        )
-        .bind(&t)
-        .execute(&db)
-        .await;
         let _ = sqlx::query("DELETE FROM item WHERE type = $1")
             .bind(&t)
             .execute(&db)
@@ -288,12 +284,6 @@ fn group_type(name: &str, label: &str, visibility: GroupVisibility, doc: &str) -
 async fn network_type(app: &'static TestApp, t: GroupType) {
     let (db, name) = (app.db.clone(), t.machine_name.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query(
-            "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
-        )
-        .bind(&name)
-        .execute(&db)
-        .await;
         let _ = sqlx::query("DELETE FROM item WHERE type = $1")
             .bind(&name)
             .execute(&db)
@@ -334,7 +324,6 @@ async fn site(app: &'static TestApp, label: &str) -> Site {
         let Some(tenant) = tenant else { return };
         for sql in [
             "DELETE FROM group_relationship WHERE tenant_id = $1",
-            "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM group_type WHERE tenant_id = $1",
@@ -804,22 +793,48 @@ fn count_statements() {
     });
 }
 
-/// The fewest statements of three warm `/groups` requests on `host`: a
-/// cache another test's write retires is read again in one of them, never in
-/// all three.
-async fn directory_statements(app: &TestApp, host: &str) -> (u32, String) {
-    let (status, html, _) = get_counted(app, host, "", "/groups").await;
-    assert_eq!(status, StatusCode::OK, "{html}");
-    let mut fewest = u32::MAX;
-    for _ in 0..3 {
-        let (_, _, queries) = get_counted(app, host, "", "/groups").await;
-        fewest = fewest.min(queries);
+/// One host's measure: the fewest statements of its warm `/groups`
+/// requests, those statements, and its page.
+struct Measured {
+    queries: u32,
+    statements: Vec<String>,
+    html: String,
+}
+
+/// Warm `/groups` requests on each of `hosts`, interleaved: the fewest
+/// statements each host's ran, and its page. Another test's write (a new
+/// site, a saved group type: the other lane of the flake gate makes them all
+/// the time) retires a cache that the next request on either host reads
+/// again, so a few of the requests count more than the page costs; the
+/// fewest of ten each is what the page costs.
+async fn directory_statements<const N: usize>(app: &TestApp, hosts: [&str; N]) -> [Measured; N] {
+    const SAMPLES: usize = 10;
+    let mut out: [Measured; N] = std::array::from_fn(|_| Measured {
+        queries: u32::MAX,
+        statements: Vec::new(),
+        html: String::new(),
+    });
+    for (host, slot) in hosts.iter().zip(out.iter_mut()) {
+        let (status, html, _, _) = get_counted(app, host, "", "/groups").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        slot.html = html;
     }
-    (fewest, html)
+    for _ in 0..SAMPLES {
+        for (host, slot) in hosts.iter().zip(out.iter_mut()) {
+            let (_, _, queries, statements) = get_counted(app, host, "", "/groups").await;
+            if queries < slot.queries {
+                slot.queries = queries;
+                slot.statements = statements;
+            }
+        }
+    }
+    out
 }
 
 /// The directory costs the same statements for one group of a type as for
-/// fifty: its counts are read once a type, never once a group.
+/// fifty: its access decision and its counts are read once a type, never
+/// once a group. (Each type the site sees costs its candidate list, so the
+/// comparison sets that statement aside: other tests save network types.)
 #[test]
 fn the_directory_costs_the_same_statements_for_one_group_as_for_fifty() {
     count_statements();
@@ -852,19 +867,55 @@ fn the_directory_costs_the_same_statements_for_one_group_as_for_fifty() {
             }
         }
 
-        let (one_count, html) = directory_statements(app, &one.host).await;
+        let [one_m, many_m] =
+            directory_statements(app, [one.host.as_str(), many.host.as_str()]).await;
+        let (one_count, one_html) = (one_m.queries, &one_m.html);
+        let (many_count, many_html) = (many_m.queries, &many_m.html);
         assert_eq!(
-            row_counts(&html, &format!("Counted {sfx} 00")),
+            row_counts(one_html, &format!("Counted {sfx} 00")),
             Some((0, 1)),
-            "one group listed: {html}"
+            "one group listed: {one_html}"
         );
-        let (many_count, html) = directory_statements(app, &many.host).await;
         let listed = (0..50)
-            .filter(|i| html.contains(&format!("Counted {sfx} {i:02}<")))
+            .filter(|i| many_html.contains(&format!("Counted {sfx} {i:02}<")))
             .count();
-        assert_eq!(listed, 50, "fifty groups listed: {html}");
+        assert_eq!(listed, 50, "fifty groups listed: {many_html}");
         println!("directory statements: one group {one_count}, fifty groups {many_count}");
         assert!(one_count > 0, "the statements were counted");
-        assert_eq!(one_count, many_count, "statements for one group, for fifty");
+        // Every group type the site sees costs its one candidate list, with
+        // groups or without: a network type another test saves meanwhile is
+        // seen by both sites, but not always at both measures. That list
+        // aside, the two pages run the same statements: the access decision,
+        // the counts and the page's own, once each whatever the groups.
+        let per_group = |statements: &[String]| {
+            let mut rest: Vec<String> = statements
+                .iter()
+                .filter(|s| !s.contains(TYPE_CANDIDATES))
+                .cloned()
+                .collect();
+            rest.sort();
+            rest
+        };
+        let lists = |statements: &[String]| {
+            statements
+                .iter()
+                .filter(|s| s.contains(TYPE_CANDIDATES))
+                .count()
+        };
+        assert!(
+            lists(&one_m.statements) >= 1 && lists(&many_m.statements) >= 1,
+            "each page lists its type's candidates: {:#?}",
+            one_m.statements
+        );
+        assert_eq!(
+            per_group(&one_m.statements),
+            per_group(&many_m.statements),
+            "statements for one group, for fifty:\n{:#?}\n{:#?}",
+            one_m.statements,
+            many_m.statements
+        );
     });
 }
+
+/// The normalised statement that lists one group type's candidate groups.
+const TYPE_CANDIDATES: &str = "from item where ?=? and type = $? and status = $?";
