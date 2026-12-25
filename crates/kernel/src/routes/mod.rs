@@ -102,7 +102,7 @@ pub mod search;
 pub mod sessions;
 pub mod sitemap;
 mod sitemap_index;
-mod sitemap_items;
+pub(crate) mod sitemap_items;
 mod sitemap_pages;
 pub mod stage_ui;
 pub mod static_files;

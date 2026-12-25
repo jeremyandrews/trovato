@@ -20,6 +20,58 @@ use generation::CacheKind;
 /// Default TTL for a cached value (5 minutes).
 const DEFAULT_TTL_SECS: u64 = 300;
 
+/// The format of every value [`CacheLayer`] and [`page::PageCache`] store,
+/// written before the value as `v{N}:`. Raise it when a cached encoding changes
+/// in a way the release before would misread: each release then meets the
+/// other's entries as misses, and an older one never replaces a newer one's
+/// (`docs/design/upgrades-and-probes.md`, "Shared state across releases").
+pub const VALUE_FORMAT: u32 = 1;
+
+/// What a stored value starts with.
+pub(crate) fn format_prefix() -> String {
+    format!("v{VALUE_FORMAT}:")
+}
+
+/// Where the value starts in `stored`, or `None` when it is in another format.
+/// A value with no prefix was stored before formats were numbered: format 1.
+pub(crate) fn value_start(stored: &str) -> Option<usize> {
+    let (format, start) = stored
+        .strip_prefix('v')
+        .and_then(|rest| rest.split_once(':'))
+        .and_then(|(n, _)| Some((n.parse::<u32>().ok()?, n.len() + 2)))
+        .unwrap_or((1, 0));
+    if format == VALUE_FORMAT {
+        Some(start)
+    } else {
+        debug!(format, "cache entry in another release's format: a miss");
+        None
+    }
+}
+
+/// The value `stored` holds: all of it when `versioned` is false, else what
+/// follows the prefix when it is in this release's format.
+fn read(stored: Option<String>, versioned: bool) -> Option<String> {
+    let mut stored = stored?;
+    if !versioned {
+        return Some(stored);
+    }
+    let start = value_start(&stored)?;
+    stored.replace_range(..start, "");
+    Some(stored)
+}
+
+/// Set `KEYS[1]` to `ARGV[1]` for `ARGV[2]` seconds unless it holds a value in
+/// a format later than `ARGV[3]`. Returns whether it set. Reads only the
+/// prefix, so a large entry is not copied.
+pub(crate) const SET_UNLESS_LATER: &str = r#"
+local format = tonumber(string.match(redis.call("GETRANGE", KEYS[1], 0, 11), "^v(%d+):"))
+if format and format > tonumber(ARGV[3]) then
+    return 0
+end
+redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+return 1
+"#;
+
 /// Clear `kinds` on every running server, from a process that runs none: the
 /// one invalidation path of the command line. `trovato cache clear` is this
 /// and nothing else; every other command that writes behind the servers'
@@ -72,15 +124,24 @@ impl CacheLayer {
         }
     }
 
-    /// Get a value from cache.
+    /// Get a value from cache. A value in another release's format is a miss.
     pub async fn get(&self, key: &str) -> Option<String> {
+        self.get_one(key, true).await
+    }
+
+    /// Get a value stored by [`Self::set_plain`].
+    pub async fn get_plain(&self, key: &str) -> Option<String> {
+        self.get_one(key, false).await
+    }
+
+    async fn get_one(&self, key: &str, versioned: bool) -> Option<String> {
         let span = cache_span("cache.get", key);
-        let found = self.get_inner(key).instrument(span.clone()).await;
+        let found = self.get_inner(key, versioned).instrument(span.clone()).await;
         span.record("cache.hit", found.is_some());
         found
     }
 
-    async fn get_inner(&self, key: &str) -> Option<String> {
+    async fn get_inner(&self, key: &str, versioned: bool) -> Option<String> {
         let metrics = &self.inner.metrics;
         // A Redis that cannot be reached answers nothing, which is a miss to
         // the caller and is counted as one.
@@ -93,24 +154,36 @@ impl CacheLayer {
             }
         };
 
-        metrics.cache_lookup(
-            CacheName::LayerL2,
-            conn.get::<_, Option<String>>(key).await.ok().flatten(),
-        )
+        let stored = conn.get::<_, Option<String>>(key).await.ok().flatten();
+        metrics.cache_lookup(CacheName::LayerL2, read(stored, versioned))
     }
 
     /// Get several values in one round trip, in the order of `keys`. A key
-    /// with no value, or a Redis that cannot be reached, answers `None`.
+    /// with no value, or a Redis that cannot be reached, answers `None`, and
+    /// so does a value in another release's format.
     pub async fn get_many(&self, keys: &[String]) -> Vec<Option<String>> {
+        self.get_several(keys, true).await
+    }
+
+    /// [`Self::get_many`] of values stored by [`Self::set_plain`].
+    pub async fn get_many_plain(&self, keys: &[String]) -> Vec<Option<String>> {
+        self.get_several(keys, false).await
+    }
+
+    async fn get_several(&self, keys: &[String], versioned: bool) -> Vec<Option<String>> {
         if keys.is_empty() {
             return Vec::new();
         }
         let span = cache_span("cache.get_many", keys.first().map_or("", String::as_str));
-        let found = self.get_many_inner(keys).instrument(span).await;
+        let found = self.get_many_inner(keys, versioned).instrument(span).await;
         found.unwrap_or_else(|| vec![None; keys.len()])
     }
 
-    async fn get_many_inner(&self, keys: &[String]) -> Option<Vec<Option<String>>> {
+    async fn get_many_inner(
+        &self,
+        keys: &[String],
+        versioned: bool,
+    ) -> Option<Vec<Option<String>>> {
         let metrics = &self.inner.metrics;
         let mut conn = match self.inner.redis.bounded_connection().await {
             Ok(c) => c,
@@ -139,19 +212,39 @@ impl CacheLayer {
         Some(
             values
                 .into_iter()
-                .map(|v| metrics.cache_lookup(CacheName::LayerL2, v))
+                .map(|v| metrics.cache_lookup(CacheName::LayerL2, read(v, versioned)))
                 .collect(),
         )
     }
 
-    /// Set a value in cache with TTL and tags.
+    /// Set a value in cache with TTL and tags, unless the key holds a value in
+    /// a later release's format.
     pub async fn set(&self, key: &str, value: &str, ttl_secs: u64, tags: &[&str]) {
-        self.set_inner(key, value, ttl_secs, tags)
+        let mut stored = format_prefix();
+        stored.push_str(value);
+        self.set_inner(key, &stored, true, ttl_secs, tags)
             .instrument(cache_span("cache.set", key))
             .await;
     }
 
-    async fn set_inner(&self, key: &str, value: &str, ttl_secs: u64, tags: &[&str]) {
+    /// Set a value with no encoding of the kernel's to number, as given: a
+    /// plugin's own string, or an epoch that only has to differ from the last.
+    /// It is written whatever the key holds, so a signal from one release is
+    /// never dropped by the other.
+    pub async fn set_plain(&self, key: &str, value: &str, ttl_secs: u64, tags: &[&str]) {
+        self.set_inner(key, value, false, ttl_secs, tags)
+            .instrument(cache_span("cache.set", key))
+            .await;
+    }
+
+    async fn set_inner(
+        &self,
+        key: &str,
+        value: &str,
+        versioned: bool,
+        ttl_secs: u64,
+        tags: &[&str],
+    ) {
         let Ok(mut conn) = self.inner.redis.bounded_connection().await else {
             warn!("failed to get Redis connection for cache set");
             return;
@@ -163,9 +256,27 @@ impl CacheLayer {
             DEFAULT_TTL_SECS
         };
 
-        if let Err(e) = conn.set_ex::<_, _, ()>(key, value, ttl).await {
-            warn!(error = %e, key = %key, "failed to set cache value in Redis");
-            return;
+        let stored = if versioned {
+            redis::Script::new(SET_UNLESS_LATER)
+                .key(key)
+                .arg(value)
+                .arg(ttl)
+                .arg(VALUE_FORMAT)
+                .invoke_async::<bool>(&mut conn)
+                .await
+        } else {
+            conn.set_ex::<_, _, ()>(key, value, ttl).await.map(|()| true)
+        };
+        match stored {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!(key = %key, "cache entry in a later release's format kept");
+                return;
+            }
+            Err(e) => {
+                warn!(error = %e, key = %key, "failed to set cache value in Redis");
+                return;
+            }
         }
         self.inner.metrics.count_cache_set(CacheName::LayerL2);
 

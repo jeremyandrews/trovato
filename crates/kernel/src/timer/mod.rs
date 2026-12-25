@@ -58,7 +58,7 @@ use sqlx::PgPool;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::cron::CronService;
@@ -77,6 +77,9 @@ pub const TIMER_SETTINGS_KEY: &str = "timer_settings";
 
 /// Attempts before a failing timer is left `failed`.
 pub const MAX_ATTEMPTS: i32 = 3;
+
+/// Seconds until a kernel timer this server has no handler for is offered again.
+const LEFT_TIMER_RETRY_SECS: f64 = 60.0;
 
 /// First retry delay, seconds; doubled per attempt up to [`RETRY_CAP_SECS`].
 pub const RETRY_BASE_SECS: i64 = 30;
@@ -1228,6 +1231,12 @@ impl TimerService {
 
     /// Run one claimed timer and record what became of it.
     async fn fire(self: Arc<Self>, claimed: Claimed) {
+        let handler = self.handler_for(&claimed.owner, &claimed.name);
+        if handler.is_none() && claimed.owner == KERNEL_OWNER {
+            // A kernel timer no handler here knows was set by a later release.
+            self.leave(&claimed).await;
+            return;
+        }
         self.fired.fetch_add(1, Ordering::Relaxed);
         let fired = FiredTimer {
             id: claimed.id,
@@ -1249,17 +1258,12 @@ impl TimerService {
                     "claimed {} times and never finished; the server running it stopped",
                     claimed.attempts
                 ))
-            } else if let Some(handler) = self.handler_for(&claimed.owner, &claimed.name) {
+            } else if let Some(handler) = handler {
                 let budget = Duration::from_secs(self.lease_secs().saturating_sub(30).max(1));
                 match tokio::time::timeout(budget, handler(fired.clone())).await {
                     Ok(result) => result,
                     Err(_) => Err(format!("the handler ran past {}s", budget.as_secs())),
                 }
-            } else if claimed.owner == KERNEL_OWNER {
-                Err(format!(
-                    "no handler for kernel timer '{}' on this server",
-                    claimed.name
-                ))
             } else {
                 self.dispatch_plugin(&fired).await
             }
@@ -1456,6 +1460,29 @@ impl TimerService {
             Err(e) => {
                 warn!(error = %e, "timer scheduler could not give back its claims; their lease returns them");
             }
+        }
+    }
+
+    /// Give back a kernel timer this server has no handler for, unrun and its
+    /// attempt not counted, due again in [`LEFT_TIMER_RETRY_SECS`] for a server
+    /// of the release that set it.
+    async fn leave(&self, claimed: &Claimed) {
+        let left = sqlx::query(
+            "UPDATE scheduled_timer SET status = 'scheduled', \
+             attempts = GREATEST(attempts - 1, 0), \
+             run_at = clock_timestamp() + make_interval(secs => $3), claim_token = NULL, \
+             claimed_by = NULL, claimed_until = NULL, changed = now() \
+             WHERE id = $1 AND status = 'running' AND claim_token = $2",
+        )
+        .bind(claimed.id)
+        .bind(claimed.claim_token)
+        .bind(LEFT_TIMER_RETRY_SECS)
+        .execute(&self.pool)
+        .await;
+        match left {
+            Ok(_) => debug!(name = %claimed.name, "kernel timer of a later release left for it"),
+            Err(e) => warn!(name = %claimed.name, error = %e,
+                "could not give back a later release's timer; its lease returns it"),
         }
     }
 

@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::config::MailConfig;
 use crate::services::email::{
-    Attachment, EmailService, MailSecret, SECRET_MARKER, SITE_URL_MARKER, resolve_base,
+    Attachment, EmailService, MailSecret, SECRET_MARKER, SITE_URL_MARKER, is_later_secret, resolve_base,
 };
 use crate::services::mail_transport::{MailTransport, OutgoingMail, TransportError};
 
@@ -632,6 +632,12 @@ impl MailWorker {
     async fn process(&self, row: Claimed) -> Result<DrainStats> {
         let mut stats = DrainStats::default();
 
+        if row.secret.as_ref().is_some_and(is_later_secret) {
+            self.release(&[row.id], Some("left for a worker of the later release that queued it"))
+                .await;
+            return Ok(stats);
+        }
+
         if let Some(reason) = row.suppressed.as_deref()
             && (reason != "complaint" || row.kind == "bulk")
         {
@@ -848,7 +854,7 @@ impl MailWorker {
 }
 
 /// Decode stored attachments.
-fn decode_attachments(
+pub(crate) fn decode_attachments(
     value: Option<&serde_json::Value>,
 ) -> Result<Vec<Attachment>, TransportError> {
     use base64::Engine as _;

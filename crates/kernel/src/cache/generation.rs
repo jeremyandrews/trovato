@@ -1182,7 +1182,7 @@ impl Generations {
 }
 
 /// The kind and site a stream entry's fields (`k`, kind; `t`, site) name.
-fn parse_entry(fields: &[String]) -> Option<(CacheKind, Uuid)> {
+pub(crate) fn parse_entry(fields: &[String]) -> Option<(CacheKind, Uuid)> {
     let (mut kind, mut tenant) = (None, None);
     for pair in fields.chunks_exact(2) {
         match pair[0].as_str() {

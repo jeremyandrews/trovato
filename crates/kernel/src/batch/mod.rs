@@ -21,5 +21,20 @@ pub use gather_export::{
     GATHER_EXPORT_OPERATION, GATHER_EXPORT_QUEUE_NAME, GatherExportExecutor, JsonLines,
     KERNEL_GATHER_EXPORT_PLUGIN, PartEncoder, Requested, job_of,
 };
+pub(crate) use gather_export::uris_of;
 pub use service::BatchService;
 pub use types::{BatchOperation, BatchProgress, BatchStatus, CreateBatch};
+
+/// The format of the kernel's own job payloads, their `"v"` field (missing
+/// in a payload written before it was numbered: 1). A worker gives a job in a
+/// later format back for a server of the release that wrote it
+/// (`docs/design/upgrades-and-probes.md`, "Shared state across releases").
+pub const JOB_FORMAT: u64 = 1;
+
+/// Whether a later release wrote the job `payload`.
+pub fn is_later_job(payload: &serde_json::Value) -> bool {
+    payload
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|v| v > JOB_FORMAT)
+}

@@ -177,7 +177,7 @@ pub struct TokenResponse {
 
 /// What a code stands for, kept in Redis until it is exchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CodeData {
+pub(crate) struct CodeData {
     tenant_id: Uuid,
     consent_id: Uuid,
     client_id: String,

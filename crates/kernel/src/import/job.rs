@@ -217,7 +217,7 @@ fn report_to_json(report: &ImportReport) -> serde_json::Value {
     serde_json::to_value(stored).unwrap_or(serde_json::Value::Null)
 }
 
-fn report_from_json(value: serde_json::Value, dry_run: bool) -> Result<ImportReport> {
+pub(crate) fn report_from_json(value: serde_json::Value, dry_run: bool) -> Result<ImportReport> {
     let stored: StoredReport =
         serde_json::from_value(value).context("an import job's report could not be read")?;
     let mut counts = std::collections::BTreeMap::new();

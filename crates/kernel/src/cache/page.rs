@@ -187,7 +187,9 @@ impl PageCache {
             self.metrics.count_cache(CacheName::Page, false);
             return Lookup::Miss { purges };
         };
-        let Ok(entry) = serde_json::from_str::<Entry>(&raw) else {
+        let Some(entry) = super::value_start(&raw)
+            .and_then(|start| serde_json::from_str::<Entry>(&raw[start..]).ok())
+        else {
             self.metrics.count_cache(CacheName::Page, false);
             return Lookup::Miss { purges };
         };
@@ -301,18 +303,21 @@ impl PageCache {
             tags,
             map,
         };
-        let Ok(json) = serde_json::to_string(&entry) else {
+        let mut stored = super::format_prefix().into_bytes();
+        if serde_json::to_writer(&mut stored, &entry).is_err() {
             return false;
-        };
-        match redis::cmd("SET")
-            .arg(key)
-            .arg(json)
-            .arg("EX")
+        }
+        // A page a later release stored stays: this one renders its own.
+        match redis::Script::new(super::SET_UNLESS_LATER)
+            .key(key)
+            .arg(stored)
             .arg(self.ttl_secs.max(1))
-            .query_async::<()>(&mut conn)
+            .arg(super::VALUE_FORMAT)
+            .invoke_async::<bool>(&mut conn)
             .await
         {
-            Ok(()) => {
+            Ok(false) => false,
+            Ok(true) => {
                 self.metrics.count_cache_set(CacheName::Page);
                 true
             }

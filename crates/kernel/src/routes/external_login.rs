@@ -34,7 +34,7 @@ const BINDING: &str = "external_login_binding";
 const PENDING: &str = "external_login_pending";
 
 #[derive(Serialize, Deserialize)]
-struct Ceremony {
+pub(crate) struct Ceremony {
     provider: String,
     config_hash: Vec<u8>,
     endpoints: Endpoints,
@@ -47,7 +47,7 @@ struct Ceremony {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Pending {
+pub(crate) struct Pending {
     config_hash: Vec<u8>,
     identity: Identity,
     provider: String,

@@ -175,7 +175,7 @@ impl BatchExecutor {
             &self.pool,
             KERNEL_BATCH_PLUGIN,
             BATCH_QUEUE_NAME,
-            &serde_json::json!({ "batch_id": operation.id }),
+            &serde_json::json!({ "v": super::JOB_FORMAT, "batch_id": operation.id }),
             0,
             0,
         )

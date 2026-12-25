@@ -237,6 +237,8 @@ enum JobOutcome {
     Retried,
     /// Worker failed at `max_attempts`; the row was dead-lettered.
     DeadLettered,
+    /// A later release wrote the job; it was given back for that release.
+    Left,
 }
 
 impl JobOutcome {
@@ -247,6 +249,7 @@ impl JobOutcome {
             Self::Succeeded => "succeeded",
             Self::Retried => "retried",
             Self::DeadLettered => "dead_lettered",
+            Self::Left => "left",
         }
     }
 }
@@ -271,6 +274,7 @@ impl QueueDrainStats {
             JobOutcome::Skipped | JobOutcome::Succeeded => self.succeeded += 1,
             JobOutcome::Retried => self.retried += 1,
             JobOutcome::DeadLettered => self.dead_lettered += 1,
+            JobOutcome::Left => {}
         }
     }
 
@@ -942,11 +946,32 @@ async fn record_job_failure(
     }
 }
 
+/// How long a job a later release wrote waits before it is offered again.
+const LEFT_JOB_RETRY_SECS: i64 = 60;
+
+/// Give back a job a later release wrote, unrun and its attempt not counted,
+/// for a server of that release to claim.
+async fn leave_job(pool: &PgPool, job: &ClaimedJob) -> Result<JobOutcome> {
+    sqlx::query(
+        "UPDATE plugin_queue \
+         SET status = 'ready', attempts = GREATEST(attempts - 1, 0), \
+             next_attempt_at = $2, locked_until = 0 \
+         WHERE id = $1",
+    )
+    .bind(job.id)
+    .bind(chrono::Utc::now().timestamp() + LEFT_JOB_RETRY_SECS)
+    .execute(pool)
+    .await
+    .context("failed to give back a later release's job")?;
+    debug!(row_id = job.id, "job written by a later release; left for it");
+    Ok(JobOutcome::Left)
+}
+
 /// How many batch jobs the kernel batch arm runs at once.
 const KERNEL_BATCH_CONCURRENCY: usize = 2;
 
 /// The batch a kernel batch job payload names.
-fn batch_id_of(payload: &serde_json::Value) -> Option<uuid::Uuid> {
+pub(crate) fn batch_id_of(payload: &serde_json::Value) -> Option<uuid::Uuid> {
     payload
         .get("batch_id")
         .and_then(|v| v.as_str())
@@ -965,6 +990,9 @@ async fn run_batch_job(
     executor: Arc<crate::batch::BatchExecutor>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let batch_id = batch_id_of(&job.payload);
     let Some(batch_id) = batch_id else {
         // A kernel-produced payload is always well-formed; discard the rest.
@@ -1009,6 +1037,9 @@ async fn run_gather_export_job(
     executor: Arc<crate::batch::GatherExportExecutor>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let Some((export_id, part)) = crate::batch::job_of(&job.payload) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!(

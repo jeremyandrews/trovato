@@ -104,7 +104,7 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     let plugin_name = &caller.data().plugin_name;
                     let cache_key = scoped_plugin_cache_key(plugin_name, &bin, &key);
 
-                    match cache.get(&cache_key).await {
+                    match cache.get_plain(&cache_key).await {
                         Some(value) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -178,7 +178,7 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     let tag_refs: Vec<&str> = prefixed_tags.iter().map(|s| s.as_str()).collect();
 
                     cache
-                        .set(&cache_key, &value, DEFAULT_TTL_SECS, &tag_refs)
+                        .set_plain(&cache_key, &value, DEFAULT_TTL_SECS, &tag_refs)
                         .await;
                 })
             },
