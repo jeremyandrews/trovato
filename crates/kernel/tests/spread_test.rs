@@ -1110,7 +1110,7 @@ fn accordion_and_tabs_draw_headed_sections_from_the_chosen_field() {
         let html = get(app, &format!("/gather/{accordion}")).await;
         let drawn = main_part(&html, &accordion);
         assert!(
-            drawn.contains("data-behaviour=\"accordion\" data-spread=\"accordion\" data-rows-list data-open=\"one\" data-first-open=\"true\""),
+            drawn.contains("data-behaviour=\"accordion\" data-spread=\"accordion\" data-rows-list=\"\" data-open=\"one\" data-first-open=\"true\""),
             "{drawn}"
         );
         // Under the gather page's h2 title: the row headings are h3.
@@ -1213,7 +1213,7 @@ fn a_gallery_row_without_an_image_is_drawn_through_its_lens() {
         let html = get(app, &format!("/gather/{query_id}")).await;
         let drawn = main_part(&html, &query_id);
         assert!(
-            drawn.contains("data-behaviour=\"lightbox\" data-lightbox-set data-loop=\"true\""),
+            drawn.contains("data-behaviour=\"lightbox\" data-lightbox-set=\"\" data-loop=\"true\""),
             "{drawn}"
         );
         assert!(drawn.contains("data-label-close=\"Close\""), "{drawn}");

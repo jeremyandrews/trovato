@@ -123,7 +123,7 @@ render time ([docs/design/display.md](../../../docs/design/display.md), section
   kind before 1.0. A setting reaches a class list only as a class the
   definition declares in `classes`.
 - **The lint**, at startup, on every plugin display template: `safe` only on
-  `row.html`, `field.html` and `group.html` of the display tree;
+  the `html` of a row, a field or a group of the display tree;
   `include`, `import` and `extends` only of the plugin's own display
   templates; no inline `<script>`, `<style>`, `style` attribute, `on*`
   attribute, `javascript:` address, or `base`, `meta`, `link`, `iframe`,
