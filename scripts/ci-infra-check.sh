@@ -22,7 +22,8 @@
 #
 # Every download (tofu init, tflint --init, docker pull) is tried three times
 # in all through scripts/ci-retry.sh, and every tofu init shares one provider
-# cache; no check is ever tried again (B575at).
+# cache; no check is ever tried again (B575at). kubeconform downloads nothing:
+# its schemas are in deploy/kubernetes-schemas/ (scripts/kubeconform.sh).
 #
 #   ./scripts/ci-infra-check.sh
 set -euo pipefail
@@ -30,7 +31,6 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 AWS="$ROOT/deploy/aws"
 TOFU="${TOFU:-tofu}"
-KUBECONFORM="${KUBECONFORM:-kubeconform}"
 TFLINT_IMAGE="ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc"
 TRIVY_IMAGE="ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 WORK=$(mktemp -d)
@@ -76,18 +76,17 @@ done < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard -- depl
 if grep -nE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "${committed[@]}"; then
     echo "a placeholder was left unfilled in a committed manifest"; exit 1
 fi
-# The custom resources have no schema in kubeconform's default location: they
-# are skipped by kind, by name, so a core kind with a mistyped apiVersion
+# The custom resources have no schema in deploy/kubernetes-schemas/: they are
+# skipped by kind, by name, so a core kind with a mistyped apiVersion
 # still fails instead of being skipped.
 SKIP_KINDS=ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams
-# kubeconform fetches each schema with its own retry (three attempts in all);
-# the cache keeps a schema fetched here from being fetched again below.
-SCHEMA_CACHE="$WORK/kubeconform-cache"
-mkdir -p "$SCHEMA_CACHE"
-"$KUBECONFORM" -strict -summary -cache "$SCHEMA_CACHE" -skip "$SKIP_KINDS" "${committed[@]}"
+"$ROOT/scripts/kubeconform.sh" -skip "$SKIP_KINDS" "${committed[@]}"
 
 step "the download retry (scripts/ci-retry.sh) against fake commands"
 if [ -z "${CI_RETRY_TEST_NESTED:-}" ]; then bash "$ROOT/scripts/ci-retry-test.sh"; fi
+
+step "the offline schema check (scripts/kubeconform.sh)"
+if [ -z "${CI_RETRY_TEST_NESTED:-}" ]; then bash "$ROOT/scripts/ci-kubeconform-test.sh"; fi
 
 step "tofu fmt -check"
 "$TOFU" -chdir="$AWS" fmt -check -recursive -diff
@@ -160,7 +159,7 @@ done
 if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$WORK"/drills/*.yaml "$WORK"/observability/*.yaml "$WORK"/platform-*.yaml; then
     echo "a placeholder was left unfilled"; exit 1
 fi
-"$KUBECONFORM" -strict -summary -cache "$SCHEMA_CACHE" -skip "$SKIP_KINDS" \
+"$ROOT/scripts/kubeconform.sh" -skip "$SKIP_KINDS" \
     "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$WORK"/drills/*.yaml "$WORK"/observability/*.yaml "$WORK"/platform-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
 
 step "render-site.sh: a plain site byte for byte, a hosted site, wildcard and multi zone hosts"
