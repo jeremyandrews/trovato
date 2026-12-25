@@ -36,7 +36,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use trovato_kernel::config::Config;
-use trovato_kernel::gather::QueryContext;
+use trovato_kernel::gather::{QueryContext, QueryDefinition};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::state::AppState;
 use trovato_kernel::tap::UserContext;
@@ -709,16 +709,25 @@ async fn run_case(state: &AppState, case: &Case, viewer: &UserContext) -> Result
                     exclude_field,
                     active,
                 } => {
-                    let values = gather
+                    // As a page does: the rule once, then the list.
+                    let definition = QueryDefinition {
+                        item_type: Some(MAIN_TYPE.to_string()),
+                        ..QueryDefinition::default()
+                    };
+                    let access = gather
+                        .facet_access(&definition, viewer, &[LIVE_STAGE_ID])
+                        .await?;
+                    let options = gather
                         .fetch_faceted_distinct_values(
                             source_field,
                             MAIN_TYPE,
                             all_exposed,
                             exclude_field,
                             active,
+                            &access,
                         )
                         .await?;
-                    Ok((values.len(), None))
+                    Ok((options.values.len(), None))
                 }
             }
         })

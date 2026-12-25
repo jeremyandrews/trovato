@@ -971,7 +971,7 @@ budget per site or a reason it does not.
 | Plugin timers, `tap_cron`, mail, messages, imports | `timer/mod.rs`, `cron/mod.rs`, `services/mail_worker.rs`, `services/message.rs`, `import/job.rs` | turns across sites; `tap_cron` a time budget per site (see "Background fairness") | - |
 | Rate limits | `middleware/rate_limit.rs` `check_rate_limit`, Redis `rate:site:<site>` and `rate:site_writes:<site>` | 30,000 requests and 1,200 writes a minute per site by default (`rate_limit.site`, `rate_limit.site_writes`), the operator's own per site with `trovato site limits`; the per IP and per user buckets unchanged; every refusal counted per site (`services/limit_events.rs`) | built (BG66a, BG66c) |
 | Redirect cache and exact alias cache | `services/redirect.rs` `RedirectCache`, `middleware/path_alias.rs` `EXACT_ALIASES` | one 10,000 entry cap each, of which a site, the network host included, holds at most its share, a fifth by default (`cache/site_share.rs`), install wide and per site with `trovato site limits`; every skipped insert counted per site | built (BG66a, BG66c) |
-| The other in process caches | `permissions.rs` `user_cache`, `content/item_service.rs` (items, field access), `gather/` (queries, categories, distinct values, outbound aliases), `content/type_registry.rs`, `menu/navigation.rs`, `routes/front.rs` | none: each is keyed by what a site owns (its accounts, items, types, fields, gathers, menus, one front page), which no flood of requests creates and which grows only through the site's write budget | - |
+| The other in process caches | `permissions.rs` `user_cache`, `content/item_service.rs` (items, field access), `gather/` (queries, categories, distinct values, outbound aliases), `content/type_registry.rs`, `menu/navigation.rs`, `routes/front.rs` | none: each is keyed by what a site owns (its accounts, items, types, fields, gathers, menus, one front page), which no flood of requests creates and which grows only through the site's write budget. Distinct values are keyed by the access rule too, which can name the viewer (one who may see their own drafts), so they grow with a site's signed in readers, and their 500 entries are shared by every site: a full cache costs a repeated query, never a wrong answer | - |
 | Shared page cache | `cache/page.rs` (Redis) | keyed by site and path, stores only pages that exist, bounded by Redis's own memory policy rather than a count | - |
 | Router rebuild on a gather save | `routes/live.rs` `LiveRoutes::rebuild` | builds the saving site's router only; a shared gather, a plugin's routes or a vocabulary owner still build every one | built (BG66a) |
 | Cache generations | `cache/generation.rs` `CacheKind::bump` | a write clears a kind for every site | S24 (BG62) |
@@ -1987,7 +1987,8 @@ with roles and assignments optionally scoped to a site:
 - **Seeded roles.** `trovato site create` seeds `owner` (everything on the
   site's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer site members`, `administer site settings` for
-  the site's own settings (BG146), and `administer site group
+  the site's own settings (BG146), `administer site tiles` for its own tiles
+  (BG151), and `administer site group
   types` for the site's own group types (BG65); not `administer group
   types`, which stays network only because a network group type reaches every
   site), `author` (create
@@ -3479,6 +3480,34 @@ no site role may hold.
 **What stays the network's.** Registration, SMTP and the From address, the
 session cookie, maintenance mode, the update check, audit handling, items per
 page, view counting and `robots.txt`.
+
+## What BG151 built: site owners manage their site's tiles
+
+The rows were ready: `Tile` reads and writes the current site's alone, and a
+theme places its default tiles on each site. Only `administer site`, which no
+site role may hold, opened the screens. Now:
+
+- **One permission**, `administer site tiles`, in every site's seeded `owner`
+  role; the migration `site_owner_tiles` gives it to the owner role of every
+  site there was. It is not a counterpart of `administer site`
+  (`models::role::SITE_COUNTERPARTS`), which would open every other screen
+  that asks for that.
+- **One set of screens and tools**, with the permission chosen by the host
+  (`services::tile_edit::permission_here`, `Tool::on_a_site`). None takes a
+  site, and a tile of elsewhere answers as an id that does not exist.
+- **One check**, `services::tile_edit`, under the form and the tools
+  (`tile_list`, `tile_get`, `tile_create`, `tile_update`, `tile_delete`). A
+  change names only what it changes, is laid over the stored config and
+  visibility, and is written only if those are still what was read. A value
+  equal to the stored one is never refused.
+- **Stricter on a site.** There a text format must be one the person may use,
+  and a gather, menu or content type one the site has; a refusal does not say
+  whether another site has it. The network's administrator may still name one
+  that does not exist yet. A tile in a format its editor may not use keeps its
+  body, format and type.
+- **One name, one tile.** `tile` has no unique index, and existing installs may
+  hold duplicates, so an add looks for the name and inserts under the lock
+  default tiles are placed under (`theme::default_tiles::lock_names`).
 
 ## What BG85h built: a site's own static files
 

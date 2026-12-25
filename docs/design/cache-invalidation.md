@@ -234,7 +234,8 @@ mechanism:
 
 1. **Gather.** `GatherService::refresh_local` reloads every site's query
    definitions from Postgres; the per site version reloads one site's. Its
-   `distinct_values_cache` is keyed by query and needs the site in the key.
+   `distinct_values_cache` is keyed by the site and by the type, the field and
+   the access rule its options were read under.
 2. **Categories, Menus, Redirects, FieldAccess, SiteConfig, Lenses,
    GroupTypes, SitePlugins, Themes, TextFormats, Locale, Languages, Users.**
    Each cache needs the site in its key or entries, then its writers pass the
