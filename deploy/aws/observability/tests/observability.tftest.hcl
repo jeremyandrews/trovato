@@ -26,7 +26,7 @@ run "rules_and_routes" {
   }
   # Each rule of the file, and exactly these on a phone.
   assert {
-    condition     = sort(flatten([for g in grafana_rule_group.rules : [for r in g.rule : r.name if r.labels["severity"] == "page"]])) == sort(["WritesFailing", "WriteProbeFailing", "OriginDown", "DnsFailing"])
+    condition     = sort(flatten([for g in grafana_rule_group.rules : [for r in g.rule : r.name if r.labels["severity"] == "page"]])) == sort(["WritesFailing", "SiteDown", "WriteProbeFailing", "OriginDown", "DnsFailing"])
     error_message = "the rules that page changed: decision 11 and docs/deployment/on-call.md name them"
   }
   assert {

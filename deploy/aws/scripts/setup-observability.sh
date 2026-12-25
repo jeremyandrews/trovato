@@ -40,7 +40,10 @@ export AWS_REGION COLLECTOR_SECRET COLLECTOR_SECRETS_ROLE
 # yet has no namespace and no token.
 sites=()
 while IFS= read -r site; do
-    [[ -n "$only" || -n "$(kubectl get namespace "$site" --ignore-not-found -o name)" ]] || continue
+    if [[ -z "$only" ]]; then
+        found="$(kubectl get namespace "$site" --ignore-not-found -o name)" || die "could not ask the cluster for $site"
+        [[ -n "$found" ]] || continue
+    fi
     sites+=("$site")
 done < <(jq -r '.sites | keys[]' <<<"$json")
 [[ ${#sites[@]} -gt 0 ]] || die "no site is on the cluster yet"

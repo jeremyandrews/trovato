@@ -21,13 +21,30 @@ groups:
       # heals, and on a quiet site, or in the monthly drill, those two minutes
       # are a large part of the hour. And twenty failures, so that one bad
       # request in a quiet night wakes nobody (WritesFailingSlowly).
+      #
+      # Or, where three minutes often pass with no write at all: most of the
+      # last half hour's failed, some of them in the last ten minutes and some
+      # before those, which one burst that healed is not for long enough.
       - alert: WritesFailing
         expr: |
-          sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[1h]))
-            / sum by (site) (rate(http_requests_total{slo="write"}[1h])) > 14.4 * 0.005
-          and
-          sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[3m]))
-            / sum by (site) (rate(http_requests_total{slo="write"}[3m])) > 14.4 * 0.005
+          (
+            (
+              sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[1h]))
+                / sum by (site) (rate(http_requests_total{slo="write"}[1h])) > 14.4 * 0.005
+              and
+              sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[3m]))
+                / sum by (site) (rate(http_requests_total{slo="write"}[3m])) > 14.4 * 0.005
+            )
+            or
+            (
+              sum by (site) (rate(http_requests_total{slo="write",status=~"5.."}[30m]))
+                / sum by (site) (rate(http_requests_total{slo="write"}[30m])) > 0.5
+              and
+              sum by (site) (increase(http_requests_total{slo="write",status=~"5.."}[10m])) > 0
+              and
+              sum by (site) (increase(http_requests_total{slo="write",status=~"5.."}[20m] offset 10m)) > 0
+            )
+          )
           and
           sum by (site) (increase(http_requests_total{slo="write",status=~"5.."}[1h])) >= 20
         for: 10m
@@ -43,6 +60,16 @@ groups:
         labels: { severity: page }
         annotations:
           summary: "{{ $labels.site }}: no server can write to the {{ $labels.store }} store"
+      # The two above come from the servers, and go silent with the last one;
+      # the outside checks ask one host. This is for every other site.
+      - alert: SiteDown
+        expr: |
+          max by (namespace) (kube_deployment_status_replicas_available{deployment="trovato"}) == 0
+          and max by (namespace) (kube_deployment_spec_replicas{deployment="trovato"}) > 0
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.namespace }}: no server is ready"
       # From outside, straight to the load balancer, over TLS: down, or a
       # certificate that does not verify. max: from every location.
       - alert: OriginDown
@@ -51,8 +78,12 @@ groups:
         labels: { severity: page }
         annotations:
           summary: "the origin does not answer /health/ready from any location"
+      # One location asks one resolver, and either can have trouble of its own:
+      # a name that is gone fails the check through Cloudflare as well.
       - alert: DnsFailing
-        expr: max by (instance) (probe_success{job="dns"}) == 0
+        expr: |
+          max by (instance) (probe_success{job="dns"}) == 0
+          and on () max(probe_success{job="cloudflare"}) == 0
         for: 10m
         labels: { severity: page }
         annotations:
@@ -146,13 +177,17 @@ groups:
           summary: "the origin's certificate expires in {{ $value | humanizeDuration }}"
       # The watchers themselves. The outside checks and the servers' metrics
       # reach Grafana by different ways, so each stands in for the other
-      # until the morning.
+      # until the morning. Of all sites, or of one that has servers.
       - alert: MetricsMissing
-        expr: absent(up{job="trovato"} == 1)
+        expr: |
+          absent(up{job="trovato"} == 1)
+          or
+          max by (namespace) (kube_deployment_spec_replicas{deployment="trovato"} > 0)
+            unless on (namespace) label_replace(up{job="trovato"} == 1, "namespace", "$1", "site", "(.*)")
         for: 30m
         labels: { severity: morning }
         annotations:
-          summary: "no server's metrics reach Grafana: writes are watched from outside only"
+          summary: "{{ with $labels.namespace }}{{ . }}{{ else }}every site{{ end }}: no server's metrics reach Grafana, writes are watched from outside only"
       - alert: ChecksMissing
         expr: |
           absent(probe_success{job="origin"}) or absent(probe_success{job="cloudflare"}) or absent(probe_success{job="dns"})

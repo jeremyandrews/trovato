@@ -43,15 +43,18 @@ kubectl create clusterrolebinding "trovato-break-glass-$admin" --clusterrole=tro
 bound=0
 for site in "${sites[@]}"; do
     # A site in the settings that was not added yet has no namespace.
-    [[ -n "$(kubectl get namespace "$site" --ignore-not-found -o name)" ]] || continue
+    found="$(kubectl get namespace "$site" --ignore-not-found -o name)" || die "could not ask the cluster for $site"
+    [[ -n "$found" ]] || continue
     kubectl -n "$site" create rolebinding "break-glass-$admin" --clusterrole=trovato-break-glass "${subject[@]}" | kubectl apply -f - >/dev/null
     last="$site"
     bound=$((bound + 1))
 done
 ((bound > 0)) || die "no site has a namespace on the cluster"
 
-# The API server fills in the token of a Secret of this type.
+# The API server fills in the token of a Secret of this type. Stopped before
+# the file is written, the token goes too.
 secret="$account-$(date -u +%Y%m%d%H%M%S)"
+trap 'rm -rf "$PRIVATE_DIR"; kubectl -n "$NS" delete secret "$secret" --ignore-not-found >/dev/null' EXIT
 jq -n --arg n "$secret" --arg a "$account" '{apiVersion: "v1", kind: "Secret", type: "kubernetes.io/service-account-token",
     metadata: {name: $n, labels: {"trovato.io/break-glass": $a}, annotations: {"kubernetes.io/service-account.name": $a}}}' |
     kubectl -n "$NS" create -f - >/dev/null
@@ -82,6 +85,7 @@ if may get secrets; then
     die "the new token may read $last's secrets: it should not; the older ones still work"
 fi
 (umask 077 && set -o noclobber && cat "$new" >"$file") || die "could not write $file"
+trap 'rm -rf "$PRIVATE_DIR"' EXIT
 kubectl -n "$NS" get secrets -l "trovato.io/break-glass=$account" -o name | while IFS= read -r old; do
     [[ "$old" == "secret/$secret" ]] || kubectl -n "$NS" delete "$old" >/dev/null
 done

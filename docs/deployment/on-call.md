@@ -12,7 +12,7 @@ rule is wrong: change the rule.
 
 | Reaches you as | For |
 |---|---|
-| **Page**: Pushover, every minute until you acknowledge it, through quiet hours | the four alerts under [Pages](#pages), the database's disk full, and [security](#security-pages) |
+| **Page**: Pushover, every minute until you acknowledge it, through quiet hours | the five alerts under [Pages](#pages), the database's disk full, and [security](#security-pages) |
 | **Daytime**: Pushover at normal priority, which keeps quiet hours | backups missing, point in time recovery off |
 | **Morning**: email | everything else |
 
@@ -25,7 +25,8 @@ rule is wrong: change the rule.
 4. Took longer than a few minutes? Say so on the status page: open the
    incident's issue in the status repository and write one line.
 
-First commands, for any of the first four pages:
+First commands, for any of the first five pages (another site than `network`? The
+page names it: put it after `-n`):
 
 ```sh
 aws sso login --profile trovato-prod        # does not work? Break glass, below
@@ -71,6 +72,16 @@ it, `database` or `files`, whether or not a visitor tried.
   shows the difference; apply it. No answer at all is S3 in the region: wait,
   and write it on the status page.
 
+### SiteDown
+
+Not one of the site's servers has been ready for ten minutes. The other sites may
+be fine.
+
+1. A deploy just before: roll back (above, with the site's name).
+2. `kubectl ... describe pods` and the log. "Pending" is no room: look at the
+   nodes. "ImagePullBackOff" is a missing image. Running and not ready is Postgres
+   or Redis: as WritesFailing.
+
 ### OriginDown
 
 From two cities, the load balancer has not answered `/health/ready` for ten
@@ -88,7 +99,8 @@ minutes, or its certificate does not verify.
 
 ### DnsFailing
 
-The site's name has not resolved for ten minutes: the record or the domain is
+The site's name has not resolved for ten minutes, and the site does not answer
+through Cloudflare: the record or the domain is
 gone, or Cloudflare's DNS is down (https://www.cloudflarestatus.com/: then wait).
 Otherwise look at the zone in Cloudflare, then at the domain's expiry at the
 registrar.
@@ -191,9 +203,10 @@ missing in Cloudflare. Put it back.
 
 ### MetricsMissing
 
-Nothing from the servers reaches Grafana: outages are still seen from outside, but
-not a failing write. `kubectl -n trovato-observability logs deployment/alloy`; most
-often the token expired (`setup-observability.sh`).
+Nothing from the servers of a site, or of all, reaches Grafana: a site that is down
+still pages, a failing write does not. `kubectl -n trovato-observability logs
+deployment/alloy`. All sites: most often Grafana's token expired. One: it was added,
+or its `METRICS_TOKEN` changed, and `setup-observability.sh` was not run since.
 
 ### ChecksMissing
 

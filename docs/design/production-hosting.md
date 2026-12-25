@@ -808,6 +808,10 @@ BG16.
    also fires when it is 0 for 10 minutes on every pod. It needs no user
    traffic. (Part 3) Each server probes (`WRITE_PROBE=true`), not one cron
    task: a server whose own mount or credentials broke has to say so itself.
+   A site with no ready server for 10 minutes pages too: its probes are gone
+   with its servers, and the outside checks ask the main host only. On a quiet
+   site, where most minutes have no write, the rule looks at half an hour
+   instead of three minutes, so it takes about 20 minutes there.
 2. Data loss risk: database free storage under 5% with autoscaling at its
    maximum. (Uploads failing count toward rule 1: they are writes.) (Part 3)
    An RDS instance that is not available for 10 minutes has no page of its
@@ -820,7 +824,9 @@ BG16.
 4. Certificate or DNS: trovato.site not resolving, or the origin's TLS
    handshake failing, from the external checker for 10 minutes. A failure
    seen through Cloudflare only (its DNS or edge certificate) is a morning
-   item with a status page note, as in rule 1. The origin check needs the
+   item with a status page note, as in rule 1. (Part 3) The name must also
+   fail through Cloudflare: the DNS check asks one resolver from one place,
+   whose own trouble is no outage. The origin check needs the
    checker's probe addresses allowed through the load balancer's
    Cloudflare-only rule, or a header the rule accepts (part 2).
 5. Security: root sign-in, a new IAM user or access key, a policy change by
