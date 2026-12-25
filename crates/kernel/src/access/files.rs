@@ -12,6 +12,10 @@
 //!   every other one, stopping at the first the viewer may view. No number of
 //!   uses cuts the search short.
 //!
+//! A use that names the media item itself (a `RecordReference` to it), rather
+//! than its file, opens the file only while the media item is published, on
+//! Live and in no group ([`shown_by_use`]).
+//!
 //! Its uploader is also served a file no content item uses.
 //!
 //! A file with no owner keeps the rule of before media items: a content item
@@ -114,9 +118,11 @@ impl SourceRule {
              JOIN item ON item.id = r.source_id \
              WHERE r.target_id = {media} AND r.source_live_published \
              AND r.tenant_id = {file}.tenant_id AND item.tenant_id = {file}.tenant_id \
-             AND item.stage_id = {live} AND {published})) \
-             OR EXISTS (SELECT 1 {from} AND NOT r.source_live_published AND {other}))",
+             AND item.stage_id = {live} AND {published} AND {shown})) \
+             OR EXISTS (SELECT 1 {from} AND NOT r.source_live_published AND {other} \
+             AND {shown}))",
             live = live_stage(),
+            shown = shown_by_use(media),
             published = self.published,
             from = uses_from(media, file),
             other = self.other,
@@ -132,6 +138,27 @@ impl SourceRule {
             self.other
         )
     }
+}
+
+/// The use `r` by the row `item` shows the file of the media item `media`: it
+/// names the file, or the media item is one every reader of its users may see.
+///
+/// A page that names a media item kept as a draft, or put in a group, did not
+/// show its picture to a visitor when media items were content, and does not
+/// now. A file attached or embedded shows whatever its media item's status:
+/// that item was made for it, unpublished. A value names the media item when a
+/// string anywhere in it is that item's id, in any form a uuid is written in.
+fn shown_by_use(media: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM item w WHERE w.id = {media} AND w.status = 1 \
+           AND w.stage_id = {live} AND NOT EXISTS (SELECT 1 FROM group_relationship wg \
+             WHERE wg.target_type = 'item' AND wg.target_id = w.id AND wg.kind = 'content')) \
+          OR NOT EXISTS (SELECT 1 \
+             FROM jsonb_path_query(item.fields -> r.field, '$.** ? (@.type() == \"string\")') v \
+             WHERE lower(regexp_replace(v #>> '{{}}', '[{{}}[:space:]-]|urn:uuid:', '', 'gi')) \
+                 = replace({media}::text, '-', '')))",
+        live = live_stage(),
+    )
 }
 
 /// The items whose values use the media item `media` as the file row `file`
@@ -279,13 +306,17 @@ fn undecided_sql(
     let of_holder = uses_from("h.id", "f");
     format!(
         "SELECT {columns} {of_owner} AND NOT f.open AND {owner_shown} AND {region} \
+         AND {shown_by_owner} \
          UNION ALL \
          SELECT s.* FROM (SELECT h.id, h.stage_id {holders} AND NOT f.open) h \
-         JOIN LATERAL (SELECT {columns} {of_holder} AND {region}) s ON {holder_shown} \
+         JOIN LATERAL (SELECT {columns} {of_holder} AND {region} \
+           AND {shown_by_holder}) s ON {holder_shown} \
          UNION ALL \
          SELECT {columns} {names} AND NOT f.open AND f.media_id IS NULL \
          AND f.media_stage_id IS NULL AND {region}",
         of_owner = uses_from("f.media_id", "f"),
+        shown_by_owner = shown_by_use("f.media_id"),
+        shown_by_holder = shown_by_use("h.id"),
         names = names_from("f"),
     )
 }

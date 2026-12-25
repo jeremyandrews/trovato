@@ -740,26 +740,30 @@ fn seen(status: StatusCode, cache: &str, public: &str) -> Result<Seen, String> {
 const FILE_CACHE: &str = "public, max-age=604800";
 const DERIVATIVE_CACHE: &str = "public, max-age=86400";
 
-async fn the_table_holds(app: &TestApp) {
+async fn the_table_holds(app: &'static TestApp) {
     let people = people(app).await;
     let files = files(app, &people).await;
     let mut wrong = Vec::new();
     for (name, answers) in TABLE {
         let file = &files[name];
-        for (viewer, answer) in VIEWERS.into_iter().zip(answers) {
-            let cookies = &people[&viewer].1;
-            for (url, public) in [
-                (file.url(), FILE_CACHE),
-                (file.derivative(), DERIVATIVE_CACHE),
-            ] {
-                let (status, cache, _) = ask(app, &url, cookies).await;
-                let got = seen(status, &cache, public);
-                if got != Ok(answer.expected()) {
-                    wrong.push(format!(
-                        "{name}, {viewer:?}: {got:?}, expected {answer:?} ({url})"
-                    ));
-                }
+        for (url, public) in [
+            (file.url(), FILE_CACHE),
+            (file.derivative(), DERIVATIVE_CACHE),
+        ] {
+            // Every viewer at once: each answer stands alone.
+            let mut asked = tokio::task::JoinSet::new();
+            for (viewer, answer) in VIEWERS.into_iter().zip(answers) {
+                let (url, cookies) = (url.clone(), people[&viewer].1.clone());
+                let ask = async move {
+                    let (status, cache, _) = ask(app, &url, &cookies).await;
+                    let got = seen(status, &cache, public);
+                    (got != Ok(answer.expected())).then(|| {
+                        format!("{name}, {viewer:?}: {got:?}, expected {answer:?} ({url})")
+                    })
+                };
+                asked.spawn(ask);
             }
+            wrong.extend(asked.join_all().await.into_iter().flatten());
         }
     }
     for (name, recorded, now) in STATEMENTS {
@@ -771,6 +775,9 @@ async fn the_table_holds(app: &TestApp) {
                 let mut fewest = u32::MAX;
                 for _ in 0..6 {
                     fewest = fewest.min(ask(app, &url, &people[&viewer].1).await.2);
+                    if fewest <= expected {
+                        break;
+                    }
                 }
                 if fewest != expected {
                     wrong.push(format!(
@@ -872,6 +879,76 @@ fn a_new_page_shows_the_file_of_an_old_media_item() {
         let media = old_media(app, uploader, &file).await;
         create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
         assert_eq!(visited(app, &file).await, StatusCode::OK);
+    });
+}
+
+/// A published page that names an old media item no reader of the page could
+/// open when it was content, a draft or one in a private group, shows a visitor
+/// no picture, however the page spells the name. The same file attached to a
+/// page is shown.
+#[test]
+fn a_page_naming_a_hidden_old_media_item_does_not_open_its_file() {
+    run_test(async {
+        for app in [plain_site(), voting_site()] {
+            let uploader = account(app).await;
+            for grouped in [false, true] {
+                let file = upload(app, uploader).await;
+                let media = old_media(app, uploader, &file).await;
+                if grouped {
+                    let post = create(app, POST, uploader, true, LIVE_STAGE_ID, json!({})).await;
+                    let group = in_private_group(app, post).await;
+                    // As from before the upgrade: the group type holds posts.
+                    sqlx::query(
+                        "INSERT INTO group_relationship \
+                         (id, group_id, kind, target_type, target_id, created) \
+                         VALUES (gen_random_uuid(), $1, 'content', 'item', $2, 1)",
+                    )
+                    .bind(group)
+                    .bind(media)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+                } else {
+                    sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+                        .bind(media)
+                        .execute(&app.db)
+                        .await
+                        .unwrap();
+                }
+                for named in [
+                    json!(media.to_string()),
+                    json!({ "target_id": format!(" {{{}}} ", media.simple()).to_uppercase() }),
+                    json!([{ "value": { "target_id": media.to_string() } }]),
+                ] {
+                    let fields = json!({ "field_media": named });
+                    let page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, json!({})).await;
+                    sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+                        .bind(page)
+                        .bind(&fields)
+                        .execute(&app.db)
+                        .await
+                        .unwrap();
+                    sqlx::query(
+                        "INSERT INTO item_reference \
+                         (target_id, source_id, field, stage_id, source_live_published, tenant_id) \
+                         SELECT $1, id, 'field_media', stage_id, true, tenant_id FROM item \
+                         WHERE id = $2",
+                    )
+                    .bind(media)
+                    .bind(page)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        visited(app, &file).await,
+                        StatusCode::NOT_FOUND,
+                        "grouped: {grouped}, {fields}"
+                    );
+                }
+                create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+                assert_eq!(visited(app, &file).await, StatusCode::OK, "attached");
+            }
+        }
     });
 }
 
@@ -1000,7 +1077,11 @@ fn the_listing_and_the_file_route_agree() {
     run_test(async {
         use trovato_kernel::file::{FileStatus, MediaScope};
         for app in [plain_site(), voting_site()] {
-            let people = people(app).await;
+            // Asked in process, so nobody signs in.
+            let mut people = BTreeMap::new();
+            for viewer in VIEWERS {
+                people.insert(viewer, (account(app).await, String::new()));
+            }
             let files = files(app, &people).await;
             let permanent = Some(FileStatus::Permanent);
             for (viewer, extra) in [
@@ -1245,11 +1326,10 @@ fn walk(plan: &Value, nodes: &mut Vec<Value>) {
 #[test]
 fn ten_thousand_private_uses_are_decided_in_one_statement() {
     run_test(async {
-        // Sites of their own: this many drafts would fill the listing's limit on
-        // the rows it asks plugins about for the other tests.
-        static PLAIN: OnceLock<TestApp> = OnceLock::new();
+        // A site of its own where plugins vote: this many drafts would fill the
+        // listing's limit on the rows it asks them about for the other tests.
         static VOTING: OnceLock<TestApp> = OnceLock::new();
-        for app in [site(&PLAIN, None), site(&VOTING, Some("trovato_blog"))] {
+        for app in [plain_site(), site(&VOTING, Some("trovato_blog"))] {
             let (uploader, writer) = (account(app).await, account(app).await);
             let visitor = visitor(app).await;
             let one = upload(app, uploader).await;
@@ -1262,8 +1342,10 @@ fn ten_thousand_private_uses_are_decided_in_one_statement() {
 
             let file = upload(app, uploader).await;
             let media = old_media(app, uploader, &file).await;
-            let drafts = many_uses(app, media, PAGE, 5_000).await;
-            let grouped = many_uses(app, media, POST, 5_000).await;
+            // The plugins are asked about the drafts, one at a time: more of them
+            // than the 1,000 rows a listing asks about.
+            let drafts = many_uses(app, media, PAGE, 1_500).await;
+            let grouped = many_uses(app, media, POST, 8_500).await;
             let anchor = create(app, POST, Uuid::nil(), true, LIVE_STAGE_ID, json!({})).await;
             let group = in_private_group(app, anchor).await;
             sqlx::query(
@@ -1274,7 +1356,15 @@ fn ten_thousand_private_uses_are_decided_in_one_statement() {
             .bind(&grouped)
             .execute(&app.db)
             .await
-            .expect("put half in a private group");
+            .expect("put the posts in a private group");
+            // As autovacuum keeps them on a site that grew to this.
+            for table in [
+                "ANALYZE item",
+                "ANALYZE item_reference",
+                "ANALYZE group_relationship",
+            ] {
+                sqlx::query(table).execute(&app.db).await.expect(table);
+            }
             let started = std::time::Instant::now();
             let (open, statements) = statements_of(served(app, &file, &visitor)).await;
             println!(

@@ -1477,6 +1477,11 @@ store), BG11u (stages for non content kinds).
      author, and a holder of `administer media`, `edit any media` or
      `access media overview`, open its file whatever uses it, a draft or a
      private group's post included. Before, only `access files` did that.
+   - A page that names a media item itself does not open its file while that
+     media item is a draft or in a group. The view rule alone would, and would
+     show visitors pictures an editor had hidden before the move. A `Media`
+     field (BG15k) names media items too, so BG15k decides whether it keeps
+     this (`access::files::shown_by_use`).
    - A file with no owner keeps the earlier rule, `file_reference` included, so
      one named in text by its address before it had an owner is not lost. When
      it gets an owner, the references of every item naming it are written.

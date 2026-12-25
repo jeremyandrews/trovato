@@ -176,7 +176,7 @@ pub enum MediaScope {
     /// Every file: for viewers who administer files, and administrators.
     All,
     /// What one viewer may see (B437): the files they uploaded, and the files
-    /// of the media items they may view (BG15 part 6a, [`crate::access::files`]):
+    /// of the media items they may view (BG15 part 6a, `access::files`):
     /// their own, every one for a viewer who sees all media, and those an item
     /// they may view uses. A file with no owner is shown through the items
     /// `file_reference` names. An item is decided by the rule the

@@ -47,7 +47,8 @@ cannot be undone by putting the old version back.
   open every file of the site, the pictures in drafts and in private groups
   included. A role with `access files` had that already; each site's `owner`
   role gains it. A page that shows an item of the old `media` type through a
-  reference field keeps its picture for visitors.
+  reference field keeps its picture for visitors, as long as the media item is
+  published and in no group.
 - Behind a CDN, the answers for public files and images carry a cache tag, and
   unpublishing or deleting a media item, or deleting its author's account,
   purges its files. A copy a CDN stored before the upgrade has no tag: it stays
