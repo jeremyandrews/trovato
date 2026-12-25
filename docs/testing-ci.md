@@ -124,8 +124,9 @@ run both checks:
 ./scripts/refresh-kubernetes-schemas.sh --commit <full commit SHA>
 ```
 
-A schema no manifest needs any more: delete the file, then run the script with
-no argument, which rewrites the list. A custom resource has no schema upstream;
+With no argument the script fetches every listed file again, which undoes a
+local edit or deletion. To drop a schema no manifest needs any more, delete the
+file and its line in `SHA256SUMS`. A custom resource has no schema upstream;
 `scripts/ci-infra-check.sh` skips the five it knows by kind (`SKIP_KINDS`), and
 the summary line counts them.
 
@@ -145,7 +146,7 @@ and no Rust code or image is built from that directory. So `ci.yml` and
   three times in all, through curl's own retry and `scripts/ci-retry.sh`,
   and every `tofu init` shares one provider cache, so the AWS provider is
   fetched once per job. kubeconform's schemas are in the repository
-  ([below](#kubernetes-schemas)). A check that fails is never tried again.
+  ([above](#kubernetes-schemas)). A check that fails is never tried again.
 - **Provenance comments**: `scripts/provenance-check.sh`, which reads every
   tracked file.
 

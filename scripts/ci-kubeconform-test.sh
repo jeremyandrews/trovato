@@ -35,17 +35,35 @@ expect "an unknown field fails" 1 "Valid: 0, Invalid: 1, Errors: 0, Skipped: 0" 
 
 printf 'apiVersion: example.org/v1\nkind: Gadget\nmetadata:\n  name: x\n' >"$WORK/gadget.yaml"
 expect "a kind with no local schema fails" 1 "Valid: 0, Invalid: 0, Errors: 1, Skipped: 0" "$check" "$WORK/gadget.yaml"
-# Only the version CI uses says the whole file name (scripts/kubeconform.sh).
-missing=gadget-
-[ "$("${KUBECONFORM:-kubeconform}" -v)" != v0.6.7 ] || missing=gadget-example-v1.json
 expect "and the missing schema is named, with how to add it" 1 \
-    "./scripts/refresh-kubernetes-schemas.sh $missing" "$check" "$WORK/gadget.yaml"
+    "./scripts/refresh-kubernetes-schemas.sh gadget-example-v1.json" "$check" "$WORK/gadget.yaml"
+printf 'apiVersion: v1\nkind: Gizmo\nmetadata:\n  name: x\n' >"$WORK/gizmo.yaml"
+expect "a core kind's missing schema is named without a group" 1 \
+    "./scripts/refresh-kubernetes-schemas.sh gizmo-v1.json" "$check" "$WORK/gizmo.yaml"
+
+# A locale whose sort ignores punctuation puts ingressclass- before ingress-.
+expect "the locale does not change the checksum comparison" 0 "Valid: 1," env LC_ALL=en_US.UTF-8 "$check" "$job"
 
 mkdir -p "$WORK/copy/scripts" "$WORK/copy/deploy"
-cp "$check" "$WORK/copy/scripts/"
+cp "$check" "$ROOT/scripts/refresh-kubernetes-schemas.sh" "$WORK/copy/scripts/"
 cp -R "$ROOT/deploy/kubernetes-schemas" "$WORK/copy/deploy/"
 echo '{}' >"$WORK/copy/deploy/kubernetes-schemas/master-standalone-strict/job-batch-v1.json"
 expect "a schema edited by hand fails" 1 "does not match its SHA256SUMS" "$WORK/copy/scripts/kubeconform.sh" "$job"
+
+# The repair that message names, for a deleted schema, with a curl that serves
+# the files of the checkout in place of the upstream.
+mkdir "$WORK/bin"
+cat >"$WORK/bin/curl" <<'SH'
+#!/usr/bin/env bash
+while [ $# -gt 1 ]; do case "$1" in (-o) out="$2"; shift 2 ;; (*) shift ;; esac; done
+cp "$FAKE_UPSTREAM/${1#*/kubernetes-json-schema/*/}" "$out"
+SH
+chmod +x "$WORK/bin/curl"
+rm "$WORK/copy/deploy/kubernetes-schemas/master-standalone-strict/job-batch-v1.json"
+expect "a deleted schema fails" 1 "does not match its SHA256SUMS" "$WORK/copy/scripts/kubeconform.sh" "$job"
+expect "the refresh script fetches it again" 0 "fetching master-standalone-strict/job-batch-v1.json" \
+    env PATH="$WORK/bin:$PATH" FAKE_UPSTREAM="$ROOT/deploy/kubernetes-schemas" "$WORK/copy/scripts/refresh-kubernetes-schemas.sh"
+expect "and the manifest then passes" 0 "Valid: 1," "$WORK/copy/scripts/kubeconform.sh" "$job"
 
 [ "$FAILS" -eq 0 ] || { echo "$FAILS kubeconform check(s) failed"; exit 1; }
 echo "all kubeconform checks passed"

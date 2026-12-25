@@ -3,7 +3,7 @@
 # Kubernetes manifests against the schemas in deploy/kubernetes-schemas/, in
 # strict mode and with no network: the one way CI runs kubeconform (the
 # Kubernetes manifests job in ci.yml, and scripts/ci-infra-check.sh). Takes
-# kubeconform's own arguments; KUBECONFORM names the binary.
+# kubeconform's own arguments; KUBECONFORM names the binary. Needs jq.
 #
 #   ./scripts/kubeconform.sh deploy/kubernetes/
 #
@@ -11,6 +11,9 @@
 # named with the command that adds it (docs/testing-ci.md, "Kubernetes
 # schemas").
 set -euo pipefail
+# SHA256SUMS is in C order; in another locale the glob below could list the
+# files in another order.
+export LC_ALL=C
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIR="$ROOT/deploy/kubernetes-schemas"
@@ -24,22 +27,24 @@ if ! (cd "$DIR" && shasum -a 256 LICENSE master-standalone-strict/*.json) | diff
     exit 1
 fi
 
-# The path is kubeconform's own upstream layout. -debug makes the version CI
-# uses (0.6.7) say on stderr which file it looked for; the line per schema
-# found is left out. A later version names only the kind.
+# The path is kubeconform's own upstream layout.
+kubeconform() {
+    "${KUBECONFORM:-kubeconform}" -strict \
+        -schema-location "$DIR/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json" "$@"
+}
 status=0
-"${KUBECONFORM:-kubeconform}" -strict -summary -debug \
-    -schema-location "$DIR/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json" \
-    "$@" 2>"$WORK/err" | tee "$WORK/out" || status=$?
-grep -v 'using schema found at ' "$WORK/err" >&2 || true
-if [ "$status" -ne 0 ]; then
-    missing=$(sed -n 's|.*could not open file .*/\([^/ ]*\.json\).*|\1|p' "$WORK/err" | LC_ALL=C sort -u)
-    if [ -z "$missing" ]; then
-        missing=$(sed -n 's|.*could not find schema for \([A-Za-z0-9]*\).*|\1|p' "$WORK/out" |
-            tr '[:upper:]' '[:lower:]' | sed 's|$|-<first part of the API group>-<version>.json|' | LC_ALL=C sort -u)
-    fi
-    [ -z "$missing" ] || while IFS= read -r name; do
+kubeconform -summary "$@" | tee "$WORK/out" || status=$?
+# The text output names only the kind. The JSON output has the apiVersion too,
+# and the file is named after both: Service v1 is service-v1.json, Role
+# rbac.authorization.k8s.io/v1 is role-rbac-v1.json. This second run only
+# words the message; the result is the first run's.
+if [ "$status" -ne 0 ] && grep -q 'could not find schema for' "$WORK/out"; then
+    { kubeconform -output json "$@" || true; } | jq -r '
+        .resources[] | select(.msg | startswith("could not find schema for"))
+        | (.version | split("/")) as $v
+        | ([.kind, ($v[0] | split(".")[0])] + $v[1:]) | join("-") | ascii_downcase + ".json"' |
+        sort -u | while IFS= read -r name; do
         echo "no schema $name in deploy/kubernetes-schemas/; if the manifest's kind and apiVersion are right, add it with: ./scripts/refresh-kubernetes-schemas.sh $name" >&2
-    done <<<"$missing"
+    done
 fi
 exit "$status"

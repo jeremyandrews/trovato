@@ -10,7 +10,9 @@
 #   ./scripts/refresh-kubernetes-schemas.sh                     # fetch all again
 #
 # Every schema comes from the one commit in deploy/kubernetes-schemas/COMMIT.
-# Nothing is written until every download has succeeded.
+# Nothing is written until every download has succeeded. "All" is every file
+# in SHA256SUMS or in the directory, so a deleted one comes back; to drop a
+# schema, delete the file and its line in SHA256SUMS.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -37,6 +39,7 @@ done
 files=(LICENSE)
 while IFS= read -r name; do files+=("$SET/$name"); done < <(
     { for f in "$DIR/$SET"/*.json; do [ ! -e "$f" ] || basename "$f"; done
+      sed -n "s|.* $SET/||p" "$DIR/SHA256SUMS"
       [ $# -eq 0 ] || printf '%s\n' "$@"; } | LC_ALL=C sort -u)
 
 mkdir -p "$WORK/$SET" "$DIR/$SET"
