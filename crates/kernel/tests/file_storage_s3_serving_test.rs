@@ -154,6 +154,10 @@ fn admin() -> UserContext {
 }
 
 async fn create_user(app: &TestApp) -> Uuid {
+    create_owner(&app.db).await
+}
+
+async fn create_owner(db: &sqlx::PgPool) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO users (id, name, pass, mail, status) \
@@ -162,7 +166,7 @@ async fn create_user(app: &TestApp) -> Uuid {
     .bind(id)
     .bind(format!("s3owner_{}", id.simple()))
     .bind(format!("{}@example.test", id.simple()))
-    .execute(&app.db)
+    .execute(db)
     .await
     .expect("seed owner user");
     id
@@ -993,6 +997,7 @@ fn account_deletion_removes_owned_s3_bytes() {
         assert_eq!(response.status(), StatusCode::OK);
         let derivative = format!("local://styles/{}/{path}", w8_dir());
         let storage = other_client(&s3);
+        remove_when_done(&storage, [&uri, &derivative]);
         assert!(storage.exists(&uri).await.unwrap());
         assert!(storage.exists(&derivative).await.unwrap());
         assert!(
@@ -1018,11 +1023,25 @@ fn account_deletion_removes_owned_s3_bytes() {
     });
 }
 
+/// Delete `uris` from `store` when the test ends, passed or failed.
+fn remove_when_done(store: &std::sync::Arc<dyn FileStorage>, uris: [&str; 2]) {
+    let (store, uris) = (store.clone(), uris.map(str::to_owned));
+    common::defer_cleanup(move || async move {
+        for uri in uris {
+            store.delete(&uri).await.unwrap();
+        }
+    });
+}
+
 /// A file queued for erasure in `db`, stored with a derivative in `holder`.
-async fn queued_file(db: &sqlx::PgPool, holder: &dyn FileStorage) -> (String, String) {
+async fn queued_file(
+    db: &sqlx::PgPool,
+    holder: &std::sync::Arc<dyn FileStorage>,
+) -> (String, String) {
     let path = format!("2026/12/{}_queued.png", Uuid::now_v7().simple());
     let uri = format!("local://{path}");
     let derivative = format!("local://styles/w8/{path}");
+    remove_when_done(holder, [&uri, &derivative]);
     holder.write(&uri, BODY).await.unwrap();
     holder.write(&derivative, BODY).await.unwrap();
     sqlx::query("INSERT INTO pending_file_erasure (uri) VALUES ($1)")
@@ -1067,24 +1086,69 @@ fn a_sweep_with_another_store_leaves_the_file_queued() {
                 "/files",
             )),
         );
-        let (uri, derivative) = queued_file(db.pool(), holder.as_ref()).await;
+        let (uri, derivative) = queued_file(db.pool(), &holder).await;
 
         assert_eq!(wrong.erase_pending_files().await.unwrap(), 0);
         assert!(holder.exists(&uri).await.unwrap());
         assert_eq!(
             erasure_due(db.pool(), &uri).await,
-            Some(false),
-            "still queued, for a later sweep"
+            Some(true),
+            "still queued, and not put off for the store that has it"
         );
         assert!(
             right.is_other_spelling_of_managed(&uri).await.unwrap(),
             "and so still not servable as an unmanaged file"
         );
 
-        make_erasures_due(db.pool()).await;
         assert_eq!(right.erase_pending_files().await.unwrap(), 1);
         assert!(!holder.exists(&uri).await.unwrap());
         assert!(!holder.exists(&derivative).await.unwrap());
+        assert_eq!(erasure_due(db.pool(), &uri).await, None);
+    });
+}
+
+/// Copying the files to a bucket leaves the old directory as it was. A process
+/// still set to that directory finds the file there, but the copy the site
+/// serves is in the bucket: it must not take the row, or the abandoned upload.
+#[test]
+fn a_process_left_on_the_old_store_does_not_erase_for_the_site() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("erase_old").await;
+        let bucket = other_client(&s3_config().expect("an S3 test store (fake or real)"));
+        let dir = tempfile::tempdir().unwrap();
+        let old: std::sync::Arc<dyn FileStorage> = std::sync::Arc::new(
+            trovato_kernel::file::LocalFileStorage::new(dir.path(), "/files"),
+        );
+        let (uri, derivative) = queued_file(db.pool(), &bucket).await;
+        old.write(&uri, BODY).await.unwrap();
+        let server = trovato_kernel::file::FileService::new(db.pool().clone(), bucket.clone());
+        let left_behind = trovato_kernel::file::FileService::new(db.pool().clone(), old);
+        left_behind.record_site_store().await.unwrap();
+        // The site's servers start on the bucket.
+        server.record_site_store().await.unwrap();
+
+        let owner = create_owner(db.pool()).await;
+        let up = server
+            .upload(owner, "abandoned.txt", "text/plain", BODY)
+            .await
+            .unwrap();
+        remove_when_done(&bucket, [&up.uri, &up.uri]);
+        sqlx::query("UPDATE file_managed SET created = created - 60")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(left_behind.erase_pending_files().await.unwrap(), 0);
+        assert_eq!(left_behind.cleanup_temp_files(1).await.unwrap(), 0);
+        assert!(bucket.exists(&uri).await.unwrap());
+        assert_eq!(erasure_due(db.pool(), &uri).await, Some(true));
+        assert!(server.is_other_spelling_of_managed(&uri).await.unwrap());
+
+        assert_eq!(server.erase_pending_files().await.unwrap(), 1);
+        assert_eq!(server.cleanup_temp_files(1).await.unwrap(), 1);
+        for gone in [&uri, &derivative, &up.uri] {
+            assert!(!bucket.exists(gone).await.unwrap(), "{gone}");
+        }
         assert_eq!(erasure_due(db.pool(), &uri).await, None);
     });
 }
@@ -1096,10 +1160,11 @@ fn an_erasure_that_failed_half_way_is_finished_by_the_next() {
     run_test(async {
         let db = common::migrated_db::migrated_scratch_db("erase_half").await;
         let dir = tempfile::tempdir().unwrap();
-        let store = trovato_kernel::file::LocalFileStorage::new(dir.path(), "/files");
+        let store: std::sync::Arc<dyn FileStorage> = std::sync::Arc::new(
+            trovato_kernel::file::LocalFileStorage::new(dir.path(), "/files"),
+        );
         let (uri, derivative) = queued_file(db.pool(), &store).await;
-        let files =
-            trovato_kernel::file::FileService::new(db.pool().clone(), std::sync::Arc::new(store));
+        let files = trovato_kernel::file::FileService::new(db.pool().clone(), store);
         // A directory in the derivative's place: it cannot be removed as a file.
         let blocked = dir
             .path()
@@ -1135,12 +1200,7 @@ fn a_cleanup_with_another_store_queues_the_upload_it_did_not_find() {
                 )),
             )
         });
-        let owner = Uuid::now_v7();
-        sqlx::query("INSERT INTO users (id, name, pass, mail, status) VALUES ($1, 'temp_owner', 'x', 'temp@example.test', 1)")
-            .bind(owner)
-            .execute(db.pool())
-            .await
-            .unwrap();
+        let owner = create_owner(db.pool()).await;
         let up = right
             .upload(owner, "abandoned.txt", "text/plain", BODY)
             .await
