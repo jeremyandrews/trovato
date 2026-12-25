@@ -1169,7 +1169,7 @@ impl ThemeEngine {
     /// [`Self::new`] where some of `template_dirs` are enabled plugins'
     /// `templates/` directories, each named by its plugin in
     /// `plugin_templates`. A plugin template that would be a page template is
-    /// skipped and logged ([`plugin_may_ship`], B364); the rest load as usual.
+    /// skipped and logged (`plugin_may_ship`, B364); the rest load as usual.
     /// Each theme ([`Self::with_themes`]) holds them to the same rule.
     pub fn with_plugin_templates(
         plugin_templates: &[(String, PathBuf)],

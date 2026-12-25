@@ -332,7 +332,7 @@ const REFUSED_PATH: &str =
 /// absolute, an unsupported method, a second entry of one plugin for a method
 /// and shape it already declared, a path the kernel serves under any method,
 /// a path under `/user` or under another kernel reserved prefix that is not
-/// the plugin's ([`reserved_reason`], B364), or a path axum refuses (malformed, or conflicting with a route already registered). No
+/// the plugin's (`reserved_reason`, B364), or a path axum refuses (malformed, or conflicting with a route already registered). No
 /// plugin input can make this panic: every registration is tried on a copy
 /// of the router first, and one axum refuses is skipped.
 pub fn build_plugin_routes(
