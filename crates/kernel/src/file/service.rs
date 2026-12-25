@@ -1463,8 +1463,27 @@ impl FileService {
         }
     }
 
-    /// Remove objects queued by committed account deletions. A failure keeps
-    /// the path reserved for a later sweep. Workers claim disjoint rows.
+    /// Delete the object at `uri`, and say whether this store held it.
+    ///
+    /// `false` is not proof that the object is gone: a server or a command
+    /// whose storage settings differ from the uploader's finds nothing where
+    /// the other store still has the file.
+    async fn delete_held(&self, uri: &str) -> Result<bool> {
+        let held = self.storage.exists(uri).await?;
+        // Asked either way: a store that refuses to delete says so here.
+        self.storage.delete(uri).await?;
+        Ok(held)
+    }
+
+    /// Remove the queued objects: the files of deleted accounts and other
+    /// objects whose rows are gone. Returns how many. Workers claim disjoint
+    /// rows.
+    ///
+    /// A row goes only once this store held its object and deleted it. A
+    /// failed deletion is tried again in five minutes, and an object this store
+    /// does not hold in a day: the store that has it may be another process's.
+    /// Until then the row keeps the path from being served. The original goes
+    /// after its derivatives, so a retry still finds it.
     pub async fn erase_pending_files(&self) -> Result<u64> {
         let mut removed = 0;
         loop {
@@ -1481,18 +1500,19 @@ impl FileService {
             }
             let styles = self.storage.stored_styles().await?;
             let mut done = Vec::new();
+            let mut missing = Vec::new();
             for uri in &uris {
                 let remove = async {
-                    self.storage.delete(uri).await?;
                     let path = uri.strip_prefix("local://").unwrap_or(uri);
                     for name in &styles {
                         let copy = crate::services::image_style::derivative_uri(name, path);
                         self.storage.delete(&copy).await?;
                     }
-                    anyhow::Ok(())
+                    self.delete_held(uri).await
                 };
                 match remove.await {
-                    Ok(()) => done.push(uri.clone()),
+                    Ok(true) => done.push(uri.clone()),
+                    Ok(false) => missing.push(uri.clone()),
                     Err(error) => warn!(%uri, %error, "account file deletion deferred"),
                 }
             }
@@ -1500,9 +1520,26 @@ impl FileService {
                 .bind(&done)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("UPDATE pending_file_erasure SET next_attempt = now() + interval '5 minutes' WHERE uri = ANY($1)")
-                .bind(&uris).execute(&mut *tx).await?;
+            sqlx::query(
+                "UPDATE pending_file_erasure \
+                 SET next_attempt = now() + CASE WHEN uri = ANY($2) \
+                     THEN interval '1 day' ELSE interval '5 minutes' END \
+                 WHERE uri = ANY($1)",
+            )
+            .bind(&uris)
+            .bind(&missing)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
+            if let Some(first) = missing.first() {
+                warn!(
+                    count = missing.len(),
+                    %first,
+                    store = %self.storage.describe(),
+                    "files to erase are not in this store; they stay queued, for a server \
+                     or command whose storage settings name the store that has them"
+                );
+            }
             removed += done.len() as u64;
         }
     }
@@ -1532,17 +1569,24 @@ impl FileService {
         for file in files {
             // Keep the row (and the access check) when the bytes could not be
             // deleted; the next run tries again.
-            if let Err(e) = self.storage.delete(&file.uri).await {
-                warn!(error = %format!("{e:#}"), uri = %file.uri, "failed to delete temp file from storage");
-                continue;
-            }
+            let held = match self.delete_held(&file.uri).await {
+                Ok(held) => held,
+                Err(e) => {
+                    warn!(error = %format!("{e:#}"), uri = %file.uri, "failed to delete temp file from storage");
+                    continue;
+                }
+            };
 
-            // Delete database record
-            if let Err(e) = sqlx::query("DELETE FROM file_managed WHERE id = $1")
-                .bind(file.id)
-                .execute(&self.pool)
-                .await
-            {
+            // Delete the record. Bytes this store does not hold may be in
+            // another process's, so their path stays queued for that one.
+            let deleted = if held {
+                "DELETE FROM file_managed WHERE id = $1"
+            } else {
+                "WITH gone AS (DELETE FROM file_managed WHERE id = $1 RETURNING uri) \
+                 INSERT INTO pending_file_erasure (uri) SELECT uri FROM gone \
+                 ON CONFLICT DO NOTHING"
+            };
+            if let Err(e) = sqlx::query(deleted).bind(file.id).execute(&self.pool).await {
                 warn!(error = %e, id = %file.id, "failed to delete temp file record");
             } else {
                 count += 1;

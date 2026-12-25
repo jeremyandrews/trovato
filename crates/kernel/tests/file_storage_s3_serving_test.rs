@@ -939,22 +939,42 @@ fn serve_unmanaged_files_false_refuses_only_the_unregistered_path() {
     });
 }
 
+/// An S3 backed app on a database of its own. The queue of files to erase is
+/// one per database, and any app that deletes an account sweeps all of it, with
+/// its own store: on the shared database another test's app could take this
+/// one's row, and this one could take another's.
+async fn app_with_its_own_erasure_queue() -> (TestApp, S3Config) {
+    let db = common::migrated_db::migrated_scratch_db("s3_erase").await;
+    trovato_kernel::plugin::status::install_plugin(db.pool(), IMAGE_STYLES, "1.0.0")
+        .await
+        .unwrap();
+    let s3 = s3_config().expect("an S3 test store (fake or real)");
+    let (url, storage) = (db.url(), StorageConfig::S3(s3.clone()));
+    common::defer_cleanup(move || async move { drop(db) });
+    let app = TestApp::with_config(move |config| {
+        config.database_url = url;
+        config.file_storage = storage;
+    })
+    .await;
+    (app, s3)
+}
+
 #[test]
 fn account_deletion_removes_owned_s3_bytes() {
     run_test(async {
-        let f = fixture().expect("the S3 fixture supplies an in-process store");
-        let owner = create_user(&f.app).await;
+        let (app, s3) = Box::pin(app_with_its_own_erasure_queue()).await;
+        let owner = create_user(&app).await;
         let (uri, path) = upload(
-            &f.app,
+            &app,
             owner,
             "account-picture.png",
             "image/png",
             &png_bytes(),
         )
         .await;
-        f.app.ensure_conference_type().await;
-        let item = item_referencing(&f.app, "Account picture", 1, &uri).await;
-        let db = f.app.db.clone();
+        app.ensure_conference_type().await;
+        let item = item_referencing(&app, "Account picture", 1, &uri).await;
+        let db = app.db.clone();
         common::defer_cleanup(move || async move {
             sqlx::query("DELETE FROM item WHERE id=$1")
                 .bind(item)
@@ -969,20 +989,19 @@ fn account_deletion_removes_owned_s3_bytes() {
                     .unwrap();
             assert!(!leftover);
         });
-        let response = get(&f.app, &format!("/files/styles/w8/{path}"), None).await;
+        let response = get(&app, &format!("/files/styles/w8/{path}"), None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let derivative = format!("local://styles/{}/{path}", w8_dir());
-        let storage = other_server(f);
+        let storage = other_client(&s3);
         assert!(storage.exists(&uri).await.unwrap());
         assert!(storage.exists(&derivative).await.unwrap());
         assert!(
-            f.app
-                .state
+            app.state
                 .users()
                 .delete(
                     owner,
                     &UserContext::authenticated(owner, vec![]),
-                    f.app.state.session_registry()
+                    app.state.session_registry()
                 )
                 .await
                 .unwrap()
@@ -992,10 +1011,153 @@ fn account_deletion_removes_owned_s3_bytes() {
         let remaining: i64 =
             sqlx::query_scalar("SELECT count(*) FROM pending_file_erasure WHERE uri=$1")
                 .bind(&uri)
-                .fetch_one(&f.app.db)
+                .fetch_one(&app.db)
                 .await
                 .unwrap();
         assert_eq!(remaining, 0);
+    });
+}
+
+/// A file queued for erasure in `db`, stored with a derivative in `holder`.
+async fn queued_file(db: &sqlx::PgPool, holder: &dyn FileStorage) -> (String, String) {
+    let path = format!("2026/12/{}_queued.png", Uuid::now_v7().simple());
+    let uri = format!("local://{path}");
+    let derivative = format!("local://styles/w8/{path}");
+    holder.write(&uri, BODY).await.unwrap();
+    holder.write(&derivative, BODY).await.unwrap();
+    sqlx::query("INSERT INTO pending_file_erasure (uri) VALUES ($1)")
+        .bind(&uri)
+        .execute(db)
+        .await
+        .unwrap();
+    (uri, derivative)
+}
+
+/// Whether `uri` is queued for erasure in `db`, and if so whether it is due.
+async fn erasure_due(db: &sqlx::PgPool, uri: &str) -> Option<bool> {
+    sqlx::query_scalar("SELECT next_attempt <= now() FROM pending_file_erasure WHERE uri = $1")
+        .bind(uri)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+}
+
+/// Make every row of the erasure queue in `db`, a scratch database, due now.
+async fn make_erasures_due(db: &sqlx::PgPool) {
+    sqlx::query("UPDATE pending_file_erasure SET next_attempt = now()")
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// A server or command whose storage settings name another store finds nothing
+/// to delete. That is no proof the file is gone: the row stays, so the path is
+/// still refused, and the store that has the file erases it.
+#[test]
+fn a_sweep_with_another_store_leaves_the_file_queued() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("erase_two").await;
+        let holder = other_client(&s3_config().expect("an S3 test store (fake or real)"));
+        let elsewhere = tempfile::tempdir().unwrap();
+        let right = trovato_kernel::file::FileService::new(db.pool().clone(), holder.clone());
+        let wrong = trovato_kernel::file::FileService::new(
+            db.pool().clone(),
+            std::sync::Arc::new(trovato_kernel::file::LocalFileStorage::new(
+                elsewhere.path(),
+                "/files",
+            )),
+        );
+        let (uri, derivative) = queued_file(db.pool(), holder.as_ref()).await;
+
+        assert_eq!(wrong.erase_pending_files().await.unwrap(), 0);
+        assert!(holder.exists(&uri).await.unwrap());
+        assert_eq!(
+            erasure_due(db.pool(), &uri).await,
+            Some(false),
+            "still queued, for a later sweep"
+        );
+        assert!(
+            right.is_other_spelling_of_managed(&uri).await.unwrap(),
+            "and so still not servable as an unmanaged file"
+        );
+
+        make_erasures_due(db.pool()).await;
+        assert_eq!(right.erase_pending_files().await.unwrap(), 1);
+        assert!(!holder.exists(&uri).await.unwrap());
+        assert!(!holder.exists(&derivative).await.unwrap());
+        assert_eq!(erasure_due(db.pool(), &uri).await, None);
+    });
+}
+
+/// A sweep that cannot remove a derivative leaves the original too, so the
+/// next one still finds it and finishes the row.
+#[test]
+fn an_erasure_that_failed_half_way_is_finished_by_the_next() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("erase_half").await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = trovato_kernel::file::LocalFileStorage::new(dir.path(), "/files");
+        let (uri, derivative) = queued_file(db.pool(), &store).await;
+        let files =
+            trovato_kernel::file::FileService::new(db.pool().clone(), std::sync::Arc::new(store));
+        // A directory in the derivative's place: it cannot be removed as a file.
+        let blocked = dir
+            .path()
+            .join(derivative.strip_prefix("local://").unwrap());
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+
+        assert_eq!(files.erase_pending_files().await.unwrap(), 0);
+        assert!(files.storage().exists(&uri).await.unwrap());
+        assert_eq!(erasure_due(db.pool(), &uri).await, Some(false));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        make_erasures_due(db.pool()).await;
+        assert_eq!(files.erase_pending_files().await.unwrap(), 1);
+        assert!(!files.storage().exists(&uri).await.unwrap());
+        assert_eq!(erasure_due(db.pool(), &uri).await, None);
+    });
+}
+
+/// The cleanup of abandoned uploads, run with another store, takes the record
+/// but queues the path, so the bytes are not left where nothing names them.
+#[test]
+fn a_cleanup_with_another_store_queues_the_upload_it_did_not_find() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("erase_temp").await;
+        let (held, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let [right, wrong] = [&held, &elsewhere].map(|dir| {
+            trovato_kernel::file::FileService::new(
+                db.pool().clone(),
+                std::sync::Arc::new(trovato_kernel::file::LocalFileStorage::new(
+                    dir.path(),
+                    "/files",
+                )),
+            )
+        });
+        let owner = Uuid::now_v7();
+        sqlx::query("INSERT INTO users (id, name, pass, mail, status) VALUES ($1, 'temp_owner', 'x', 'temp@example.test', 1)")
+            .bind(owner)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let up = right
+            .upload(owner, "abandoned.txt", "text/plain", BODY)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE file_managed SET created = created - 60")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(wrong.cleanup_temp_files(1).await.unwrap(), 1);
+        assert!(right.get(up.id).await.unwrap().is_none());
+        assert!(right.storage().exists(&up.uri).await.unwrap());
+        assert_eq!(erasure_due(db.pool(), &up.uri).await, Some(true));
+
+        assert_eq!(right.erase_pending_files().await.unwrap(), 1);
+        assert!(!right.storage().exists(&up.uri).await.unwrap());
+        assert_eq!(erasure_due(db.pool(), &up.uri).await, None);
     });
 }
 
