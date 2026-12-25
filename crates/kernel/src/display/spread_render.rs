@@ -655,6 +655,10 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         name_rows(state, &page, named, &image_sizes.text(), &mut rows);
     }
 
+    if effective.spread.name() == spread::MAP {
+        place_rows(&page, effective, &tokens_theme, &mut rows);
+    }
+
     let escape_text = |s: &str| s.to_string();
     let escape_html = |s: &str| crate::routes::helpers::html_escape(s);
     let title = match &wrapper.title {
@@ -900,6 +904,64 @@ fn name_rows(
             None if row.html.contains("loading=\"eager\"") => eager_pending = false,
             None => {}
         }
+    }
+}
+
+/// Give each row its place for the `map` spread, read as the `map` look
+/// reads one ([`super::maps::located_by`]) from the gather's own row: a
+/// field the viewer may not see is already gone from it, so neither the
+/// place nor its links are ever written, and nothing is loaded. A row has
+/// one pin: the first place of a field that holds several.
+fn place_rows(
+    page: &Page<'_>,
+    effective: &Effective,
+    tokens: &crate::theme::tokens::ThemeTokens,
+    rows: &mut [PlannedRow],
+) {
+    let settings = effective.spread.schema().read(
+        &effective.settings,
+        &crate::settings_schema::ValidationContext::new(tokens),
+        &format!("gather_display:{}", page.query.query_id),
+    );
+    let named = |key: &str| {
+        settings
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+    };
+    let Some(place_field) = named("place_field") else {
+        return;
+    };
+    let menu = settings.get("menu").and_then(Value::as_bool) != Some(false);
+    let origin_label = super::maps::origin_label(&settings);
+    for (row, raw) in rows.iter_mut().zip(&page.result.items) {
+        let sibling = |key: &str| {
+            named(key)
+                .map(|field| row_value(raw, field))
+                .filter(|v| !v.is_null())
+        };
+        let values = match row_value(raw, place_field) {
+            Value::Null => continue,
+            value => super::prepare::values_of(&value),
+        };
+        let title = raw.get("title").and_then(plain_text).unwrap_or_default();
+        row.place = super::maps::located_by(&sibling, &title, &settings, &values)
+            .into_iter()
+            .next()
+            .map(|(point, label)| spread_plan::RowPlace {
+                label,
+                lat: super::maps::degrees(point.lat()),
+                lon: super::maps::degrees(point.lon()),
+                directions: true,
+                numbered: true,
+                origin_label: origin_label.clone(),
+                links: if menu {
+                    super::maps::links(point, &settings)
+                } else {
+                    Vec::new()
+                },
+            });
     }
 }
 

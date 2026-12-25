@@ -352,9 +352,9 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/add` | `admin_stage::add_stage_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/{id}/delete` | `admin_stage::delete_stage` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/{id}/edit` | `admin_stage::edit_stage_submit` | pending |
-| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/add` | `tile_admin::add_tile_submit` | pending |
-| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/{id}/delete` | `tile_admin::delete_tile` | pending |
-| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/{id}/edit` | `tile_admin::edit_tile_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/add` | `tile_admin::add_tile_submit` | `tile_create`, `tile_update` |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/{id}/delete` | `tile_admin::delete_tile` | `tile_delete` |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/{id}/edit` | `tile_admin::edit_tile_submit` | `tile_create`, `tile_update` |
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai-budgets` | `admin_ai_budget::save_budget_config` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai-budgets/user/{id}` | `admin_ai_budget::save_user_override` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai-chat` | `admin_ai_chat::save_chat_config` | pending |

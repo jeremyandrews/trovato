@@ -149,6 +149,28 @@ impl TileService {
         Ok(tile)
     }
 
+    /// [`Self::create`], unless another tile here has the machine name: `None`
+    /// then, and nothing is stored or recorded.
+    pub async fn create_named(&self, input: CreateTile) -> Result<Option<Tile>> {
+        let tile = Tile::create_named(&self.db, input).await?;
+        if let Some(tile) = &tile {
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+            self.audit("create", tile).await;
+        }
+        Ok(tile)
+    }
+
+    /// [`Self::update`] of a tile whose settings are still those of `before`
+    /// ([`Tile::update_from`]); `None` when they are not.
+    pub async fn update_from(&self, before: &Tile, input: UpdateTile) -> Result<Option<Tile>> {
+        let tile = Tile::update_from(&self.db, before, input).await?;
+        if let Some(tile) = &tile {
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+            self.audit("update", tile).await;
+        }
+        Ok(tile)
+    }
+
     /// Update a tile. `None` when there is no such tile.
     pub async fn update(&self, id: uuid::Uuid, input: UpdateTile) -> Result<Option<Tile>> {
         let tile = Tile::update(&self.db, id, input).await?;

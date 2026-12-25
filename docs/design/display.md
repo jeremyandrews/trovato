@@ -789,6 +789,7 @@ A lens that does not draw the title keeps its own links.
 | `gallery` | lens or image field | Thumbnail grid with a lightbox dialog: keyboard, swipe, captions, focus trap, counter, loop. Sequence: this gallery, or every lightbox image on the page set to the page (B547); the group label above the caption. |
 | `accordion` | lens | Heading field, heading level, one or many open, first open. |
 | `tabs` | lens | Tab label field, automatic or manual activation, horizontal or vertical orientation, the breakpoint below which tabs become an accordion. |
+| `map` | lens | Numbered cards beside a map with a pin for each, one list and map per group (B628, "A list with its map" below): place field, the map's side on wide screens, its height, numbers, the directions menu. |
 | `masonry` | lens | Columns per breakpoint, gap; CSS columns, reading order kept top to bottom. |
 | `calendar` | lens | Month, week or agenda; start and end date fields; first day of week; previous and next as links. Pages by date window, not by count (below). |
 | `timeline` | lens | Date field, alternate sides, group by year. |
@@ -811,10 +812,10 @@ start and end, clipped to the window. The letter bar's enabled letters come
 from one extra statement, the distinct first letters of the filtered set.
 Each costs a constant number of statements, whatever N is.
 
-Map, kanban and chart spreads are plugins, within the same walls: a chart is
-drawn as SVG from data by its module, and a map whose tiles come from another
-origin needs that origin allowed in the site's Content Security Policy by the
-site owner; the plugin cannot widen it.
+Kanban and chart spreads are plugins, within the same walls: a chart is
+drawn as SVG from data by its module. A plugin that draws a map of its own
+uses the kernel's markup and its one tile server ("Maps" below); it cannot
+widen the site's Content Security Policy to another.
 
 **Accessibility, every interactive spread.** Each follows its WAI ARIA
 Authoring Practices pattern:
@@ -1301,9 +1302,10 @@ and what a plugin's page may write; every value escaped by whoever writes it:
   `template[data-trovato-map-tiles]` on a page with a map, and the module
   reads only that, so a plugin cannot name another server (and the policy
   would refuse its images if it tried).
-- Later parts extend it by addition: a list of results beside a map, "Show
-  on map" and routes are new attributes and children, and a module that
-  knows none of them draws what is described here.
+- Later parts extend it by addition: a list of results beside a map and
+  "Show on map" (B628, "A list with its map" below) and routes are new
+  attributes and children, and a module that knows none of them draws what is
+  described here.
 
 **The behaviour.** `map` joins the closed set
 (`crates/kernel/src/display/behaviour.rs`, `static/js/behaviours/map.js`)
@@ -1351,7 +1353,8 @@ tile origin to `img-src` on a success only, beside the frame exception when
 both apply, keeping report only mode and the report address. An error page
 that replaced a map page's body, and a `304`, get the plain policy. Leaflet's
 own script is loaded by the module from the site; the map's rules, with and
-without script, are in `static/css/base.css`. A page without a map gains no
+without script, are in `static/css/base.css`, and those of a list with its
+map in `static/css/spreads/map.css`. A page without a map gains no
 source, script or stylesheet.
 
 **Plugin pages.** A themed page a plugin answers with
@@ -1397,6 +1400,146 @@ scrolled near, a small map's popup, a map in appended rows and reduced
 motion. Every request to another origin is answered or refused by the test. `performance_test`
 (`a_page_of_maps_costs_the_same_at_5_and_20_places`) holds a page of 5 and 20
 maps to the same statements and plugin calls.
+
+### A list with its map (B628)
+
+A list of places beside a map of them: each card and its pin carry the same
+number, "Show on map" on a card selects its pin, choosing a pin selects its
+card, and each card offers directions. The `map` spread
+(`spreads/map.spread.toml`, `templates/spreads/map.html`) draws it from any
+gather of items, and a plugin's page may write the same markup. Both use the
+one map module of "Maps" above.
+
+**The settings.** A site builder picks Map under Spread in the gather builder
+and the lens each card is drawn through under Each row (`card` when none is
+chosen).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `place_field` | none | The values the `map` look takes: a plugin kind's point, or a Float latitude. |
+| `longitude_field`, `latitude_field`, `label_field` | none | As in the `map` look. |
+| `side` | `end` | Where the map is on a wide screen: `end`, after the list, or `start`, before it. |
+| `height` | `large` | `small`, `medium` or `large`; never more than half the window's height on a narrow screen, nor more than fits in the window beside a list. |
+| `numbered` | on | Whether cards and pins show numbers. |
+| `menu` | on | Whether each card has the directions menu. |
+
+`apple`, `google`, `openstreetmap` and the directions start
+(`origin_latitude`, `origin_longitude`, `origin_label`) are as in "Open in
+maps".
+
+- **Groups.** A grouped gather draws a list and a map for each group, the map
+  named for its group and numbered from 1. In one list without groups the
+  numbers run on through the pages; a list paged by cursor, which cannot
+  know how many rows came before, starts each page from 1, and `load_more`
+  numbers what it adds on from the last card.
+- **A row without a place** keeps its card and number and has no pin, no
+  "Show on map" and no directions. A place the viewer may not see is the same
+  thing: the gather's field access pass has already taken the value out of
+  the row (`display::spread_render::place_rows`), so nothing of it is in the
+  page. A field that holds several places gives the row its first.
+- **Cost.** A place is read from the gather's own row: no statement and no
+  plugin call per row (`performance_test`,
+  `a_list_with_its_map_costs_the_same_at_5_and_20_rows`). A page with no
+  place on it, and no later page to load in place, attaches neither the map
+  module nor the tile server.
+
+**The markup contract, extended.** A complete plugin page body; every value
+is escaped by whoever writes it:
+
+```html
+<div class="map-lists">
+  <div class="map-list" data-map-list>
+    <div class="map map--large map-list__map" data-behaviour="map" role="region"
+         aria-label="Map: places to visit" hidden></div>
+    <ol class="map-list__cards" role="list">
+      <li class="map-list__card" data-map-card data-number="1"
+          data-name="Torre Grossa" data-lat="43.46772" data-lon="11.0429">
+        <span class="map-list__number">1</span>
+        <div class="map-list__body">
+          <h2>Torre Grossa</h2>
+          <div class="map-list__actions">
+            <button type="button" class="map-list__show" data-map-show hidden>Show on map<span
+              class="visually-hidden">: Torre Grossa</span></button>
+            <details class="look-maps" data-behaviour="open_in_maps">
+              <summary class="look-maps__button"><span class="look-maps__label">Directions</span><span
+                class="visually-hidden">: Torre Grossa</span></summary>
+              <div class="look-maps__menu"><ul class="look-maps__links">
+                <li><a class="look-maps__link" rel="noopener"
+                  href="https://www.google.com/maps/dir/?api=1&amp;destination=43.46772,11.0429&amp;travelmode=driving">Google
+                  Maps<span class="visually-hidden">: Torre Grossa</span></a></li>
+              </ul></div>
+            </details>
+          </div>
+        </div>
+      </li>
+      <li class="map-list__card" data-map-card data-number="2">
+        <span class="map-list__number">2</span>
+        <div class="map-list__body"><h2>A walk without an address</h2></div>
+      </li>
+    </ol>
+  </div>
+</div>
+```
+
+- `data-map-list` ties one map to the `data-map-card` elements inside the
+  same element. No ids are needed, and a page may hold several. The classes
+  give the layout and the marking, from `static/css/spreads/map.css`, which
+  the kernel attaches to a page whose markup holds `data-map-list`; the
+  module reads only the attributes.
+- A card with `data-lat` and `data-lon` in range has a pin; `data-name` names
+  it and `data-number`, when there is one, is what it shows. The kernel
+  computes nothing for a plugin: it writes the same number in both places.
+- The map and each `data-map-show` button carry `hidden`; the module shows
+  them when there is a tile server and a place to draw. Without script, or
+  with maps switched off, the page is the list and its links, and nothing
+  claims a map.
+- A map inside a `data-map-card` (a card whose own lens draws the `map` look)
+  is an ordinary map of its own places.
+- The words the module needs (`data-label-selected` with `{name}` in it, and
+  those of "Maps") may be written on the map; left out, they come from the
+  page's translated table.
+
+`test_plugin_api`'s page `/tpa/map?cards` is this example with four places.
+
+**Selection.** One place of each map is selected at a time, the first when
+the page opens. Its card and its pin have `aria-current="true"`; a line under
+the map, a polite live region, names it ("Selected: 3. Torre Grossa"). "Show
+on map" centres the pin and scrolls the map into view only when it is not.
+Choosing a pin scrolls its card into view and leaves focus on the pin; a pin
+here opens no popup, since its card has the menu. The selected card has a
+thick edge and a squared, filled number, and the selected pin is larger and
+ringed, so neither is told apart by colour alone.
+
+**Close pins.** Pins that would overlap are drawn just far enough apart to
+tap (`separate` in `map.js`): the selected one always on its place, each other
+at the nearest point to its own that is free, worked out again after each zoom
+and selection. A pin is a 32 pixel circle, the selected one 44, and no two
+overlap whatever the number of places on one point. While a zoom is animating
+the pins move together with the map and settle when it ends.
+
+**Layout.** The columns follow the width the list has (a container query, 44
+`rem`), not the window's, so a list in a narrow region stacks. Beside its list
+the map is sticky inside the list's own grid: it stays in view while that list
+scrolls and stops at its end, under the sticky bar when it shows
+(`--layout-gap-top`, set by `sticky-bar.js`). Stacked, the map is above its
+list.
+
+**Paging.** With `load_more` a later page's rows join the list of their own
+group (`data-rows-section`, `data-group`), wherever it is on the page, and are
+numbered on from its last card; a new group is added with a list and a map of
+its own. The map gains their pins (`display:rows-added`) and zooms out when one
+is outside its view; the selection stays. Rows `show_more` reveals gain their
+pins the same way (`display:rows-shown`).
+
+**Checks.** `crates/kernel/tests/map_spread_test.rs` (numbers with and without
+groups, a place the viewer may not see, no place, a later page, the settings),
+`map_test.rs` (the plugin's page), `static/js/test/map-separate.test.js` and
+`load-more-sections.test.js`, and `tests/admin-a11y/specs/b628.spec.mjs` in
+Chromium and WebKit at 390 and 1440 pixels with the tile server answered by
+the test: both directions of selection, two places 20 metres apart, the
+selected pin on its place at each zoom, load more, show more, the map beside
+its own list only, a list with no place, Leaflet refused, the plugin's page
+and no script. `docs/screenshots/b628/` holds the pages with real tiles.
 
 ### Where it is (B478l)
 
@@ -1941,5 +2084,7 @@ screenshots in each core theme.
 | B478i | Plugin spreads, looks, lens presets and layouts, with the lint applied to plugin templates; the 5 and 20 row performance proof. |
 | B478j | The no code admin: spread, lens and look choice with a live preview. |
 | B547 | The page wide lightbox (`sequence`, `group_label`, the crossfade and the in place full file), the `open_in_maps` look and its behaviour, the stock theme's sticky bar (`docs/design/themes.md`). |
+| B627 | Maps: the `map` look, the tile server and the markup a plugin's page writes. |
+| B628 | A list with its map: the `map` spread and the same markup for a plugin's page. |
 | B478l | Page sizes a visitor chooses, a text for no matches, links that name their item, a card that is one link, the `cell_width` grammar over the content region, the level of a tile's title. |
 | B400g | The Lean proof and its differential test. |
