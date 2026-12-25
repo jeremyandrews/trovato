@@ -290,6 +290,11 @@ go();
 "##,
     ),
     (
+        "templates/spreads/local_import.html",
+        r##"<ul class="{{ display.classes | join(sep=" ") }}">{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
+"##,
+    ),
+    (
         "templates/spreads/remote_module.html",
         r##"<ul class="{{ display.classes | join(sep=" ") }}">{% for section in display.sections %}{% for row in section.rows %}<li>{{ row.html | safe }}</li>{% endfor %}{% endfor %}</ul>
 "##,
