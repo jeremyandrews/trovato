@@ -1970,6 +1970,19 @@ fn an_owner_who_may_not_edit_anothers_image_cannot_describe_it() {
         let app = app();
         take_turn(app).await;
         let s = site(app, "words").await;
+        // A new site's owner may edit all of its media (BG15f). This one has
+        // had that taken away, and keeps the right to edit their own.
+        let taken = sqlx::query(
+            "DELETE FROM role_permissions p USING roles r \
+             WHERE r.id = p.role_id AND r.tenant_id = $1 AND r.machine_name = 'owner' \
+               AND p.permission IN ('edit any media', 'administer media')",
+        )
+        .bind(s.tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(taken.rows_affected(), 2, "the owner had both");
+        app.state.permissions().invalidate_user(s.owner);
         let name = common::username("bg27j_words");
         app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
             .await;
