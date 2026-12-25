@@ -442,7 +442,7 @@ async fn serve_uploaded_file(
             filemime
         }
         Ok(FileAccess::Unmanaged) => {
-            // S16: a blog's host serves only its own managed files. A path
+            // S16: a site's host serves only its own managed files. A path
             // with no row answers on the network host, or on a single site.
             if crate::tenant_scope::on_site_host() {
                 return StatusCode::NOT_FOUND.into_response();

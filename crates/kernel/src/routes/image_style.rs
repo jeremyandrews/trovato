@@ -130,7 +130,7 @@ async fn serve_derivative(
             true
         }
         Ok(crate::content::FileAccess::Unmanaged) => {
-            // S16: a blog's host serves only its own managed files.
+            // S16: a site's host serves only its own managed files.
             if crate::tenant_scope::on_site_host() {
                 return StatusCode::NOT_FOUND.into_response();
             }

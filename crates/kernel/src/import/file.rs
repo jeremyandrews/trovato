@@ -117,6 +117,19 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
             crate::file::site_static::OBJECT_DIR
         );
     }
+    // A site's path is relative to its own prefix, so one that starts with a
+    // site's prefix names another site's tree (or this site's, spelled
+    // twice): refused before anything is read.
+    if let Some(own) = &prefix
+        && let Some(named) = crate::file::prefix::prefix_of(path)
+    {
+        if named == own.as_str() {
+            anyhow::bail!(
+                "'{path}' names this site's own prefix: a site's file path is relative to it"
+            );
+        }
+        anyhow::bail!("'{path}' belongs to another site");
+    }
     let key = match &prefix {
         Some(prefix) => format!("{prefix}/{path}"),
         None => path.to_string(),

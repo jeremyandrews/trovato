@@ -252,7 +252,8 @@ owner, name, type and date, but not move it to another path.
 site's record is read from, and stored at, `local://{site}/{path}`, so every
 object the site's files occupy is under its prefix; its `public_path` is
 `/files/{path}`, so the content that names `/files/{path}` keeps working, on
-that site's addresses only, and two sites may each import one `path`. An item's
+that site's addresses only, and two sites may each import one `path`. A
+`path` that starts with a site's id (another site's tree) is refused. An item's
 `/files/{path}` reference finds the file by that address. Two files of one
 site may not share an address. A file a site imported before this, stored at
 `local://{path}`, keeps that URI on a rerun until `trovato files relocate`

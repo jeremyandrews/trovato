@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Every file a blog writes lives under the blog's own prefix (hosted
+//! Every file a site writes lives under the site's own prefix (hosted
 //! tenancy part S16, `docs/design/hosted-tenancy.md`, "Files per site").
 //!
 //! On a `host` mode install an import's `file` record is stored at
-//! `{blog}/{record.path}` and still serves at the address its content names
+//! `{site}/{record.path}` and still serves at the address its content names
 //! (`file_managed.public_path`), an image derivative goes under its
 //! original's prefix, a config export carries each file's storage URI and
 //! public path into the next import, and a path with no `file_managed` row
@@ -143,25 +143,25 @@ fn scope_of(tenant: Uuid) -> Scope {
     }
 }
 
-/// A blog with its own domain, owned by a new account.
-struct Blog {
+/// A site with its own domain, owned by a new account.
+struct Site {
     host: String,
     id: Uuid,
     machine: String,
     owner: Uuid,
 }
 
-impl Blog {
-    /// The blog's prefix in the file store.
+impl Site {
+    /// The site's prefix in the file store.
     fn prefix(&self) -> String {
         self.id.simple().to_string()
     }
 }
 
-/// A blog made through the production service and routed by the app. When
+/// A site made through the production service and routed by the app. When
 /// the test ends its rows go, then everything stored under its prefix and
 /// any derivative of its files outside it.
-async fn seed_blog(label: &str) -> Blog {
+async fn seed_site(label: &str) -> Site {
     let f = host();
     let suffix = &Uuid::now_v7().simple().to_string()[16..];
     let machine = format!("{label}-{suffix}");
@@ -177,7 +177,7 @@ async fn seed_blog(label: &str) -> Blog {
         None,
     )
     .await
-    .expect("create the blog");
+    .expect("create the site");
     let id = created.tenant.id;
     let db = f.app.db.clone();
     let uploads = f.uploads.clone();
@@ -209,7 +209,7 @@ async fn seed_blog(label: &str) -> Blog {
         assert!(std::time::Instant::now() < deadline, "{host} never routed");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    Blog {
+    Site {
         host,
         id,
         machine,
@@ -217,10 +217,10 @@ async fn seed_blog(label: &str) -> Blog {
     }
 }
 
-/// Remove the blog's prefix and the derivatives of its files the previous
-/// layout kept outside it (`styles/<style>/<blog>/...`).
-fn remove_stored(uploads: &Path, blog: Uuid) {
-    let prefix = blog.simple().to_string();
+/// Remove the site's prefix and the derivatives of its files the previous
+/// layout kept outside it (`styles/<style>/<site>/...`).
+fn remove_stored(uploads: &Path, site: Uuid) {
+    let prefix = site.simple().to_string();
     let _ = std::fs::remove_dir_all(uploads.join(&prefix));
     if let Ok(styles) = std::fs::read_dir(uploads.join("styles")) {
         for style in styles.flatten() {
@@ -333,41 +333,41 @@ fn files_under(dir: &Path) -> Vec<String> {
     out
 }
 
-/// (a) Two blogs each import a file record at `kt/logo.png`: each object is
-/// read from and registered under its own blog's prefix, each blog serves its
+/// (a) Two sites each import a file record at `kt/logo.png`: each object is
+/// read from and registered under its own site's prefix, each site serves its
 /// own bytes at `/files/kt/logo.png`, and no other host serves either.
 #[test]
-fn two_blogs_import_one_path_and_each_serves_its_own() {
+fn two_sites_import_one_path_and_each_serves_its_own() {
     run_test(async {
         let f = host();
         let (a, b, c) = (
-            seed_blog("s16a").await,
-            seed_blog("s16b").await,
-            seed_blog("s16c").await,
+            seed_site("s16a").await,
+            seed_site("s16b").await,
+            seed_site("s16c").await,
         );
         let (bytes_a, bytes_b) = (png([200, 30, 30]), png([30, 30, 200]));
         place(f, &format!("{}/kt/logo.png", a.prefix()), &bytes_a);
         place(f, &format!("{}/kt/logo.png", b.prefix()), &bytes_b);
 
         let (file_a, file_b) = (Uuid::now_v7(), Uuid::now_v7());
-        for (blog, file) in [(&a, file_a), (&b, file_b)] {
+        for (site, file) in [(&a, file_a), (&b, file_b)] {
             let lines = [
-                file_line(file, blog.owner, "kt/logo.png"),
-                page_line(Uuid::now_v7(), blog.owner, "/files/kt/logo.png"),
+                file_line(file, site.owner, "kt/logo.png"),
+                page_line(Uuid::now_v7(), site.owner, "/files/kt/logo.png"),
             ];
-            let report = import_lines(f, Some(blog.id), &lines)
+            let report = import_lines(f, Some(site.id), &lines)
                 .await
-                .unwrap_or_else(|e| panic!("import into {}: {e:#}", blog.machine));
+                .unwrap_or_else(|e| panic!("import into {}: {e:#}", site.machine));
             assert_eq!(report.of("file").created, 1, "{report:?}");
             assert_eq!(
                 stored(f, file).await,
                 (
-                    format!("local://{}/kt/logo.png", blog.prefix()),
+                    format!("local://{}/kt/logo.png", site.prefix()),
                     Some("/files/kt/logo.png".to_string())
                 ),
-                "the object is the blog's, the address the record's"
+                "the object is the site's, the address the record's"
             );
-            let again = import_lines(f, Some(blog.id), &lines[..1])
+            let again = import_lines(f, Some(site.id), &lines[..1])
                 .await
                 .expect("rerun");
             assert_eq!(again.changes(), 0, "a rerun changes nothing");
@@ -385,7 +385,7 @@ fn two_blogs_import_one_path_and_each_serves_its_own() {
             let (status, _) = get(f, Some(host), "/files/kt/logo.png").await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{host}");
         }
-        // A blog's storage key answers on its own host only.
+        // A site's storage key answers on its own host only.
         let key_a = format!("/files/{}/kt/logo.png", a.prefix());
         assert_eq!(
             get(f, Some(&a.host), &key_a).await,
@@ -398,13 +398,13 @@ fn two_blogs_import_one_path_and_each_serves_its_own() {
     });
 }
 
-/// (b) A derivative of a blog's upload, and of a file its import placed, is
-/// written under the blog's prefix, and nothing of it outside.
+/// (b) A derivative of a site's upload, and of a file its import placed, is
+/// written under the site's prefix, and nothing of it outside.
 #[test]
-fn a_blogs_derivatives_are_under_its_prefix() {
+fn a_sites_derivatives_are_under_its_prefix() {
     run_test(async {
         let f = host();
-        let a = seed_blog("s16d").await;
+        let a = seed_site("s16d").await;
         let upload = tenant_scope::scope(
             scope_of(a.id),
             f.app
@@ -417,7 +417,7 @@ fn a_blogs_derivatives_are_under_its_prefix() {
         let key = upload.uri.strip_prefix("local://").unwrap().to_string();
         let rest = key
             .strip_prefix(&format!("{}/", a.prefix()))
-            .expect("an upload is under its blog's prefix")
+            .expect("an upload is under its site's prefix")
             .to_string();
         place(f, &format!("{}/kt/logo.png", a.prefix()), &png([1, 2, 3]));
         let lines = [
@@ -440,7 +440,7 @@ fn a_blogs_derivatives_are_under_its_prefix() {
             assert!(
                 made.iter()
                     .any(|m| m.starts_with("w400.") && m.ends_with(&format!("/{path}"))),
-                "{path}'s derivative is under the blog's prefix: {made:?}"
+                "{path}'s derivative is under the site's prefix: {made:?}"
             );
         }
         let outside: Vec<String> = files_under(&f.uploads.join("styles"))
@@ -464,13 +464,13 @@ fn a_blogs_derivatives_are_under_its_prefix() {
     });
 }
 
-/// (c) `config export --site` then `config import --site` into a fresh blog
+/// (c) `config export --site` then `config import --site` into a fresh site
 /// keeps each file's place under the prefix and its public path.
 #[test]
 fn a_config_export_keeps_each_files_uri_and_public_path() {
     run_test(async {
         let f = host();
-        let a = seed_blog("s16e").await;
+        let a = seed_site("s16e").await;
         let upload = tenant_scope::scope(scope_of(a.id), async {
             let up = f
                 .app
@@ -511,14 +511,14 @@ fn a_config_export_keeps_each_files_uri_and_public_path() {
         );
         assert!(exported.contains("/files/kt/logo.png"), "{exported}");
 
-        let b = seed_blog("s16f").await;
+        let b = seed_site("s16f").await;
         let scope = tenant_scope::of_site(&f.app.db, &b.machine).await.unwrap();
         tenant_scope::scope(
             scope,
             config_yaml::import_config(&storage(), &f.app.db, out.path(), false),
         )
         .await
-        .expect("import into the fresh blog");
+        .expect("import into the fresh site");
 
         let rows: Vec<(String, Option<String>)> = sqlx::query_as(
             "SELECT uri, public_path FROM file_managed WHERE tenant_id = $1 ORDER BY uri",
@@ -539,7 +539,7 @@ fn a_config_export_keeps_each_files_uri_and_public_path() {
             ),
         ];
         wanted.sort();
-        assert_eq!(rows, wanted, "the fresh blog's files keep their places");
+        assert_eq!(rows, wanted, "the fresh site's files keep their places");
         for (uri, _) in &rows {
             let key = uri.strip_prefix("local://").unwrap();
             assert!(f.uploads.join(key).is_file(), "{key} is stored");
@@ -548,12 +548,12 @@ fn a_config_export_keeps_each_files_uri_and_public_path() {
 }
 
 /// (d) With `SERVE_UNMANAGED_FILES` on, a path with no `file_managed` row
-/// answers on the network host and on no blog's host.
+/// answers on the network host and on no site's host.
 #[test]
 fn an_unmanaged_file_answers_on_the_network_host_only() {
     run_test(async {
         let f = host();
-        let a = seed_blog("s16g").await;
+        let a = seed_site("s16g").await;
         let dir = format!("s16-loose-{}", Uuid::now_v7().simple());
         let uploads = f.uploads.clone();
         let removed = dir.clone();
@@ -576,14 +576,14 @@ fn an_unmanaged_file_answers_on_the_network_host_only() {
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
-            "an unregistered path on a blog"
+            "an unregistered path on a site"
         );
         let own = format!("/files/{}/loose/note.txt", a.prefix());
         let (status, _) = get(f, Some(&a.host), &own).await;
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
-            "an unregistered path under the blog's own prefix"
+            "an unregistered path under the site's own prefix"
         );
     });
 }
