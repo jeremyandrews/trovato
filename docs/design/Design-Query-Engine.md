@@ -208,6 +208,49 @@ nor skip a row. Past the cap the count is of what was scanned: it is a lower
 bound, and it never counts a row the viewer cannot see. Field visibility is
 applied to the projected fields afterwards.
 
+### The options of an exposed filter
+
+A `dynamic_options` filter lists the values its field holds, and a
+`category_select` filter the terms in use, each with its parents. Both lists
+come only from items the viewer may open on the stages the request reads
+(B436), so a value or a term held only by a private group's item, a draft or an
+item on another stage is not offered to someone who may not see it. The rule is
+built once for the page, by `GatherService::facet_access`
+(`crates/kernel/src/gather/facet.rs`), from the pieces the results are read by:
+the gather's kinds, the stage list, the site rule (`access::sql::site_rule_sql`)
+and the group predicate. All three option queries add it, on their indexed paths
+too: `fetch_distinct_values`, `fetch_faceted_distinct_values` and
+`fetch_faceted_reachable_tag_ids`.
+
+- **Plugins.** The rows a `tap_item_access` plugin may decide are put to the
+  plugins once a page, at most 1,000 of them. Past that the lists leave all of
+  those rows out: an option may be missing, none is revealed.
+- **Fields.** A field the viewer may not see offers nothing, and its value in
+  the address does not narrow the other lists, as it does not narrow the
+  results.
+- **A fixed `status`.** A gather with its own `status` filter offers the values
+  of items with that status, so a listing of published items never offers an
+  editor a draft's value.
+- **Other active filters** narrow a list as before.
+- **At most 200 values** are listed. When a field holds more, the filter says
+  "Only the first 200 values are listed."
+- **A gather over something else than items** lists its vocabulary whole: no
+  item holds its values.
+- **A media gather** reads the media rule in SQL, which leaves out a media item
+  that only a group or another stage opens to the viewer.
+
+A list read with no other filter active is cached for five minutes, under the
+site, the item type, the field and the text of the whole rule (the stages and
+what the viewer's grants give them), so two viewers share a list only when the
+same items are open to both. Two things can change while that text stays the
+same, so a list they shaped is never cached: a signed in viewer's group
+memberships, when a group type holds the item type, and a plugin's answers. A
+cached list can name a value for up to five minutes after the last item holding
+it was hidden, deleted or edited.
+
+An allowed value list of a `List` field is the field's configuration, not a
+list of what items hold, and is shown whole.
+
 ### Paging guarantee
 
 For every viewer, data set, sort and page size, page N of an access checked

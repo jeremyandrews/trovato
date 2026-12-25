@@ -472,7 +472,18 @@ fn an_owned_vocabularys_term_page_and_filter_are_hidden() {
             let _ = Tag::delete(&pool, tag_id).await;
             let _ = Category::delete(&pool, &cat_id).await;
         });
-        item(app, &format!("OV{s} entry")).await;
+        // The filter offers the terms of items the viewer may open (B436), so
+        // the item holds the term.
+        let entry = item(app, &format!("OV{s} entry")).await;
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('field_b189_terms', \
+             jsonb_build_array($2::text)) WHERE id = $1",
+        )
+        .bind(entry)
+        .bind(tag.id.to_string())
+        .execute(&app.db)
+        .await
+        .expect("give the item the term");
 
         let route = format!("/b189-owned-{s}/{{slug}}");
         let query: GatherQuery = serde_json::from_value(serde_json::json!({

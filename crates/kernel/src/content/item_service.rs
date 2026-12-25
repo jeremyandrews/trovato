@@ -3910,7 +3910,7 @@ impl ItemService {
     ) -> crate::search::SearchVisibility {
         // The viewer's id is bound as `$3`, never written into the text, so
         // every viewer holding the same grants runs the same statement.
-        self.item_visibility(viewer, requested_stage_ids, "$3")
+        self.item_visibility(viewer, requested_stage_ids, "$3", None)
             .await
     }
 
@@ -3932,7 +3932,7 @@ impl ItemService {
         // The media statements bind the viewer's id at `$1` and the stage
         // list at `$2`.
         let visibility = self
-            .item_visibility(viewer, requested_stage_ids, "$1")
+            .item_visibility(viewer, requested_stage_ids, "$1", None)
             .await;
         let item_rule = visibility
             .item_rule_with_plugins(
@@ -3944,12 +3944,15 @@ impl ItemService {
     }
 
     /// [`Self::search_visibility`] with the viewer's id bound at
-    /// `author_param` in the site rule.
-    async fn item_visibility(
+    /// `author_param` in the site rule, for a listing of `item_types`
+    /// (`None` meaning every type): no group predicate when no group type
+    /// governs any of them.
+    pub(crate) async fn item_visibility(
         &self,
         viewer: &UserContext,
         requested_stage_ids: &[Uuid],
         author_param: &str,
+        item_types: Option<&[String]>,
     ) -> crate::search::SearchVisibility {
         use crate::search::SearchVisibility;
 
@@ -4005,7 +4008,7 @@ impl ItemService {
         // Group rules (B298b) inside both statements, so a grouped item the
         // viewer may not see is neither shown nor counted, and one a group
         // grants them is found.
-        let group = self.listing_group_predicate(viewer, None).await;
+        let group = self.listing_group_predicate(viewer, item_types).await;
 
         // Plugins answer per row; search asks them about the rows they may
         // decide, once per search, when one answers at all.
