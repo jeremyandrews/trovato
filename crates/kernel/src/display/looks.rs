@@ -123,6 +123,8 @@ pub struct Look {
     classes: Vec<String>,
     template: String,
     stylesheets: Vec<String>,
+    /// The addresses of `stylesheets`, resolved once when it is read.
+    stylesheet_urls: Vec<String>,
     schema: SettingsSchema,
     source: String,
     plugin: Option<String>,
@@ -202,14 +204,8 @@ impl Look {
     /// The addresses of its stylesheets, same origin: `/static/<path>` for
     /// the kernel, `/static/plugins/<plugin>/<path>` for a plugin. A page
     /// links them once, only when the look draws a value on it.
-    pub fn stylesheet_urls(&self) -> Vec<String> {
-        self.stylesheets
-            .iter()
-            .map(|s| match &self.plugin {
-                Some(plugin) => format!("/static/plugins/{plugin}/{s}"),
-                None => format!("/static/{s}"),
-            })
-            .collect()
+    pub fn stylesheet_urls(&self) -> &[String] {
+        &self.stylesheet_urls
     }
 }
 
@@ -365,6 +361,14 @@ fn parse(source: &LookSource, file: &str, text: &str) -> Result<Look, String> {
         behaviour: raw.behaviour,
         classes: raw.classes,
         template,
+        stylesheet_urls: raw
+            .stylesheets
+            .iter()
+            .map(|s| match &source.plugin {
+                Some(plugin) => format!("/static/plugins/{plugin}/{s}"),
+                None => format!("/static/{s}"),
+            })
+            .collect(),
         stylesheets: raw.stylesheets,
         schema,
         source: format!("{origin}: {file}"),

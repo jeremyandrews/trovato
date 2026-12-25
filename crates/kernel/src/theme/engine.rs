@@ -810,6 +810,83 @@ fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
     false
 }
 
+/// `files` without every display template whose inheritance cannot resolve:
+/// one that `extends` or imports macros from a template not loaded (a
+/// missing file, or one the lint refused), or that pulls itself in again
+/// through `extends`, `import` or `include`. Tera refuses such a set whole
+/// when it is loaded, and an include cycle recurses without end when drawn,
+/// so each is disabled alone with an error naming its file, and the
+/// templates it breaks follow it: never a failed start. A template that does
+/// not parse is left for the parse check to name.
+fn drop_unresolved_display_templates(
+    mut files: Vec<(PathBuf, Option<String>)>,
+) -> Vec<(PathBuf, Option<String>)> {
+    // What each display template needs loaded (its parent and macro
+    // files), and every template it names literally.
+    let mut nodes: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    for (path, name) in &files {
+        let Some(name) = name.as_deref().filter(|n| crate::display::lint::applies_to(n)) else {
+            continue;
+        };
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(template) = tera::Template::new(name, None, &source) else {
+            continue;
+        };
+        let mut needs: Vec<String> = template.parent.into_iter().collect();
+        needs.extend(template.imported_macro_files.into_iter().map(|(f, _)| f));
+        nodes.insert(
+            name.to_string(),
+            (needs, crate::display::lint::pulled_in(&source)),
+        );
+    }
+    // Whether `from` reaches `to` through the names display templates pull
+    // in.
+    let reaches = |nodes: &HashMap<String, (Vec<String>, Vec<String>)>, from: &str, to: &str| {
+        let mut stack = vec![from.to_string()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(at) = stack.pop() {
+            let Some((_, pulls)) = nodes.get(&at) else {
+                continue;
+            };
+            for next in pulls {
+                if next == to {
+                    return true;
+                }
+                if seen.insert(next.clone()) {
+                    stack.push(next.clone());
+                }
+            }
+        }
+        false
+    };
+    loop {
+        let loaded: std::collections::HashSet<&str> =
+            files.iter().filter_map(|(_, n)| n.as_deref()).collect();
+        let broken = nodes.iter().find_map(|(name, (needs, _))| {
+            if let Some(missing) = needs.iter().find(|n| !loaded.contains(n.as_str())) {
+                return Some((name.clone(), format!("it needs {missing}, which is not loaded")));
+            }
+            reaches(&nodes, name, name)
+                .then(|| (name.clone(), "it pulls itself in again".to_string()))
+        });
+        let Some((name, why)) = broken else {
+            break;
+        };
+        if let Some(at) = files.iter().position(|(_, n)| n.as_deref() == Some(&name)) {
+            let (path, _) = files.remove(at);
+            tracing::error!(
+                template = %path.display(),
+                problem = %why,
+                "display template's inheritance does not resolve; disabled"
+            );
+        }
+        nodes.remove(&name);
+    }
+    files
+}
+
 /// The per site theme map, shared by the engine and the Tera functions that
 /// read it.
 type SharedMap = Arc<std::sync::RwLock<Arc<super::choice::ThemeMap>>>;
@@ -1092,6 +1169,7 @@ impl ThemeEngine {
                     .map(|path| (path.clone(), Some(name)))
             })
             .collect();
+        let files = drop_unresolved_display_templates(files);
 
         let mut tera = Tera::default();
         if let Err(e) = tera.add_template_files(files.clone()) {

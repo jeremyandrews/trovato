@@ -313,6 +313,17 @@ fn field_rows(
             .iter()
             .map(|f| {
                 let kind = schema.get(&f.field).cloned().flatten();
+                if let Some(named) = f.look.as_deref()
+                    && !super::columns::allows(&kind, named)
+                {
+                    super::plugin_defs::warn_once(
+                        &format!("look:gather.{}:{}:{named}", page.query.query_id, f.field),
+                        &format!(
+                            "gather {}, field {}, names the look '{named}', which is missing, disabled or cannot draw the field; its default look is used",
+                            page.query.query_id, f.field
+                        ),
+                    );
+                }
                 let look = f
                     .look
                     .as_deref()
@@ -698,18 +709,27 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             ..Rendered::default()
         };
     }
-    let html = draw(state, effective.spread, &tree, &page);
+    let (html, drawn) = draw(state, effective.spread, &tree, &page);
     let mut scripts = super::behaviour::scripts(&behaviours);
-    // A spread's own module, only on a page it is drawn on; a plugin's from
-    // its own `/static/plugins/<name>/`, same origin (`docs/design/display.md`,
-    // section 8).
-    scripts.extend(effective.spread.module_url());
+    // A spread's own module and stylesheets, only on a page its template
+    // drew rows on (not for an empty result, which the wrapper draws as its
+    // empty text, nor when the template failed and the rows were drawn
+    // bare); a plugin's from its own `/static/plugins/<name>/`, same origin
+    // (`docs/design/display.md`, section 8).
+    let own_assets = drawn && !tree.empty;
+    if own_assets {
+        scripts.extend(effective.spread.module_url());
+    }
     Rendered {
         html,
         // The spread's own stylesheets, then those its rows' plugin looks
         // and layouts declare.
         stylesheets: {
-            let mut all = effective.spread.stylesheet_urls();
+            let mut all = if own_assets {
+                effective.spread.stylesheet_urls()
+            } else {
+                Vec::new()
+            };
             all.extend(
                 sheets
                     .into_iter()
@@ -952,11 +972,18 @@ fn slotted(tree: &SpreadTree, slots: &mut super::walls::Slots) -> SpreadTree {
     out
 }
 
-/// The spread through its template, inside the wrapper. What the spread's
+/// The spread through its template, inside the wrapper, and whether its
+/// template drew it (`false` when none was found or it failed, and its
+/// rows were drawn bare). What the spread's
 /// template writes, kernel or plugin, passes the display policy before the
 /// page sees it; the rows and cells it places are the plan's drawing and
 /// come back untouched ([`super::walls`]).
-fn draw(state: &AppState, spread: &spread::Spread, tree: &SpreadTree, page: &Page<'_>) -> String {
+fn draw(
+    state: &AppState,
+    spread: &spread::Spread,
+    tree: &SpreadTree,
+    page: &Page<'_>,
+) -> (String, bool) {
     let theme = state.theme();
     let tera = theme.tera();
     let suggestions = spread.template_suggestions(&page.query.query_id);
@@ -972,21 +999,23 @@ fn draw(state: &AppState, spread: &spread::Spread, tree: &SpreadTree, page: &Pag
                 .inspect_err(|e| tracing::warn!(template = %template, error = ?e, "spread template failed; its rows are drawn bare"))
                 .ok()
         })
-        .map(|html| slots.clean(&html))
-        .unwrap_or_else(|| bare(tree));
+        .map(|html| slots.clean(&html));
+    let drawn = spread_html.is_some();
+    let spread_html = spread_html.unwrap_or_else(|| bare(tree));
     context.insert("display", tree);
     context.insert("spread_html", &spread_html);
     context.insert("exposed_filter_form", &page.exposed_form);
     if let Some(term) = page.term {
         context.insert("term", term);
     }
-    match tera.render("gather/spread.html", &context) {
+    let html = match tera.render("gather/spread.html", &context) {
         Ok(html) => html,
         Err(e) => {
             tracing::warn!(error = ?e, "the spread wrapper failed; the spread is drawn alone");
             spread_html
         }
-    }
+    };
+    (html, drawn)
 }
 
 /// A spread without a template that draws it: its rows in a list, so no

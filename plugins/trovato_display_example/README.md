@@ -47,7 +47,7 @@ row_mode = "lens"         # lens, fields or both
 template = "spreads/ribbon.html"
 stylesheets = ["css/ribbon.css"]
 module = "js/ribbon.js"   # at most one, a same origin ES module
-classes = ["spread-ribbon--separator-dot", "spread-ribbon--show_count", "..."]
+classes = ["spread-ribbon--separator-dot", "spread-ribbon--show_count"]
 cell_width = "100vw"      # or "100vw / <an integer setting>", for image sizes
 
 [[settings]]
@@ -72,8 +72,9 @@ classes it declares in `classes`: a `select` option's `class`; a true
 `aspect_ratio` token as `spread-<name>--<setting>-<token>`.
 
 **The module** is attached once, only on a page that draws the spread, as
-`<script type="module" src="/static/plugins/<plugin>/<path>">`. It may import
-only from the site itself.
+`<script type="module" src="/static/plugins/<plugin>/<path>">`. It is one
+module and imports nothing (no `import` or `export ... from`, static or
+dynamic), so nothing it pulls in loads from anywhere unchecked.
 
 ## A look
 
@@ -133,7 +134,7 @@ definition that:
   `spreads/<name>--<gather>.html`, or a partial under `spreads/<name>/`; the
   same under `looks/` and `lens/layouts/`). A plugin ships no lens template:
   its lens presets are drawn by the kernel's;
-- ships a module that imports from another origin.
+- ships a module that imports anything (another file of its own included).
 
 Only that definition is disabled; the site and every other definition keep
 working, and a gather or lens that names it draws with the kernel's default

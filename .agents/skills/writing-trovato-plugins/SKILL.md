@@ -137,7 +137,7 @@ render time ([docs/design/display.md](../../../docs/design/display.md), section
   naming the file and the reason: a kernel name (`grid`, `card`, `title`,
   `stack`), the same name in two plugins (both lose it), an unknown key, a bad
   setting, a missing template or asset, a lint breach, a module that imports
-  from another origin. A gather or lens naming a disabled one draws with the
+  anything (a spread ships one module, which imports nothing). A gather or lens naming a disabled one draws with the
   kernel default and logs once.
 - **Assets** are served from `/static/plugins/<name>/` and linked once per
   page, only when the definition draws on it; the module as

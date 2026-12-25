@@ -370,7 +370,24 @@ fn check_settings(schema: &crate::settings_schema::SettingsSchema) -> Result<(),
 
 /// Every lint problem of the template `name` under `root` and of every
 /// template it pulls in, each prefixed with the file it is in.
-fn lint_tree(root: &Path, name: &str, seen: &mut HashSet<String>, depth: usize) -> Vec<String> {
+fn lint_tree(
+    root: &Path,
+    name: &str,
+    seen: &mut HashSet<String>,
+    open: &mut Vec<String>,
+    depth: usize,
+) -> Vec<String> {
+    // A template that pulls itself in again, through any chain of
+    // `extends`, `import` and `include`: Tera refuses the first two, and an
+    // include cycle recurses without end when drawn.
+    if let Some(at) = open.iter().position(|n| n == name) {
+        let mut chain: Vec<&str> = open[at..].iter().map(String::as_str).collect();
+        chain.push(name);
+        return vec![format!(
+            "templates/{name} pulls itself in again ({})",
+            chain.join(" pulls in ")
+        )];
+    }
     if !seen.insert(name.to_string()) {
         return Vec::new();
     }
@@ -394,33 +411,28 @@ fn lint_tree(root: &Path, name: &str, seen: &mut HashSet<String>, depth: usize) 
         .into_iter()
         .map(|p| format!("templates/{name}: {p}"))
         .collect();
+    open.push(name.to_string());
     for pulled in super::lint::pulled_in(&source) {
         if own(&pulled) {
-            problems.extend(lint_tree(root, &pulled, seen, depth + 1));
+            problems.extend(lint_tree(root, &pulled, seen, open, depth + 1));
         }
     }
+    open.pop();
     problems
 }
 
 /// The checks every plugin template of a definition passes: it is in the
-/// plugin's own `templates/`, no other enabled plugin ships a template of
-/// the same name (which would draw in its place), and it and what it
-/// includes pass the plugin lint.
-fn check_template(plugin: &PluginDir, all: &[PluginDir], template: &str) -> Result<(), String> {
+/// plugin's own `templates/`, and it and what it includes pass the plugin
+/// lint. Another plugin's file of the same name never draws in its place:
+/// the theme engine refuses a display template named for a definition its
+/// plugin does not declare ([`template_name_problem`]), and two plugins
+/// declaring one name both lose it.
+fn check_template(plugin: &PluginDir, template: &str) -> Result<(), String> {
     let root = plugin.dir.join("templates");
     if !root.join(template).is_file() {
         return Err(format!("its template templates/{template} is missing"));
     }
-    if let Some(other) = all
-        .iter()
-        .find(|p| p.name != plugin.name && p.dir.join("templates").join(template).is_file())
-    {
-        return Err(format!(
-            "plugin {} ships a template of the same name, templates/{template}, which would draw in its place",
-            other.name
-        ));
-    }
-    let problems = lint_tree(&root, template, &mut HashSet::new(), 0);
+    let problems = lint_tree(&root, template, &mut HashSet::new(), &mut Vec::new(), 0);
     if problems.is_empty() {
         Ok(())
     } else {
@@ -431,19 +443,18 @@ fn check_template(plugin: &PluginDir, all: &[PluginDir], template: &str) -> Resu
     }
 }
 
-/// An `import` (static or dynamic) or `export ... from` of an address on
-/// another origin, or of a scheme: a spread's module loads only from the
-/// site itself.
-static OFF_ORIGIN_IMPORT: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-    regex::Regex::new(
-        r#"(?:\bimport\s*\(\s*|\bimport\s+|\bfrom\s+)["'`](?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)"#,
-    )
-    .ok()
+/// An `import` (static, side effect only, or dynamic, with or without
+/// spaces: `import"x"` is a static import) or an `export ... from`: a
+/// spread ships one same origin ES module, which imports nothing, so no
+/// file it pulls in loads from another origin unchecked. `import.meta`
+/// imports nothing and passes.
+static MODULE_IMPORT: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(r#"\bimport\b\s*(?:\(|["'`{*]|[A-Za-z_$])|\bfrom\s*["'`]"#).ok()
 });
 
 /// A plugin spread's own checks, beyond its declaration: its template, its
 /// settings, and its stylesheets and module as files under the plugin's
-/// `static/`, the module importing nothing from another origin.
+/// `static/`, the module importing nothing.
 fn check_spread(spread: &Spread, plugins: &[PluginDir]) -> Result<(), String> {
     let Some(plugin) = plugins
         .iter()
@@ -453,18 +464,18 @@ fn check_spread(spread: &Spread, plugins: &[PluginDir]) -> Result<(), String> {
     };
     check_settings(spread.schema())?;
     check_template_name(spread.name(), spread.template())?;
-    check_template(plugin, plugins, spread.template())?;
+    check_template(plugin, spread.template())?;
     check_stylesheets(plugin, spread.stylesheets())?;
     let static_dir = plugin.dir.join("static");
     if let Some(module) = spread.module() {
         let source = std::fs::read_to_string(static_dir.join(module))
             .map_err(|_| format!("its module static/{module} is missing"))?;
-        let Some(off_origin) = OFF_ORIGIN_IMPORT.as_ref() else {
+        let Some(imports) = MODULE_IMPORT.as_ref() else {
             return Err("the module check could not be built".to_string());
         };
-        if let Some(found) = off_origin.find(&source) {
+        if let Some(found) = imports.find(&source) {
             return Err(format!(
-                "its module static/{module} imports from another origin (`{}`): a spread's module is one same origin ES module",
+                "its module static/{module} imports another module (`{}`): a spread's module is one same origin ES module, which imports nothing",
                 found.as_str().trim()
             ));
         }
@@ -482,7 +493,7 @@ fn check_look(look: &Look, plugins: &[PluginDir]) -> Result<(), String> {
     };
     check_settings(look.schema())?;
     check_template_name(look.name(), look.template())?;
-    check_template(plugin, plugins, look.template())?;
+    check_template(plugin, look.template())?;
     check_stylesheets(plugin, look.stylesheets())
 }
 
@@ -542,7 +553,7 @@ fn parse_layout(
     }
     check_stylesheets(plugin, &raw.stylesheets)?;
     let template = format!("{LAYOUT_TEMPLATES}{name}.html");
-    check_template(plugin, all, &template)?;
+    check_template(plugin, &template)?;
     // Region names live as long as the server: the registry is built once
     // per start.
     let regions: Vec<&'static str> = raw
@@ -799,20 +810,27 @@ mod tests {
     }
 
     #[test]
-    fn an_off_origin_import_is_found() {
-        let re = OFF_ORIGIN_IMPORT.as_ref().unwrap();
+    fn any_import_is_found() {
+        let re = MODULE_IMPORT.as_ref().unwrap();
         for bad in [
             "import x from \"https://cdn.example/x.js\";",
             "import 'https://cdn.example/x.js';",
+            "import\"https://cdn.jsdelivr.net/example.js\";",
+            "import{a}from\"https://cdn.jsdelivr.net/a.js\";",
+            "import * as m from './m.js';",
             "const m = await import(\"//cdn.example/x.js\");",
+            "const m = await import (name);",
             "export { a } from 'http://x.example/a.js';",
+            "export*from\"./dep.js\";",
             "import x from \"data:text/javascript,alert(1)\";",
+            "import { x } from \"./x.js\";",
         ] {
             assert!(re.is_match(bad), "{bad}");
         }
         for ok in [
-            "import { x } from \"./x.js\";",
-            "import(\"/static/plugins/a/b.js\")",
+            "const here = import.meta.url;",
+            "// it imports nothing, and loads nothing from anywhere else",
+            "const parts = Array.from(list);",
             "// see https://example.com for the pattern",
         ] {
             assert!(!re.is_match(ok), "{ok}");

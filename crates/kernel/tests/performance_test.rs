@@ -1784,14 +1784,19 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
 }
 
 /// The content type the deep references are measured over: each item
-/// references the next.
+/// references the next, and a category term three deep.
 const CHAIN_TYPE: &str = "perf_chain";
+
+/// The category the chain's term is in: a trail of three terms.
+const CHAIN_TOPICS: &str = "perf_chain_topics";
 
 /// A spread a plugin adds draws at the cost of a kernel one, and nested
 /// references cost one batch per depth (B478i, `docs/design/display.md`,
 /// section 7). The example plugin's `ribbon` through `card`, at 5 and 20
 /// posts, and a `list` of items each drawing the item it references through
 /// `compact`, which draws the next the same way, to the depth limit of 3:
+/// every one of those items also drawing its category term three deep as a
+/// trail (`category_trail`), so the rows reference items and categories;
 /// each page is pinned in absolute counts, 20 rows run the same statements
 /// the same number of times as 5, and no page calls a plugin. The ribbon's
 /// template is the plugin's, linted at load and its output cleaned at
@@ -1818,6 +1823,14 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
         {
             let pool = app.db.clone();
             common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+                    .bind(CHAIN_TOPICS)
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM category WHERE id = $1")
+                    .bind(CHAIN_TOPICS)
+                    .execute(&pool)
+                    .await;
                 let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                     .bind(CHAIN_TYPE)
                     .execute(&pool)
@@ -1829,7 +1842,41 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
             "field_next",
             trovato_sdk::types::FieldType::RecordReference(CHAIN_TYPE.to_string()),
         );
-        let fields = vec![next];
+        let topic = trovato_sdk::types::FieldDefinition::new(
+            "field_topic",
+            trovato_sdk::types::FieldType::CategoryReference(CHAIN_TOPICS.to_string()),
+        );
+        let fields = vec![next, topic];
+        // A trail of three terms: every chain item names the deepest.
+        app.state
+            .categories()
+            .create_category(trovato_kernel::models::CreateCategory {
+                id: CHAIN_TOPICS.to_string(),
+                label: "Chain topics".to_string(),
+                description: None,
+                hierarchy: Some(1),
+                weight: None,
+            })
+            .await
+            .unwrap();
+        let mut parent: Option<uuid::Uuid> = None;
+        for label in ["Science", "Physics", "Optics"] {
+            let tag = app
+                .state
+                .categories()
+                .create_tag(trovato_kernel::models::CreateTag {
+                    category_id: CHAIN_TOPICS.to_string(),
+                    label: label.to_string(),
+                    description: None,
+                    slug: None,
+                    weight: None,
+                    parent_ids: parent.map(|p| vec![p]),
+                })
+                .await
+                .unwrap();
+            parent = Some(tag.id);
+        }
+        let leaf = parent.expect("the deepest term");
         app.state
             .content_types()
             .replace(
@@ -1847,6 +1894,7 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
                     { "field": "title", "look": "title", "label": "hidden" },
                     { "field": "field_next", "look": "reference_lens", "label": "hidden",
                       "settings": { "lens": "compact" } },
+                    { "field": "field_topic", "look": "category_trail", "label": "hidden" },
                 ]
             }))
             .unwrap();
@@ -1863,8 +1911,11 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
         let mut chain: Vec<uuid::Uuid> = Vec::new();
         for n in (1..=30).rev() {
             let fields = match chain.last() {
-                Some(next) => serde_json::json!({ "field_next": [next.to_string()] }),
-                None => serde_json::json!({}),
+                Some(next) => serde_json::json!({
+                    "field_next": [next.to_string()],
+                    "field_topic": [leaf.to_string()],
+                }),
+                None => serde_json::json!({ "field_topic": [leaf.to_string()] }),
             };
             let id = app
                 .state
@@ -1949,6 +2000,11 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
         for id in chain {
             app.state.items().delete(id, &admin).await.unwrap();
         }
+        app.state
+            .categories()
+            .delete_category(CHAIN_TOPICS)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM item_type WHERE type = $1")
             .bind(CHAIN_TYPE)
             .execute(&app.db)
@@ -2016,6 +2072,20 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
                         .matches("field__item--lens lens lens--compact")
                         .count(),
                     want * 3,
+                    "{}: {}",
+                    visit.key,
+                    visit.body
+                );
+                // Each of those four items draws its term's trail, every
+                // term of it.
+                assert_eq!(
+                    visit.body.matches("Optics").count(),
+                    visit.body.matches("Physics").count(),
+                    "{}",
+                    visit.key
+                );
+                assert!(
+                    visit.body.matches("Optics").count() >= want * 4,
                     "{}: {}",
                     visit.key,
                     visit.body

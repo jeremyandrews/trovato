@@ -212,8 +212,8 @@ the plugin rules of the template lint. The walls, and why:
   (`Policy::Spread`, `Policy::Display`), the kernel's drawn rows put back
   after it in slots that only text could occupy.
 - **No script but one module.** No inline `<script>` or `on*` attribute; a
-  spread may ship one same origin ES module, which may not import from
-  another origin. Looks and layouts ship none. The Content Security Policy is
+  spread may ship one same origin ES module, which imports nothing (no
+  static or dynamic `import`, no `export ... from`). Looks and layouts ship none. The Content Security Policy is
   unchanged.
 - **No free CSS.** No `style` attribute or element; settings are of the
   kinds that choose (tokens, numbers, flags, options) and reach a class list

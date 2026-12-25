@@ -155,6 +155,61 @@ module = "js/remote.js"
 "##,
     ),
     (
+        "spreads/local_import.spread.toml",
+        r##"# Its module imports a file of its own plugin, which imports from a CDN
+# the site's script policy allows: a spread's module imports nothing.
+label = "Local import"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+module = "js/local.js"
+"##,
+    ),
+    (
+        "spreads/cycle.spread.toml",
+        r##"# Its template and its partial extend each other.
+label = "Cycle"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+"##,
+    ),
+    (
+        "templates/spreads/cycle.html",
+        r##"{% extends "spreads/cycle/part.html" %}
+"##,
+    ),
+    (
+        "templates/spreads/cycle/part.html",
+        r##"{% extends "spreads/cycle.html" %}
+"##,
+    ),
+    (
+        "spreads/orphan.spread.toml",
+        r##"# Its template extends a partial the lint refuses.
+label = "Orphan"
+rows = "items"
+row_mode = "lens"
+cell_width = "100vw"
+"##,
+    ),
+    (
+        "templates/spreads/orphan.html",
+        r##"{% extends "spreads/orphan/base.html" %}
+"##,
+    ),
+    (
+        "templates/spreads/orphan/base.html",
+        r##"<div><script src="/x.js"></script>{% block rows %}{% endblock %}</div>
+"##,
+    ),
+    (
+        "templates/spreads/ribbon.html",
+        r##"{# Named for the example's spread, which this plugin does not declare: refused by the theme engine, and the example's ribbon draws. #}
+<ul class="borrowed-ribbon"></ul>
+"##,
+    ),
+    (
         "spreads/unknown_key.spread.toml",
         r##"# `colour` is not a spread key.
 label = "Unknown key"
@@ -171,6 +226,16 @@ label = "Unsafe"
 rows = "items"
 row_mode = "lens"
 cell_width = "100vw"
+"##,
+    ),
+    (
+        "static/js/local.js",
+        r##"import"./dep.js";
+"##,
+    ),
+    (
+        "static/js/dep.js",
+        r##"import"https://cdn.jsdelivr.net/npm/x/x.js";
 "##,
     ),
     (
@@ -315,8 +380,11 @@ async fn build_app() -> TestApp {
 /// Begin a test that uses the person type: take [`LENS_LOCK`], then put the
 /// type in place (the app declared it at start; a test before this one may
 /// have removed it since).
-async fn begin(app: &TestApp) -> sqlx::PgConnection {
-    let lock = lens_lock().await;
+async fn begin(app: &TestApp) {
+    // Held until the test's deferred cleanups have run (they delete its
+    // lens configurations by name), so no other copy of the target saves
+    // one in between.
+    common::hold_until_cleanup(lens_lock().await);
     let fields = vec![
         trovato_sdk::types::FieldDefinition::new(
             "field_role",
@@ -336,13 +404,12 @@ async fn begin(app: &TestApp) -> sqlx::PgConnection {
         )
         .await
         .expect("put the person type in place");
-    lock
 }
 
 /// End a test that began with [`begin`]: remove the people, the type and
 /// any lens configuration of it, while the lock is still held, so the next
 /// test (in this copy of the target or another) starts from nothing.
-async fn end(app: &TestApp, lock: sqlx::PgConnection) {
+async fn end(app: &TestApp) {
     sqlx::query("DELETE FROM item WHERE type = $1")
         .bind(PERSON)
         .execute(&app.db)
@@ -362,7 +429,6 @@ async fn end(app: &TestApp, lock: sqlx::PgConnection) {
         .await
         .unwrap();
     app.state.content_types().invalidate(PERSON);
-    drop(lock);
 }
 
 /// The advisory lock the tests that read or write the person type's lens
@@ -567,6 +633,16 @@ fn each_refused_definition_is_logged_with_its_reason_and_disabled_alone() {
                 "no refusal holds {needle:?}: {refusals:#?}"
             );
         };
+        // Templates whose inheritance cannot resolve: the start goes on,
+        // and each is disabled with its definition.
+        refused(&[
+            "cycle.spread.toml",
+            "templates/spreads/cycle.html pulls itself in again",
+        ]);
+        refused(&[
+            "orphan.spread.toml",
+            "templates/spreads/orphan/base.html: line 1: an inline `<script>`",
+        ]);
         // A plugin naming a kernel spread, look or layout.
         refused(&[
             "spread 'grid'",
@@ -602,12 +678,16 @@ fn each_refused_definition_is_logged_with_its_reason_and_disabled_alone() {
             "`include \"base.html\"`",
             "its own plugin's display templates",
         ]);
-        // A missing template, and a module from another origin.
+        // A missing template, and modules that import anything.
         refused(&[
             "no_template.spread.toml",
             "templates/spreads/no_template.html is missing",
         ]);
-        refused(&["remote_module.spread.toml", "imports from another origin"]);
+        refused(&["remote_module.spread.toml", "imports another module"]);
+        refused(&[
+            "local_import.spread.toml",
+            "static/js/local.js imports another module (`import\"`)",
+        ]);
         for name in [
             "unknown_key",
             "bad_kind",
@@ -617,6 +697,9 @@ fn each_refused_definition_is_logged_with_its_reason_and_disabled_alone() {
             "handler",
             "no_template",
             "remote_module",
+            "local_import",
+            "cycle",
+            "orphan",
         ] {
             assert!(spread::find(name).is_none(), "{name} is disabled");
         }
@@ -628,10 +711,28 @@ fn each_refused_definition_is_logged_with_its_reason_and_disabled_alone() {
         for name in [
             "lens/full--display_example_person.html",
             "spreads/grid--front.html",
+            "spreads/cycle.html",
+            "spreads/cycle/part.html",
+            "spreads/orphan.html",
+            "spreads/orphan/base.html",
         ] {
             assert!(tera.get_template(name).is_err(), "{name} was loaded");
         }
         assert!(tera.get_template("spreads/kept.html").is_ok());
+        // Another plugin's file named for the example's ribbon is refused
+        // alone: the ribbon loads, drawn by its own template.
+        assert!(spread::find("ribbon").is_some(), "{refusals:#?}");
+        let ribbon = tera
+            .get_template("spreads/ribbon.html")
+            .expect("the ribbon's template");
+        assert!(
+            ribbon
+                .path
+                .as_deref()
+                .is_some_and(|p| p.contains(EXAMPLE)),
+            "{:?}",
+            ribbon.path
+        );
         // Nothing of the example is refused.
         assert!(
             !refusals.iter().any(|r| r.contains(EXAMPLE)),
@@ -644,7 +745,7 @@ fn each_refused_definition_is_logged_with_its_reason_and_disabled_alone() {
 fn a_ribbon_of_people_draws_through_the_card_preset_the_look_and_the_layout() {
     run_test(async {
         let app = app();
-        let lock = begin(app).await;
+        begin(app).await;
         // A copy of the target that started later saved the card for
         // itself: read the configurations as stored now.
         trovato_kernel::display::store::reload(&app.db)
@@ -735,7 +836,35 @@ fn a_ribbon_of_people_draws_through_the_card_preset_the_look_and_the_layout() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(body_string(response).await.contains("spread-ribbon__items"));
-        end(app, lock).await;
+        end(app).await;
+    });
+}
+
+#[test]
+fn an_empty_ribbon_links_none_of_its_assets() {
+    run_test(async {
+        let app = app();
+        begin(app).await;
+        // A team nobody is in: the gather is shown, with its empty text.
+        let ribbon = gather(
+            app,
+            "b478i_empty",
+            &team(),
+            serde_json::json!({
+                "spread": { "name": "ribbon" },
+                "row": { "lens": "card" },
+            }),
+        )
+        .await;
+        let (status, _, page) = get(app, &format!("/gather/{ribbon}")).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains("gather-empty"), "{page}");
+        assert!(!page.contains("spread-ribbon__items"), "{page}");
+        for asset in ["css/ribbon.css", "js/ribbon.js"] {
+            let address = format!("/static/plugins/{EXAMPLE}/{asset}").replace('/', "&#x2F;");
+            assert!(!page.contains(&address), "{asset}: {page}");
+        }
+        end(app).await;
     });
 }
 
@@ -743,7 +872,7 @@ fn a_ribbon_of_people_draws_through_the_card_preset_the_look_and_the_layout() {
 fn a_gather_naming_a_refused_spread_draws_as_a_list() {
     run_test(async {
         let app = app();
-        let lock = begin(app).await;
+        begin(app).await;
         let team = team();
         people(app, &team, &["Katherine Johnson"]).await;
         for (id, name) in [
@@ -778,7 +907,7 @@ fn a_gather_naming_a_refused_spread_draws_as_a_list() {
         let (status, _, page) = get(app, &format!("/gather/{kept}")).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(page.contains("spread--kept"), "{page}");
-        end(app, lock).await;
+        end(app).await;
     });
 }
 
@@ -786,7 +915,7 @@ fn a_gather_naming_a_refused_spread_draws_as_a_list() {
 fn a_saved_lens_configuration_wins_over_the_preset() {
     run_test(async {
         let app = app();
-        let lock = begin(app).await;
+        begin(app).await;
         let team = team();
         let ids = people(app, &team, &["Mary Somerville"]).await;
         let saved = gather(
@@ -877,6 +1006,6 @@ fn a_saved_lens_configuration_wins_over_the_preset() {
         trovato_kernel::display::store::reload(&app.db)
             .await
             .unwrap();
-        end(app, lock).await;
+        end(app).await;
     });
 }

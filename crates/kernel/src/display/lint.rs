@@ -40,6 +40,39 @@ static FOR_LOOP: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         .ok()
 });
 
+/// Any `for` tag, whatever it binds, and the `endfor` that closes one.
+static FOR_ANY: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"^\{%-?\s*(for|endfor)\b").ok());
+
+/// A `set` or `set_global` and the name it binds.
+static SET: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(r"^\{%-?\s*set(?:_global)?\s+([A-Za-z_][A-Za-z0-9_]*)").ok()
+});
+
+/// The loops open at a point of a template, innermost last, each with
+/// whether its variable walks the display tree, and every name a `set`
+/// rebinds. A loop variable vouches for its values only inside its own
+/// loop and only while nothing rebinds its name: `row` of a loop over
+/// `display.sections` says nothing about a later `row` over `query`.
+#[derive(Default)]
+struct Loops {
+    open: Vec<(String, bool)>,
+    rebound: std::collections::HashSet<String>,
+}
+
+impl Loops {
+    /// Whether `name`, here, is a loop variable that walks the display tree.
+    fn contains(&self, name: &str) -> bool {
+        !self.rebound.contains(name)
+            && self
+                .open
+                .iter()
+                .rev()
+                .find(|(var, _)| var == name)
+                .is_some_and(|(_, tree)| *tree)
+    }
+}
+
 /// What a template may not contain at all.
 static FORBIDDEN: LazyLock<Option<regex::Regex>> =
     LazyLock::new(|| regex::Regex::new(r"\{%-?\s*(autoescape\s+false|filter\s+safe)\b").ok());
@@ -48,7 +81,7 @@ static FORBIDDEN: LazyLock<Option<regex::Regex>> =
 /// the sanitised plugin fragment, or the `html` of a field, group or row
 /// reached through a loop variable that walks the display tree (`tree`
 /// holds those variables).
-fn allowed(expression: &str, tree: &std::collections::HashSet<String>) -> bool {
+fn allowed(expression: &str, tree: &Loops) -> bool {
     // The sanitised plugin fragment, and a plugin layout's cleaned drawing
     // of a lens's regions (`super::walls`).
     if expression == "plugin_output" || expression == "display.lens.layout_html" {
@@ -188,7 +221,7 @@ const PLUGIN_SAFE: &[&str] = &["row", "field", "group"];
 /// Whether `expression` may be printed with `safe` in a plugin template:
 /// `<x>.html` where `<x>` is `row`, `field` or `group`, reached through a
 /// loop variable that walks the display tree (`row.html`, `part.field.html`).
-fn plugin_allowed(expression: &str, tree: &std::collections::HashSet<String>) -> bool {
+fn plugin_allowed(expression: &str, tree: &Loops) -> bool {
     let parts: Vec<&str> = expression.split('.').collect();
     match parts.as_slice() {
         [root, "html"] => PLUGIN_SAFE.contains(root) && tree.contains(*root),
@@ -257,12 +290,12 @@ fn markup_text(source: &str) -> String {
     out
 }
 
-/// The line of byte `offset` in `source`.
-fn line_of(source: &str, offset: usize) -> usize {
+/// The newlines in `source` between byte `from` and byte `to`.
+fn newlines(source: &str, from: usize, to: usize) -> usize {
     source
         .as_bytes()
-        .get(..offset)
-        .map_or(1, |b| b.iter().filter(|c| **c == b'\n').count() + 1)
+        .get(from..to)
+        .map_or(0, |b| b.iter().filter(|c| **c == b'\n').count())
 }
 
 /// Every breach of the plugin rule in `source`, as `line N: message`; empty
@@ -311,8 +344,13 @@ pub fn check_plugin(source: &str, own: &dyn Fn(&str) -> bool) -> Vec<String> {
     }
     let text = markup_text(source);
     for (pattern, message) in markup {
+        // Matches come in order, so each line number counts only the
+        // newlines since the last match: one pass over the text per rule.
+        let (mut at, mut line) = (0, 1);
         for found in pattern.find_iter(&text) {
-            problems.push(format!("line {}: {message}", line_of(&text, found.start())));
+            line += newlines(&text, at, found.start());
+            at = found.start();
+            problems.push(format!("line {line}: {message}"));
         }
     }
     problems
@@ -339,26 +377,50 @@ pub fn pulled_in(source: &str) -> Vec<String> {
 
 /// [`check`] under `rules`.
 fn check_with(source: &str, rules: Rules) -> Vec<String> {
-    let (Some(safe_anywhere), Some(safe_print), Some(for_loop), Some(forbidden)) = (
+    let (
+        Some(safe_anywhere),
+        Some(safe_print),
+        Some(for_loop),
+        Some(for_any),
+        Some(set),
+        Some(forbidden),
+    ) = (
         SAFE_ANYWHERE.as_ref(),
         SAFE_PRINT.as_ref(),
         FOR_LOOP.as_ref(),
+        FOR_ANY.as_ref(),
+        SET.as_ref(),
         FORBIDDEN.as_ref(),
     ) else {
+
         return vec!["the template lint could not be built".to_string()];
     };
     let mut problems = Vec::new();
     // Loop variables that walk the display tree: `display.…`, or a path
     // under one of them.
-    let mut tree = std::collections::HashSet::new();
+    let mut tree = Loops::default();
     for (number, tag) in tags(source) {
-        if let Some(capture) = for_loop.captures(tag) {
-            let (var, path) = (&capture[1], &capture[2]);
-            let root = path.split('.').next().unwrap_or_default();
-            if root == "display" || tree.contains(root) {
-                tree.insert(var.to_string());
+        match for_any.captures(tag).as_ref().map(|c| &c[1]) {
+            Some("for") => {
+                let binding = for_loop.captures(tag).map(|capture| {
+                    let (var, path) = (&capture[1], &capture[2]);
+                    let root = path.split('.').next().unwrap_or_default();
+                    (var.to_string(), root == "display" || tree.contains(root))
+                });
+                // A loop that binds two names (`for k, v in ...`) walks
+                // nothing the lint vouches for, and still closes with an
+                // `endfor`.
+                tree.open.push(binding.unwrap_or_default());
             }
+            Some(_) => {
+                tree.open.pop();
+            }
+            None => {}
         }
+        if let Some(capture) = set.captures(tag) {
+            tree.rebound.insert(capture[1].to_string());
+        }
+
         if safe_anywhere.is_match(tag) {
             let expression = safe_print
                 .captures(tag)
@@ -477,6 +539,47 @@ mod tests {
             assert!(!problems.is_empty(), "{bad}");
             assert!(problems[0].starts_with("line 1:"), "{problems:?}");
         }
+    }
+
+    #[test]
+    fn a_loop_variable_vouches_only_inside_its_own_loop() {
+        let tree = "{% for section in display.sections %}{% for row in section.rows %}{{ row.html | safe }}{% endfor %}{% endfor %}";
+        assert!(check_plugin(tree, &own).is_empty());
+        for bad in [
+            // The same name, after its loop closed, over something else.
+            "{% for row in display.sections %}{% endfor %}{% for row in query.definition.filters %}{{ row.html | safe }}{% endfor %}",
+            // After its loop closed at all.
+            "{% for row in display.sections %}{% endfor %}{{ row.html | safe }}",
+            // Shadowed by an inner loop over something else.
+            "{% for row in display.sections %}{% for row in query.filters %}{{ row.html | safe }}{% endfor %}{% endfor %}",
+            // Rebound by a `set`.
+            "{% for row in display.sections %}{% set row = query %}{{ row.html | safe }}{% endfor %}",
+            // A two name loop closes, and the outer loop is still the one
+            // that binds `row`.
+            "{% for k, row in query.map %}{{ row.html | safe }}{% endfor %}",
+        ] {
+            let problems = check_plugin(bad, &own);
+            assert!(
+                problems.iter().any(|p| p.contains("| safe")),
+                "{bad}: {problems:?}"
+            );
+        }
+        let nested = "{% for section in display.sections %}{% for k, v in query.map %}{% endfor %}{% for row in section.rows %}{{ row.html | safe }}{% endfor %}{% endfor %}";
+        assert!(
+            check_plugin(nested, &own).is_empty(),
+            "{:?}",
+            check_plugin(nested, &own)
+        );
+    }
+
+    #[test]
+    fn every_markup_breach_is_named_with_its_own_line() {
+        let source = "<p onclick=\"a\">\n<p onclick=\"b\">\n\n<p onclick=\"c\"><p onclick=\"d\">";
+        let lines: Vec<String> = check_plugin(source, &own)
+            .into_iter()
+            .map(|p| p.split(':').next().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(lines, ["line 1", "line 2", "line 4", "line 4"]);
     }
 
     #[test]

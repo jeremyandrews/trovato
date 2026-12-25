@@ -1183,7 +1183,13 @@ pub fn read_lenient(
         if let Some(look) = &entry.look
             && !looks::find(look).is_some_and(|l| l.accepts_name(type_name))
         {
-            tracing::warn!(lens = %owner, field = %entry.field, look = %look, "lens names a look that cannot draw the field; its default look is used");
+            super::plugin_defs::warn_once(
+                &format!("look:{owner}:{}:{look}", entry.field),
+                &format!(
+                    "lens {owner}, field {}, names the look '{look}', which is missing, disabled or cannot draw the field; its default look is used",
+                    entry.field
+                ),
+            );
             entry.look = None;
             entry.settings = Map::new();
         }
@@ -1373,6 +1379,28 @@ mod tests {
         assert_eq!(read.fields.len(), 1);
         assert_eq!(read.fields[0].look, None);
         assert_eq!(read.fields[0].group, None);
+    }
+
+    /// A saved lens naming a look that is not there draws with the default
+    /// look on every read, and says so once per server.
+    #[test]
+    fn a_missing_look_is_logged_once() {
+        let look = format!("gone_{}", uuid::Uuid::new_v4().simple());
+        let config: LensConfig = serde_json::from_value(serde_json::json!({
+            "fields": [{ "field": "field_body", "look": look }]
+        }))
+        .unwrap();
+        let ((), log) = crate::test_log::capture_logs(tracing::Level::WARN, || {
+            for _ in 0..3 {
+                let read = read_lenient("page", FULL, config.clone(), &fields());
+                assert_eq!(read.fields[0].look, None);
+            }
+        });
+        assert_eq!(
+            log.lines().filter(|line| line.contains(look.as_str())).count(),
+            1,
+            "{log}"
+        );
     }
 
     /// A saved lens showing one field through two looks keeps both when it

@@ -359,14 +359,22 @@ fn mark_first_image_eager(node: &mut LensNode) -> bool {
 /// page it draws on.
 fn collect_stylesheets(node: &LensNode, out: &mut std::collections::BTreeSet<String>) {
     if let Some(layout) = node.layout.plugin_layout() {
-        out.extend(layout.stylesheet_urls().iter().cloned());
+        for url in layout.stylesheet_urls() {
+            if !out.contains(url) {
+                out.insert(url.clone());
+            }
+        }
     }
     for field in node.fields() {
         if let Some(look) = looks::find(&field.look)
             && !look.stylesheets().is_empty()
             && !matches!(field.values, Prepared::Empty)
         {
-            out.extend(look.stylesheet_urls());
+            for url in look.stylesheet_urls() {
+                if !out.contains(url) {
+                    out.insert(url.clone());
+                }
+            }
         }
         if let Prepared::Targets { targets } = &field.values {
             for target in targets {

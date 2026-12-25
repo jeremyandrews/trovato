@@ -1814,7 +1814,9 @@ Section 8 shipped as written, with these paths and departures:
   that holds free text (`text`, `rich_text`, `url`, `image`, `link`, `list`,
   `reference`, `email`, `secret`: a plugin's settings choose, they never say),
   a missing template, stylesheet or module, a template the lint refuses
-  (with its line), a module that imports from another origin, a preset for a
+  (with its line), a template that pulls itself in again or extends or
+  imports one that is not loaded (the theme engine disables such a template
+  alone and the start goes on), a module that imports anything, a preset for a
   type the plugin does not declare or that does not validate against the
   type's fields. A gather naming a missing or disabled spread draws as
   `list` and a lens naming a missing look or layout draws with the type's
