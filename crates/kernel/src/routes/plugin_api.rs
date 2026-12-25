@@ -2123,12 +2123,10 @@ async fn themed_response(
     session: &Session,
     plugin: &str,
     path: &str,
-    parsed: ApiResponse,
+    mut parsed: ApiResponse,
 ) -> Response {
     let mut context = tera::Context::new();
     let viewer = crate::routes::helpers::get_user_context(session, state).await;
-    crate::routes::helpers::inject_site_context_for(state, session, &viewer, &mut context, path)
-        .await;
     // The kernel behaviours the plugin's markup names (`data-behaviour`),
     // attached as a lens's are: each module once, only here. A map among
     // them makes this a page with a map, which may load tiles from the
@@ -2142,6 +2140,19 @@ async fn themed_response(
     } else {
         crate::display::behaviour::named_in(&parsed.body)
     };
+    // The plugin's body goes in with the context, so a section menu tile can
+    // list its headings; it is read, and given ids, only if one does.
+    let sections = crate::content::headings::PageSections::new(std::mem::take(&mut parsed.body));
+    crate::routes::helpers::inject_site_context_with_sections(
+        state,
+        session,
+        &viewer,
+        &mut context,
+        path,
+        Some(&sections),
+    )
+    .await;
+    let (body, headings) = sections.into_parts();
     if !named.is_empty() {
         crate::routes::helpers::merge_page_assets(
             state.theme(),
@@ -2187,7 +2198,7 @@ async fn themed_response(
     let mut render = || {
         state
             .theme()
-            .render_page(path, &parsed.title, &parsed.body, &mut context)
+            .render_page(path, &parsed.title, &body, &mut context)
     };
     let rendered = match &shell {
         // In the viewer's admin language, with the heading copied into the
@@ -2198,7 +2209,10 @@ async fn themed_response(
         None => render(),
     };
     let html = match rendered {
-        Ok(html) => html,
+        Ok(html) => match &headings {
+            Some(headings) => crate::content::headings::settle(html, headings),
+            None => html,
+        },
         Err(e) => {
             tracing::error!(
                 path = %path,
