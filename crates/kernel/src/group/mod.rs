@@ -25,7 +25,10 @@ pub use rules::{
     GroupRules, GroupTypeSet, PermissionLists, TypeGrants, bypasses, skips_group_facts,
 };
 pub(crate) use service::GroupSeed;
-pub use service::{EventProbe, GroupError, GroupService, GroupStats};
+pub use service::{
+    DIRECTORY_GROUPS_PER_TYPE, DirectoryGroup, DirectoryType, EventProbe, GroupError, GroupService,
+    GroupStats,
+};
 pub use types::{
     GROUP_PERMISSIONS, GroupContentType, GroupRole, GroupType, GroupTypeError, GroupVisibility,
     JoinPolicy, MemberState, OPERATIONS, RoleScope, normalize_operation,

@@ -704,6 +704,7 @@ interface message {
 /// state), -114 the group is full.
 ///
 /// Added by B298c in 0.106.0: a new interface; no existing signature changed.
+/// `group-directory` added by BG118 in 0.108.0.
 interface group-api {
     is-member: func(group-id: string) -> result<bool, string>;
     member-roles: func(group-id: string) -> result<string, string>;
@@ -721,6 +722,17 @@ interface group-api {
     /// On a site's own host: saved as the site's own, for `administer site group types`;
     /// a taken name (a network type's, or a network item type's for a new type) is a conflict.
     save-group-type: func(type-json: string) -> result<_, string>;
+    /// The group directory as the acting user sees it on the current site
+    /// (BG118): a JSON array of the types the site sees, by label, each
+    /// `{machine_name, label, join_policy, visibility, groups}`. `groups` is
+    /// filled for the type named `type-name`, or for every type when it is
+    /// empty, and is empty for the others (so a name of no type gives the
+    /// types alone): the groups the user may view among the type's first 100
+    /// published groups, each `{group_id, title, member_count, content_count}`.
+    /// A reply too large for the buffer is -103, never cut short, so a caller
+    /// whose whole directory overflows asks again a type at a time; a
+    /// background principal gets -112.
+    group-directory: func(type-name: string) -> result<string, string>;
 }
 
 /// The plugin world — all imports and exports for a Trovato plugin.
