@@ -491,29 +491,3 @@ fn with_maps_off_a_map_page_shows_its_places_and_loads_no_tiles() {
         assert!(html.contains("https://maps.apple.com/directions?destination=43.3896,11.2235"));
     });
 }
-
-/// A plugin's raw document is served under a second policy, `sandbox`
-/// (B364). The page cache keeps no such policy, so it never stores the
-/// document: the second anonymous request renders it again, sandboxed.
-#[test]
-fn a_raw_plugin_document_is_never_served_from_the_page_cache() {
-    run_test(async {
-        let app = app(|_| {}).await;
-        let path = format!("/it/tpa/raw-html?raw={}", Uuid::now_v7().simple());
-        for turn in ["first", "second"] {
-            let response = get(&app, &path).await;
-            assert_eq!(response.status(), StatusCode::OK, "{turn}");
-            assert_ne!(cache_marker(&response).as_deref(), Some("hit"), "{turn}");
-            let policies: Vec<String> = response
-                .headers()
-                .get_all("content-security-policy")
-                .iter()
-                .map(|v| v.to_str().unwrap().to_string())
-                .collect();
-            assert!(
-                policies.iter().any(|p| p == "sandbox"),
-                "{turn}: {policies:?}"
-            );
-        }
-    });
-}

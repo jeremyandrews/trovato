@@ -1853,6 +1853,70 @@ fn a_raw_plugin_document_is_sandboxed_and_a_raw_script_refused() {
     });
 }
 
+/// A plugin's raw document is served under a second policy, `sandbox`
+/// (B364). The page cache keeps no such policy, so it never stores the
+/// document: with the page cache on, the second anonymous request for a raw
+/// HTML answer that sets no cookie, under a language prefix (so its language
+/// is the URL's and it could be shared), renders it again, sandboxed.
+#[test]
+fn a_raw_plugin_document_is_never_served_from_the_page_cache() {
+    common::run_test(async {
+        PLUGIN_API.hold().await;
+        // The shared app has the page cache off: one with it on, built while
+        // the fixture is enabled, so its routes are listed.
+        let _ = app();
+        sqlx::query("UPDATE plugin_status SET status = 1 WHERE name = $1")
+            .bind(PLUGIN)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let cached = TestApp::with_config(|config| {
+            config.database_max_connections = 4;
+            config.runtime.page_cache.ttl_secs = 300;
+            if std::env::var_os("PLUGINS_DIR").is_none() {
+                config.plugins_dirs = vec![common::project_root().join("plugins")];
+            }
+        })
+        .await;
+        let pool = cached.db.clone();
+        common::defer_cleanup(move || async move {
+            pool.close().await;
+        });
+        let path = format!("/it/tpa/raw-html?raw={}", Uuid::now_v7().simple());
+        for turn in ["first", "second"] {
+            let response = cached
+                .request(
+                    Request::get(path.as_str())
+                        .header(header::HOST, "b364-raw.test")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{turn}");
+            assert_ne!(
+                response
+                    .headers()
+                    .get("x-trovato-page-cache")
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .as_deref(),
+                Some("hit"),
+                "{turn}"
+            );
+            let policies: Vec<String> = response
+                .headers()
+                .get_all("content-security-policy")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect();
+            assert!(
+                policies.iter().any(|p| p == "sandbox"),
+                "{turn}: {policies:?}"
+            );
+        }
+        disable_plugin(app()).await;
+    });
+}
+
 /// B364: `test_plugin_api` ships `page--admin--people.html`. The loader
 /// refuses it, so `/admin/people` renders the kernel's page, both the screen
 /// itself and the access denied page an anonymous visitor gets there, which
