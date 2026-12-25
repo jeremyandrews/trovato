@@ -1397,7 +1397,9 @@ mod tests {
             }
         });
         assert_eq!(
-            log.lines().filter(|line| line.contains(look.as_str())).count(),
+            log.lines()
+                .filter(|line| line.contains(look.as_str()))
+                .count(),
             1,
             "{log}"
         );

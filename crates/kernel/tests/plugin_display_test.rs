@@ -726,10 +726,7 @@ fn each_refused_definition_is_logged_with_its_reason_and_disabled_alone() {
             .get_template("spreads/ribbon.html")
             .expect("the ribbon's template");
         assert!(
-            ribbon
-                .path
-                .as_deref()
-                .is_some_and(|p| p.contains(EXAMPLE)),
+            ribbon.path.as_deref().is_some_and(|p| p.contains(EXAMPLE)),
             "{:?}",
             ribbon.path
         );

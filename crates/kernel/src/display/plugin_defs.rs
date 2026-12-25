@@ -519,12 +519,7 @@ struct RawLayout {
 }
 
 /// Read one plugin's layout declaration.
-fn parse_layout(
-    plugin: &PluginDir,
-    all: &[PluginDir],
-    file: &str,
-    text: &str,
-) -> Result<PluginLayout, String> {
+fn parse_layout(plugin: &PluginDir, file: &str, text: &str) -> Result<PluginLayout, String> {
     let name = file
         .strip_suffix(".toml")
         .ok_or_else(|| "a lens layout file is named <name>.toml".to_string())?;
@@ -641,7 +636,7 @@ pub fn load(plugins: &[PluginDir], types: &ItemTypes<'_>) -> Vec<String> {
                 ));
                 continue;
             }
-            match parse_layout(plugin, plugins, &file, &text) {
+            match parse_layout(plugin, &file, &text) {
                 Ok(layout) => layouts.entry(layout.name.clone()).or_default().push(layout),
                 Err(e) => refusals.push(format!(
                     "{}: {PLUGIN_LAYOUTS_DIR}/{file}: {e}; disabled",

@@ -825,7 +825,10 @@ fn drop_unresolved_display_templates(
     // files), and every template it names literally.
     let mut nodes: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
     for (path, name) in &files {
-        let Some(name) = name.as_deref().filter(|n| crate::display::lint::applies_to(n)) else {
+        let Some(name) = name
+            .as_deref()
+            .filter(|n| crate::display::lint::applies_to(n))
+        else {
             continue;
         };
         let Ok(source) = std::fs::read_to_string(path) else {
@@ -866,7 +869,10 @@ fn drop_unresolved_display_templates(
             files.iter().filter_map(|(_, n)| n.as_deref()).collect();
         let broken = nodes.iter().find_map(|(name, (needs, _))| {
             if let Some(missing) = needs.iter().find(|n| !loaded.contains(n.as_str())) {
-                return Some((name.clone(), format!("it needs {missing}, which is not loaded")));
+                return Some((
+                    name.clone(),
+                    format!("it needs {missing}, which is not loaded"),
+                ));
             }
             reaches(&nodes, name, name)
                 .then(|| (name.clone(), "it pulls itself in again".to_string()))

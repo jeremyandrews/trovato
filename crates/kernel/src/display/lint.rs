@@ -89,8 +89,8 @@ fn allowed(expression: &str, tree: &Loops) -> bool {
     }
     let parts: Vec<&str> = expression.split('.').collect();
     match parts.as_slice() {
-        [root, "html"] => tree.contains(*root),
-        [root, "field" | "group" | "row", "html"] => tree.contains(*root),
+        [root, "html"] => tree.contains(root),
+        [root, "field" | "group" | "row", "html"] => tree.contains(root),
         _ => false,
     }
 }
@@ -224,8 +224,8 @@ const PLUGIN_SAFE: &[&str] = &["row", "field", "group"];
 fn plugin_allowed(expression: &str, tree: &Loops) -> bool {
     let parts: Vec<&str> = expression.split('.').collect();
     match parts.as_slice() {
-        [root, "html"] => PLUGIN_SAFE.contains(root) && tree.contains(*root),
-        [root, .., name, "html"] => PLUGIN_SAFE.contains(name) && tree.contains(*root),
+        [root, "html"] => PLUGIN_SAFE.contains(root) && tree.contains(root),
+        [root, .., name, "html"] => PLUGIN_SAFE.contains(name) && tree.contains(root),
         _ => false,
     }
 }
@@ -391,8 +391,8 @@ fn check_with(source: &str, rules: Rules) -> Vec<String> {
         FOR_ANY.as_ref(),
         SET.as_ref(),
         FORBIDDEN.as_ref(),
-    ) else {
-
+    )
+    else {
         return vec!["the template lint could not be built".to_string()];
     };
     let mut problems = Vec::new();
