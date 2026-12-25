@@ -322,6 +322,9 @@ cat >"$share/site.sh" <<'SH'
 set -u
 cd /app
 . /drill/env
+# The drill asks over plain HTTP, so its session cookie cannot be Secure, and
+# Trovato refuses that for a site whose own address is https://.
+case "${SITE_URL:-}" in https://*) export SITE_URL="http://${SITE_URL#https://}" ;; esac
 if [ ! -e /drill/status.rc ]; then
     DATABASE_URL="$OWNER_DATABASE_URL" ./trovato migrate --status >/drill/status.log 2>&1
     echo $? >/drill/status.rc
@@ -341,7 +344,8 @@ write_env "${s3_env[@]}" DATABASE_URL="$site_app" OWNER_DATABASE_URL="$database_
     JWT_SECRET="$(openssl rand -hex 32)" MIGRATE_ON_START=false CRON_INTERVAL_SECS=0 COOKIE_SECURE=never SLOT_MAIL_TRANSPORT=builtin SMTP_HOST= \
     UPLOADS_DIR=/tmp/uploads PAGEFIND_OUTPUT_DIR=/tmp/pagefind DRILL_ADMIN="$admin" DRILL_ROLE="$role"
 if [[ "$mode" == local ]]; then
-    contain --name "$ID-site" --user "$(id -u):$(id -g)" --tmpfs /tmp:mode=1777 --read-only -v "$share:/drill" -p 127.0.0.1::3000 "$image" sh /drill/site.sh
+    # The caller's own, when set: in the cluster the site's ConfigMap has them.
+    contain -e SITE_URL -e TENANT_RESOLUTION_METHOD -e NETWORK_HOST -e BASE_DOMAIN --name "$ID-site" --user "$(id -u):$(id -g)" --tmpfs /tmp:mode=1777 --read-only -v "$share:/drill" -p 127.0.0.1::3000 "$image" sh /drill/site.sh
     site="$site:$(host_port "$ID-site" 3000)"
 fi
 # The command reports and exits 0 whatever it found. Migrations of a newer
