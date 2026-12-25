@@ -181,7 +181,7 @@ fn long(value: &str) -> Value {
     json!({ "value": value, "format": "filtered_html" })
 }
 
-fn cases() -> Vec<Case> {
+fn look_cases() -> Vec<Case> {
     let body = "<p>The harbour at <strong>dawn</strong> is quiet.</p><p>Second paragraph.</p>";
     vec![
         // Text.
