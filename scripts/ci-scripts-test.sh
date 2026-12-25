@@ -26,14 +26,13 @@
 # (scripts/advisory-pin-pr.sh), against a stand-in `gh`. Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds only the
-# image guard's small binary (crates/ci-tools); it runs in seconds.
+# image guard's small binary (crates/ci-tools).
 #
 #   ./scripts/ci-scripts-test.sh
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
 FAILS=0
 
 pass() { echo "ok   $1"; }
@@ -55,12 +54,68 @@ expect "Lean rejects zero generated cases" 1 env REQUESTED_CASES=0 python3 "$ROO
 expect "Lean accepts the CI case count" 0 env REQUESTED_CASES=20000 python3 "$ROOT/scripts/lean-case-count.py"
 has "Lean passes the requested count to proptest" "$WORK/out" "PROPTEST_CASES=20000"
 
+# before <file> <first> <second>: both lines are there, the first earlier.
+before() {
+  awk -v a="$2" -v b="$3" '$0 == a && !x { x = NR } $0 == b && !y { y = NR } END { exit !(x && y && x < y) }' "$1"
+}
+
+# Three groups of cases run beside the rest, which is most of what this script
+# takes: the recipe check, the watchdog (nearly all of it waiting) and what
+# needs the CI tools built (B575bc). Each has a $WORK of its own, so none reads
+# another's files, and its output is printed whole once it is done.
+BACKGROUND=""
+
+# in_background <group>: starts <group>_cases. The count of its failures is its
+# last act, so a group that stopped part way leaves none and fails the run.
+in_background() {
+  mkdir "$WORK/$1.group"
+  (
+    WORK="$WORK/$1.group" FAILS=0 SECONDS=0
+    "$1_cases"
+    echo "$FAILS $SECONDS" > "$WORK.done"
+  ) > "$WORK/$1.log" 2>&1 &
+  BACKGROUND="$BACKGROUND $1:$!"
+}
+
+# collect: waits for each group, prints its output and adds up its failures.
+collect() {
+  local entry name failed took
+  while [ -n "$BACKGROUND" ]; do
+    set -- $BACKGROUND
+    entry=$1 name=${1%%:*}
+    wait "${entry##*:}" || true
+    BACKGROUND=${BACKGROUND# "$entry"}
+    cat "$WORK/$name.log"
+    if [ -s "$WORK/$name.group.done" ]; then
+      read -r failed took < "$WORK/$name.group.done"
+      FAILS=$((FAILS + failed))
+      echo "     ($name cases: $took s, beside the others)"
+    else
+      fail "$name cases: the group stopped before its last case"
+    fi
+  done
+}
+
+# However the run ends, a group still running is stopped and what it had
+# printed is shown: a hang is then found in the log of a run cut short.
+finish() {
+  local entry
+  for entry in $BACKGROUND; do
+    kill "${entry##*:}" 2> /dev/null || true
+    echo "stopped before the ${entry%%:*} cases ended; their output so far:"
+    cat "$WORK/${entry%%:*}.log"
+  done
+  rm -rf "$WORK"
+}
+trap finish EXIT
+
 timings() { # timings <MINE> <input>, writing $WORK/targets and $WORK/tests
   rm -f "$WORK/targets" "$WORK/tests"
   MINE="$1" awk -v targets="$WORK/targets" -v tests="$WORK/tests" \
     -f "$ROOT/scripts/ci-test-timings.awk" < "$2" > /dev/null
 }
 
+budget_cases() {
 # ── ci-test-timings.awk ──────────────────────────────────────────────────────
 
 cat > "$WORK/cargo.out" <<'EOF'
@@ -898,7 +953,9 @@ expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
 expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+}
 
+recipe_cases() {
 # ── ci-check-docker-recipe.sh (B219b) ────────────────────────────────────────
 
 # The repository's Dockerfile, and the planner stage it had before, whose
@@ -919,7 +976,9 @@ expect "recipe: a planner that deletes those names from every table fails" 1 rec
 if grep -q "what add_feature does" "$WORK/out"; then pass "recipe: and the feature it lost is named"; else fail "recipe: and the feature it lost is named"; sed 's/^/     /' "$WORK/out"; fi
 expect "recipe: a recipe that never changes fails" 1 recipe_with 'true cargo chef prepare; echo x > recipe.json'
 expect "recipe: a Dockerfile with no planner stage fails" 1 "$ROOT/scripts/ci-check-docker-recipe.sh" /dev/null
+}
 
+deploy_cases() {
 # ── deploy/aws/scripts/rotate-smtp-key.sh (BG16b) ───────────────────────────
 # Run against stand-ins for aws and kubectl that keep the SMTP user's keys
 # (oldest first) and the mail secret in files, and log what was deleted.
@@ -971,10 +1030,6 @@ chmod +x "$WORK/rot/bin/aws" "$WORK/rot/bin/kubectl" "$WORK/rot/bin/sleep"
 
 # smtp <key> <region>: lib.sh's smtp_password.
 smtp() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && smtp_password "$1" "$2" ); }
-# before <file> <first> <second>: both lines are there, the first earlier.
-before() {
-  awk -v a="$2" -v b="$3" '$0 == a && !x { x = NR } $0 == b && !y { y = NR } END { exit !(x && y && x < y) }' "$1"
-}
 
 # rotate <keys oldest first> <key in the secret>: one run; the state is left
 # in $WORK/rot/state (keys, secret, log).
@@ -1709,7 +1764,9 @@ cov_report_once() { REPORT=once cov 3 0 0; }
 cov_report_corrupt() { REPORT=corrupt cov 3 0 0; }
 expect "coverage: a report that passes once a corrupt profile is dropped passes" 0 cov_report_once
 expect "coverage: a report that fails again fails, whatever lcov.info it leaves" 1 cov_report_corrupt
+}
 
+watchdog_cases() {
 # ── ci-watchdog.sh (B575f) ──────────────────────────────────────────────────
 # The Coverage step's wrapper: passes the command's output and exit status
 # through, notes each target's start and end, stops a command still running
@@ -1823,7 +1880,9 @@ cov_limits=$(awk '/^  coverage:/ { inc = 1; next } inc && /^  [a-z]/ { inc = 0 }
 set -- $cov_limits
 if [ "$#" = 2 ] && [ "$1" = "$2" ] && [ "$1" != 0 ]; then pass "watchdog: the Coverage job's limit matches timeout-minutes"
 else fail "watchdog: the Coverage job's limit matches timeout-minutes ($cov_limits)"; fi
+}
 
+local_script_cases() {
 # ── the Test job's step conditions (B371) ───────────────────────────────────
 # From the unpacking of the prebuilt tests on (the plugin build, before
 # B219), no step of the Test job may take the default `success()`
@@ -2432,7 +2491,9 @@ temp_case "temp guard: rand_bytes(0) in the default directory fails" 1 'let d = 
 temp_case "temp guard: a Uuid in a block comment fails" 1 'let d = std::env::temp_dir().join("fixed"); /* Uuid::now_v7() */'
 temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::temp_dir().join("fixed"); */'
 temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
+}
 
+ci_tools_cases() {
 # ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
 # The cases are also the crate's unit tests (crates/ci-tools); here they run
 # through the binary, end to end. Built once, here, through
@@ -2868,7 +2929,9 @@ sf_commit docs/note.md "a note"
 expect "shared files: no shared file changed exits 0" 0 sf_run docs-only /no/such/ci-check-shared-files
 expect "shared files: no shared file changed, nothing built or run" 0 grep -q 'no shared file changed' "$WORK/sf.out"
 expect "shared files: no shared file changed, no skip line" 1 grep -q 'shared files check .* skipped' "$WORK/sf.out"
+}
 
+last_cases() {
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
 B32="$ROOT/scripts/ci-check-bash32.sh"
@@ -3452,6 +3515,21 @@ if grep -qxF findings "$PINWT/pr-body.md"; then pass "pin pr: the findings are i
 gh_state pr-fail-off; pin_checkout pr-fail-off; echo "$OWN_PR" > "$GHS/prs"
 expect "pin pr: a failing pin with auto merge already off" 0 pinpr publish "$PIN_NEW" 1
 not_logged "pin pr: does not touch merging" "pr merge"
+}
+
+# ── the run ──────────────────────────────────────────────────────────────────
+
+# On a machine without the pinned toolchain the first cargo command installs
+# it, and rustup cannot do that twice at a time.
+(cd "$ROOT" && cargo --version) > /dev/null
+in_background watchdog
+in_background recipe
+in_background ci_tools
+budget_cases
+deploy_cases
+local_script_cases
+last_cases
+collect
 
 echo
 if [ "$FAILS" -ne 0 ]; then
