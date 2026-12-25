@@ -701,7 +701,7 @@ async fn render_query_html(
     }
     let base_path = canonical.unwrap_or_else(|| format!("/gather/{query_id}"));
     let language = query_language(&state, &resolved_lang.0);
-    match execute_and_render(
+    match Box::pin(execute_and_render(
         &state,
         &session,
         &query_id,
@@ -709,7 +709,7 @@ async fn render_query_html(
         &base_path,
         language,
         requested_path.as_deref(),
-    )
+    ))
     .await
     {
         Ok(html) => html.into_response(),
@@ -830,7 +830,7 @@ pub async fn execute_and_render(
 
     // The page sizes the gather offers the visitor, if any, and the rows a
     // page of this request shows. A gather that offers none reads nothing.
-    let page_sizes = page_size_offer(state, &gather_query).await;
+    let page_sizes = Box::pin(page_size_offer(state, &gather_query)).await;
     let per_page = page_sizes.as_ref().map(|offer| offer.rows(&params.filters));
 
     let user_id = viewer.authenticated.then_some(viewer.id);
@@ -888,7 +888,9 @@ pub async fn execute_and_render(
     };
 
     let sort = chosen_sort(&gather_query, &params.filters);
-    let result = run_gather(
+    // Boxed, as the page's other large steps below are: this future holds
+    // each of them, and a page is drawn deep in the middleware's stack.
+    let result = Box::pin(run_gather(
         state,
         &fetched,
         params.page,
@@ -897,7 +899,7 @@ pub async fn execute_and_render(
         &query_context,
         sort.as_ref(),
         per_page,
-    )
+    ))
     .await
     .map_err(|e| GatherPageError::Failed(e.to_string()))?;
 
@@ -1018,7 +1020,7 @@ pub async fn execute_and_render(
         None => {
             let anonymous = UserContext::anonymous();
             let viewer = query_context.viewer.as_ref().unwrap_or(&anonymous);
-            let region = content_region(state, viewer, base_path, &mut tiles).await;
+            let region = Box::pin(content_region(state, viewer, base_path, &mut tiles)).await;
             let page = crate::display::spread_render::Page {
                 query: &gather_query,
                 result: &result,
@@ -1041,7 +1043,10 @@ pub async fn execute_and_render(
                 instance: None,
                 eager_first_image: true,
             };
-            page_assets = crate::display::spread_render::render(state, page, &effective).await;
+            page_assets = Box::pin(crate::display::spread_render::render(
+                state, page, &effective,
+            ))
+            .await;
             page_assets.html.clone()
         }
     };
@@ -1085,7 +1090,7 @@ pub async fn execute_and_render(
     // list its headings; it is read, and given ids, only if one does.
     let viewer = super::helpers::get_user_context(session, state).await;
     let sections = crate::content::headings::PageSections::new(content_html);
-    super::helpers::inject_site_context_with_sections(
+    Box::pin(super::helpers::inject_site_context_with_sections(
         state,
         session,
         &viewer,
@@ -1093,7 +1098,7 @@ pub async fn execute_and_render(
         base_path,
         Some(&sections),
         tiles,
-    )
+    ))
     .await;
     let (content_html, headings) = sections.into_parts();
     super::helpers::merge_page_assets(

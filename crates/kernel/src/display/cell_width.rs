@@ -9,7 +9,7 @@
 //!   width, one over an integer setting (`1/columns`), or a fraction per
 //!   breakpoint;
 //! - the column of the lens layout the image is in
-//!   ([`super::lens::Layout::column`]).
+//!   (`display::lens::Layout::column`).
 //!
 //! [`CellSizes`] holds the three and writes the attribute. Gaps and padding
 //! are left out, so a cell is never said to be narrower than it is: a

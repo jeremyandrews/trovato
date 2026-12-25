@@ -755,11 +755,17 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             .stylesheets()
             .iter()
             .map(|s| format!("/static/{s}"))
+            // Whatever the spread, and only on a page with a one link card.
+            .chain(card_link.then(|| CARD_LINKS_CSS.to_string()))
             .collect(),
         scripts,
         hidden: false,
     }
 }
+
+/// The rules that stretch a title's link over its card (the row's
+/// `card_link`).
+const CARD_LINKS_CSS: &str = "/static/css/spreads/card-links.css";
 
 /// What an interactive spread reads from each row beyond its drawing.
 struct Named {

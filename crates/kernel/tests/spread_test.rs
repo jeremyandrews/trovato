@@ -1721,19 +1721,23 @@ fn a_card_link_is_the_only_link_to_its_item() {
             )
             .await;
             let html = get(app, &format!("/gather/{query_id}")).await;
-            main_part(&html, &query_id).to_string()
+            (
+                main_part(&html, &query_id).to_string(),
+                html.contains("/static/css/spreads/card-links.css"),
+            )
         };
 
-        let plain = page("a", serde_json::json!({ "lens": "teaser" })).await;
-        assert!(!plain.contains("lens__card-link"), "{plain}");
+        let (plain, sheet) = page("a", serde_json::json!({ "lens": "teaser" })).await;
+        assert!(!plain.contains("lens__card-link") && !sheet, "{plain}");
         assert_eq!(links(&plain).len(), 6, "title and Read more: {plain}");
 
-        let card = page(
+        let (card, sheet) = page(
             "b",
             serde_json::json!({ "lens": "teaser", "card_link": true }),
         )
         .await;
         assert!(card.contains("spread--card-links"), "{card}");
+        assert!(sheet, "its stylesheet, only on a page that uses it");
         for cell in card.split("spread-grid__cell").skip(1) {
             let found = links(cell);
             assert_eq!(found.len(), 1, "one link a card: {found:?}\n{cell}");

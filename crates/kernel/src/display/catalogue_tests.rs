@@ -665,7 +665,7 @@ fn lightbox_and_maps_cases() -> Vec<Case> {
 fn every_look_plans_and_draws_its_value() {
     let theme = engine();
     let mut failures = Vec::new();
-    for case in cases()
+    for case in look_cases()
         .into_iter()
         .chain(media_cases())
         .chain(lightbox_and_maps_cases())
@@ -731,7 +731,7 @@ fn a_formatted_table_scrolls_in_a_box_named_by_its_caption() {
 
 #[test]
 fn every_look_of_the_catalogue_has_a_case() {
-    let covered: std::collections::BTreeSet<&str> = cases()
+    let covered: std::collections::BTreeSet<&str> = look_cases()
         .iter()
         .chain(&media_cases())
         .chain(&lightbox_and_maps_cases())
