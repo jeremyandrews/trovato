@@ -636,7 +636,7 @@ impl MailWorker {
         if row.secret.as_ref().is_some_and(is_later_secret) {
             self.release(
                 &[row.id],
-                Some("left for a worker of the later release that queued it"),
+                Some("held: queued by a later release, left for its workers"),
             )
             .await;
             return Ok(stats);

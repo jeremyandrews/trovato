@@ -119,9 +119,11 @@ pub async fn verify_csrf_token(session: &Session, submitted: &str) -> Result<boo
     if let Some(index) = found_index {
         tokens.remove(index);
 
-        // Clean up expired tokens while we're at it
+        // Clean up expired tokens while we're at it. An entry in another shape
+        // is kept: a release beside this one may have minted it, and
+        // MAX_TOKENS still bounds the list.
         tokens.retain(|token_data| {
-            token_parts(token_data).is_some_and(|(_, at)| now - at <= TOKEN_VALIDITY_SECS)
+            token_parts(token_data).is_none_or(|(_, at)| now - at <= TOKEN_VALIDITY_SECS)
         });
 
         // Save back to session
@@ -137,7 +139,7 @@ pub async fn verify_csrf_token(session: &Session, submitted: &str) -> Result<boo
 }
 
 /// A stored token's hex and the Unix second it was minted (`{hex}:{unix}`),
-/// or `None` for an entry in any other shape, which is skipped.
+/// or `None` for an entry in any other shape.
 pub(crate) fn token_parts(stored: &str) -> Option<(&str, i64)> {
     let (token, minted) = stored.split_once(':')?;
     if minted.contains(':') {
@@ -244,5 +246,22 @@ mod tests {
         assert!(!constant_time_eq("abc", "ab"));
         assert!(!constant_time_eq("", "a"));
         assert!(constant_time_eq("", ""));
+    }
+
+    /// A token in a shape this release does not mint, from a release beside
+    /// it, outlives this release spending one of its own.
+    #[tokio::test]
+    async fn a_token_in_another_shape_survives_a_verify() {
+        let store = std::sync::Arc::new(tower_sessions::MemoryStore::default());
+        let session = Session::new(None, store, None);
+        let later = "f00d:1798221032:a later shape".to_string();
+        session
+            .insert(CSRF_SESSION_KEY, vec![later.clone()])
+            .await
+            .unwrap();
+        let mine = generate_csrf_token(&session).await;
+        assert!(verify_csrf_token(&session, &mine).await.unwrap());
+        let left: Vec<String> = session.get(CSRF_SESSION_KEY).await.unwrap().unwrap();
+        assert_eq!(left, vec![later]);
     }
 }
