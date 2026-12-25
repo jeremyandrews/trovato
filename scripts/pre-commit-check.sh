@@ -88,6 +88,7 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
 run_check "CI time budget gates on recorded timings" ./scripts/ci-time-budgets-test.sh
 run_check "Flake hunt script" ./scripts/ci-flake-hunt-test.sh
+run_check "Lean install script" ./scripts/ci-lean-install-test.sh
 # The flake lint (mirrors CI: the Flake gate job's first step; B575n, in Rust
 # since B575v). No database; it builds only crates/ci-tools. The flake gate's
 # and the lint's own tests are library tests, run with "Unit tests" above.
