@@ -1,0 +1,7 @@
+item_type: b628_place
+lens: summary
+fields:
+- field: title
+  label: hidden
+- field: field_note
+  label: hidden

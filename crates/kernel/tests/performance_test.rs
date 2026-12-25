@@ -2727,6 +2727,182 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
     });
 }
 
+/// The place type the B628 map rows are drawn from.
+const B628_PLACE: &str = "perf_b628_place";
+
+/// A gather page drawn through the `map` spread (B628,
+/// `docs/design/display.md`, "A list with its map") runs the same
+/// statements, cache lookups and plugin calls at 5 rows and at 20: a card's
+/// place, number and directions are read from the gather's own row.
+///
+/// The test makes its type, 20 places, their `summary` lens and the two
+/// gathers while it holds the site alone, and removes them before it lets go.
+#[test]
+fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
+    use trovato_sdk::types::{FieldDefinition, FieldType};
+    run_test(async {
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let alone = site.alone().await;
+
+        app.cleanup_content_type_on_exit(B628_PLACE);
+        {
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(B628_PLACE)
+                    .execute(&pool)
+                    .await;
+                let _ = trovato_kernel::display::store::delete(&pool, B628_PLACE, "summary").await;
+            });
+        }
+        let fields = vec![
+            FieldDefinition::new("field_lat", FieldType::Float),
+            FieldDefinition::new("field_lon", FieldType::Float),
+        ];
+        app.state
+            .content_types()
+            .replace(
+                B628_PLACE,
+                "Map place probe",
+                None,
+                serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+            )
+            .await
+            .unwrap();
+        let lens: trovato_kernel::display::lens::LensConfig =
+            serde_json::from_value(serde_json::json!({ "fields": [{ "field": "title" }] }))
+                .expect("the places' lens");
+        trovato_kernel::display::store::save(&app.db, B628_PLACE, "summary", &lens, &fields)
+            .await
+            .unwrap()
+            .expect("a valid lens");
+
+        let mut items = Vec::new();
+        for n in 1..=20 {
+            let place = trovato_kernel::models::CreateItem {
+                item_type: B628_PLACE.to_string(),
+                title: format!("Map place {n}"),
+                author_id: uuid::Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(serde_json::json!({
+                    "field_lat": 43.0 + f64::from(n) / 100.0,
+                    "field_lon": 11.0 + f64::from(n) / 100.0,
+                })),
+                stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            };
+            items.push(app.state.items().create(place, &admin).await.unwrap().id);
+        }
+
+        let places = |query_id: &str, items: u32| {
+            let mut query = lens_listing(query_id, items, "/unused.xml");
+            query.display.feed = None;
+            query.definition.item_type = Some(B628_PLACE.to_string());
+            query.display.layout = serde_json::from_value(serde_json::json!({
+                "spread": { "name": "map", "settings": {
+                    "place_field": "field_lat", "longitude_field": "field_lon",
+                    "openstreetmap": true, "origin_latitude": 43.47,
+                    "origin_longitude": 11.04, "origin_label": "The house",
+                } },
+                "row": { "lens": "summary" },
+            }))
+            .expect("map layout");
+            query
+        };
+        let queries = [places("perf_b628_5", 5), places("perf_b628_20", 20)];
+        for query in &queries {
+            let gather = std::sync::Arc::clone(app.state.gather());
+            let id = query.query_id.clone();
+            common::defer_cleanup(move || async move {
+                let _ = gather.delete_query(&id).await;
+            });
+            app.state
+                .gather()
+                .register_query(query.clone())
+                .await
+                .expect("register the gather");
+        }
+        common::settle_cache_generations().await;
+
+        let mut visits = Vec::new();
+        for (page, path) in [
+            ("page_map_list_5", "/gather/perf_b628_5"),
+            ("page_map_list_20", "/gather/perf_b628_20"),
+        ] {
+            for caches in BOTH {
+                visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
+            }
+        }
+
+        // Remove everything before any other test may visit.
+        for query in &queries {
+            app.state
+                .gather()
+                .delete_query(&query.query_id)
+                .await
+                .expect("remove the gather");
+        }
+        for id in items {
+            app.state.items().delete(id, &admin).await.unwrap();
+        }
+        trovato_kernel::display::store::delete(&app.db, B628_PLACE, "summary")
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(B628_PLACE)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.content_types().invalidate(B628_PLACE);
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        // 5 cold, warm; 20 cold, warm: one map a page, one card a row.
+        for (i, visit) in visits.iter().enumerate() {
+            let rows = if i < 2 { 5 } else { 20 };
+            // Addresses as a browser reads them: Tera writes `/` as `&#x2F;`.
+            let html = visit.body.replace("&#x2F;", "/");
+            for (marker, want) in [
+                ("data-behaviour=\"map\"", 1),
+                ("data-map-card", rows),
+                ("data-map-show", rows),
+                ("data-behaviour=\"open_in_maps\"", rows),
+                ("src=\"/static/js/behaviours/map.js?v=", 1),
+                ("href=\"/static/vendor/leaflet/leaflet.css?v=", 1),
+                ("data-trovato-map-tiles", 1),
+            ] {
+                assert_eq!(
+                    html.matches(marker).count(),
+                    want,
+                    "{} {marker}: {}",
+                    visit.key,
+                    visit.body
+                );
+            }
+            check(visit);
+        }
+        for (five, twenty) in [(0, 2), (1, 3)] {
+            let (a, b) = (&visits[five].counts, &visits[twenty].counts);
+            assert_eq!(
+                a.statements, b.statements,
+                "{} and {} run different statements",
+                visits[five].key, visits[twenty].key
+            );
+            assert_eq!(a.queries, b.queries, "{}", visits[twenty].key);
+            assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[twenty].key);
+        }
+    });
+}
+
 /// `trovato generate --media 50` writes 50 media items of the five default
 /// types, every file owned by its item; the images are published with alt
 /// text but for one in ten decorative and one in ten unpublished, neither
