@@ -555,6 +555,35 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
         .or_else(|| types.iter().find(|t| t.name == FALLBACK_TYPE))
 }
 
+/// The cache tags ([`crate::edge_cache::tags::file_tag`]) of the files that
+/// the media item `media`, or every media item `author` wrote, owns or shows:
+/// what to purge once it is unpublished or gone. Read before a delete, which
+/// takes each file from its media item. One more than a purge names at most,
+/// which asks for everything ([`crate::edge_cache::MAX_PENDING_TAGS`]).
+pub(crate) async fn file_tags<'c>(
+    db: impl sqlx::PgExecutor<'c>,
+    media: Option<Uuid>,
+    author: Option<Uuid>,
+) -> Result<Vec<String>> {
+    let uris: Vec<String> = sqlx::query_scalar(
+        "WITH m AS (SELECT id FROM item WHERE kind = 5 AND (id = $1 OR author_id = $2)) \
+         SELECT f.uri FROM file_managed f WHERE f.media_id IN \
+         (SELECT id FROM m UNION \
+          SELECT r.target_id FROM item_reference r WHERE r.source_id IN (SELECT id FROM m)) \
+         LIMIT $3",
+    )
+    .bind(media)
+    .bind(author)
+    .bind(crate::edge_cache::MAX_PENDING_TAGS as i64 + 1)
+    .fetch_all(db)
+    .await
+    .context("read the files to purge")?;
+    Ok(uris
+        .iter()
+        .map(|uri| crate::edge_cache::tags::file_tag(uri))
+        .collect())
+}
+
 /// Which of `ids` are media items of the current site `viewer` may use
 /// (BG15 part 4): [`crate::access::media::may_use_sql`] over the rows, in the
 /// order of their ids. The library, the browse API and the picker read the
@@ -822,12 +851,33 @@ pub async fn adopt_files(
         }
         made.push(id);
     }
+    // The items whose references change with the files' new owner: this one,
+    // whose `File` values name the media items just made, whether or not the
+    // write changed them; and every other item that holds one of the files in
+    // its text, whose readers were served it as a file with no owner and are
+    // now served it through that owner. An item saved at the same moment and
+    // not yet committed is not seen here: its next save, or `trovato references
+    // rebuild`, writes its rows.
+    let mut owned = mine;
     if !made.is_empty() {
         debug!(item = %item.id, count = made.len(), "media: made media items for attached files");
-        // The item's `File` values name the media items just made: its
-        // references are written from what it holds now, whether or not the
-        // write changed them.
-        crate::content::references::rewrite(conn, &[item.id], false).await?;
+        owned.extend(unowned.iter().map(|f| f.id));
+    }
+    let mut changed: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT fr.item_id FROM file_reference fr JOIN file_managed f ON f.id = fr.file_id \
+         WHERE fr.file_id = ANY($1) AND f.media_id IS NOT NULL \
+           AND fr.item_id <> f.media_id AND fr.item_id <> $2 ORDER BY fr.item_id",
+    )
+    .bind(&owned)
+    .bind(item.id)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the items that already use the files")?;
+    if !made.is_empty() {
+        changed.push(item.id);
+    }
+    if !changed.is_empty() {
+        crate::content::references::rewrite(conn, &changed, false).await?;
     }
     Ok(made)
 }

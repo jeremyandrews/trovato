@@ -39,7 +39,7 @@ use uuid::Uuid;
 /// Whether the kernel under test serves files by their media item. `false` is
 /// the kernel the table was recorded on, which gives each corrected cell its
 /// wrong answer.
-const BY_MEDIA_ITEM: bool = false;
+const BY_MEDIA_ITEM: bool = true;
 
 /// The page type: a `File` field, a reference to an old media item, and text.
 const PAGE: &str = "bg15ga_page";
@@ -542,16 +542,21 @@ const TABLE: [(&str, [Answer; 9]); 13] = [
 ];
 
 /// The statements of one request for the file (its image derivative takes the
-/// same), once the caches a visit fills are warm: `(file, anonymous, reader)`.
+/// same), once the caches a visit fills are warm: the file, then `(anonymous,
+/// reader)` as recorded and as they are now.
 /// A signed in viewer's answer is checked again for an anonymous visitor, to
 /// say whether a shared cache may keep it.
-const STATEMENTS: [(&str, u32, u32); 6] = [
-    ("on a published page", 3, 6),
-    ("on a draft", 3, 4),
-    ("on a private group's post", 4, 5),
-    ("on a group's and a public post", 4, 8),
-    ("in no item, uploaded", 2, 3),
-    ("in a published page's text", 3, 6),
+///
+/// A group's post takes one statement fewer for each viewer asked about: the
+/// viewer's standing in the group was read by a statement of its own, and is
+/// read inside the one that decides now.
+const STATEMENTS: [(&str, (u32, u32), (u32, u32)); 6] = [
+    ("on a published page", (3, 6), (3, 6)),
+    ("on a draft", (3, 4), (3, 4)),
+    ("on a private group's post", (4, 5), (3, 4)),
+    ("on a group's and a public post", (4, 8), (3, 6)),
+    ("in no item, uploaded", (2, 3), (2, 3)),
+    ("in a published page's text", (3, 6), (3, 6)),
 ];
 
 /// Everyone in [`VIEWERS`], with the cookies each asks with.
@@ -757,7 +762,8 @@ async fn the_table_holds(app: &TestApp) {
             }
         }
     }
-    for (name, anonymous, reader) in STATEMENTS {
+    for (name, recorded, now) in STATEMENTS {
+        let (anonymous, reader) = if BY_MEDIA_ITEM { now } else { recorded };
         for (viewer, expected) in [(Viewer::Anonymous, anonymous), (Viewer::Reader, reader)] {
             for url in [files[name].url(), files[name].derivative()] {
                 // The fewest of a few: another process on the same Redis may
@@ -1172,6 +1178,8 @@ fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
         for sql in [
             "ALTER TABLE item_reference SET (autovacuum_enabled = false)",
             "ALTER TABLE item SET (autovacuum_enabled = false)",
+            // Of a site whose media items are used five times each on average.
+            "ALTER TABLE item_reference ALTER COLUMN target_id SET (n_distinct = -0.2)",
             "ANALYZE item_reference",
             "ANALYZE item",
             "UPDATE pg_class SET reltuples = reltuples * 1000 WHERE oid IN \
@@ -1179,6 +1187,10 @@ fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
               'item_reference_source'::regclass, 'item_reference_published'::regclass)",
             "UPDATE pg_class SET reltuples = reltuples * 100 WHERE oid IN \
              ('item'::regclass, 'item_pkey'::regclass)",
+            "UPDATE pg_class SET reltuples = 100000, relpages = 1 \
+             WHERE oid = 'file_managed'::regclass",
+            "UPDATE pg_class SET reltuples = 100000, relpages = 1 \
+             WHERE oid = 'file_managed_pkey'::regclass",
         ] {
             sqlx::query(sql).execute(&app.db).await.expect(sql);
         }
@@ -1190,14 +1202,16 @@ fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
             .filter(|s| s.contains("source_live_published"))
             .collect();
         assert_eq!(decides.len(), 1, "one statement decides: {statements:#?}");
-        let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        // Unbound: the generic plan is the one a kept statement settles on.
+        use sqlx::Row;
+        let plan: Value = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (GENERIC_PLAN, FORMAT JSON) {}",
             decides[0]
         )))
-        .persistent(false)
         .fetch_one(&app.db)
         .await
-        .expect("explain the statement");
+        .expect("explain the statement")
+        .get(0);
         let mut nodes = Vec::new();
         walk(&plan[0]["Plan"], &mut nodes);
         assert!(
@@ -1231,7 +1245,11 @@ fn walk(plan: &Value, nodes: &mut Vec<Value>) {
 #[test]
 fn ten_thousand_private_uses_are_decided_in_one_statement() {
     run_test(async {
-        for app in [plain_site(), voting_site()] {
+        // Sites of their own: this many drafts would fill the listing's limit on
+        // the rows it asks plugins about for the other tests.
+        static PLAIN: OnceLock<TestApp> = OnceLock::new();
+        static VOTING: OnceLock<TestApp> = OnceLock::new();
+        for app in [site(&PLAIN, None), site(&VOTING, Some("trovato_blog"))] {
             let (uploader, writer) = (account(app).await, account(app).await);
             let visitor = visitor(app).await;
             let one = upload(app, uploader).await;

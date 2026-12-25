@@ -176,7 +176,10 @@ pub enum MediaScope {
     /// Every file: for viewers who administer files, and administrators.
     All,
     /// What one viewer may see (B437): the files they uploaded, and the files
-    /// at least one item they may view references, decided by the rule the
+    /// of the media items they may view (BG15 part 6a, [`crate::access::files`]):
+    /// their own, every one for a viewer who sees all media, and those an item
+    /// they may view uses. A file with no owner is shown through the items
+    /// `file_reference` names. An item is decided by the rule the
     /// item check and search use ([`crate::access::sql::site_rule_sql`], the
     /// group predicate, and the plugins' `tap_item_access` answers on the
     /// rows they may decide) over the request's stages.
@@ -196,34 +199,65 @@ pub enum MediaScope {
 pub struct MediaViewer {
     /// The viewer's id, bound at `$1`.
     viewer_id: Uuid,
-    /// The stages a referencing item may be on, bound at `$2`.
+    /// The stages an item using a file may be on, bound at `$2`.
     stage_ids: Vec<Uuid>,
-    /// The item check's answer over the `item` row: the query builder's
-    /// escaped output, reading the viewer's id at `$1` when it reads it.
-    item_rule: String,
+    /// The predicate over `file_managed`, reading `$1` and `$2`.
+    clause: String,
 }
 
 impl MediaViewer {
-    /// The media rule for `viewer_id` on `stage_ids`, given the item rule
-    /// search would use for them, which must read the viewer's id at `$1`.
-    pub(crate) fn new(viewer_id: Uuid, stage_ids: Vec<Uuid>, item_rule: String) -> Self {
+    /// The media rule for `viewer` on `stage_ids`, given the item rule
+    /// search would use for them: the query builder's escaped output over the
+    /// `item` row, which must read the viewer's id at `$1`.
+    pub(crate) fn new(
+        viewer: &crate::access::ViewerFacts,
+        stage_ids: Vec<Uuid>,
+        item_rule: &str,
+    ) -> Self {
+        use crate::access::files::{SourceRule, held_by_others};
+        const FILE: &str = "file_managed";
+
+        let rule = SourceRule::listing(item_rule, "item.stage_id = ANY($2)");
+        let signed_in = viewer.signed_in_person();
+        let owned = if crate::access::media::sees_all_media(viewer) {
+            "TRUE".to_string()
+        } else {
+            let theirs = if signed_in {
+                "EXISTS (SELECT 1 FROM item m WHERE m.id = file_managed.media_id \
+                 AND m.tenant_id = file_managed.tenant_id AND m.author_id = $1) OR "
+            } else {
+                ""
+            };
+            let theirs_too = if signed_in {
+                "h.author_id = $1 OR "
+            } else {
+                ""
+            };
+            format!(
+                "({theirs}{used} OR EXISTS ({held} SELECT 1 FROM held h WHERE {theirs_too}{holder_used}))",
+                used = rule.uses("file_managed.media_id", FILE),
+                held = held_by_others(FILE),
+                holder_used = rule.uses("h.id", FILE),
+            )
+        };
+        let clause = format!(
+            " AND (file_managed.media_stage_id IS NULL OR file_managed.media_stage_id = ANY($2)) \
+             AND (file_managed.owner_id = $1 \
+             OR (file_managed.media_id IS NOT NULL AND {owned}) \
+             OR (file_managed.media_id IS NULL AND {named}))",
+            named = rule.names(FILE),
+        );
         Self {
-            viewer_id,
+            viewer_id: viewer.id,
             stage_ids,
-            item_rule,
+            clause,
         }
     }
 
     /// The predicate over `file_managed`, binding the viewer's id at `$1` and
     /// the stage list at `$2`.
-    fn clause(&self) -> String {
-        format!(
-            " AND (file_managed.owner_id = $1 OR EXISTS (\
-             SELECT 1 FROM file_reference fr JOIN item ON item.id = fr.item_id \
-             WHERE fr.file_id = file_managed.id AND item.tenant_id = file_managed.tenant_id \
-             AND item.stage_id = ANY($2) AND {}))",
-            self.item_rule
-        )
+    fn clause(&self) -> &str {
+        &self.clause
     }
 }
 
@@ -239,7 +273,7 @@ fn media_filters(
     let mut sql = String::new();
     let mut param_idx: u8 = 1;
     if let MediaScope::VisibleTo(viewer) = scope {
-        sql.push_str(&viewer.clause());
+        sql.push_str(viewer.clause());
         param_idx = 3;
     }
     if status {

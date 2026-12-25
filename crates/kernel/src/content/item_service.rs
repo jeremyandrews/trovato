@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use moka::sync::Cache;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -720,9 +720,9 @@ pub enum FileAccess {
 }
 
 /// A managed file with every item that references it, as the access rule
-/// needs it. Read by [`MANAGED_FILE_REFS_SQL`].
+/// needs it. Read by [`MANAGED_FILES_SQL`].
 #[derive(Debug, Clone, sqlx::FromRow)]
-struct ManagedFileRefs {
+struct ManagedFile {
     id: Uuid,
     owner_id: Uuid,
     uri: String,
@@ -737,20 +737,31 @@ struct ManagedFileRefs {
     /// The site the file belongs to: a file of another site is never served,
     /// listed or attached, and answers as a missing file does.
     tenant_id: Uuid,
-    item_ids: Vec<Uuid>,
+    /// The media item that owns it, `None` for a file no item attached through
+    /// a `File` value.
+    media_id: Option<Uuid>,
+    /// The stage it waits on, `None` once Live.
+    media_stage_id: Option<Uuid>,
+    /// The author of the media item that owns it.
+    media_author: Option<Uuid>,
+    /// Whether any item uses it: its media item, or, with no owner, the file
+    /// itself.
+    used: bool,
+    /// Whether the item being saved already has it, `false` outside a save.
+    held: bool,
 }
 
 /// A managed file as [`ItemService::files_for_rows`] gives it.
 #[derive(Debug, Clone)]
 pub struct RowFile {
-    /// The items that reference the file.
+    /// The asked for items that use the file.
     pub referenced_by: Vec<Uuid>,
     /// The file as [`ItemService::servable_files_by_id`] gives it to a
     /// template: `{id, url, filename, mime, size, alt}`.
     pub entry: serde_json::Value,
 }
 
-impl ManagedFileRefs {
+impl ManagedFile {
     /// The file as a template reads it: `{id, url, path, filename, mime,
     /// size, alt, width, height}`, `size` in bytes, `width` and `height` its
     /// upright size in pixels (null when unknown). `path` is the file's place in the file
@@ -771,12 +782,73 @@ impl ManagedFileRefs {
     }
 }
 
-/// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
-/// id is in `$2`.
-const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, \
-     COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
-     FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
-     WHERE f.uri = ANY($1) OR f.id = ANY($2) GROUP BY f.id";
+/// The [`ManagedFile`] of every managed file whose URI is in `$1` or whose
+/// id is in `$2`; `$3` is the item being saved, or NULL.
+///
+/// An item that names the file through its media item, or in text, has an
+/// `item_reference` row to the owner; `file_reference` is read only for a file
+/// with no owner.
+const MANAGED_FILES_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, \
+     f.media_id, f.media_stage_id, m.author_id AS media_author, \
+     CASE WHEN f.media_id IS NOT NULL \
+          THEN EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id) \
+          ELSE EXISTS (SELECT 1 FROM file_reference fr WHERE fr.file_id = f.id) END AS used, \
+     COALESCE(CASE WHEN f.media_id IS NOT NULL \
+          THEN f.media_id = $3 OR EXISTS (SELECT 1 FROM item_reference r \
+                                          WHERE r.target_id = f.media_id AND r.source_id = $3) \
+          ELSE EXISTS (SELECT 1 FROM file_reference fr \
+                       WHERE fr.file_id = f.id AND fr.item_id = $3) END, FALSE) AS held \
+     FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+     WHERE f.uri = ANY($1) OR f.id = ANY($2)";
+
+/// A row of the statement that decides files ([`crate::access::files::decide_sql`]):
+/// a file, whether it is open, and, where plugins vote, an item a plugin's
+/// answer may open it through.
+#[derive(Debug, sqlx::FromRow)]
+struct FileDecision {
+    file_id: Uuid,
+    open: bool,
+    #[sqlx(default)]
+    id: Option<Uuid>,
+    #[sqlx(default, rename = "type")]
+    item_type: Option<String>,
+    #[sqlx(default)]
+    author_id: Option<Uuid>,
+    #[sqlx(default)]
+    status: Option<i16>,
+    #[sqlx(default)]
+    stage_id: Option<Uuid>,
+    #[sqlx(default)]
+    kind: Option<i16>,
+    #[sqlx(default)]
+    fields: Option<serde_json::Value>,
+    #[sqlx(default)]
+    machine_name: Option<String>,
+    #[sqlx(default)]
+    visibility: Option<String>,
+}
+
+impl FileDecision {
+    /// The item to ask the plugins about, and its stage.
+    fn undecided(self) -> Option<(crate::search::RegionRow, crate::access::StageFacts)> {
+        use crate::access::StageFacts;
+        let row = crate::search::RegionRow {
+            id: self.id?,
+            item_type: self.item_type?,
+            author_id: self.author_id?,
+            status: self.status?,
+            stage_id: self.stage_id?,
+            kind: self.kind?,
+            fields: self.fields.unwrap_or_default(),
+        };
+        let stage = if row.stage_id == LIVE_STAGE_ID {
+            StageFacts::live()
+        } else {
+            StageFacts::found(self.machine_name?, self.visibility?.as_str().into())
+        };
+        Some((row, stage))
+    }
+}
 
 /// Which of an item's revisions [`ItemService::load_revisions`] loads.
 #[derive(Debug, Clone, Copy)]
@@ -918,7 +990,7 @@ impl ItemService {
     /// Whether `file` is an uploaded image of the theme the request's site
     /// wears now ([`crate::theme::uploads::granted`]), which any page of the site
     /// shows anyone.
-    async fn is_theme_image(&self, file: &ManagedFileRefs) -> Result<bool> {
+    async fn is_theme_image(&self, file: &ManagedFile) -> Result<bool> {
         let Some(theme) = self.inner.theme.get() else {
             return Ok(false);
         };
@@ -3262,6 +3334,16 @@ impl ItemService {
         .await?;
 
         if let Some(ref i) = item {
+            if i.kind == crate::content::kind::MEDIA_CODE && row_status == 1 && i.status != 1 {
+                match super::media::file_tags(&self.inner.pool, Some(id), None).await {
+                    Ok(tags) => crate::edge_cache::purge(tags),
+                    // The write is committed, so its files are purged anyway.
+                    Err(e) => {
+                        warn!(item_id = %id, error = %e, "files to purge not read; purging everything");
+                        crate::edge_cache::purge_everything();
+                    }
+                }
+            }
             self.write_alias(i, false).await;
 
             // tap_item_update is a notification, as tap_item_insert is.
@@ -3412,10 +3494,18 @@ impl ItemService {
         self.dispatch_write_tap("tap_item_delete", &item_json, user)
             .await;
 
+        // Read first: the delete takes a file from its media item.
+        let files = if item.kind == crate::content::kind::MEDIA_CODE {
+            super::media::file_tags(&self.inner.pool, Some(id), None).await?
+        } else {
+            Vec::new()
+        };
+
         // Delete from database
         let deleted = Item::delete(&self.inner.pool, id).await?;
 
         if deleted {
+            crate::edge_cache::purge(files);
             // Invalidate cache
             self.invalidate(id);
             self.forget_deleted_group(&item.item_type).await;
@@ -3505,15 +3595,11 @@ impl ItemService {
         // A file of another site is a file that does not exist here: it is
         // neither refused nor attached (`sync_item_file_references` skips it),
         // so a write answers the same whichever site owns the file.
-        let files: Vec<ManagedFileRefs> = self
-            .managed_file_refs(&refs.uris, &refs.ids)
+        let new: Vec<ManagedFile> = self
+            .managed_files(&refs.uris, &refs.ids, item_id)
             .await?
             .into_iter()
-            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
-            .collect();
-        let new: Vec<ManagedFileRefs> = files
-            .into_iter()
-            .filter(|f| item_id.is_none_or(|id| !f.item_ids.contains(&id)))
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id) && !f.held)
             .collect();
         if new.is_empty() {
             return Ok(());
@@ -3526,71 +3612,148 @@ impl ItemService {
         Ok(())
     }
 
-    /// The managed files named by `uris` or `ids`, each with the items
-    /// referencing it, in one query.
-    async fn managed_file_refs(
+    /// The managed files named by `uris` or `ids`, each with its owner and what
+    /// `saving`, the item being saved, already has, in one query.
+    async fn managed_files(
         &self,
         uris: &[String],
         ids: &[Uuid],
-    ) -> Result<Vec<ManagedFileRefs>> {
-        Ok(sqlx::query_as(MANAGED_FILE_REFS_SQL)
+        saving: Option<Uuid>,
+    ) -> Result<Vec<ManagedFile>> {
+        Ok(sqlx::query_as(MANAGED_FILES_SQL)
             .bind(uris)
             .bind(ids)
+            .bind(saving)
             .fetch_all(&self.inner.pool)
             .await?)
     }
 
-    /// Which of `files` may be streamed to `viewer` under the any-referencing
-    /// policy (D-29): the viewer administers files
-    /// ([`crate::file::administers_files`], B437: an administrator, or a
-    /// holder of `access files` or `administer files`, who list every file
-    /// too); **or** an item referencing the file passes item-level
-    /// `check_access("view")`; **or** the file is referenced by no item
-    /// (orphan / in-flight upload) and the viewer is its uploader. The
-    /// referencing items of the whole set load in one query. A theme's image is
+    /// Which of `files` may be streamed to `viewer`: the view rule of the
+    /// media items that hold each file ([`crate::access::files`]).
+    ///
+    /// The viewer administers files ([`crate::file::administers_files`]); or
+    /// sees every media item of the site; or is the author of the file's
+    /// media item; or may view an item that uses it; or uploaded it, when no
+    /// content uses it. A file with no owner is served through the items
+    /// `file_reference` names, else to its uploader. A file that waits on a
+    /// stage is served only to a holder of `use stages`, by that stage's uses.
+    ///
+    /// At most one statement for the whole set, however many items use the
+    /// files: a file whose own row decides needs none. Where plugins vote on
+    /// item access, the same statement gives the items they are to be asked
+    /// about, one at a time until one opens the file. A theme's image is
     /// not decided here: being a site's logo lets anyone fetch a file's bytes
     /// ([`Self::file_access`]), not attach it to an item or see it in one.
     async fn servable_files(
         &self,
-        files: &[ManagedFileRefs],
+        files: &[ManagedFile],
         viewer: &UserContext,
-    ) -> Result<std::collections::HashSet<Uuid>> {
-        // A file of another site is never servable, to anyone.
-        let files: Vec<&ManagedFileRefs> = files
-            .iter()
-            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
-            .collect();
-        if crate::file::administers_files(viewer) {
-            return Ok(files.iter().map(|f| f.id).collect());
+    ) -> Result<HashSet<Uuid>> {
+        let facts = crate::access::ViewerFacts::of(viewer);
+        let administers = crate::file::administers_files(viewer);
+        let sees_all = crate::access::media::sees_all_media(&facts);
+        let mut servable = HashSet::new();
+        let mut undecided = Vec::new();
+        for file in files {
+            // A file of another site is never servable, to anyone.
+            if !crate::tenant_scope::admits(file.tenant_id) {
+                continue;
+            }
+            let theirs = || file.media_author.is_some_and(|a| viewer.is_author(a));
+            if administers {
+                servable.insert(file.id);
+            } else if file.media_stage_id.is_some() && !viewer.can(USE_STAGES) {
+                // Another stage's file: as if it were not there.
+            } else if (file.media_id.is_some() && sees_all)
+                || theirs()
+                || (!file.used && viewer.is_author(file.owner_id))
+            {
+                servable.insert(file.id);
+            } else if file.used {
+                undecided.push(file.id);
+            }
         }
-        let mut item_ids: Vec<Uuid> = files.iter().flat_map(|f| f.item_ids.clone()).collect();
-        item_ids.sort();
-        item_ids.dedup();
-        // A media item never vouches for a file here: serving through media is
-        // later work (BG15ga), and until then a file is served by the
-        // content items that use it, as before the media rule (BG15 part 4).
-        let items: Vec<Item> = Item::find_by_ids(&self.inner.pool, &item_ids)
-            .await?
-            .into_iter()
-            .filter(|item| item.kind != crate::content::kind::MEDIA_CODE)
-            .collect();
-        let allowed = self.access_batch(&items, "view", viewer).await;
-        let viewable: std::collections::HashSet<Uuid> = items
-            .iter()
-            .zip(allowed)
-            .filter_map(|(item, allowed)| allowed.then_some(item.id))
-            .collect();
-        Ok(files
-            .iter()
-            .filter(|f| {
-                if f.item_ids.is_empty() {
-                    viewer.is_author(f.owner_id)
-                } else {
-                    f.item_ids.iter().any(|id| viewable.contains(id))
-                }
+        if undecided.is_empty() {
+            return Ok(servable);
+        }
+
+        let group = self.source_group_predicate(viewer).await;
+        let plugins_vote = self.plugins_vote_on_access();
+        let declared = plugins_vote
+            .then(|| {
+                crate::access::sql::declared_fields_sql(
+                    "item.type",
+                    "item.fields",
+                    &self.access_field_declarations(),
+                )
             })
-            .map(|f| f.id)
-            .collect())
+            .flatten();
+        // Built from the viewer's grants and the group rules, whose names the
+        // query builder escaped, and constants: no raw input.
+        let decided: Vec<FileDecision> =
+            sqlx::query_as(AssertSqlSafe(crate::access::files::decide_sql(
+                &facts,
+                group.as_ref(),
+                plugins_vote,
+                declared.as_deref(),
+            )))
+            .bind(&undecided)
+            .bind(viewer.id)
+            .bind(facts.signed_in_person())
+            .fetch_all(&self.inner.pool)
+            .await
+            .context("failed to decide who may be served a file")?;
+        // An item may use several of the files, or one in several fields.
+        let mut asked: HashMap<Uuid, bool> = HashMap::new();
+        for row in decided {
+            let file = row.file_id;
+            if row.open {
+                servable.insert(file);
+            }
+            if servable.contains(&file) {
+                continue;
+            }
+            let Some((source, stage)) = row.undecided() else {
+                continue;
+            };
+            let allowed = match asked.get(&source.id) {
+                Some(allowed) => *allowed,
+                None => {
+                    let id = source.id;
+                    // A source that cannot be decided opens nothing.
+                    let allowed = match self.region_decision(source, stage, &facts, viewer).await {
+                        Ok(decision) => decision.is_some_and(|(_, with)| with),
+                        Err(e) => {
+                            warn!(item_id = %id, error = %e, "access check failed, denying");
+                            false
+                        }
+                    };
+                    asked.insert(id, allowed);
+                    allowed
+                }
+            };
+            if allowed {
+                servable.insert(file);
+            }
+        }
+        Ok(servable)
+    }
+
+    /// The group rules over any item for `viewer` viewing, with no statement:
+    /// the viewer's standing in each group is read by the statement the
+    /// predicate goes into. As [`Self::listing_group_predicate`], a predicate
+    /// that admits nothing when the group types cannot be read.
+    async fn source_group_predicate(
+        &self,
+        viewer: &UserContext,
+    ) -> Option<crate::group::GroupPredicate> {
+        match self.inner.groups.predicate_in_sql("view", viewer).await {
+            Ok(predicate) => predicate,
+            Err(e) => {
+                warn!(error = %e, "group rules could not be read; files are served by none");
+                Some(crate::group::GroupPredicate::nothing())
+            }
+        }
     }
 
     /// FR-8 Story 3.5 — decide whether the file at `uri` may be streamed to
@@ -3598,7 +3761,7 @@ impl ItemService {
     /// request's site wears to anyone, any other file as
     /// `servable_files` decides. See [`FileAccess`].
     pub async fn file_access(&self, uri: &str, viewer: &UserContext) -> Result<FileAccess> {
-        let managed = self.managed_file_refs(&[uri.to_string()], &[]).await?;
+        let managed = self.managed_files(&[uri.to_string()], &[], None).await?;
         let Some(file) = managed.into_iter().next() else {
             // Not a managed file — no ownership/reference model to enforce.
             return Ok(FileAccess::Unmanaged);
@@ -3633,7 +3796,7 @@ impl ItemService {
 
     /// The managed files `ids` name that `viewer` may be served, keyed by
     /// file id, each `{id, url, filename, mime, size, alt}` as a template reads
-    /// it. One query for the files and one for the items referencing them (the
+    /// it. One query for the files and one for the items using them (the
     /// access rule of [`Self::can_serve_file`]); none at all when `ids` is
     /// empty. A uuid naming no file, or a file the viewer may not fetch, is
     /// left out. The item page resolves every File field it shows through
@@ -3648,7 +3811,7 @@ impl ItemService {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let files = self.managed_file_refs(&[], ids).await?;
+        let files = self.managed_files(&[], ids, None).await?;
         let servable = self.servable_files(&files, viewer).await?;
         Ok(files
             .iter()
@@ -3657,29 +3820,53 @@ impl ItemService {
             .collect())
     }
 
-    /// The managed files `ids` name, for a gather's rows, keyed by file id.
-    /// One query, however many rows and files. Which rows may show which file
-    /// is the caller's to decide, from the items each row already passed
-    /// access for.
+    /// The managed files `ids` name, for a gather's rows, keyed by file id,
+    /// each with those of the items `rows` that use it. One query, however many
+    /// rows and files. Which rows may show which file is the caller's to
+    /// decide, from the items each row already passed access for. A file that
+    /// waits on a stage is left out: a row shows what is Live.
     pub async fn files_for_rows(
         &self,
         ids: &[Uuid],
+        rows: &[Uuid],
         public_url: impl Fn(&str) -> String,
     ) -> Result<HashMap<Uuid, RowFile>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        Ok(self
-            .managed_file_refs(&[], ids)
-            .await?
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            file: ManagedFile,
+            referenced_by: Vec<Uuid>,
+        }
+        let found: Vec<Row> = sqlx::query_as(
+            "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, \
+             f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
+             NULL::uuid AS media_author, FALSE AS used, FALSE AS held, \
+             CASE WHEN f.media_id IS NOT NULL THEN ARRAY( \
+                 SELECT s.id FROM item s WHERE s.id = ANY($2) \
+                 AND (s.id = f.media_id OR EXISTS (SELECT 1 FROM item_reference r \
+                      WHERE r.target_id = f.media_id AND r.source_id = s.id \
+                        AND r.stage_id = s.stage_id))) \
+             ELSE ARRAY(SELECT fr.item_id FROM file_reference fr \
+                        WHERE fr.file_id = f.id AND fr.item_id = ANY($2)) END AS referenced_by \
+             FROM file_managed f WHERE f.id = ANY($1)",
+        )
+        .bind(ids)
+        .bind(rows)
+        .fetch_all(&self.inner.pool)
+        .await?;
+        Ok(found
             .into_iter()
-            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
-            .map(|f| {
-                let entry = f.entry(&public_url);
+            .filter(|r| crate::tenant_scope::admits(r.file.tenant_id))
+            .filter(|r| r.file.media_stage_id.is_none())
+            .map(|r| {
+                let entry = r.file.entry(&public_url);
                 (
-                    f.id,
+                    r.file.id,
                     RowFile {
-                        referenced_by: f.item_ids,
+                        referenced_by: r.referenced_by,
                         entry,
                     },
                 )
@@ -3915,15 +4102,15 @@ impl ItemService {
     }
 
     /// What `viewer` may see of the media library (B437): their own
-    /// uploads, and the files an item they may view references, on the
+    /// uploads, and the files of the media items they may view, on the
     /// stages [`crate::routes::helpers::read_stages`] gave the request.
     ///
     /// The item part is search's rule ([`Self::search_visibility`]): the
     /// same stage list, site rule and group predicate, built once here and
     /// carried by [`crate::file::MediaScope::VisibleTo`]. When a plugin
     /// answers `tap_item_access`, the plugins are asked once about the rows
-    /// they may decide among items that reference a file, as search asks
-    /// them (`SearchVisibility::item_rule_with_plugins`).
+    /// they may decide among items that use a media item or name a file, as
+    /// search asks them (`SearchVisibility::item_rule_with_plugins`).
     pub async fn media_viewer(
         &self,
         viewer: &UserContext,
@@ -3937,10 +4124,13 @@ impl ItemService {
         let item_rule = visibility
             .item_rule_with_plugins(
                 &self.inner.pool,
-                "EXISTS (SELECT 1 FROM file_reference fr WHERE fr.item_id = item.id)",
+                "EXISTS (SELECT 1 FROM item_reference r JOIN item m ON m.id = r.target_id \
+                  AND m.kind = 5 WHERE r.source_id = item.id) \
+                 OR EXISTS (SELECT 1 FROM file_reference fr WHERE fr.item_id = item.id)",
             )
             .await;
-        crate::file::MediaViewer::new(viewer.id, visibility.stage_ids, item_rule)
+        let facts = crate::access::ViewerFacts::of(viewer);
+        crate::file::MediaViewer::new(&facts, visibility.stage_ids, &item_rule)
     }
 
     /// [`Self::search_visibility`] with the viewer's id bound at
@@ -4568,9 +4758,7 @@ impl ItemService {
         rows: Vec<crate::search::RegionRow>,
         viewer: &UserContext,
     ) -> crate::search::PluginCorrection {
-        use crate::access::{
-            AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide_item_access,
-        };
+        use crate::access::{StageFacts, ViewerFacts};
 
         let mut correction = crate::search::PluginCorrection::default();
         let stages = match self.stage_view().await {
@@ -4590,53 +4778,67 @@ impl ItemService {
                     None => continue,
                 }
             };
-            let mut facts = AccessFacts {
-                operation: "view".to_string(),
-                viewer: viewer_facts.clone(),
-                item: ItemFacts {
-                    id: row.id,
-                    item_type: row.item_type,
-                    author_id: row.author_id,
-                    published: row.status == 1,
-                    kind: row.kind,
-                    used_by_viewable: false,
-                },
-                stage,
-                groups: GroupAccessFacts::none(),
-                plugins: Vec::new(),
-            };
-            // No plugin is asked about an item of a kind but content: the
-            // Kind step has decided it (the region leaves such rows out).
-            if crate::access::decide::step_kind(&facts).is_some() {
-                continue;
-            }
-            let without = decide_item_access(&facts).allowed;
-            facts.plugins = match self
-                .plugin_verdicts(
-                    row.stage_id,
-                    &facts,
-                    AccessSubject {
-                        status: row.status,
-                        fields: &row.fields,
-                    },
-                    "view",
-                    viewer,
-                )
+            let id = row.id;
+            match self
+                .region_decision(row, stage, &viewer_facts, viewer)
                 .await
             {
-                Ok(v) => v,
+                Ok(Some((false, true))) => correction.granted.push(id),
+                Ok(Some((true, false))) => correction.denied.push(id),
+                Ok(_) => {}
                 Err(e) => {
-                    warn!(item_id = %row.id, error = %e, "plugin access answers could not be asked");
-                    continue;
+                    warn!(item_id = %id, error = %e, "plugin access answers could not be asked");
                 }
-            };
-            match (without, decide_item_access(&facts).allowed) {
-                (false, true) => correction.granted.push(row.id),
-                (true, false) => correction.denied.push(row.id),
-                _ => {}
             }
         }
         correction
+    }
+
+    /// Whether `viewer` may view `row`, an item no group governs and the
+    /// published fast path leaves open, without the plugins' answers and with
+    /// them. `None` for a row of a kind but content, which the Kind step has
+    /// decided and no plugin is asked about.
+    async fn region_decision(
+        &self,
+        row: crate::search::RegionRow,
+        stage: crate::access::StageFacts,
+        viewer_facts: &crate::access::ViewerFacts,
+        viewer: &UserContext,
+    ) -> Result<Option<(bool, bool)>> {
+        use crate::access::{AccessFacts, GroupAccessFacts, ItemFacts, decide_item_access};
+
+        let mut facts = AccessFacts {
+            operation: "view".to_string(),
+            viewer: viewer_facts.clone(),
+            item: ItemFacts {
+                id: row.id,
+                item_type: row.item_type,
+                author_id: row.author_id,
+                published: row.status == 1,
+                kind: row.kind,
+                used_by_viewable: false,
+            },
+            stage,
+            groups: GroupAccessFacts::none(),
+            plugins: Vec::new(),
+        };
+        if crate::access::decide::step_kind(&facts).is_some() {
+            return Ok(None);
+        }
+        let without = decide_item_access(&facts).allowed;
+        facts.plugins = self
+            .plugin_verdicts(
+                row.stage_id,
+                &facts,
+                AccessSubject {
+                    status: row.status,
+                    fields: &row.fields,
+                },
+                "view",
+                viewer,
+            )
+            .await?;
+        Ok(Some((without, decide_item_access(&facts).allowed)))
     }
 
     /// Hash a user's permission set into the compact `perm_hash` used in the

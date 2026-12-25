@@ -1782,6 +1782,25 @@ impl GroupRules {
         unless_exempt(user, self.build_predicate(op, user, item_types).await)
     }
 
+    /// [`Self::predicate_expr`] over every item type with no statement of its
+    /// own: what the viewer holds in each group is read by the statement the
+    /// predicate goes into, not computed beforehand. For a statement over a few
+    /// rows, where reading the grants first would cost one more.
+    pub async fn predicate_in_sql(
+        &self,
+        op: &str,
+        user: &UserContext,
+    ) -> Result<Option<GroupPredicate>> {
+        if skips_group_facts(user) {
+            return Ok(None);
+        }
+        let built = self
+            .types()
+            .await
+            .map(|set| set.predicate_expr_for(op, user, None));
+        unless_exempt(user, built)
+    }
+
     async fn build_predicate(
         &self,
         op: &'static str,

@@ -1,0 +1,363 @@
+//! Who may be served a file, as SQL (BG15 part 6a): the media rule
+//! ([`super::media`]) of the media items that hold it.
+//!
+//! A file belongs to a media item, its owner (`file_managed.media_id`). An
+//! older media item may show the same file without owning it. Both are the
+//! file's *holders*, and a viewer who may view a holder is served the file:
+//!
+//! - they see every media item of the site ([`super::media::sees_all_media`]);
+//! - they are the holder's signed in author;
+//! - an item they may view uses the holder, by the item check's own rule: the
+//!   published uses first, read by the index of published uses alone, then
+//!   every other one, stopping at the first the viewer may view. No number of
+//!   uses cuts the search short.
+//!
+//! Its uploader is also served a file no content item uses.
+//!
+//! A file with no owner keeps the rule of before media items: a content item
+//! naming it in `file_reference`, which the viewer may view, or its uploader
+//! when no content names it.
+//!
+//! A file with `media_stage_id` set is a stage's version of its media item. It
+//! is decided among the uses of that stage alone, so no use on Live opens it;
+//! that its viewer may read stages at all is asked before this
+//! ([`crate::content::ItemService::file_access`]).
+//!
+//! Every value written into the text here is the query builder's escaped
+//! output or a constant; file ids and the viewer's id are bound.
+
+use super::decide::ViewerFacts;
+use super::sql::{content_rule, fast_path_on, live_stage};
+use crate::content::kind::{MEDIA_CODE, listable_predicate_on};
+use crate::group::GroupPredicate;
+
+/// The row aliased `alias` is on Live, or on a stage that exists and, when
+/// `open_to_all`, is not an Internal one: the item check's stage step, with
+/// the stage read in the statement. A visibility the kernel does not know is
+/// Internal, as [`crate::models::stage::StageVisibility`] reads it.
+fn on_a_stage(alias: &str, open_to_all: bool) -> String {
+    let visible = if open_to_all {
+        " AND sc.visibility IN ('public', 'accessible')"
+    } else {
+        ""
+    };
+    format!(
+        "({alias}.stage_id = {live} OR EXISTS (SELECT 1 FROM stage_config sc \
+         JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
+         WHERE sc.tag_id = {alias}.stage_id{visible}))",
+        live = live_stage(),
+    )
+}
+
+/// Which `item` rows, the content items that use a file's holders, the viewer
+/// may view.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceRule {
+    /// Over a published item on Live.
+    published: String,
+    /// Over any other item, its stage step included.
+    other: String,
+}
+
+impl SourceRule {
+    /// The item check for `viewer` over a source row, reading the viewer's id
+    /// at `author_param`: the site rule for a row no group governs, `group`
+    /// for one it does. When plugins vote, only what no plugin can change is
+    /// admitted, and [`undecided_sql`] names the rows to ask them about.
+    pub(crate) fn of(
+        viewer: &ViewerFacts,
+        group: Option<&GroupPredicate>,
+        plugins_vote: bool,
+        author_param: &str,
+    ) -> Self {
+        let not_internal = on_a_stage("item", true);
+        let whole = |not_internal: Option<&str>| {
+            let site = if plugins_vote {
+                fast_path_on(viewer, "view", not_internal, "item").map_or_else(
+                    || "FALSE".to_string(),
+                    |fast| format!("({} AND {fast})", listable_predicate_on("item")),
+                )
+            } else {
+                content_rule(viewer, "view", not_internal, author_param, "item").0
+            };
+            match group {
+                Some(group) => group.deciding_governed_rows(&site),
+                None => format!("({site})"),
+            }
+        };
+        Self {
+            // Live is always Public.
+            published: whole(None),
+            other: format!(
+                "({} AND {})",
+                on_a_stage("item", !viewer.authenticated),
+                whole(Some(&not_internal))
+            ),
+        }
+    }
+
+    /// The rule for a listing, which reads the stages of its request: `rule`
+    /// over the source row, wherever `stages` holds.
+    pub(crate) fn listing(rule: &str, stages: &str) -> Self {
+        let rule = format!("({stages} AND {rule})");
+        Self {
+            published: rule.clone(),
+            other: rule,
+        }
+    }
+
+    /// An item the viewer may view uses the media item `media`, for the file
+    /// row `file` (both SQL names written in this crate).
+    pub(crate) fn uses(&self, media: &str, file: &str) -> String {
+        format!(
+            "(({file}.media_stage_id IS NULL AND EXISTS (SELECT 1 FROM item_reference r \
+             JOIN item ON item.id = r.source_id \
+             WHERE r.target_id = {media} AND r.source_live_published \
+             AND r.tenant_id = {file}.tenant_id AND item.tenant_id = {file}.tenant_id \
+             AND item.stage_id = {live} AND {published})) \
+             OR EXISTS (SELECT 1 {from} AND NOT r.source_live_published AND {other}))",
+            live = live_stage(),
+            published = self.published,
+            from = uses_from(media, file),
+            other = self.other,
+        )
+    }
+
+    /// A content item the viewer may view names the file row `file`, which
+    /// has no owner, in `file_reference`.
+    pub(crate) fn names(&self, file: &str) -> String {
+        format!(
+            "({file}.media_stage_id IS NULL AND EXISTS (SELECT 1 {} AND {}))",
+            names_from(file),
+            self.other
+        )
+    }
+}
+
+/// The items whose values use the media item `media` as the file row `file`
+/// is shown: on the file's stage when it waits on one, else on the stage each
+/// item itself is on.
+fn uses_from(media: &str, file: &str) -> String {
+    format!(
+        "FROM item_reference r JOIN item ON item.id = r.source_id \
+         WHERE r.target_id = {media} AND r.tenant_id = {file}.tenant_id \
+         AND item.tenant_id = {file}.tenant_id \
+         AND r.stage_id = COALESCE({file}.media_stage_id, item.stage_id)"
+    )
+}
+
+/// The items `file_reference` says name the file row `file`.
+fn names_from(file: &str) -> String {
+    format!(
+        "FROM file_reference fr JOIN item ON item.id = fr.item_id \
+         WHERE fr.file_id = {file}.id AND item.tenant_id = {file}.tenant_id"
+    )
+}
+
+/// The media items besides the owner that show the file row `file`, as `h`:
+/// each uses the owner through its own source field, whose value names the
+/// file.
+fn other_holders(file: &str) -> String {
+    format!(
+        "FROM item_reference hr JOIN item h ON h.id = hr.source_id \
+         JOIN item_type ht ON ht.type = h.type \
+         WHERE hr.target_id = {file}.media_id AND hr.tenant_id = {file}.tenant_id \
+         AND h.tenant_id = {file}.tenant_id AND h.kind = {MEDIA_CODE} \
+         AND hr.stage_id = h.stage_id \
+         AND hr.field = ht.settings -> 'media' ->> 'source_field' \
+         AND (h.fields -> hr.field) @> to_jsonb({file}.id::text)"
+    )
+}
+
+/// The `WITH` of a subquery asking about [`other_holders`], as `held`.
+///
+/// They are found before anything is asked of them: in one query the planner
+/// would price the uses of a holder once for each use of the owner, and
+/// compile the statement (PostgreSQL's JIT) on every request.
+pub(crate) fn held_by_others(file: &str) -> String {
+    format!(
+        "WITH held AS MATERIALIZED (SELECT h.id, h.author_id, h.stage_id {})",
+        other_holders(file)
+    )
+}
+
+/// The statement that decides the files `$1` for one viewer, whose id is `$2`
+/// and who is a signed in person when `$3`: a row `(file_id, open)` for each.
+///
+/// When plugins vote, a file not open has a row for each item a plugin's
+/// answer may open it through, with what the plugins are told of it
+/// ([`undecided_sql`]); `declared` is [`super::sql::declared_fields_sql`]'s
+/// expression over `item`.
+///
+/// What needs no read of the uses (a viewer who sees every media item, the
+/// owner's author, an unused file) the caller has decided from the file's own
+/// row.
+pub(crate) fn decide_sql(
+    viewer: &ViewerFacts,
+    group: Option<&GroupPredicate>,
+    plugins_vote: bool,
+    declared: Option<&str>,
+) -> String {
+    let rule = SourceRule::of(viewer, group, plugins_vote, "$2");
+    // The media rule's stage step: no Internal stage for the anonymous.
+    let (owner_shown, holder_shown) = if viewer.authenticated {
+        ("TRUE".to_string(), "TRUE".to_string())
+    } else {
+        (
+            format!(
+                "EXISTS (SELECT 1 FROM item m WHERE m.id = f.media_id AND {})",
+                on_a_stage("m", true)
+            ),
+            on_a_stage("h", true),
+        )
+    };
+    let held = held_by_others("f");
+    let content = format!("item.kind <> {MEDIA_CODE}");
+    let open = format!(
+        "CASE WHEN f.media_id IS NOT NULL THEN \
+         ({owner_shown} AND {owner_used}) \
+         OR EXISTS ({held} SELECT 1 FROM held h WHERE {holder_shown} \
+                    AND (($3 AND h.author_id = $2) OR {holder_used})) \
+         OR ($3 AND f.owner_id = $2 \
+             AND NOT EXISTS (SELECT 1 {owner_uses} AND {content}) \
+             AND NOT EXISTS ({held} SELECT 1 FROM held h \
+                             WHERE EXISTS (SELECT 1 {holder_uses} AND {content}))) \
+         ELSE {named} \
+         OR ($3 AND f.owner_id = $2 AND NOT EXISTS (SELECT 1 {names} AND {content})) END",
+        owner_used = rule.uses("f.media_id", "f"),
+        holder_used = rule.uses("h.id", "f"),
+        owner_uses = uses_from("f.media_id", "f"),
+        holder_uses = uses_from("h.id", "f"),
+        named = rule.names("f"),
+        names = names_from("f"),
+    );
+    if !plugins_vote {
+        return format!(
+            "SELECT f.id AS file_id, ({open}) AS open FROM file_managed f WHERE f.id = ANY($1)"
+        );
+    }
+    let undecided = undecided_sql(viewer, group, &owner_shown, &holder_shown, declared);
+    format!(
+        "WITH f AS MATERIALIZED (SELECT f.id, f.tenant_id, f.media_id, f.media_stage_id, \
+         ({open}) AS open FROM file_managed f WHERE f.id = ANY($1)) \
+         SELECT f.id AS file_id, f.open, u.id, u.type, u.author_id, u.status, u.stage_id, \
+         u.kind, u.fields, sc.machine_name, sc.visibility \
+         FROM f LEFT JOIN LATERAL ({undecided}) u ON TRUE \
+         LEFT JOIN stage_config sc ON sc.tag_id = u.stage_id"
+    )
+}
+
+/// The items through which a plugin may open the file row `f`, none once it is
+/// open: every use of its holders, or every item naming a file with no owner,
+/// that the stage step lets through, no group governs and the published fast
+/// path leaves open.
+fn undecided_sql(
+    viewer: &ViewerFacts,
+    group: Option<&GroupPredicate>,
+    owner_shown: &str,
+    holder_shown: &str,
+    declared: Option<&str>,
+) -> String {
+    let not_internal = on_a_stage("item", true);
+    let fast = fast_path_on(viewer, "view", Some(&not_internal), "item")
+        .map(|fast| format!(" AND NOT ({fast})"))
+        .unwrap_or_default();
+    let governed = group
+        .map(|group| format!(" AND NOT ({})", group.governed_sql()))
+        .unwrap_or_default();
+    let region = format!(
+        "{content} AND {stage}{fast}{governed}",
+        content = listable_predicate_on("item"),
+        stage = on_a_stage("item", !viewer.authenticated),
+    );
+    let columns = format!(
+        "item.id, item.type, item.author_id, item.status, item.stage_id, item.kind, \
+         COALESCE({}, 'null'::jsonb) AS fields",
+        declared.unwrap_or("NULL::jsonb")
+    );
+    let holders = other_holders("f");
+    let of_holder = uses_from("h.id", "f");
+    format!(
+        "SELECT {columns} {of_owner} AND NOT f.open AND {owner_shown} AND {region} \
+         UNION ALL \
+         SELECT s.* FROM (SELECT h.id, h.stage_id {holders} AND NOT f.open) h \
+         JOIN LATERAL (SELECT {columns} {of_holder} AND {region}) s ON {holder_shown} \
+         UNION ALL \
+         SELECT {columns} {names} AND NOT f.open AND f.media_id IS NULL \
+         AND f.media_stage_id IS NULL AND {region}",
+        of_owner = uses_from("f.media_id", "f"),
+        names = names_from("f"),
+    )
+}
+
+#[cfg(test)]
+// Tests may unwrap: a failure is the report.
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn viewer(authenticated: bool, permissions: &[&str]) -> ViewerFacts {
+        ViewerFacts {
+            id: Uuid::from_u128(7),
+            authenticated,
+            admin: false,
+            background: false,
+            permissions: permissions.iter().map(|p| p.to_string()).collect(),
+            site_roles: Vec::new(),
+        }
+    }
+
+    /// The viewer's id and the files are bound, so every viewer holding the
+    /// same grants runs one statement.
+    #[test]
+    fn two_viewers_with_the_same_grants_share_a_statement() {
+        let one = viewer(true, &["access content", "view own unpublished content"]);
+        let mut other = one.clone();
+        other.id = Uuid::from_u128(8);
+        for votes in [false, true] {
+            assert_eq!(
+                decide_sql(&one, None, votes, None),
+                decide_sql(&other, None, votes, None)
+            );
+        }
+        assert!(!decide_sql(&one, None, true, None).contains(&one.id.to_string()));
+    }
+
+    /// The published uses are asked first and by the literal the partial index
+    /// is built on, and never for a file that waits on a stage.
+    #[test]
+    fn published_uses_come_first_and_only_for_a_file_on_live() {
+        let rule = SourceRule::of(&viewer(false, &["access content"]), None, false, "$2");
+        let uses = rule.uses("f.media_id", "f");
+        assert!(
+            uses.starts_with("((f.media_stage_id IS NULL AND EXISTS ("),
+            "{uses}"
+        );
+        let published = uses.find("AND r.source_live_published").unwrap();
+        let other = uses.find("AND NOT r.source_live_published").unwrap();
+        assert!(published < other, "{uses}");
+    }
+
+    /// Where plugins vote, a role's grant is not taken as the answer: a plugin
+    /// may deny the item, so its row is asked about.
+    #[test]
+    fn a_role_grant_waits_for_the_plugins() {
+        let editor = viewer(true, &["access content", "view any article"]);
+        let alone = SourceRule::of(&editor, None, false, "$2");
+        assert!(alone.other.contains("article"), "{alone:?}");
+        let asked = SourceRule::of(&editor, None, true, "$2");
+        assert!(!asked.other.contains("article"), "{asked:?}");
+        assert!(!decide_sql(&editor, None, false, None).contains("LATERAL"));
+        assert!(decide_sql(&editor, None, true, None).contains("LATERAL"));
+    }
+
+    /// A viewer nothing is granted sees no source.
+    #[test]
+    fn nothing_granted_admits_no_source() {
+        for votes in [false, true] {
+            let rule = SourceRule::of(&viewer(false, &[]), None, votes, "$2");
+            assert_eq!(rule.published, "(FALSE)");
+        }
+    }
+}
