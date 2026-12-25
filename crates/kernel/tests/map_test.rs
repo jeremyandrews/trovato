@@ -45,6 +45,9 @@ static PLUGIN_API: common::SiteLock = common::SiteLock::new("plugin_api");
 /// asks for it and shared by every test that needs no other settings.
 static DEFAULT_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// The app with maps turned off for the install, shared the same way.
+static MAPS_OFF_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
@@ -53,8 +56,22 @@ fn admin() -> UserContext {
 /// kernel's tile settings. Holds maintenance mode shared until the test's
 /// cleanups have run.
 async fn app() -> &'static TestApp {
+    shared(&DEFAULT_APP, |_| {}).await
+}
+
+/// The shared app with maps turned off, as [`app`]'s otherwise.
+async fn maps_off_app() -> &'static TestApp {
+    shared(&MAPS_OFF_APP, |config| config.runtime.map_tiles = None).await
+}
+
+/// The app in `cell`, built with `customize` by the first test to ask.
+/// Holds maintenance mode shared as [`app`] does.
+async fn shared(
+    cell: &'static std::sync::OnceLock<TestApp>,
+    customize: fn(&mut trovato_kernel::config::Config),
+) -> &'static TestApp {
     MAINTENANCE.hold_shared().await;
-    DEFAULT_APP.get_or_init(|| with_plugin(|_| {}))
+    cell.get_or_init(|| with_plugin(customize))
 }
 
 /// An app of the test's own with `customize` applied, as [`app`]'s
@@ -468,8 +485,8 @@ fn a_cached_map_page_is_not_served_after_the_tile_settings_change() {
         let p = policy(&second);
         assert_map_page(&p, &body(second).await, "cached with maps on");
 
-        let off = own_app(|config| config.runtime.map_tiles = None).await;
-        let response = get(&off, &path).await;
+        let off = maps_off_app().await;
+        let response = get(off, &path).await;
         assert_ne!(cache_marker(&response).as_deref(), Some("hit"));
         let p = policy(&response);
         let html = body(response).await;
@@ -510,8 +527,8 @@ fn a_cached_map_page_is_not_served_after_the_tile_settings_change() {
 #[test]
 fn with_maps_off_a_map_page_shows_its_places_and_loads_no_tiles() {
     run_test(async {
-        let app = own_app(|config| config.runtime.map_tiles = None).await;
-        let map = get(&app, "/tpa/map").await;
+        let app = maps_off_app().await;
+        let map = get(app, "/tpa/map").await;
         assert_eq!(map.status(), StatusCode::OK);
         let p = policy(&map);
         let html = body(map).await;
