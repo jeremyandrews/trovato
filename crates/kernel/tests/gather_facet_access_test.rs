@@ -36,6 +36,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
 use serde_json::json;
 use sqlx::PgPool;
+use trovato_kernel::content::field_limits::{FieldLimits, permission};
 use trovato_kernel::gather::{
     FacetAccess, FilterValue, GatherConfig, GatherExtensionRegistry, GatherQuery, GatherService,
     QueryContext, QueryDefinition, QueryDisplay, field_index,
@@ -1004,6 +1005,174 @@ fn the_page_lists_the_options_of_its_viewer() {
                 assert!(!html.contains(&world.terms[hidden].to_string()), "{who}");
             }
         }
+    });
+}
+
+/// The part of `html` between a filter's opening `<select` and its end; empty
+/// when the filter is no select.
+fn select_of<'a>(html: &'a str, field: &str) -> &'a str {
+    let Some(at) = html.find(&format!("name=\"{field}\"")) else {
+        panic!("no control for {field}: {html}");
+    };
+    let start = html[..at].rfind('<').unwrap_or(at);
+    if !html[start..].starts_with("<select") {
+        return "";
+    }
+    let end = html[at..].find("</select>").expect("the select ends");
+    &html[start..at + end]
+}
+
+/// Two filters on one vocabulary each list the terms their own field holds,
+/// not the terms of whichever filter came first.
+#[test]
+fn two_filters_on_one_vocabulary_list_their_own_terms() {
+    run_test(async {
+        let world = World::new(shared_app().await).await;
+        let app = world.app;
+        let author = make_user(&app.db, &world.users).await;
+        world.seed(author).await;
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE type = $1")
+            .bind(&world.doc)
+            .bind(json!({ "more_tags": [world.terms["unused"]] }))
+            .execute(&app.db)
+            .await
+            .expect("give the items a second tag field");
+        let mut definition = world.definition();
+        let mut second = definition.filters[1].clone();
+        second.field = "fields.more_tags".to_string();
+        definition.filters.push(second);
+        let path = register(app, &format!("b436_two_{}", world.sfx), definition).await;
+
+        let html = page(app, &path, "").await;
+        let offers = |field: &str| -> Names {
+            let select = select_of(&html, field);
+            TERMS
+                .iter()
+                .filter(|term| select.contains(&world.terms[*term].to_string()))
+                .map(|term| term.to_string())
+                .collect()
+        };
+        assert_eq!(offers(TAGS), names(&["alpha", "epsilon"]), "{html}");
+        assert_eq!(offers("fields.more_tags"), names(&["unused"]), "{html}");
+    });
+}
+
+/// A field a viewer may not see (B531) offers them nothing: not its values,
+/// its terms or its allowed values, also in a gather over every type. A
+/// viewer who may see it is offered them.
+#[test]
+fn a_field_hidden_from_the_viewer_offers_nothing() {
+    run_test(async {
+        let world = World::new(shared_app().await).await;
+        let app = world.app;
+        let types = app.state.content_types();
+        types
+            .add_field_in_category(&world.doc, "mood", "Mood", "list", None)
+            .await
+            .expect("add the list field");
+        types
+            .set_field_setting(
+                &world.doc,
+                "mood",
+                "allowed_values",
+                json!([{ "key": "calm", "label": "Calm" }]),
+            )
+            .await
+            .expect("set the allowed values");
+        let hidden = ["color", "tags", "mood"];
+        types
+            .set_field_limits(
+                &world.doc,
+                &hidden.map(|name| {
+                    (
+                        name.to_string(),
+                        FieldLimits {
+                            view: true,
+                            edit: false,
+                        },
+                    )
+                }),
+            )
+            .await
+            .expect("limit the fields");
+
+        let grants = hidden.map(|name| permission("view", &world.doc, name));
+        let mut held = vec!["access content"];
+        let (reader, reader_cookies) = common::user_holding(app, "b436hid", &held).await;
+        held.extend(grants.iter().map(String::as_str));
+        let (granted, granted_cookies) = common::user_holding(app, "b436see", &held).await;
+        world.users.lock().unwrap().extend([reader, granted]);
+        world.seed(reader).await;
+
+        let mut typed = world.definition();
+        typed.filters.push(
+            serde_json::from_value(json!({
+                "field": "fields.mood", "operator": "equals", "value": null, "exposed": true
+            }))
+            .unwrap(),
+        );
+        let list_alone = QueryDefinition {
+            filters: vec![typed.filters[3].clone()],
+            ..typed.clone()
+        };
+        let of_every_type = QueryDefinition {
+            item_type: None,
+            filters: vec![typed.filters[1].clone()],
+            ..typed.clone()
+        };
+        let term = world.terms["alpha"].to_string();
+        for (name, definition, filters) in [
+            (
+                "typed",
+                typed,
+                vec![(COLOR, "alpha"), (TAGS, &*term), ("fields.mood", "calm")],
+            ),
+            ("list", list_alone, vec![("fields.mood", "calm")]),
+            ("every", of_every_type, vec![(TAGS, &*term)]),
+        ] {
+            let path = register(app, &format!("b436_{name}_{}", world.sfx), definition).await;
+            for (cookies, sees) in [(&granted_cookies, true), (&reader_cookies, false)] {
+                let html = page(app, &path, cookies).await;
+                for (field, value) in &filters {
+                    assert_eq!(
+                        select_of(&html, field).contains(&format!("value=\"{value}\"")),
+                        sees,
+                        "{field} on the {name} gather: {html}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Past the number of rows the plugins are asked about, the values of every
+/// row they may decide are left out, and the published ones stay.
+#[test]
+fn past_the_plugin_limit_the_drafts_values_are_left_out() {
+    run_test(async {
+        let world = World::new(plugin_app()).await;
+        let editor = world.user(&["access content", "view any content"]).await;
+        world.seed(editor.id).await;
+        let live = [LIVE_STAGE_ID];
+        let (colors, _) = world.offered(&editor, &live, None).await;
+        assert_eq!(colors, names(&["alpha", "epsilon", "gamma"]));
+
+        let limit = usize::try_from(trovato_kernel::search::PLUGIN_REGION_LIMIT).unwrap();
+        let drafts: Vec<Entry> = (0..limit)
+            .map(|_| Entry {
+                color: Some("gamma".to_string()),
+                tags: vec![world.terms["gamma"]],
+                size: "one",
+                published: false,
+                stage: LIVE_STAGE_ID,
+                author: editor.id,
+                group: None,
+            })
+            .collect();
+        world.insert(&world.doc, &drafts).await;
+        let (colors, terms) = world.offered(&editor, &live, None).await;
+        assert_eq!(colors, names(&["alpha", "epsilon"]));
+        assert_eq!(terms, names(&["alpha", "epsilon"]));
     });
 }
 

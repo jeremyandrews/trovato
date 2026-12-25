@@ -225,9 +225,14 @@ too: `fetch_distinct_values`, `fetch_faceted_distinct_values` and
 - **Plugins.** The rows a `tap_item_access` plugin may decide are put to the
   plugins once a page, at most 1,000 of them. Past that the lists leave all of
   those rows out: an option may be missing, none is revealed.
-- **Fields.** A field the viewer may not see offers nothing, and its value in
-  the address does not narrow the other lists, as it does not narrow the
-  results.
+  A row whose answer cannot be read is left out the same way.
+- **Fields.** A field the viewer may not see offers nothing, its allowed values
+  included, and its value in the address does not narrow the other lists. In a
+  gather of every type, a field hidden on any type that has it offers nothing.
+  The question is put about the type, with no item: a `tap_field_access` plugin
+  that hides a field on some items only must also hide it when it is asked with
+  no item, or that field's values are offered.
+- **Two filters on one vocabulary** each list the terms their own field holds.
 - **A fixed `status`.** A gather with its own `status` filter offers the values
   of items with that status, so a listing of published items never offers an
   editor a draft's value.
@@ -237,7 +242,10 @@ too: `fetch_distinct_values`, `fetch_faceted_distinct_values` and
 - **A gather over something else than items** lists its vocabulary whole: no
   item holds its values.
 - **A media gather** reads the media rule in SQL, which leaves out a media item
-  that only a group or another stage opens to the viewer.
+  that only a group or another stage opens to the viewer. That rule does not
+  ask the plugins about the item that uses the media: a value can be offered to
+  a viewer whose grants open an unpublished item, from media used by that item
+  alone, where a plugin denies them the item. The results leave the media out.
 
 A list read with no other filter active is cached for five minutes, under the
 site, the item type, the field and the text of the whole rule (the stages and
@@ -246,10 +254,12 @@ same items are open to both. Two things can change while that text stays the
 same, so a list they shaped is never cached: a signed in viewer's group
 memberships, when a group type holds the item type, and a plugin's answers. A
 cached list can name a value for up to five minutes after the last item holding
-it was hidden, deleted or edited.
+it was hidden, deleted or edited. A page rendered in those minutes and kept by
+the page cache or a CDN (`PAGE_CACHE_TTL`, `EDGE_CACHE_S_MAXAGE`) names it for
+as long as that page is kept, unless a later write purges it.
 
 An allowed value list of a `List` field is the field's configuration, not a
-list of what items hold, and is shown whole.
+list of what items hold, and is shown whole to a viewer who may see the field.
 
 ### Paging guarantee
 

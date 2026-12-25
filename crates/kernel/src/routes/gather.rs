@@ -1444,15 +1444,25 @@ fn render_gather_with_theme(
 
 /// Pre-fetched data needed by exposed-filter widgets during rendering.
 struct WidgetPreloadData {
-    /// Tags (with depth) for `CategorySelect` widgets, keyed by category name.
-    category_options: HashMap<String, Vec<TagWithDepth>>,
-    /// Distinct values for `DynamicOptions` widgets, keyed by source field path.
-    dynamic_options: HashMap<String, Arc<OptionValues>>,
+    /// Tags (with depth) for `CategorySelect` widgets, keyed by the filter's
+    /// field and the category ([`option_key`]): two filters on one vocabulary
+    /// each list the terms their own field holds.
+    category_options: HashMap<(String, String), Vec<TagWithDepth>>,
+    /// Distinct values for `DynamicOptions` widgets, keyed by the filter's
+    /// field and the source field path ([`option_key`]).
+    dynamic_options: HashMap<(String, String), Arc<OptionValues>>,
     /// A `List` field's allowed values (key, label), keyed by the filter's
     /// field path (`fields.<name>`), for a `Text` (the default) widget on a
     /// `List` field of the query's `item_type`: no new `ExposedWidget`
     /// variant, the field's own type decides the control.
     list_options: HashMap<String, Vec<(String, String)>>,
+}
+
+/// The key of one filter's options in [`WidgetPreloadData`]: the filter's own
+/// field, whose value does not narrow them, and `source`, the category or the
+/// field they are read from.
+fn option_key(filter_field: &str, source: &str) -> (String, String) {
+    (filter_field.to_string(), source.to_string())
 }
 
 /// Pre-fetch all widget data required by the exposed filters of `query`.
@@ -1465,7 +1475,8 @@ struct WidgetPreloadData {
 /// `stage_ids` ([`crate::gather::FacetAccess`], built once here for every
 /// filter), and never from a field they may not see: such a field offers
 /// nothing, and its value in the request does not narrow the other lists, as
-/// it does not narrow the results. When the rule or a list cannot be read the
+/// it does not narrow the results. In a gather of every type, a field hidden
+/// on any type that has it is hidden here. When the rule or a list cannot be read the
 /// filter offers nothing. A gather over something other than items lists its
 /// vocabulary whole: no item holds its values.
 ///
@@ -1480,8 +1491,10 @@ async fn preload_widget_data(
 ) -> WidgetPreloadData {
     let item_type = query.definition.item_type.as_deref().unwrap_or("");
     let all_exposed = &query.definition.filters;
-    let mut category_options: HashMap<String, Vec<TagWithDepth>> = HashMap::new();
-    let mut dynamic_options: HashMap<String, Arc<OptionValues>> = HashMap::new();
+    let mut category_options: HashMap<(String, String), Vec<TagWithDepth>> = HashMap::new();
+    let mut dynamic_options: HashMap<(String, String), Arc<OptionValues>> = HashMap::new();
+    // Each vocabulary's terms, read once: none from one the viewer may not read.
+    let mut vocabularies: HashMap<String, Vec<TagWithDepth>> = HashMap::new();
     let mut list_options: HashMap<String, Vec<(String, String)>> = HashMap::new();
     // The type's definition, read once for every exposed field filter and
     // only when there is one.
@@ -1526,9 +1539,27 @@ async fn preload_widget_data(
         let path = path.strip_prefix("fields.").unwrap_or(path);
         path.split('.').next().unwrap_or(path).to_string()
     };
-    let hidden_fields: HashSet<String> = if draws_on_items && !item_type.is_empty() {
+    // A `List` field left at the default Text widget lists its allowed values.
+    let list_field = |filter: &crate::gather::QueryFilter| {
+        let name = filter.field.strip_prefix("fields.")?;
+        content_type
+            .as_ref()?
+            .fields
+            .iter()
+            .find(|f| f.field_name == name)
+            .filter(|def| {
+                filter.widget == ExposedWidget::Text
+                    && matches!(def.field_type, trovato_sdk::types::FieldType::List)
+            })
+    };
+    let mut hidden_fields: HashSet<String> = HashSet::new();
+    if draws_on_items
+        || all_exposed
+            .iter()
+            .any(|f| f.exposed && list_field(f).is_some())
+    {
         let mut asked: Vec<String> = Vec::new();
-        for filter in query.definition.filters.iter().filter(|f| f.exposed) {
+        for filter in all_exposed.iter().filter(|f| f.exposed) {
             asked.push(field_name(&filter.field));
             if let ExposedWidget::DynamicOptions { source_field, .. } = &filter.widget {
                 asked.push(field_name(source_field));
@@ -1536,17 +1567,36 @@ async fn preload_widget_data(
         }
         asked.sort();
         asked.dedup();
-        state
-            .items()
-            .field_access_decisions(viewer, item_type, &asked, "view")
-            .await
-            .into_iter()
-            .filter(|(_, seen)| !seen)
-            .map(|(name, _)| name)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+        // The type and the fields to ask about: of a gather over every type,
+        // each type that has one of them.
+        let asked_of: Vec<(String, Vec<String>)> = if item_type.is_empty() {
+            state
+                .content_types()
+                .list()
+                .into_iter()
+                .map(|t| {
+                    let has = |name: &&String| t.fields.iter().any(|f| &f.field_name == *name);
+                    let names = asked.iter().filter(has).cloned().collect();
+                    (t.machine_name, names)
+                })
+                .filter(|(_, names): &(String, Vec<String>)| !names.is_empty())
+                .collect()
+        } else {
+            vec![(item_type.to_string(), asked)]
+        };
+        for (item_type, names) in asked_of {
+            let decided = state
+                .items()
+                .field_access_decisions(viewer, &item_type, &names, "view")
+                .await;
+            hidden_fields.extend(
+                decided
+                    .into_iter()
+                    .filter(|(_, seen)| !seen)
+                    .map(|(name, _)| name),
+            );
+        }
+    }
     let is_hidden = |path: &str| hidden_fields.contains(&field_name(path));
     let active: HashMap<String, FilterValue> = active_filters
         .iter()
@@ -1557,14 +1607,7 @@ async fn preload_widget_data(
     for filter in query.definition.filters.iter().filter(|f| f.exposed) {
         match &filter.widget {
             ExposedWidget::Text => {
-                if let Some(field_name) = filter.field.strip_prefix("fields.")
-                    && let Some(content_type) = content_type.as_ref()
-                    && let Some(def) = content_type
-                        .fields
-                        .iter()
-                        .find(|f| f.field_name == field_name)
-                    && matches!(def.field_type, trovato_sdk::types::FieldType::List)
-                {
+                if let Some(def) = list_field(filter).filter(|_| !is_hidden(&filter.field)) {
                     list_options.insert(
                         filter.field.clone(),
                         crate::content::field_value::list_options(&def.settings),
@@ -1572,103 +1615,75 @@ async fn preload_widget_data(
                 }
             }
             ExposedWidget::CategorySelect { category } => {
-                if !category_options.contains_key(category) {
-                    // No options from a vocabulary the viewer may not read
-                    // (B189); a site-wide one always reads.
-                    let hidden = match state.categories().get_category(category).await {
-                        Ok(Some(vocabulary)) => {
-                            !crate::content::owned_vocabulary::may_view(state, viewer, &vocabulary)
-                                .await
-                        }
-                        // Missing: the lookup below answers as before.
-                        Ok(None) => false,
-                        Err(_) => true,
-                    };
-                    // Nor any from a field the viewer may not see (B531).
-                    // Not recorded for the category: another filter may read
-                    // it through a field they may.
-                    if !hidden && is_hidden(&filter.field) {
-                        continue;
-                    }
-                    if hidden {
-                        category_options.insert(category.clone(), Vec::new());
-                        continue;
-                    }
-                    let all_tags = state
-                        .categories()
-                        .list_tags_with_depth(category)
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(
-                                category,
-                                error = %e,
-                                "failed to preload category options for widget"
-                            );
-                            Vec::new()
-                        });
-                    if all_tags.is_empty() {
-                        tracing::warn!(
-                            category,
-                            "category_select widget: category not found or has no tags"
-                        );
-                    }
-                    let reachable = match (over_items, access.as_ref()) {
-                        (false, _) => None,
-                        (true, None) => Some(HashSet::new()),
-                        (true, Some(access)) => Some(
-                            state
-                                .gather()
-                                .fetch_faceted_reachable_tag_ids(
-                                    &filter.field,
-                                    item_type,
-                                    all_exposed,
-                                    &filter.field,
-                                    &active,
-                                    access,
-                                )
-                                .await
-                                .unwrap_or_else(|e| {
-                                    tracing::warn!(
-                                        field = %filter.field,
-                                        error = %e,
-                                        "failed to fetch reachable tag IDs for faceted widget"
-                                    );
-                                    HashSet::new()
-                                }),
-                        ),
-                    };
-                    category_options
-                        .insert(category.clone(), filter_visible_tags(&all_tags, reachable));
+                let key = option_key(&filter.field, category);
+                // None from a field the viewer may not see (B531).
+                if category_options.contains_key(&key) || is_hidden(&filter.field) {
+                    continue;
                 }
+                if !vocabularies.contains_key(category) {
+                    let tags = vocabulary_terms(state, viewer, category).await;
+                    vocabularies.insert(category.clone(), tags);
+                }
+                let all_tags = vocabularies.get(category).map_or(&[][..], Vec::as_slice);
+                if all_tags.is_empty() {
+                    continue;
+                }
+                let reachable = match (over_items, access.as_ref()) {
+                    (false, _) => None,
+                    (true, None) => Some(HashSet::new()),
+                    (true, Some(access)) => Some(
+                        state
+                            .gather()
+                            .fetch_faceted_reachable_tag_ids(
+                                &filter.field,
+                                item_type,
+                                all_exposed,
+                                &filter.field,
+                                &active,
+                                access,
+                            )
+                            .await
+                            .unwrap_or_else(|e| {
+                                tracing::warn!(
+                                    field = %filter.field,
+                                    error = %e,
+                                    "failed to fetch reachable tag IDs for faceted widget"
+                                );
+                                HashSet::new()
+                            }),
+                    ),
+                };
+                category_options.insert(key, filter_visible_tags(all_tags, reachable));
             }
             ExposedWidget::DynamicOptions { source_field, .. } => {
-                if !dynamic_options.contains_key(source_field) {
-                    // No values of a field the viewer may not see (B531).
-                    let Some(access) = access.as_ref().filter(|_| !is_hidden(source_field)) else {
-                        dynamic_options.insert(source_field.clone(), Arc::default());
-                        continue;
-                    };
-                    let values = state
-                        .gather()
-                        .fetch_faceted_distinct_values(
+                let key = option_key(&filter.field, source_field);
+                // None of a field the viewer may not see (B531).
+                let Some(access) = access
+                    .as_ref()
+                    .filter(|_| !dynamic_options.contains_key(&key) && !is_hidden(source_field))
+                else {
+                    continue;
+                };
+                let values = state
+                    .gather()
+                    .fetch_faceted_distinct_values(
+                        source_field,
+                        item_type,
+                        all_exposed,
+                        &filter.field,
+                        &active,
+                        access,
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(
                             source_field,
-                            item_type,
-                            all_exposed,
-                            &filter.field,
-                            &active,
-                            access,
-                        )
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(
-                                source_field,
-                                error = %e,
-                                "failed to preload dynamic options for widget"
-                            );
-                            Arc::default()
-                        });
-                    dynamic_options.insert(source_field.clone(), values);
-                }
+                            error = %e,
+                            "failed to preload dynamic options for widget"
+                        );
+                        Arc::default()
+                    });
+                dynamic_options.insert(key, values);
             }
             ExposedWidget::Boolean => {}
         }
@@ -1679,6 +1694,45 @@ async fn preload_widget_data(
         dynamic_options,
         list_options,
     }
+}
+
+/// The terms of `category` in tree order, for a filter's options: none when the
+/// viewer may not read the vocabulary (B189; a site-wide one always reads), or
+/// when it cannot be read.
+async fn vocabulary_terms(
+    state: &AppState,
+    viewer: &UserContext,
+    category: &str,
+) -> Vec<TagWithDepth> {
+    match state.categories().get_category(category).await {
+        Ok(Some(vocabulary)) => {
+            if !crate::content::owned_vocabulary::may_view(state, viewer, &vocabulary).await {
+                return Vec::new();
+            }
+        }
+        // Missing: the lookup below finds nothing and says so.
+        Ok(None) => {}
+        Err(_) => return Vec::new(),
+    }
+    let tags = state
+        .categories()
+        .list_tags_with_depth(category)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                category,
+                error = %e,
+                "failed to preload category options for widget"
+            );
+            Vec::new()
+        });
+    if tags.is_empty() {
+        tracing::warn!(
+            category,
+            "category_select widget: category not found or has no tags"
+        );
+    }
+    tags
 }
 
 /// Filter a flat DFS-ordered category tag list to tags reachable given the current scope.
@@ -1832,7 +1886,7 @@ fn collect_exposed_filters(
                 ExposedWidget::CategorySelect { category } => {
                     let options: Vec<serde_json::Value> = preload
                         .category_options
-                        .get(category)
+                        .get(&option_key(&f.field, category))
                         .map(|tags| {
                             tags.iter()
                                 .map(|twd| {
@@ -1858,7 +1912,7 @@ fn collect_exposed_filters(
                 } => {
                     let options = preload
                         .dynamic_options
-                        .get(source_field)
+                        .get(&option_key(&f.field, source_field))
                         .cloned()
                         .unwrap_or_default();
                     let is_autocomplete = options.values.len() > *autocomplete_threshold;
@@ -1955,7 +2009,7 @@ fn exposed_filter_form(
             ExposedWidget::CategorySelect { category } => {
                 let tags = preload
                     .category_options
-                    .get(category)
+                    .get(&option_key(&filter.field, category))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 FormElement::select(
@@ -1975,7 +2029,7 @@ fn exposed_filter_form(
             } => {
                 let options = preload
                     .dynamic_options
-                    .get(source_field)
+                    .get(&option_key(&filter.field, source_field))
                     .cloned()
                     .unwrap_or_default();
                 let values = &options.values;
@@ -2450,7 +2504,7 @@ mod language_context_tests {
 mod widget_tests {
     use super::{
         Arc, MORE_OPTIONS_NOTICE, OptionValues, WidgetPreloadData, collect_exposed_filters,
-        exposed_filter_form,
+        exposed_filter_form, option_key,
     };
     use crate::gather::{
         ExposedWidget, FilterOperator, FilterValue, GatherQuery, QueryDefinition, QueryDisplay,
@@ -2633,7 +2687,7 @@ mod widget_tests {
         )]);
         let mut preload = empty_preload();
         preload.category_options.insert(
-            "topic".to_string(),
+            option_key("field_topics", "topic"),
             vec![make_tag("Science", 0), make_tag("Physics", 1)],
         );
 
@@ -2658,7 +2712,7 @@ mod widget_tests {
         )]);
         let mut preload = empty_preload();
         preload.category_options.insert(
-            "topic".to_string(),
+            option_key("field_topics", "topic"),
             vec![make_tag("Root", 0), make_tag("Child", 1)],
         );
 
@@ -2718,7 +2772,7 @@ mod widget_tests {
         let mut preload = empty_preload();
         // 3 values — well below threshold of 30
         preload.dynamic_options.insert(
-            "fields.field_country".to_string(),
+            option_key("field_country", "fields.field_country"),
             some_values(&["Germany", "Spain", "USA"]),
         );
 
@@ -2742,7 +2796,7 @@ mod widget_tests {
         )]);
         let mut preload = empty_preload();
         preload.dynamic_options.insert(
-            "fields.field_country".to_string(),
+            option_key("field_country", "fields.field_country"),
             option_values(values, false),
         );
 
@@ -2772,7 +2826,7 @@ mod widget_tests {
         for (threshold, more) in [(30, true), (500, true), (30, false), (500, false)] {
             let mut preload = empty_preload();
             preload.dynamic_options.insert(
-                "fields.field_country".to_string(),
+                option_key("field_country", "fields.field_country"),
                 option_values(values.clone(), more),
             );
             let html = render_exposed_filter_form(
@@ -2797,7 +2851,7 @@ mod widget_tests {
         )]);
         let mut preload = empty_preload();
         preload.dynamic_options.insert(
-            "fields.field_country".to_string(),
+            option_key("field_country", "fields.field_country"),
             some_values(&["Germany", "Spain"]),
         );
         let mut values = HashMap::new();
@@ -2878,7 +2932,7 @@ mod widget_tests {
         let mut preload = empty_preload();
         // 3 values > threshold of 2 → autocomplete mode
         preload.dynamic_options.insert(
-            "fields.field_country".to_string(),
+            option_key("field_country", "fields.field_country"),
             some_values(&["A", "B", "C"]),
         );
 
