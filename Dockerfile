@@ -7,15 +7,16 @@
 # The dependency build is its own layer, so a change to the workspace's own
 # source does not recompile the ~400 crates underneath it. `cargo chef
 # prepare` reduces the workspace to its manifests and lockfile (workspace
-# member versions masked, so a version bump is not a dependency change), and
+# member versions masked, so a version bump is not a dependency change; the
+# planner stage below leaves out what else cannot change one), and
 # `cargo chef cook` builds exactly the dependencies `cargo build --release
 # --bin trovato` needs. The layer is only rebuilt when a Cargo.toml,
 # Cargo.lock or a library or main binary target changes, or the base image
 # moves.
 #
 # Measured on the CI Cluster job, which builds this file on every pull request:
-# the dependencies were 8.4 of the 17.7 minutes the release build took (run
-# 45316035626). That job caches the `cook` stage below on each push to main
+# the dependencies take 9 to 20 minutes and the kernel after them 11 to 16
+# (December 2026). That job caches the `cook` stage below on each push to main
 # and reads it on pull requests, so a branch that does not change dependencies
 # starts from the cooked layer.
 # Base images are pinned by digest (BG16, decision 9) and moved only by a pull
@@ -60,6 +61,13 @@ RUN cargo install cargo-chef --version 0.1.78 --locked
 # find hands each path over whole, never through the shell's word splitting:
 # scripts/ci-check-docker-recipe.sh runs these commands on a developer's machine
 # too, and fails CI if a new test file changes the recipe.
+#
+# The fields of [package] and [workspace.package] that only describe a crate
+# are deleted as well: a reworded `description` in one plugin changed the recipe
+# and rebuilt every dependency (B575az). Only the ten named here, only in those
+# two tables, and only a value written on one line; nothing a dependency build
+# reads is among them. An inherited `authors.workspace = true` goes with the
+# value it names. The builder stage compiles from the manifests as they are.
 FROM chef AS planner
 COPY . .
 RUN find . -mindepth 2 -name Cargo.toml -exec sh -c 'for manifest; do \
@@ -69,6 +77,8 @@ RUN find . -mindepth 2 -name Cargo.toml -exec sh -c 'for manifest; do \
         grep -q "src/main\.rs" "$manifest" || rm -f "$crate/src/main.rs"; \
       fi; \
     done' sh {} + && \
+    find . -name Cargo.toml -exec sed -E -i.orig \
+      '/^\[(workspace\.)?package\]/,/^\[/{/^(description|keywords|categories|homepage|documentation|readme|authors|repository|license|license-file)(\.workspace)? *= *("([^"\\]|\\.)*"|\[[^]]*\]|true|false) *(#.*)?$/d;}' {} + && \
     cargo chef prepare --recipe-path recipe.json
 
 # What a release is built from, and nothing else to fetch: the toolchain and

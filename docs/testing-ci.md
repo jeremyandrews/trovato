@@ -939,7 +939,7 @@ With a budget the gate waits for the prebuilt binaries the tests the pull
 request adds or changes need, and for the unit tests whenever any selected
 test is one (the Unit tests job ends before Build tests does). A target
 selected only through a changed helper whose binary comes from a slower job
-(`cluster_test`, from Cluster, about 27 minutes; the Pagefind harness) would
+(`cluster_test`, from Cluster, about 19 minutes; the Pagefind harness) would
 spend the whole budget waiting, so it is left to the daily run and the gate
 says so.
 
@@ -1029,7 +1029,7 @@ issues=true`. A pull request's gate ignores these inputs.
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
-| Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
+| Cluster | 40 minutes: expected 29 (a pull request that changes a dependency; 19 when none does), and a third | `timeout-minutes` on the Cluster job |
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
 `ci` profile, `.config/nextest.toml`). That is a warning; the 30 s line is the
@@ -1400,6 +1400,8 @@ comments. A cold dependency cache (a new toolchain, a change to the dev
 profile) adds about six minutes to a Test shard. Caches are saved on `main`
 only: the repository has 10 GB of cache storage, and when pull requests saved
 their own copies they pushed `main`'s out, so `main`'s next run started cold.
+Cluster reads Build tests' cache for the same reason: its own copy was evicted
+so often that a third of its runs compiled every crate (B575az).
 Keep `main`'s caches together under 10 GB (the Actions caches page, or
 `gh api repos/{owner}/{repo}/actions/cache/usage`); a job that adds one should
 say what it costs.

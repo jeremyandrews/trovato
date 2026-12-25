@@ -5,19 +5,24 @@
 # dependency when it changes. cargo-chef lists every target of every workspace
 # member in it, test files included, until the planner deletes them first; this
 # fails if a new integration test, bench, example, src/bin file or unused
-# src/main.rs changes the recipe again (B219b).
+# src/main.rs changes the recipe again (B219b), or if one of the manifest fields
+# that only describe a crate (its description, authors, licence and so on) does
+# (B575az).
 #
 #   ./scripts/ci-check-docker-recipe.sh [Dockerfile]
 #
 # It runs the planner stage's own RUN commands on a copy of the workspace's
 # manifests, with an empty file for each Rust file cargo finds a target in: once
-# as they are and once with such files added, and compares the recipes.
+# as they are, once with such files added and once with those fields edited, and
+# compares the recipes. A dependency, a dependency's version, a feature and a
+# profile must each still change it.
 #
 # With the cargo-chef version the Dockerfile pins on PATH, that is what writes
 # them. Without it (CI: it takes a minute to compile there) a stand-in answers
-# `cargo chef prepare` with what a new source file could change in a recipe:
-# every member's targets, from `cargo metadata`, beside its dependencies and
-# Cargo.lock. The last line says which one ran. Needs jq. Bash 3.2 safe.
+# `cargo chef prepare` with what these edits could change in a recipe: every
+# member's targets, descriptive fields, dependencies and features, from `cargo
+# metadata`, beside the profiles and Cargo.lock. The last line says which one
+# ran. Needs jq. Bash 3.2 safe.
 # shellcheck disable=SC2329 # recipe() calls the functions it is handed
 set -euo pipefail
 
@@ -63,9 +68,11 @@ while [ "$#" -gt 0 ]; do
         (*) echo "stand-in cargo: unknown option to chef prepare: $1" >&2; exit 1 ;;
     esac
 done
+profiles="$(awk '/^\[/ { on = /^\[profile\./ } on && !/^[[:space:]]*(#|$)/' Cargo.toml)"
 "$REAL_CARGO" metadata --no-deps --offline --format-version 1 \
-    | jq -S --rawfile lock Cargo.lock --arg root "$(pwd -P)/" '{lock: $lock, members: [.packages[]
-        | {name, dependencies, features, targets: [.targets[] | {name, kind, src_path}]}]
+    | jq -S --rawfile lock Cargo.lock --arg profiles "$profiles" --arg root "$(pwd -P)/" '{lock: $lock, profiles: $profiles, members: [.packages[]
+        | {name, description, keywords, categories, homepage, documentation, readme, authors, repository, license, license_file,
+           dependencies, features, targets: [.targets[] | {name, kind, src_path}]}]
         | sort_by(.name)} | walk(if type == "string" then ltrimstr($root) else . end)' > "$out"
 STANDIN
     chmod +x "$work/bin/cargo"
@@ -148,16 +155,66 @@ if ! cmp -s "$work/unchanged.json" "$work/added.json"; then
     done
 fi
 
-# And the comparison is not blind: a dependency must change the recipe. One the
-# lockfile has already, so that the real cargo-chef can resolve it.
-add_dependency() { printf '\n[target."cfg(any())".dependencies]\nserde = "1"\n' >> crates/kernel/Cargo.toml; }
-recipe dependency add_dependency
-if cmp -s "$work/unchanged.json" "$work/dependency.json"; then
-    echo "$dockerfile: a new dependency does not change the recipe, so the dependency layer would go stale"
+# The fields that only describe a crate. set_field <field> <manifest> <table>
+# writes the field in that table, in place of the one line it may have there.
+fields="description keywords categories homepage documentation readme authors repository license license-file"
+set_field() {
+    local value='"zz recipe check"'
+    case "$1" in (keywords|categories|authors) value='["zz recipe", "check"]' ;; esac
+    awk -v field="$1" -v value="$value" -v table="[$3]" '
+        /^\[/ { on = ($0 == table) }
+        on && match($0, "^" field "(\\.workspace)? *=") { next }
+        { print }
+        $0 == table { print field " = " value }' "$2" > "$2.new"
+    mv "$2.new" "$2"
+    grep -q "zz recipe" "$2" || { echo "ci-check-docker-recipe.sh: no [$3] in $2" >&2; exit 2; }
+}
+edit_field() { set_field "$1" crates/kernel/Cargo.toml package; set_field "$1" Cargo.toml workspace.package; }
+# All of them there, and the value of each that a manifest has already, so that
+# one written in a form the planner does not delete is found.
+edit_fields() {
+    local field
+    find . -name Cargo.toml -exec sed -E -i.orig \
+        "/^\\[(workspace\\.)?package\\]/,/^\\[/s/^((${fields// /|}) *= *\\[? *[\"'])/\\1zz /" {} +
+    for field in $fields; do edit_field "$field"; done
+}
+recipe described edit_fields
+if ! cmp -s "$work/unchanged.json" "$work/described.json"; then
     status=1
+    named=0
+    for field in $fields; do
+        edit_one() { edit_field "$field"; }
+        recipe one edit_one
+        cmp -s "$work/unchanged.json" "$work/one.json" && continue
+        named=1
+        echo "$dockerfile: editing a manifest's $field changes the recipe, so it rebuilds the dependency layer (see the planner stage's comment)"
+    done
+    [ "$named" = 1 ] || echo "$dockerfile: a manifest writes one of its descriptive fields ($fields) in a form the planner stage does not delete, so editing it rebuilds the dependency layer: write it on one line, in double quotes"
 fi
 
+# And the comparison is not blind: what a dependency is built from must change
+# the recipe. Each edit is one Cargo.lock allows as it is, so that the real
+# cargo-chef can resolve it. The feature has the name of a descriptive field: the
+# planner must delete those from their own tables alone.
+kernel=crates/kernel/Cargo.toml
+add_dependency() { printf '\n[target."cfg(any())".dependencies]\nserde = "1"\n' >> "$kernel"; }
+edit_tempfile() {
+    grep -q '^tempfile = "3"$' "$kernel" || { echo "ci-check-docker-recipe.sh: no tempfile = \"3\" in $kernel to edit" >&2; exit 2; }
+    sed "s/^tempfile = \"3\"\$/tempfile = $1/" "$kernel" > "$kernel.new" && mv "$kernel.new" "$kernel"
+}
+change_version() { edit_tempfile '"3.0"'; }
+add_dependency_feature() { edit_tempfile '{ version = "3", features = ["nightly"] }'; }
+add_feature() { printf '\n[features]\nreadme = []\n' >> crates/money/Cargo.toml; }
+add_profile() { printf '\n[profile.release.package.serde]\nopt-level = 1\n' >> Cargo.toml; }
+for edit in add_dependency change_version add_dependency_feature add_feature add_profile; do
+    recipe "$edit" "$edit"
+    if cmp -s "$work/unchanged.json" "$work/$edit.json"; then
+        echo "$dockerfile: what $edit does to a manifest does not change the recipe, so the dependency layer would go stale"
+        status=1
+    fi
+done
+
 if [ "$status" = 0 ]; then
-    echo "a new test, bench, example or unused binary leaves the recipe as it is: $dockerfile (recipes from $writer)"
+    echo "a new test, bench, example or unused binary, or a manifest's description, leaves the recipe as it is: $dockerfile (recipes from $writer)"
 fi
 exit "$status"
