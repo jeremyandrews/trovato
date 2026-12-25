@@ -184,6 +184,7 @@ jobs:
           /bin/bash ./scripts/ci-scripts-test.sh
           /bin/bash ./scripts/ci-time-budgets-test.sh
           /bin/bash ./scripts/ci-flake-hunt-test.sh
+          /bin/bash ./scripts/ci-lean-install-test.sh
           /bin/bash ./scripts/attribution-check-test.sh
 
   tla:
@@ -656,6 +657,7 @@ jobs:
           ./scripts/ci-scripts-test.sh
           ./scripts/ci-time-budgets-test.sh
           ./scripts/ci-flake-hunt-test.sh
+          ./scripts/ci-lean-install-test.sh
           ./scripts/attribution-check-test.sh
 
       # Every bundled font carries an allowed licence, its checksums and a row
@@ -944,9 +946,9 @@ jobs:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
         run: |
-          set -o pipefail
-          curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
-            | tar xz -C "$RUNNER_TEMP" pagefind
+          # To a file: a retry into a pipe would append to a partial try.
+          curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 300 "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" -o "$RUNNER_TEMP/pagefind.tar.gz"
+          tar xzf "$RUNNER_TEMP/pagefind.tar.gz" -C "$RUNNER_TEMP" pagefind
           "$RUNNER_TEMP/pagefind" --version
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
           echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
@@ -1408,9 +1410,9 @@ jobs:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
         run: |
-          set -o pipefail
-          curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
-            | tar xz -C "$RUNNER_TEMP" pagefind
+          # To a file: a retry into a pipe would append to a partial try.
+          curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 300 "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" -o "$RUNNER_TEMP/pagefind.tar.gz"
+          tar xzf "$RUNNER_TEMP/pagefind.tar.gz" -C "$RUNNER_TEMP" pagefind
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
           echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
       - name: Start MinIO for the S3 storage tests
@@ -1839,9 +1841,9 @@ jobs:
           cache-targets: false
       - name: Install the pinned Pagefind CLI
         run: |
-          set -o pipefail
-          curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v${PAGEFIND_VERSION}/pagefind-v${PAGEFIND_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-            | tar xz -C "$RUNNER_TEMP" pagefind
+          # To a file: a retry into a pipe would append to a partial try.
+          curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 300 "https://github.com/CloudCannon/pagefind/releases/download/v${PAGEFIND_VERSION}/pagefind-v${PAGEFIND_VERSION}-x86_64-unknown-linux-musl.tar.gz" -o "$RUNNER_TEMP/pagefind.tar.gz"
+          tar xzf "$RUNNER_TEMP/pagefind.tar.gz" -C "$RUNNER_TEMP" pagefind
           "$RUNNER_TEMP/pagefind" --version
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
       - name: Format
@@ -2627,7 +2629,7 @@ jobs:
       - name: Install kubeconform
         run: |
           cd "$RUNNER_TEMP"
-          curl -sSLO https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
+          curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 300 -O https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
           echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  kubeconform-linux-amd64.tar.gz" | sha256sum -c
           tar xzf kubeconform-linux-amd64.tar.gz kubeconform
       - name: Validate
