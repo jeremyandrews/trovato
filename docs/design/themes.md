@@ -5245,3 +5245,33 @@ retention) and the unit tests in `site_theme.rs` (the `theme.toml` round
 trip, what TOML cannot hold). The contact sheet
 `docs/images/bg90b/unchanged.png` shows a demo site's front page, light and
 dark at 1440 and 390, before and after the migration.
+
+## The page's widths (B478l)
+
+A theme may say how wide its page is, so the `sizes` of an image in a grid is
+a part of the content and not of the window
+([display.md](display.md#4-spreads), "The width of a cell"):
+
+```toml
+[page_layout]
+content_max = 1152       # the widest the page's container grows, in CSS pixels
+
+[[page_layout.sidebars]]
+region = "sidebar"       # one of the theme's regions
+width = 256              # what it takes from the content, its gap included
+from = 768               # the viewport width it stands beside the content from
+column = "end"           # optional: sidebars that name one column share it
+when = ["right"]         # optional: the `sidebar` settings it stands beside under
+```
+
+These are numbers the stylesheet already holds; nothing is laid out from them.
+A sidebar counts only on a page where it holds a tile. The table is the
+theme's own, never its base's: a child that moves its columns would otherwise
+get wrong widths without being told, so one that declares none is measured by
+the viewport, which fetches a larger image and never a blurred one. A region
+the theme does not have, or a width outside 1 to 8192, refuses the manifest.
+Every theme under `themes/` declares its table, and
+`theme::page_layout::tests` keeps it so.
+
+A tile's title is `.tile__title` at whatever level the tile chooses, so a
+theme styles the class and sets its `font-size`, never `.tile h3`.

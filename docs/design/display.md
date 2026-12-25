@@ -654,7 +654,7 @@ A spread is declared in `<name>.spread.toml`:
 | `stylesheets` | Relative `.css` paths, as for components. |
 | `module` | At most one same origin ES module. |
 | `classes` | The classes its templates and settings may add. |
-| `cell_width` | An expression over its settings giving one cell's width per breakpoint, for image `sizes`, such as `100vw / columns`. |
+| `cell_width` | One cell's width as a part of the content region, for image `sizes`: a fraction (`1/3`), one over an integer setting (`1/columns`), or a fraction per breakpoint (`{ base = "1/1", md = "1/2" }`). See "The width of a cell". |
 
 **Gather display.** `QueryDisplay` gains, by addition:
 
@@ -702,6 +702,54 @@ the first image field, and the theme's `featured_images = off` class hides it
 in lists, as [themes.md](themes.md) specifies today; no per theme lens is
 needed.
 
+**The width of a cell.** `cell_width` is a closed grammar, checked when a
+declaration loads and when a display is saved:
+
+```
+cell_width = part | { breakpoint: part, … }     # "base" is required in the map
+part       = "n/d" | "1/<an integer setting>"   # 1 <= n <= d <= 12; the setting not in a map
+```
+
+A breakpoint is `base` or one the theme declares (`sm`, `md`, `lg`, `xl`), and
+a part holds from it up. A display may carry its own `cell_width`, which wins
+over its spread's, for a theme or a template that lays one gather out
+differently. The part is of the **content region**, never of the viewport, and
+three widths are multiplied for an image's `sizes`:
+
+1. the region: the viewport, no wider than the theme's page
+   (`[page_layout] content_max`), less every declared sidebar that stands beside
+   the content at that width and holds a tile on this page. A tile's own
+   region, when it is a sidebar, is that sidebar's width;
+2. the cell's part of it, at each breakpoint;
+3. the column of the lens layout the image is drawn in (`media_left`,
+   `two_column`), and of every lens it is nested in.
+
+Gaps and padding are left out, so `sizes` errs wide: a browser may fetch one
+width more than it needs, never one too few.
+
+**Items per page.** A display may let the visitor choose the page's size from
+a closed list the site builder writes:
+
+```json
+{ "items_per_page": 10, "page_sizes": { "sizes": [25, 50], "all": true } }
+```
+
+The gather's own size is always one of the choices. "All" is offered only when
+it is true: when every result fits under the site's cap (`gather_show_all_cap`,
+200 unless changed, at most 1000). On a longer list the same choice is the
+cap's own number, and the pager reaches the rest. The choice is a select in
+the exposed form and travels as `?per_page=`, so it needs no script, is part of
+the address (and so of the edge cache key) and stays in every pager link; the
+gather's own size is written without the parameter, so one page has one
+address. A number the gather does not offer is ignored.
+
+**One link a card.** `"row": { "lens": "card", "card_link": true }` makes the
+whole card a link: the title's link is stretched over the card by the
+stylesheet, and no other link to the item is drawn in it. There is one link in
+the page and one stop in the tab order, named by the title; every other link or
+control in the card is raised above it and stays reachable; links never nest.
+A lens that does not draw the title keeps its own links.
+
 **The kernel wrapper**, drawn around every spread so none implements it:
 
 - grouping by one or more fields in order, each with a transform (`none`,
@@ -715,7 +763,12 @@ needed.
   reset link, and the exposed sorts below;
 - a result summary ("Showing 21 to 40 of 312"), as a live region only when the
   results change in place;
-- empty behaviour: `empty_text`, or hide the whole spread;
+- empty behaviour: `empty_text` for a list with no content, `no_matches_text`
+  when a visitor's exposed filter is what emptied it, both through
+  `filtered_html` and each with a translation per language
+  (`"translations": { "it": { "empty_text": "…" } }`), or hide the whole
+  spread. A gather tile may instead hide only its title while it has no rows
+  (`hide_title_when_empty`);
 - a pager: `none`, `full`, `mini`, `load_more`, `show_more` (N rows, then a
   button revealing the rest already on the page). `load_more` is a real link
   to the next page, which the module enhances to append rows and move focus to
@@ -824,9 +877,9 @@ these paths and differences:
   takes a list of sources and refuses a name declared twice, naming both
   files; the kernel set is checked at startup (`spread::check_kernel`, from
   `AppState::new`). A plugin's `spreads/` directory is reserved
-  (`PLUGIN_SPREADS_DIR`) and not read until B478i. `cell_width` accepts
-  `100vw` or `100vw / <integer setting>`, resolved per breakpoint
-  (`Spread::cell_widths`) for image sets to read.
+  (`PLUGIN_SPREADS_DIR`) and not read until B478i. `cell_width` accepted
+  `100vw` or `100vw / <integer setting>`, resolved per breakpoint, until
+  B478l gave it the grammar above.
 - **Stored display.** `QueryDisplay` gains, by addition and flattened into
   the same JSON object, `spread`, `row`, `wrapper` (`title`, `grouping`,
   `summary`, `hide_empty`, `pager`, `show_more_count`), `exposed_sorts` and
@@ -1342,6 +1395,46 @@ motion. Every request to another origin is answered or refused by the test. `per
 (`a_page_of_maps_costs_the_same_at_5_and_20_places`) holds a page of 5 and 20
 maps to the same statements and plugin calls.
 
+### Where it is (B478l)
+
+- **`display/cell_width.rs`** holds the grammar (`CellWidth`, `Fraction`), the
+  region (`ContentRegion`) and what an image is drawn with (`CellSizes`, in
+  `Context::image_sizes`, narrowed by `Layout::column` for each region of a
+  lens layout). `spread::stored_cell_width` reads a stored value:
+  the old `100vw` and `100vw / <setting>` read as `1/1` and `1/<setting>`, and
+  anything else as the whole content width, with one warning in the log naming
+  the gather. The next save of the gather writes the grammar. No released
+  builder wrote the key on a gather, so only a display written by hand or by a
+  configuration import holds one.
+- **`theme/page_layout.rs`** reads `[page_layout]` from `theme.toml`
+  ([themes.md](themes.md), "The page's widths"). A theme that declares none is
+  measured by the viewport, and so are the front page, item pages and page
+  builder references, whose layouts the kernel does not know. A sidebar counts
+  only when a tile in it is certain to draw something: a tile that may turn out
+  empty (a section menu, a docs tile, a gather that hides when empty) does not,
+  so the content is taken for wider than it is. The tiles are read before the
+  gather is drawn and handed on to the page, which reads them once as before.
+- **`gather/page_size.rs`** decides what is offered, what a request's
+  `per_page` means and what the pager carries. A display that offers sizes gets
+  a `full` pager when it had none or `show_more`, because a pager must reach
+  the rest. A gather with an `offset` pages inside a window of the cap's size.
+  Tiles, feeds and the JSON API ignore the parameter. A gather whose own
+  exposed filter is called `per_page` cannot offer sizes.
+- **Empty texts.** Only a visitor's own filter counts: a value from the
+  address's path (a topic page's topic) is what the page is about. A gather
+  with no `no_matches_text` says "Nothing matches your filters." when a filter
+  emptied it, where it used to say its `empty_text`. A theme's own gather
+  template gets `filtered` and `empty_html`.
+- **Link names.** `read_more` already carried the item's title as hidden text;
+  `text_linked` does now, and a gather tile's "More" link names its tile.
+- **Tile titles** are `h2` by default and `h3`, `h4` or no title by the tile's
+  `title_heading`. What is drawn in the tile starts one level under the title,
+  or at `h2` under the page's own heading when it shows none. Themes style
+  `.tile__title`, never the element.
+- **The builder** has a "Whole card is a link" box, the no matches text and
+  the page sizes; `cell_width` and `translations` are written by configuration
+  import only.
+
 ---
 
 ## 5. Image sets
@@ -1374,8 +1467,9 @@ The `image` look emits:
 </picture>
 ```
 
-- `sizes` comes from the enclosing spread's `cell_width`, per breakpoint; an
-  item page uses the content width.
+- `sizes` comes from the enclosing spread's `cell_width`, a part of the
+  content region at each breakpoint, and the lens layout's column (section 4,
+  "The width of a cell"); an item page uses the content width.
 - `width` and `height` are the file's stored dimensions scaled to the set's
   ratio, so the page does not shift.
 - Loading is lazy, except the first image of the first spread on a page and
@@ -1453,13 +1547,13 @@ with these paths and differences:
   markup is `templates/looks/_picture.html`, included by `image`,
   `image_background`, `image_carousel` and `image_gallery`. Without the
   plugin the original is drawn alone, with its stored size.
-- **`sizes`.** `spread_plan::image_sizes` reads the spread's `cell_width` at
-  each breakpoint before the rows are drawn and `image_set::sizes` writes it
-  widest first: a grid of 1, 2 and 4 columns is `(min-width: 1024px)
-  25.00vw, (min-width: 768px) 50.00vw, 100vw`. The record gives an item page
-  the content width; the kernel knows no theme's content width, so a lens
-  outside a spread (an item page, a theme's `post_list`) uses `100vw`, which
-  can only make a browser fetch a larger width, never a blurred one.
+- **`sizes`.** `spread_plan::cell_sizes` reads the spread's `cell_width` at
+  each breakpoint before the rows are drawn and `cell_width::CellSizes` writes
+  it widest first: a grid of 1, 2 and 4 columns across the whole viewport is
+  `(min-width: 1024px) 25.00vw, (min-width: 768px) 50.00vw, 100vw`. B478l made
+  the width a part of the content region ("Where it is (B478l)"). A lens
+  outside a spread (an item page, a theme's `post_list`) still uses `100vw`,
+  which can only make a browser fetch a larger width, never a blurred one.
 - **Priority.** `Context::eager_first_image` marks the page's first spread,
   and `plan_display` marks the first image a row draws eager and fetched
   first: an `image` or `image_background` value, a gallery's or carousel's
@@ -1720,11 +1814,13 @@ Departures from the text above:
   the locale and time zone; the request time rounded to the finest relative
   date granularity it shows (a row with both a "days ago" and a "minutes ago"
   date is keyed to the minute); the resolved heading level it starts at; the
-  `sizes` value its images receive from the enclosing spread's `cell_width`;
+  `sizes` value its images receive from the enclosing spread's `cell_width`
+  and the content region; whether it is one link (`card_link`);
   the stage; the theme and its settings version; the tenant; and whether its
   images are eager. A spread's key adds
   the gather display version, the spread definition version, the row keys in
-  order, and the pager state and total. Theme and tenant are in both because
+  order, the pager state (the page size a visitor chose included) and total,
+  and whether a filter emptied it (`spread_plan::cache_key`). Theme and tenant are in both because
   [themes.md](themes.md) requires every in-process render cache to be keyed
   by tenant, and theme settings change the markup.
 - The plan records, through the request's edge cache tag collector
@@ -1840,4 +1936,5 @@ screenshots in each core theme.
 | B478i | Plugin spreads, looks, lens presets and layouts, with the lint applied to plugin templates; the 5 and 20 row performance proof. |
 | B478j | The no code admin: spread, lens and look choice with a live preview. |
 | B547 | The page wide lightbox (`sequence`, `group_label`, the crossfade and the in place full file), the `open_in_maps` look and its behaviour, the stock theme's sticky bar (`docs/design/themes.md`). |
+| B478l | Page sizes a visitor chooses, a text for no matches, links that name their item, a card that is one link, the `cell_width` grammar over the content region, the level of a tile's title. |
 | B400g | The Lean proof and its differential test. |
