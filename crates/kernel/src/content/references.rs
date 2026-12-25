@@ -6,8 +6,11 @@
 //! [`crate::content::item_write::apply_row_effects`], from every field that
 //! names an item: `RecordReference` fields, and `File` fields (BG15 part 2a),
 //! whose value, a file id, names the media item that owns the file
-//! (`file_managed.media_id`, [`crate::content::media`]). A media item's own
-//! source field names the item itself, so it writes no row.
+//! (`file_managed.media_id`, [`crate::content::media`]). A file's path embedded
+//! in any field's text (`/files/{path}`, `local://{path}`: an image in a
+//! body, what `file_refs` finds for `file_reference`) names the same media item,
+//! under the field that holds it. A media item's own source field names the
+//! item itself, so it writes no row.
 //!
 //! - The rows of an item's row values carry the row's stage (the Live
 //!   stage's id for a Live item); the rows of an open stage revision carry
@@ -111,14 +114,58 @@ pub(crate) fn ids_in(value: &Value, out: &mut BTreeSet<Uuid>) {
     }
 }
 
-/// Make the rows of `source` for one stage exactly `references`, in one
+/// The longest field name a row holds (`item_reference.field`). A declared
+/// field's name is shorter; an undeclared key that is longer names nothing.
+const FIELD_MAX: usize = 64;
+
+/// Everything one field map refers to: what [`write()`] makes a holder's rows
+/// from, and what a writer compares to know whether they changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// What its `RecordReference` and `File` fields name ([`references_in`]).
+    named: BTreeSet<Reference>,
+    /// `(field, storage URI)` of each file whose path a field's text embeds.
+    embedded: BTreeSet<(String, String)>,
+}
+
+impl Held {
+    /// What `fields` hold, given the item type's field definitions.
+    pub(crate) fn of(fields: &Value, definitions: &[FieldDefinition]) -> Self {
+        let mut embedded = BTreeSet::new();
+        for (field, value) in fields.as_object().into_iter().flatten() {
+            if field.chars().count() <= FIELD_MAX {
+                embedded.extend(
+                    crate::content::file_refs::extract_file_uris(value)
+                        .into_iter()
+                        .map(|uri| (field.clone(), uri)),
+                );
+            }
+        }
+        Self {
+            named: references_in(fields, definitions),
+            embedded,
+        }
+    }
+
+    /// Whether it refers to nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.named.is_empty() && self.embedded.is_empty()
+    }
+
+    /// Whether it embeds a file's path in a text.
+    pub(crate) fn embeds_files(&self) -> bool {
+        !self.embedded.is_empty()
+    }
+}
+
+/// Make the rows of `source` for one stage exactly what `held` names, in one
 /// statement on `conn`: insert the new ones, delete the gone ones, and set
 /// `source_live_published` on the rest. `stage` is the open stage revision's
 /// stage; `None` is the item row's own (its `stage_id`).
 ///
 /// A value of one of `file_fields` is a file id: it names the media item that
-/// owns the file (a file of the source's site only), and a file no media item
-/// owns names nothing. A reference to the source itself (a media item's own
+/// owns the file (a file of the source's site only), as an embedded path does,
+/// and a file no media item owns names nothing. A reference to the source itself (a media item's own
 /// file), or to an id that is not an item of the source's site, writes no
 /// row.
 ///
@@ -129,11 +176,16 @@ pub(crate) async fn write(
     conn: &mut PgConnection,
     source: Uuid,
     stage: Option<Uuid>,
-    references: &BTreeSet<Reference>,
+    held: &Held,
     file_fields: &[String],
 ) -> Result<()> {
     let (fields, targets): (Vec<&str>, Vec<Uuid>) =
-        references.iter().map(|(f, id)| (f.as_str(), *id)).unzip();
+        held.named.iter().map(|(f, id)| (f.as_str(), *id)).unzip();
+    let (embedded_in, uris): (Vec<&str>, Vec<&str>) = held
+        .embedded
+        .iter()
+        .map(|(f, uri)| (f.as_str(), uri.as_str()))
+        .unzip();
     sqlx::query(
         "WITH src AS ( \
              SELECT id, tenant_id, COALESCE($2, stage_id) AS stage_id, \
@@ -143,12 +195,18 @@ pub(crate) async fn write(
              SELECT DISTINCT w.field, t.id AS target_id, s.id AS source_id, s.stage_id, \
                     s.published, s.tenant_id \
              FROM src s \
-             CROSS JOIN unnest($3::text[], $4::uuid[]) AS w(field, target_id) \
-             JOIN item t ON t.id = CASE WHEN w.field = ANY($6) \
+             CROSS JOIN LATERAL ( \
+                 SELECT n.field, CASE WHEN n.field = ANY($6) \
                      THEN (SELECT f.media_id FROM file_managed f \
-                           WHERE f.id = w.target_id AND f.tenant_id = s.tenant_id) \
-                     ELSE w.target_id END \
-                  AND t.tenant_id = s.tenant_id \
+                           WHERE f.id = n.target_id AND f.tenant_id = s.tenant_id) \
+                     ELSE n.target_id END AS target_id \
+                 FROM unnest($3::text[], $4::uuid[]) AS n(field, target_id) \
+                 UNION ALL \
+                 SELECT e.field, f.media_id \
+                 FROM unnest($7::text[], $8::text[]) AS e(field, uri) \
+                 JOIN file_managed f ON f.uri = e.uri AND f.tenant_id = s.tenant_id \
+             ) AS w(field, target_id) \
+             JOIN item t ON t.id = w.target_id AND t.tenant_id = s.tenant_id \
              WHERE t.id <> s.id), \
          gone AS ( \
              DELETE FROM item_reference r USING src s \
@@ -170,6 +228,8 @@ pub(crate) async fn write(
     .bind(&targets)
     .bind(LIVE_STAGE_ID)
     .bind(file_fields)
+    .bind(&embedded_in)
+    .bind(&uris)
     .execute(conn)
     .await
     .context("failed to write the item's references")?;
@@ -271,7 +331,7 @@ pub struct RebuildReport {
 /// revision's, with the field definitions of its own site, and none on a
 /// stage it has no open revision on. The items' rows are locked first.
 /// With `reference_types_only`, an item whose type has no field that names
-/// items is left as it is (an import's second pass); otherwise its rows are
+/// items and whose text embeds no file is left as it is (an import's second pass); otherwise its rows are
 /// rewritten too, so the rows of a field that no longer names items go.
 ///
 /// # Errors
@@ -303,9 +363,10 @@ pub(crate) async fn rewrite(
     }
     let items: Vec<&(Uuid, String, Value, Uuid)> = items
         .iter()
-        .filter(|(_, item_type, _, tenant)| {
+        .filter(|(_, item_type, fields, tenant)| {
             !reference_types_only
                 || has_reference_fields(&definitions[&(*tenant, item_type.clone())])
+                || Held::of(fields, &[]).embeds_files()
         })
         .collect();
     if items.is_empty() {
@@ -340,13 +401,13 @@ pub(crate) async fn rewrite(
         .await
         .context("failed to delete the item's stale references")?;
         let files = file_fields(defs);
-        write(conn, *id, None, &references_in(fields, defs), &files).await?;
+        write(conn, *id, None, &Held::of(fields, defs), &files).await?;
         for (stage, revision_fields) in &held {
             write(
                 conn,
                 *id,
                 Some(*stage),
-                &references_in(revision_fields, defs),
+                &Held::of(revision_fields, defs),
                 &files,
             )
             .await?;
@@ -487,6 +548,32 @@ mod tests {
         assert_eq!(refs(json!("not an id")), BTreeSet::new());
         assert_eq!(refs(json!(7)), BTreeSet::new());
         assert_eq!(refs(Value::Null), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_path_in_any_text_is_held_under_its_field() {
+        let held = Held::of(
+            &json!({
+                "field_plain": "<img src=\"/files/2026/12/a.png\"> /files/2026/12/a.png",
+                "blocks": [{ "data": { "url": "local://b.pdf" } }],
+                "n".repeat(FIELD_MAX + 1): "/files/c.png",
+            }),
+            &definitions(),
+        );
+        assert!(held.named.is_empty());
+        assert_eq!(
+            held.embedded,
+            BTreeSet::from([
+                ("blocks".to_string(), "local://b.pdf".to_string()),
+                (
+                    "field_plain".to_string(),
+                    "local://2026/12/a.png".to_string()
+                ),
+            ])
+        );
+        assert!(held.embeds_files());
+        assert!(Held::of(&json!({ "field_plain": "no path" }), &definitions()).is_empty());
+        assert!(Held::of(&Value::Null, &definitions()).is_empty());
     }
 
     #[test]

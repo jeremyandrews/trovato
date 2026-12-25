@@ -1,0 +1,1 @@
+**Behavior change:** every permanent file now belongs to a media item, the media permissions have new names, and the public grid at `/media` is gone; the upgrade needs planned downtime (`UPGRADING.md`).

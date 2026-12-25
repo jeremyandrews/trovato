@@ -202,8 +202,8 @@ pub async fn apply_row_effects_listed(
             let definitions =
                 crate::content::file_refs::load_item_field_definitions(conn, new.id, new.item_type)
                     .await?;
-            if references::has_reference_fields(&definitions) {
-                let wanted = references::references_in(new.fields, &definitions);
+            let wanted = references::Held::of(new.fields, &definitions);
+            if references::has_reference_fields(&definitions) || wanted.embeds_files() {
                 let files = references::file_fields(&definitions);
                 references::write(conn, new.id, Some(stage), &wanted, &files).await?;
             }
@@ -313,7 +313,7 @@ async fn claim_effects(
 
 /// The references of one write ([`apply_row_effects`]): the holder's rows
 /// rewritten when its references change. A type with no field that names
-/// items writes nothing; a type change rewrites the rows whatever the new
+/// items, whose text embeds no file before or after, writes nothing; a type change rewrites the rows whatever the new
 /// type holds, so the old type's go.
 async fn reference_effects(
     conn: &mut PgConnection,
@@ -323,19 +323,20 @@ async fn reference_effects(
     definitions: &[trovato_sdk::types::FieldDefinition],
     retyped: bool,
 ) -> Result<()> {
-    if !retyped && !references::has_reference_fields(definitions) {
+    let wanted = references::Held::of(new.fields, definitions);
+    let held = old.map(|o| references::Held::of(o.fields, definitions));
+    if !retyped
+        && !references::has_reference_fields(definitions)
+        && !wanted.embeds_files()
+        && !held.as_ref().is_some_and(references::Held::embeds_files)
+    {
         return Ok(());
     }
-    let wanted = references::references_in(new.fields, definitions);
     let files = references::file_fields(definitions);
-    let unchanged = match old {
+    let unchanged = match held {
         // A media item made for a file this write attaches has had the
         // item's rows written already (`media::adopt_files`).
-        Some(o) => {
-            stage == WriteStage::Row
-                && !retyped
-                && references::references_in(o.fields, definitions) == wanted
-        }
+        Some(held) => stage == WriteStage::Row && !retyped && held == wanted,
         // A new item: nothing to delete.
         None => wanted.is_empty(),
     };
@@ -347,7 +348,7 @@ async fn reference_effects(
         // The item's open stage revisions hold their values in the new type
         // too: their rows are the new type's references.
         for (stage_id, held) in references::pending_revisions(conn, new.id).await? {
-            let held = references::references_in(&held, definitions);
+            let held = references::Held::of(&held, definitions);
             references::write(conn, new.id, Some(stage_id), &held, &files).await?;
         }
     }

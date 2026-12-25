@@ -1,13 +1,11 @@
 name = "trovato_media"
-description = "Media entity wrapping file_managed with revision tracking"
+description = "Media types and permissions: images, documents, video and audio as items"
 version = "0.108.0"
 api_version = "0.108"
 dependencies = []
 
 [taps]
 implements = [
-    "tap_item_info",
-    "tap_item_access",
     "tap_menu",
     "tap_perm",
 ]
@@ -21,6 +19,7 @@ files = [
     "migrations/004_media_full_lens.sql",
     "migrations/005_media_types.sql",
     "migrations/006_image_alt_text_rule.sql",
+    "migrations/007_files_into_media.sql",
 ]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel

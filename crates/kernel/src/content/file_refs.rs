@@ -74,7 +74,7 @@ fn walk(value: &serde_json::Value, out: &mut BTreeSet<String>) {
 
 /// Return the distinct set of files referenced by an item's `fields`, as
 /// normalized `local://{path}` URIs (sorted, deduplicated).
-fn extract_file_uris(fields: &serde_json::Value) -> Vec<String> {
+pub(crate) fn extract_file_uris(fields: &serde_json::Value) -> Vec<String> {
     let mut out = BTreeSet::new();
     walk(fields, &mut out);
     out.into_iter().collect()
