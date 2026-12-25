@@ -390,7 +390,19 @@ pub struct FileService {
     /// plugins (the config CLI): every store is then refused rather than
     /// recorded as scanned.
     scan_unavailable: bool,
+    /// Queued objects this process looked for and its store did not hold, with
+    /// the time it looked. Kept here, never in the shared queue, so a process
+    /// with another store does not put off the one that has the object.
+    not_held: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
+
+/// How long a process waits before it looks again for a queued object its store
+/// did not hold.
+const LOOK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The `site_config` key holding the store the site's servers keep files in, as
+/// [`FileService::record_site_store`] writes it.
+pub const FILE_STORE_KEY: &str = "file_store";
 
 impl FileService {
     /// Create a new file service, with the default upload ceiling (10 MiB).
@@ -401,6 +413,7 @@ impl FileService {
             upload_ceiling: DEFAULT_UPLOAD_MAX_FILE_SIZE,
             scanner: std::sync::OnceLock::new(),
             scan_unavailable: false,
+            not_held: std::sync::Mutex::default(),
         }
     }
 
@@ -1463,16 +1476,99 @@ impl FileService {
         }
     }
 
-    /// Remove objects queued by committed account deletions. A failure keeps
-    /// the path reserved for a later sweep. Workers claim disjoint rows.
+    /// Delete the object at `uri`, and say whether this store held it.
+    ///
+    /// `false` is not proof that the object is gone: a server or a command
+    /// whose storage settings differ from the uploader's finds nothing where
+    /// the other store still has the file.
+    async fn delete_held(&self, uri: &str) -> Result<bool> {
+        let held = self.storage.exists(uri).await?;
+        // Asked either way: a store that refuses to delete says so here.
+        self.storage.delete(uri).await?;
+        Ok(held)
+    }
+
+    /// This service's store as [`FILE_STORE_KEY`] names it: the bucket and
+    /// prefix, or `local` for any directory, since one shared directory may be
+    /// mounted at another path on each server.
+    fn store_name(&self) -> String {
+        match self.storage.scheme() {
+            "local" => "local".to_owned(),
+            _ => self.storage.describe(),
+        }
+    }
+
+    /// Record this service's store as the one the site keeps its files in. A
+    /// server does this as it starts; the last one started decides.
+    ///
+    /// # Errors
+    ///
+    /// When the database cannot be read or written.
+    pub async fn record_site_store(&self) -> Result<()> {
+        use crate::models::SiteConfig;
+        let store = serde_json::Value::from(self.store_name());
+        if SiteConfig::get(&self.pool, FILE_STORE_KEY).await?.as_ref() != Some(&store) {
+            SiteConfig::set(&self.pool, FILE_STORE_KEY, store).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether this service's store is the one the site's servers use, or none
+    /// has said yet. Copying the files to a bucket leaves the directory as it
+    /// was, so a process still set to the old store can hold a file, delete it
+    /// there, and leave the copy the site serves.
+    async fn has_the_site_store(&self) -> Result<bool> {
+        let recorded = crate::models::SiteConfig::get(&self.pool, FILE_STORE_KEY).await?;
+        let Some(site) = recorded.as_ref().and_then(serde_json::Value::as_str) else {
+            return Ok(true);
+        };
+        let own = self.store_name();
+        if site == own {
+            return Ok(true);
+        }
+        warn!(
+            store = %own,
+            site_store = %site,
+            "this process is not set to the file store the site's servers use; \
+             it removes no files, and leaves them to the servers"
+        );
+        Ok(false)
+    }
+
+    /// The queued objects this process need not look for yet.
+    fn not_held_lately(&self) -> Vec<String> {
+        let mut not_held = self
+            .not_held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        not_held.retain(|_, looked| looked.elapsed() < LOOK_AGAIN_AFTER);
+        not_held.keys().cloned().collect()
+    }
+
+    /// Remove the queued objects: the files of deleted accounts and other
+    /// objects whose rows are gone. Returns how many. Workers claim disjoint
+    /// rows, and a process set to another store than the site's claims none.
+    ///
+    /// A row goes only once this store held its object and deleted it. A
+    /// failed deletion is tried again in five minutes. An object this store
+    /// does not hold stays due, for the process whose store has it; this one
+    /// looks again in a day. Until then the row keeps the path from being
+    /// served. The original goes after its derivatives, so a retry still finds
+    /// it.
     pub async fn erase_pending_files(&self) -> Result<u64> {
+        if !self.has_the_site_store().await? {
+            return Ok(0);
+        }
         let mut removed = 0;
         loop {
+            let skipped = self.not_held_lately();
             let mut tx = self.pool.begin().await?;
             let uris: Vec<String> = sqlx::query_scalar(
                 "SELECT uri FROM pending_file_erasure WHERE next_attempt <= now()
+                 AND uri <> ALL($1)
                  ORDER BY next_attempt, uri LIMIT 64 FOR UPDATE SKIP LOCKED",
             )
+            .bind(&skipped)
             .fetch_all(&mut *tx)
             .await?;
             if uris.is_empty() {
@@ -1481,18 +1577,19 @@ impl FileService {
             }
             let styles = self.storage.stored_styles().await?;
             let mut done = Vec::new();
+            let mut missing = Vec::new();
             for uri in &uris {
                 let remove = async {
-                    self.storage.delete(uri).await?;
                     let path = uri.strip_prefix("local://").unwrap_or(uri);
                     for name in &styles {
                         let copy = crate::services::image_style::derivative_uri(name, path);
                         self.storage.delete(&copy).await?;
                     }
-                    anyhow::Ok(())
+                    self.delete_held(uri).await
                 };
                 match remove.await {
-                    Ok(()) => done.push(uri.clone()),
+                    Ok(true) => done.push(uri.clone()),
+                    Ok(false) => missing.push(uri.clone()),
                     Err(error) => warn!(%uri, %error, "account file deletion deferred"),
                 }
             }
@@ -1500,9 +1597,32 @@ impl FileService {
                 .bind(&done)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("UPDATE pending_file_erasure SET next_attempt = now() + interval '5 minutes' WHERE uri = ANY($1)")
-                .bind(&uris).execute(&mut *tx).await?;
+            sqlx::query(
+                "UPDATE pending_file_erasure SET next_attempt = now() + interval '5 minutes' \
+                 WHERE uri = ANY($1) AND uri <> ALL($2)",
+            )
+            .bind(&uris)
+            .bind(&missing)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
+            if let Some(first) = missing.first() {
+                warn!(
+                    count = missing.len(),
+                    %first,
+                    store = %self.storage.describe(),
+                    "files to erase are not in this store; they stay queued, for a server \
+                     or command whose storage settings name the store that has them"
+                );
+                self.not_held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(
+                        missing
+                            .into_iter()
+                            .map(|uri| (uri, std::time::Instant::now())),
+                    );
+            }
             removed += done.len() as u64;
         }
     }
@@ -1511,6 +1631,9 @@ impl FileService {
     ///
     /// Returns the number of files deleted.
     pub async fn cleanup_temp_files(&self, max_age_secs: i64) -> Result<u64> {
+        if !self.has_the_site_store().await? {
+            return Ok(0);
+        }
         let cutoff = chrono::Utc::now().timestamp() - max_age_secs;
 
         // Get files to delete
@@ -1532,17 +1655,24 @@ impl FileService {
         for file in files {
             // Keep the row (and the access check) when the bytes could not be
             // deleted; the next run tries again.
-            if let Err(e) = self.storage.delete(&file.uri).await {
-                warn!(error = %format!("{e:#}"), uri = %file.uri, "failed to delete temp file from storage");
-                continue;
-            }
+            let held = match self.delete_held(&file.uri).await {
+                Ok(held) => held,
+                Err(e) => {
+                    warn!(error = %format!("{e:#}"), uri = %file.uri, "failed to delete temp file from storage");
+                    continue;
+                }
+            };
 
-            // Delete database record
-            if let Err(e) = sqlx::query("DELETE FROM file_managed WHERE id = $1")
-                .bind(file.id)
-                .execute(&self.pool)
-                .await
-            {
+            // Delete the record. Bytes this store does not hold may be in
+            // another process's, so their path stays queued for that one.
+            let deleted = if held {
+                "DELETE FROM file_managed WHERE id = $1"
+            } else {
+                "WITH gone AS (DELETE FROM file_managed WHERE id = $1 RETURNING uri) \
+                 INSERT INTO pending_file_erasure (uri) SELECT uri FROM gone \
+                 ON CONFLICT DO NOTHING"
+            };
+            if let Err(e) = sqlx::query(deleted).bind(file.id).execute(&self.pool).await {
                 warn!(error = %e, id = %file.id, "failed to delete temp file record");
             } else {
                 count += 1;

@@ -3,6 +3,7 @@ import Trovato.Json
 import Trovato.Schema
 import Trovato.EdgeCacheJson
 import Trovato.GatherPagingJson
+import Trovato.PermissionsJson
 
 /-!
 # `trovato_spec`: the model as an oracle
@@ -23,6 +24,12 @@ and writes the `Output` of `Trovato.EdgeCache.layer`
 page `Trovato.GatherPaging.plan` returns; `trovato_spec --fields` reads one field
 filter case and writes the row `Trovato.FieldFilter.filter_gather_row` leaves
 (`Trovato.GatherPagingJson`, B400b).
+
+`trovato_spec --permissions` reads one permission case per line and writes what
+`Trovato.Permissions` says of it; `trovato_spec --access-principal` reads a
+principal, role grants and access facts and writes the decision of
+`Trovato.Access.decide`, the access rule asking the permission model
+(`Trovato.PermissionsJson`, B400c).
 
 `trovato_spec --schema` prints `Trovato.Schema.schema` instead.
 
@@ -64,9 +71,15 @@ def main (args : List String) : IO UInt32 := do
   | ["--fields"] =>
     loop (Trovato.GatherPagingJson.answer Trovato.GatherPagingJson.fieldsAnswer) (← IO.getStdin) (← IO.getStdout)
     return 0
+  | ["--permissions"] =>
+    loop (Trovato.PermissionsJson.answer Trovato.PermissionsJson.permissionsAnswer) (← IO.getStdin) (← IO.getStdout)
+    return 0
+  | ["--access-principal"] =>
+    loop (Trovato.PermissionsJson.answer Trovato.PermissionsJson.accessAnswer) (← IO.getStdin) (← IO.getStdout)
+    return 0
   | ["--edge-cache"] =>
     loop Trovato.EdgeCacheJson.answer (← IO.getStdin) (← IO.getStdout)
     return 0
   | _ =>
-    IO.eprintln "usage: trovato_spec [--schema | --echo | --edge-cache | --paging | --fields]  (facts on stdin, one JSON object a line)"
+    IO.eprintln "usage: trovato_spec [--schema | --echo | --edge-cache | --paging | --fields | --permissions | --access-principal]  (facts on stdin, one JSON object a line)"
     return 2
