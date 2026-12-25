@@ -863,6 +863,7 @@ fn the_directory_costs_the_same_statements_for_one_group_as_for_fifty() {
             .filter(|i| html.contains(&format!("Counted {sfx} {i:02}<")))
             .count();
         assert_eq!(listed, 50, "fifty groups listed: {html}");
+        println!("directory statements: one group {one_count}, fifty groups {many_count}");
         assert!(one_count > 0, "the statements were counted");
         assert_eq!(one_count, many_count, "statements for one group, for fifty");
     });

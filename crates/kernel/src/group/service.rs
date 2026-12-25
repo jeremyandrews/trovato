@@ -95,6 +95,38 @@ pub struct GroupStats {
     pub last_activity: i64,
 }
 
+/// The most groups of one type the directory lists
+/// ([`GroupService::directory`]).
+pub const DIRECTORY_GROUPS_PER_TYPE: i64 = 100;
+
+/// One group type of the directory, with the groups of it the viewer may see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirectoryType {
+    /// The type's machine name.
+    pub machine_name: String,
+    /// The type's label.
+    pub label: String,
+    /// How a user becomes a member of its groups.
+    pub join_policy: super::types::JoinPolicy,
+    /// Whether outsiders are shut out of its groups.
+    pub visibility: super::types::GroupVisibility,
+    /// Its published groups the viewer may view, most recently changed first.
+    pub groups: Vec<DirectoryGroup>,
+}
+
+/// One group of the directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirectoryGroup {
+    /// The group item.
+    pub group_id: Uuid,
+    /// Its title.
+    pub title: String,
+    /// Its active members.
+    pub member_count: i32,
+    /// The items in it.
+    pub content_count: i32,
+}
+
 /// What `tap_group_relationship` receives.
 #[derive(Debug, Serialize)]
 struct RelationshipEvent<'a> {
@@ -584,6 +616,85 @@ impl GroupService {
         .bind(group_id)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    /// The group directory as `user` sees it here, by type label: every
+    /// group type the current request's site sees (the network's and, on a
+    /// site, its own) and, for each, the published groups on `stages` of the
+    /// first [`DIRECTORY_GROUPS_PER_TYPE`] of that type that `user` may view,
+    /// most recently changed first, with their counts.
+    ///
+    /// The groups are decided by the item check
+    /// ([`ItemService::filter_viewable`]), the one rule every listing uses,
+    /// and every read is filtered to the request's site, so another site's
+    /// group, type or count never appears. A type costs the same statements
+    /// whatever its number of groups: its candidates, the batch access
+    /// decision and its counts are read once each.
+    pub async fn directory(
+        &self,
+        user: &UserContext,
+        stages: &[Uuid],
+    ) -> Result<Vec<DirectoryType>> {
+        let set = self.rules().types().await?;
+        let mut types: Vec<&GroupType> = set.iter().collect();
+        types.sort_by(|a, b| {
+            a.label
+                .cmp(&b.label)
+                .then_with(|| a.machine_name.cmp(&b.machine_name))
+        });
+        let mut out = Vec::with_capacity(types.len());
+        for t in types {
+            let candidates = Item::list_filtered_on_stages(
+                &self.pool,
+                Some(&t.machine_name),
+                Some(1),
+                stages,
+                DIRECTORY_GROUPS_PER_TYPE,
+                0,
+            )
+            .await
+            .context("list a type's groups")?;
+            let visible = self.items.filter_viewable(candidates, user, "view").await;
+            let ids: Vec<Uuid> = visible.iter().map(|g| g.id).collect();
+            let counts: std::collections::HashMap<Uuid, (i32, i32)> = if ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                sqlx::query_as::<_, (Uuid, i32, i32)>(sqlx::AssertSqlSafe(format!(
+                    "SELECT s.group_id, s.member_count, s.content_count \
+                     FROM group_stats s JOIN item g ON g.id = s.group_id \
+                     WHERE s.group_id = ANY($1){}",
+                    crate::tenant_scope::sql_filter("g.tenant_id")
+                )))
+                .bind(&ids)
+                .fetch_all(&self.pool)
+                .await
+                .context("read a type's group counts")?
+                .into_iter()
+                .map(|(id, members, content)| (id, (members, content)))
+                .collect()
+            };
+            let groups = visible
+                .into_iter()
+                .map(|g| {
+                    let (member_count, content_count) =
+                        counts.get(&g.id).copied().unwrap_or((0, 0));
+                    DirectoryGroup {
+                        group_id: g.id,
+                        title: g.title,
+                        member_count,
+                        content_count,
+                    }
+                })
+                .collect();
+            out.push(DirectoryType {
+                machine_name: t.machine_name.clone(),
+                label: t.label.clone(),
+                join_policy: t.join_policy,
+                visibility: t.visibility,
+                groups,
+            });
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------

@@ -16,9 +16,10 @@ weight = 0
 
 # The group pages and the screens that administer group types. Membership is
 # read and changed through the `group-api` host calls, as the acting user, so
-# the group's own rules decide every action. The two lists below read the
-# group tables directly and filter every row through the item API.
+# the group's own rules decide every action. The directory comes from the
+# kernel's `group-directory` call; the content tab reads `group_relationship`
+# directly, scoped to the site, and filters every row through the item API.
 [capabilities]
 host_interfaces = ["db", "logging", "item-api", "group-api"]
-db_tables = ["group_type", "group_relationship", "group_stats", "item"]
+db_tables = ["group_relationship"]
 raw_sql = true

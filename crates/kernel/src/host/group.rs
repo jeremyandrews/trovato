@@ -13,6 +13,8 @@
 //!   acting user is a join or a request, by the group's policy; for another
 //!   user it is an invitation (policy `invite`) or an addition (any policy),
 //!   made by an administrator. Removing the acting user's own is a leave.
+//! - `group-directory` (BG118): the directory of the site's group types and the
+//!   groups of each the user may view, with their counts, in one call.
 //!
 //! The caller needs the `group-api` host interface.
 
@@ -805,8 +807,54 @@ pub async fn group_info(
     Ok(json.to_string())
 }
 
-/// Register `group-info`.
+/// `group-directory`: the group directory as the acting user sees it in the
+/// request's site scope, a JSON array of [`crate::group::DirectoryType`]. The
+/// groups are the published ones on the request's read `stages` the item
+/// check lets the user view; a background principal is refused, as a plugin
+/// lists groups only for the person it serves.
+pub async fn group_directory(
+    services: &RequestServices,
+    user: &UserContext,
+    stages: &[Uuid],
+) -> Result<String, i32> {
+    if user.is_background() {
+        return Err(host_errors::ERR_GROUP_DENIED);
+    }
+    // A plugin asked from inside an access decision may not read items.
+    if crate::content::reentry::inside_access_decision() {
+        return Err(host_errors::ERR_GROUP_DENIED);
+    }
+    let groups = service(services)?;
+    let directory = groups
+        .directory(user, stages)
+        .await
+        .map_err(|e| code_of(&e))?;
+    serde_json::to_string(&directory).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
+}
+
+/// Register `group-info` and `group-directory`.
 pub fn register_group_info(linker: &mut Linker<PluginState>) -> Result<()> {
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/group-api",
+            "group-directory",
+            |mut caller: wasmtime::Caller<'_, PluginState>, (out_ptr, out_max): (i32, i32)| {
+                Box::new(async move {
+                    let memory = memory_or_bail!(caller);
+                    let Some(services) = caller.data().request.services().cloned() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    let user = caller.data().request.user.clone();
+                    let stages = caller.data().request.read_stages().to_vec();
+                    let json = match group_directory(&services, &user, &stages).await {
+                        Ok(j) => j,
+                        Err(code) => return code,
+                    };
+                    write_whole(&memory, &mut caller, out_ptr, out_max, &json)
+                })
+            },
+        )
+        .into_anyhow()?;
     linker
         .func_wrap_async_traced(
             "trovato:kernel/group-api",
