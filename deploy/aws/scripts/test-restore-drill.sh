@@ -43,11 +43,24 @@ export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=us-east-1 AWS_
 unset AWS_PROFILE AWS_SESSION_TOKEN
 run --name "$ID-pg" --network-alias pg -e POSTGRES_USER=trovato -e POSTGRES_PASSWORD=trovato -e POSTGRES_DB=site -p 127.0.0.1::5432 "$POSTGRES_IMAGE"
 run --name "$ID-redis" --network-alias redis "$REDIS_IMAGE"
-run --name "$ID-minio" --network-alias minio -p 127.0.0.1::9000 --tmpfs /data:mode=1777 \
-    -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" "$MINIO_IMAGE" server /data
 port() { docker port "$ID-$1" "$2/tcp" | head -n 1 | sed 's/.*://'; }
 export S3_ENDPOINT_URL
-S3_ENDPOINT_URL="http://127.0.0.1:$(port minio 9000)"
+# MinIO only stands in for S3: one that does not start says why, and a new one
+# takes its place, twice at most.
+for try in 1 2 3; do
+    run --name "$ID-minio" --network-alias minio -p 127.0.0.1::9000 --tmpfs /data:mode=1777 \
+        -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" "$MINIO_IMAGE" server /data
+    S3_ENDPOINT_URL="http://127.0.0.1:$(port minio 9000 || true)"
+    for _ in $(seq 60); do curl -fsS -m 5 "$S3_ENDPOINT_URL/minio/health/ready" >/dev/null 2>&1 && break 2; sleep 1; done
+    {
+        echo "minio did not start (try $try of 3), at $S3_ENDPOINT_URL:"
+        docker ps -a --filter "name=$ID-minio" --format '{{.Status}} {{.Ports}}'
+        curl -sS -m 5 -i "$S3_ENDPOINT_URL/minio/health/ready" 2>&1 || true
+        docker logs "$ID-minio" 2>&1 | tail -n 30
+    } >&2
+    docker rm -fv "$ID-minio" >/dev/null
+    [[ "$try" != 3 ]] || exit 1
+done
 # Every aws call of this run goes to that MinIO, whoever makes it.
 export AWS_ENDPOINT_URL="$S3_ENDPOINT_URL"
 SITE_DB="postgres://trovato:trovato@127.0.0.1:$(port pg 5432)/site"
@@ -56,7 +69,6 @@ wait_for() { # wait_for <what> <command...>
     for _ in $(seq 120); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done
     echo "$what did not start" >&2; exit 1
 }
-wait_for minio curl -fsS "$S3_ENDPOINT_URL/minio/health/ready"
 wait_for postgres psql "$SITE_DB" -c 'SELECT 1'
 s3() { aws s3api --endpoint-url "$S3_ENDPOINT_URL" "$@"; }
 s3 create-bucket --bucket site-files >/dev/null
