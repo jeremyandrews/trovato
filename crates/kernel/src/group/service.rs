@@ -95,6 +95,38 @@ pub struct GroupStats {
     pub last_activity: i64,
 }
 
+/// The most groups of one type the directory lists
+/// ([`GroupService::directory`]).
+pub const DIRECTORY_GROUPS_PER_TYPE: i64 = 100;
+
+/// One group type of the directory, with the groups of it the viewer may see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirectoryType {
+    /// The type's machine name.
+    pub machine_name: String,
+    /// The type's label.
+    pub label: String,
+    /// How a user becomes a member of its groups.
+    pub join_policy: super::types::JoinPolicy,
+    /// Whether outsiders are shut out of its groups.
+    pub visibility: super::types::GroupVisibility,
+    /// Its published groups the viewer may view, most recently changed first.
+    pub groups: Vec<DirectoryGroup>,
+}
+
+/// One group of the directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirectoryGroup {
+    /// The group item.
+    pub group_id: Uuid,
+    /// Its title.
+    pub title: String,
+    /// Its active members.
+    pub member_count: i32,
+    /// The items in it.
+    pub content_count: i32,
+}
+
 /// What `tap_group_relationship` receives.
 #[derive(Debug, Serialize)]
 struct RelationshipEvent<'a> {
@@ -584,6 +616,114 @@ impl GroupService {
         .bind(group_id)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    /// The group directory as `user` sees it here, by type label: every
+    /// group type the current request's site sees (the network's and, on a
+    /// site, its own) and, for the type named `only` (every type when it is
+    /// `None`), its published groups on `stages` that `user` may view, with
+    /// their counts. A type not asked for, and a name of no type, gets no
+    /// groups, so a caller filtered to one type pays for that type alone.
+    ///
+    /// A type's groups are those `user` may view among its first
+    /// [`DIRECTORY_GROUPS_PER_TYPE`] published groups, most recently changed
+    /// first: the limit is on the candidates, so a viewer may be shown fewer
+    /// than the limit while viewable groups lie past it.
+    ///
+    /// The groups are decided by the item check
+    /// ([`ItemService::access_batch`]), the one rule every listing uses,
+    /// and every read is filtered to the request's site, so another site's
+    /// group, type or count never appears. A type costs the same statements
+    /// whatever its number of groups: its candidates, the batch access
+    /// decision and its counts are read once each.
+    pub async fn directory(
+        &self,
+        user: &UserContext,
+        stages: &[Uuid],
+        only: Option<&str>,
+    ) -> Result<Vec<DirectoryType>> {
+        let set = self.rules().types().await?;
+        let mut types: Vec<&GroupType> = set.iter().collect();
+        types.sort_by(|a, b| {
+            a.label
+                .cmp(&b.label)
+                .then_with(|| a.machine_name.cmp(&b.machine_name))
+        });
+        let mut out = Vec::with_capacity(types.len());
+        for t in types {
+            let groups = if only.is_none_or(|name| name == t.machine_name) {
+                self.directory_groups(&t.machine_name, user, stages).await?
+            } else {
+                Vec::new()
+            };
+            out.push(DirectoryType {
+                machine_name: t.machine_name.clone(),
+                label: t.label.clone(),
+                join_policy: t.join_policy,
+                visibility: t.visibility,
+                groups,
+            });
+        }
+        Ok(out)
+    }
+
+    /// One type's groups of [`Self::directory`]: its candidates, the access
+    /// decision on them and their counts, a statement each.
+    async fn directory_groups(
+        &self,
+        machine_name: &str,
+        user: &UserContext,
+        stages: &[Uuid],
+    ) -> Result<Vec<DirectoryGroup>> {
+        let candidates = Item::list_filtered_on_stages(
+            &self.pool,
+            Some(machine_name),
+            Some(1),
+            stages,
+            DIRECTORY_GROUPS_PER_TYPE,
+            0,
+        )
+        .await
+        .context("list a type's groups")?;
+        // The decisions alone: the directory shows a group's id and title,
+        // never its fields, so field access has nothing to decide.
+        let allowed = self.items.access_batch(&candidates, "view", user).await;
+        let visible: Vec<Item> = candidates
+            .into_iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item))
+            .collect();
+        if visible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = visible.iter().map(|g| g.id).collect();
+        let counts: std::collections::HashMap<Uuid, (i32, i32)> =
+            sqlx::query_as::<_, (Uuid, i32, i32)>(sqlx::AssertSqlSafe(
+                crate::tenant_scope::scoped_sql(
+                    "SELECT group_id, member_count, content_count FROM group_stats \
+                     WHERE group_id = ANY($1) \
+                     AND group_id IN (SELECT id FROM item WHERE id = ANY($1) /*TENANT*/)",
+                ),
+            ))
+            .bind(&ids)
+            .fetch_all(&self.pool)
+            .await
+            .context("read a type's group counts")?
+            .into_iter()
+            .map(|(id, members, content)| (id, (members, content)))
+            .collect();
+        Ok(visible
+            .into_iter()
+            .map(|g| {
+                let (member_count, content_count) = counts.get(&g.id).copied().unwrap_or((0, 0));
+                DirectoryGroup {
+                    group_id: g.id,
+                    title: g.title,
+                    member_count,
+                    content_count,
+                }
+            })
+            .collect())
     }
 
     // -----------------------------------------------------------------------
