@@ -2617,7 +2617,8 @@ jobs:
           grep -qE "previous binary: (POST /user/login/json -> 200|refused the newer incompatible schema)" "$RUNNER_TEMP/rollback.log"
 
   # The example manifests under deploy/kubernetes/ against the Kubernetes API
-  # schemas. kubeconform is one static binary.
+  # schemas in deploy/kubernetes-schemas/, with no download but kubeconform
+  # itself, one static binary (docs/testing-ci.md, "Kubernetes schemas").
   kubernetes-manifests:
     if: github.event_name != 'schedule'
     name: Kubernetes manifests
@@ -2631,7 +2632,9 @@ jobs:
           echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  kubeconform-linux-amd64.tar.gz" | sha256sum -c
           tar xzf kubeconform-linux-amd64.tar.gz kubeconform
       - name: Validate
-        run: '"$RUNNER_TEMP/kubeconform" -strict -summary deploy/kubernetes/'
+        env:
+          KUBECONFORM: ${{ runner.temp }}/kubeconform
+        run: ./scripts/kubeconform.sh deploy/kubernetes/
 
   # The deploy/aws checks (BG16). The job is defined once, in
   # infrastructure.yml, which site-manifests.yml also calls for the changes to
