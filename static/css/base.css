@@ -2174,6 +2174,7 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 
 .map-list__map { margin-block: 0; min-inline-size: 0; }
 .map-list__map[hidden],
+.map-list__card[hidden],
 .map-list__show[hidden] { display: none; }
 
 /* Its own stacking order: the map's controls stay under the sticky bar. */
@@ -2289,14 +2290,15 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 .map__marker[aria-current="true"] .map__marker-number { font-size: 1rem; }
 
 @container (min-width: 44rem) {
-    .map-list { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-    .map-list__map,
-    .map-list__cards { grid-row: 1; }
-    .map-list__map { grid-column: 2; }
-    .map-list__cards { grid-column: 1; }
-    .map-lists--start .map-list__map { grid-column: 1; }
-    .map-lists--start .map-list__cards { grid-column: 2; }
-    .map-list__map[hidden] ~ .map-list__cards { grid-column: 1 / -1; }
+    /* Two columns only beside a map on show: with none, or none in the
+       markup, the cards keep the one column's whole width. */
+    .map-list:has(> .map-list__map:not([hidden])) {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    }
+    .map-list__map { grid-area: 1 / 2; }
+    .map-list__map:not([hidden]) ~ .map-list__cards { grid-area: 1 / 1; }
+    .map-lists--start .map-list__map { grid-area: 1 / 1; }
+    .map-lists--start .map-list__map:not([hidden]) ~ .map-list__cards { grid-area: 1 / 2; }
 
     /* In view while its own list scrolls, and no further: it sticks inside
        its list's grid, clear of the sticky bar, never taller than the

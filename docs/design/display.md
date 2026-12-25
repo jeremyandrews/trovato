@@ -1372,7 +1372,9 @@ maps".
 
 - **Groups.** A grouped gather draws a list and a map for each group, the map
   named for its group and numbered from 1. In one list without groups the
-  numbers run on through the pages.
+  numbers run on through the pages; a list paged by cursor, which cannot
+  know how many rows came before, starts each page from 1, and `load_more`
+  numbers what it adds on from the last card.
 - **A row without a place** keeps its card and number and has no pin, no
   "Show on map" and no directions. A place the viewer may not see is the same
   thing: the gather's field access pass has already taken the value out of
@@ -1476,9 +1478,9 @@ groups, a place the viewer may not see, no place, a later page, the settings),
 `load-more-sections.test.js`, and `tests/admin-a11y/specs/b628.spec.mjs` in
 Chromium and WebKit at 390 and 1440 pixels with the tile server answered by
 the test: both directions of selection, two places 20 metres apart, the
-selected pin on its place at each zoom, load more, the map beside its own list
-only, the plugin's page and no script, with axe on each.
-`docs/screenshots/b628/` holds the pages with real tiles.
+selected pin on its place at each zoom, load more, show more, the map beside
+its own list only, a list with no place, Leaflet refused, the plugin's page
+and no script. `docs/screenshots/b628/` holds the pages with real tiles.
 
 ---
 

@@ -420,6 +420,7 @@ function tie(root, list) {
   let L = null;
   let map = null;
   let drawing = null;
+  let failed = false;
 
   const canvas = canvasIn(root);
   const status = document.createElement("p");
@@ -503,6 +504,7 @@ function tie(root, list) {
       root.classList.add("map--drawn");
       map = createMap(L, root, canvas, server, reducedMotion());
     } catch {
+      failed = true;
       show(false);
       return false;
     }
@@ -532,6 +534,7 @@ function tie(root, list) {
     draw: () => (drawing ??= drawTied()),
     /** The list gained or revealed cards. */
     sync: () => {
+      if (failed) return;
       show(true);
       if (!map || !addPins()) return;
       const found = places(root);

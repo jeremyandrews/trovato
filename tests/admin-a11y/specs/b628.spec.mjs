@@ -125,6 +125,8 @@ for (const width of WIDTHS) {
       await expectSelected(list, 7, 'Porta San Giovanni');
       await expect(card(list, 7)).toBeInViewport({ ratio: 0.99 });
       await pin(list, 5).focus();
+      // WebKit scrolls a focused element into view a moment after the focus.
+      await expect(pin(list, 5)).toBeInViewport();
       await page.keyboard.press('Enter');
       await expectSelected(list, 5, 'Rocca di Montestaffoli');
       await expect(card(list, 5)).toBeInViewport({ ratio: 0.99 });
@@ -228,6 +230,41 @@ for (const width of WIDTHS) {
     });
   });
 }
+
+test('show all: the cards kept back have no pin until they are shown', async ({ browser }, info) => {
+  const { context, page } = await open(browser, info, '/gather/b628_show', { reducedMotion: 'reduce' });
+  const list = await drawn(page);
+  await expect(list.locator('[data-map-card]:visible')).toHaveCount(5);
+  await expect(list.locator('.map__marker')).toHaveCount(5);
+  await page.getByRole('button', { name: /^Show / }).last().click();
+  await expect(list.locator('[data-map-card]:visible')).toHaveCount(15);
+  await expect(list.locator('.map__marker')).toHaveCount(14);
+  await card(list, 15).locator('[data-map-show]').click();
+  await expectSelected(list, 15, "Orto de' Pecci");
+  await expectPinsApart(list);
+  await context.close();
+});
+
+test('a list with no place takes the whole width', async ({ browser }, info) => {
+  const { context, page } = await open(browser, info, '/gather/b628_none');
+  await expect(page.locator('[data-map-card]')).toHaveCount(1);
+  await expect(page.locator('[data-behaviour="map"]')).toHaveCount(0);
+  const [cards, list] = [await page.locator('[data-rows-list]').boundingBox(), await page.locator('[data-map-list]').boundingBox()];
+  expect(cards.width).toBeCloseTo(list.width, 0);
+  await context.close();
+});
+
+test('when Leaflet cannot load the list stands alone, and stays so when rows are added', async ({ browser }, info) => {
+  const { context, page } = await open(browser, info, TOWNS);
+  await page.route(/leaflet[^/]*\.js/, (route) => route.abort());
+  await page.goto('/gather/b628_flat');
+  const offered = page.locator('[data-behaviour="map"]:visible, [data-map-show]:visible');
+  await expect(offered).toHaveCount(0);
+  await page.getByRole('link', { name: 'Load more' }).click();
+  await expect(page.locator('[data-map-card]')).toHaveCount(10);
+  await expect(offered).toHaveCount(0);
+  await context.close();
+});
 
 test.describe('with the sticky bar on', () => {
   test.afterAll(async ({ browser }, info) => {

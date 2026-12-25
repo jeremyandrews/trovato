@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Add the lists with their maps the B628 checks read (specs/b628.spec.mjs):
 # fifteen real places in two towns, two of them 20 metres apart and one with
-# no coordinates, drawn by three gathers through the `map` spread (grouped by
-# town, and a few at a time grouped and not).
+# no coordinates, drawn by gathers through the `map` spread (grouped by town, a
+# few at a time grouped and not, five shown first, and one with no place).
 #
 #   TROVATO=target/debug/trovato scripts/seed-b628.sh
 #
