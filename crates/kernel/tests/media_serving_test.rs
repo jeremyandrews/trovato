@@ -21,7 +21,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -73,10 +73,16 @@ fn site(cell: &'static OnceLock<TestApp>, voter: Option<&'static str>) -> &'stat
     // statement of a callsite whose interest was cached before it existed.
     static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
     SUBSCRIBER.call_once(|| {
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::filter::dynamic_filter_fn;
         use tracing_subscriber::layer::SubscriberExt;
+        let capturing = dynamic_filter_fn(|meta, _| {
+            meta.target() == "sqlx::query" && STATEMENTS_OF.try_with(|_| ()).is_ok()
+        });
         tracing::subscriber::set_global_default(
             tracing_subscriber::registry()
-                .with(trovato_kernel::telemetry::query_listener::query_listener()),
+                .with(trovato_kernel::telemetry::query_listener::query_listener())
+                .with(KeepStatements.with_filter(capturing)),
         )
         .expect("the only subscriber in this binary");
     });
@@ -118,7 +124,7 @@ async fn build_site(voter: Option<&str>) -> TestApp {
             .tap_dispatcher()
             .registry()
             .has_tap("tap_item_access"),
-        voter.is_some(),
+        voter == Some("trovato_blog"),
         "whether a plugin votes on item access"
     );
     common::ensure_plugin_tables(&app, "trovato_media");
@@ -196,6 +202,46 @@ async fn build_site(voter: Option<&str>) -> TestApp {
         .await
         .expect("save the group type");
     app
+}
+
+tokio::task_local! {
+    /// Where [`statements_of`] keeps what its future runs.
+    static STATEMENTS_OF: Arc<Mutex<Vec<String>>>;
+}
+
+/// Keeps the text of every statement of a [`statements_of`] future.
+struct KeepStatements;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KeepStatements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        #[derive(Default)]
+        struct Text(String, String);
+        impl tracing::field::Visit for Text {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "summary" => self.0 = value.to_string(),
+                    "db.statement" => self.1 = value.trim().to_string(),
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut text = Text::default();
+        event.record(&mut text);
+        let _ = STATEMENTS_OF.try_with(|kept| {
+            kept.lock()
+                .unwrap()
+                .push(if text.1.is_empty() { text.0 } else { text.1 });
+        });
+    }
+}
+
+/// What `run` answers, and the text of every statement it ran.
+async fn statements_of<F: Future>(run: F) -> (F::Output, Vec<String>) {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let out = STATEMENTS_OF.scope(kept.clone(), run).await;
+    let kept = kept.lock().unwrap().clone();
+    (out, kept)
 }
 
 // =============================================================================
@@ -742,4 +788,616 @@ fn every_file_answers_every_viewer_as_recorded() {
 #[test]
 fn every_file_answers_as_recorded_where_a_plugin_votes() {
     run_test(async { the_table_holds(voting_site()).await });
+}
+
+// =============================================================================
+// What the files move left at risk, and what the media rule adds
+// =============================================================================
+
+/// The viewer an anonymous visitor is.
+async fn visitor(app: &TestApp) -> UserContext {
+    let mut visitor = UserContext::anonymous();
+    visitor.permissions = sqlx::query_scalar(
+        "SELECT p.permission FROM role_permissions p JOIN roles r ON r.id = p.role_id \
+         WHERE r.name = 'anonymous user' OR r.name = 'anonymous'",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    if !visitor.can("access content") {
+        visitor.permissions.push("access content".to_string());
+    }
+    visitor
+}
+
+fn signed_in(id: Uuid, extra: &[&str]) -> UserContext {
+    let mut permissions = vec!["access content".to_string()];
+    permissions.extend(extra.iter().map(|p| p.to_string()));
+    UserContext::authenticated(id, permissions)
+}
+
+/// An account of its own.
+async fn account(app: &TestApp) -> Uuid {
+    let name = common::username("bg15ga");
+    app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
+        .await;
+    common::user_id_of(app, &name).await
+}
+
+/// Whether `viewer` is served `file`.
+async fn served(app: &TestApp, file: &Uploaded, viewer: &UserContext) -> bool {
+    app.state
+        .items()
+        .can_serve_file(&format!("local://{}", file.path), viewer)
+        .await
+        .expect("decide the file")
+}
+
+/// What a visitor is answered for `file` over HTTP.
+async fn visited(app: &TestApp, file: &Uploaded) -> StatusCode {
+    ask(app, &file.url(), "").await.0
+}
+
+/// A published page showing an old media item by reference still shows its
+/// picture to a visitor after the page is saved, though the save dropped the
+/// row the upgrade wrote.
+#[test]
+fn a_saved_page_still_shows_the_file_of_an_old_media_item() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        let media = old_media(app, uploader, &file).await;
+        let page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
+        file_reference(app, &file, page).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK, "as upgraded");
+        save(app, page, shows_media(media)).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK, "after the save");
+    });
+}
+
+/// A page made after the upgrade, which never had that row, shows it too.
+#[test]
+fn a_new_page_shows_the_file_of_an_old_media_item() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        let media = old_media(app, uploader, &file).await;
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+    });
+}
+
+/// Two old media items show one file and only one owns it. A page using the
+/// other shows the picture, and a page using neither opens nothing.
+#[test]
+fn a_file_is_served_through_an_old_media_item_that_does_not_own_it() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        let owner = old_media(app, uploader, &file).await;
+        let other = old_media(app, Uuid::nil(), &file).await;
+        assert_eq!(owner_of(app, &file).await, Some(owner));
+        assert_eq!(
+            visited(app, &file).await,
+            StatusCode::NOT_FOUND,
+            "used by no page"
+        );
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(other)).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+    });
+}
+
+/// Who uploaded the file of an old media item nothing uses may open it,
+/// whoever the media item's author is; a stranger may not.
+#[test]
+fn the_uploader_may_open_the_file_of_an_unused_old_media_item() {
+    run_test(async {
+        let app = plain_site();
+        let (uploader, other) = (account(app).await, account(app).await);
+        let file = upload(app, uploader).await;
+        old_media(app, other, &file).await;
+        assert!(
+            served(app, &file, &signed_in(uploader, &[])).await,
+            "the uploader"
+        );
+        assert!(
+            served(app, &file, &signed_in(other, &[])).await,
+            "the author"
+        );
+        assert!(!served(app, &file, &signed_in(account(app).await, &[])).await);
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+    });
+}
+
+/// A media item given a new file keeps the earlier one, and both are served
+/// by the media item's rule.
+#[test]
+fn the_file_of_an_earlier_revision_is_served_by_the_same_rule() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let (first, second) = (upload(app, uploader).await, upload(app, uploader).await);
+        let media = create(
+            app,
+            "image",
+            uploader,
+            false,
+            LIVE_STAGE_ID,
+            json!({ "file": first.id.to_string(), "alt": "One" }),
+        )
+        .await;
+        save(
+            app,
+            media,
+            json!({ "file": second.id.to_string(), "alt": "Two" }),
+        )
+        .await;
+        for file in [&first, &second] {
+            assert_eq!(owner_of(app, file).await, Some(media));
+            assert_eq!(visited(app, file).await, StatusCode::NOT_FOUND);
+        }
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&second)).await;
+        assert_eq!(
+            visited(app, &second).await,
+            StatusCode::OK,
+            "the current file"
+        );
+        assert_eq!(
+            visited(app, &first).await,
+            StatusCode::OK,
+            "the earlier file"
+        );
+    });
+}
+
+/// A media item a private group's post uses first and a public post second is
+/// served to a visitor: the first use does not decide.
+#[test]
+fn a_public_use_after_a_private_one_opens_the_file() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        let media = old_media(app, uploader, &file).await;
+        let live = LIVE_STAGE_ID;
+        let first = create(app, POST, Uuid::nil(), true, live, shows_media(media)).await;
+        in_private_group(app, first).await;
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+        create(app, POST, Uuid::nil(), true, live, shows_media(media)).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+    });
+}
+
+/// Once an item takes a file by a `File` value, the file belongs to a media
+/// item. A page holding it in text by its address goes on showing it.
+#[test]
+fn a_page_embedding_a_file_keeps_it_when_the_file_gets_an_owner() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, embeds(&file)).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+        create(app, PAGE, uploader, false, LIVE_STAGE_ID, shows(&file)).await;
+        assert!(owner_of(app, &file).await.is_some(), "the draft's save");
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+    });
+}
+
+/// The media listing shows a signed in viewer the files they may open: what is
+/// listed and what is served agree on every file of the table.
+#[test]
+fn the_listing_and_the_file_route_agree() {
+    run_test(async {
+        use trovato_kernel::file::{FileStatus, MediaScope};
+        for app in [plain_site(), voting_site()] {
+            let people = people(app).await;
+            let files = files(app, &people).await;
+            let permanent = Some(FileStatus::Permanent);
+            for (viewer, extra) in [
+                (Viewer::Reader, vec![]),
+                (Viewer::Author, vec!["view own unpublished content"]),
+                (Viewer::Editor, vec!["view any content", "edit any content"]),
+                (Viewer::Member, vec![]),
+                (Viewer::Overview, vec!["access media overview"]),
+            ] {
+                let ctx = signed_in(people[&viewer].0, &extra);
+                let scope = MediaScope::VisibleTo(
+                    app.state.items().media_viewer(&ctx, &[LIVE_STAGE_ID]).await,
+                );
+                for (name, file) in &files {
+                    // The listing is of the stage the session reads, here
+                    // Live; an address answers whoever may read the stage.
+                    if *name == "on an internal stage" {
+                        continue;
+                    }
+                    let filename = file.path.rsplit('/').next().unwrap();
+                    let filename = &filename[33..];
+                    let listed = app
+                        .state
+                        .files()
+                        .list_filtered_media(permanent, None, Some(filename), &scope, "name", 5, 0)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|f| f.id == file.id);
+                    assert_eq!(
+                        listed,
+                        *name != "in no item, uploaded" && served(app, file, &ctx).await,
+                        "{name}, {viewer:?}: listed against served"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A file waiting on a stage is served to that stage's readers and to no
+/// reader of Live, though a published page uses its media item.
+#[test]
+fn a_file_on_a_stage_is_not_served_to_live_readers() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        let page = create(app, PAGE, Uuid::nil(), true, LIVE_STAGE_ID, shows(&file)).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+        let stage = common::create_test_stage(app, "bg15ga").await;
+        sqlx::query("UPDATE file_managed SET media_stage_id = $2 WHERE id = $1")
+            .bind(file.id)
+            .bind(stage)
+            .execute(&app.db)
+            .await
+            .expect("file_managed has a stage column");
+        let editor = signed_in(
+            account(app).await,
+            &["use stages", "view any content", "edit any content"],
+        );
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+        for (who, ctx) in [
+            ("a reader", signed_in(account(app).await, &[])),
+            (
+                "one who may view any content",
+                signed_in(account(app).await, &["view any content"]),
+            ),
+            (
+                "a reader of stages, while the stage does not use it",
+                editor.clone(),
+            ),
+        ] {
+            assert!(!served(app, &file, &ctx).await, "{who}");
+        }
+        // The stage's version of the page uses the media item.
+        app.state
+            .items()
+            .update_in_stage(
+                page,
+                UpdateItem {
+                    fields: Some(shows(&file)),
+                    ..no_change()
+                },
+                stage,
+                &admin(),
+            )
+            .await
+            .expect("save in the stage");
+        assert!(served(app, &file, &editor).await, "a reader of the stage");
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+        assert!(!served(app, &file, &signed_in(uploader, &[])).await);
+    });
+}
+
+/// A file is never another site's to serve, whoever asks and whatever uses it.
+#[test]
+fn a_file_is_never_served_on_another_site() {
+    run_test(async {
+        use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        use trovato_kernel::tenant_scope::{Scope, scope};
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+        let there = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(there)
+            .bind(format!("bg15ga_{}", there.simple()))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let everyone = [
+            visitor(app).await,
+            signed_in(uploader, &["access media overview", "access files"]),
+            admin(),
+        ];
+        for viewer in &everyone {
+            let on = |tenant| Scope {
+                tenant,
+                network_host: false,
+            };
+            assert!(scope(on(DEFAULT_TENANT_ID), served(app, &file, viewer)).await);
+            assert!(
+                !scope(on(there), served(app, &file, viewer)).await,
+                "{viewer:?}"
+            );
+        }
+    });
+}
+
+/// `count` items of `item_type` using the media item `media`, written as rows.
+async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> String {
+    let marker = Uuid::now_v7().simple().to_string();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
+                           sticky, fields, language, item_group_id) \
+         SELECT md5($1 || n)::uuid, $2, $1, $3, 0, n, n, 0, 0, '{}', 'en', md5($1 || n)::uuid \
+         FROM generate_series(1, $4) n",
+    )
+    .bind(&marker)
+    .bind(item_type)
+    .bind(Uuid::nil())
+    .bind(count)
+    .execute(&app.db)
+    .await
+    .expect("seed the items");
+    sqlx::query(
+        "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                     source_live_published, tenant_id) \
+         SELECT $1, id, 'field_media', stage_id, false, tenant_id FROM item WHERE title = $2",
+    )
+    .bind(media)
+    .bind(&marker)
+    .execute(&app.db)
+    .await
+    .expect("seed the references");
+    marker
+}
+
+/// 10,000 drafts and one published page use a media item, in a table the
+/// planner believes holds ten million rows: the published use is found by the
+/// index of published uses.
+#[test]
+fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
+    run_test(async {
+        site(&ONCE, None);
+        static ONCE: OnceLock<TestApp> = OnceLock::new();
+        let app = ONCE.get().unwrap();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        let media = old_media(app, uploader, &file).await;
+        many_uses(app, media, PAGE, 10_000).await;
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
+        for sql in [
+            "ALTER TABLE item_reference SET (autovacuum_enabled = false)",
+            "ALTER TABLE item SET (autovacuum_enabled = false)",
+            "ANALYZE item_reference",
+            "ANALYZE item",
+            "UPDATE pg_class SET reltuples = reltuples * 1000 WHERE oid IN \
+             ('item_reference'::regclass, 'item_reference_pkey'::regclass, \
+              'item_reference_source'::regclass, 'item_reference_published'::regclass)",
+            "UPDATE pg_class SET reltuples = reltuples * 100 WHERE oid IN \
+             ('item'::regclass, 'item_pkey'::regclass)",
+        ] {
+            sqlx::query(sql).execute(&app.db).await.expect(sql);
+        }
+        let visitor = visitor(app).await;
+        let (open, statements) = statements_of(served(app, &file, &visitor)).await;
+        assert!(open, "the published page uses it: {statements:#?}");
+        let decides: Vec<&String> = statements
+            .iter()
+            .filter(|s| s.contains("source_live_published"))
+            .collect();
+        assert_eq!(decides.len(), 1, "one statement decides: {statements:#?}");
+        let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN, FORMAT JSON) {}",
+            decides[0]
+        )))
+        .persistent(false)
+        .fetch_one(&app.db)
+        .await
+        .expect("explain the statement");
+        let mut nodes = Vec::new();
+        walk(&plan[0]["Plan"], &mut nodes);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n["Index Name"] == "item_reference_published"),
+            "the published uses are read by their index: {plan:#}"
+        );
+        for table in ["item_reference", "item", "file_managed"] {
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|n| n["Node Type"] == "Seq Scan" && n["Relation Name"] == table),
+                "{table} is never read whole: {plan:#}"
+            );
+        }
+    });
+}
+
+/// Every node of `plan`, depth first.
+fn walk(plan: &Value, nodes: &mut Vec<Value>) {
+    nodes.push(plan.clone());
+    for child in plan["Plans"].as_array().into_iter().flatten() {
+        walk(child, nodes);
+    }
+}
+
+/// 10,000 private uses and no public one: the exact answer takes the
+/// statements one use takes, whether a plugin votes or not, and no use past
+/// the first thousands is forgotten.
+#[test]
+fn ten_thousand_private_uses_are_decided_in_one_statement() {
+    run_test(async {
+        for app in [plain_site(), voting_site()] {
+            let (uploader, writer) = (account(app).await, account(app).await);
+            let visitor = visitor(app).await;
+            let one = upload(app, uploader).await;
+            let media = old_media(app, uploader, &one).await;
+            many_uses(app, media, PAGE, 1).await;
+            // The first decision may load what later ones find in memory.
+            served(app, &one, &visitor).await;
+            let (open, one_use) = statements_of(served(app, &one, &visitor)).await;
+            assert!(!open);
+
+            let file = upload(app, uploader).await;
+            let media = old_media(app, uploader, &file).await;
+            let drafts = many_uses(app, media, PAGE, 5_000).await;
+            let grouped = many_uses(app, media, POST, 5_000).await;
+            let anchor = create(app, POST, Uuid::nil(), true, LIVE_STAGE_ID, json!({})).await;
+            let group = in_private_group(app, anchor).await;
+            sqlx::query(
+                "INSERT INTO group_relationship (id, group_id, kind, target_type, target_id, created) \
+                 SELECT gen_random_uuid(), $1, 'content', 'item', id, 1 FROM item WHERE title = $2",
+            )
+            .bind(group)
+            .bind(&grouped)
+            .execute(&app.db)
+            .await
+            .expect("put half in a private group");
+            let started = std::time::Instant::now();
+            let (open, statements) = statements_of(served(app, &file, &visitor)).await;
+            println!(
+                "10,000 private uses: {} statements in {:?}",
+                statements.len(),
+                started.elapsed()
+            );
+            assert!(!open, "no use is public");
+            assert_eq!(
+                statements.len(),
+                one_use.len(),
+                "as many statements as one use takes: {statements:#?}"
+            );
+            assert!(
+                statements.iter().any(|s| s.contains("item_reference")),
+                "decided from the media item's uses: {statements:#?}"
+            );
+            // The last use by age is the one its author may view.
+            sqlx::query(
+                "UPDATE item SET author_id = $1 WHERE id = \
+                 (SELECT id FROM item WHERE title = $2 ORDER BY id DESC LIMIT 1)",
+            )
+            .bind(writer)
+            .bind(&drafts)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            let writer = signed_in(writer, &["view own unpublished content"]);
+            let (open, statements) = statements_of(served(app, &file, &writer)).await;
+            assert!(open, "one of the 10,000 is the writer's own draft");
+            assert_eq!(statements.len(), one_use.len());
+        }
+    });
+}
+
+/// Unpublishing a media item, deleting it, and erasing its author each queue
+/// the addresses of its files for purge at the edge, and the public answers
+/// carry the tag those purges name.
+#[test]
+fn a_media_item_taken_down_purges_its_files_at_the_edge() {
+    run_test(async {
+        static SITE: OnceLock<TestApp> = OnceLock::new();
+        let app = site(&SITE, Some("trovato_cdn_purge_http"));
+        let uploader = account(app).await;
+        let mut taken_down = Vec::new();
+        for published in [true, true] {
+            let file = upload(app, uploader).await;
+            let media = create(
+                app,
+                "image",
+                uploader,
+                published,
+                LIVE_STAGE_ID,
+                json!({ "file": file.id.to_string(), "alt": "A square" }),
+            )
+            .await;
+            create(app, PAGE, Uuid::nil(), true, LIVE_STAGE_ID, shows(&file)).await;
+            taken_down.push((file, media));
+        }
+        let (unpublished, media) = &taken_down[0];
+        for url in [unpublished.url(), unpublished.derivative()] {
+            let response = app
+                .request(Request::get(&url).body(Body::empty()).unwrap())
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("surrogate-key")
+                    .and_then(|v| v.to_str().ok()),
+                Some(unpublished.url().as_str()),
+                "{url} carries the file's tag"
+            );
+        }
+
+        purged(app).await;
+        app.state
+            .items()
+            .update(
+                *media,
+                UpdateItem {
+                    status: Some(0),
+                    ..no_change()
+                },
+                &admin(),
+            )
+            .await
+            .unwrap();
+        let tags = purged(app).await;
+        assert!(
+            tags.contains(&unpublished.url()),
+            "unpublished: {} in {tags:?}",
+            unpublished.url()
+        );
+
+        let (deleted, media) = &taken_down[1];
+        app.state.items().delete(*media, &admin()).await.unwrap();
+        let tags = purged(app).await;
+        assert!(
+            tags.contains(&deleted.url()),
+            "deleted: {} in {tags:?}",
+            deleted.url()
+        );
+
+        let author = account(app).await;
+        let erased = upload(app, uploader).await;
+        create(
+            app,
+            "image",
+            author,
+            true,
+            LIVE_STAGE_ID,
+            json!({ "file": erased.id.to_string(), "alt": "A square" }),
+        )
+        .await;
+        purged(app).await;
+        assert!(
+            app.state
+                .users()
+                .delete(author, &admin(), app.state.session_registry())
+                .await
+                .expect("erase the author")
+        );
+        let tags = purged(app).await;
+        assert!(
+            tags.contains(&erased.url()),
+            "erased: {} in {tags:?}",
+            erased.url()
+        );
+    });
+}
+
+/// What the next drain of the purge queue sends. Only this test drains.
+async fn purged(app: &TestApp) -> Vec<String> {
+    use trovato_kernel::edge_cache::{DrainOutcome, drain_now};
+    match drain_now(&app.state).await {
+        DrainOutcome::Dispatched { tags, all } => {
+            assert!(!all, "named tags, not everything");
+            tags
+        }
+        DrainOutcome::Nothing => Vec::new(),
+        other => panic!("the drain did not finish: {other:?}"),
+    }
 }
