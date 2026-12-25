@@ -9,13 +9,16 @@
 //! A pool whose connections search that schema first runs the gather engine
 //! unchanged: the builder writes `"item"`, the schema's copy answers. The
 //! schema is dropped with `DROP SCHEMA ... CASCADE`.
+//!
+//! Every page of the seed is all visible, whatever else the server is doing:
+//! see [`freeze`].
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, postgres::PgPoolOptions};
 use trovato_kernel::gather::{
     CategoryService, DisplayFormat, GatherConfig, GatherExtensionRegistry, GatherQueryBuilder,
     GatherService, JoinableTable, PagerConfig, PagerStyle, QueryContext, QueryDefinition,
@@ -96,6 +99,81 @@ pub async fn schema_exists(admin: &PgPool, schema: &str) -> bool {
         .fetch_one(admin)
         .await
         .unwrap()
+}
+
+/// The seeded tables a query of [`queries`] can read, and the viewers.
+const TABLES: [&str; 6] = [
+    "item",
+    "bench_follow",
+    "bench_follow_term",
+    "bench_mute",
+    "bench_item_term",
+    "bench_viewer",
+];
+
+/// Write `table` again as frozen rows, in the transaction that created it, so
+/// its pages are all visible from the commit on.
+///
+/// The planner prices an index only scan by the share of the table's pages
+/// that are all visible, and `VACUUM` marks a page so only when every snapshot
+/// and every writing transaction still open in the database is newer than the
+/// page's rows. While one is older (another test's, an autovacuum worker's
+/// `ANALYZE`) it marks none, and at this seed's scale the follow feed's probe
+/// of `(author_id, created DESC, id DESC)` then costs more than a bitmap scan
+/// of `idx_item_author` and a sort. `COPY ... FREEZE` marks the pages itself,
+/// and waits for nobody: no other session can have seen a table that is not
+/// committed yet.
+///
+/// The rows pass through this process, one table in memory at a time: 25 MB
+/// for the plan test's items, 256 MB for the benchmark's million.
+async fn freeze(conn: &mut PgConnection, schema: &str, table: &str) {
+    let mut rows = Vec::new();
+    {
+        let mut out = conn
+            .copy_out_raw(&format!("COPY {schema}.{table} TO STDOUT"))
+            .await
+            .unwrap();
+        while let Some(chunk) = std::future::poll_fn(|cx| out.as_mut().poll_next(cx)).await {
+            rows.push(chunk.unwrap());
+        }
+    }
+    // FREEZE is for a table created or truncated in this transaction.
+    sqlx::raw_sql(AssertSqlSafe(format!("TRUNCATE {schema}.{table}")))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let mut copy = conn
+        .copy_in_raw(&format!("COPY {schema}.{table} FROM STDIN WITH (FREEZE)"))
+        .await
+        .unwrap();
+    for chunk in rows {
+        copy.send(chunk).await.unwrap();
+    }
+    copy.finish().await.unwrap();
+}
+
+/// Fails, naming the state it found, unless the planner sees every page that
+/// holds a row of a seeded table as all visible. `COPY` extends a table by
+/// several pages at once, so a few empty ones can follow the last row until
+/// `VACUUM` gets the lock to cut them off; those are not counted.
+async fn assert_all_visible(admin: &PgPool, schema: &str) {
+    for table in TABLES {
+        let (filled, visible, pages): (i64, i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT (SELECT count(DISTINCT (ctid::text::point)[0]) FROM {schema}.{table}), \
+             relallvisible::bigint, relpages::bigint \
+             FROM pg_class WHERE oid = '{schema}.{table}'::regclass"
+        )))
+        .fetch_one(admin)
+        .await
+        .unwrap();
+        assert!(
+            filled > 0 && visible >= filled,
+            "the seed is not in the state its plans are read in: {filled} pages of \
+             {schema}.{table} hold rows and {visible} are all visible \
+             (pg_class.relallvisible, relpages {pages}), so the planner prices an index \
+             only scan of it too high"
+        );
+    }
 }
 
 /// Create `schema` and seed it. The schema must not exist: `CREATE SCHEMA` fails
@@ -186,6 +264,9 @@ ON CONFLICT DO NOTHING;
         .execute(&mut *tx)
         .await
         .unwrap();
+    for table in TABLES {
+        freeze(&mut tx, schema, table).await;
+    }
     // The item indexes are the migrated table's own (the GIN and the
     // collation expression indexes serve no query here and cost minutes).
     let defs: Vec<(String,)> = sqlx::query_as(
@@ -210,19 +291,14 @@ ON CONFLICT DO NOTHING;
             .unwrap();
     }
     tx.commit().await.unwrap();
-    for table in [
-        "item",
-        "bench_follow",
-        "bench_follow_term",
-        "bench_mute",
-        "bench_item_term",
-        "bench_viewer",
-    ] {
+    // Statistics, and `pg_class.relallvisible` from the pages frozen above.
+    for table in TABLES {
         sqlx::raw_sql(AssertSqlSafe(format!("VACUUM ANALYZE {schema}.{table}")))
             .execute(admin)
             .await
             .unwrap();
     }
+    assert_all_visible(admin, schema).await;
 }
 
 /// A viewer of a cohort.
