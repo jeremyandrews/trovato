@@ -616,7 +616,9 @@ pub async fn may_use_page(
 /// another site holds, or that a media item owns already, is left as it is:
 /// a file is owned once. On a media item, the files of its own source field
 /// become its own, and one another media item owns already refuses the
-/// write. Any other file gets a new media item: of the media type whose
+/// write, unless an earlier revision of the item holds it: two old `media`
+/// items could share a file, the files move gave it to one of them, and the
+/// other keeps showing it and is still saved. Any other file gets a new media item: of the media type whose
 /// source accepts its MIME type most closely, unpublished, on Live, authored
 /// by the file's uploader, titled from the file name, in the item's site and
 /// language, with its source field and metadata written, a `file_reference`
@@ -684,11 +686,17 @@ pub async fn adopt_files(
     {
         let own_ids: Vec<Uuid> = own.iter().copied().collect();
         let taken: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM file_managed \
-             WHERE id = ANY($1) AND media_id IS NOT NULL AND media_id <> $2 LIMIT 1",
+            "SELECT f.id FROM file_managed f \
+             WHERE f.id = ANY($1) AND f.media_id IS NOT NULL AND f.media_id <> $2 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM item i JOIN item_revision r ON r.item_id = i.id \
+                   WHERE i.id = $2 AND r.id <> i.current_revision_id \
+                     AND (r.fields -> $3) @> to_jsonb(f.id::text)) \
+             LIMIT 1",
         )
         .bind(&own_ids)
         .bind(item.id)
+        .bind(&media.source_field)
         .fetch_optional(&mut *conn)
         .await
         .context("failed to read the owners of the media item's files")?;

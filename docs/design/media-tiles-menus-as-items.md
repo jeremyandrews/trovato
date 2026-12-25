@@ -124,6 +124,8 @@ changed or were wrong are marked **changed**.
   plugin is enabled. Backlog row BL-115 counts it as unserved because it
   checked routes only, not aliases. The plugin's `media` items and the kernel's
   `/admin/media` files are two unrelated lists.
+  **Built since (BG15f)**: the type is a media type, and the content type, its
+  permissions, the gather and the alias are gone.
 - The branch `jesse/b290c-media-library-and-picker-wip` exists (last commit
   `be37de52`, 2026-11-28, no code beyond its plan). Its
   `.jesse-run-progress.md` was read as prior art: four content types declared
@@ -1416,7 +1418,7 @@ store), BG11u (stages for non content kinds).
    source a group or another stage opens to the item check.
    Waits on: BG15ca, BG11g. Unblocks: BG15f.
 
-5. **Files move into media: the migration (BG15f).**
+5. **Files move into media: the migration (BG15f).** **Built.**
    Scope: the `_incompatible_` batched move of [Upgrades](#upgrades) up to,
    not including, the serving switch: the `media` type converted in place,
    new media items for every other permanent file, `media_id` set, references
@@ -1433,6 +1435,33 @@ store), BG11u (stages for non content kinds).
    permission holds its new one. Fails on `main`: no media kind.
    **Split if needed**: the converted `media` type and its revisions first;
    new media items for the other files, references and permissions second.
+   As built, in one pull request
+   (`20261231045156_incompatible_files_into_media.sql` and the two after it):
+   - The reference index takes embedded `/files/` paths at every write too, not
+     only in the move: otherwise the next save, or a rebuild, would delete the
+     rows the move wrote.
+   - `trovato_media` no longer declares the `media` content type, and has no
+     `tap_item_access`. Its migrations 001 to 006 are unchanged, and
+     `007_files_into_media.sql` undoes them on a new install.
+   - A media item needs an existing media type, so the move makes the default
+     types it lacks. A site's own type of the same name stays, and the media
+     type is `media_{name}`.
+   - An uploader with no account on the file's site is replaced as author by
+     that site's `system` account.
+   - The release before the move gave a file an `image` item whenever an old
+     `media` item holding it was saved. The `media` item takes such a file back,
+     and the other is deleted when nobody touched it and nothing names it. Two
+     old items that share a file both keep showing it: the lower id owns it, and
+     a media item is not refused a file an earlier revision of it holds.
+   - Serving is unchanged, and it counts no media item as a use of a file. So
+     the move records in `file_reference` that content using a published old
+     `media` item uses its file, or the page would lose its picture. That row
+     lasts until the page's next save, which writes only its own files: BG15ga
+     closes this by serving through `media_id`. For the same reason a file no
+     item uses gets no `file_reference` row for its new media item, since the
+     row would take the file from its uploader.
+   - A published old `media` item that nothing uses is not public any more, by
+     the media rule of part 4. The checks warn with the count.
    Waits on: BG15e. Unblocks: BG15g.
 
 6. **Files move into media: serving (BG15g).**
