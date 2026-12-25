@@ -3,7 +3,7 @@
 # The download retry of the infrastructure checks (B575at) and the Lean job,
 # sourced by scripts/ci-infra-check.sh, the deploy/aws test scripts it runs,
 # the script it runs in the tflint container (/bin/sh there, so this is POSIX
-# sh, and bash 3.2 safe), and .github/workflows/lean.yml.
+# sh, and bash 3.2 safe), and scripts/ci-lean-install.sh.
 #
 #   retry <what> <command> [<arg> ...]
 #
