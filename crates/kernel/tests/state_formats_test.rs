@@ -77,27 +77,40 @@ fn a_page_in_a_later_format_is_a_miss_and_is_kept() {
         let key = own_key(trovato_kernel::cache::page::KEY_PREFIX).await;
         let _: () = redis().await.set(&key, LATER).await.unwrap();
 
-        let Lookup::Miss {
-            purges: Some(purges),
-        } = pages.lookup(&key).await
-        else {
-            panic!("a later format is a miss");
-        };
-        let stored = pages
-            .store(
-                &key,
-                purges,
-                200,
-                "text/html",
-                None,
-                "<p>older</p>".to_string(),
-                vec!["site".to_string()],
-                false,
-            )
-            .await;
-        assert!(!stored);
-        let kept: String = redis().await.get(&key).await.unwrap();
-        assert_eq!(kept, LATER, "the later release's page is not overwritten");
+        // A purge by another process between lookup and store also refuses
+        // the store, for another reason: try until one passed without.
+        for _ in 0..20 {
+            let Lookup::Miss {
+                purges: Some(purges),
+            } = pages.lookup(&key).await
+            else {
+                panic!("a later format is a miss");
+            };
+            let stored = pages
+                .store(
+                    &key,
+                    purges,
+                    200,
+                    "text/html",
+                    None,
+                    "<p>older</p>".to_string(),
+                    vec!["site".to_string()],
+                    false,
+                )
+                .await;
+            assert!(!stored);
+            let now: Option<u64> = redis()
+                .await
+                .get(trovato_kernel::cache::page::PURGES_KEY)
+                .await
+                .unwrap();
+            if now.unwrap_or(0) == purges {
+                let kept: String = redis().await.get(&key).await.unwrap();
+                assert_eq!(kept, LATER, "the later release's page is not overwritten");
+                return;
+            }
+        }
+        panic!("every store met a purge");
     });
 }
 

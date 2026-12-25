@@ -431,7 +431,11 @@ each class has one rule.
    as the `SETEX` it replaces). So a newer server's entries stand while an
    older server runs beside it, and the older one computes what it needs.
    Keys never carry the release. Raise `VALUE_FORMAT` when any cached
-   encoding changes in a way the previous release would misread.
+   encoding changes in a way the previous release would misread. Two kinds
+   of value carry no prefix (`CacheLayer::set_plain`): a plugin's own, whose
+   format is the plugin's, and the group grant epochs, which are signals, so
+   a write never refuses them and neither release drops the other's
+   invalidation.
 2. **Sessions and other short lived state** (CSRF tokens, WebAuthn
    challenges, recovery flows, OAuth codes, the device registry). Both
    releases must read what either writes, so these change by addition only:
@@ -463,17 +467,18 @@ Redis keys are shown without the `t:{site}:` and `st:{stage}:` prefixes that
 
 | Format | Where written | Where read | Encoding | How it evolves | Sample |
 |---|---|---|---|---|---|
-| Shared cache values: `search_settings`, `sitemap:items:…`, `search_expand:…`, `group:grants:…` and its epochs | `cache::CacheLayer::set` | `CacheLayer::get`, `get_many` | `v1:` then JSON (`SearchSettings`, `BoundaryList`, `Vec<String>`, `TypeGrants`) or a UUID | rule 1 | `cache-value.txt`, `search-settings.json`, `sitemap-boundaries.json`, `group-grants.json` |
-| Plugin cache values `plugin:{plugin}:{bin}:{key}` | `host::cache` `set` | `host::cache` `get` | the plugin's string, no prefix | plugin owned: the kernel adds nothing, so neither release hands a plugin the other's envelope | none |
+| Shared cache values: `search_settings`, `sitemap:items:…`, `search_expand:…`, `group:grants:…` | `cache::CacheLayer::set` | `CacheLayer::get`, `get_many` | `v1:` then JSON (`SearchSettings`, `BoundaryList`, `Vec<String>`, `TypeGrants`) | rule 1 | `cache-value.txt`, `cache-value-unnumbered.txt`, `search-settings.json`, `sitemap-boundaries.json`, `group-grants.json` |
+| Group grant epochs `group:grants:epoch:…` | `group::rules` `forget_user`, `forget_type` (`CacheLayer::set_plain`) | `group::rules` `epochs` (`get_many_plain`) | a random UUID, no prefix | a signal, not an encoding: written whatever the key holds, so neither release drops the other's invalidation | none |
+| Plugin cache values `plugin:{plugin}:{bin}:{key}` | `host::cache` `set` (`CacheLayer::set_plain`) | `host::cache` `get` (`get_plain`) | the plugin's string, no prefix | plugin owned: the kernel adds nothing, so neither release hands a plugin the other's envelope | none |
 | Cache tags `tag:{tag}` | `CacheLayer::set` | `CacheLayer::invalidate_tag` | set of key names | names only | none |
-| Page cache entries `page:v1:e:{hash}` | `cache::page::PageCache::store` | `PageCache::lookup` | `v1:` then JSON `page::Entry` | rule 1 | `page-entry.txt` |
+| Page cache entries `page:v1:e:{hash}` | `cache::page::PageCache::store` | `PageCache::lookup` | `v1:` then JSON `page::Entry` | rule 1 (`page:v1:` names the key layout; an `Entry` change raises `VALUE_FORMAT`) | `page-entry.txt`, `page-entry-unnumbered.txt` |
 | Page cache versions `page:v1:tags`, `page:v1:purges` | `cache::page::invalidate` | `PageCache::lookup`, `store` | integers; `~epoch` a UUID | a field nobody reads is ignored | none |
 | Cache generations `cache:gen` | `cache::generation` (`queue_bumps`, `bump_now`) | `generation` `poll` | integer per `CacheKind` name, `_epoch`, `_scoped_seq` | a field this release does not know is ignored | none |
-| Site scoped generations, stream `cache:gen:scoped` | `generation` `queue_bumps` | `generation` `poll`, `parse_entry` | entry fields `k` (kind) and `t` (site) | an unknown field is ignored; an entry it cannot read clears every cache, never serves a stale one | `cache-generation-entry.json` |
+| Site scoped generations, stream `cache:gen:scoped` | `generation` `queue_bumps` | `generation` `poll`, `parse_entry` | entry fields `k` (kind) and `t` (site), no `v` | an unknown field is ignored, and an entry it cannot read clears every cache: for an invalidation, doing more than asked is the safe reading, so it needs no version |  `cache-generation-entry.json` |
 | Geocode answers, `geocode_cache.answer` (Postgres) | `services::geo` `cache_put` | `services::geo` `cache_get` | JSON `GeocodeResponse`; the key hashes `geo.geocode/1` | the format is in the key, so two formats never meet | `geocode-answer.json` |
 | Session record `{session id}` | `tower_sessions_redis_store::RedisStore` | the same store | MessagePack `Record { id, data, expiry_date }`, `data` a map of JSON values | the crate's format, pinned by `Cargo.lock`; the sample fails a bump that changes it | `session-record.msgpack` |
 | Session values: `user_id`, `tenant_id`, `device_id` (UUIDs), `session_registered`, `remember_me`, `password_change_required` (booleans), `active_stage`, `active_language`, `login_notice`, `recovery_flow`, `external_login_binding` (strings), `delete_reauth_at` | `routes::auth`, `middleware::session_tracking`, `routes::recovery`, `routes::external_login`, `routes::user_delete` | the same modules | one JSON value per key inside the record | additive: a new key, never a new type for a key | in `session-record.msgpack` |
-| CSRF tokens, session key `csrf_tokens` | `form::csrf::generate_csrf_token` | `verify_csrf_token` | JSON list of `{hex}:{unix}` | additive; an entry it cannot parse is skipped | `csrf-tokens.json` |
+| CSRF tokens, session key `csrf_tokens` | `form::csrf::generate_csrf_token` | `verify_csrf_token` | JSON list of `{hex}:{unix}` | additive; an entry in another shape is skipped and kept | `csrf-tokens.json` |
 | Status messages, session key `messages` | `routes::flash::set` | `routes::flash` `stored` | JSON `Vec<flash::Message>` | additive | `flash-messages.json` |
 | Chat history, session key `chat_history` | `routes::api_chat` | `routes::api_chat` | JSON `Vec<ai_chat::ChatTurn>` | additive | `chat-history.json` |
 | WebAuthn challenges, session keys `webauthn_reg`, `webauthn_auth`, `delete_webauthn_auth` | `routes::webauthn`, `routes::user_delete` | the same | JSON `PendingRegistration`, `PendingAuthentication` around webauthn-rs state | additive; the inner state is webauthn-rs's, pinned by `Cargo.lock` | `webauthn-registration.json`, `webauthn-authentication.json` |
@@ -492,10 +497,12 @@ Redis keys are shown without the `t:{site}:` and `st:{stage}:` prefixes that
 | Import reports, `import_job.report` (Postgres) | `import::job` `report_to_json` | `import::job` `report_from_json` | JSON `StoredReport` | additive | `import-report.json` |
 | Stage publish records, `stage_publish` `counts`, `items`, `groups`, `undo` (Postgres) | `stage::StageService` publish | `stage::service` `record_of` | JSON `PublishRecordCounts`, `Vec<PublishedItem>`, `Vec<ReviewGroup>`, `Vec<UndoEntry>` | additive; an undo entry of a kind this release lacks is refused, not guessed | `stage-publish-record.json` |
 | Export parts, `data_export_job.parts` and `gather_export_job.parts` (Postgres) | `services::data_export`, `batch::gather_export` `step` | `data_export` `remove_parts`, `gather_export` `uris_of` | JSON lists of `{uri, size}` and `{uri, rows, skipped, bytes}` | additive | `data-export-parts.json`, `gather-export-parts.json` |
-| Kernel jobs, `plugin_queue.payload` of `__kernel_batch` and `__kernel_gather_export` | `batch::BatchExecutor::submit`, `batch::gather_export` | `cron` `run_batch_job`, `run_gather_export_job` | JSON `{"v": 1, "batch_id"}`, `{"v": 1, "export_id", "part"}` | rule 3 | `kernel-batch-job.json`, `gather-export-job.json` |
+| Kernel jobs, `plugin_queue.payload` of `__kernel_batch` and `__kernel_gather_export` | `batch::BatchExecutor::submit`, `batch::gather_export` | `cron` `run_batch_job`, `run_gather_export_job` | JSON `{"v": 1, "batch_id"}`, `{"v": 1, "export_id", "part"}` | rule 3 | `kernel-batch-job.json`, `kernel-batch-job-unnumbered.json`, `gather-export-job.json`, `gather-export-job-unnumbered.json` |
 | Jobs of a queue with no worker here (a later release's `__kernel_*`, a plugin not enabled here) | any producer | `cron` `drain_plugin_queues` | the row | never claimed, so never failed | none |
-| Mail secret references, `mail_outbox.secret` | `services::email::EmailService` `queue` | `services::mail_worker::MailWorker` `outgoing` | JSON `{"v": 1, "kind", …}` (`MailSecret`) | rule 3 | `mail-secret.json` |
+| Mail secret references, `mail_outbox.secret` | `services::email::EmailService` `queue` | `services::mail_worker::MailWorker` `outgoing` | JSON `{"v": 1, "kind", …}` (`MailSecret`) | rule 3 | `mail-secret.json`, `mail-secret-unnumbered.json` |
 | Mail attachments, `mail_outbox.attachments` | `services::email` | `mail_worker` `decode_attachments` | JSON list of `{filename, content_type, bytes_base64}` | additive, read field by field | `mail-attachments.json` |
+| Inbound events, `inbound_event` rows and the `{"event": id}` job each routed plugin's worker gets | `inbound::intake` | the plugins' `tap_queue_worker`, through the plugin contract | JSON `headers`, `detail`, `routed_by`; the job a JSON object | additive, frozen with the plugin contract | none: read by plugins |
+| Text messages `message_outbox`, search index changes `search_index_queue` | `services::message`, `search::index_queue` | their workers | columns only | the schema rule (section 3) | none |
 | Kernel timers, `scheduled_timer` rows owned by `kernel` | `timer::set` | `timer::TimerService` `fire` | columns; the payload goes to the handler | rule 3: no handler here means a later release's timer, left for it | none |
 | Lockout, rate limit and limit event counters: `lockout:*`, `rate:*`, `limit_events:{hour}` | `lockout`, `middleware::rate_limit`, `services::limit_events` | the same | integers, `locked`, sets of addresses | counters have no encoding to drift; a field it does not know is skipped | none |
 | Markers: `cron:lock`, `cron:search_analytics_prune`, `mail_webhook:token:{token}` | `cron`, `routes::mail_webhook` | the same | strings compared exactly or by presence | none to drift | none |

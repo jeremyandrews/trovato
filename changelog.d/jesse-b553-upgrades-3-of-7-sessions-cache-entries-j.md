@@ -21,7 +21,8 @@ three attempts.
 
 Sessions, CSRF tokens, WebAuthn challenges, recovery flows, OAuth codes and the
 device registry were already read tolerantly (unknown fields ignored), and stay
-additive only. Every shared format is listed in
+additive only. A CSRF token in a shape this release does not mint is now kept
+when a form is submitted, where it used to be pruned. Every shared format is listed in
 `docs/design/upgrades-and-probes.md` with a committed sample under
 `crates/kernel/tests/fixtures/state-formats/`, including a session taken from a
 server of the previous release, and a unit test reads each sample on every

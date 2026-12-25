@@ -955,7 +955,8 @@ async fn leave_job(pool: &PgPool, job: &ClaimedJob) -> Result<JobOutcome> {
     sqlx::query(
         "UPDATE plugin_queue \
          SET status = 'ready', attempts = GREATEST(attempts - 1, 0), \
-             next_attempt_at = $2, locked_until = 0 \
+             next_attempt_at = $2, locked_until = 0, \
+             last_error = 'written by a later release: left for its workers' \
          WHERE id = $1",
     )
     .bind(job.id)

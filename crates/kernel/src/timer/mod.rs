@@ -1471,7 +1471,8 @@ impl TimerService {
             "UPDATE scheduled_timer SET status = 'scheduled', \
              attempts = GREATEST(attempts - 1, 0), \
              run_at = clock_timestamp() + make_interval(secs => $3), claim_token = NULL, \
-             claimed_by = NULL, claimed_until = NULL, changed = now() \
+             claimed_by = NULL, claimed_until = NULL, changed = now(), \
+             last_error = 'no handler here: left for the later release that set it' \
              WHERE id = $1 AND status = 'running' AND claim_token = $2",
         )
         .bind(claimed.id)

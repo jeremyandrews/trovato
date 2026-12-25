@@ -1,10 +1,12 @@
+// Tests are allowed to use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The committed sample of every format two releases share through Redis and
 //! Postgres, each read by the code that reads it in production
 //! (`docs/design/upgrades-and-probes.md`, "Shared state across releases").
 //!
 //! A change that can no longer read a sample fails here. A format changes only
-//! by adding a sample for its new version beside the old one. The session
+//! by adding a sample for its new version beside the old one. A `-unnumbered`
+//! sample is the format as the release before numbering wrote it. The session
 //! record, which only its store can decode, is read in `state_formats_test`.
 
 use serde::de::DeserializeOwned;
@@ -33,12 +35,28 @@ fn cached<T: DeserializeOwned>(sample: &str) -> Result<(), String> {
     json::<T>(&sample[start..])
 }
 
+/// A kernel job payload this release runs, naming what `names` reads from it.
 fn kernel_job(sample: &str, names: fn(&Value) -> bool) -> Result<(), String> {
     let payload = value(sample)?;
     if crate::batch::is_later_job(&payload) || !names(&payload) {
         return Err("not a job this release runs".into());
     }
     Ok(())
+}
+
+fn batch_job(sample: &str) -> Result<(), String> {
+    kernel_job(sample, |p| crate::cron::batch_id_of(p).is_some())
+}
+
+fn gather_export_job(sample: &str) -> Result<(), String> {
+    kernel_job(sample, |p| crate::batch::job_of(p).is_some())
+}
+
+fn mail_secret(sample: &str) -> Result<(), String> {
+    if crate::services::email::is_later_secret(&value(sample)?) {
+        return Err("in a later format".into());
+    }
+    json::<crate::services::email::MailSecret>(sample)
 }
 
 const READERS: &[(&str, Reader)] = &[
@@ -51,6 +69,7 @@ const READERS: &[(&str, Reader)] = &[
         .ok_or_else(|| "no kind and site".into())
     }),
     ("cache-value.txt", cached::<Vec<String>>),
+    ("cache-value-unnumbered.txt", cached::<Vec<String>>),
     (
         "chat-history.json",
         json::<Vec<crate::services::ai_chat::ChatTurn>>,
@@ -79,9 +98,8 @@ const READERS: &[(&str, Reader)] = &[
         json::<Vec<crate::routes::flash::Message>>,
     ),
     ("form-state.json", json::<crate::form::FormState>),
-    ("gather-export-job.json", |s| {
-        kernel_job(s, |p| crate::batch::job_of(p).is_some())
-    }),
+    ("gather-export-job.json", gather_export_job),
+    ("gather-export-job-unnumbered.json", gather_export_job),
     ("gather-export-parts.json", |s| {
         if crate::batch::uris_of(&value(s)?).is_empty() {
             return Err("no part".into());
@@ -98,20 +116,15 @@ const READERS: &[(&str, Reader)] = &[
             .map(drop)
             .map_err(|e| e.to_string())
     }),
-    ("kernel-batch-job.json", |s| {
-        kernel_job(s, |p| crate::cron::batch_id_of(p).is_some())
-    }),
+    ("kernel-batch-job.json", batch_job),
+    ("kernel-batch-job-unnumbered.json", batch_job),
     ("mail-attachments.json", |s| {
         crate::services::mail_worker::decode_attachments(Some(&value(s)?))
             .map(drop)
             .map_err(|e| e.message)
     }),
-    ("mail-secret.json", |s| {
-        if crate::services::email::is_later_secret(&value(s)?) {
-            return Err("in a later format".into());
-        }
-        json::<crate::services::email::MailSecret>(s)
-    }),
+    ("mail-secret.json", mail_secret),
+    ("mail-secret-unnumbered.json", mail_secret),
     (
         "mcp-session.json",
         json::<rmcp::transport::streamable_http_server::session::SessionState>,
@@ -122,6 +135,10 @@ const READERS: &[(&str, Reader)] = &[
         json::<crate::routes::external_login::Ceremony>,
     ),
     ("page-entry.txt", cached::<crate::cache::page::Entry>),
+    (
+        "page-entry-unnumbered.txt",
+        cached::<crate::cache::page::Entry>,
+    ),
     (
         "recovery-flow.json",
         json::<crate::services::recovery_flow::RecoveryFlow>,
