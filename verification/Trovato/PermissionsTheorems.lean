@@ -24,11 +24,6 @@ theorem mem_effective {p : Principal} {g : RoleGrants} {perm : String} :
     perm ∈ effectivePermissions p g ↔ perm ∈ roleUnion p g ∧ p.inScope perm = true := by
   simp [effectivePermissions, Principal.effectivePermissions, roleUnion]
 
-theorem contains_effective {p : Principal} {g : RoleGrants} {perm : String} :
-    (p.effectivePermissions g).contains perm = true ↔
-      perm ∈ roleUnion p g ∧ p.inScope perm = true := by
-  rw [List.contains_iff_mem]; exact mem_effective
-
 /-- `may`, unfolded into its three cases. -/
 theorem may_eq (p : Principal) (g : RoleGrants) (perm : String) :
     may p g perm =
@@ -74,30 +69,47 @@ theorem scopeGrants_mono {c c' : Scope} (h : c'.rank ≤ c.rank) {perm : String}
     (g : scopeGrants c' perm = true) : scopeGrants c perm = true := by
   unfold scopeGrants at *; simp at *; omega
 
+/-- The token `narrow` is no wider than the token `wide`: whatever ceiling
+`narrow` reaches, `wide` reaches one at least as high (`Scope.rank`, the order
+`scope_grants` reads). Dropping scopes from a list is one way to narrow
+(`noWider_of_sub`); replacing a scope with a lower one, `content:write` with
+`content:read` or `full` with `content:write`, is another. -/
+def noWider (narrow wide : List Scope) : Prop :=
+  ∀ c', ceilingOf narrow = some c' → ∃ c, ceilingOf wide = some c ∧ c'.rank ≤ c.rank
+
+theorem noWider_of_sub {s s' : List Scope} (sub : ∀ x ∈ s', x ∈ s) : noWider s' s :=
+  fun _ h => ceilingOf_mono sub h
+
 /-- A narrower token's scope is within the wider one's. -/
-theorem inScope_mono {k : Kind} {s s' : List Scope} (sub : ∀ x ∈ s', x ∈ s) {perm : String}
+theorem inScope_mono_ceiling {k : Kind} {s s' : List Scope} (le : noWider s' s) {perm : String}
     (h : (Principal.mk k (some s')).inScope perm = true) :
     (Principal.mk k (some s)).inScope perm = true := by
   simp only [inScope, ceiling, Option.bind] at h ⊢
   cases hc' : ceilingOf s' with
   | none => simp [hc'] at h
   | some c' =>
-    obtain ⟨c, hc, hle⟩ := ceilingOf_mono sub hc'
+    obtain ⟨c, hc, hle⟩ := le c' hc'
     simp [hc'] at h; simp [hc]; exact scopeGrants_mono hle h
 
-theorem ceilingOf_full_mono {s s' : List Scope} (sub : ∀ x ∈ s', x ∈ s)
+theorem inScope_mono {k : Kind} {s s' : List Scope} (sub : ∀ x ∈ s', x ∈ s) {perm : String}
+    (h : (Principal.mk k (some s')).inScope perm = true) :
+    (Principal.mk k (some s)).inScope perm = true :=
+  inScope_mono_ceiling (noWider_of_sub sub) h
+
+theorem ceilingOf_full_mono {s s' : List Scope} (le : noWider s' s)
     (h : ceilingOf s' = some .Full) : ceilingOf s = some .Full := by
-  obtain ⟨c, hc, hle⟩ := ceilingOf_mono sub h
+  obtain ⟨c, hc, hle⟩ := le _ h
   cases c <;> simp_all [Scope.rank]
 
-theorem isAdmin_mono {k : Kind} {s s' : List Scope} (sub : ∀ x ∈ s', x ∈ s)
+theorem isAdmin_mono_ceiling {k : Kind} {s s' : List Scope} (le : noWider s' s)
     (h : (Principal.mk k (some s')).isAdmin = true) : (Principal.mk k (some s)).isAdmin = true := by
   simp only [isAdmin, unrestricted, ceiling, isAdminKind, Option.isNone, Option.bind,
     Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h ⊢
   refine ⟨h.1, Or.inr ?_⟩
   rcases h.2 with h2 | h2
   · simp at h2
-  · exact ceilingOf_full_mono sub h2
+  · exact ceilingOf_full_mono le h2
+
 
 theorem adminKind_of_isAdmin {p : Principal} (h : p.isAdmin = true) : p.isAdminKind = true := by
   simp [isAdmin] at h; exact h.1
@@ -236,29 +248,41 @@ theorem admin_bypass_allows (p : Principal) (g : RoleGrants) (h : p.bypassesAcce
 
 /-! ## Theorem 4: narrowing a scope is monotone -/
 
-/-- A narrower token, one whose scopes are all among a wider token's, never yields more: its effective permissions are among the wider's, and whatever it may do, the wider may do. -/
-theorem narrower_scope_never_more (k : Kind) (g : RoleGrants) (wide narrow : List Scope)
-    (sub : ∀ s ∈ narrow, s ∈ wide) (perm : String) :
+/-- A narrower token, one whose ceiling is no higher than a wider token's, never yields more: its effective permissions are among the wider's, and whatever it may do, the wider may do. -/
+theorem narrower_ceiling_never_more (k : Kind) (g : RoleGrants) (wide narrow : List Scope)
+    (le : noWider narrow wide) (perm : String) :
     (perm ∈ effectivePermissions ⟨k, some narrow⟩ g → perm ∈ effectivePermissions ⟨k, some wide⟩ g)
     ∧ (may ⟨k, some narrow⟩ g perm = true → may ⟨k, some wide⟩ g perm = true) := by
   have same : roleUnion ⟨k, some narrow⟩ g = roleUnion ⟨k, some wide⟩ g := rfl
   refine ⟨fun h => ?_, fun h => ?_⟩
-  · rw [mem_effective] at h ⊢; rw [← same]; exact ⟨h.1, inScope_mono sub h.2⟩
+  · rw [mem_effective] at h ⊢; rw [← same]; exact ⟨h.1, inScope_mono_ceiling le h.2⟩
   · cases hw : (Principal.mk k (some wide)).isAdmin
     · have hn : (Principal.mk k (some narrow)).isAdmin = false := by
         cases hn : (Principal.mk k (some narrow)).isAdmin
         · rfl
-        · rw [isAdmin_mono sub hn] at hw; cases hw
+        · rw [isAdmin_mono_ceiling le hn] at hw; cases hw
       have kind : (Principal.mk k (some narrow)).isAdminKind
           = (Principal.mk k (some wide)).isAdminKind := rfl
       rw [may_eq] at h ⊢
       simp only [hn, hw, Bool.false_eq_true, ite_false] at h ⊢
       cases hs : (Principal.mk k (some narrow)).inScope perm
       · simp [hs] at h
-      · have hs' := inScope_mono sub hs
+      · have hs' := inScope_mono_ceiling le hs
         simp only [hs, hs', Bool.true_eq_false, ite_false] at h ⊢
         rw [← kind, ← same]; exact h
     · simp [may_eq, hw]
+
+/-- A narrower token, one whose scopes are all among a wider token's, never yields more: its effective permissions are among the wider's, and whatever it may do, the wider may do. -/
+theorem narrower_scope_never_more (k : Kind) (g : RoleGrants) (wide narrow : List Scope)
+    (sub : ∀ s ∈ narrow, s ∈ wide) (perm : String) :
+    (perm ∈ effectivePermissions ⟨k, some narrow⟩ g → perm ∈ effectivePermissions ⟨k, some wide⟩ g)
+    ∧ (may ⟨k, some narrow⟩ g perm = true → may ⟨k, some wide⟩ g perm = true) :=
+  narrower_ceiling_never_more k g wide narrow (noWider_of_sub sub) perm
+
+/-- Replacing a scope with a lower one narrows: `content:read` is no wider than `content:write`, and `content:write` no wider than `full`. -/
+theorem lower_scope_noWider :
+    noWider [.ContentRead] [.ContentWrite] ∧ noWider [.ContentWrite] [.Full] := by
+  constructor <;> intro c' h <;> simp [ceilingOf] at h <;> subst h <;> simp [ceilingOf, Scope.rank]
 
 /-- Any token yields no more than the same principal acting without one. -/
 theorem token_never_widens_session (k : Kind) (g : RoleGrants) (scopes : List Scope) (perm : String) :

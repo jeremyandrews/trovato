@@ -18,6 +18,25 @@ item the viewer may view uses).
 namespace Trovato
 open Trovato.Access Trovato.Permissions
 
+/-- The permission the media rule's any step reads for operation `op`:
+`access media overview` or `edit any media` for a view, `edit any media` for an
+update, `delete any media` for a delete (`media_op`). -/
+def mediaAnyReads (op perm : String) : Prop :=
+  match op with
+  | "view" => perm = ACCESS_MEDIA_OVERVIEW ∨ perm = EDIT_ANY_MEDIA
+  | "update" | "edit" => perm = EDIT_ANY_MEDIA
+  | "delete" => perm = DELETE_ANY_MEDIA
+  | _ => False
+
+/-- The permission the media rule's own step reads for operation `op`:
+`edit own media` for an update, `delete own media` for a delete. The author's
+view reads none. -/
+def mediaOwnReads (op perm : String) : Prop :=
+  match op with
+  | "update" | "edit" => perm = EDIT_OWN_MEDIA
+  | "delete" => perm = DELETE_OWN_MEDIA
+  | _ => False
+
 /-- The site permission `perm` is the one the allowing step `step` read, for
 operation `op` on an item of type `itemType`. Steps that read no site
 permission relate to none. -/
@@ -27,10 +46,22 @@ def stepReads (op itemType : String) : AccessStep → String → Prop
   | .RoleOwn, perm => ∃ gr ∈ ROLE_GRANTS, gr.own = true ∧ perm = gr.permission op itemType
   | .RoleOwnUnpublished, perm => perm = VIEW_OWN_UNPUBLISHED
   | .MediaAdminister, perm => perm = ADMINISTER_MEDIA
-  | .MediaAny, perm => perm = ACCESS_MEDIA_OVERVIEW ∨ perm = EDIT_ANY_MEDIA ∨ perm = DELETE_ANY_MEDIA
-  | .MediaOwn, perm => perm = EDIT_OWN_MEDIA ∨ perm = DELETE_OWN_MEDIA
+  | .MediaAny, perm => mediaAnyReads op perm
+  | .MediaOwn, perm => mediaOwnReads op perm
   | .MediaCreate, perm => perm = CREATE_MEDIA
   | _, _ => False
+
+/-- A media step reads only its own operation's permission: a delete allowed by the any step read `delete any media`, never `edit any media`, and an update allowed by the own step read `edit own media`, never `delete own media`. -/
+theorem stepReads_media_by_operation (itemType : String) :
+    ¬ stepReads "delete" itemType .MediaAny EDIT_ANY_MEDIA
+    ∧ ¬ stepReads "delete" itemType .MediaAny ACCESS_MEDIA_OVERVIEW
+    ∧ ¬ stepReads "update" itemType .MediaAny DELETE_ANY_MEDIA
+    ∧ ¬ stepReads "view" itemType .MediaAny DELETE_ANY_MEDIA
+    ∧ ¬ stepReads "update" itemType .MediaOwn DELETE_OWN_MEDIA
+    ∧ ¬ stepReads "delete" itemType .MediaOwn EDIT_OWN_MEDIA
+    ∧ ¬ stepReads "view" itemType .MediaOwn EDIT_OWN_MEDIA := by
+  simp [stepReads, mediaAnyReads, mediaOwnReads, EDIT_ANY_MEDIA, DELETE_ANY_MEDIA,
+    ACCESS_MEDIA_OVERVIEW, EDIT_OWN_MEDIA, DELETE_OWN_MEDIA]
 
 /-- When the media rule allows, either the step read a site permission the
 viewer holds, or it is one of the media rule's two grants that read none: the
@@ -47,15 +78,15 @@ theorem step_media_reads (f : AccessFacts) (h : (step_media f).allowed = true) :
   · rename_i hs; simp only [hs]
     unfold media_op at h ⊢; split at h <;> rename_i hop
     · unfold media_view at h ⊢; repeat' split at h
-      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads]
+      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads, mediaAnyReads, mediaOwnReads]
     · unfold media_create at h ⊢; repeat' split at h
-      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads]
+      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads, mediaAnyReads, mediaOwnReads]
     · unfold media_write at h ⊢; repeat' split at h
-      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads]
+      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads, mediaAnyReads, mediaOwnReads]
     · unfold media_write at h ⊢; repeat' split at h
-      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads]
+      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads, mediaAnyReads, mediaOwnReads]
     · unfold media_write at h ⊢; repeat' split at h
-      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads]
+      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads, mediaAnyReads, mediaOwnReads]
     · simp [AccessDecision.deny] at h
 
 theorem viewer_has {p : Principal} {g : RoleGrants} {f : AccessFacts} {perm : String}
@@ -135,17 +166,15 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
         have e : (fun gr : RoleGrant => gr.own == false) = (fun gr => !gr.own) := by
           funext gr; cases gr.own <;> rfl
         rw [e]; exact ha
-      simp only [List.any_eq_true, List.mem_filter, beq_iff_eq] at ha'
-      obtain ⟨gr, ⟨hm, ho⟩, hh⟩ := ha'
-      exact site _ (by rw [hr]; exact ⟨gr, hm, ho, rfl⟩) hh
+      obtain ⟨perm, hs, hv⟩ := any_held ha'
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨perm, by rw [hr]; exact hs, hv⟩))))
     · have ho' : (ROLE_GRANTS.filter (fun gr => gr.own == true)).any (fun gr =>
           has_permission f.viewer (gr.permission f.operation f.item.item_type)) = true := by
         have e : (fun gr : RoleGrant => gr.own == true) = (fun gr => gr.own) := by
           funext gr; cases gr.own <;> rfl
         rw [e]; exact ho
-      simp only [List.any_eq_true, List.mem_filter, beq_iff_eq] at ho'
-      obtain ⟨gr, ⟨hm, ho⟩, hh⟩ := ho'
-      exact site _ (by rw [hr]; exact ⟨gr, hm, ho, rfl⟩) hh
+      obtain ⟨perm, hs, hv⟩ := any_held ho'
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨perm, by rw [hr]; exact hs, hv⟩))))
     · exact site VIEW_OWN_UNPUBLISHED (by rw [hr]; rfl) hv
     · rw [hr] at allowed; cases allowed
 

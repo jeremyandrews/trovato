@@ -28,7 +28,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use proptest::strategy::ValueTree;
+use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use trovato_kernel::access::decide::{
@@ -1113,8 +1114,16 @@ fn principal_json(p: &Principal) -> serde_json::Value {
     let token = p
         .token
         .as_ref()
-        .map(|s| s.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+        .map(|s| s.iter().map(|s| scope_name(*s)).collect::<Vec<_>>());
     serde_json::json!({ "kind": kind, "roles": roles, "token": token })
+}
+
+/// A scope's stored name. Exhaustive, like [`principal_json`], so a new
+/// [`Scope`] fails to build here until the model learns it.
+fn scope_name(s: Scope) -> &'static str {
+    match s {
+        Scope::ContentRead | Scope::ContentWrite | Scope::Full => s.as_str(),
+    }
 }
 
 fn principal_role_ids() -> Vec<RoleId> {
@@ -1225,6 +1234,129 @@ fn viewer_of_principal(p: &Principal, g: &RoleGrants, base: &ViewerFacts) -> Vie
     model
 }
 
+/// The Rust decision for `principal` under `grants` on `facts`, its viewer
+/// built from the permission model.
+fn rust_decision_for_principal(
+    principal: &Principal,
+    grants: &RoleGrants,
+    facts: &AccessFacts,
+) -> AccessDecision {
+    let viewer = viewer_of_principal(principal, grants, &facts.viewer);
+    decide_item_access(&AccessFacts {
+        viewer,
+        ..facts.clone()
+    })
+}
+
+/// Asks the oracle for the same case and says how the answers differ, if
+/// they do.
+fn compare_with_lean(
+    oracle: &mut Oracle,
+    principal: &Principal,
+    grants: &RoleGrants,
+    facts: &AccessFacts,
+    rust: &AccessDecision,
+) -> Result<(), String> {
+    let line = serde_json::json!({
+        "principal": principal_json(principal),
+        "role_grants": grants.iter().map(|(r, ps)| serde_json::json!([r, ps])).collect::<Vec<_>>(),
+        "facts": facts,
+    });
+    let lean = oracle.ask_line(&line.to_string());
+    let rust_json = serde_json::to_value(rust).expect("decision serializes");
+    if lean == rust_json {
+        Ok(())
+    } else {
+        Err(format!(
+            "the Rust rule and the Lean model disagree for a principal\n  Rust: {rust_json}\n  Lean: {lean}\n  case: {line}"
+        ))
+    }
+}
+
+/// The row of the per kind counts: anonymous, user, admin, system.
+fn kind_index(principal: &Principal) -> usize {
+    match principal.kind {
+        Kind::Anonymous => 0,
+        Kind::User { .. } => 1,
+        Kind::Admin { .. } => 2,
+        Kind::System { .. } => 3,
+    }
+}
+
+/// Whether a token holder was allowed by one of its roles' grants.
+fn token_allowed_by_role(principal: &Principal, rust: &AccessDecision) -> bool {
+    principal.token.is_some() && matches!(rust.step, AccessStep::RoleAny | AccessStep::RoleOwn)
+}
+
+/// Every principal kind and deciding step pair that must be compared with the
+/// model, and a token holder allowed by a role grant, each found by a search
+/// with a fixed seed so the cases are the same on every run, then decided by
+/// Rust and Lean alike. The random comparison above reaches each of these only
+/// by chance at a small case count; this one reaches each every time.
+#[test]
+fn every_principal_kind_and_deciding_step_is_compared() {
+    let Some(mut oracle) = Oracle::with_args(&["--access-principal"]) else {
+        return;
+    };
+    const WANTED: &[(usize, AccessStep)] = &[
+        (0, AccessStep::PublishedFastPath),
+        (0, AccessStep::NoGrant),
+        (1, AccessStep::PublishedFastPath),
+        (1, AccessStep::RoleAny),
+        (1, AccessStep::RoleOwn),
+        (1, AccessStep::NoGrant),
+        (2, AccessStep::Bypass),
+        (3, AccessStep::RoleAny),
+        (3, AccessStep::NoGrant),
+    ];
+    // The search reads only the Rust; it finds every case well inside this.
+    const DRAWS: usize = 200_000;
+    let strategy = (access_principal(), role_grants_map(), facts());
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]),
+    );
+    let mut found: Vec<Option<(Principal, RoleGrants, AccessFacts)>> = vec![None; WANTED.len()];
+    let mut token_case = None;
+    for _ in 0..DRAWS {
+        if found.iter().all(Option::is_some) && token_case.is_some() {
+            break;
+        }
+        let (principal, grants, facts) = strategy
+            .new_tree(&mut runner)
+            .expect("the generators always produce a value")
+            .current();
+        let rust = rust_decision_for_principal(&principal, &grants, &facts);
+        let key = (kind_index(&principal), rust.step);
+        if let Some(i) = WANTED.iter().position(|w| *w == key)
+            && found[i].is_none()
+        {
+            found[i] = Some((principal.clone(), grants.clone(), facts.clone()));
+        }
+        if token_case.is_none() && token_allowed_by_role(&principal, &rust) {
+            token_case = Some((principal, grants, facts));
+        }
+    }
+    let token_case =
+        token_case.expect("the search should find a token holder allowed by a role grant");
+    for (case, (kind, step)) in found.into_iter().zip(WANTED) {
+        let (principal, grants, facts) = case.unwrap_or_else(|| {
+            panic!("the search should find principal kind {kind} decided by {step:?}")
+        });
+        let rust = rust_decision_for_principal(&principal, &grants, &facts);
+        assert_eq!(rust.step, *step);
+        if let Err(e) = compare_with_lean(&mut oracle, &principal, &grants, &facts, &rust) {
+            panic!("{e}");
+        }
+    }
+    let (principal, grants, facts) = token_case;
+    let rust = rust_decision_for_principal(&principal, &grants, &facts);
+    assert!(token_allowed_by_role(&principal, &rust));
+    if let Err(e) = compare_with_lean(&mut oracle, &principal, &grants, &facts, &rust) {
+        panic!("{e}");
+    }
+}
+
 #[test]
 fn the_rust_rule_and_the_lean_model_agree_for_generated_principals() {
     let Some(oracle) = Oracle::with_args(&["--access-principal"]) else {
@@ -1243,37 +1375,13 @@ fn the_rust_rule_and_the_lean_model_agree_for_generated_principals() {
     let result = runner.run(
         &(access_principal(), role_grants_map(), facts()),
         |(principal, grants, facts)| {
-            let viewer = viewer_of_principal(&principal, &grants, &facts.viewer);
-            let rust = decide_item_access(&AccessFacts {
-                viewer,
-                ..facts.clone()
-            });
-            let line = serde_json::json!({
-                "principal": principal_json(&principal),
-                "role_grants": grants.iter().map(|(r, ps)| serde_json::json!([r, ps])).collect::<Vec<_>>(),
-                "facts": facts,
-            });
-            let lean = oracle.borrow_mut().ask_line(&line.to_string());
-            let kind = match principal.kind {
-                Kind::Anonymous => 0,
-                Kind::User { .. } => 1,
-                Kind::Admin { .. } => 2,
-                Kind::System { .. } => 3,
-            };
-            counts.borrow_mut()[kind][step_index(rust.step)] += 1;
-            if principal.token.is_some()
-                && matches!(rust.step, AccessStep::RoleAny | AccessStep::RoleOwn)
-            {
+            let rust = rust_decision_for_principal(&principal, &grants, &facts);
+            counts.borrow_mut()[kind_index(&principal)][step_index(rust.step)] += 1;
+            if token_allowed_by_role(&principal, &rust) {
                 *tokens_allowed_by_role.borrow_mut() += 1;
             }
-            let rust_json = serde_json::to_value(rust).expect("decision serializes");
-            if lean == rust_json {
-                Ok(())
-            } else {
-                Err(TestCaseError::fail(format!(
-                    "the Rust rule and the Lean model disagree for a principal\n  Rust: {rust_json}\n  Lean: {lean}\n  case: {line}"
-                )))
-            }
+            compare_with_lean(&mut oracle.borrow_mut(), &principal, &grants, &facts, &rust)
+                .map_err(TestCaseError::fail)
         },
     );
     if let Err(e) = result {
@@ -1295,26 +1403,4 @@ fn the_rust_rule_and_the_lean_model_agree_for_generated_principals() {
     }
     let tokens = tokens_allowed_by_role.into_inner();
     println!("  a token holder allowed by a role grant: {tokens}");
-    if total >= 1000 {
-        for (kind, step) in [
-            (0, AccessStep::PublishedFastPath),
-            (0, AccessStep::NoGrant),
-            (1, AccessStep::PublishedFastPath),
-            (1, AccessStep::RoleAny),
-            (1, AccessStep::RoleOwn),
-            (1, AccessStep::NoGrant),
-            (2, AccessStep::Bypass),
-            (3, AccessStep::RoleAny),
-            (3, AccessStep::NoGrant),
-        ] {
-            assert!(
-                counts[kind][step_index(step)] > 0,
-                "the generator should give principal kind {kind} decided by {step:?}"
-            );
-        }
-        assert!(
-            tokens > 0,
-            "the generator should give a token holder allowed by a role grant"
-        );
-    }
 }

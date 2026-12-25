@@ -464,10 +464,14 @@ modeled: only the step from scope to permissions.
    administrator (`no_bypass_outside_admin`); an administrator through a
    narrower token has no bypass and may do what that scope grants
    (`narrow_admin_holds_only_its_scope`).
-4. **Narrowing a scope is monotone** (`narrower_scope_never_more`). A token
-   whose scopes are all among another's never yields an effective permission
-   or a `may` the wider one lacks, and no token yields more than the same
-   principal's session (`token_never_widens_session`).
+4. **Narrowing a scope is monotone** (`narrower_ceiling_never_more`). A token
+   whose ceiling is no higher than another's (`noWider`, the order of
+   `Scope.rank` that `scope_grants` reads) never yields an effective permission
+   or a `may` the wider one lacks. Narrowing covers both dropping scopes from
+   the list (`narrower_scope_never_more`, through `noWider_of_sub`) and
+   replacing a scope with a lower one, `content:write` with `content:read` or
+   `full` with `content:write` (`lower_scope_noWider`). No token yields more
+   than the same principal's session (`token_never_widens_session`).
 
 `Trovato/Main.lean` composes the two models:
 
@@ -481,8 +485,11 @@ modeled: only the step from scope to permissions.
   view uses (`MediaUsedBy`), or the step that allowed read a site permission
   (`stepReads`: `access content` for the published fast path, a `ROLE_GRANTS`
   permission for the role steps, `view own unpublished content` for its step,
-  and the media rule's `administer media`, `access media overview`, `create
-  media` and its any and own edit and delete permissions) that one of the principal's
+  and the media rule's `administer media`, `create media` and, for the
+  operation at hand only, its any and own permissions: `access media overview`
+  or `edit any media` for a view, `edit any media` or `edit own media` for an
+  update, `delete any media` or `delete own media` for a delete, which
+  `stepReads_media_by_operation` pins) that one of the principal's
   roles grants, that its token's scope allows, and that `may` allows. The
   anonymous visitor has no bypass, so its site permission is always one the
   site configured for the anonymous role, and it is nobody's author
@@ -491,6 +498,25 @@ modeled: only the step from scope to permissions.
   item are configured outside the site role table and are not narrowed by a token's scope inside the access rule; the
   tool invoker refuses writes to a token without `content:write`
   (`tools::invoke`), which is not modeled here.
+
+  The four named paths that read no site permission cannot be dropped from the
+  theorem: the access rule allows through them with no permission held, so the
+  shorter statement (an in scope role permission or the bypass, nothing else)
+  is false of the Rust and of the model alike. For example, a signed in user
+  with an empty token and no role grants is allowed a published item whose
+  stage is readable and whose groups govern nothing when a plugin answers
+  Grant (`PluginGrant`), and the author of a media item may view it with no
+  permission at all (`MediaOwn`).
+
+  The access rule reads the viewer's permission set, not `may` itself. The two
+  agree for every principal but one: an administrator through a token
+  narrower than `full`, for whom `may` allows everything the scope grants,
+  while the access rule sees only the role grants the scope keeps. The Rust
+  does the same (`has_permission` in `crates/kernel/src/access/decide.rs`
+  reads `ViewerFacts::permissions`, the `effective_rights` set), so the model
+  mirrors it, and such an administrator gets no more from the access rule than
+  its roles grant within the scope.
+
 
 ### How it is held to the Rust
 
@@ -513,7 +539,12 @@ permission model, checks it against the request path itself (the role union
 in a `UserContext`, narrowed by `effective_rights` and read by
 `ViewerFacts::of`), and compares `decide_item_access` on it with the oracle.
 The earlier facts based test stays, so arbitrary viewer facts are still
-compared too.
+compared too. `every_principal_kind_and_deciding_step_is_compared` searches the
+same generators with a fixed seed, on the Rust alone, for one case of each
+principal kind and deciding step pair that matters (a user allowed by an own
+grant, the background principal by an any grant, a token holder by a role
+grant, and the rest) and compares each with the oracle, so every run covers
+them whatever its case count.
 
 ## Building and running locally
 
