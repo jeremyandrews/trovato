@@ -69,6 +69,9 @@ await setStickyBar(browser, info, true);
 try {
   for (const width of [390, 1440]) {
     const { context, page } = await open(TOWNS, width);
+    // Scrolled to first, as a visitor does: the sticky bar is then in place.
+    await show(page, 0, 4).scrollIntoViewIfNeeded();
+    await settle(page);
     await show(page, 0, 4).click();
     await settle(page);
     await shoot(page, `list-and-map-selected-${width}`);
