@@ -535,14 +535,18 @@ impl GroupPredicate {
 
     /// `template` over `values` as SQL text.
     fn rendered(&self, template: &str, values: &[Value]) -> String {
-        render(Expr::cust_with_exprs(
+        let sql = render(Expr::cust_with_values(
             template.to_string(),
-            values.iter().map(|value| match (value, self.viewer_at) {
-                // The one uuid a predicate binds is the viewer's.
-                (Value::Uuid(_), Some(param)) => Expr::cust(param),
-                (value, _) => Expr::val(value.clone()).into(),
-            }),
-        ))
+            values.to_vec(),
+        ));
+        let Some(param) = self.viewer_at else {
+            return sql;
+        };
+        // The one uuid a predicate binds is the viewer's, and no name is one.
+        match values.iter().find(|v| matches!(v, Value::Uuid(_))) {
+            Some(id) => sql.replace(&render(Expr::val(id.clone()).into()), param),
+            None => sql,
+        }
     }
 
     /// The expression Gather adds to its query.
