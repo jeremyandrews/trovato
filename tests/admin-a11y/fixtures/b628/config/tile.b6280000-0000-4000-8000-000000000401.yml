@@ -1,0 +1,17 @@
+id: b6280000-0000-4000-8000-000000000401
+machine_name: b628_bar
+label: Places
+region: sticky_bar
+tile_type: custom_html
+config:
+  body: '<p class="sticky-bar__title">Places to visit</p>'
+  format: filtered_html
+visibility:
+  paths:
+  - /gather/b628_places
+weight: 0
+status: 1
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1767225600
+changed: 1767225600

@@ -177,7 +177,25 @@ pub fn located(
     settings: &Map<String, Value>,
     values: &[Value],
 ) -> Vec<(Point, String)> {
-    let label_field = sibling(input, settings, "label_field")
+    located_by(
+        &|key| sibling(input, settings, key).cloned(),
+        &input.item.title,
+        settings,
+        values,
+    )
+}
+
+/// [`located`] over any row: `sibling` gives the value of the field a
+/// setting names, `None` where the viewer may not see it, and `title` names
+/// a place nothing else does.
+pub(crate) fn located_by(
+    sibling: &dyn Fn(&str) -> Option<Value>,
+    title: &str,
+    settings: &Map<String, Value>,
+    values: &[Value],
+) -> Vec<(Point, String)> {
+    let label_field = sibling("label_field")
+        .as_ref()
         .and_then(stored_text)
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty());
@@ -188,8 +206,8 @@ pub fn located(
         .get("latitude_field")
         .and_then(Value::as_str)
         .is_some_and(|name| !name.trim().is_empty());
-    let latitude = sibling(input, settings, "latitude_field").and_then(number);
-    let longitude = sibling(input, settings, "longitude_field").and_then(number);
+    let latitude = sibling("latitude_field").as_ref().and_then(number);
+    let longitude = sibling("longitude_field").as_ref().and_then(number);
 
     let points: Vec<(Point, Option<String>)> = if names_latitude || !values.iter().any(is_point) {
         // Numbers (`43.1`, or `{"value": 43.1}` as a Float may be stored):
@@ -216,7 +234,7 @@ pub fn located(
             let label = label_field
                 .clone()
                 .or(own_label)
-                .unwrap_or_else(|| input.item.title.clone());
+                .unwrap_or_else(|| title.to_string());
             (point, label)
         })
         .collect()
