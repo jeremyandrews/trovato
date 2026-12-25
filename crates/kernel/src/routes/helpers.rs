@@ -333,6 +333,24 @@ pub async fn inject_site_context_for(
     context: &mut tera::Context,
     path: &str,
 ) {
+    inject_site_context_with_sections(state, session, viewer, context, path, None).await;
+}
+
+/// [`inject_site_context_for`] for a route that draws a body of its own (a
+/// gather page, a page a plugin draws) whose headings a section menu tile may
+/// list: `sections` holds the body, anchored only if a tile asks for its
+/// headings. The route then draws its page from
+/// [`crate::content::headings::PageSections::into_parts`] and, when headings
+/// were asked for, passes the finished page through
+/// [`crate::content::headings::settle`].
+pub async fn inject_site_context_with_sections(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    context: &mut tera::Context,
+    path: &str,
+    sections: Option<&crate::content::headings::PageSections>,
+) {
     // Load site name and slogan in a single query: on a site's own host,
     // the site's own name and slogan.
     let all_config = SiteConfig::all_shown_here(state.db()).await;
@@ -643,6 +661,7 @@ pub async fn inject_site_context_for(
         translations: translations.as_deref(),
         current_item: current_item.as_ref(),
         headings: headings.as_deref(),
+        sections,
         route_args: route_args.as_ref(),
         assets: &tile_assets,
         visitor_chat,
@@ -653,9 +672,19 @@ pub async fn inject_site_context_for(
     // theme's regions in order, for a template that wants their labels.
     let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
     let theme_regions = state.theme().front_regions(tenant);
+    // The `sticky_bar` region is drawn only inside the bar (templates/
+    // page.html, and a theme's own copy of its block), so with the bar off
+    // its tiles are not rendered at all: a section menu placed there anchors
+    // no headings and loads no module on a page that cannot show it.
+    let sticky_bar = state.theme().current_settings().sticky_bar;
+    let drawn_regions: Vec<crate::theme::regions::Region> = theme_regions
+        .iter()
+        .filter(|region| sticky_bar || region.name != "sticky_bar")
+        .cloned()
+        .collect();
     let rendered = state
         .tiles()
-        .render_regions(&theme_regions, LIVE_STAGE_ID, path, &tile_render)
+        .render_regions(&drawn_regions, LIVE_STAGE_ID, path, &tile_render)
         .await
         .unwrap_or_default();
     // The four variables themes read before regions were declared. They go
