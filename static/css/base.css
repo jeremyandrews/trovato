@@ -1702,7 +1702,7 @@ pre .tok-comment { color: var(--code-comment); }
    stretched over the lens, so a click anywhere on it opens the item, while
    there is one link to it in the page and in the tab order. Every other link
    or control in the card is raised above it and stays reachable. */
-.spread--card-links .lens {
+.spread--card-links .lens:not(.lens .lens) {
     position: relative;
     isolation: isolate;
 }
@@ -1715,7 +1715,9 @@ pre .tok-comment { color: var(--code-comment); }
     border-radius: inherit;
 }
 
-.spread--card-links .lens :is(a:not(.lens__card-link), button, input, select, textarea, summary, audio, video, iframe) {
+/* No weight in the cascade: a control that has a place of its own (a map's
+   popup button) keeps it. A map is raised whole, so it can be dragged. */
+:where(.spread--card-links .lens) :where(a:not(.lens__card-link), button, input, select, textarea, label, summary, audio, video, iframe, .map__canvas):where(:not(.map__canvas *)) {
     position: relative;
     z-index: 2;
 }

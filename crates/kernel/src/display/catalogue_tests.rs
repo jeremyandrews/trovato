@@ -365,7 +365,13 @@ fn cases() -> Vec<Case> {
         // only content: the link is then named by the item's title.
         case("image", FieldType::File, json!(IMAGE_2))
             .settings(json!({ "link": "item" }))
-            .html(&["alt=\"Item "]),
+            .html(&["alt=\"Item "])
+            .absent(&["visually-hidden"]),
+        // With one, the link to the item is named by the title as well, so
+        // two items showing one photo are two names.
+        case("image", FieldType::File, json!(IMAGE))
+            .settings(json!({ "link": "item" }))
+            .html(&["alt=\"Boats at dawn\"", "<span class=\"visually-hidden\">: Item 0193</span></a>"]),
         case("image", FieldType::File, json!(PDF))
             .plan(&["[]"])
             .absent(&["<img"]),

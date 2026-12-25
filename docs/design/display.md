@@ -703,7 +703,7 @@ in lists, as [themes.md](themes.md) specifies today; no per theme lens is
 needed.
 
 **The width of a cell.** `cell_width` is a closed grammar, checked when a
-declaration loads and when a display is saved:
+declaration loads and when the builder saves a display:
 
 ```
 cell_width = part | { breakpoint: part, … }     # "base" is required in the map
@@ -725,7 +725,10 @@ three widths are multiplied for an image's `sizes`:
    `two_column`), and of every lens it is nested in.
 
 Gaps and padding are left out, so `sizes` errs wide: a browser may fetch one
-width more than it needs, never one too few.
+width more than it needs, never one too few. The one exception is a reader who
+changed their browser's own text size: the widths are written in pixels, for
+the usual 16, while most themes lay out in `rem`, so with larger text a cell
+can be wider than `sizes` says.
 
 **Items per page.** A display may let the visitor choose the page's size from
 a closed list the site builder writes:
@@ -1419,7 +1422,8 @@ maps to the same statements and plugin calls.
   a `full` pager when it had none or `show_more`, because a pager must reach
   the rest. A gather with an `offset` pages inside a window of the cap's size.
   Tiles, feeds and the JSON API ignore the parameter. A gather whose own
-  exposed filter is called `per_page` cannot offer sizes.
+  exposed filter is called `per_page` offers none: the builder refuses the
+  pair, and an imported one keeps the filter.
 - **Empty texts.** Only a visitor's own filter counts: a value from the
   address's path (a topic page's topic) is what the page is about. A gather
   with no `no_matches_text` says "Nothing matches your filters." when a filter
@@ -1433,7 +1437,8 @@ maps to the same statements and plugin calls.
   `.tile__title`, never the element.
 - **The builder** has a "Whole card is a link" box, the no matches text and
   the page sizes; `cell_width` and `translations` are written by configuration
-  import only.
+  import only. An import is not checked against the grammar, so a value it
+  brings in is read as any stored one is.
 
 ---
 

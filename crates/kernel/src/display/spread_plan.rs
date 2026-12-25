@@ -1392,7 +1392,7 @@ mod tests {
             cache_key(&base(), &context(ContentRegion::viewport()), "en"),
             cache_key(
                 &base(),
-                &context(ContentRegion::page(Some(1200), &[(769, 340)]))
+                &context(ContentRegion::page(Some(1200), &[(769, 340)])),
                 "en",
             ),
         );

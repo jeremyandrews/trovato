@@ -667,6 +667,33 @@ test.describe('page sizes, empty texts and card links (B478l)', () => {
     });
     expect(met).toEqual({ photo: 'lens__card-link', corner: 'lens__card-link', other: 'other-link' });
 
+    // A lens nested in the card keeps its own links, and a control its own
+    // place (a map popup's button).
+    const nested = await card.evaluate((el) => {
+      const inner = document.createElement('div');
+      inner.innerHTML = '<article class="lens lens--card"><h3 class="lens__title"><a href="/inner" class="inner-link">Another item</a></h3></article>' +
+        '<div class="map__canvas" style="block-size:60px"></div>';
+      el.append(inner);
+      const at = (inside) => {
+        inside.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const box = inside.getBoundingClientRect();
+        return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      };
+      const link = at(inner.querySelector('.inner-link'))?.className;
+      const map = at(inner.querySelector('.map__canvas'))?.className;
+      // Through the stylesheet: the page's policy refuses an inline one.
+      document.styleSheets[0].insertRule('.placed-control { position: absolute; }', 0);
+      const control = document.createElement('a');
+      control.href = '#close';
+      control.className = 'placed-control';
+      inner.append(control);
+      const position = getComputedStyle(control).position;
+      inner.remove();
+      el.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      return { link, map, position };
+    });
+    expect(nested).toEqual({ link: 'inner-link', map: 'map__canvas', position: 'absolute' });
+
     // One stop for the card by keyboard, its ring drawn round the card.
     const link = card.locator('.lens__card-link');
     await link.focus();
