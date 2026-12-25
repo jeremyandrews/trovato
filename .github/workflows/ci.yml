@@ -2341,8 +2341,8 @@ jobs:
   # dependencies cached and the test binary compiling beside it for the first 6
   # to 9. Loading the cached layer is 1.5, and what follows the image (the
   # tests, the restore drill, packing) 4 to 5. Two caches keep it there, and a
-  # miss of either costs minutes: the dependency layer (see "Build the
-  # dependency layer"), 9 to 20 to compile again, and Build tests' Rust cache
+  # miss of either costs minutes: the dependency layer (see the
+  # Cluster dependency layer job), 9 to 20 to compile again, and Build tests' Rust cache
   # for the test binary, without which its 683 crates compete with the release
   # build for the runner's four cores: 13 to 22 minutes, median 16. Both missed
   # on the runs cut off at 40. The binary goes to the Flake gate too, which no
@@ -2359,8 +2359,9 @@ jobs:
     # BUDGET: to catch a hang, not to time a run. A change to a dependency always
     # takes the long path, since the cached layer no longer matches: 24 to 37
     # minutes in ten runs with the Rust cache restored, median 31, about two of
-    # it a disk reclaim that is gone (B575az), so expect 29. With the layer,
-    # expect 19 (17 to 26 in seventeen such runs, median 21, reclaim included).
+    # it a disk reclaim that is gone (B575az), so expect 29; 35 on a slow runner
+    # (run 51768766078). With the layer, expect 19 (17 to 26 in seventeen
+    # such runs, median 21, reclaim included).
     timeout-minutes: 40
     env:
       TROVATO_CLUSTER_URL: http://localhost:8095
@@ -2432,35 +2433,9 @@ jobs:
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=ghcr.io/jeremyandrews/ci-mirror/buildkit:buildx-stable-1
-      # The dependency layer (the Dockerfile's `cook` stage) is the one layer
-      # worth caching, and this step, on its own, is what writes it: only that
-      # stage goes into the cache. Written on pushes to main alone, which every
-      # pull request can read; a pull request writing its own copy would put
-      # another gigabyte against the 10 GB the repository's caches share, for
-      # each pull request. So a pull request skips this step.
-      # The layer is keyed on cargo-chef's recipe, so the Dockerfile's planner
-      # stage keeps test targets, and the manifest fields that only describe a
-      # crate, out of it: with them in it, a branch with a new test file or a
-      # reworded description matched nothing main had saved and rebuilt every
-      # dependency (B219b, B575az; scripts/ci-check-docker-recipe.sh fails if
-      # they come back).
-      - name: Build the dependency layer
-        if: github.event_name == 'push'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: cook
-          platforms: linux/amd64
-          build-args: BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror
-          cache-from: type=gha,scope=cluster-cook
-          cache-to: type=gha,scope=cluster-cook,mode=max
-      # The release Dockerfile, as before, reading the dependency layer from
-      # the cache. It names the cache itself: BuildKit reuses imported layers
-      # only in a build that asked for them, so the step above leaving the
-      # layer in the builder is not enough (run 45425763074 rebuilt all 586
-      # crates here). When the dependencies or the base image changed since
-      # main last wrote it, nothing matches and the build is the full one it
-      # always was.
+      # The release Dockerfile, reading the dependency layer the Cluster dependency
+      # layer job saves on main. When the dependencies or the base image changed
+      # since main last wrote it, nothing matches and the build is the full one.
       - name: Build the image
         uses: docker/build-push-action@v6
         with:
@@ -2530,6 +2505,56 @@ jobs:
       - name: Stop the cluster
         if: always()
         run: docker compose -f docker-compose.cluster.yml down -v
+
+  # The dependency layer (the Dockerfile's `cook` stage) is the one layer of the
+  # Cluster job's image worth caching, and this job, on its own, is what writes
+  # it: only that stage goes into the cache. On pushes to main alone, which
+  # every pull request can read; a pull request writing its own copy would put
+  # another gigabyte against the 10 GB the repository's caches share.
+  #
+  # A job of its own, not a step of Cluster (B575az): saving a new layer takes
+  # 4 to 5 minutes, and Cluster has just spent 10 to 20 compiling it then, so
+  # the step put main's runs at its limit, and a run cut off there had to start
+  # from nothing again. After a change both jobs compile the layer once; on
+  # every other push this one finds it cached and ends in a minute or two.
+  #
+  # The layer is keyed on cargo-chef's recipe, so the Dockerfile's planner
+  # stage keeps test targets, and the manifest fields that only describe a
+  # crate, out of it: with them in it, a branch with a new test file or a
+  # reworded description matched nothing main had saved and rebuilt every
+  # dependency (B219b, B575az; scripts/ci-check-docker-recipe.sh fails if
+  # they come back).
+  cluster-layer:
+    if: github.event_name == 'push'
+    name: Cluster dependency layer
+    runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      packages: read
+    # BUDGET: to catch a hang. Up to 25 minutes when it compiles the layer.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      # As in Cluster: the mirror, and the builder's own image from it.
+      - name: Log in to the CI mirror
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=ghcr.io/jeremyandrews/ci-mirror/buildkit:buildx-stable-1
+      - name: Build the dependency layer
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: cook
+          platforms: linux/amd64
+          build-args: BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror
+          cache-from: type=gha,scope=cluster-cook
+          cache-to: type=gha,scope=cluster-cook,mode=max
 
   # Proof of rollback (docs/design/upgrades-and-probes.md §4): the previous
   # binary must start and serve on the schema this change's `trovato migrate`

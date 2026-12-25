@@ -16,8 +16,8 @@
 #
 # Measured on the CI Cluster job, which builds this file on every pull request:
 # the dependencies take 9 to 20 minutes and the kernel after them 11 to 16
-# (December 2026). That job caches the `cook` stage below on each push to main
-# and reads it on pull requests, so a branch that does not change dependencies
+# (December 2026). The `cook` stage below is cached on each push to main
+# and read on pull requests, so a branch that does not change dependencies
 # starts from the cooked layer.
 # Base images are pinned by digest (BG16, decision 9) and moved only by a pull
 # request; CI refuses an unpinned FROM (scripts/ci-check-pinned-images.sh).
