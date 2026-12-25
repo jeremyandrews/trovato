@@ -1659,6 +1659,19 @@ impl ThemeEngine {
             .unwrap_or_default()
     }
 
+    /// How wide the page of the theme this request renders with is, and
+    /// where its sidebars stand. The stock page for the stock theme; for a
+    /// theme not loaded, one as wide as the viewport.
+    pub fn current_page_layout(&self) -> super::page_layout::PageLayout {
+        let name = self.current_theme_name();
+        if name == super::registry::STOCK {
+            return super::page_layout::PageLayout::stock();
+        }
+        self.loaded(&name)
+            .map(|info| info.page_layout.clone())
+            .unwrap_or_default()
+    }
+
     /// The stock theme's Tera instance, whatever theme is active.
     pub fn stock_tera(&self) -> &Tera {
         &self.tera

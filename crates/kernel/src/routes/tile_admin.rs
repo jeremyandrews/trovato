@@ -15,8 +15,9 @@ use crate::form::{FormElement, ValidationError};
 use crate::middleware::language::NO_LANGUAGE;
 use crate::models::tile::{
     CreateTile, GATHER_TILE_DEFAULT_ITEMS, SECTION_MENU_DEFAULT_MIN, SECTION_MENU_LEVEL_ERROR,
-    Tile, UpdateTile, gather_tile_items, gather_tile_route_args, parse_gather_tile_items,
-    parse_section_menu_min, section_menu_settings, switcher_languages,
+    TITLE_HEADING_DEFAULT, Tile, UpdateTile, gather_tile_hides_title, gather_tile_items,
+    gather_tile_route_args, parse_gather_tile_items, parse_section_menu_min, section_menu_settings,
+    switcher_languages, tile_title_heading,
 };
 use crate::models::{Language, User};
 use crate::state::AppState;
@@ -68,6 +69,12 @@ pub struct TileFormData {
     /// Whether a `gather_query` tile runs its gather with the arguments of
     /// the gather route page it is shown on.
     pub route_args: bool,
+    /// Whether a `gather_query` tile leaves its title out when its gather has
+    /// no rows.
+    pub hide_title_when_empty: bool,
+    /// The heading the tile's title is: `h2`, `h3`, `h4`, or `none` for a
+    /// tile that shows no title.
+    pub title_heading: String,
     /// A `search_form` tile's visible label. Blank for "Search".
     pub search_label: String,
     /// A `search_form` tile's placeholder text. Blank for "Search…".
@@ -124,6 +131,15 @@ const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "title_heading_options",
+        &[
+            ("h2", "Heading 2"),
+            ("h3", "Heading 3"),
+            ("h4", "Heading 4"),
+            ("none", "No title"),
+        ],
+    ),
+    (
         "format_options",
         &[
             ("filtered_html", "Filtered HTML"),
@@ -139,6 +155,24 @@ const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
             ("authenticated", "Signed-in users only"),
         ],
     ),
+];
+
+/// Every config key the tile form has a control for, whatever the type.
+const FORM_CONFIG_KEYS: &[&str] = &[
+    "body",
+    "format",
+    "menu_name",
+    "display",
+    "query_id",
+    "items",
+    "route_args",
+    "hide_title_when_empty",
+    "title_heading",
+    "label",
+    "placeholder",
+    "languages",
+    "max_level",
+    "min_sections",
 ];
 
 /// The options of the choice list `key` in [`TILE_CHOICES`], for a select.
@@ -251,6 +285,7 @@ impl TileFormData {
             format: "filtered_html".to_string(),
             menu_name: "main".to_string(),
             items: GATHER_TILE_DEFAULT_ITEMS.to_string(),
+            title_heading: "h2".to_string(),
             section_levels: "2".to_string(),
             section_min: SECTION_MENU_DEFAULT_MIN.to_string(),
             weight: "0".to_string(),
@@ -283,6 +318,11 @@ impl TileFormData {
                 .unwrap_or(GATHER_TILE_DEFAULT_ITEMS)
                 .to_string(),
             route_args: gather_tile_route_args(&tile.config),
+            hide_title_when_empty: gather_tile_hides_title(&tile.config),
+            title_heading: match tile_title_heading(&tile.config) {
+                Ok(None) => "none".to_string(),
+                level => format!("h{}", level.ok().flatten().unwrap_or(TITLE_HEADING_DEFAULT)),
+            },
             search_label: config("label", ""),
             search_placeholder: config("placeholder", ""),
             languages: switcher_languages(&tile.config).unwrap_or_default(),
@@ -326,6 +366,8 @@ impl TileFormData {
             query_id: value("query_id"),
             items: value("items"),
             route_args: posted.get("route_args").is_some(),
+            hide_title_when_empty: posted.get("hide_title_when_empty").is_some(),
+            title_heading: value("title_heading"),
             search_label: value("search_label"),
             search_placeholder: value("search_placeholder"),
             languages: posted
@@ -353,6 +395,35 @@ impl TileFormData {
             return Ok(0);
         }
         typed.parse().map_err(|_| "Weight must be a whole number.")
+    }
+
+    /// The config to save: the form's own keys as [`Self::build_config`]
+    /// writes them, over `existing` (the stored config of the tile being
+    /// edited, when its type is unchanged). A key the form has no control for
+    /// (`spread`, `row` and `offset`, which a config import sets) is left
+    /// alone, as [`Self::merge_visibility`] leaves the rules it does not know.
+    fn merge_config(
+        &self,
+        existing: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, ValidationError> {
+        let mut config = self.build_config()?;
+        let heading = self.title_heading.trim();
+        let asked = serde_json::json!({ "title_heading": heading });
+        tile_title_heading(&asked)
+            .map_err(|message| ValidationError::field("title_heading", message))?;
+        if let Some(object) = config.as_object_mut() {
+            // Written only when it is not the default, so a tile saved
+            // without it keeps the config it always had.
+            if !matches!(heading, "" | "h2") {
+                object.insert("title_heading".to_string(), heading.into());
+            }
+            for (key, value) in existing.and_then(|v| v.as_object()).into_iter().flatten() {
+                if !FORM_CONFIG_KEYS.contains(&key.as_str()) {
+                    object.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+        Ok(config)
     }
 
     /// Build the type-specific config JSON from form data.
@@ -396,6 +467,9 @@ impl TileFormData {
                 // config it always had.
                 if self.route_args {
                     config["route_args"] = serde_json::Value::Bool(true);
+                }
+                if self.hide_title_when_empty {
+                    config["hide_title_when_empty"] = serde_json::Value::Bool(true);
                 }
                 config
             }
@@ -543,12 +617,22 @@ async fn tile_form(
                 .weight(1),
         )
         .element(
+            "title_heading",
+            FormElement::select(choices("title_heading_options"))
+                .title("Title heading")
+                .description(
+                    "The heading level the label is shown at, so the page's headings follow one another in order. The title looks the same at every level.",
+                )
+                .default_value(values.title_heading.clone())
+                .weight(2),
+        )
+        .element(
             "region",
             FormElement::select(region_options)
                 .title("Region")
                 .default_value(values.region.clone())
                 .required()
-                .weight(2),
+                .weight(3),
         )
         .element(
             "tile_type",
@@ -556,7 +640,7 @@ async fn tile_form(
                 .title("Type")
                 .default_value(values.tile_type.clone())
                 .required()
-                .weight(3),
+                .weight(4),
         )
         .element(
             "body",
@@ -564,7 +648,7 @@ async fn tile_form(
                 .title("Body")
                 .default_value(values.body.clone())
                 .prefix(group_start("custom_html"))
-                .weight(4),
+                .weight(5),
         )
         .element(
             "format",
@@ -573,7 +657,7 @@ async fn tile_form(
                 .default_value(values.format.clone())
                 .required()
                 .suffix(GROUP_END)
-                .weight(5),
+                .weight(6),
         )
         .element(
             "menu_name",
@@ -584,7 +668,7 @@ async fn tile_form(
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
                 .prefix(group_start("menu"))
-                .weight(6),
+                .weight(7),
         )
         .element(
             "menu_display",
@@ -595,7 +679,7 @@ async fn tile_form(
                 )
                 .default_value(values.menu_display.clone())
                 .suffix(GROUP_END)
-                .weight(7),
+                .weight(8),
         )
         .element(
             "query_id",
@@ -606,7 +690,7 @@ async fn tile_form(
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
                 .prefix(group_start("gather_query"))
-                .weight(8),
+                .weight(9),
         )
         .element(
             "items",
@@ -617,7 +701,7 @@ async fn tile_form(
                 .attribute("min", "1")
                 .attribute("max", "50")
                 .attribute("step", "1")
-                .weight(9),
+                .weight(10),
         )
         .element(
             "route_args",
@@ -627,8 +711,16 @@ async fn tile_form(
                     "On a gather route page, such as /trips/2031/05, run the gather with that page's arguments.",
                 )
                 .default_value(values.route_args)
+                .weight(11),
+        )
+        .element(
+            "hide_title_when_empty",
+            FormElement::checkbox()
+                .title("Hide the title when there is nothing to list")
+                .description("Leaves the tile's title out while its gather has no rows.")
+                .default_value(values.hide_title_when_empty)
                 .suffix(GROUP_END)
-                .weight(10),
+                .weight(12),
         )
         .element(
             "search_label",
@@ -637,7 +729,7 @@ async fn tile_form(
                 .description("The visible label above the search box. \"Search\" when blank.")
                 .default_value(values.search_label.clone())
                 .prefix(group_start("search_form"))
-                .weight(11),
+                .weight(13),
         )
         .element(
             "search_placeholder",
@@ -648,7 +740,7 @@ async fn tile_form(
                 )
                 .default_value(values.search_placeholder.clone())
                 .suffix(GROUP_END)
-                .weight(12),
+                .weight(14),
         )
         .element(
             "chat_note",
@@ -668,7 +760,7 @@ async fn tile_form(
                     note
                 }
             })
-            .weight(13),
+            .weight(15),
         )
         .element(
             "languages",
@@ -681,7 +773,7 @@ async fn tile_form(
                 .data_options()
                 .prefix(group_start("language_switcher"))
                 .suffix(GROUP_END)
-                .weight(14),
+                .weight(16),
         )
         .element(
             "user_login_note",
@@ -692,7 +784,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(15),
+            .weight(17),
         )
         .element(
             "section_levels",
@@ -703,7 +795,7 @@ async fn tile_form(
                 )
                 .default_value(values.section_levels.clone())
                 .prefix(group_start("section_menu"))
-                .weight(16),
+                .weight(18),
         )
         .element(
             "section_min",
@@ -715,7 +807,7 @@ async fn tile_form(
                 .attribute("max", "50")
                 .attribute("step", "1")
                 .suffix(GROUP_END)
-                .weight(17),
+                .weight(19),
         )
         .element(
             "audience",
@@ -724,7 +816,7 @@ async fn tile_form(
                 .description("Who may see this tile, regardless of its other visibility rules.")
                 .default_value(values.audience.clone())
                 .required()
-                .weight(18),
+                .weight(20),
         )
         .element(
             "item_types",
@@ -737,21 +829,21 @@ async fn tile_form(
                 .default_value(values.item_types.clone())
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
-                .weight(19),
+                .weight(21),
         )
         .element(
             "weight",
             FormElement::input("number")
                 .title("Weight")
                 .default_value(values.weight.clone())
-                .weight(20),
+                .weight(22),
         )
         .element(
             "status",
             FormElement::checkbox()
                 .title("Active")
                 .default_value(values.status)
-                .weight(21),
+                .weight(23),
         )
         .element(
             "op",
@@ -760,7 +852,7 @@ async fn tile_form(
                     r#"<a href="{BASE}" class="button button--secondary">{}</a>"#,
                     text.html("Cancel", &[])
                 ))
-                .weight(23),
+                .weight(25),
         )
 }
 
@@ -886,12 +978,12 @@ async fn add_tile_form(State(state): State<AppState>, session: Session) -> Respo
 
 /// The errors in what the tile form posted, with the config, visibility and
 /// weight to save when there are none. `existing` is the tile's stored
-/// visibility (`{}` for a new tile); `new_tile` is whether the machine name
-/// is being set.
+/// visibility (`{}` for a new tile); `stored` is the tile being edited,
+/// `None` for a new one, whose machine name is being set.
 fn read_tile(
     form: &TileFormData,
     existing: &serde_json::Value,
-    new_tile: bool,
+    stored: Option<&Tile>,
 ) -> Result<(serde_json::Value, serde_json::Value, i32), Vec<ValidationError>> {
     let mut errors = Vec::new();
     // The admin form renders `novalidate`, so the label's `required` is only
@@ -899,13 +991,20 @@ fn read_tile(
     if form.label.trim().is_empty() {
         errors.push(ValidationError::field("label", "Label is required."));
     }
-    if new_tile && !is_valid_machine_name(&form.machine_name) {
+    if stored.is_none() && !is_valid_machine_name(&form.machine_name) {
         errors.push(ValidationError::field(
             "machine_name",
             "Invalid machine name. Use only lowercase letters, numbers, and underscores.",
         ));
     }
-    let config = form.build_config().map_err(|error| errors.push(error)).ok();
+    let config = form
+        .merge_config(
+            stored
+                .filter(|tile| tile.tile_type == form.tile_type)
+                .map(|tile| &tile.config),
+        )
+        .map_err(|error| errors.push(error))
+        .ok();
     let visibility = form
         .merge_visibility(existing)
         .map_err(|error| errors.push(error))
@@ -936,7 +1035,7 @@ async fn add_tile_submit(
         Err(redirect) => return redirect,
     };
     let form = TileFormData::from_posted(&posted);
-    let read = read_tile(&form, &serde_json::json!({}), true);
+    let read = read_tile(&form, &serde_json::json!({}), None);
     let errors = read.as_ref().err().cloned().unwrap_or_default();
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, TILE_FORM_ID, errors).await {
@@ -1020,7 +1119,7 @@ async fn edit_tile_submit(
     let mut form = TileFormData::from_posted(&posted);
     // The machine name is fixed once the tile exists: show the stored one.
     form.machine_name = tile.machine_name.clone();
-    let read = read_tile(&form, &tile.visibility, false);
+    let read = read_tile(&form, &tile.visibility, Some(&tile));
     let errors = read.as_ref().err().cloned().unwrap_or_default();
     let form_state = match admin_form::check(&state, &session, &user, &posted, TILE_FORM_ID, errors)
         .await

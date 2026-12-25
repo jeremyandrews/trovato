@@ -173,6 +173,7 @@ fn images(
 ) -> Vec<Value> {
     let link = text_setting(settings, "link", "nothing");
     let item_href = item_url(input.item);
+    let card = input.card_link();
     // Every image of a hero is the page's first and largest; any other is
     // fetched lazily unless its look asks otherwise, or the plan marks it
     // the page's first ([`super::plan::plan_display`]).
@@ -191,7 +192,7 @@ fn images(
         .map(|file| {
             let url = file.get("url").and_then(Value::as_str).unwrap_or_default();
             let href = match link {
-                "item" if !item_href.is_empty() => Value::String(item_href.clone()),
+                "item" if !item_href.is_empty() && !card => Value::String(item_href.clone()),
                 "file" | "lightbox" => Value::String(url.to_string()),
                 _ => Value::Null,
             };
@@ -301,8 +302,8 @@ pub fn prepare(
             })
         }
         "text_linked" => {
-            let href = item_url(item);
-            each(&|v| Some(json!({ "text": stored_text(v)?, "href": href })))
+            let href = (!input.card_link()).then(|| item_url(item));
+            each(&|v| Some(json!({ "text": stored_text(v)?, "href": href, "title": item.title })))
         }
         "text_trimmed_formatted" => {
             let (length, unit, ellipsis) = trim_settings(settings);
@@ -589,14 +590,15 @@ pub fn prepare(
                 })
             })
             .collect(),
-        "title" => vec![json!({ "text": item.title, "href": item_url(item) })],
+        "title" => vec![json!({ "text": item.title, "href": item_url(item), "card_link": input.card_link() })],
         "author" => match &item.meta.author {
             Some(author) => vec![json!({ "name": author.name, "href": author.url })],
             None => Vec::new(),
         },
         "read_more" => {
             let href = item_url(item);
-            if href.is_empty() {
+            // A card that is one link has its title for it.
+            if href.is_empty() || input.card_link() {
                 Vec::new()
             } else {
                 vec![json!({ "text": text_setting(settings, "text", "Read more"), "href": href, "title": item.title })]

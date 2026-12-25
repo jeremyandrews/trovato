@@ -1241,9 +1241,16 @@ fn the_plan_marks_only_the_pages_first_image_eager() {
         file["height"] = json!(1200);
     }
     let sizes = "(min-width: 768px) 50.00vw, 100vw";
+    let cell = crate::display::cell_width::CellSizes::new(
+        crate::display::cell_width::ContentRegion::viewport(),
+        vec![
+            (0, crate::display::cell_width::Fraction::FULL),
+            (768, crate::display::cell_width::Fraction::one_of(2)),
+        ],
+    );
     let plan = |lens: &ResolvedLens, eager: bool| {
         let context = Context {
-            image_sizes: Some(sizes.into()),
+            image_sizes: Some(cell.clone()),
             eager_first_image: eager,
             ..Context::default()
         };

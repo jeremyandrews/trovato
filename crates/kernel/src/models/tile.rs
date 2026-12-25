@@ -368,6 +368,44 @@ pub fn gather_tile_route_args(config: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a `gather_query` tile's config sets `"hide_title_when_empty":
+/// true`: its title is left out when its gather has no rows. Absent, or
+/// anything but `true`, is off.
+pub fn gather_tile_hides_title(config: &serde_json::Value) -> bool {
+    config
+        .get("hide_title_when_empty")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The heading element a tile's title is drawn in when its config names none.
+pub const TITLE_HEADING_DEFAULT: u8 = 2;
+
+/// Why a tile's `title_heading` was refused, worded for whoever set it.
+pub const TITLE_HEADING_ERROR: &str = "The title heading must be h2, h3, h4 or none.";
+
+/// The heading level of a tile's title, from its config's `title_heading`:
+/// `h2` (also when it is absent or blank), `h3` or `h4`; `None` for `none`,
+/// a tile that shows no title.
+///
+/// # Errors
+///
+/// [`TITLE_HEADING_ERROR`] when `title_heading` is anything else.
+pub fn tile_title_heading(
+    config: &serde_json::Value,
+) -> std::result::Result<Option<u8>, &'static str> {
+    match config.get("title_heading") {
+        None | Some(serde_json::Value::Null) => Ok(Some(TITLE_HEADING_DEFAULT)),
+        Some(value) => match value.as_str() {
+            Some("" | "h2") => Ok(Some(2)),
+            Some("h3") => Ok(Some(3)),
+            Some("h4") => Ok(Some(4)),
+            Some("none") => Ok(None),
+            _ => Err(TITLE_HEADING_ERROR),
+        },
+    }
+}
+
 /// Why a `language_switcher` tile's `languages` was refused, worded for
 /// whoever set it.
 pub const SWITCHER_LANGUAGES_ERROR: &str =

@@ -44,7 +44,8 @@ h1, h2, h3, h4, h5, h6 {
 
 h1 { font-size: clamp(2rem, 1.6rem + 1.6vw, 2.875rem); }
 h2 { font-size: 1.5em; }
-h3 { font-size: 1.2em; }
+/* A tile's title is this size at every level its tile chooses. */
+h3, .tile__title { font-size: 1.2em; }
 h4, h5, h6 { font-size: 1em; }
 
 a {

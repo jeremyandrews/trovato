@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use super::helpers::{html_escape as escape_html, require_permission_json};
 use crate::error::AppError;
+use crate::gather::page_size;
 
 /// The language a gather runs in for a page in `language`: `Some` when the
 /// translation overlay applies, `None` when it does not.
@@ -781,6 +782,7 @@ pub async fn execute_query_only(
         current_item_id: current_item.map(|item| item.id),
         current_item_fields: current_item.map(|item| item.fields.clone()),
         page_at: params.page_at.clone(),
+        page_size_cap: None,
     };
 
     let exposed_filters = parse_filter_params(&params.filters);
@@ -825,6 +827,13 @@ pub async fn execute_and_render(
     // Before anything reads the gather's table, the widget preload included.
     authorize_gather(&viewer, &gather_query).map_err(GatherPageError::Denied)?;
 
+    // The page sizes the gather offers the visitor, if any, and the rows a
+    // page of this request shows. A gather that offers none reads nothing.
+    let page_sizes = page_size_offer(state, &gather_query).await;
+    let per_page = page_sizes
+        .as_ref()
+        .map(|offer| offer.rows(&params.filters));
+
     let user_id = viewer.authenticated.then_some(viewer.id);
     let query_context = QueryContext {
         current_user_id: user_id,
@@ -832,10 +841,11 @@ pub async fn execute_and_render(
         url_args: params.filters.clone(),
         language,
         page_at: params.page_at.clone(),
+        page_size_cap: page_sizes.as_ref().map(page_size::Offer::cap),
         ..Default::default()
     };
 
-    let exposed_filters = parse_filter_params(&without_sort(&gather_query, &params.filters));
+    let exposed_filters = parse_filter_params(&without_choices(&gather_query, &params.filters));
     let requested = match requested_stage(&params.stage) {
         Some(stage) => Some(stage),
         None => crate::routes::helpers::session_stage(session).await,
@@ -889,7 +899,7 @@ pub async fn execute_and_render(
         &stage_ids,
         &query_context,
         sort.as_ref(),
-        None,
+        per_page,
     )
     .await
     .map_err(|e| GatherPageError::Failed(e.to_string()))?;
@@ -905,12 +915,23 @@ pub async fn execute_and_render(
     }
 
     // Collect filter values for template context
-    let filter_values: HashMap<String, String> = params
+    let mut filter_values: HashMap<String, String> = params
         .filters
         .iter()
         .filter(|(k, _)| !["page", "stage", EXPOSED_FILTER_SUBMIT].contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+
+    // The page's links carry the size it shows, under the name the choice
+    // has for this result, and nothing for a size it does not offer.
+    let offset = gather_query.display.layout.offset;
+    if let (Some(offer), Some(rows)) = (&page_sizes, per_page) {
+        filter_values.remove(page_size::PARAM);
+        if let Some(value) = offer.value(rows, &result, offset) {
+            filter_values.insert(page_size::PARAM.to_string(), value);
+        }
+    }
+    let filtered = is_filtered(&gather_query, &filter_values, params.route_args.as_ref());
 
     // Where pager links and the exposed filter form point. Served as the front
     // page, that is the front page (`/`, or `/{lang}`), so paging and
@@ -923,8 +944,19 @@ pub async fn execute_and_render(
 
     // The exposed filter form, through the form pipeline: a GET form, so
     // building it runs `tap_form_alter` and saves nothing.
-    let filter_form = match exposed_filter_form(&gather_query, &filter_values, link_base, &preload)
-    {
+    let size_choice = page_sizes.as_ref().zip(per_page).map(|(offer, rows)| {
+        (
+            offer.options(&result, offset, "All"),
+            offer.selected(rows, &result, offset),
+        )
+    });
+    let filter_form = match exposed_filter_form(
+        &gather_query,
+        &filter_values,
+        link_base,
+        &preload,
+        size_choice,
+    ) {
         Some(form) => {
             let anonymous = UserContext::anonymous();
             let viewer = query_context.viewer.as_ref().unwrap_or(&anonymous);
@@ -943,6 +975,7 @@ pub async fn execute_and_render(
         .unwrap_or_else(|| state.default_language());
     let term = params.term.as_ref();
     let mut page_assets = crate::display::spread_render::Rendered::default();
+    let mut tiles = None;
     let content_html = match legacy_template {
         Some(template) => {
             let post_list = legacy_post_list(
@@ -969,6 +1002,8 @@ pub async fn execute_and_render(
                 term,
                 post_list.as_ref().map(|p| p.html.as_str()),
                 &language,
+                filtered,
+                page_sizes.is_some(),
             )
             .unwrap_or_else(|| {
                 render_gather_content_html(
@@ -978,12 +1013,15 @@ pub async fn execute_and_render(
                     link_base,
                     &filter_form,
                     term,
+                    &language,
+                    filtered,
                 )
             })
         }
         None => {
             let anonymous = UserContext::anonymous();
             let viewer = query_context.viewer.as_ref().unwrap_or(&anonymous);
+            let region = content_region(state, viewer, base_path, &mut tiles).await;
             let page = crate::display::spread_render::Page {
                 query: &gather_query,
                 result: &result,
@@ -999,6 +1037,9 @@ pub async fn execute_and_render(
                     values.first().map(|v| (*v).clone())
                 }),
                 exposed_form: filter_form.clone(),
+                filtered,
+                page_sizes: page_sizes.is_some(),
+                region,
                 default_title: true,
                 instance: None,
                 eager_first_image: true,
@@ -1054,6 +1095,7 @@ pub async fn execute_and_render(
         &mut context,
         base_path,
         Some(&sections),
+        tiles,
     )
     .await;
     let (content_html, headings) = sections.into_parts();
@@ -1137,15 +1179,78 @@ pub fn chosen_sort(
         })
 }
 
-/// `params` without `sort` and `order` when the gather exposes sorts: they
-/// choose a sort, not a filter.
-fn without_sort(query: &GatherQuery, params: &HashMap<String, String>) -> HashMap<String, String> {
-    if query.display.layout.exposed_sorts.is_empty() {
-        return params.clone();
+/// The page sizes `query` offers its visitors, `None` when it offers none.
+async fn page_size_offer(state: &AppState, query: &GatherQuery) -> Option<page_size::Offer> {
+    query.display.layout.page_sizes.as_ref()?;
+    let gather = state.gather();
+    let own = match query.display.items_per_page {
+        Some(own) => own,
+        None => gather.site_items_per_page().await,
+    };
+    page_size::Offer::of(
+        &query.display,
+        own.min(gather.max_page_size()),
+        gather.site_show_all_cap().await,
+    )
+}
+
+/// Whether a visitor's own choice of an exposed filter is among `values`: a
+/// value the page's address gave as a route argument (`route_args`) is what
+/// the page is about, not a filter.
+fn is_filtered(
+    query: &GatherQuery,
+    values: &HashMap<String, String>,
+    route_args: Option<&HashMap<String, String>>,
+) -> bool {
+    query.definition.filters.iter().any(|filter| {
+        filter.exposed
+            && values
+                .get(&filter.field)
+                .is_some_and(|value| !value.trim().is_empty())
+            && !route_args.is_some_and(|args| args.contains_key(&filter.field))
+    })
+}
+
+/// The place this request's page draws a gather in: the theme's content
+/// column, less the sidebars that hold a tile on it. The tiles are loaded
+/// into `tiles` for the page to draw, so knowing it costs no statement of its
+/// own. The front page has a layout of its own in most themes, and counts as
+/// the whole viewport.
+async fn content_region(
+    state: &AppState,
+    viewer: &UserContext,
+    path: &str,
+    tiles: &mut Option<Vec<crate::models::tile::Tile>>,
+) -> crate::display::cell_width::ContentRegion {
+    if super::front::is_front_page_request() {
+        return crate::display::cell_width::ContentRegion::viewport();
     }
+    let layout = state.theme().current_page_layout();
+    let sidebar = state.theme().current_settings().sidebar;
+    if !layout.has_sidebars(sidebar) {
+        return layout.main_column(sidebar, &|_| false);
+    }
+    let loaded = tiles.insert(state.tiles().active().await.unwrap_or_default());
+    let filled = crate::services::tile::filled_regions(state, loaded, path, viewer);
+    layout.main_column(sidebar, &|region| filled.contains(region))
+}
+
+/// `params` without what chooses a sort (`sort`, `order`) or a page size
+/// (`per_page`) when the gather exposes that choice: they are not filters.
+fn without_choices(
+    query: &GatherQuery,
+    params: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let layout = &query.display.layout;
+    let sorts = !layout.exposed_sorts.is_empty();
+    let sizes = layout.page_sizes.is_some();
     params
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "sort" | "order"))
+        .filter(|(k, _)| match k.as_str() {
+            "sort" | "order" => !sorts,
+            page_size::PARAM => !sizes,
+            _ => true,
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -1204,6 +1309,17 @@ pub async fn run_gather(
         None => state.gather().site_items_per_page().await,
     }
     .max(1);
+    // A visitor who may choose the page's size reads a window that holds the
+    // largest of them after the offset.
+    let largest = context
+        .page_size_cap
+        .map_or(0, |cap| cap.saturating_add(offset))
+        .max(crate::gather::MAX_ITEMS_PER_PAGE);
+    let widened = context.page_size_cap.map(|_| QueryContext {
+        page_size_cap: Some(largest),
+        ..context.clone()
+    });
+    let context = widened.as_ref().unwrap_or(context);
     let page = page.max(1);
     let start = offset.saturating_add((page - 1).saturating_mul(size));
     let window = display.to_mut();
@@ -1213,7 +1329,7 @@ pub async fn run_gather(
         .execute_definition_with_stages(&definition, window, 1, exposed_filters, stage_ids, context)
         .await?;
     let capped = result.access_capped;
-    let total = offset_total(result.total, offset);
+    let total = offset_total(result.total, offset, largest);
     let items = result
         .items
         .into_iter()
@@ -1236,7 +1352,7 @@ pub async fn run_gather(
         // window (`offset_total`): offer the next page only inside it. The
         // window's page anchors are for its own page size, not this one's.
         let window_end = u64::from(start.saturating_add(size));
-        let more = window_end < u64::from(crate::gather::MAX_ITEMS_PER_PAGE);
+        let more = window_end < u64::from(largest);
         paged = paged.with_access_paging(
             true,
             more.then(|| page.saturating_add(1)),
@@ -1248,12 +1364,13 @@ pub async fn run_gather(
 }
 
 /// The rows an offset gather pages through: those after its offset within
-/// the engine's largest page ([`crate::gather::MAX_ITEMS_PER_PAGE`]), the
-/// window every page reads. The same on every page, so the pager stops
+/// `largest`, the engine's largest page
+/// ([`crate::gather::MAX_ITEMS_PER_PAGE`]) or the site's cap where a visitor
+/// chooses the size, the window every page reads. The same on every page, so the pager stops
 /// where the rows do and never links a page that would show nothing.
-fn offset_total(total: u64, offset: u32) -> u64 {
+fn offset_total(total: u64, offset: u32, largest: u32) -> u64 {
     total
-        .min(u64::from(crate::gather::MAX_ITEMS_PER_PAGE))
+        .min(u64::from(largest))
         .saturating_sub(u64::from(offset))
 }
 
@@ -1384,6 +1501,8 @@ fn render_gather_with_theme(
     term: Option<&serde_json::Value>,
     post_list: Option<&str>,
     language: &str,
+    filtered: bool,
+    page_sizes: bool,
 ) -> Option<String> {
     // Build context
     let mut context = tera::Context::new();
@@ -1400,6 +1519,13 @@ fn render_gather_with_theme(
     if let Some(term) = term {
         context.insert("term", term);
     }
+    // What an empty listing says: the gather's text for the case, if any,
+    // and whether a visitor's filter emptied it.
+    context.insert("filtered", &filtered);
+    context.insert(
+        "empty_html",
+        &crate::display::spread_render::empty_html(query, filtered, language),
+    );
     context.insert("columns", &gather_columns(query, &result.items));
     context.insert("total", &result.total);
     context.insert("page", &result.page);
@@ -1418,7 +1544,7 @@ fn render_gather_with_theme(
     context.insert("filter_values", filter_values);
 
     // Pager info
-    if query.display.pager.enabled && shows_pager(result) {
+    if (query.display.pager.enabled || page_sizes) && shows_pager(result) {
         context.insert(
             "pager",
             &pager_context(
@@ -1833,7 +1959,8 @@ const EXPOSED_FILTER_SUBMIT: &str = "op";
 
 /// The exposed filter form of `query` (B83c): a GET form to `base_path`
 /// holding each exposed filter's widget with its value from `filter_values`,
-/// or `None` when the query exposes no filter. [`execute_and_render`] builds
+/// or `None` when the query exposes no filter, no sort and no page size
+/// (`size_choice`: the choices, and the one the page shows). [`execute_and_render`] builds
 /// it through the form pipeline, for the theme template and the fallback
 /// markup alike.
 ///
@@ -1849,6 +1976,7 @@ fn exposed_filter_form(
     filter_values: &HashMap<String, String>,
     base_path: &str,
     preload: &WidgetPreloadData,
+    size_choice: Option<(Vec<(String, String)>, String)>,
 ) -> Option<crate::form::Form> {
     use crate::form::{Form, FormElement};
 
@@ -1859,7 +1987,7 @@ fn exposed_filter_form(
         .filter(|f| f.exposed)
         .collect();
     let sorts = &query.display.layout.exposed_sorts;
-    if exposed.is_empty() && sorts.is_empty() {
+    if exposed.is_empty() && sorts.is_empty() && size_choice.is_none() {
         return None;
     }
 
@@ -1958,7 +2086,7 @@ fn exposed_filter_form(
                 .placeholder("Default")
                 .title("Sort by")
                 .default_value(value("sort"))
-                .weight(i32::MAX - 2),
+                .weight(i32::MAX - 3),
             )
             .element(
                 "order",
@@ -1968,8 +2096,18 @@ fn exposed_filter_form(
                 ])
                 .title("Order")
                 .default_value(value("order"))
-                .weight(i32::MAX - 1),
+                .weight(i32::MAX - 2),
             );
+    }
+    // Last before the buttons: how many results a page shows.
+    if let Some((options, chosen)) = size_choice {
+        form = form.element(
+            page_size::PARAM,
+            FormElement::select(options)
+                .title("Results per page")
+                .default_value(chosen)
+                .weight(i32::MAX - 1),
+        );
     }
     let clear = format!(
         "<a href=\"{}\" class=\"btn btn--secondary\">Clear</a>",
@@ -1990,6 +2128,8 @@ fn render_gather_content_html(
     base_path: &str,
     filter_form: &str,
     term: Option<&serde_json::Value>,
+    language: &str,
+    filtered: bool,
 ) -> String {
     let mut html = String::new();
 
@@ -2008,15 +2148,18 @@ fn render_gather_content_html(
 
     // Results
     if result.items.is_empty() {
-        let empty_text = query
-            .display
-            .empty_text
-            .as_deref()
-            .unwrap_or("No results found.");
-        html.push_str(&format!(
-            "<p class=\"empty\">{}</p>\n",
-            escape_html(empty_text)
-        ));
+        let empty = crate::display::spread_render::empty_html(query, filtered, language)
+            .unwrap_or_else(|| {
+                escape_html(&crate::i18n::text(
+                    if filtered {
+                        "Nothing matches your filters."
+                    } else {
+                        "No results found."
+                    },
+                    &[],
+                ))
+            });
+        html.push_str(&format!("<div class=\"empty\">{empty}</div>\n"));
     } else {
         html.push_str("<table class=\"table\">\n<thead>\n<tr>\n");
 
@@ -2440,7 +2583,7 @@ mod widget_tests {
         base_path: &str,
         preload: &WidgetPreloadData,
     ) -> String {
-        let Some(form) = exposed_filter_form(query, values, base_path, preload) else {
+        let Some(form) = exposed_filter_form(query, values, base_path, preload, None) else {
             return String::new();
         };
         let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
@@ -2789,10 +2932,10 @@ mod offset_tests {
     #[test]
     fn an_offset_gathers_total_is_the_same_on_every_page() {
         // 250 rows, 3 skipped: the window holds the first 100.
-        assert_eq!(offset_total(250, 3), 97);
+        assert_eq!(offset_total(250, 3, 100), 97);
         // Fewer rows than the window: all after the offset.
-        assert_eq!(offset_total(40, 3), 37);
+        assert_eq!(offset_total(40, 3, 100), 37);
         // An offset past the rows: none.
-        assert_eq!(offset_total(2, 3), 0);
+        assert_eq!(offset_total(2, 3, 100), 0);
     }
 }

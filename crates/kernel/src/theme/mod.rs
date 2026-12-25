@@ -12,6 +12,7 @@ pub mod compile;
 pub mod default_tiles;
 pub mod derive;
 mod engine;
+pub mod page_layout;
 pub mod palette;
 pub mod regions;
 pub mod registry;

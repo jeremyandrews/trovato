@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::behaviour::Behaviour;
+use super::cell_width::{CellSizes, ContentRegion};
 use super::lens::{LabelPosition, LensConfig, LensField, ResolvedLens};
 use super::listing::{self, Options, Row};
 use super::plan::{
@@ -80,6 +81,14 @@ pub struct Page<'a> {
     pub argument: Option<String>,
     /// The exposed filter form, already drawn; empty for none.
     pub exposed_form: String,
+    /// Whether a visitor's exposed filter cut the rows: an empty result is
+    /// then "no matches", not "no content".
+    pub filtered: bool,
+    /// Whether the visitor may choose the page's size: every row must then be
+    /// within reach of a page link, whatever pager the wrapper names.
+    pub page_sizes: bool,
+    /// The place it is drawn in, for the `sizes` of its images.
+    pub region: ContentRegion,
     /// Whether the wrapper draws a title (a gather page does; a tile, under
     /// its own title, does not unless one is configured).
     pub default_title: bool,
@@ -161,7 +170,37 @@ fn context(state: &AppState, page: &Page<'_>, heading_level: u8) -> Context {
         now: chrono::Utc::now().timestamp(),
         image_sizes: None,
         eager_first_image: false,
+        card_link: false,
     }
+}
+
+/// The text an empty `query` shows where no spread draws it (a theme's own
+/// gather template, a tile's list), in `language` and through the
+/// `filtered_html` text format: the one for no matches when a visitor's
+/// filter cut the rows (`filtered`), else the one for no content. `None` when
+/// the gather has none of its own for the case, which is the template's
+/// translated default.
+pub fn empty_html(query: &GatherQuery, filtered: bool, language: &str) -> Option<String> {
+    empty_source(query, filtered, language)
+        .map(|text| crate::content::FilterPipeline::for_format("filtered_html").process(&text))
+}
+
+/// The source of [`empty_html`]: the display's own translation, else the
+/// site's for that text, else the text as stored.
+fn empty_source(query: &GatherQuery, filtered: bool, language: &str) -> Option<String> {
+    let layout = &query.display.layout;
+    let (key, stored) = if filtered {
+        ("no_matches_text", &layout.no_matches_text)
+    } else {
+        ("empty_text", &query.display.empty_text)
+    };
+    let stored = stored.as_deref().filter(|t| !t.trim().is_empty())?;
+    let own = layout
+        .translations
+        .get(language)
+        .and_then(|texts| texts.get(key))
+        .filter(|t| !t.trim().is_empty());
+    Some(own.map_or_else(|| crate::i18n::text(stored, &[]), Clone::clone))
 }
 
 /// The theme `post_list` shape a legacy list took: its preset groups (each a
@@ -180,7 +219,8 @@ async fn lens_rows(
     first: Option<&(u32, String)>,
     theme_shape: bool,
     row_level: u8,
-    image_sizes: &str,
+    image_sizes: &CellSizes,
+    card_link: bool,
     behaviours: &mut BTreeSet<Behaviour>,
     shape_out: &mut ThemeShape,
 ) -> Option<Vec<PlannedRow>> {
@@ -237,6 +277,7 @@ async fn lens_rows(
         options.image = image;
         options.categories = Some(&categories);
         options.image_sizes = Some(image_sizes);
+        options.card_link = card_link;
         // The page's first image is the first a batch draws: lead rows that
         // draw none leave it to the rows after them.
         options.eager_first_image = eager_pending;
@@ -287,7 +328,7 @@ fn field_rows(
     page: &Page<'_>,
     fields: &[RowField],
     heading_level: u8,
-    image_sizes: &str,
+    image_sizes: &CellSizes,
     behaviours: &mut BTreeSet<Behaviour>,
 ) -> Vec<PlannedRow> {
     let item_fields = page
@@ -343,7 +384,7 @@ fn field_rows(
     };
     let mut ctx = context(state, page, heading_level);
     // The rows' images are read with the cell's width, as a lens row's are.
-    ctx.image_sizes = Some(image_sizes.to_string());
+    ctx.image_sizes = Some(image_sizes.clone());
     let first_ctx = Context {
         eager_first_image: page.eager_first_image,
         ..ctx.clone()
@@ -541,12 +582,16 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     }
     let mut shape: ThemeShape = (None, Vec::new());
     // The `sizes` every row's images are read with, from the cell width.
-    let image_sizes = spread_plan::image_sizes(
+    let image_sizes = spread_plan::cell_sizes(
         effective.spread,
         &effective.settings,
+        display.layout.cell_width.as_ref(),
         &tokens_theme,
         &page.query.query_id,
+        page.region.clone(),
     );
+    let card_link = matches!(effective.row, RowPlan::Lens { .. })
+        && display.layout.row.as_ref().is_some_and(|row| row.card_link);
 
     let (mut rows, fields_used) = match &effective.row {
         RowPlan::Lens {
@@ -561,6 +606,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             *theme_shape,
             row_level,
             &image_sizes,
+            card_link,
             &mut behaviours,
             &mut shape,
         )
@@ -606,7 +652,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             .collect();
     }
     if let Some(named) = &named {
-        name_rows(state, &page, named, &image_sizes, &mut rows);
+        name_rows(state, &page, named, &image_sizes.text(), &mut rows);
     }
 
     let escape_text = |s: &str| s.to_string();
@@ -635,12 +681,21 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         .as_ref()
         .map(|f| columns(f, &page))
         .unwrap_or_default();
-    let pager_kind = wrapper
+    let pager_kind = match wrapper
         .pager
-        .unwrap_or_else(|| PagerKind::from_config(&display.pager));
+        .unwrap_or_else(|| PagerKind::from_config(&display.pager))
+    {
+        // Rows past the page a visitor sized must stay within reach.
+        PagerKind::None | PagerKind::ShowMore if page.page_sizes => PagerKind::Full,
+        kind => kind,
+    };
+    if card_link {
+        shape.1.push("spread--card-links".to_string());
+    }
     let input = SpreadInput {
         spread: effective.spread,
         settings: &effective.settings,
+        cell_width: display.layout.cell_width.as_ref(),
         tokens: &tokens_theme,
         gather: &page.query.query_id,
         instance: page.instance.as_deref(),
@@ -653,10 +708,8 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         title,
         header_html: filtered(&display.header),
         footer_html: filtered(&display.footer),
-        empty_text: display
-            .empty_text
-            .as_ref()
-            .map(|t| tokens(t, &page, &escape_text)),
+        empty_html: filtered(&empty_source(page.query, page.filtered, page.language)),
+        filtered: page.filtered,
         pager: PagerInput {
             kind: Some(pager_kind),
             page: page.result.page,

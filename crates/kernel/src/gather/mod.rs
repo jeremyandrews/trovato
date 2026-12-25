@@ -20,6 +20,7 @@ pub mod joinable;
 pub mod lean_spec;
 mod paging;
 mod query_builder;
+pub mod page_size;
 pub mod ranked;
 mod tag_cursor;
 pub mod term_taps;

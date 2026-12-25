@@ -227,6 +227,10 @@ pub struct GatherService {
     /// Read once and kept until the `SiteConfig` cache generation moves or
     /// [`SITE_PAGE_SIZE_TTL`] passes, so a listing costs no query to learn it.
     site_page_size: parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
+    /// The most rows a page may hold when a visitor chooses its size
+    /// (`site_config.gather_show_all_cap`), kept as `site_page_size` is.
+    /// Read only for a gather that offers page sizes.
+    site_show_all_cap: parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
     /// Counts hits and misses in `queries` and `distinct_values_cache`.
     metrics: Arc<Metrics>,
     /// The `(record type, field)` pairs a stored gather named without the
@@ -450,6 +454,7 @@ impl GatherService {
             item_access: OnceLock::new(),
             writes: tokio::sync::Mutex::new(()),
             site_page_size: parking_lot::RwLock::new(None),
+            site_show_all_cap: parking_lot::RwLock::new(None),
             record_types: OnceLock::new(),
             vocabulary_view: OnceLock::new(),
             users: OnceLock::new(),
@@ -566,16 +571,48 @@ impl GatherService {
     /// A value that is missing, unreadable or zero is the long-standing
     /// default of 10.
     pub async fn site_items_per_page(&self) -> u32 {
-        if let Some((size, loaded)) = *self.site_page_size.read()
+        self.site_number(
+            &self.site_page_size,
+            "items_per_page",
+            DEFAULT_SITE_PAGE_SIZE,
+        )
+        .await
+    }
+
+    /// The most rows a page may hold when a visitor chooses its size
+    /// ([`page_size`](super::page_size)): 200 unless an administrator chose
+    /// another number. Kept as the site's items per page are.
+    pub async fn site_show_all_cap(&self) -> u32 {
+        use super::page_size::{CAP_SETTING, DEFAULT_CAP, MAX_CAP};
+        self.site_number(&self.site_show_all_cap, CAP_SETTING, DEFAULT_CAP)
+            .await
+            .min(MAX_CAP)
+    }
+
+    /// The most rows a page holds when nobody chose its size
+    /// (`GATHER_MAX_PAGE_SIZE`).
+    pub fn max_page_size(&self) -> u32 {
+        self.max_page_size
+    }
+
+    /// The whole number above zero stored under `key`, read at most once per
+    /// [`SITE_PAGE_SIZE_TTL`] into `kept`; `default` when there is none.
+    async fn site_number(
+        &self,
+        kept: &parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
+        key: &str,
+        default: u32,
+    ) -> u32 {
+        if let Some((number, loaded)) = *kept.read()
             && loaded.elapsed() < SITE_PAGE_SIZE_TTL
         {
-            return size;
+            return number;
         }
-        let stored = crate::models::SiteConfig::get(&self.pool, "items_per_page")
+        let stored = crate::models::SiteConfig::get(&self.pool, key)
             .await
             .ok()
             .flatten();
-        let size = stored
+        let number = stored
             .as_ref()
             .and_then(|v| match v {
                 serde_json::Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
@@ -583,16 +620,17 @@ impl GatherService {
                 _ => None,
             })
             .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_SITE_PAGE_SIZE);
-        *self.site_page_size.write() = Some((size, std::time::Instant::now()));
-        size
+            .unwrap_or(default);
+        *kept.write() = Some((number, std::time::Instant::now()));
+        number
     }
 
-    /// Forget the site's items per page, so the next listing reads it again.
+    /// Forget the site's items per page and its page size cap, so the next listing reads it again.
     /// Called on a `SiteConfig` cache generation bump and when the site
     /// settings form saves.
     pub fn clear_site_settings(&self) {
         *self.site_page_size.write() = None;
+        *self.site_show_all_cap.write() = None;
     }
 
     /// Late-bind the shared item-access seam (Story 3.4). Called once by
@@ -1775,8 +1813,11 @@ impl GatherService {
         let plain_rows = scope.own_base || entity.is_some();
 
         // The gather's own page size, or the site's when it names none
-        // (B160), capped to the configured maximum (GATHER_MAX_PAGE_SIZE).
-        let max_page = self.max_page_size;
+        // (B160), capped to the configured maximum (GATHER_MAX_PAGE_SIZE), or
+        // to the site's cap when a visitor chose the size.
+        let max_page = self
+            .max_page_size
+            .max(context.page_size_cap.unwrap_or_default());
         let requested = match display.items_per_page {
             Some(own) => own,
             None => self.site_items_per_page().await,
