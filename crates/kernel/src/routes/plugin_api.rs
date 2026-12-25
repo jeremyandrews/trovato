@@ -243,6 +243,9 @@ pub struct SkippedRoute {
 const KERNEL_PATH: &str = "the kernel serves this path";
 /// Why a route under the kernel's account prefix is skipped.
 const ACCOUNT_PATH: &str = "the kernel reserves /user for its account routes";
+/// Why a route whose first segment is a parameter is skipped.
+const LEADING_PARAMETER: &str =
+    "the path starts with a parameter, which would match the kernel's reserved prefixes";
 /// Why a route under another kernel reserved prefix is skipped.
 const RESERVED_PATH: &str = "the path is under a kernel reserved prefix and not under a segment \
      naming the plugin";
@@ -290,6 +293,14 @@ fn names_plugin(plugin: &str, path: &str) -> bool {
 /// segment naming the plugin, or when [`RESERVED_GRANTS`] grants it. A path
 /// the kernel itself serves is skipped before this, by the kernel probe.
 fn reserved_reason(menu: &MenuDefinition, path: &str) -> Option<&'static str> {
+    // `/{section}/x` matches `/user/x` and `/admin/x` as well as a free path,
+    // so no plugin route starts with a parameter.
+    if matches!(
+        path.split('/').nth(1).map(segment),
+        Some(Segment::Param(_) | Segment::CatchAll(_))
+    ) {
+        return Some(LEADING_PARAMETER);
+    }
     if under(path, "/user") {
         return Some(ACCOUNT_PATH);
     }
@@ -345,7 +356,20 @@ pub fn build_plugin_routes(
     let (served, skipped) = served_api_entries(menus);
     let mut report: Vec<SkippedRoute> = skipped
         .into_iter()
-        .map(|(menu, reason)| skipped_route(menu, reason))
+        .map(|(menu, reason)| {
+            // A path the kernel serves says so, whatever else refused it.
+            let reserved = [ACCOUNT_PATH, RESERVED_PATH, LEADING_PARAMETER].contains(&reason);
+            let reason = if reserved
+                && checks
+                    .kernel
+                    .is_some_and(|kernel| kernel.claims_path(&to_axum_path(&menu.path)))
+            {
+                KERNEL_PATH
+            } else {
+                reason
+            };
+            skipped_route(menu, reason)
+        })
         .collect();
 
     // One axum route per registered path, holding every method served there,
@@ -368,7 +392,7 @@ pub fn build_plugin_routes(
         // one method leaves the others served.
         let mut kept = Vec::with_capacity(entries.len());
         let mut next_beside = beside.clone();
-        for mut entry in entries {
+        for entry in entries {
             if checks
                 .kernel
                 .is_some_and(|kernel| kernel.claims_path(&entry.path))
@@ -376,20 +400,6 @@ pub fn build_plugin_routes(
                 report.extend(entry.entries.iter().map(|m| skipped_route(m, KERNEL_PATH)));
                 continue;
             }
-            // A plugin may serve a free path under a kernel prefix only
-            // under a segment naming it, or where it was granted one.
-            let path = entry.path.clone();
-            entry.entries.retain(|m| match reserved_reason(m, &path) {
-                Some(reason) => {
-                    report.push(skipped_route(m, reason));
-                    false
-                }
-                None => true,
-            });
-            let Some(first) = entry.entries.first().copied() else {
-                continue;
-            };
-            entry.menu = first;
             if let Some(current) = &next_beside {
                 let stand_in = with_method(None, &entry.method, || async { StatusCode::NOT_FOUND });
                 match try_route(current, |router| router.route(&entry.path, stand_in)) {
@@ -857,6 +867,14 @@ pub fn served_api_entries(
             skipped.push((menu, "malformed path"));
             continue;
         }
+        // A plugin may serve a free path under a kernel prefix only under a
+        // segment naming it, or where it was granted one (B364). Checked
+        // before grouping, so every reader of the groups (the router, the
+        // OpenAPI document, a site's enabling) sees the same routes.
+        if let Some(reason) = reserved_reason(menu, &declared) {
+            skipped.push((menu, reason));
+            continue;
+        }
         let shape = route_shape(&declared);
         match groups.get(&(method.clone(), shape.clone())) {
             Some(&at) => {
@@ -890,14 +908,7 @@ pub fn served_api_entries(
 /// entries listed is the group.
 pub fn not_routed(entry: &ServedApi<'_>, skipped: &[SkippedRoute]) -> bool {
     skipped.iter().any(|route| {
-        [
-            KERNEL_PATH,
-            ACCOUNT_PATH,
-            RESERVED_PATH,
-            BESIDE_PATH,
-            REFUSED_PATH,
-        ]
-        .contains(&route.reason.as_str())
+        [KERNEL_PATH, BESIDE_PATH, REFUSED_PATH].contains(&route.reason.as_str())
             && route.plugin == entry.menu.plugin
             && route.method == entry.method
             && route.path == entry.menu.path
@@ -2236,7 +2247,9 @@ fn raw_response(plugin: &str, parsed: ApiResponse) -> Response {
     let status = status_or_500(parsed.status);
     let content_type = HeaderValue::from_str(&parsed.content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/json"));
-    let kind = raw_kind(content_type.to_str().unwrap_or_default());
+    // Classified from its bytes: a value with a non ASCII byte (in a
+    // parameter) is a header `to_str` refuses, and must not pass as no type.
+    let kind = raw_kind(&String::from_utf8_lossy(content_type.as_bytes()));
     if kind == RawKind::Script {
         tracing::warn!(
             plugin = %plugin,
@@ -3183,10 +3196,10 @@ mod tests {
     /// serves it: a route both declare at a kernel path is served by neither.
     #[test]
     fn a_shape_the_router_skips_is_shared_by_no_one() {
-        let probe = KernelProbe::new(&kernel_of(&["/user/login"]));
+        let probe = KernelProbe::new(&kernel_of(&["/kernel-page"]));
         let menus = vec![
-            declared("a", "GET", "/user/login"),
-            declared("b", "GET", "/user/login"),
+            declared("a", "GET", "/kernel-page"),
+            declared("b", "GET", "/kernel-page"),
             declared("a", "GET", "/probe/:id"),
             declared("b", "GET", "/probe/:slug"),
         ];
@@ -3642,6 +3655,9 @@ mod tests {
             "application/x-javascript",
             "text/ecmascript",
             "text/jscript",
+            // A non ASCII byte in a parameter makes the header value one
+            // `to_str` refuses; the type is still read.
+            "text/javascript; x=\"é\"",
         ] {
             let response = raw(content_type);
             assert_eq!(
@@ -3665,6 +3681,7 @@ mod tests {
             "application/xhtml+xml",
             "text/xml",
             "application/xml",
+            "text/html; x=\"é\"",
             "application/atom+xml",
         ] {
             let response = raw(content_type);
@@ -3768,6 +3785,56 @@ mod tests {
                 ("/admin/structure/books/x", RESERVED_PATH),
             ]
         );
+    }
+
+    /// A route starting with a parameter or a catch all would match free
+    /// paths under `/user` and `/admin`, so it is skipped.
+    #[test]
+    fn a_route_starting_with_a_parameter_is_skipped() {
+        let menus = vec![
+            declared("trovato_widgets", "GET", "/:section/widgets"),
+            declared("trovato_widgets", "GET", "/{*rest}"),
+            declared("trovato_widgets", "GET", "/widgets/:id"),
+        ];
+        let built = build_plugin_routes(&menus, 1024, &RouteChecks::default());
+        let skipped: Vec<_> = built
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("/:section/widgets", LEADING_PARAMETER),
+                ("/{*rest}", LEADING_PARAMETER),
+            ]
+        );
+    }
+
+    /// One plugin granted a reserved route and one refused it, in either
+    /// registry order: the router serves the granted one, the groups every
+    /// other reader builds (the OpenAPI document, a site's enabling) hold it
+    /// alone, and neither counts the refused plugin as sharing it.
+    #[test]
+    fn a_refused_plugin_leaves_a_granted_shared_route_whole() {
+        let granted = declared("trovato_book", "GET", "/admin/structure/books/:book");
+        let refused = declared("trovato_widgets", "GET", "/admin/structure/books/:id");
+        for menus in [
+            vec![granted.clone(), refused.clone()],
+            vec![refused.clone(), granted.clone()],
+        ] {
+            let built = build_plugin_routes(&menus, 1024, &RouteChecks::default());
+            assert_eq!(built.skipped.len(), 1);
+            assert_eq!(built.skipped[0].plugin, "trovato_widgets");
+            assert_eq!(built.skipped[0].reason, RESERVED_PATH);
+            let (served, _) = served_api_entries(&menus);
+            assert_eq!(served.len(), 1);
+            assert_eq!(served[0].menu.plugin, "trovato_book");
+            assert_eq!(served[0].entries.len(), 1);
+            assert!(!not_routed(&served[0], &built.skipped));
+            assert!(shapes_shared_with(&menus, "trovato_book", &built.skipped).is_empty());
+            assert!(shapes_shared_with(&menus, "trovato_widgets", &built.skipped).is_empty());
+        }
     }
 
     /// Every in tree plugin route under a reserved prefix today is served:
