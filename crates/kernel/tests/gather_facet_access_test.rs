@@ -24,7 +24,7 @@
 
 mod common;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
 use serde_json::json;
 use sqlx::PgPool;
+use trovato_kernel::content::ContentTypeRegistry;
 use trovato_kernel::content::field_limits::{FieldLimits, permission};
 use trovato_kernel::gather::{
     FacetAccess, FilterValue, GatherConfig, GatherExtensionRegistry, GatherQuery, GatherService,
@@ -159,23 +160,48 @@ async fn make_user(db: &PgPool, made: &Arc<Mutex<Vec<Uuid>>>) -> Uuid {
     id
 }
 
+fn suffix() -> String {
+    let id = Uuid::now_v7().simple().to_string();
+    id[id.len() - 12..].to_string()
+}
+
+/// Create the item type of the world named `sfx`.
+async fn make_doc_type(types: &ContentTypeRegistry, sfx: &str, filterable: bool) {
+    types
+        .create(
+            &format!("b436d{sfx}"),
+            "B436 doc",
+            None,
+            json!({ "fields": [
+                { "field_name": "color", "field_type": { "Text": { "max_length": 60 } },
+                  "label": "Colour", "required": false, "cardinality": 1,
+                  "settings": { "filterable": filterable } },
+                { "field_name": "size", "field_type": { "Text": { "max_length": 60 } },
+                  "label": "Size", "required": false, "cardinality": 1,
+                  "settings": { "filterable": filterable } },
+                { "field_name": "tags",
+                  "field_type": { "CategoryReference": format!("b436c{sfx}") },
+                  "label": "Tags", "required": false, "cardinality": -1,
+                  "settings": { "filterable": filterable } },
+            ] }),
+        )
+        .await
+        .expect("create the item type");
+}
+
 impl World {
     /// A world on a database other tests share. Its fields are not marked
     /// filterable: the statistics built for such a field are dropped with the
     /// type, and a query another process is planning on `item` at that moment
     /// fails ("cache lookup failed for statistics object").
     async fn new(app: &'static TestApp) -> Self {
-        Self::build(app, false).await
+        let sfx = suffix();
+        make_doc_type(app.state.content_types(), &sfx, false).await;
+        Self::around(app, sfx).await
     }
 
-    /// A world whose fields are indexed, for a database of its own.
-    async fn indexed(app: &'static TestApp) -> Self {
-        Self::build(app, true).await
-    }
-
-    async fn build(app: &'static TestApp, filterable: bool) -> Self {
-        let sfx = Uuid::now_v7().simple().to_string();
-        let sfx = sfx[sfx.len() - 12..].to_string();
+    /// The rest of the world, around the item type [`make_doc_type`] made.
+    async fn around(app: &'static TestApp, sfx: String) -> Self {
         let mut world = Self {
             app,
             doc: format!("b436d{sfx}"),
@@ -194,27 +220,6 @@ impl World {
         let deferred = world.clone();
         defer_cleanup(move || async move { deferred.cleanup().await });
 
-        app.state
-            .content_types()
-            .create(
-                &world.doc,
-                "B436 doc",
-                None,
-                json!({ "fields": [
-                    { "field_name": "color", "field_type": { "Text": { "max_length": 60 } },
-                      "label": "Colour", "required": false, "cardinality": 1,
-                      "settings": { "filterable": filterable } },
-                    { "field_name": "size", "field_type": { "Text": { "max_length": 60 } },
-                      "label": "Size", "required": false, "cardinality": 1,
-                      "settings": { "filterable": filterable } },
-                    { "field_name": "tags",
-                      "field_type": { "CategoryReference": world.category },
-                      "label": "Tags", "required": false, "cardinality": -1,
-                      "settings": { "filterable": filterable } },
-                ] }),
-            )
-            .await
-            .expect("create the item type");
         sqlx::query("INSERT INTO category (id, label) VALUES ($1, 'B436')")
             .bind(&world.category)
             .execute(&app.db)
@@ -684,6 +689,24 @@ fn the_indexed_lists_follow_the_same_rule() {
         let base = trovato_test_utils::env::database_url();
         let base = base.split('?').next().unwrap();
         let url = format!("{}/{name}", &base[..base.rfind('/').unwrap()]);
+        // The type and its indexes are made before there is an app. An app
+        // reconciles the field indexes itself whenever a cache is cleared, by
+        // any process on this Redis, and two reconciles at once get in each
+        // other's way; this way it finds nothing left to do for the type.
+        let sfx = suffix();
+        let types = ContentTypeRegistry::new(
+            db.pool().clone(),
+            Duration::from_secs(60),
+            Default::default(),
+        );
+        types.reload_from_db().await.expect("read the types");
+        make_doc_type(&types, &sfx, true).await;
+        field_index::reconcile_with(db.pool(), &types.list(), &HashSet::new())
+            .await
+            .expect("queue the indexes");
+        field_index::drain_with(db.pool(), 0)
+            .await
+            .expect("build the indexes");
         let app: &'static TestApp = Box::leak(Box::new(
             TestApp::with_config(|c| c.database_url = url).await,
         ));
@@ -692,23 +715,7 @@ fn the_indexed_lists_follow_the_same_rule() {
             app.db.close().await;
             drop(db);
         });
-        let world = World::indexed(app).await;
-        field_index::reconcile_and_drain(&app.db, app.state.content_types(), app.state.gather())
-            .await
-            .expect("build the indexes");
-        // The app reconciles in the background too, when a cache bump tells it
-        // to, and a job it claimed is not in the drain above: wait for it.
-        while sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM item_field_index \
-             WHERE item_type = $1 AND state IN ('queued', 'building'))",
-        )
-        .bind(&world.doc)
-        .fetch_one(&app.db)
-        .await
-        .expect("read the index jobs")
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let world = World::around(app, sfx).await;
         world.gather.refresh_served().await;
         let (served, _) = world.gather.served(&world.doc);
         assert!(
