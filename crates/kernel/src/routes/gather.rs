@@ -701,15 +701,17 @@ async fn render_query_html(
     }
     let base_path = canonical.unwrap_or_else(|| format!("/gather/{query_id}"));
     let language = query_language(&state, &resolved_lang.0);
-    match Box::pin(execute_and_render(
-        &state,
-        &session,
-        &query_id,
-        params,
-        &base_path,
-        language,
-        requested_path.as_deref(),
-    ))
+    match crate::gather::boxed(|| {
+        execute_and_render(
+            &state,
+            &session,
+            &query_id,
+            params,
+            &base_path,
+            language,
+            requested_path.as_deref(),
+        )
+    })
     .await
     {
         Ok(html) => html.into_response(),
@@ -830,7 +832,7 @@ pub async fn execute_and_render(
 
     // The page sizes the gather offers the visitor, if any, and the rows a
     // page of this request shows. A gather that offers none reads nothing.
-    let page_sizes = Box::pin(page_size_offer(state, &gather_query)).await;
+    let page_sizes = crate::gather::boxed(|| page_size_offer(state, &gather_query)).await;
     let per_page = page_sizes.as_ref().map(|offer| offer.rows(&params.filters));
 
     let user_id = viewer.authenticated.then_some(viewer.id);
@@ -888,18 +890,18 @@ pub async fn execute_and_render(
     };
 
     let sort = chosen_sort(&gather_query, &params.filters);
-    // Boxed, as the page's other large steps below are: this future holds
-    // each of them, and a page is drawn deep in the middleware's stack.
-    let result = Box::pin(run_gather(
-        state,
-        &fetched,
-        params.page,
-        exposed_filters,
-        &stage_ids,
-        &query_context,
-        sort.as_ref(),
-        per_page,
-    ))
+    let result = crate::gather::boxed(|| {
+        run_gather(
+            state,
+            &fetched,
+            params.page,
+            exposed_filters,
+            &stage_ids,
+            &query_context,
+            sort.as_ref(),
+            per_page,
+        )
+    })
     .await
     .map_err(|e| GatherPageError::Failed(e.to_string()))?;
 
@@ -1020,7 +1022,8 @@ pub async fn execute_and_render(
         None => {
             let anonymous = UserContext::anonymous();
             let viewer = query_context.viewer.as_ref().unwrap_or(&anonymous);
-            let region = Box::pin(content_region(state, viewer, base_path, &mut tiles)).await;
+            let region =
+                crate::gather::boxed(|| content_region(state, viewer, base_path, &mut tiles)).await;
             let page = crate::display::spread_render::Page {
                 query: &gather_query,
                 result: &result,
@@ -1043,9 +1046,9 @@ pub async fn execute_and_render(
                 instance: None,
                 eager_first_image: true,
             };
-            page_assets = Box::pin(crate::display::spread_render::render(
-                state, page, &effective,
-            ))
+            page_assets = crate::gather::boxed(|| {
+                crate::display::spread_render::render(state, page, &effective)
+            })
             .await;
             page_assets.html.clone()
         }
@@ -1090,15 +1093,17 @@ pub async fn execute_and_render(
     // list its headings; it is read, and given ids, only if one does.
     let viewer = super::helpers::get_user_context(session, state).await;
     let sections = crate::content::headings::PageSections::new(content_html);
-    Box::pin(super::helpers::inject_site_context_with_sections(
-        state,
-        session,
-        &viewer,
-        &mut context,
-        base_path,
-        Some(&sections),
-        tiles,
-    ))
+    crate::gather::boxed(|| {
+        super::helpers::inject_site_context_with_sections(
+            state,
+            session,
+            &viewer,
+            &mut context,
+            base_path,
+            Some(&sections),
+            tiles,
+        )
+    })
     .await;
     let (content_html, headings) = sections.into_parts();
     super::helpers::merge_page_assets(
@@ -1306,9 +1311,8 @@ pub async fn run_gather(
     }
     let offset = query.display.layout.offset;
     if offset == 0 {
-        return state
-            .gather()
-            .execute_definition_with_stages(
+        return crate::gather::boxed(|| {
+            state.gather().execute_definition_with_stages(
                 &definition,
                 &display,
                 page,
@@ -1316,7 +1320,8 @@ pub async fn run_gather(
                 stage_ids,
                 context,
             )
-            .await;
+        })
+        .await;
     }
     let size = match display.items_per_page {
         Some(n) => n,
@@ -1338,10 +1343,17 @@ pub async fn run_gather(
     let start = offset.saturating_add((page - 1).saturating_mul(size));
     let window = display.to_mut();
     window.items_per_page = Some(start.saturating_add(size));
-    let result = state
-        .gather()
-        .execute_definition_with_stages(&definition, window, 1, exposed_filters, stage_ids, context)
-        .await?;
+    let result = crate::gather::boxed(|| {
+        state.gather().execute_definition_with_stages(
+            &definition,
+            window,
+            1,
+            exposed_filters,
+            stage_ids,
+            context,
+        )
+    })
+    .await?;
     let capped = result.access_capped;
     let total = offset_total(result.total, offset, largest);
     let items = result

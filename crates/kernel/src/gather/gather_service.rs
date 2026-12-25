@@ -1835,15 +1835,17 @@ impl GatherService {
             trovato.gather.item_type = definition.item_type.as_deref().unwrap_or(""),
         );
         tracing::Instrument::instrument(
-            self.run_definition_inner(
-                definition,
-                display,
-                page,
-                exposed_filters,
-                stage_ids,
-                context,
-                scope,
-            ),
+            super::boxed(|| {
+                self.run_definition_inner(
+                    definition,
+                    display,
+                    page,
+                    exposed_filters,
+                    stage_ids,
+                    context,
+                    scope,
+                )
+            }),
             span,
         )
         .await
@@ -2077,8 +2079,8 @@ impl GatherService {
 
         // Build and execute queries (per_page clamped to the maximum above)
         let per_page = requested.min(max_page);
-        let (builder, tag_fields) = self
-            .query_builder(
+        let (builder, tag_fields) = super::boxed(|| {
+            self.query_builder(
                 builder_def,
                 record_ctx.as_ref(),
                 plain_rows,
@@ -2086,7 +2088,8 @@ impl GatherService {
                 stage_ids,
                 context,
             )
-            .await?;
+        })
+        .await?;
         // A tag page reads `item_tag_index` by cursor (BG11 part 7): no
         // count, no page number. Only from its first page or a cursor: a
         // numbered page past the first (an old link), and a page offset past
@@ -2201,18 +2204,20 @@ impl GatherService {
             (access::ItemRows::not_items(rows), capped, None, None)
         } else if let Some(tag) = tag_page {
             // Boxed for the same reason as the access pass below.
-            let (rows, capped, links) = Box::pin(self.fetch_tag_cursor(
-                &builder,
-                &viewer,
-                tag,
-                per_page,
-                &mut tx,
-                is_star,
-                &field_map,
-                &whole_fields_keys,
-                &output_keys,
-                context.page_at.as_deref(),
-            ))
+            let (rows, capped, links) = super::boxed(|| {
+                self.fetch_tag_cursor(
+                    &builder,
+                    &viewer,
+                    tag,
+                    per_page,
+                    &mut tx,
+                    is_star,
+                    &field_map,
+                    &whole_fields_keys,
+                    &output_keys,
+                    context.page_at.as_deref(),
+                )
+            })
             .await?;
             cursor_links = Some(links);
             (rows, capped, None, None)
@@ -2225,16 +2230,18 @@ impl GatherService {
             } else {
                 access::ItemRows::default()
             };
-            Box::pin(self.apply_field_filtering(
-                &mut tx,
-                items,
-                &viewer,
-                &mut rows,
-                is_star,
-                &field_map,
-                &whole_fields_keys,
-                &output_keys,
-            ))
+            super::boxed(|| {
+                self.apply_field_filtering(
+                    &mut tx,
+                    items,
+                    &viewer,
+                    &mut rows,
+                    is_star,
+                    &field_map,
+                    &whole_fields_keys,
+                    &output_keys,
+                )
+            })
             .await;
             (rows, false, None, None)
         } else {
@@ -2242,18 +2249,20 @@ impl GatherService {
             // checks' futures, and inline it pushes a debug build's test
             // threads, which nest a whole request in one future, past their
             // stack.
-            Box::pin(self.fetch_access_filtered(
-                &builder,
-                &viewer,
-                page,
-                per_page,
-                &mut tx,
-                is_star,
-                &field_map,
-                &whole_fields_keys,
-                &output_keys,
-                context.page_at.as_deref(),
-            ))
+            super::boxed(|| {
+                self.fetch_access_filtered(
+                    &builder,
+                    &viewer,
+                    page,
+                    per_page,
+                    &mut tx,
+                    is_star,
+                    &field_map,
+                    &whole_fields_keys,
+                    &output_keys,
+                    context.page_at.as_deref(),
+                )
+            })
             .await?
         };
 
