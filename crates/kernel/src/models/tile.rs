@@ -61,6 +61,51 @@ pub struct UpdateTile {
 impl Tile {
     /// Create a new tile.
     pub async fn create(pool: &PgPool, input: CreateTile) -> Result<Self> {
+        Self::insert(pool, input).await
+    }
+
+    /// [`Self::create`], unless a tile of the request's site already has the
+    /// machine name on that stage: `None` then, and nothing is stored. Two
+    /// calls at once store one tile.
+    ///
+    /// Takes the lock a theme takes to place its tiles
+    /// ([`crate::theme::default_tiles::lock_names`]).
+    pub async fn create_named(pool: &PgPool, input: CreateTile) -> Result<Option<Self>> {
+        let tenant = crate::tenant_scope::write_tenant();
+        let mut tx = pool.begin().await.context("failed to begin")?;
+        crate::theme::default_tiles::lock_names(&mut tx, tenant).await?;
+        let stage_id = input.stage_id.unwrap_or(LIVE_STAGE_ID);
+        if Self::name_exists(&mut *tx, &input.machine_name, stage_id).await? {
+            return Ok(None);
+        }
+        let tile = Self::insert(&mut *tx, input).await?;
+        tx.commit().await.context("failed to commit the tile")?;
+        Ok(Some(tile))
+    }
+
+    /// Whether a live tile of the request's site has this machine name.
+    pub async fn name_is_taken(pool: &PgPool, machine_name: &str) -> Result<bool> {
+        Self::name_exists(pool, machine_name, LIVE_STAGE_ID).await
+    }
+
+    async fn name_exists(
+        db: impl sqlx::PgExecutor<'_>,
+        machine_name: &str,
+        stage_id: Uuid,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tile \
+             WHERE tenant_id = $1 AND stage_id = $2 AND machine_name = $3)",
+        )
+        .bind(crate::tenant_scope::write_tenant())
+        .bind(stage_id)
+        .bind(machine_name)
+        .fetch_one(db)
+        .await
+        .context("failed to look up the machine name")
+    }
+
+    async fn insert(db: impl sqlx::PgExecutor<'_>, input: CreateTile) -> Result<Self> {
         let id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let region = input.region.unwrap_or_else(|| "sidebar".to_string());
@@ -93,7 +138,7 @@ impl Tile {
         .bind(now)
         .bind(now)
         .bind(crate::tenant_scope::write_tenant())
-        .fetch_one(pool)
+        .fetch_one(db)
         .await
         .context("failed to create tile")?;
 
@@ -179,6 +224,26 @@ impl Tile {
     /// Uses COALESCE in a single query to apply partial updates atomically,
     /// avoiding a separate SELECT + UPDATE race condition.
     pub async fn update(pool: &PgPool, id: Uuid, input: UpdateTile) -> Result<Option<Self>> {
+        Self::update_where(pool, id, None, input).await
+    }
+
+    /// [`Self::update`] of a tile whose type, config and visibility are still
+    /// those of `before`: `None` when they are not, or the tile is gone. For a
+    /// write whose new settings were made from the ones in `before`.
+    pub async fn update_from(
+        pool: &PgPool,
+        before: &Self,
+        input: UpdateTile,
+    ) -> Result<Option<Self>> {
+        Self::update_where(pool, before.id, Some(before), input).await
+    }
+
+    async fn update_where(
+        pool: &PgPool,
+        id: Uuid,
+        before: Option<&Self>,
+        input: UpdateTile,
+    ) -> Result<Option<Self>> {
         let now = chrono::Utc::now().timestamp();
 
         let updated = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
@@ -195,6 +260,8 @@ impl Tile {
                 stage_id   = COALESCE($9, stage_id),
                 changed    = $10
             WHERE id = $11 /*TENANT*/
+              AND ($12::text IS NULL
+                   OR (tile_type = $12 AND config = $13 AND visibility = $14))
             RETURNING *
             "#,
         )))
@@ -209,6 +276,9 @@ impl Tile {
         .bind(input.stage_id)
         .bind(now)
         .bind(id)
+        .bind(before.map(|tile| &tile.tile_type))
+        .bind(before.map(|tile| &tile.config))
+        .bind(before.map(|tile| &tile.visibility))
         .fetch_optional(pool)
         .await
         .context("failed to update tile")?;

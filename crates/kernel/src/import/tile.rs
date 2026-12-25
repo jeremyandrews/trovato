@@ -15,19 +15,7 @@ use super::{Outcome, Run, SiteTable, refuse_other_site, require_flag, require_id
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tile::{Tile, switcher_languages};
 use crate::routes::helpers::is_valid_machine_name;
-use crate::routes::tile_admin::AUDIENCE_VALUES;
-
-/// The tile types `services::tile` renders.
-const TILE_TYPES: &[&str] = &[
-    "custom_html",
-    "menu",
-    "gather_query",
-    "language_switcher",
-    "chat",
-    "user_login",
-    "search_form",
-    "section_menu",
-];
+use crate::services::tile_edit::{AUDIENCE_VALUES, TILE_TYPES};
 
 /// A stored tile, as a record would describe it.
 #[derive(Debug, PartialEq, sqlx::FromRow)]
@@ -62,11 +50,9 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
         .tile_type
         .clone()
         .unwrap_or_else(|| "custom_html".to_string());
-    if !TILE_TYPES.contains(&tile_type.as_str()) {
-        anyhow::bail!(
-            "tile_type '{tile_type}' is not one of {}",
-            TILE_TYPES.join(", ")
-        );
+    let known = TILE_TYPES.map(|(name, _)| name);
+    if !known.contains(&tile_type.as_str()) {
+        anyhow::bail!("tile_type '{tile_type}' is not one of {}", known.join(", "));
     }
     let config = r
         .config
