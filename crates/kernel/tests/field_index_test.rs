@@ -485,10 +485,19 @@ async fn run(site: &Site, shape: &Shape) -> (Vec<String>, Vec<String>) {
                 exposed,
                 exclude,
                 active,
-            } => gather
-                .fetch_faceted_distinct_values(source, TYPE, exposed, exclude, active)
-                .await
-                .unwrap(),
+            } => {
+                let viewer = trovato_kernel::tap::UserContext::anonymous();
+                let access = gather
+                    .facet_access(&definition(json!({})), &viewer, &[LIVE_STAGE_ID])
+                    .await
+                    .unwrap();
+                gather
+                    .fetch_faceted_distinct_values(source, TYPE, exposed, exclude, active, &access)
+                    .await
+                    .unwrap()
+                    .values
+                    .clone()
+            }
         }
     })
     .await;
