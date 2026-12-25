@@ -65,7 +65,7 @@ async function setStickyBar(browser, info, on) {
     await box.setChecked(on);
     await Promise.all([
       page.waitForURL(/said=saved/),
-      page.locator('form.customise button[name="op"]').first().click(),
+      page.locator('button[name="op"][value^="save"]').first().click(),
     ]);
   }
   await page.goto('/admin/appearance/customise?theme=stock');

@@ -43,7 +43,7 @@ async function stickyBar(browser, on) {
     await box.setChecked(on);
     await Promise.all([
       page.waitForURL(/said=saved/),
-      page.locator('form.customise button[name="op"]').first().click(),
+      page.locator('button[name="op"][value^="save"]').first().click(),
     ]);
   }
   await context.close();
