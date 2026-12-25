@@ -1130,6 +1130,8 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
                 "query_id": "b478l_form_gather",
                 "items": 5,
                 "spread": { "name": "grid" },
+                "label": "An imported key",
+                "display": "another",
             }),
         )
         .await;
@@ -1173,6 +1175,8 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
         assert_eq!(config["title_heading"], "h3", "{config}");
         assert_eq!(config["hide_title_when_empty"], true, "{config}");
         assert_eq!(config["spread"]["name"], "grid", "{config}");
+        assert_eq!(config["label"], "An imported key", "{config}");
+        assert_eq!(config["display"], "another", "{config}");
 
         let response = submit("h1").await;
         assert_ne!(response.status(), StatusCode::SEE_OTHER);
@@ -1184,5 +1188,77 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         let config = stored_config(app, &machine).await.expect("tile saved");
         assert!(config.get("title_heading").is_none(), "{config}");
+    });
+}
+
+/// What a sidebar takes from the content's width depends on whether it holds a
+/// tile, so its tiles are drawn first and the answer is what they drew: a
+/// gather that hides itself when empty leaves its region empty.
+#[test]
+fn a_tile_with_nothing_to_show_does_not_fill_its_region() {
+    run_test(async {
+        COUNTS.hold_shared().await;
+        let app = shared_app().await;
+        let marker = stamp();
+        conference(app, &format!("Region conf {marker}"), Uuid::nil()).await;
+        let full = gather(app, &marker, serde_json::json!({})).await;
+        let hidden = gather(app, &format!("{marker}none"), serde_json::json!({})).await;
+        let mut query = app.state.gather().get_query(&hidden).expect("registered");
+        query.display = serde_json::from_value(serde_json::json!({
+            "format": "list",
+            "items_per_page": 5,
+            "spread": { "name": "list" },
+            "wrapper": { "hide_empty": true },
+        }))
+        .unwrap();
+        app.state.gather().register_query(query).await.unwrap();
+
+        let mut tiles = Vec::new();
+        for (region, query_id) in [("sidebar", &full), ("sidebar_second", &hidden)] {
+            let id = tile(
+                app,
+                &format!("b478l_{region}_{marker}"),
+                serde_json::json!({ "query_id": query_id, "spread": { "name": "list" } }),
+            )
+            .await;
+            let mut tile = Tile::find_by_id(&app.db, id).await.unwrap().unwrap();
+            tile.region = region.to_string();
+            tiles.push(tile);
+        }
+
+        let assets = trovato_kernel::services::tile::TileAssets::default();
+        let session = tower_sessions::Session::new(
+            None,
+            std::sync::Arc::new(tower_sessions::MemoryStore::default()),
+            None,
+        );
+        let render = trovato_kernel::services::tile::TileRenderContext {
+            state: &app.state,
+            session: &session,
+            viewer: &admin(),
+            language: "en",
+            roles: &["administrator".to_string()],
+            menus_by_name: &Default::default(),
+            page_root: &serde_json::json!({}),
+            current_path: "/gather/any",
+            translations: None,
+            current_item: None,
+            headings: None,
+            sections: None,
+            route_args: None,
+            visitor_chat: false,
+            assets: &assets,
+        };
+        let (drawn, filled) = trovato_kernel::services::tile::draw_first(
+            &tiles,
+            &["sidebar", "sidebar_second"],
+            "/gather/any",
+            &render,
+        )
+        .await;
+        assert_eq!(filled.iter().collect::<Vec<_>>(), ["sidebar"], "{drawn:?}");
+        let html = drawn[&tiles[0].id].as_deref().expect("drawn once, kept");
+        assert!(html.contains(&format!("Region conf {marker}")), "{html}");
+        assert!(drawn[&tiles[1].id].is_none(), "{drawn:?}");
     });
 }

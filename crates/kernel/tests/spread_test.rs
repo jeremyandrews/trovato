@@ -22,9 +22,9 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test, shared_app};
-use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
+use trovato_kernel::models::{CreateItem, SiteConfig};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -1471,6 +1471,30 @@ fn a_visitor_chooses_how_many_results_a_page_shows() {
     });
 }
 
+/// Set the site's cap on rows a visitor may ask for, put back as it was when
+/// the test ends.
+async fn set_show_all_cap(app: &TestApp, cap: u32) {
+    const KEY: &str = "gather_show_all_cap";
+    let before = SiteConfig::get(&app.db, KEY).await.expect("read the cap");
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        match before {
+            Some(value) => {
+                let _ = SiteConfig::set(&pool, KEY, value).await;
+            }
+            None => {
+                let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+                    .bind(KEY)
+                    .execute(&pool)
+                    .await;
+            }
+        }
+    });
+    SiteConfig::set(&app.db, KEY, serde_json::json!(cap))
+        .await
+        .expect("set the cap");
+}
+
 /// "All" is said only when it is true. On a list longer than the site's cap
 /// the choice is the cap's own number, asking for all shows that many, and
 /// the pager reaches the rest.
@@ -1482,19 +1506,7 @@ fn all_is_offered_only_when_it_shows_every_row() {
         // value it has.
         shared_app().await.state.gather().site_show_all_cap().await;
         let app = &TestApp::new().await;
-        let pool = app.db.clone();
-        defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM site_config WHERE key = 'gather_show_all_cap'")
-                .execute(&pool)
-                .await;
-        });
-        trovato_kernel::models::SiteConfig::set(
-            &app.db,
-            "gather_show_all_cap",
-            serde_json::json!(8),
-        )
-        .await
-        .expect("set the cap");
+        set_show_all_cap(app, 8).await;
         let marker = stamp();
         conferences(app, &marker, 9).await;
         let display = serde_json::json!({
@@ -1547,6 +1559,107 @@ fn all_is_offered_only_when_it_shows_every_row() {
             "{drawn}"
         );
         assert_eq!(listed(drawn, &marker).len(), 8, "{drawn}");
+    });
+}
+
+/// A gather that skips its first rows pages through all the others, whatever
+/// page size a visitor asked for: page two starts where page one stopped.
+#[test]
+fn a_page_size_on_a_gather_with_an_offset_reaches_every_row() {
+    run_test(async {
+        SHOW_ALL_CAP.hold().await;
+        shared_app().await.state.gather().site_show_all_cap().await;
+        let app = &TestApp::new().await;
+        set_show_all_cap(app, 8).await;
+        let marker = stamp();
+        conferences(app, &marker, 12).await;
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "items_per_page": 5,
+                "offset": 3,
+                "spread": { "name": "list" },
+                "row": { "lens": "card" },
+                "pager": { "enabled": true, "style": "full", "show_count": true },
+                "page_sizes": { "sizes": [], "all": true }
+            }),
+        )
+        .await;
+        for (size, pages) in [
+            ("", vec![(4..=8), (9..=12)]),
+            ("per_page=all", vec![(4..=11), (12..=12)]),
+        ] {
+            let mut path = format!("/gather/{query_id}?{size}");
+            for (i, rows) in pages.iter().enumerate() {
+                let html = get(app, &path).await;
+                let drawn = main_part(&html, &query_id);
+                assert_eq!(
+                    listed(drawn, &marker),
+                    rows.clone().collect::<Vec<_>>(),
+                    "{path}:\n{drawn}"
+                );
+                // The next page by the link the pager prints, if there is one.
+                let next = format!("page={}", i + 2);
+                let link = links(drawn)
+                    .into_iter()
+                    .map(|(href, _)| href.replace("&amp;", "&"))
+                    .find(|href| href.split(['?', '&']).any(|pair| pair == next));
+                assert_eq!(link.is_some(), i + 1 < pages.len(), "{path}:\n{drawn}");
+                if let Some(link) = link {
+                    path = if link.starts_with('/') {
+                        link
+                    } else {
+                        format!("/gather/{query_id}{link}")
+                    };
+                }
+            }
+        }
+    });
+}
+
+/// The site's cap holds for every size on offer, the gather's own included:
+/// one that shows more a page than a visitor may ask for shows the cap.
+#[test]
+fn a_gathers_own_size_over_the_cap_is_the_cap() {
+    run_test(async {
+        SHOW_ALL_CAP.hold().await;
+        shared_app().await.state.gather().site_show_all_cap().await;
+        let app = &TestApp::new().await;
+        set_show_all_cap(app, 8).await;
+        let marker = stamp();
+        conferences(app, &marker, 10).await;
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "items_per_page": 50,
+                "spread": { "name": "list" },
+                "row": { "lens": "card" },
+                "pager": { "enabled": true, "style": "full", "show_count": true },
+                "page_sizes": { "sizes": [5] }
+            }),
+        )
+        .await;
+        for query in ["", "?per_page=50"] {
+            let html = get(app, &format!("/gather/{query_id}{query}")).await;
+            let drawn = main_part(&html, &query_id);
+            assert_eq!(
+                listed(drawn, &marker),
+                (1..=8).collect::<Vec<_>>(),
+                "{query}:\n{drawn}"
+            );
+            assert_eq!(
+                size_options(drawn),
+                [("5".to_string(), false), ("8".to_string(), true)],
+                "{query}:\n{drawn}"
+            );
+            assert!(drawn.contains("page=2"), "{query}:\n{drawn}");
+        }
     });
 }
 
@@ -1603,7 +1716,13 @@ fn a_search_with_no_matches_says_so_and_an_empty_list_says_it_is_empty() {
             display,
         )
         .await;
-        for query in ["", "?fields.field_city="] {
+        // Null and an empty list are no value either: neither narrows the list.
+        for query in [
+            "",
+            "?fields.field_city=",
+            "?fields.field_city=null",
+            "?fields.field_city=%5B%5D",
+        ] {
             let html = get(app, &format!("/gather/{none}{query}")).await;
             let drawn = main_part(&html, &none);
             assert!(
@@ -1749,6 +1868,15 @@ fn a_card_link_is_the_only_link_to_its_item() {
             assert!(!cell.contains("Read more"), "{cell}");
         }
         assert_eq!(card.matches("spread-grid__cell").count(), 3, "{card}");
+
+        // A lens whose title is a line of linked text is a card all the same.
+        let (compact, _) = page(
+            "c",
+            serde_json::json!({ "lens": "compact", "card_link": true }),
+        )
+        .await;
+        assert_eq!(compact.matches("lens__card-link").count(), 3, "{compact}");
+        assert_eq!(links(&compact).len(), 3, "{compact}");
     });
 }
 

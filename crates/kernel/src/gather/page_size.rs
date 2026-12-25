@@ -56,11 +56,13 @@ pub struct Offer {
 
 impl Offer {
     /// What `display` offers, its own page size being `own`; `None` when it
-    /// offers no choice. A size over the cap is left out, except the
-    /// gather's own.
+    /// offers no choice. A size over the cap is left out, and a gather whose
+    /// own is over it shows the cap's number: where a visitor chooses the
+    /// size, no page holds more.
     pub fn of(display: &QueryDisplay, own: u32, cap: u32) -> Option<Self> {
         let offered = display.layout.page_sizes.as_ref()?;
-        let own = own.max(1);
+        let cap = cap.max(1);
+        let own = own.clamp(1, cap);
         let mut sizes: Vec<u32> = offered
             .sizes
             .iter()
@@ -98,20 +100,18 @@ impl Offer {
     }
 
     /// Whether one page of the cap's size holds every row of `result`, an
-    /// exact count and not the edge of what was read (`offset` rows skipped
-    /// inside a window of the cap's size).
-    fn holds_all(&self, result: &GatherResult, offset: u32) -> bool {
-        let edge = u64::from(offset > 0);
+    /// exact count.
+    fn holds_all(&self, result: &GatherResult) -> bool {
         result.cursor.is_none()
             && !result.total_is_lower_bound
-            && result.total + edge <= u64::from(self.cap)
+            && result.total <= u64::from(self.cap)
     }
 
     /// What the choice of `rows` rows is called in the address: `all` when
     /// it shows every row, the number otherwise, and nothing for the
     /// gather's own size, so one page has one address.
-    pub fn value(&self, rows: u32, result: &GatherResult, offset: u32) -> Option<String> {
-        if self.all && rows == self.cap && self.holds_all(result, offset) {
+    pub fn value(&self, rows: u32, result: &GatherResult) -> Option<String> {
+        if self.all && rows == self.cap && self.holds_all(result) {
             Some(ALL.to_string())
         } else {
             (rows != self.own).then(|| rows.to_string())
@@ -120,13 +120,8 @@ impl Offer {
 
     /// The choices for `result`: `(value, label)`, `all_label` naming the one
     /// that shows every row.
-    pub fn options(
-        &self,
-        result: &GatherResult,
-        offset: u32,
-        all_label: &str,
-    ) -> Vec<(String, String)> {
-        let every = self.all && self.holds_all(result, offset);
+    pub fn options(&self, result: &GatherResult, all_label: &str) -> Vec<(String, String)> {
+        let every = self.all && self.holds_all(result);
         let mut sizes = self.sizes.clone();
         if every {
             sizes.retain(|n| *n != self.cap || *n == self.own);
@@ -145,8 +140,8 @@ impl Offer {
     }
 
     /// The value of the option `rows` rows are, for the select.
-    pub fn selected(&self, rows: u32, result: &GatherResult, offset: u32) -> String {
-        self.value(rows, result, offset)
+    pub fn selected(&self, rows: u32, result: &GatherResult) -> String {
+        self.value(rows, result)
             .unwrap_or_else(|| self.own.to_string())
     }
 }
@@ -202,7 +197,7 @@ mod tests {
 
     fn values(offer: &Offer, total: u64) -> Vec<String> {
         offer
-            .options(&result(total), 0, "All")
+            .options(&result(total), "All")
             .into_iter()
             .map(|(v, _)| v)
             .collect()
@@ -231,17 +226,25 @@ mod tests {
         assert_eq!(offer.rows(&asked("all")), 200);
         assert_eq!(offer.rows(&asked("200")), 200);
         // A link to `all` on a list that outgrew the cap names the number.
-        assert_eq!(offer.value(200, &result(200), 0).as_deref(), Some("all"));
-        assert_eq!(offer.value(200, &result(201), 0).as_deref(), Some("200"));
-        assert_eq!(offer.value(10, &result(201), 0), None);
-        assert_eq!(offer.selected(10, &result(201), 0), "10");
+        assert_eq!(offer.value(200, &result(200)).as_deref(), Some("all"));
+        assert_eq!(offer.value(200, &result(201)).as_deref(), Some("200"));
+        assert_eq!(offer.value(10, &result(201)), None);
+        assert_eq!(offer.selected(10, &result(201)), "10");
         // A count that stopped early may hide more rows.
         let mut bound = result(150);
         bound.total_is_lower_bound = true;
-        assert_eq!(offer.value(200, &bound, 0).as_deref(), Some("200"));
-        // A window of 200 rows after an offset cannot tell 200 from more.
-        assert_eq!(offer.value(200, &result(200), 3).as_deref(), Some("200"));
-        assert_eq!(offer.value(200, &result(199), 3).as_deref(), Some("all"));
+        assert_eq!(offer.value(200, &bound).as_deref(), Some("200"));
+    }
+
+    #[test]
+    fn no_choice_is_over_the_cap() {
+        let offer = Offer::of(&display(&[25, 5], true), 50, 8).unwrap();
+        assert_eq!(offer.rows(&HashMap::new()), 8);
+        for over in ["50", "25"] {
+            assert_eq!(offer.rows(&asked(over)), 8, "{over}");
+        }
+        assert_eq!(values(&offer, 60), ["5", "8"]);
+        assert_eq!(values(&offer, 7), ["5", "8", "all"]);
     }
 
     #[test]

@@ -254,8 +254,10 @@ pub struct Context {
 
 impl Context {
     /// The `sizes` its images are read with.
-    pub fn image_sizes(&self) -> String {
-        self.image_sizes.clone().unwrap_or_default().text()
+    pub fn image_sizes(&self) -> &str {
+        self.image_sizes
+            .as_ref()
+            .map_or("100vw", super::cell_width::CellSizes::text)
     }
 }
 
@@ -284,14 +286,25 @@ impl DisplayInput<'_> {
     /// that draws the item's title: without one nothing could carry the
     /// link, so its other links stay.
     pub fn card_link(&self) -> bool {
-        self.context.card_link
-            && self.path.depth() == 0
-            && self
-                .lens
+        self.card_link_look().is_some()
+    }
+
+    /// The look of the title that carries the card's link: `title`, or
+    /// `text_linked` in a lens that draws its title no other way (`compact`).
+    fn card_link_look(&self) -> Option<&'static str> {
+        if !self.context.card_link || self.path.depth() > 0 {
+            return None;
+        }
+        let drawn_as = |look: &str| {
+            self.lens
                 .config
                 .fields
                 .iter()
-                .any(|f| f.field == "title" && f.look.as_deref().is_none_or(|l| l == "title"))
+                .any(|f| f.field == "title" && f.look.as_deref().unwrap_or("title") == look)
+        };
+        ["title", "text_linked"]
+            .into_iter()
+            .find(|look| drawn_as(look))
     }
 }
 
@@ -559,6 +572,15 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
             })
         })
         .collect();
+    let columns: Vec<Option<DisplayInput<'_>>> = narrowed
+        .iter()
+        .map(|context| {
+            context.as_ref().map(|context| DisplayInput {
+                context,
+                ..input.clone()
+            })
+        })
+        .collect();
 
     for entry in &entries {
         let fallback;
@@ -604,11 +626,8 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
             .iter()
             .position(|r| r.name == region_name)
             .unwrap_or(0);
-        let in_region = DisplayInput {
-            context: narrowed[region].as_ref().unwrap_or(input.context),
-            ..input.clone()
-        };
-        let Some(node) = plan_field(&in_region, entry, definition, pseudo, value) else {
+        let in_region = columns[region].as_ref().unwrap_or(input);
+        let Some(node) = plan_field(in_region, entry, definition, pseudo, value) else {
             continue;
         };
         match group {
@@ -754,18 +773,30 @@ fn plan_field(
     } else {
         value
     };
-    let values = match prepare::prepare(input, &look_name, &settings, definition, &values_of(value))
+    let mut values =
+        match prepare::prepare(input, &look_name, &settings, definition, &values_of(value)) {
+            Some(prepared) => prepared,
+            None => prepare(
+                input,
+                &look_name,
+                &settings,
+                &entry.field,
+                definition,
+                value,
+            ),
+        };
+    // The `title` look knows it is the card's link; a title drawn as linked
+    // text is told here, where the field's name is known.
+    if entry.field == "title"
+        && look_name == "text_linked"
+        && input.card_link_look() == Some("text_linked")
+        && let Prepared::Values { values } = &mut values
     {
-        Some(prepared) => prepared,
-        None => prepare(
-            input,
-            &look_name,
-            &settings,
-            &entry.field,
-            definition,
-            value,
-        ),
-    };
+        for value in values {
+            value["href"] = Value::from(prepare::item_url(input.item));
+            value["card_link"] = Value::Bool(true);
+        }
+    }
     Some(FieldNode {
         field: entry.field.clone(),
         look: look_name,

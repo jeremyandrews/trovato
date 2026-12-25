@@ -871,12 +871,15 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
 /// one item. Two pages of a gather that differ in how many rows a visitor
 /// asked for (`pager.per_page`, and `all` with the total), in whether a
 /// filter emptied them, or in the width of a cell have different keys, even
-/// where their rows are the same. `language` is the page's, whose words the
+/// where their rows are the same. `query` is the gather as it is stored,
+/// which the wrapper template reads whole: its description and its last save
+/// are in the key with the rest of it. `language` is the page's, whose words the
 /// wrapper's own texts (the empty ones, the pager's) are in. The exposed form
 /// is no part of the fragment: it is drawn for each request. Computed only
 /// when asked for.
 pub fn cache_key(
     input: &SpreadInput<'_>,
+    query: &crate::gather::GatherQuery,
     context: &super::plan::Context,
     language: &str,
 ) -> String {
@@ -887,6 +890,7 @@ pub fn cache_key(
         "cell_width": super::spread::stored_cell_width(input.spread, input.cell_width, input.gather),
         "tokens": input.tokens,
         "gather": input.gather,
+        "query": query,
         "instance": input.instance,
         "rows": input.rows,
         "fields_rows": input.fields_rows,
@@ -1486,6 +1490,8 @@ mod tests {
     #[test]
     fn the_page_size_the_filter_and_the_cell_are_in_the_fragment_key() {
         use crate::display::plan::Context;
+        use crate::gather::GatherQuery;
+        let query = GatherQuery::default();
         let grid = find(GRID).unwrap();
         let tokens = ThemeTokens::default();
         let wrapper = WrapperConfig::default();
@@ -1502,7 +1508,7 @@ mod tests {
                 vec![row(0, vec![])],
             )
         };
-        let key = |input: &SpreadInput<'_>| cache_key(input, &Context::default(), "en");
+        let key = |input: &SpreadInput<'_>| cache_key(input, &query, &Context::default(), "en");
         let plain = key(&base());
         assert_eq!(plain, key(&base()));
 
@@ -1520,6 +1526,17 @@ mod tests {
         same.cell_width = Some(&legacy);
         assert_eq!(plain, key(&same));
 
+        // The wrapper prints the gather's description, which is no input of
+        // the plan.
+        let described = GatherQuery {
+            description: Some("Every talk of the year".into()),
+            ..GatherQuery::default()
+        };
+        assert_ne!(
+            plain,
+            cache_key(&base(), &described, &Context::default(), "en")
+        );
+
         // The region the cell is in reaches the key through the context.
         let sizes = |region| Some(cell_sizes(grid, &settings, None, &tokens, "g.one", region));
         let context = |region| Context {
@@ -1527,9 +1544,10 @@ mod tests {
             ..Context::default()
         };
         assert_ne!(
-            cache_key(&base(), &context(ContentRegion::viewport()), "en"),
+            cache_key(&base(), &query, &context(ContentRegion::viewport()), "en"),
             cache_key(
                 &base(),
+                &query,
                 &context(ContentRegion::page(Some(1200), &[(769, 340)])),
                 "en",
             ),
@@ -1538,10 +1556,10 @@ mod tests {
             card_link: true,
             ..Context::default()
         };
-        assert_ne!(plain, cache_key(&base(), &card, "en"));
+        assert_ne!(plain, cache_key(&base(), &query, &card, "en"));
         assert_ne!(
             plain,
-            cache_key(&base(), &Context::default(), "it"),
+            cache_key(&base(), &query, &Context::default(), "it"),
             "the wrapper's own words are in the page's language"
         );
     }

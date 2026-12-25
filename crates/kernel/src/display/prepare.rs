@@ -540,7 +540,7 @@ pub fn prepare(
         }
         "image" | "image_background" | "image_url" => {
             let caption = sibling(input, settings, "caption_field").and_then(stored_text);
-            images(input, values, settings, &input.context.image_sizes())
+            images(input, values, settings, input.context.image_sizes())
                 .into_iter()
                 .map(|mut image| {
                     if let Some(caption) = &caption {
@@ -556,11 +556,11 @@ pub fn prepare(
             // A gallery's thumbnails are a grid of small cells (`.look-gallery`,
             // at least 8rem); a carousel's slides fill the field.
             let sizes = if look == "image_gallery" {
-                GALLERY_THUMBNAIL_SIZES.to_string()
+                GALLERY_THUMBNAIL_SIZES
             } else {
                 input.context.image_sizes()
             };
-            let images = images(input, values, &gallery_settings, &sizes);
+            let images = images(input, values, &gallery_settings, sizes);
             if images.is_empty() { Vec::new() } else { vec![json!({ "images": images })] }
         }
         "open_in_maps" => super::maps::prepare(input, settings, values),

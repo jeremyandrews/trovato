@@ -925,10 +925,9 @@ pub async fn execute_and_render(
 
     // The page's links carry the size it shows, under the name the choice
     // has for this result, and nothing for a size it does not offer.
-    let offset = gather_query.display.layout.offset;
     if let (Some(offer), Some(rows)) = (&page_sizes, per_page) {
         filter_values.remove(page_size::PARAM);
-        if let Some(value) = offer.value(rows, &result, offset) {
+        if let Some(value) = offer.value(rows, &result) {
             filter_values.insert(page_size::PARAM.to_string(), value);
         }
     }
@@ -945,12 +944,10 @@ pub async fn execute_and_render(
 
     // The exposed filter form, through the form pipeline: a GET form, so
     // building it runs `tap_form_alter` and saves nothing.
-    let size_choice = page_sizes.as_ref().zip(per_page).map(|(offer, rows)| {
-        (
-            offer.options(&result, offset, "All"),
-            offer.selected(rows, &result, offset),
-        )
-    });
+    let size_choice = page_sizes
+        .as_ref()
+        .zip(per_page)
+        .map(|(offer, rows)| (offer.options(&result, "All"), offer.selected(rows, &result)));
     let filter_form = match exposed_filter_form(
         &gather_query,
         &filter_values,
@@ -1022,8 +1019,23 @@ pub async fn execute_and_render(
         None => {
             let anonymous = UserContext::anonymous();
             let viewer = query_context.viewer.as_ref().unwrap_or(&anonymous);
+            // The language the page's tiles are drawn in, as the page's own
+            // context has it.
+            let tile_language = query_context
+                .language
+                .clone()
+                .or_else(crate::i18n::request_language)
+                .unwrap_or_else(|| state.default_language());
+            let sidebars = SidebarPage {
+                session,
+                viewer,
+                path: base_path,
+                requested_path: requested_path.unwrap_or(base_path),
+                language: &tile_language,
+                route_args: params.route_args.as_ref(),
+            };
             let region =
-                crate::gather::boxed(|| content_region(state, viewer, base_path, &mut tiles)).await;
+                crate::gather::boxed(|| content_region(state, &sidebars, &mut tiles)).await;
             let page = crate::display::spread_render::Page {
                 query: &gather_query,
                 result: &result,
@@ -1215,42 +1227,82 @@ fn is_filtered(
         filter.exposed
             && values
                 .get(&filter.field)
-                .is_some_and(|value| !value.trim().is_empty())
+                .and_then(|value| filter_value(value))
+                .is_some_and(|value| applies(filter, &value))
             && !route_args.is_some_and(|args| args.contains_key(&filter.field))
     })
 }
 
+/// Whether the engine filters by `value` for the exposed `filter`, and does
+/// not leave the filter out as one nobody answered.
+fn applies(filter: &crate::gather::QueryFilter, value: &FilterValue) -> bool {
+    if filter.operator == crate::gather::FilterOperator::HasTagOrDescendants {
+        return value.as_uuid().is_some();
+    }
+    !value.is_unset()
+}
+
+/// What [`content_region`] draws the sidebars' tiles from.
+struct SidebarPage<'a> {
+    session: &'a Session,
+    viewer: &'a UserContext,
+    /// The page's path, and its address as asked for.
+    path: &'a str,
+    requested_path: &'a str,
+    language: &'a str,
+    route_args: Option<&'a HashMap<String, String>>,
+}
+
 /// The place this request's page draws a gather in: the theme's content
-/// column, less the sidebars that hold a tile on it. The tiles are loaded
-/// into `tiles` for the page to draw, so knowing it costs no statement of its
-/// own. The front page has a layout of its own in most themes, and counts as
-/// the whole viewport.
+/// column, less the sidebars that hold a tile on it. Whether one does is
+/// known by drawing its tiles, which go into `tiles` for the page, so each is
+/// still drawn, and its gather run, once. The front page has a layout of its
+/// own in most themes, and counts as the whole viewport.
 async fn content_region(
     state: &AppState,
-    viewer: &UserContext,
-    path: &str,
-    tiles: &mut Option<Vec<crate::models::tile::Tile>>,
+    page: &SidebarPage<'_>,
+    tiles: &mut Option<crate::services::tile::PageTiles>,
 ) -> crate::display::cell_width::ContentRegion {
     if super::front::is_front_page_request() {
         return crate::display::cell_width::ContentRegion::viewport();
     }
     let layout = state.theme().current_page_layout();
     let sidebar = state.theme().current_settings().sidebar;
-    if layout.sidebar_regions(sidebar).is_empty() {
+    let regions = layout.sidebar_regions(sidebar);
+    if regions.is_empty() {
         return layout.main_column(sidebar, &|_| false);
     }
     // Tiles that cannot be read are the page's to report when it draws them.
     let Ok(active) = state.tiles().active().await else {
         return layout.main_column(sidebar, &|_| false);
     };
-    let loaded = tiles.insert(active);
-    let filled = crate::services::tile::filled_regions(
+    let roles = crate::services::tile::viewer_roles(page.viewer);
+    let page_root = crate::content::page_builder::page_root_defaults(state.theme().components());
+    let menus = Default::default();
+    let loaded = tiles.insert(crate::services::tile::PageTiles {
+        active,
+        ..Default::default()
+    });
+    let render = crate::services::tile::TileRenderContext {
         state,
-        loaded,
-        path,
-        viewer,
-        &layout.sidebar_regions(sidebar),
-    );
+        session: page.session,
+        viewer: page.viewer,
+        language: page.language,
+        roles: &roles,
+        menus_by_name: &menus,
+        page_root: &page_root,
+        current_path: page.requested_path,
+        translations: None,
+        current_item: None,
+        headings: None,
+        sections: None,
+        route_args: page.route_args,
+        visitor_chat: false,
+        assets: &loaded.assets,
+    };
+    let (drawn, filled) =
+        crate::services::tile::draw_first(&loaded.active, &regions, page.path, &render).await;
+    loaded.drawn = drawn;
     layout.main_column(sidebar, &|region| filled.contains(region))
 }
 
@@ -1277,9 +1329,7 @@ fn without_choices(
 /// Run `query` for a page: its definition with the visitor's chosen sort in
 /// place of its own, `per_page` (a tile's or reference's limit) in place of
 /// its page size, and its `offset`: the rows another spread on the page
-/// already shows are skipped. With an offset the page is read as one window
-/// from the first row (capped at the gather's largest page), so the skipped
-/// rows are counted after item access as the page's are.
+/// already shows are skipped, counted after item access as the page's are.
 #[allow(clippy::too_many_arguments)] // A gather run's parts, as the service takes them.
 pub async fn run_gather(
     state: &AppState,
@@ -1309,95 +1359,18 @@ pub async fn run_gather(
     if let Some(per_page) = per_page {
         display.to_mut().items_per_page = Some(per_page);
     }
-    let offset = query.display.layout.offset;
-    if offset == 0 {
-        return crate::gather::boxed(|| {
-            state.gather().execute_definition_with_stages(
-                &definition,
-                &display,
-                page,
-                exposed_filters,
-                stage_ids,
-                context,
-            )
-        })
-        .await;
-    }
-    let size = match display.items_per_page {
-        Some(n) => n,
-        None => state.gather().site_items_per_page().await,
-    }
-    .max(1);
-    // A visitor who may choose the page's size reads a window that holds the
-    // largest of them after the offset.
-    let largest = context
-        .page_size_cap
-        .map_or(0, |cap| cap.saturating_add(offset))
-        .max(crate::gather::MAX_ITEMS_PER_PAGE);
-    let widened = context.page_size_cap.map(|_| QueryContext {
-        page_size_cap: Some(largest),
-        ..context.clone()
-    });
-    let context = widened.as_ref().unwrap_or(context);
-    let page = page.max(1);
-    let start = offset.saturating_add((page - 1).saturating_mul(size));
-    let window = display.to_mut();
-    window.items_per_page = Some(start.saturating_add(size));
-    let result = crate::gather::boxed(|| {
-        state.gather().execute_definition_with_stages(
+    crate::gather::boxed(|| {
+        state.gather().execute_definition_after(
             &definition,
-            window,
-            1,
+            &display,
+            page,
+            query.display.layout.offset,
             exposed_filters,
             stage_ids,
             context,
         )
     })
-    .await?;
-    let capped = result.access_capped;
-    let total = offset_total(result.total, offset, largest);
-    let items = result
-        .items
-        .into_iter()
-        .skip(start as usize)
-        .take(size as usize)
-        .collect();
-    let item_ids = result
-        .item_ids
-        .into_iter()
-        .skip(start as usize)
-        .take(size as usize)
-        .collect();
-    let lower_bound = result.total_is_lower_bound;
-    let mut paged = crate::gather::GatherResult::new(items, total, page, size)
-        .with_access_capped(capped)
-        .with_item_ids(item_ids);
-    if lower_bound {
-        // The window's count stopped at the scan cap, so rows past it may
-        // exist, but an offset gather never pages past the engine's largest
-        // window (`offset_total`): offer the next page only inside it. The
-        // window's page anchors are for its own page size, not this one's.
-        let window_end = u64::from(start.saturating_add(size));
-        let more = window_end < u64::from(largest);
-        paged = paged.with_access_paging(
-            true,
-            more.then(|| page.saturating_add(1)),
-            None,
-            Default::default(),
-        );
-    }
-    Ok(paged)
-}
-
-/// The rows an offset gather pages through: those after its offset within
-/// `largest`, the engine's largest page
-/// ([`crate::gather::MAX_ITEMS_PER_PAGE`]) or the site's cap where a visitor
-/// chooses the size, the window every page reads. The same on every page, so the pager stops
-/// where the rows do and never links a page that would show nothing.
-fn offset_total(total: u64, offset: u32, largest: u32) -> u64 {
-    total
-        .min(u64::from(largest))
-        .saturating_sub(u64::from(offset))
+    .await
 }
 
 /// Where a gather's own page is: its canonical URL, else its first route
@@ -1966,17 +1939,21 @@ fn parse_filter_params(params: &HashMap<String, String>) -> HashMap<String, Filt
     params
         .iter()
         .filter(|(k, _)| !["page", "stage"].contains(&k.as_str()))
-        .filter(|(_, v)| !v.is_empty())
-        .filter_map(|(k, v)| {
-            // Try to parse as JSON, otherwise treat as string
-            let filter_value = if let Ok(json) = serde_json::from_str::<serde_json::Value>(v) {
-                json_to_filter_value(json)
-            } else {
-                Some(FilterValue::String(v.clone()))
-            };
-            filter_value.map(|fv| (k.clone(), fv))
-        })
+        .filter_map(|(k, v)| Some((k.clone(), filter_value(v)?)))
         .collect()
+}
+
+/// The filter value a parameter's text is: read as JSON, else the text
+/// itself. `None` for one that names no value: blank, `null`, an object or an
+/// empty list.
+fn filter_value(text: &str) -> Option<FilterValue> {
+    if text.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(json) => json_to_filter_value(json),
+        Err(_) => Some(FilterValue::String(text.to_string())),
+    }
 }
 
 /// Build the URL prefix used for pager links, preserving active filter params.
@@ -3137,20 +3114,5 @@ mod widget_tests {
         let html =
             render_exposed_filter_form(&query, &HashMap::new(), "/gather/test_q", &empty_preload());
         assert!(html.is_empty(), "expected empty string, got: {html}");
-    }
-}
-
-#[cfg(test)]
-mod offset_tests {
-    use super::offset_total;
-
-    #[test]
-    fn an_offset_gathers_total_is_the_same_on_every_page() {
-        // 250 rows, 3 skipped: the window holds the first 100.
-        assert_eq!(offset_total(250, 3, 100), 97);
-        // Fewer rows than the window: all after the offset.
-        assert_eq!(offset_total(40, 3, 100), 37);
-        // An offset past the rows: none.
-        assert_eq!(offset_total(2, 3, 100), 0);
     }
 }

@@ -652,7 +652,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             .collect();
     }
     if let Some(named) = &named {
-        name_rows(state, &page, named, &image_sizes.text(), &mut rows);
+        name_rows(state, &page, named, image_sizes.text(), &mut rows);
     }
 
     if effective.spread.name() == spread::MAP {

@@ -16,6 +16,7 @@
 //! browser may fetch a little more than it needs, never a blurred image.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -364,22 +365,43 @@ impl ContentRegion {
 
 /// The width of one cell at every viewport width: a content region and the
 /// parts of it the cell and the lens layout's column take. Part of every
-/// fragment cache key ([`super::plan::Context`]).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+/// fragment cache key ([`super::plan::Context`]), as the attribute it is
+/// written as.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellSizes {
     /// The place the spread is drawn in.
     region: ContentRegion,
     /// Each part taken, one inside the other: `(from, fraction)`, smallest
     /// first.
     parts: Vec<Vec<(u32, Fraction)>>,
+    /// The attribute, written once for every image that is read with it.
+    text: Arc<str>,
+}
+
+impl Default for CellSizes {
+    fn default() -> Self {
+        Self::of(ContentRegion::default(), Vec::new())
+    }
+}
+
+impl Serialize for CellSizes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.text)
+    }
 }
 
 impl CellSizes {
     /// A cell of `region` whose fractions are `parts` ([`CellWidth::resolve`]).
     pub fn new(region: ContentRegion, parts: Vec<(u32, Fraction)>) -> Self {
+        Self::of(region, vec![parts])
+    }
+
+    fn of(region: ContentRegion, parts: Vec<Vec<(u32, Fraction)>>) -> Self {
+        let text = sizes_text(&region, &parts).into();
         Self {
             region,
-            parts: vec![parts],
+            parts,
+            text,
         }
     }
 
@@ -387,46 +409,49 @@ impl CellSizes {
     /// below: a column of a lens layout.
     #[must_use]
     pub fn column(&self, from: u32, fraction: Fraction) -> Self {
-        let mut out = self.clone();
-        out.parts.push(vec![(0, Fraction::FULL), (from, fraction)]);
-        out
+        let mut parts = self.parts.clone();
+        parts.push(vec![(0, Fraction::FULL), (from, fraction)]);
+        Self::of(self.region.clone(), parts)
     }
 
     /// The `sizes` attribute, the widest rule first: `(min-width: 1200px)
     /// 400px, (min-width: 768px) 50.00vw, 100vw`.
-    pub fn text(&self) -> String {
-        let mut cuts: Vec<u32> = self
-            .region
-            .extents
-            .iter()
-            .map(|e| e.from)
-            .chain(self.parts.iter().flatten().map(|(from, _)| *from))
-            .collect();
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut rules: Vec<(u32, String)> = Vec::new();
-        for cut in cuts {
-            let fraction = self
-                .parts
-                .iter()
-                .filter_map(|part| part.iter().rev().find(|(from, _)| *from <= cut))
-                .fold(Fraction::FULL, |whole, (_, f)| whole.of(*f));
-            let width = width_text(self.region.at(cut), fraction);
-            // A rule equal to the one below it says nothing.
-            if rules.last().is_none_or(|(_, below)| *below != width) {
-                rules.push((cut, width));
-            }
-        }
-        rules
-            .iter()
-            .rev()
-            .map(|(from, width)| match from {
-                0 => width.clone(),
-                px => format!("(min-width: {px}px) {width}"),
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+    pub fn text(&self) -> &str {
+        &self.text
     }
+}
+
+/// [`CellSizes::text`] of the cell that is `parts` of `region`.
+fn sizes_text(region: &ContentRegion, parts: &[Vec<(u32, Fraction)>]) -> String {
+    let mut cuts: Vec<u32> = region
+        .extents
+        .iter()
+        .map(|e| e.from)
+        .chain(parts.iter().flatten().map(|(from, _)| *from))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut rules: Vec<(u32, String)> = Vec::new();
+    for cut in cuts {
+        let fraction = parts
+            .iter()
+            .filter_map(|part| part.iter().rev().find(|(from, _)| *from <= cut))
+            .fold(Fraction::FULL, |whole, (_, f)| whole.of(*f));
+        let width = width_text(region.at(cut), fraction);
+        // A rule equal to the one below it says nothing.
+        if rules.last().is_none_or(|(_, below)| *below != width) {
+            rules.push((cut, width));
+        }
+    }
+    rules
+        .iter()
+        .rev()
+        .map(|(from, width)| match from {
+            0 => width.clone(),
+            px => format!("(min-width: {px}px) {width}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `fraction` of `extent` as a CSS length: rounded up where it is a width,
@@ -439,7 +464,7 @@ fn width_text(extent: Extent, fraction: Fraction) -> String {
     let viewport = if fraction.is_full() {
         "100vw".to_string()
     } else {
-        format!("{:.2}vw", fraction.times(100.0))
+        format!("{:.2}vw", fraction.times(10_000.0).ceil() / 100.0)
     };
     let less = fraction.times(px).floor();
     if less < 1.0 {
@@ -535,10 +560,11 @@ mod tests {
                 width.resolve(&settings(columns), &tokens),
             )
             .text()
+            .to_string()
         };
         assert_eq!(
             text(json!({ "base": 1, "md": 2, "lg": 3 })),
-            "(min-width: 1024px) 33.33vw, (min-width: 768px) 50.00vw, 100vw"
+            "(min-width: 1024px) 33.34vw, (min-width: 768px) 50.00vw, 100vw"
         );
         // A breakpoint that changes nothing is left out.
         assert_eq!(
@@ -554,21 +580,23 @@ mod tests {
         let columns = settings(json!({ "base": 1, "md": 2, "lg": 3 }));
         let parts = CellWidth::PerSetting("columns".into()).resolve(&columns, &tokens);
         let sizes = |sidebars: &[(u32, u32)]| {
-            CellSizes::new(ContentRegion::page(Some(1200), sidebars), parts.clone()).text()
+            CellSizes::new(ContentRegion::page(Some(1200), sidebars), parts.clone())
+                .text()
+                .to_string()
         };
         assert_eq!(
             sizes(&[]),
-            "(min-width: 1200px) 400px, (min-width: 1024px) 33.33vw, (min-width: 768px) 50.00vw, 100vw"
+            "(min-width: 1200px) 400px, (min-width: 1024px) 33.34vw, (min-width: 768px) 50.00vw, 100vw"
         );
         assert_eq!(
             sizes(&[(769, 340)]),
-            "(min-width: 1200px) 287px, (min-width: 1024px) calc(33.33vw - 113px), \
+            "(min-width: 1200px) 287px, (min-width: 1024px) calc(33.34vw - 113px), \
              (min-width: 769px) calc(50.00vw - 170px), (min-width: 768px) 50.00vw, 100vw"
         );
         assert_eq!(
             sizes(&[(769, 340), (1048, 340)]),
-            "(min-width: 1200px) 174px, (min-width: 1048px) calc(33.33vw - 226px), \
-             (min-width: 1024px) calc(33.33vw - 113px), (min-width: 769px) calc(50.00vw - 170px), \
+            "(min-width: 1200px) 174px, (min-width: 1048px) calc(33.34vw - 226px), \
+             (min-width: 1024px) calc(33.34vw - 113px), (min-width: 769px) calc(50.00vw - 170px), \
              (min-width: 768px) 50.00vw, 100vw"
         );
     }

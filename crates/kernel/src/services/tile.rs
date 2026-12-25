@@ -111,6 +111,21 @@ impl TileAssets {
     }
 }
 
+/// The active tiles of one page, as a route that needs to know which of its
+/// regions hold one hands them to the page that draws them
+/// ([`crate::routes::helpers::inject_site_context_with_sections`]).
+#[derive(Debug, Default)]
+pub struct PageTiles {
+    /// Every active tile ([`TileService::active`]).
+    pub active: Vec<Tile>,
+    /// Those drawn already ([`draw_first`]), by id: their HTML, or `None` for
+    /// one with nothing to show this viewer. The page does not draw them
+    /// again.
+    pub drawn: HashMap<uuid::Uuid, Option<String>>,
+    /// What the tiles drawn already need attached to the page.
+    pub assets: TileAssets,
+}
+
 /// Service for loading and rendering tiles.
 pub struct TileService {
     db: PgPool,
@@ -200,7 +215,8 @@ impl TileService {
     }
 
     /// Render the visible ones of `tiles` ([`Self::active`]) in every region
-    /// of `regions` as HTML, keyed by region machine name.
+    /// of `regions` as HTML, keyed by region machine name; one that `drawn`
+    /// holds is taken from there ([`PageTiles`]).
     ///
     /// A region with no visible tile is absent from the map, so a template
     /// emits no markup for it. A tile in a region `regions` does not list is
@@ -210,6 +226,7 @@ impl TileService {
         &self,
         regions: &[crate::theme::regions::Region],
         tiles: &[Tile],
+        drawn: &HashMap<uuid::Uuid, Option<String>>,
         path: &str,
         render: &TileRenderContext<'_>,
     ) -> std::collections::HashMap<String, String> {
@@ -232,7 +249,9 @@ impl TileService {
                 if !tile.is_visible(path, render.roles, render.viewer.authenticated, item_type) {
                     continue;
                 }
-                if let Some(tile_html) = render_tile_html(tile, render).await {
+                if let Some(done) = drawn.get(&tile.id) {
+                    html.push_str(done.as_deref().unwrap_or_default());
+                } else if let Some(tile_html) = render_tile_html(tile, render).await {
                     html.push_str(&tile_html);
                 }
             }
@@ -244,57 +263,57 @@ impl TileService {
     }
 }
 
-/// The regions among `regions` that some tile of `tiles` is sure to be drawn
-/// in on the page at `path`, which shows no single item: what a theme's sidebars take from the
-/// content's width is known from it before the tiles are drawn. A tile that
-/// may turn out to have nothing to show is not counted, so the content is
-/// taken for wider than it is, never for narrower.
-pub fn filled_regions<'t>(
-    state: &AppState,
-    tiles: &'t [Tile],
-    path: &str,
-    viewer: &UserContext,
+/// The tiles drawn before the page's own content, by id, and the regions known
+/// to hold one ([`draw_first`]).
+pub type DrawnFirst = (
+    HashMap<uuid::Uuid, Option<String>>,
+    std::collections::BTreeSet<String>,
+);
+
+/// Draw, before the page's own content, the visible ones of `tiles` in
+/// `regions` on the page at `path`, which shows no single item: what a
+/// theme's sidebars take from the content's width depends on which of them
+/// hold a tile, and only drawing one tells whether it has anything to show.
+///
+/// A menu is left for the page, whose menus `render` need not hold yet; its
+/// region is filled all the same. So is a tile that reads the content (a
+/// section menu, a docs display) or whether visitor chat is on: a sidebar
+/// that holds nothing else is taken for empty, and the content for wider than
+/// it is, never for narrower.
+pub async fn draw_first(
+    tiles: &[Tile],
     regions: &[&str],
-) -> std::collections::BTreeSet<&'t str> {
-    let roles = viewer_roles(viewer);
-    tiles
-        .iter()
-        .filter(|tile| regions.contains(&tile.region.as_str()))
-        .filter(|tile| tile.is_visible(path, &roles, viewer.authenticated, None))
-        .filter(|tile| surely_draws(state, tile, path, viewer))
-        .map(|tile| tile.region.as_str())
-        .collect()
+    path: &str,
+    render: &TileRenderContext<'_>,
+) -> DrawnFirst {
+    let (mut drawn, mut filled) = DrawnFirst::default();
+    for tile in tiles {
+        if !regions.contains(&tile.region.as_str())
+            || !tile.is_visible(path, render.roles, render.viewer.authenticated, None)
+        {
+            continue;
+        }
+        let shows = if draws_alone(tile) {
+            let html = render_tile_html(tile, render).await;
+            let shows = html.is_some();
+            drawn.insert(tile.id, html);
+            shows
+        } else {
+            tile.tile_type == "menu" && tile.config.get("display").is_none()
+        };
+        if shows {
+            filled.insert(tile.region.clone());
+        }
+    }
+    (drawn, filled)
 }
 
-/// Whether `tile`, visible at `path`, draws something whatever its content
-/// turns out to be.
-fn surely_draws(state: &AppState, tile: &Tile, path: &str, viewer: &UserContext) -> bool {
-    match tile.tile_type.as_str() {
-        // A theme's template may draw nothing.
-        "custom_html" => state
-            .theme()
-            .resolve_template(&[
-                &format!("elements/tile--custom_html--{}", tile.machine_name),
-                "elements/tile--custom_html",
-            ])
-            .is_none(),
-        "menu" => tile.config.get("display").is_none(),
-        "gather_query" => tile
-            .config
-            .get("query_id")
-            .and_then(|v| v.as_str())
-            .and_then(|id| state.gather().get_query(id))
-            .is_some_and(|query| {
-                !query.definition.names_current_item()
-                    && !query.display.layout.wrapper.hide_empty
-                    && gather_tile_items(&tile.config).is_ok()
-                    && gather_tile_layout(&tile.config).is_ok()
-                    && crate::gather::authorize_gather(viewer, &query).is_ok()
-            }),
-        "user_login" => !viewer.authenticated && !path.starts_with("/user/login"),
-        "search_form" => path != "/search",
-        _ => false,
-    }
+/// Whether `tile` can be drawn before the page's content and menus are known.
+fn draws_alone(tile: &Tile) -> bool {
+    matches!(
+        tile.tile_type.as_str(),
+        "custom_html" | "gather_query" | "language_switcher" | "user_login" | "search_form"
+    )
 }
 
 /// The role names tile visibility rules are matched against for `viewer`:

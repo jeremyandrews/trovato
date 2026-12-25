@@ -364,6 +364,8 @@ struct RunScope<'a> {
     /// pages link by cursor. A plugin's definition pages by number, which a
     /// cursor read ignores, so it keeps the counted path.
     by_cursor: bool,
+    /// The rows before the first page, which no page shows.
+    skip: u32,
 }
 
 impl RunScope<'static> {
@@ -374,6 +376,7 @@ impl RunScope<'static> {
         own_base: false,
         own_tables: &[],
         by_cursor: true,
+        skip: 0,
     };
 }
 
@@ -1774,6 +1777,36 @@ impl GatherService {
         .await
     }
 
+    /// [`Self::execute_definition_with_stages`] without the first `skip` rows
+    /// the viewer may see, which another listing shows: page 1 begins after
+    /// them and the total leaves them out. They are counted, not fetched, so
+    /// a large `skip` costs a page no more rows than a small one.
+    #[allow(clippy::too_many_arguments)] // The call above and the rows to skip.
+    pub async fn execute_definition_after(
+        &self,
+        definition: &QueryDefinition,
+        display: &QueryDisplay,
+        page: u32,
+        skip: u32,
+        exposed_filters: HashMap<String, FilterValue>,
+        stage_ids: &[Uuid],
+        context: &QueryContext,
+    ) -> Result<GatherResult> {
+        self.run_definition(
+            definition,
+            display,
+            page,
+            exposed_filters,
+            stage_ids,
+            context,
+            &RunScope {
+                skip,
+                ..RunScope::SITE
+            },
+        )
+        .await
+    }
+
     /// Run a definition a plugin submitted through the `query` host interface
     /// (`docs/design/plugin-query-surface.md`).
     ///
@@ -1801,6 +1834,7 @@ impl GatherService {
             own_base: scope.own_base,
             own_tables: &scope.own_tables,
             by_cursor: false,
+            skip: 0,
         };
         self.run_definition(
             definition,
@@ -1893,10 +1927,8 @@ impl GatherService {
 
         // The gather's own page size, or the site's when it names none
         // (B160), capped to the configured maximum (GATHER_MAX_PAGE_SIZE), or
-        // to the site's cap when a visitor chose the size.
-        let max_page = self
-            .max_page_size
-            .max(context.page_size_cap.unwrap_or_default());
+        // to the site's cap where a visitor chooses the size.
+        let max_page = context.page_size_cap.unwrap_or(self.max_page_size);
         let requested = match display.items_per_page {
             Some(own) => own,
             None => self.site_items_per_page().await,
@@ -2163,6 +2195,9 @@ impl GatherService {
         };
         // A gather set to no rows a page shows one, as the scan pages it.
         let per_page = if by_sql { per_page.max(1) } else { per_page };
+        let skip = u64::from(scope.skip);
+        // The page's first row, counted from the listing's first.
+        let start = skip + u64::from(page.saturating_sub(1)) * u64::from(per_page);
 
         // The access scan counts what this viewer can see (`fetch_access_filtered`
         // returns the count with the page). Everywhere else the SQL count is
@@ -2188,7 +2223,7 @@ impl GatherService {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
-                Self::fetch_window(&builder, page, per_page, &mut tx).await?,
+                Self::fetch_window(&builder, start, per_page, &mut tx).await?,
                 false,
                 None,
                 None,
@@ -2199,7 +2234,7 @@ impl GatherService {
             // per-item over-fetch loop — fetch the page and refine fields through
             // the same FR-8 seam Items use.
             let (rows, capped) = self
-                .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc)
+                .fetch_record_page(&builder, &viewer, start, per_page, &mut tx, rc)
                 .await?;
             (access::ItemRows::not_items(rows), capped, None, None)
         } else if let Some(tag) = tag_page {
@@ -2224,9 +2259,8 @@ impl GatherService {
         } else if let Some(items) = access_checked.filter(|_| by_sql) {
             // Past the end there is nothing to read, and finding that out by
             // offset would read the whole listing.
-            let start = u64::from(page.saturating_sub(1)) * u64::from(per_page);
             let mut rows = if start < sql_total.unwrap_or(0) {
-                Self::fetch_window(&builder, page, per_page, &mut tx).await?
+                Self::fetch_window(&builder, start, per_page, &mut tx).await?
             } else {
                 access::ItemRows::default()
             };
@@ -2255,6 +2289,7 @@ impl GatherService {
                     &viewer,
                     page,
                     per_page,
+                    skip,
                     &mut tx,
                     is_star,
                     &field_map,
@@ -2309,7 +2344,10 @@ impl GatherService {
                 .with_access_capped(access_capped)
                 .with_item_ids(item_ids));
         }
-        let total = visible_total.or(sql_total).unwrap_or(0);
+        let total = visible_total
+            .or(sql_total)
+            .unwrap_or(0)
+            .saturating_sub(skip);
         let mut result = GatherResult::new(rows, total, page, per_page)
             .with_access_capped(access_capped)
             .with_item_ids(item_ids);
@@ -2680,11 +2718,11 @@ impl GatherService {
     /// table.
     async fn fetch_window(
         builder: &GatherQueryBuilder,
-        page: u32,
+        start: u64,
         per_page: u32,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<access::ItemRows> {
-        let main_sql = builder.build(page, per_page);
+        let main_sql = builder.build_window(start, u64::from(per_page));
         let mut rows: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT row_to_json(t) FROM ({main_sql}) t"
         )))
@@ -2880,6 +2918,7 @@ impl GatherService {
         viewer: &UserContext,
         page: u32,
         per_page: u32,
+        skip: u64,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         is_star: bool,
         field_map: &[(String, String)],
@@ -2890,7 +2929,13 @@ impl GatherService {
         let Some(items) = self.item_access.get() else {
             // Unwired test harness: no enforcement, single window.
             return Ok((
-                Self::fetch_window(builder, page, per_page, tx).await?,
+                Self::fetch_window(
+                    builder,
+                    skip + u64::from(page.saturating_sub(1)) * u64::from(per_page),
+                    per_page,
+                    tx,
+                )
+                .await?,
                 false,
                 None,
                 None,
@@ -2917,7 +2962,7 @@ impl GatherService {
             Some(anchor) => paging::PageRequest::anchored(page, anchor),
             None => paging::PageRequest::page(page),
         };
-        let mut planner = paging::PagePlanner::new(&request, per_page, self.access);
+        let mut planner = paging::PagePlanner::new(&request, per_page, self.access).after(skip);
         let page_size = per_page.max(1) as usize;
 
         // The scan names the columns it reads rather than turning each
@@ -3722,13 +3767,12 @@ impl GatherService {
         &self,
         builder: &GatherQueryBuilder,
         viewer: &UserContext,
-        page: u32,
+        start: u64,
         per_page: u32,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         record_ctx: &RecordContext,
     ) -> Result<(Vec<serde_json::Value>, bool)> {
-        let offset = (page.saturating_sub(1) as u64) * u64::from(per_page);
-        let main_sql = builder.build_window(offset, u64::from(per_page.max(1)));
+        let main_sql = builder.build_window(start, u64::from(per_page.max(1)));
         // Only declared columns leave: a gather listing no fields selects the
         // whole row, which may hold columns the plugin never declared, so the
         // page is projected onto the declared ones before it becomes JSON.

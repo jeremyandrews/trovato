@@ -153,3 +153,4 @@ from = 769
 region = "sidebar_second"
 width = 272
 from = 921
+from_alone = 769

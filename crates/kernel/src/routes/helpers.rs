@@ -343,8 +343,8 @@ pub async fn inject_site_context_for(
 /// [`crate::content::headings::PageSections::into_parts`] and, when headings
 /// were asked for, passes the finished page through
 /// [`crate::content::headings::settle`]. `tiles` are the live site's active
-/// tiles when the route already loaded them
-/// ([`crate::services::tile::TileService::active`]); `None` loads them here.
+/// tiles when the route already loaded them, with those it drew
+/// ([`crate::services::tile::PageTiles`]); `None` loads them here.
 pub async fn inject_site_context_with_sections(
     state: &AppState,
     session: &Session,
@@ -352,7 +352,7 @@ pub async fn inject_site_context_with_sections(
     context: &mut tera::Context,
     path: &str,
     sections: Option<&crate::content::headings::PageSections>,
-    tiles: Option<Vec<crate::models::tile::Tile>>,
+    tiles: Option<crate::services::tile::PageTiles>,
 ) {
     // Load site name and slogan in a single query: on a site's own host,
     // the site's own name and slogan.
@@ -642,7 +642,17 @@ pub async fn inject_site_context_with_sections(
     // Load tiles for all regions filtered by request path and user roles, each
     // rendered for this viewer, in this language, from the menus built above,
     // with the page's root values.
-    let tile_assets = crate::services::tile::TileAssets::default();
+    let crate::services::tile::PageTiles {
+        active,
+        drawn,
+        assets: tile_assets,
+    } = match tiles {
+        Some(tiles) => tiles,
+        None => crate::services::tile::PageTiles {
+            active: state.tiles().active().await.unwrap_or_default(),
+            ..Default::default()
+        },
+    };
     let tile_render = crate::services::tile::TileRenderContext {
         state,
         session,
@@ -676,13 +686,9 @@ pub async fn inject_site_context_with_sections(
         .filter(|region| sticky_bar || region.name != "sticky_bar")
         .cloned()
         .collect();
-    let tiles = match tiles {
-        Some(tiles) => tiles,
-        None => state.tiles().active().await.unwrap_or_default(),
-    };
     let rendered = state
         .tiles()
-        .render_regions(&drawn_regions, &tiles, path, &tile_render)
+        .render_regions(&drawn_regions, &active, &drawn, path, &tile_render)
         .await;
     // The four variables themes read before regions were declared. They go
     // in the release after this one (UPGRADING.md); `regions` replaces them.

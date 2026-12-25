@@ -10,6 +10,7 @@
 //! region = "sidebar"       # one of the theme's regions
 //! width = 256              # what it takes from the content, its gap included
 //! from = 768               # the viewport width it stands beside from
+//! from_alone = 768         # that width when no other sidebar holds a tile
 //! column = "end"           # sidebars that name one column share it
 //! when = ["right"]         # the `sidebar` settings it stands beside under
 //! ```
@@ -40,9 +41,14 @@ pub struct SidebarColumn {
     /// What it takes from the content beside it, its gap included. A gap
     /// that shrinks with the density setting is left out.
     pub width: u32,
-    /// The viewport width from which it stands beside the content, however
-    /// many other sidebars there are.
+    /// The viewport width from which it stands beside the content, whatever
+    /// other sidebars there are.
     pub from: u32,
+    /// The viewport width from which it stands beside the content when no
+    /// other sidebar holds a tile; absent is `from`. For a page that wraps a
+    /// second sidebar under the content until both fit.
+    #[serde(default)]
+    pub from_alone: Option<u32>,
     /// The column it stands in, when it shares one with another sidebar.
     #[serde(default)]
     pub column: Option<String>,
@@ -68,19 +74,23 @@ pub struct PageLayout {
 impl PageLayout {
     /// The stock theme's (`static/css/base.css`, `.page-layout`): a
     /// container of 1200 pixels, each sidebar 300 beside a gap of 40 from the
-    /// width where the page stops stacking. The second wraps under the
-    /// content until all three fit.
+    /// width where the page stops stacking. Beside the first, the second
+    /// wraps under the content until all three fit.
     pub fn stock() -> Self {
-        let sidebar = |region: &str, from| SidebarColumn {
+        let sidebar = |region: &str, from, from_alone| SidebarColumn {
             region: region.to_string(),
             width: 340,
             from,
+            from_alone,
             column: None,
             when: None,
         };
         Self {
             content_max: Some(1200),
-            sidebars: vec![sidebar("sidebar", 769), sidebar("sidebar_second", 1048)],
+            sidebars: vec![
+                sidebar("sidebar", 769, None),
+                sidebar("sidebar_second", 1048, Some(769)),
+            ],
         }
     }
 
@@ -101,9 +111,12 @@ impl PageLayout {
                     "[page_layout] sidebar {name:?} is not a region of this theme"
                 ));
             }
-            if !in_range(sidebar.width) || !in_range(sidebar.from) {
+            if !in_range(sidebar.width)
+                || !in_range(sidebar.from)
+                || sidebar.from_alone.is_some_and(|px| !in_range(px))
+            {
                 return Err(format!(
-                    "[page_layout] sidebar {name:?}: width and from must be 1 to {MAX_PX}"
+                    "[page_layout] sidebar {name:?}: width, from and from_alone must be 1 to {MAX_PX}"
                 ));
             }
         }
@@ -133,12 +146,18 @@ impl PageLayout {
         filled: &dyn Fn(&str) -> bool,
     ) -> ContentRegion {
         let mut columns: Vec<(Option<&str>, u32, u32)> = Vec::new();
-        for sidebar in self.beside(setting).filter(|s| filled(&s.region)) {
+        let beside: Vec<&SidebarColumn> =
+            self.beside(setting).filter(|s| filled(&s.region)).collect();
+        for sidebar in &beside {
             let shared = sidebar.column.as_deref();
             if shared.is_some() && columns.iter().any(|(column, _, _)| *column == shared) {
                 continue;
             }
-            columns.push((shared, sidebar.from, sidebar.width));
+            let from = match sidebar.from_alone {
+                Some(alone) if beside.len() == 1 => alone,
+                _ => sidebar.from,
+            };
+            columns.push((shared, from, sidebar.width));
         }
         let columns: Vec<(u32, u32)> = columns.into_iter().map(|(_, f, w)| (f, w)).collect();
         ContentRegion::page(self.content_max, &columns)
@@ -196,6 +215,11 @@ mod tests {
             ContentRegion::page(Some(1200), &[(769, 340)])
         );
         assert_eq!(
+            with(&["sidebar_second"]),
+            ContentRegion::page(Some(1200), &[(769, 340)]),
+            "alone it stands beside the content as soon as the first does"
+        );
+        assert_eq!(
             with(&["sidebar", "sidebar_second"]),
             ContentRegion::page(Some(1200), &[(769, 340), (1048, 340)])
         );
@@ -207,6 +231,7 @@ mod tests {
             region: region.into(),
             width: 256,
             from: 768,
+            from_alone: None,
             column: Some("end".into()),
             when: Some(vec![Sidebar::Right]),
         };
@@ -241,6 +266,7 @@ mod tests {
                 region: region.into(),
                 width,
                 from: 768,
+                from_alone: None,
                 column: None,
                 when: None,
             }],
