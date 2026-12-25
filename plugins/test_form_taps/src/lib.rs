@@ -117,12 +117,26 @@ pub fn tap_form_alter(mut form: serde_json::Value) -> serde_json::Value {
         if form_id == "list-filter" {
             form["method"] = serde_json::json!("post");
         }
+        let token = form["token"].as_str().unwrap_or_default().to_string();
+        let ajax = form["ajax_token"].as_str().unwrap_or_default().to_string();
         if let Some(elements) = form["elements"].as_object_mut() {
             elements.insert(
                 "b83b_probe".to_string(),
                 serde_json::json!({
                     "type": "markup",
                     "value": format!("<p class=\"b83b-probe\">Altered: {form_id}</p>"),
+                    "weight": 99,
+                }),
+            );
+            // B364: the form a plugin is handed carries no token; this says
+            // what it carried, for a test to read.
+            elements.insert(
+                "b364_token".to_string(),
+                serde_json::json!({
+                    "type": "markup",
+                    "value": format!(
+                        "<p class=\"b364-token\">token:[{token}] ajax:[{ajax}]</p>"
+                    ),
                     "weight": 99,
                 }),
             );

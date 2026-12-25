@@ -1883,21 +1883,8 @@ fn a_plugin_page_template_never_draws_an_admin_page() {
         let body = text_body(denied).await;
         assert!(!body.contains(MARKER), "{body}");
 
-        let name = "b364_people_admin";
-        let cookies = app
-            .create_and_login_admin(
-                name,
-                "correct-horse-battery-staple",
-                "b364_people@test.local",
-            )
-            .await;
-        let db = app.db.clone();
-        common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
-                .bind(name)
-                .execute(&db)
-                .await;
-        });
+        // An account of this call alone, removed when the test ends.
+        let (_, cookies) = common::owned_login(app, "b364_people", true).await;
         let response = app
             .request_with_cookies(
                 Request::get("/admin/people")

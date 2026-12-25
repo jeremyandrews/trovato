@@ -99,10 +99,15 @@ The Content-Security-Policy is one fixed string built at startup
 (`crates/kernel/src/middleware/security_headers.rs`):
 `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`.
 It is the reason no third party frame or script can load today. The Editor.js
-files are served by the site itself (`static/js/vendor/editorjs/`, B364). One response
-extension adds a source: a page with a map gets the tile server's origin in
-`img-src` (`MapPolicy`), and no other page does, a page cache hit included;
-Leaflet itself is served from the site (`static/vendor/leaflet/`). Two settings change that: `CSP_REPORT_ONLY`
+files are served by the site itself (`static/js/vendor/editorjs/`, B364). Two
+response extensions add a source. A page with a map gets the tile server's
+origin in `img-src` (`MapPolicy`), and no other page does, a page cache hit
+included; Leaflet itself is served from the site (`static/vendor/leaflet/`).
+The OAuth consent page gets its client's registered redirect origin in
+`form-action` (`FormActionOrigin`), so the browser follows the answer back to
+that client; it names no source the browser loads from. A third extension
+adds a second policy, `sandbox`, to a plugin's raw HTML, SVG or XML answer
+(`SandboxedDocument`), which only narrows it. Two settings change that: `CSP_REPORT_ONLY`
 stops enforcing the policy, so the YouTube and Vimeo frames above would load,
 and `CSP_REPORT_URI` makes browsers send violation reports to whatever address
 it names. An operator who sets either owes it a line in the notice.

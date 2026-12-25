@@ -1168,6 +1168,11 @@ fn assert_altered(html: &str, form_id: &str) {
         form.contains(&probe(form_id)),
         "{form_id}: tap_form_alter did not reach the form"
     );
+    // The fixture writes the tokens it was handed: none (B364).
+    assert!(
+        form.contains(r#"<p class="b364-token">token:[] ajax:[]</p>"#),
+        "{form_id}: the alteration was handed a token: {form}"
+    );
     assert_posts_here(form, form_id);
 }
 

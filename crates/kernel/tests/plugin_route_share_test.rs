@@ -708,6 +708,45 @@ fn a_plugin_route_at_a_kernel_path_or_prefix_is_skipped_whatever_its_method() {
             "the plugin served an admin path: {body}"
         );
 
+        // The plugin admin page lists each, with the plugin and the reason.
+        let admin = account(app, "b364_admin", true).await;
+        let cookies = {
+            app.state.lockout().clear_all(&admin.name).await.ok();
+            let ip = common::test_ip_for(&admin.name);
+            app.state.rate_limiter().reset("login", &ip).await.ok();
+            let response = app
+                .request(
+                    Request::post("/user/login/json")
+                        .header(header::HOST, NETWORK_HOST)
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", &ip)
+                        .body(Body::from(
+                            json!({ "username": admin.name, "password": PASSWORD }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "admin login");
+            extract_cookies(&response)
+        };
+        let (status, page) = get_on(app, NETWORK_HOST, &cookies, "/admin/plugins").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = page.replace("&#x2F;", "/");
+        for (route, why) in [
+            ("route DELETE /user/login", "the kernel serves this path"),
+            (
+                "route GET /admin/b364-probe",
+                "the path is under a kernel reserved prefix",
+            ),
+        ] {
+            let row = page
+                .split("<tr")
+                .find(|row| row.contains(route))
+                .unwrap_or_else(|| panic!("the plugin page lists {route}: {page}"));
+            assert!(row.contains(PLUGIN_A), "{route}: {row}");
+            assert!(row.contains(why), "{route}: {row}");
+        }
+
         let ran = trovato(&["plugin", "list"]).await;
         assert_eq!(ran.code, Some(0), "{}", ran.all());
         for route in ["DELETE /user/login", "GET /admin/b364-probe"] {
