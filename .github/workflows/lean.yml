@@ -67,10 +67,19 @@ jobs:
           REQUESTED_CASES: ${{ github.event_name == 'schedule' && '1000000' || inputs.cases }}
         run: python3 scripts/lean-case-count.py >> "$GITHUB_ENV"
 
+      # Each download here and in "Download the Lean toolchain" is tried three
+      # times in all, each try bounded. elan-init.sh downloads the elan binary
+      # with a plain curl of its own, so the installer is retried as a whole:
+      # it does nothing else that can fail this way.
       - name: Install elan
         run: |
-          curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_VERSION}/elan-init.sh" -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none --no-modify-path
+          . scripts/ci-retry.sh
+          url="https://raw.githubusercontent.com/leanprover/elan/${ELAN_VERSION}/elan-init.sh"
+          curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 300 "$url" -o "$RUNNER_TEMP/elan-init.sh" ||
+            { echo "::error::could not download the elan installer script, $url"; exit 1; }
+          retry "download of the elan binary by elan-init.sh" \
+            timeout 120 sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none --no-modify-path ||
+            { echo "::error::could not download the elan binary (elan-init.sh)"; exit 1; }
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Cache the Lean toolchain and build
@@ -82,6 +91,17 @@ jobs:
           key: lean-${{ runner.os }}-${{ hashFiles('verification/lean-toolchain', 'verification/lakefile.toml', 'verification/**/*.lean') }}
           restore-keys: |
             lean-${{ runner.os }}-
+
+      # Otherwise the first lake command downloads it. A step of its own, so the
+      # retry covers the download and never a proof: this builds nothing, and
+      # does nothing when the cache restored the pinned toolchain.
+      - name: Download the Lean toolchain
+        run: |
+          . scripts/ci-retry.sh
+          toolchain="$(cat verification/lean-toolchain)"
+          retry "download of the Lean toolchain $toolchain" \
+            timeout 300 elan toolchain install "$toolchain" ||
+            { echo "::error::could not download the Lean toolchain $toolchain"; exit 1; }
 
       - name: Build the model, the proofs and the oracle
         working-directory: verification
