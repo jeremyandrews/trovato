@@ -1,4 +1,4 @@
-A visitor can choose how many results a gather's page shows. The site builder writes the closed list of sizes, and "All" is offered only when every result fits under the site's cap (200, changed under Configuration); on a longer list the choice is that number and the pager reaches the rest. The choice is part of the exposed form and of the address, so it works without script.
+A visitor can choose how many results a gather's page shows. The site builder writes the closed list of sizes, and "All" is offered only when every result fits under the site's cap (200, changed under Configuration); on a longer list the choice is that number and the pager reaches the rest. The cap holds for the gather's own size as well. The choice is part of the exposed form and of the address, so it works without script.
 
 A search that finds nothing now says so. A gather has a second text, for no matches, shown when a visitor's filter emptied the list, beside the empty text for a list with no content; both can be translated. **Behaviour change:** a gather that has not written one says "Nothing matches your filters." where it used to show its empty text. A gather tile can hide its title while it has nothing to list.
 
@@ -8,4 +8,4 @@ Links that lead to an item name it. "Read more", a text linked to its item and a
 
 A spread's `cell_width`, from which the `sizes` of its images come, has a closed grammar: a part of the content region, over a setting or per breakpoint. The region is the theme's page less the sidebars that hold a tile, as the new `[page_layout]` table of `theme.toml` declares them, and an image in one column of a lens layout is measured by that column, so browsers stop fetching images far wider than the cell. The old `100vw / columns` keeps its meaning; see `UPGRADING.md`.
 
-The accordion and table spreads no longer print a stray piece of template source beside their rows, and editing a tile keeps the `spread`, `row` and `offset` a configuration import gave it, which the form used to drop.
+The accordion and table spreads no longer print a stray piece of template source beside their rows. A gather with an `offset` pages through all of its rows, where its pager used to end at the hundredth. The stock blog listing prints the exposed form its gather offers and its empty texts.

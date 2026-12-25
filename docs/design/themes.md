@@ -5260,12 +5260,15 @@ content_max = 1152       # the widest the page's container grows, in CSS pixels
 region = "sidebar"       # one of the theme's regions
 width = 256              # what it takes from the content, its gap included
 from = 768               # the viewport width it stands beside the content from
+from_alone = 640         # optional: the same when no other sidebar holds a tile
 column = "end"           # optional: sidebars that name one column share it
 when = ["right"]         # optional: the `sidebar` settings it stands beside under
 ```
 
 These are numbers the stylesheet already holds; nothing is laid out from them.
-A sidebar counts only on a page where it holds a tile. The table is the
+A sidebar counts only on a page where it holds a tile. `from_alone` is for a
+theme whose sidebars wrap: a second one that needs a wider window beside the
+first than it does by itself. The table is the
 theme's own, never its base's: a child that moves its columns would otherwise
 get wrong widths without being told, so one that declares none is measured by
 the viewport, which fetches a larger image and never a blurred one. A region

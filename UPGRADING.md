@@ -26,8 +26,9 @@ done before the upgrade, and the old version reads the same database.
   a part of the content region: `1/3`, `1/columns`, or one per breakpoint. The
   old `100vw` and `100vw / columns` keep their meaning, and are rewritten the
   next time the gather is saved. Anything else is read as the whole content
-  width, so images may be fetched larger than they need to be but never look
-  blurred, and the log has one warning naming the gather. The old release
+  width, which may fetch an image larger than its cell but never a smaller one,
+  and the log has one warning naming the gather. A width you write yourself is
+  believed: one that names less than the cell takes gives blurred images. The old release
   ignored a gather's own `cell_width` altogether, so one you wrote takes effect
   now for the first time, and a rollback loses nothing.
 - A gather with an exposed filter says "Nothing matches your filters." when a

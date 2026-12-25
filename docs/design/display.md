@@ -737,7 +737,8 @@ a closed list the site builder writes:
 { "items_per_page": 10, "page_sizes": { "sizes": [25, 50], "all": true } }
 ```
 
-The gather's own size is always one of the choices. "All" is offered only when
+The gather's own size is always one of the choices, as the site's cap when it
+is larger than that. "All" is offered only when
 it is true: when every result fits under the site's cap (`gather_show_all_cap`,
 200 unless changed, at most 1000). On a longer list the same choice is the
 cap's own number, and the pager reaches the rest. The choice is a select in
@@ -906,13 +907,11 @@ these paths and differences:
 - **`exposed_sorts` and `offset` are on the display**, not the definition the
   section names: both are about what a page shows, the definition is shared
   by the JSON API, feeds and plugins, and the display already travels with
-  every reader that draws. An `offset` is a window: the gather runs from its
-  first row for `offset` plus the rows of the pages up to the one shown, and
-  drops the first `offset` (`routes::gather::run_gather`), so it stays
-  correct with every access pass the engine applies. The window is bounded
-  by the engine's largest page (`MAX_ITEMS_PER_PAGE`, 100 rows), and the
-  total counts only the rows after the offset within it, the same on every
-  page, so the pager ends where the rows do.
+  every reader that draws. The rows an `offset` skips are rows this viewer
+  may see: page `n` starts `offset` rows further into the visible ones
+  (`GatherService::execute_definition_after`, `gather/paging.rs`), so a page
+  costs its own rows, not the ones before it, and every later page is
+  reached. The total counts the rows after the offset.
 - **Reading `format`** (`spread::effective`) is as section 4 says, with one
   addition: a `list` of items with no stored spread keeps the theme's
   `post_list` shape (lens, image, year or category groups, the `post-list`
@@ -992,8 +991,7 @@ these paths and differences:
   rows `load_more` appends (a trimmed text's toggle in a new row); checking
   `exposed_sorts` fields against the gather and field access when saved (a
   visitor's choice is already limited to the list); page builder references
-  in the shared traversal budget, and their own spread or row; rows past
-  the engine's largest page for a gather with an `offset`.
+  in the shared traversal budget, and their own spread or row.
 
 ### Where it is (B478f)
 
@@ -1556,24 +1554,32 @@ and no script. `docs/screenshots/b628/` holds the pages with real tiles.
   ([themes.md](themes.md), "The page's widths"). A theme that declares none is
   measured by the viewport, and so are the front page, item pages and page
   builder references, whose layouts the kernel does not know. A sidebar counts
-  only when a tile in it is certain to draw something: a tile that may turn out
-  empty (a section menu, a docs tile, a gather that hides when empty) does not,
-  so the content is taken for wider than it is. The tiles are read before the
-  gather is drawn and handed on to the page, which reads them once as before.
+  only when a tile in it drew something, so its tiles are drawn before the
+  gather (`services::tile::draw_first`) and handed on to the page, which reads
+  and draws each once as before. A tile that needs the page's own content or
+  the AI switch (a section menu, a docs display, a chat) cannot be drawn yet
+  and does not count: a sidebar with nothing else is taken for empty, and the
+  content for wider than it is. A sidebar that wraps under the content when
+  the other one is there says so with `from_alone`.
 - **`gather/page_size.rs`** decides what is offered, what a request's
   `per_page` means and what the pager carries. A display that offers sizes gets
   a `full` pager when it had none or `show_more`, because a pager must reach
-  the rest. A gather with an `offset` pages inside a window of the cap's size.
-  Tiles, feeds and the JSON API ignore the parameter. A gather whose own
+  the rest. The cap holds for the gather's own size too, and is the engine's
+  largest page while a visitor chooses. Tiles, feeds and the JSON API ignore the parameter. A gather whose own
   exposed filter is called `per_page` offers none: the builder refuses the
   pair, and an imported one keeps the filter.
 - **Empty texts.** Only a visitor's own filter counts: a value from the
-  address's path (a topic page's topic) is what the page is about. A gather
+  address's path (a topic page's topic) is what the page is about, and a value
+  the engine reads as none (an empty text, `null`, an empty list) is no filter.
+  A gather
   with no `no_matches_text` says "Nothing matches your filters." when a filter
   emptied it, where it used to say its `empty_text`. A theme's own gather
-  template gets `filtered` and `empty_html`.
+  template gets `filtered` and `empty_html`, which the stock blog listing's
+  prints beside the exposed form.
 - **Link names.** `read_more` already carried the item's title as hidden text;
-  `text_linked` does now, and a gather tile's "More" link names its tile.
+  `text_linked` does now, and a gather tile's "More" link names its tile. A
+  card's one link is its title's, whether the `title` look draws it or a title
+  drawn through `text_linked` does, as in the `compact` lens.
 - **Tile titles** are `h2` by default and `h3`, `h4` or no title by the tile's
   `title_heading`. What is drawn in the tile starts one level under the title,
   or at `h2` under the page's own heading when it shows none. Themes style
@@ -1966,9 +1972,12 @@ Departures from the text above:
   and the content region; whether it is one link (`card_link`);
   the stage; the theme and its settings version; the tenant; and whether its
   images are eager. A spread's key adds
-  the gather display version, the spread definition version, the row keys in
-  order, the pager state (the page size a visitor chose included) and total,
-  and whether a filter emptied it (`spread_plan::cache_key`). Theme and tenant are in both because
+  the gather as it is stored (its description, which the wrapper prints, and
+  its last save with the rest), the spread's name with its settings and cell
+  width as they are read, the row keys in order, the pager state (the page
+  size a visitor chose included) and total, and whether a filter emptied it
+  (`spread_plan::cache_key`). A spread's definition has no version of its own:
+  the kernel's change with a release. Theme and tenant are in both because
   [themes.md](themes.md) requires every in-process render cache to be keyed
   by tenant, and theme settings change the markup.
 - The plan records, through the request's edge cache tag collector
