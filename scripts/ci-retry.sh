@@ -1,9 +1,9 @@
 # shellcheck shell=sh
 #
-# The download retry of the infrastructure checks (B575at), sourced by
-# scripts/ci-infra-check.sh, the deploy/aws test scripts it runs, and the
-# script it runs in the tflint container (/bin/sh there, so this is POSIX sh,
-# and bash 3.2 safe).
+# The download retry of the infrastructure checks (B575at) and the Lean job,
+# sourced by scripts/ci-infra-check.sh, the deploy/aws test scripts it runs,
+# the script it runs in the tflint container (/bin/sh there, so this is POSIX
+# sh, and bash 3.2 safe), and scripts/ci-lean-install.sh.
 #
 #   retry <what> <command> [<arg> ...]
 #
@@ -12,8 +12,9 @@
 # failed attempt is named on stderr with its exit code, after whatever the
 # command itself printed, and the last failure's exit code is returned.
 #
-# For downloads only (tofu init, tflint --init, docker pull): a check that
-# fails is a real failure the first time, and is never wrapped in this.
+# For downloads only (tofu init, tflint --init, docker pull, a toolchain): a
+# check that fails is a real failure the first time, and is never wrapped in
+# this.
 # POSIX sh has no `local`, so the function's variables are named retry_*.
 
 retry() {

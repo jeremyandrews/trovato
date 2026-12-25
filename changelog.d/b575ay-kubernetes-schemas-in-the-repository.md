@@ -1,0 +1,1 @@
+The Kubernetes manifest checks read their schemas from the repository (`deploy/kubernetes-schemas/`, pinned to one upstream commit) instead of downloading them, so an outage of the schema host no longer fails CI.
