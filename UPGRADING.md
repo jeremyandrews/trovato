@@ -44,8 +44,9 @@ cannot be undone by putting the old version back.
 - A file is served to whoever may see its media item: to anyone who may view an
   item that uses it, to the media item's author, and to every role with
   `administer media`, `edit any media` or `access media overview`. Those roles
-  open every file of the site, the pictures in drafts and in private groups
-  included. A role with `access files` had that already; each site's `owner`
+  open the files of every media item of the site, the pictures in drafts and in
+  private groups included. A file no media item owns, such as an upload nothing
+  uses yet, stays with its uploader and the roles with `access files`. A role with `access files` had that already; each site's `owner`
   role gains it. A page that shows an item of the old `media` type through a
   reference field keeps its picture for visitors, as long as the media item is
   published and in no group.

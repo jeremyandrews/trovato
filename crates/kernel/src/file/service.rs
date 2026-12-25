@@ -214,10 +214,17 @@ impl MediaViewer {
         stage_ids: Vec<Uuid>,
         item_rule: &str,
     ) -> Self {
-        use crate::access::files::{SourceRule, held_by_others};
+        use crate::access::files::{Reading, SourceRule, held_by_others};
         const FILE: &str = "file_managed";
 
-        let rule = SourceRule::listing(item_rule, "item.stage_id = ANY($2)");
+        // Only a listing of a stage can list a file that waits on one.
+        let live = crate::models::stage::LIVE_STAGE_ID;
+        let reading = if stage_ids.iter().any(|stage| *stage != live) {
+            Reading::Stage
+        } else {
+            Reading::Live
+        };
+        let rule = SourceRule::listing(item_rule, "item.stage_id = ANY($2)", reading);
         let signed_in = viewer.signed_in_person();
         let owned = if crate::access::media::sees_all_media(viewer) {
             "TRUE".to_string()
@@ -236,7 +243,7 @@ impl MediaViewer {
             format!(
                 "({theirs}{used} OR EXISTS ({held} SELECT 1 FROM held h WHERE {theirs_too}{holder_used}))",
                 used = rule.uses("file_managed.media_id", FILE),
-                held = held_by_others(FILE),
+                held = held_by_others(FILE, reading),
                 holder_used = rule.uses("h.id", FILE),
             )
         };
@@ -1350,7 +1357,9 @@ impl FileService {
         Ok(result.rows_affected())
     }
 
-    /// Delete a file (both storage and database record).
+    /// Delete a file (both storage and database record), and purge its
+    /// addresses at the edge. With its row goes a media item made for it that
+    /// nothing else keeps (the `file_managed_delete_media` trigger).
     pub async fn delete(&self, id: Uuid) -> Result<bool> {
         // Get file info first
         let Some(file) = self.get(id).await? else {
@@ -1375,6 +1384,9 @@ impl FileService {
         .await
         .context("failed to delete file record")?;
 
+        if result.rows_affected() > 0 {
+            crate::edge_cache::purge([crate::edge_cache::tags::file_tag(&file.uri)]);
+        }
         debug!(id = %id, "file deleted");
         Ok(result.rows_affected() > 0)
     }

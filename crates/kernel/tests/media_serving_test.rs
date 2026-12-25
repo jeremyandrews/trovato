@@ -6,8 +6,9 @@
 //! [`TABLE`] is the record: for each file and viewer, the status and
 //! `Cache-Control` the kernel answered before the change, taken from it by
 //! this test's first commit, and the statements of a request. Those are the
-//! answers after the change too. A cell the earlier rule got wrong holds both
-//! answers, the wrong one and the right one, and says why.
+//! answers after the change too, except the cells named [`OPENED`], [`WRONG`],
+//! [`LOST`] and [`SHUT`], each of which says what the answer was and why it is
+//! another now.
 //!
 //! The table is asked of two sites: one where no plugin votes on item access,
 //! so the statement decides alone, and one where `trovato_blog` votes, as on
@@ -35,11 +36,6 @@ use trovato_kernel::models::{CreateItem, CreateItemType, Item, ItemType, UpdateI
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::telemetry::RequestProfileSnapshot;
 use uuid::Uuid;
-
-/// Whether the kernel under test serves files by their media item. `false` is
-/// the kernel the table was recorded on, which gives each corrected cell its
-/// wrong answer.
-const BY_MEDIA_ITEM: bool = true;
 
 /// The page type: a `File` field, a reference to an old media item, and text.
 const PAGE: &str = "bg15ga_page";
@@ -269,7 +265,8 @@ impl Uploaded {
     }
 }
 
-/// Upload an image as `owner`; its bytes go when the test ends.
+/// Upload an image as `owner`; its bytes, and those of every derivative a
+/// request made of it, go when the test ends.
 async fn upload(app: &TestApp, owner: Uuid) -> Uploaded {
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30])))
@@ -286,14 +283,16 @@ async fn upload(app: &TestApp, owner: Uuid) -> Uploaded {
         )
         .await
         .expect("upload");
-    let (files, id) = (app.state.files().clone(), up.id);
+    let path = up.uri.strip_prefix("local://").unwrap().to_string();
+    let (files, id, original) = (app.state.files().clone(), up.id, path.clone());
     defer_cleanup(move || async move {
         let _ = files.delete(id).await;
+        for style in files.storage().stored_styles().await.unwrap_or_default() {
+            let copy = trovato_kernel::services::image_style::derivative_uri(&style, &original);
+            let _ = files.storage().delete(&copy).await;
+        }
     });
-    Uploaded {
-        id,
-        path: up.uri.strip_prefix("local://").unwrap().to_string(),
-    }
+    Uploaded { id, path }
 }
 
 /// Create an item through `ItemService`, as every form does.
@@ -470,58 +469,32 @@ const VIEWERS: [Viewer; 9] = [
 
 /// One answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Answer {
+enum Seen {
     /// 200, and any cache may keep it.
     Public,
     /// 200, and no cache may.
     Private,
     /// 404.
     Hidden,
-    /// The first answer was wrong and the second is right: a file the files
-    /// move left out of its readers' reach (fact 6 of BG15ga).
-    Wrong(Seen, Seen),
-    /// The first answer was right for the rule that was, and the second is the
-    /// media view rule's: the media item's author, and those who see every
-    /// media item of the site, open its file whoever uses it.
-    Opened(Seen, Seen),
 }
 
-/// An answer inside [`Answer::Wrong`] and [`Answer::Opened`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Seen {
-    Public,
-    Private,
-    Hidden,
-}
+use Seen::{Hidden as N, Private as S, Public as P};
 
-use Answer::{Hidden as N, Private as S, Public as P};
-
-impl Answer {
-    /// What the kernel under test answers.
-    fn expected(self) -> Seen {
-        match self {
-            Self::Public => Seen::Public,
-            Self::Private => Seen::Private,
-            Self::Hidden => Seen::Hidden,
-            Self::Wrong(before, after) | Self::Opened(before, after) => {
-                if BY_MEDIA_ITEM {
-                    after
-                } else {
-                    before
-                }
-            }
-        }
-    }
-}
-
-const WRONG: Answer = Answer::Wrong(Seen::Hidden, Seen::Private);
-const OPENED: Answer = Answer::Opened(Seen::Hidden, Seen::Private);
-const LOST: Answer = Answer::Wrong(Seen::Hidden, Seen::Public);
-const SHUT: Answer = Answer::Wrong(Seen::Private, Seen::Public);
+/// 404 before, and right for the rule that was: the media item's author, and
+/// those who see every media item of the site, now open its file whoever uses
+/// it, as the media view rule says.
+const OPENED: Seen = Seen::Private;
+/// 404 before, wrongly: the uploader of a file no content uses.
+const WRONG: Seen = Seen::Private;
+/// 404 before, wrongly: the page's use of the media item was in no
+/// `file_reference` row.
+const LOST: Seen = Seen::Public;
+/// As [`LOST`], for a viewer whose permission opened the file even so.
+const SHUT: Seen = Seen::Public;
 
 /// `(file, answer for each of VIEWERS)`.
 #[rustfmt::skip]
-const TABLE: [(&str, [Answer; 9]); 13] = [
+const TABLE: [(&str, [Seen; 9]); 13] = [
     // file                             anon rdr  upl     auth edit memb stag file over
     ("on a published page",            [P,   P,   P,      P,   P,   P,   P,   P,   P]),
     ("on a draft",                     [N,   N,   OPENED, S,   S,   N,   S,   S,   OPENED]),
@@ -543,20 +516,20 @@ const TABLE: [(&str, [Answer; 9]); 13] = [
 
 /// The statements of one request for the file (its image derivative takes the
 /// same), once the caches a visit fills are warm: the file, then `(anonymous,
-/// reader)` as recorded and as they are now.
+/// reader)`, as recorded before the change but for a group's post.
 /// A signed in viewer's answer is checked again for an anonymous visitor, to
 /// say whether a shared cache may keep it.
 ///
-/// A group's post takes one statement fewer for each viewer asked about: the
-/// viewer's standing in the group was read by a statement of its own, and is
+/// A group's post took one statement more for each viewer asked about, (4, 5)
+/// and (4, 8): the viewer's standing in the group was read by a statement of its own, and is
 /// read inside the one that decides now.
-const STATEMENTS: [(&str, (u32, u32), (u32, u32)); 6] = [
-    ("on a published page", (3, 6), (3, 6)),
-    ("on a draft", (3, 4), (3, 4)),
-    ("on a private group's post", (4, 5), (3, 4)),
-    ("on a group's and a public post", (4, 8), (3, 6)),
-    ("in no item, uploaded", (2, 3), (2, 3)),
-    ("in a published page's text", (3, 6), (3, 6)),
+const STATEMENTS: [(&str, (u32, u32)); 6] = [
+    ("on a published page", (3, 6)),
+    ("on a draft", (3, 4)),
+    ("on a private group's post", (3, 4)),
+    ("on a group's and a public post", (3, 6)),
+    ("in no item, uploaded", (2, 3)),
+    ("in a published page's text", (3, 6)),
 ];
 
 /// Everyone in [`VIEWERS`], with the cookies each asks with.
@@ -757,7 +730,7 @@ async fn the_table_holds(app: &'static TestApp) {
                 let ask = async move {
                     let (status, cache, _) = ask(app, &url, &cookies).await;
                     let got = seen(status, &cache, public);
-                    (got != Ok(answer.expected())).then(|| {
+                    (got != Ok(answer)).then(|| {
                         format!("{name}, {viewer:?}: {got:?}, expected {answer:?} ({url})")
                     })
                 };
@@ -766,8 +739,7 @@ async fn the_table_holds(app: &'static TestApp) {
             wrong.extend(asked.join_all().await.into_iter().flatten());
         }
     }
-    for (name, recorded, now) in STATEMENTS {
-        let (anonymous, reader) = if BY_MEDIA_ITEM { now } else { recorded };
+    for (name, (anonymous, reader)) in STATEMENTS {
         for (viewer, expected) in [(Viewer::Anonymous, anonymous), (Viewer::Reader, reader)] {
             for url in [files[name].url(), files[name].derivative()] {
                 // The fewest of a few: another process on the same Redis may
@@ -922,12 +894,7 @@ fn a_page_naming_a_hidden_old_media_item_does_not_open_its_file() {
                 ] {
                     let fields = json!({ "field_media": named });
                     let page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, json!({})).await;
-                    sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
-                        .bind(page)
-                        .bind(&fields)
-                        .execute(&app.db)
-                        .await
-                        .unwrap();
+                    set_fields(app, page, fields.clone()).await;
                     sqlx::query(
                         "INSERT INTO item_reference \
                          (target_id, source_id, field, stage_id, source_live_published, tenant_id) \
@@ -970,7 +937,39 @@ fn a_file_is_served_through_an_old_media_item_that_does_not_own_it() {
         );
         create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(other)).await;
         assert_eq!(visited(app, &file).await, StatusCode::OK);
+        // However the older media item spells its file's id.
+        for spelled in [
+            json!(format!(" {} ", file.id.to_string().to_uppercase())),
+            json!([format!("{{{}}}", file.id)]),
+            json!(file.id.simple().to_string()),
+            json!(file.id.urn().to_string()),
+        ] {
+            set_fields(app, other, json!({ "field_file": spelled })).await;
+            assert_eq!(visited(app, &file).await, StatusCode::OK, "{spelled}");
+        }
+        set_fields(
+            app,
+            other,
+            json!({ "field_file": Uuid::now_v7().to_string() }),
+        )
+        .await;
+        assert_eq!(
+            visited(app, &file).await,
+            StatusCode::NOT_FOUND,
+            "another file"
+        );
     });
+}
+
+/// Store `fields` as the values of `item`, with no write rule run, as a row
+/// from before the rules is.
+async fn set_fields(app: &TestApp, item: Uuid, fields: Value) {
+    sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+        .bind(item)
+        .bind(fields)
+        .execute(&app.db)
+        .await
+        .unwrap();
 }
 
 /// Who uploaded the file of an old media item nothing uses may open it,
@@ -1070,6 +1069,37 @@ fn a_page_embedding_a_file_keeps_it_when_the_file_gets_an_owner() {
     });
 }
 
+/// Giving a file its media item records every page that holds the file in its
+/// text as a user of the media item, in as many statements for ten as for one.
+#[test]
+fn a_file_many_pages_embed_gets_its_owner_in_as_many_statements_as_one() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let mut counts = Vec::new();
+        // The first may load what later ones find in memory.
+        for pages in [1, 1, 10] {
+            let file = upload(app, uploader).await;
+            for _ in 0..pages {
+                create(app, PAGE, uploader, true, LIVE_STAGE_ID, embeds(&file)).await;
+            }
+            let attached = create(app, PAGE, uploader, false, LIVE_STAGE_ID, shows(&file));
+            let (_, statements) = statements_of(attached).await;
+            let users: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM item_reference WHERE target_id = $1 \
+                 AND field = 'field_body' AND source_live_published",
+            )
+            .bind(owner_of(app, &file).await)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(users, pages);
+            counts.push(statements.len());
+        }
+        assert_eq!(counts[1], counts[2], "{counts:?}");
+    });
+}
+
 /// The media listing shows a signed in viewer the files they may open: what is
 /// listed and what is served agree on every file of the table.
 #[test]
@@ -1133,12 +1163,7 @@ fn a_file_on_a_stage_is_not_served_to_live_readers() {
         let page = create(app, PAGE, Uuid::nil(), true, LIVE_STAGE_ID, shows(&file)).await;
         assert_eq!(visited(app, &file).await, StatusCode::OK);
         let stage = common::create_test_stage(app, "bg15ga").await;
-        sqlx::query("UPDATE file_managed SET media_stage_id = $2 WHERE id = $1")
-            .bind(file.id)
-            .bind(stage)
-            .execute(&app.db)
-            .await
-            .expect("file_managed has a stage column");
+        waits_on(app, &file, stage).await;
         let editor = signed_in(
             account(app).await,
             &["use stages", "view any content", "edit any content"],
@@ -1158,22 +1183,262 @@ fn a_file_on_a_stage_is_not_served_to_live_readers() {
             assert!(!served(app, &file, &ctx).await, "{who}");
         }
         // The stage's version of the page uses the media item.
-        app.state
-            .items()
-            .update_in_stage(
-                page,
-                UpdateItem {
-                    fields: Some(shows(&file)),
-                    ..no_change()
-                },
-                stage,
-                &admin(),
-            )
-            .await
-            .expect("save in the stage");
+        in_stage(app, page, stage, None, shows(&file)).await;
         assert!(served(app, &file, &editor).await, "a reader of the stage");
         assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
         assert!(!served(app, &file, &signed_in(uploader, &[])).await);
+    });
+}
+
+/// The stage is asked before anything else a viewer holds: `access files`,
+/// seeing every media item and having made the media item open a file waiting
+/// on a stage only with `use stages`, and to no one once the stage is gone.
+#[test]
+fn a_file_on_a_stage_is_shut_to_every_grant_without_use_stages() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        create(app, PAGE, Uuid::nil(), true, LIVE_STAGE_ID, shows(&file)).await;
+        let stage = common::create_test_stage(app, "bg15ga").await;
+        waits_on(app, &file, stage).await;
+        let (_, filer) = common::user_holding(app, "bg15ga", &["access files"]).await;
+        let (_, both) = common::user_holding(app, "bg15ga", &["access files", "use stages"]).await;
+        for url in [file.url(), file.derivative()] {
+            assert_eq!(
+                ask(app, &url, &filer).await.0,
+                StatusCode::NOT_FOUND,
+                "{url}"
+            );
+            assert_eq!(ask(app, &url, &both).await.0, StatusCode::OK, "{url}");
+        }
+        let grants = |stages: bool| {
+            let id = Uuid::now_v7();
+            let mut holders = vec![
+                ("access files", signed_in(id, &["access files"])),
+                ("sees all media", signed_in(id, &["access media overview"])),
+                ("the author", signed_in(uploader, &[])),
+            ];
+            if stages {
+                for (_, viewer) in &mut holders {
+                    viewer.permissions.push("use stages".to_string());
+                }
+            }
+            holders
+        };
+        for (who, viewer) in grants(false) {
+            assert!(!served(app, &file, &viewer).await, "{who}");
+        }
+        for (who, viewer) in grants(true) {
+            assert!(served(app, &file, &viewer).await, "{who}, who reads stages");
+        }
+        waits_on(app, &file, Uuid::now_v7()).await;
+        for (who, viewer) in grants(true) {
+            assert!(!served(app, &file, &viewer).await, "{who}, the stage gone");
+        }
+        assert!(!served(app, &file, &admin()).await, "the stage gone");
+    });
+}
+
+/// Make `file` one that waits on `stage`.
+async fn waits_on(app: &TestApp, file: &Uploaded, stage: Uuid) {
+    sqlx::query("UPDATE file_managed SET media_stage_id = $2 WHERE id = $1")
+        .bind(file.id)
+        .bind(stage)
+        .execute(&app.db)
+        .await
+        .expect("file_managed has a stage column");
+}
+
+/// An item using a file that waits on a stage is judged as that stage reads
+/// it: by the status and the values of its version there, not of its row on
+/// Live. The same where a plugin votes.
+#[test]
+fn a_stage_judges_its_file_by_its_own_version_of_the_page() {
+    run_test(async {
+        for app in [plain_site(), voting_site()] {
+            let uploader = account(app).await;
+            let stage = common::create_test_stage(app, "bg15ga").await;
+            let reader = signed_in(account(app).await, &["use stages"]);
+            // `(published on Live, published in the stage)`.
+            for (live, staged) in [(true, false), (false, true)] {
+                let file = upload(app, uploader).await;
+                let page = create(app, PAGE, Uuid::nil(), live, LIVE_STAGE_ID, shows(&file)).await;
+                in_stage(app, page, stage, Some(staged), shows(&file)).await;
+                waits_on(app, &file, stage).await;
+                assert_eq!(
+                    served(app, &file, &reader).await,
+                    staged,
+                    "on Live: {live}, in the stage: {staged}"
+                );
+            }
+            // The page names an unpublished media item, which opens nothing,
+            // and in the stage it holds the file.
+            for in_the_stage in [true, false] {
+                let file = upload(app, uploader).await;
+                let media = old_media(app, uploader, &file).await;
+                sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+                    .bind(media)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+                let (live, staged) = if in_the_stage {
+                    (shows_media(media), shows(&file))
+                } else {
+                    (shows(&file), shows_media(media))
+                };
+                let page = create(app, PAGE, Uuid::nil(), true, LIVE_STAGE_ID, json!({})).await;
+                save(app, page, live).await;
+                in_stage(app, page, stage, None, staged).await;
+                waits_on(app, &file, stage).await;
+                assert_eq!(served(app, &file, &reader).await, in_the_stage);
+            }
+        }
+    });
+}
+
+/// Save `fields`, and `status` when given, as `stage`'s version of `item`.
+async fn in_stage(app: &TestApp, item: Uuid, stage: Uuid, published: Option<bool>, fields: Value) {
+    app.state
+        .items()
+        .update_in_stage(
+            item,
+            UpdateItem {
+                status: published.map(i16::from),
+                fields: Some(fields),
+                ..no_change()
+            },
+            stage,
+            &admin(),
+        )
+        .await
+        .expect("save in the stage")
+        .expect("the item");
+}
+
+/// Naming a media item does not hold its file: an editor who may not open the
+/// file cannot attach it to a page that names the media item alone, nor to one
+/// only a stage's version of which holds it. A page that holds the file
+/// already is saved with it.
+#[test]
+fn a_page_naming_a_media_item_does_not_let_an_editor_attach_its_file() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let editor = signed_in(account(app).await, &["edit any content"]);
+        let try_save = |page: Uuid, fields: Value| {
+            let editor = editor.clone();
+            async move {
+                let input = UpdateItem {
+                    fields: Some(fields),
+                    ..no_change()
+                };
+                app.state.items().update(page, input, &editor).await
+            }
+        };
+        // A media item kept as a draft, which the page names.
+        let file = upload(app, uploader).await;
+        let media = old_media(app, uploader, &file).await;
+        sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+            .bind(media)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
+        // A file only the stage's version of the page holds.
+        let staged = upload(app, uploader).await;
+        let staged_page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, json!({})).await;
+        let stage = common::create_test_stage(app, "bg15ga").await;
+        in_stage(app, staged_page, stage, None, shows(&staged)).await;
+
+        for (page, file) in [(page, &file), (staged_page, &staged)] {
+            assert!(!served(app, file, &editor).await);
+            for fields in [shows(file), embeds(file)] {
+                let refused = try_save(page, fields.clone()).await;
+                assert!(
+                    refused.as_ref().is_err_and(|e| e
+                        .downcast_ref::<trovato_kernel::content::WriteDenied>()
+                        .is_some()),
+                    "{fields}: {refused:?}"
+                );
+            }
+            save(app, page, shows(file)).await;
+            sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+                .bind(page)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.items().invalidate(page);
+            assert!(!served(app, file, &editor).await, "a draft's file");
+            try_save(page, shows(file))
+                .await
+                .expect("a page keeps the file it holds")
+                .expect("the page");
+        }
+    });
+}
+
+/// A page that takes a file in its text while the file is being given its
+/// media item waits for that, and is then recorded as using the media item.
+#[test]
+fn a_page_embedding_a_file_while_it_gets_an_owner_keeps_showing_it() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        // Kept already, so nothing but its owner is to be written of it.
+        app.state.files().mark_permanent(file.id).await.unwrap();
+        // What `adopt_files` does in another item's write, not yet committed.
+        let mut other = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM file_managed WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(file.id)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+        let media = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
+                               sticky, fields, language, item_group_id) \
+             VALUES ($1, $2, 'bg15ga', $3, 0, 1, 1, 0, 0, $4, 'en', $1)",
+        )
+        .bind(media)
+        .bind(OLD_MEDIA)
+        .bind(uploader)
+        .bind(json!({ "field_file": file.id.to_string() }))
+        .execute(&mut *other)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE file_managed SET media_id = $2 WHERE id = $1")
+            .bind(file.id)
+            .bind(media)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let fields = embeds(&file);
+        let page = tokio::spawn(create(app, PAGE, uploader, true, LIVE_STAGE_ID, fields));
+        // Until the page's write waits for the other, or is done.
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            if waiting || page.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        other.commit().await.unwrap();
+        page.await.expect("the page is saved");
+        assert_eq!(owner_of(app, &file).await, Some(media));
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
     });
 }
 
@@ -1242,6 +1507,18 @@ async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> S
     marker
 }
 
+/// Run `sql`, which locks a table as `ANALYZE` does. The site builds its field
+/// indexes concurrently in the background, and PostgreSQL ends one of the two
+/// when each waits for the other: this one is run again.
+async fn maintain(app: &TestApp, sql: &'static str) {
+    while let Err(e) = sqlx::query(sql).execute(&app.db).await {
+        let deadlock = e
+            .as_database_error()
+            .is_some_and(|e| e.code().as_deref() == Some("40P01"));
+        assert!(deadlock, "{sql}: {e}");
+    }
+}
+
 /// 10,000 drafts and one published page use a media item, in a table the
 /// planner believes holds ten million rows: the published use is found by the
 /// index of published uses.
@@ -1273,7 +1550,7 @@ fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
             "UPDATE pg_class SET reltuples = 100000, relpages = 1 \
              WHERE oid = 'file_managed_pkey'::regclass",
         ] {
-            sqlx::query(sql).execute(&app.db).await.expect(sql);
+            maintain(app, sql).await;
         }
         let visitor = visitor(app).await;
         let (open, statements) = statements_of(served(app, &file, &visitor)).await;
@@ -1320,6 +1597,14 @@ fn walk(plan: &Value, nodes: &mut Vec<Value>) {
     }
 }
 
+/// How many of `statements` decide a file from the uses of its media item.
+fn decisions(statements: &[String]) -> usize {
+    statements
+        .iter()
+        .filter(|s| s.contains("source_live_published"))
+        .count()
+}
+
 /// 10,000 private uses and no public one: the exact answer takes the
 /// statements one use takes, whether a plugin votes or not, and no use past
 /// the first thousands is forgotten.
@@ -1339,6 +1624,7 @@ fn ten_thousand_private_uses_are_decided_in_one_statement() {
             served(app, &one, &visitor).await;
             let (open, one_use) = statements_of(served(app, &one, &visitor)).await;
             assert!(!open);
+            assert_eq!(decisions(&one_use), 1, "{one_use:#?}");
 
             let file = upload(app, uploader).await;
             let media = old_media(app, uploader, &file).await;
@@ -1363,7 +1649,7 @@ fn ten_thousand_private_uses_are_decided_in_one_statement() {
                 "ANALYZE item_reference",
                 "ANALYZE group_relationship",
             ] {
-                sqlx::query(table).execute(&app.db).await.expect(table);
+                maintain(app, table).await;
             }
             let started = std::time::Instant::now();
             let (open, statements) = statements_of(served(app, &file, &visitor)).await;
@@ -1378,9 +1664,10 @@ fn ten_thousand_private_uses_are_decided_in_one_statement() {
                 one_use.len(),
                 "as many statements as one use takes: {statements:#?}"
             );
-            assert!(
-                statements.iter().any(|s| s.contains("item_reference")),
-                "decided from the media item's uses: {statements:#?}"
+            assert_eq!(
+                decisions(&statements),
+                1,
+                "one statement decides over every use: {statements:#?}"
             );
             // The last use by age is the one its author may view.
             sqlx::query(
@@ -1396,11 +1683,13 @@ fn ten_thousand_private_uses_are_decided_in_one_statement() {
             let (open, statements) = statements_of(served(app, &file, &writer)).await;
             assert!(open, "one of the 10,000 is the writer's own draft");
             assert_eq!(statements.len(), one_use.len());
+            assert_eq!(decisions(&statements), 1);
         }
     });
 }
 
-/// Unpublishing a media item, deleting it, and erasing its author each queue
+/// Unpublishing a media item, deleting it, deleting its file (which deletes a
+/// media item made for it) and erasing its author each queue
 /// the addresses of its files for purge at the edge, and the public answers
 /// carry the tag those purges name.
 #[test]
@@ -1467,6 +1756,28 @@ fn a_media_item_taken_down_purges_its_files_at_the_edge() {
             tags.contains(&deleted.url()),
             "deleted: {} in {tags:?}",
             deleted.url()
+        );
+
+        // The media item an attachment was given goes with its file.
+        let attached = upload(app, uploader).await;
+        create(
+            app,
+            PAGE,
+            Uuid::nil(),
+            true,
+            LIVE_STAGE_ID,
+            shows(&attached),
+        )
+        .await;
+        let media = owner_of(app, &attached).await.expect("an owner");
+        purged(app).await;
+        assert!(app.state.files().delete(attached.id).await.unwrap());
+        assert!(Item::find_by_id(&app.db, media).await.unwrap().is_none());
+        let tags = purged(app).await;
+        assert!(
+            tags.contains(&attached.url()),
+            "its file deleted: {} in {tags:?}",
+            attached.url()
         );
 
         let author = account(app).await;

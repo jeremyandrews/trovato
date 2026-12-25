@@ -23,8 +23,10 @@
 //! when no content names it.
 //!
 //! A file with `media_stage_id` set is a stage's version of its media item. It
-//! is decided among the uses of that stage alone, so no use on Live opens it;
-//! that its viewer may read stages at all is asked before this
+//! is decided among the uses of that stage alone, so no use on Live opens it,
+//! and every item is judged as that stage reads it: by the status and fields of
+//! its open revision there, when it has one ([`Reading::Stage`]). That the
+//! stage exists and its viewer may read stages at all is asked before this
 //! ([`crate::content::ItemService::file_access`]).
 //!
 //! Every value written into the text here is the query builder's escaped
@@ -53,6 +55,37 @@ fn on_a_stage(alias: &str, open_to_all: bool) -> String {
     )
 }
 
+/// Which version of an item a file's rule judges it by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// The item's own row: every file is Live.
+    Live,
+    /// The version of the stage the file waits on, for a file that waits on
+    /// one: a Live item's open revision in that stage, over its row, as the
+    /// stage's readers see it (`ItemService::overlay_pending`). The item's own
+    /// row for any other file.
+    Stage,
+}
+
+impl Reading {
+    /// The items, as a `FROM` entry named `alias`, as the file row `file` is
+    /// judged by.
+    fn items(self, alias: &str, file: &str) -> String {
+        match self {
+            Self::Live => format!("item {alias}"),
+            Self::Stage => format!(
+                "(SELECT i.id, i.type, i.tenant_id, i.author_id, i.kind, i.stage_id, \
+                 COALESCE(v.status, i.status) AS status, COALESCE(v.fields, i.fields) AS fields \
+                 FROM item i LEFT JOIN (stage_item_revision p \
+                     JOIN item_revision v ON v.id = p.revision_id) \
+                 ON p.item_id = i.id AND p.stage_id = {file}.media_stage_id \
+                 AND i.stage_id = {live}) {alias}",
+                live = live_stage(),
+            ),
+        }
+    }
+}
+
 /// Which `item` rows, the content items that use a file's holders, the viewer
 /// may view.
 #[derive(Debug, Clone)]
@@ -61,6 +94,8 @@ pub(crate) struct SourceRule {
     published: String,
     /// Over any other item, its stage step included.
     other: String,
+    /// The version of each item it judges.
+    reading: Reading,
 }
 
 impl SourceRule {
@@ -73,6 +108,7 @@ impl SourceRule {
         group: Option<&GroupPredicate>,
         plugins_vote: bool,
         author_param: &str,
+        reading: Reading,
     ) -> Self {
         let not_internal = on_a_stage("item", true);
         let whole = |not_internal: Option<&str>| {
@@ -97,16 +133,18 @@ impl SourceRule {
                 on_a_stage("item", !viewer.authenticated),
                 whole(Some(&not_internal))
             ),
+            reading,
         }
     }
 
     /// The rule for a listing, which reads the stages of its request: `rule`
     /// over the source row, wherever `stages` holds.
-    pub(crate) fn listing(rule: &str, stages: &str) -> Self {
+    pub(crate) fn listing(rule: &str, stages: &str, reading: Reading) -> Self {
         let rule = format!("({stages} AND {rule})");
         Self {
             published: rule.clone(),
             other: rule,
+            reading,
         }
     }
 
@@ -122,9 +160,9 @@ impl SourceRule {
              OR EXISTS (SELECT 1 {from} AND NOT r.source_live_published AND {other} \
              AND {shown}))",
             live = live_stage(),
-            shown = shown_by_use(media),
+            shown = shown_by_use(media, file, self.reading),
             published = self.published,
-            from = uses_from(media, file),
+            from = uses_from(media, file, self.reading),
             other = self.other,
         )
     }
@@ -148,28 +186,44 @@ impl SourceRule {
 /// now. A file attached or embedded shows whatever its media item's status:
 /// that item was made for it, unpublished. A value names the media item when a
 /// string anywhere in it is that item's id, in any form a uuid is written in.
-fn shown_by_use(media: &str) -> String {
+fn shown_by_use(media: &str, file: &str, reading: Reading) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM item w WHERE w.id = {media} AND w.status = 1 \
+        "(EXISTS (SELECT 1 FROM {items} WHERE w.id = {media} AND w.status = 1 \
            AND w.stage_id = {live} AND NOT EXISTS (SELECT 1 FROM group_relationship wg \
              WHERE wg.target_type = 'item' AND wg.target_id = w.id AND wg.kind = 'content')) \
-          OR NOT EXISTS (SELECT 1 \
-             FROM jsonb_path_query(item.fields -> r.field, '$.** ? (@.type() == \"string\")') v \
-             WHERE lower(regexp_replace(v #>> '{{}}', '[{{}}[:space:]-]|urn:uuid:', '', 'gi')) \
-                 = replace({media}::text, '-', '')))",
+          OR NOT {names})",
+        items = reading.items("w", file),
         live = live_stage(),
+        names = names_uuid("item.fields -> r.field", media),
+    )
+}
+
+/// The longest a value naming a uuid is once its ends are trimmed: every form
+/// a uuid is written in is shorter, and a longer text is not looked into.
+const UUID_TEXT_MAX: usize = 64;
+
+/// Whether a string anywhere in the JSON `value` is the uuid `id`, in any form
+/// one is read in (`file_refs::uuid_values`): any case, with or without
+/// hyphens, in braces, as a URN, with space around it.
+fn names_uuid(value: &str, id: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM jsonb_path_query({value}, '$.** ? (@.type() == \"string\")') v \
+         WHERE CASE WHEN length(btrim(v #>> '{{}}', E' \\t\\n\\r')) <= {UUID_TEXT_MAX} \
+           THEN lower(regexp_replace(v #>> '{{}}', '[{{}}[:space:]-]|urn:uuid:', '', 'gi')) \
+                = replace({id}::text, '-', '') ELSE FALSE END)"
     )
 }
 
 /// The items whose values use the media item `media` as the file row `file`
 /// is shown: on the file's stage when it waits on one, else on the stage each
 /// item itself is on.
-fn uses_from(media: &str, file: &str) -> String {
+fn uses_from(media: &str, file: &str, reading: Reading) -> String {
     format!(
-        "FROM item_reference r JOIN item ON item.id = r.source_id \
+        "FROM item_reference r JOIN {items} ON item.id = r.source_id \
          WHERE r.target_id = {media} AND r.tenant_id = {file}.tenant_id \
          AND item.tenant_id = {file}.tenant_id \
-         AND r.stage_id = COALESCE({file}.media_stage_id, item.stage_id)"
+         AND r.stage_id = COALESCE({file}.media_stage_id, item.stage_id)",
+        items = reading.items("item", file),
     )
 }
 
@@ -184,15 +238,17 @@ fn names_from(file: &str) -> String {
 /// The media items besides the owner that show the file row `file`, as `h`:
 /// each uses the owner through its own source field, whose value names the
 /// file.
-fn other_holders(file: &str) -> String {
+fn other_holders(file: &str, reading: Reading) -> String {
     format!(
-        "FROM item_reference hr JOIN item h ON h.id = hr.source_id \
+        "FROM item_reference hr JOIN {items} ON h.id = hr.source_id \
          JOIN item_type ht ON ht.type = h.type \
          WHERE hr.target_id = {file}.media_id AND hr.tenant_id = {file}.tenant_id \
          AND h.tenant_id = {file}.tenant_id AND h.kind = {MEDIA_CODE} \
-         AND hr.stage_id = h.stage_id \
+         AND hr.stage_id = COALESCE({file}.media_stage_id, h.stage_id) \
          AND hr.field = ht.settings -> 'media' ->> 'source_field' \
-         AND (h.fields -> hr.field) @> to_jsonb({file}.id::text)"
+         AND {names}",
+        items = reading.items("h", file),
+        names = names_uuid("h.fields -> hr.field", &format!("{file}.id")),
     )
 }
 
@@ -201,10 +257,10 @@ fn other_holders(file: &str) -> String {
 /// They are found before anything is asked of them: in one query the planner
 /// would price the uses of a holder once for each use of the owner, and
 /// compile the statement (PostgreSQL's JIT) on every request.
-pub(crate) fn held_by_others(file: &str) -> String {
+pub(crate) fn held_by_others(file: &str, reading: Reading) -> String {
     format!(
         "WITH held AS MATERIALIZED (SELECT h.id, h.author_id, h.stage_id {})",
-        other_holders(file)
+        other_holders(file, reading)
     )
 }
 
@@ -218,14 +274,17 @@ pub(crate) fn held_by_others(file: &str) -> String {
 ///
 /// What needs no read of the uses (a viewer who sees every media item, the
 /// owner's author, an unused file) the caller has decided from the file's own
-/// row.
+/// row. A `group` predicate reads the viewer's id at `$2` too
+/// ([`GroupPredicate::reading_viewer_at`]). `reading` is [`Reading::Stage`]
+/// when any of the files waits on a stage.
 pub(crate) fn decide_sql(
     viewer: &ViewerFacts,
     group: Option<&GroupPredicate>,
     plugins_vote: bool,
     declared: Option<&str>,
+    reading: Reading,
 ) -> String {
-    let rule = SourceRule::of(viewer, group, plugins_vote, "$2");
+    let rule = SourceRule::of(viewer, group, plugins_vote, "$2", reading);
     // The media rule's stage step: no Internal stage for the anonymous.
     let (owner_shown, holder_shown) = if viewer.authenticated {
         ("TRUE".to_string(), "TRUE".to_string())
@@ -238,7 +297,7 @@ pub(crate) fn decide_sql(
             on_a_stage("h", true),
         )
     };
-    let held = held_by_others("f");
+    let held = held_by_others("f", reading);
     let content = format!("item.kind <> {MEDIA_CODE}");
     let open = format!(
         "CASE WHEN f.media_id IS NOT NULL THEN \
@@ -253,8 +312,8 @@ pub(crate) fn decide_sql(
          OR ($3 AND f.owner_id = $2 AND NOT EXISTS (SELECT 1 {names} AND {content})) END",
         owner_used = rule.uses("f.media_id", "f"),
         holder_used = rule.uses("h.id", "f"),
-        owner_uses = uses_from("f.media_id", "f"),
-        holder_uses = uses_from("h.id", "f"),
+        owner_uses = uses_from("f.media_id", "f", reading),
+        holder_uses = uses_from("h.id", "f", reading),
         named = rule.names("f"),
         names = names_from("f"),
     );
@@ -263,7 +322,13 @@ pub(crate) fn decide_sql(
             "SELECT f.id AS file_id, ({open}) AS open FROM file_managed f WHERE f.id = ANY($1)"
         );
     }
-    let undecided = undecided_sql(viewer, group, &owner_shown, &holder_shown, declared);
+    let undecided = undecided_sql(
+        viewer,
+        group,
+        (&owner_shown, &holder_shown),
+        declared,
+        reading,
+    );
     format!(
         "WITH f AS MATERIALIZED (SELECT f.id, f.tenant_id, f.media_id, f.media_stage_id, \
          ({open}) AS open FROM file_managed f WHERE f.id = ANY($1)) \
@@ -277,13 +342,14 @@ pub(crate) fn decide_sql(
 /// The items through which a plugin may open the file row `f`, none once it is
 /// open: every use of its holders, or every item naming a file with no owner,
 /// that the stage step lets through, no group governs and the published fast
-/// path leaves open.
+/// path leaves open. `owner_shown` and `holder_shown` are the media rule's
+/// stage step over the owner and over a holder.
 fn undecided_sql(
     viewer: &ViewerFacts,
     group: Option<&GroupPredicate>,
-    owner_shown: &str,
-    holder_shown: &str,
+    (owner_shown, holder_shown): (&str, &str),
     declared: Option<&str>,
+    reading: Reading,
 ) -> String {
     let not_internal = on_a_stage("item", true);
     let fast = fast_path_on(viewer, "view", Some(&not_internal), "item")
@@ -302,8 +368,8 @@ fn undecided_sql(
          COALESCE({}, 'null'::jsonb) AS fields",
         declared.unwrap_or("NULL::jsonb")
     );
-    let holders = other_holders("f");
-    let of_holder = uses_from("h.id", "f");
+    let holders = other_holders("f", reading);
+    let of_holder = uses_from("h.id", "f", reading);
     format!(
         "SELECT {columns} {of_owner} AND NOT f.open AND {owner_shown} AND {region} \
          AND {shown_by_owner} \
@@ -314,9 +380,9 @@ fn undecided_sql(
          UNION ALL \
          SELECT {columns} {names} AND NOT f.open AND f.media_id IS NULL \
          AND f.media_stage_id IS NULL AND {region}",
-        of_owner = uses_from("f.media_id", "f"),
-        shown_by_owner = shown_by_use("f.media_id"),
-        shown_by_holder = shown_by_use("h.id"),
+        of_owner = uses_from("f.media_id", "f", reading),
+        shown_by_owner = shown_by_use("f.media_id", "f", reading),
+        shown_by_holder = shown_by_use("h.id", "f", reading),
         names = names_from("f"),
     )
 }
@@ -348,18 +414,38 @@ mod tests {
         other.id = Uuid::from_u128(8);
         for votes in [false, true] {
             assert_eq!(
-                decide_sql(&one, None, votes, None),
-                decide_sql(&other, None, votes, None)
+                decide_sql(&one, None, votes, None, Reading::Live),
+                decide_sql(&other, None, votes, None, Reading::Live)
             );
         }
-        assert!(!decide_sql(&one, None, true, None).contains(&one.id.to_string()));
+        assert!(!decide_sql(&one, None, true, None, Reading::Live).contains(&one.id.to_string()));
+    }
+
+    /// Every item a stage's file is judged by is the stage's version of it, what
+    /// the plugins are told included, and only then.
+    #[test]
+    fn a_file_waiting_on_a_stage_reads_the_stages_versions() {
+        let reader = viewer(true, &["access content"]);
+        let sql = |reading| decide_sql(&reader, None, true, Some("item.fields"), reading);
+        assert!(!sql(Reading::Live).contains("stage_item_revision"));
+        let staged = sql(Reading::Stage);
+        for alias in ["item", "h", "w"] {
+            let version = Reading::Stage.items(alias, "f");
+            assert!(staged.contains(&version), "{alias}: {staged}");
+        }
     }
 
     /// The published uses are asked first and by the literal the partial index
     /// is built on, and never for a file that waits on a stage.
     #[test]
     fn published_uses_come_first_and_only_for_a_file_on_live() {
-        let rule = SourceRule::of(&viewer(false, &["access content"]), None, false, "$2");
+        let rule = SourceRule::of(
+            &viewer(false, &["access content"]),
+            None,
+            false,
+            "$2",
+            Reading::Live,
+        );
         let uses = rule.uses("f.media_id", "f");
         assert!(
             uses.starts_with("((f.media_stage_id IS NULL AND EXISTS ("),
@@ -375,19 +461,19 @@ mod tests {
     #[test]
     fn a_role_grant_waits_for_the_plugins() {
         let editor = viewer(true, &["access content", "view any article"]);
-        let alone = SourceRule::of(&editor, None, false, "$2");
+        let alone = SourceRule::of(&editor, None, false, "$2", Reading::Live);
         assert!(alone.other.contains("article"), "{alone:?}");
-        let asked = SourceRule::of(&editor, None, true, "$2");
+        let asked = SourceRule::of(&editor, None, true, "$2", Reading::Live);
         assert!(!asked.other.contains("article"), "{asked:?}");
-        assert!(!decide_sql(&editor, None, false, None).contains("LATERAL"));
-        assert!(decide_sql(&editor, None, true, None).contains("LATERAL"));
+        assert!(!decide_sql(&editor, None, false, None, Reading::Live).contains("LATERAL"));
+        assert!(decide_sql(&editor, None, true, None, Reading::Live).contains("LATERAL"));
     }
 
     /// A viewer nothing is granted sees no source.
     #[test]
     fn nothing_granted_admits_no_source() {
         for votes in [false, true] {
-            let rule = SourceRule::of(&viewer(false, &[]), None, votes, "$2");
+            let rule = SourceRule::of(&viewer(false, &[]), None, votes, "$2", Reading::Live);
             assert_eq!(rule.published, "(FALSE)");
         }
     }

@@ -54,9 +54,10 @@ Every file goes through the kernel. `GET /files/{*path}` checks access first (`I
 - One statement reads the file and what its own row decides, and at most one more decides the rest. It reads the published uses first, by their index, then every other use, and stops at the first the viewer may see. When a plugin answers `tap_item_access`, the same statement returns the uses the plugins may decide, and they are asked about one at a time until one opens the file.
 - An item that names the media item itself, through a `RecordReference`, opens the file only while the media item is published, on Live and in no group. An item that names the file, in a `File` field or in its text, opens it whatever the media item's status, because a file's own media item often starts unpublished.
 - A file with no owner is served by its `file_reference` rows: to anyone who may view an item that names it, else to its uploader.
-- A file with `media_stage_id` set is served only to a holder of `use stages` who passes the rule by the uses on that stage. No use on Live opens it. Nothing sets the column yet.
+- A file with `media_stage_id` set is served only while that stage exists, and only to a holder of `use stages` who passes the rule by the uses on that stage. This is asked before everything above, so `access files` or being a site's logo does not open it without `use stages`. Each item is judged by its version in the stage, its status and fields included. No use on Live opens the file. Nothing sets the column yet.
+- An item may be given a file only by someone who may open it. A save keeps the files the version it continues already names. Naming a file's media item is not naming the file.
 - A file belongs to one site and is a missing file on every other.
-- A public answer carries the file's cache tag, `/files/{path}`, on the file and on each of its derivatives. Unpublishing or deleting a media item, and erasing its author's account, purge the tag at the edge.
+- A public answer carries the file's cache tag, `/files/{path}`, on the file and on each of its derivatives. Unpublishing or deleting a media item, deleting the file, and erasing the media item's author purge the tag at the edge.
 
 ### Listing
 

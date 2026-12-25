@@ -566,7 +566,7 @@ pub(crate) async fn file_tags<'c>(
     author: Option<Uuid>,
 ) -> Result<Vec<String>> {
     let uris: Vec<String> = sqlx::query_scalar(
-        "WITH m AS (SELECT id FROM item WHERE kind = 5 AND (id = $1 OR author_id = $2)) \
+        "WITH m AS (SELECT id FROM item WHERE kind = $4 AND (id = $1 OR author_id = $2)) \
          SELECT f.uri FROM file_managed f WHERE f.media_id IN \
          (SELECT id FROM m UNION \
           SELECT r.target_id FROM item_reference r WHERE r.source_id IN (SELECT id FROM m)) \
@@ -575,6 +575,7 @@ pub(crate) async fn file_tags<'c>(
     .bind(media)
     .bind(author)
     .bind(crate::edge_cache::MAX_PENDING_TAGS as i64 + 1)
+    .bind(crate::content::kind::MEDIA_CODE)
     .fetch_all(db)
     .await
     .context("read the files to purge")?;
@@ -855,15 +856,16 @@ pub async fn adopt_files(
     // whose `File` values name the media items just made, whether or not the
     // write changed them; and every other item that holds one of the files in
     // its text, whose readers were served it as a file with no owner and are
-    // now served it through that owner. An item saved at the same moment and
-    // not yet committed is not seen here: its next save, or `trovato references
-    // rebuild`, writes its rows.
+    // now served it through that owner. An item saved at the same moment that
+    // takes one of the files for the first time has either committed, and is
+    // seen here, or waits for this transaction and then finds the owner
+    // (`file_refs::sync_item_file_references` locks the file).
     let mut owned = mine;
     if !made.is_empty() {
         debug!(item = %item.id, count = made.len(), "media: made media items for attached files");
         owned.extend(unowned.iter().map(|f| f.id));
     }
-    let mut changed: Vec<Uuid> = sqlx::query_scalar(
+    let users: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT fr.item_id FROM file_reference fr JOIN file_managed f ON f.id = fr.file_id \
          WHERE fr.file_id = ANY($1) AND f.media_id IS NOT NULL \
            AND fr.item_id <> f.media_id AND fr.item_id <> $2 ORDER BY fr.item_id",
@@ -873,11 +875,16 @@ pub async fn adopt_files(
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the items that already use the files")?;
-    if !made.is_empty() {
-        changed.push(item.id);
+    if !users.is_empty() {
+        let files: Vec<(Uuid, &str)> = unowned
+            .iter()
+            .filter(|f| owned.contains(&f.id))
+            .map(|f| (f.id, f.uri.as_str()))
+            .collect();
+        crate::content::references::add_owned(conn, &users, &files).await?;
     }
-    if !changed.is_empty() {
-        crate::content::references::rewrite(conn, &changed, false).await?;
+    if !made.is_empty() {
+        crate::content::references::rewrite(conn, &[item.id], false).await?;
     }
     Ok(made)
 }
