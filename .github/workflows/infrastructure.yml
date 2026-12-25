@@ -2,6 +2,7 @@ name: Infrastructure
 
 # deploy/aws (BG16): tofu fmt and validate, tflint, trivy config with zero
 # findings, the rendered and the committed EKS manifests through kubeconform,
+# the alert rules, the platform's policies against an API server,
 # shellcheck, no static AWS key in a workflow, pinned base images. Nothing is
 # planned or applied, and the job has no AWS credentials at all.
 #
@@ -15,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   check:
@@ -34,6 +36,14 @@ jobs:
           curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 300 -O https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
           echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  kubeconform-linux-amd64.tar.gz" | sha256sum -c
           tar xzf kubeconform-linux-amd64.tar.gz kubeconform
+      # The images the checks run in come from this repository's own registry
+      # (ci-image-mirror.yml).
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Check
         env:
           TOFU: ${{ runner.temp }}/tofu

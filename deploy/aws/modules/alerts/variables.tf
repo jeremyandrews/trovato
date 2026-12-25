@@ -34,6 +34,12 @@ variable "page_emails" {
   default     = []
 }
 
+variable "day_emails" {
+  description = "Addresses for what is urgent by day only: each admin's Pushover alias at normal priority."
+  type        = list(string)
+  default     = []
+}
+
 variable "morning_emails" {
   description = "Addresses for morning items."
   type        = list(string)

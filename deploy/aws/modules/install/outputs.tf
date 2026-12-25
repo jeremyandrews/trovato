@@ -127,3 +127,16 @@ output "drills" {
     db_security_group   = module.database.security_group.id
   }
 }
+
+output "observability" {
+  description = "What setup-observability.sh gives the metrics collector."
+  value = {
+    secret_name         = module.observability.secret_name
+    secrets_reader_role = module.observability.secrets_reader_role
+  }
+}
+
+output "release_repositories" {
+  description = "Trovato's own images: release and builder (README, Releases)."
+  value       = module.releases.repository_urls
+}

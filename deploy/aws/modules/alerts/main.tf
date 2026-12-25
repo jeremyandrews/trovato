@@ -1,6 +1,7 @@
 # Security alerts from the audit trail (decision 7 and decision 11, rule 5).
-# Two topics: `page` (Pushover emergency priority, through its email gateway;
-# repeats until acknowledged) and `morning` (plain email). EventBridge sees
+# Three topics: `page` (Pushover emergency priority, through its email gateway;
+# repeats until acknowledged), `day` (normal priority, which keeps quiet
+# hours; modules/observability uses it) and `morning` (plain email). EventBridge sees
 # CloudTrail's events in the region they happen in: IAM, STS, Organizations
 # and console sign-in in us-east-1, so this module is applied there with
 # `global = true`, and with `global = false` in every other region where
@@ -99,7 +100,7 @@ locals {
       events = [
         "CreateAccessEntry", "UpdateAccessEntry", "AssociateAccessPolicy",
         "CreatePodIdentityAssociation", "UpdatePodIdentityAssociation", "UpdateClusterConfig",
-        "PutResourcePolicy",
+        "AssociateIdentityProviderConfig", "PutResourcePolicy",
       ]
     }
     audit-or-backup = {
@@ -189,6 +190,26 @@ locals {
           source      = ["aws.cloudtrail"]
           detail-type = ["AWS API Call via CloudTrail"]
           detail      = { eventName = ["StopLogging", "DeleteTrail"] }
+        })
+      }
+      # Where Identity Center takes its people from, and their second factors.
+      # The console's own calls (sso-directory) have no list of names from AWS,
+      # and a person who changes their own device is no role in the event: so
+      # every change, by anyone. A new admin's first device pages too, once.
+      identity-source-or-mfa = {
+        scope       = "regional"
+        all_events  = false
+        kind        = "api"
+        description = "Identity Center's directory changed: its source, a person, a password or an MFA device (by anyone)"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventSource = ["sso-directory.amazonaws.com"]
+            eventName = [for verb in [
+              "Add", "Associate", "Complete", "Create", "Delete", "Disable", "Disassociate", "Enable",
+              "Import", "Put", "Remove", "Start", "Update",
+            ] : { prefix = verb }]
+          }
         })
       }
       guardduty-high = {
@@ -469,12 +490,20 @@ resource "aws_kms_key" "topics" {
         # (https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html).
         # The topic policy below keeps sns:Publish to this account's rules.
       },
+      # And the alarms of modules/observability.
+      {
+        Sid       = "CloudWatch"
+        Effect    = "Allow"
+        Principal = { Service = "cloudwatch.amazonaws.com" }
+        Action    = ["kms:GenerateDataKey*", "kms:Decrypt"]
+        Resource  = "*"
+      },
     ]
   })
 }
 
 resource "aws_sns_topic" "alerts" {
-  for_each          = toset(["page", "morning"])
+  for_each          = toset(["page", "day", "morning"])
   name              = "${var.name}-${each.value}"
   kms_master_key_id = aws_kms_key.topics.arn
 }
@@ -486,7 +515,7 @@ resource "aws_sns_topic_policy" "alerts" {
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
-      Principal = { Service = "events.amazonaws.com" }
+      Principal = { Service = ["events.amazonaws.com", "cloudwatch.amazonaws.com"] }
       Action    = "sns:Publish"
       Resource  = each.value.arn
       Condition = { StringEquals = { "aws:SourceAccount" = var.account_id } }
@@ -497,6 +526,13 @@ resource "aws_sns_topic_policy" "alerts" {
 resource "aws_sns_topic_subscription" "page" {
   for_each  = toset(var.page_emails)
   topic_arn = aws_sns_topic.alerts["page"].arn
+  protocol  = "email"
+  endpoint  = each.value
+}
+
+resource "aws_sns_topic_subscription" "day" {
+  for_each  = toset(var.day_emails)
+  topic_arn = aws_sns_topic.alerts["day"].arn
   protocol  = "email"
   endpoint  = each.value
 }

@@ -14,6 +14,9 @@ data:
   UPLOADS_DIR: "/tmp/uploads"
   PAGEFIND_OUTPUT_DIR: "/shared/pagefind"
   MIGRATE_ON_START: "false"
+  # Each server writes, reads and deletes a row and a file every minute, and
+  # says on /metrics whether it could (observability/rules.yaml pages on it).
+  WRITE_PROBE: "true"
   SHUTDOWN_DRAIN_SECS: "5"
   SHUTDOWN_TIMEOUT_SECS: "30"
   # Four pods at most times ten is 40 connections (decision 3).

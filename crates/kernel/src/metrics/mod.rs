@@ -41,6 +41,13 @@ pub struct CacheLabels {
     pub cache: &'static str,
 }
 
+/// Write probe labels: which store a result belongs to.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct WriteProbeLabels {
+    /// `database` or `files`.
+    pub store: &'static str,
+}
+
 /// Limit event labels (BG66c): which limit a site met. Never the site: the
 /// count of series stays fixed at one per [`LimitKind`] whatever the number
 /// of sites; the per site counts are in the network administrator's report.
@@ -254,6 +261,10 @@ pub struct Metrics {
 
     /// Email SMTP circuit breaker state (0=closed, 1=open, 2=half_open).
     pub email_circuit_breaker_state: Gauge,
+
+    /// Whether this server's last write probe of each store passed. Empty
+    /// while `WRITE_PROBE` is off.
+    pub write_probe_ok: Family<WriteProbeLabels, Gauge>,
 }
 
 impl Metrics {
@@ -420,6 +431,13 @@ impl Metrics {
             ai_circuit_breaker_state.clone(),
         );
 
+        let write_probe_ok = Family::<WriteProbeLabels, Gauge>::default();
+        registry.register(
+            "trovato_write_probe_ok",
+            "Whether this server's last write, read back and delete in this store passed",
+            write_probe_ok.clone(),
+        );
+
         let email_circuit_breaker_state = Gauge::default();
         registry.register(
             "trovato_circuit_breaker_email",
@@ -452,6 +470,7 @@ impl Metrics {
             ai_circuit_breaker_state,
             ai_feature_enabled,
             email_circuit_breaker_state,
+            write_probe_ok,
         }
     }
 
@@ -611,6 +630,17 @@ mod tests {
         // An empty family has no samples yet, only its declaration.
         assert!(output.contains("# TYPE http_requests counter"));
         assert!(output.contains("cache_hits_total"));
+    }
+
+    /// The latency alert of the hosted platform counts requests up to this
+    /// bucket and names it as text (`deploy/aws/observability/rules.yaml`), so
+    /// another bound, or another way to print it, would silence the alert.
+    #[test]
+    fn the_latency_alerts_bucket_keeps_its_name() {
+        let metrics = Metrics::new();
+        metrics.record_request("POST", "/", 200, 0.01);
+        let output = metrics.encode();
+        assert!(output.contains("le=\"1.024\""), "{output}");
     }
 
     /// Every counter is exposed under its documented name, with `_total`

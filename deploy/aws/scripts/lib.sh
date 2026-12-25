@@ -46,7 +46,7 @@ need() {
 check_site() {
     [[ "$1" =~ ^[a-z][a-z0-9-]{1,18}[a-z0-9]$ ]] || die "'$1' is not a site name: 3 to 20 of a-z, 0-9 and -, starting with a letter"
     case "$1" in
-        default | dba | drill | shared | external-secrets | trovato-dba | trovato-drill | kube-* | eks-* | amazon-* | aws-*)
+        default | dba | drill | observability | shared | external-secrets | trovato-dba | trovato-drill | trovato-observability | trovato-break-glass | release | builder | ops | kube-* | eks-* | amazon-* | aws-*)
             die "'$1' is a name the platform uses itself (modules/site)" ;;
         # The site is also its database's name: never one Postgres or RDS has.
         postgres | template0 | template1 | rdsadmin)

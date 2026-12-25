@@ -92,7 +92,7 @@ if [ -z "${CI_RETRY_TEST_NESTED:-}" ]; then bash "$ROOT/scripts/ci-retry-test.sh
 step "tofu fmt -check"
 "$TOFU" -chdir="$AWS" fmt -check -recursive -diff
 
-for dir in bootstrap envs/management envs/log-archive envs/eu-south-1-prod envs/scratch; do
+for dir in bootstrap envs/management envs/log-archive envs/eu-south-1-prod envs/scratch observability; do
     step "tofu validate $dir"
     export TF_DATA_DIR="$WORK/tofu-data/$dir"
     retry "tofu init $dir" "$TOFU" -chdir="$AWS/$dir" init -backend=false -input=false -lockfile=readonly >/dev/null
@@ -109,7 +109,7 @@ set -e
 . /retry.sh
 retry "tflint --init" tflint --init --config /data/.tflint.hcl >/dev/null
 status=0
-for d in bootstrap envs/* modules/*; do
+for d in bootstrap envs/* modules/* observability; do
     echo "-- $d"
     tflint --chdir="$d" --config /data/.tflint.hcl || status=1
 done
@@ -149,12 +149,19 @@ IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:$(pr
     OPS_IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/ops@sha256:$(printf '0%.0s' $(seq 64))" \
     INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" SITES_DIR="$WORK/sites" \
     bash "$AWS/scripts/setup-drills.sh" network --render "$WORK/drills"
+# The metrics collector, the rule on SecretStores and the break-glass account.
+INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" bash "$AWS/scripts/setup-observability.sh" --render "$WORK/observability"
+for f in secretstore-policy break-glass; do
+    ROLE_PREFIX=arn:aws:iam::111122223333:role/trovato-secrets- \
+        OPS_IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/ops@sha256:$(printf '0%.0s' $(seq 64))" \
+        bash -c "source '$AWS/scripts/lib.sh'; render '$AWS/kubernetes/platform/$f.yaml'" >"$WORK/platform-$f.yaml"
+done
 # Nothing left unfilled anywhere.
-if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$WORK"/drills/*.yaml; then
+if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$WORK"/drills/*.yaml "$WORK"/observability/*.yaml "$WORK"/platform-*.yaml; then
     echo "a placeholder was left unfilled"; exit 1
 fi
 "$KUBECONFORM" -strict -summary -cache "$SCHEMA_CACHE" -skip "$SKIP_KINDS" \
-    "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$WORK"/drills/*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
+    "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$WORK"/drills/*.yaml "$WORK"/observability/*.yaml "$WORK"/platform-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
 
 step "render-site.sh: a plain site byte for byte, a hosted site, wildcard and multi zone hosts"
 bash "$AWS/scripts/test-render-site.sh"
@@ -167,6 +174,12 @@ bash "$AWS/scripts/test-build-network-image.sh"
 
 step "the drills against a fake aws, kubectl and curl"
 bash "$AWS/scripts/test-failover-drill.sh"
+
+step "the alert rules, what they make in Grafana, and the metrics collector"
+TOFU="$TOFU" bash "$AWS/scripts/test-observability.sh"
+
+step "the platform's policies and the break-glass token, against an API server"
+bash "$AWS/scripts/test-platform-policies.sh"
 
 step "create-site.sql against PostgreSQL 16, as a master that is not a superuser"
 bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE

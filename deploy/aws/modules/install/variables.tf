@@ -100,6 +100,12 @@ variable "morning_emails" {
   default = []
 }
 
+variable "day_emails" {
+  description = "Where an alert goes that must be acted on within the day but not at night: the page address with an ordinary Pushover priority (README, Alerts). Empty: the morning addresses."
+  type        = list(string)
+  default     = []
+}
+
 variable "scratch" {
   description = "A throwaway copy: no deletion protection, no vault lock, buckets emptied on destroy."
   type        = bool
