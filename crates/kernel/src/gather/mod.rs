@@ -11,6 +11,7 @@ mod access;
 pub mod audience;
 mod category_service;
 pub mod extension;
+mod facet;
 pub mod field_index;
 pub mod field_sql;
 mod gather_service;
@@ -35,6 +36,7 @@ pub use extension::{
     FilterContext, FilterExtension, FilterHandler, GatherExtensionDeclaration,
     GatherExtensionRegistry, RelationshipExtension, SortContext, SortExtension, SortHandler,
 };
+pub use facet::{FacetAccess, OptionValues};
 #[allow(unused_imports)]
 pub use gather_service::{
     ExportPlan, ExportRefusal, ExportWindow, FeedPathRefusal, GatherConfig, GatherService,
