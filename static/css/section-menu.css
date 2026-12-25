@@ -1,0 +1,111 @@
+/* The section menu (templates/elements/tile--section_menu.html, the
+   `section_menu` tile; docs/design/themes.md, "The sticky bar"), attached
+   with static/js/section-menu.js only to a page that draws the tile, so a
+   page without one loads none of it. Through the colour tokens, so every
+   built in theme and its dark scheme draw it with no change.
+
+   In a region, a plain list of the page's
+   sections; the section being read carries `aria-current="true"` and is
+   marked by weight, an underline and a rule, never by colour alone. In the
+   sticky bar it is one line that scrolls sideways (below). */
+.section-menu__title {
+    font-weight: 600;
+    margin: 0 0 0.25rem;
+}
+
+.section-menu__list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.region .tile .section-menu__link {
+    display: block;
+    padding-block: 0.25rem;
+    padding-inline-start: calc(0.5rem + 3px);
+    overflow-wrap: anywhere;
+    color: var(--primary-dark);
+    text-decoration: none;
+}
+
+.region .tile .section-menu__link:hover {
+    text-decoration: underline;
+}
+
+.region .tile .section-menu__link[aria-current="true"] {
+    font-weight: 700;
+    color: var(--gray-900, #111827);
+    text-decoration: underline;
+    text-decoration-thickness: 2px;
+    text-underline-offset: 0.25em;
+    border-inline-start: 3px solid currentColor;
+    padding-inline-start: 0.5rem;
+}
+
+.section-menu__item--h3 {
+    padding-inline-start: 1rem;
+}
+
+.section-menu__link:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+/* section-menu.js measures the hidden bar for a frame's part, unseen. */
+.sticky-bar.section-menu-measure { visibility: hidden; }
+
+/* Without script, a section menu placed in the bar is drawn in the page
+   under the header instead (templates/page.html). */
+.sticky-bar-noscript {
+    padding-block: 0.75rem;
+}
+
+/* A section menu in the bar: one line between Menu and Back to top that
+   scrolls sideways when it does not fit, so both buttons stay in view at
+   any width. section-menu.js keeps the marked link in view inside it,
+   moving only the line, never the page. The focus ring is drawn inside the
+   link, where the line's edge cannot cut it. */
+.sticky-bar__region .tile--section_menu,
+.sticky-bar__region .section-menu {
+    flex: 1 1 auto;
+    min-width: 0;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+}
+
+.sticky-bar__region .section-menu__title { display: none; }
+
+.sticky-bar__region .section-menu__list {
+    display: flex;
+    align-items: center;
+    gap: 0.125rem;
+    min-width: 0;
+    max-inline-size: 100%;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: none;
+}
+
+.sticky-bar__region .section-menu__list::-webkit-scrollbar { display: none; }
+
+.sticky-bar__region .section-menu__item,
+.sticky-bar__region .section-menu__item--h3 {
+    flex: none;
+    padding: 0;
+}
+
+.sticky-bar__region .tile .section-menu__link,
+.sticky-bar__region .tile .section-menu__link[aria-current="true"] {
+    display: flex;
+    align-items: center;
+    min-block-size: 32px;
+    padding: 0 0.5rem;
+    border: 0;
+    white-space: nowrap;
+    font-size: 0.875rem;
+}
+
+.sticky-bar__region .section-menu__link:focus-visible {
+    outline-offset: -3px;
+}

@@ -63,6 +63,11 @@ pub struct TileRenderContext<'a> {
     /// The `h2` and `h3` of the page's rendered body, for an "On this page"
     /// tile: an item page sets them; `None` elsewhere.
     pub headings: Option<&'a [crate::content::headings::Heading]>,
+    /// The body of a page whose headings are read only when a tile asks
+    /// (B626): a gather page and a page a plugin draws set it, so a section
+    /// menu tile can list their sections; `None` elsewhere. Asking anchors
+    /// the body; a page whose tiles never ask keeps it as written.
+    pub sections: Option<&'a crate::content::headings::PageSections>,
     /// The arguments of the gather route this page was reached by (B415a):
     /// the route's path segments by name, and the gather arguments they map
     /// to. `None` on a page that is no gather route. A `gather_query` tile
@@ -228,6 +233,7 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "language_switcher" => render_language_switcher_tile(tile, render)?,
         "user_login" => render_login_tile(tile, render).await?,
         "search_form" => render_search_form_tile(tile, render).await?,
+        "section_menu" => return render_section_menu_tile(tile, render),
         "chat" if !render.visitor_chat => return None,
         "chat" => chat_widget(&tile.machine_name, render.state.theme()),
         _ => "<p>Unknown tile type</p>".to_string(),
@@ -836,6 +842,79 @@ fn render_docs_tile(tile: &Tile, display: &str, render: &TileRenderContext<'_>) 
     (!body.is_empty()).then(|| tile_box(tile, display, &body))
 }
 
+/// The page's headings, for a tile that lists them: the ones the item route
+/// gave, else the body's, anchored now ([`TileRenderContext::sections`]).
+/// `None` on a page whose route gives neither.
+fn page_headings<'a>(
+    render: &TileRenderContext<'a>,
+) -> Option<&'a [crate::content::headings::Heading]> {
+    render.headings.or_else(|| {
+        render
+            .sections
+            .map(crate::content::headings::PageSections::headings)
+    })
+}
+
+/// The address of the module that marks the section being read.
+pub const SECTION_MENU_MODULE: &str = "/static/js/section-menu.js";
+
+/// The address of the section menu's stylesheet, linked, like its module,
+/// only on a page that draws the tile.
+pub const SECTION_MENU_STYLESHEET: &str = "/static/css/section-menu.css";
+
+/// The headings of `headings` a section menu set to `settings` lists: the
+/// second level ones, and the third level ones when it is set to two levels.
+/// Empty when that leaves fewer than its minimum, and no menu is drawn.
+fn section_menu_headings(
+    headings: &[crate::content::headings::Heading],
+    settings: crate::models::tile::SectionMenuSettings,
+) -> Vec<&crate::content::headings::Heading> {
+    let listed: Vec<_> = headings
+        .iter()
+        .filter(|h| h.level <= settings.max_level)
+        .collect();
+    let enough = usize::try_from(settings.min_sections).unwrap_or(usize::MAX);
+    if listed.len() < enough {
+        return Vec::new();
+    }
+    listed
+}
+
+/// A `section_menu` tile (B626): a menu of the sections of the page it is
+/// drawn on, through `elements/tile--section_menu.html`, with the module
+/// that marks the section being read. It needs no menu: it lists the page's
+/// own headings, wherever its visibility shows it.
+///
+/// `None`, and so no tile and no module, on a page with fewer sections than
+/// its minimum, on a page whose route gives no headings, and for a config
+/// it cannot read (with a warning). Like the docs displays it has no `h3`
+/// title of its own: it is a `nav` labelled with the tile's label.
+fn render_section_menu_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    let settings = match crate::models::tile::section_menu_settings(&tile.config) {
+        Ok(settings) => settings,
+        Err(message) => {
+            tracing::warn!(tile = %tile.machine_name, message, "section menu tile config is invalid");
+            return None;
+        }
+    };
+    let headings = section_menu_headings(page_headings(render)?, settings);
+    if headings.is_empty() {
+        return None;
+    }
+    let mut context = tera::Context::new();
+    context.insert("tile", tile);
+    context.insert("headings", &headings);
+    let body = render_tile_template(tile, render, &context);
+    if body.trim().is_empty() {
+        return None;
+    }
+    render.assets.add(
+        &[SECTION_MENU_STYLESHEET.to_string()],
+        &[SECTION_MENU_MODULE.to_string()],
+    );
+    Some(tile_box(tile, &tile.tile_type, &body))
+}
+
 /// The menu a `menu` tile names, `main` when it names none.
 fn menu_name(tile: &Tile) -> &str {
     tile.config
@@ -1070,5 +1149,49 @@ mod tests {
         let links = language_switcher_links(&known, "en", false, "es", "/es/recetas", None);
         let en = links.iter().find(|l| l["language"] == "en").unwrap();
         assert_eq!(en["path"], "/");
+    }
+
+    fn heading(level: u8, id: &str) -> crate::content::headings::Heading {
+        crate::content::headings::Heading {
+            level,
+            id: id.to_string(),
+            text: id.to_string(),
+            given: true,
+        }
+    }
+
+    /// A section menu lists the second level headings, the third level ones
+    /// too when set to, and nothing when fewer than its minimum are left.
+    #[test]
+    fn a_section_menu_lists_its_levels_and_only_from_its_minimum() {
+        use crate::models::tile::SectionMenuSettings;
+        let headings = [
+            heading(2, "a"),
+            heading(3, "a1"),
+            heading(2, "b"),
+            heading(3, "b1"),
+        ];
+        let ids = |settings| -> Vec<String> {
+            section_menu_headings(&headings, settings)
+                .into_iter()
+                .map(|h| h.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(SectionMenuSettings::default()), ["a", "b"]);
+        let deep = SectionMenuSettings {
+            max_level: 3,
+            min_sections: 2,
+        };
+        assert_eq!(ids(deep), ["a", "a1", "b", "b1"]);
+        let three = SectionMenuSettings {
+            max_level: 2,
+            min_sections: 3,
+        };
+        assert!(ids(three).is_empty());
+        let four = SectionMenuSettings {
+            max_level: 3,
+            min_sections: 4,
+        };
+        assert_eq!(ids(four).len(), 4);
     }
 }
