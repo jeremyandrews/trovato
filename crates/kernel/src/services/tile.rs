@@ -222,8 +222,8 @@ impl TileService {
     }
 }
 
-/// The regions some tile of `tiles` is sure to be drawn in on the page at
-/// `path`, which shows no single item: what a theme's sidebars take from the
+/// The regions among `regions` that some tile of `tiles` is sure to be drawn
+/// in on the page at `path`, which shows no single item: what a theme's sidebars take from the
 /// content's width is known from it before the tiles are drawn. A tile that
 /// may turn out to have nothing to show is not counted, so the content is
 /// taken for wider than it is, never for narrower.
@@ -232,10 +232,12 @@ pub fn filled_regions<'t>(
     tiles: &'t [Tile],
     path: &str,
     viewer: &UserContext,
+    regions: &[&str],
 ) -> std::collections::BTreeSet<&'t str> {
     let roles = viewer_roles(viewer);
     tiles
         .iter()
+        .filter(|tile| regions.contains(&tile.region.as_str()))
         .filter(|tile| tile.is_visible(path, &roles, viewer.authenticated, None))
         .filter(|tile| surely_draws(state, tile, path, viewer))
         .map(|tile| tile.region.as_str())

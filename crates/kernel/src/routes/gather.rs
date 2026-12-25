@@ -1226,7 +1226,7 @@ async fn content_region(
     }
     let layout = state.theme().current_page_layout();
     let sidebar = state.theme().current_settings().sidebar;
-    if !layout.has_sidebars(sidebar) {
+    if layout.sidebar_regions(sidebar).is_empty() {
         return layout.main_column(sidebar, &|_| false);
     }
     // Tiles that cannot be read are the page's to report when it draws them.
@@ -1234,7 +1234,13 @@ async fn content_region(
         return layout.main_column(sidebar, &|_| false);
     };
     let loaded = tiles.insert(active);
-    let filled = crate::services::tile::filled_regions(state, loaded, path, viewer);
+    let filled = crate::services::tile::filled_regions(
+        state,
+        loaded,
+        path,
+        viewer,
+        &layout.sidebar_regions(sidebar),
+    );
     layout.main_column(sidebar, &|region| filled.contains(region))
 }
 

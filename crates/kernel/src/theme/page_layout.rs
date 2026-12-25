@@ -120,9 +120,9 @@ impl PageLayout {
         })
     }
 
-    /// Whether some sidebar can narrow the content.
-    pub fn has_sidebars(&self, setting: Option<Sidebar>) -> bool {
-        self.beside(setting).next().is_some()
+    /// The regions whose sidebars can narrow the content.
+    pub fn sidebar_regions(&self, setting: Option<Sidebar>) -> Vec<&str> {
+        self.beside(setting).map(|s| s.region.as_str()).collect()
     }
 
     /// The page's main column, `filled` naming the regions that hold a tile

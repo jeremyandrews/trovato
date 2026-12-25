@@ -715,6 +715,17 @@ test.describe('page sizes, empty texts and card links (B478l)', () => {
     await context.close();
   });
 
+  test('a sidebar that holds a tile narrows the images beside it, an empty one does not', async ({ browser }, info) => {
+    const { context, page } = await open(browser, info, SIZED);
+    const sizes = () => page.locator('main .lens img[sizes]').first().getAttribute('sizes');
+    // The stock theme: a page of 1200 pixels less a sidebar of 340, in three.
+    expect(await sizes()).toMatch(/^\(min-width: 1200px\) 287px, .*, 100vw$/);
+    await page.goto('/gather/stories_carousel', { waitUntil: 'networkidle' });
+    await expect(page.locator('.region--sidebar .tile')).toHaveCount(0);
+    expect(await sizes()).not.toMatch(/ - \d+px/);
+    await context.close();
+  });
+
   test('tile titles keep the page\'s headings in order, and an empty tile can leave its own out', async ({ browser }, info) => {
     const { context, page } = await open(browser, info, SIZED);
     await expect(page.locator('#tile-stories_first > h2.tile__title')).toHaveText('First stories');
