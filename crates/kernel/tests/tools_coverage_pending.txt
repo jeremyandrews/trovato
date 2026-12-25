@@ -97,9 +97,6 @@ POST /admin/structure/stages/{id}/delete admin_stage::delete_stage
 POST /admin/structure/stages/{id}/edit admin_stage::edit_stage_submit
 POST /admin/structure/tags/{id}/delete admin_taxonomy::delete_tag
 POST /admin/structure/tags/{id}/edit admin_taxonomy::edit_tag_submit
-POST /admin/structure/tiles/add tile_admin::add_tile_submit
-POST /admin/structure/tiles/{id}/delete tile_admin::delete_tile
-POST /admin/structure/tiles/{id}/edit tile_admin::edit_tile_submit
 POST /admin/structure/types/add admin_content_type::add_content_type_submit
 POST /admin/structure/types/{type}/edit admin_content_type::edit_content_type_submit
 POST /admin/structure/types/{type}/fields/add admin_content_type::add_field
