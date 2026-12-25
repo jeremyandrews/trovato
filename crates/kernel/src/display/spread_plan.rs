@@ -422,7 +422,7 @@ fn declared_classes(spread: &Spread, settings: &Map<String, Value>) -> Vec<Strin
             _ => None,
         };
         if let Some(class) = candidate
-            && declared.iter().any(|c| *c == class)
+            && declared.contains(&class)
             && !out.contains(&class)
         {
             out.push(class);

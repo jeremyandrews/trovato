@@ -806,6 +806,7 @@ async fn view_item(
         &mut context,
         &display.stylesheets.iter().cloned().collect::<Vec<_>>(),
         &[],
+        state.runtime().map_tiles.as_ref(),
     );
     // What the page builder's gather references draw needs, after the
     // item's own behaviours.
