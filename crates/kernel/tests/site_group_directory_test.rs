@@ -358,12 +358,19 @@ async fn site(app: &'static TestApp, label: &str) -> Site {
     .await
     .expect("create site");
     let host = format!("{machine}.{BASE_DOMAIN}");
-    // The directory picks the new domain up from its generation bump, on its
-    // own task.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Route the new domain now rather than wait for the directory's own
+    // refresh. A refresh that read the table before the site existed may
+    // still swap its older map in after this one, so read it again until the
+    // host routes: each read sees the new row, and a stale swap is rare.
+    let mut reads = 0;
     while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(created.tenant.id) {
-        assert!(std::time::Instant::now() < deadline, "{host} never routed");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        reads += 1;
+        assert!(reads <= 100, "{host} never routed");
+        app.state
+            .tenant_domains()
+            .reload_from_db(&app.db)
+            .await
+            .expect("read the domains");
     }
     Site {
         id: created.tenant.id,
@@ -584,7 +591,7 @@ async fn two_sites(app: &'static TestApp, tag: &str) -> World {
 
 /// Each site's `/groups`, signed out, lists its own public groups with their
 /// member and item counts, its group of a network type, and nothing of the
-/// other site.
+/// other site; the network host's lists no site's own type or group.
 #[test]
 fn each_sites_directory_lists_its_own_groups_with_their_counts() {
     run_test(async {
@@ -594,6 +601,10 @@ fn each_sites_directory_lists_its_own_groups_with_their_counts() {
         let (status, html) = get(app, &w.a.host, "", "/groups").await;
         assert_eq!(status, StatusCode::OK, "A's directory: {html}");
         assert!(html.contains(&w.a_label), "A lists its own type: {html}");
+        assert!(
+            html.contains(&w.network_label),
+            "A lists the network type: {html}"
+        );
         assert_eq!(
             row_counts(&html, &w.a_public),
             Some((2, 3)),
@@ -638,29 +649,8 @@ fn each_sites_directory_lists_its_own_groups_with_their_counts() {
             html.contains(&w.b_public) && !html.contains(&w.a_public),
             "{html}"
         );
-    });
-}
 
-/// A site's group of a network type is listed on that site only, and the
-/// network host's directory lists no site's own type or group.
-#[test]
-fn a_network_type_group_shows_on_its_site_only_and_the_network_lists_no_site_type() {
-    run_test(async {
-        let app = host_app();
-        let w = two_sites(app, "n").await;
-
-        let (_, html) = get(app, &w.a.host, "", "/groups").await;
-        assert!(
-            html.contains(&w.network_label),
-            "A lists the network type: {html}"
-        );
-        assert!(
-            html.contains(&w.a_network),
-            "A lists its network type group: {html}"
-        );
-        let (_, html) = get(app, &w.b.host, "", "/groups").await;
-        assert!(!html.contains(&w.a_network), "B lists A's group: {html}");
-
+        // The network host's directory lists no site's own type or group.
         let (status, html) = get(app, NETWORK_HOST, "", "/groups").await;
         assert_eq!(status, StatusCode::OK, "the network's directory: {html}");
         for absent in [
@@ -779,6 +769,70 @@ fn a_sites_group_content_tab_lists_its_items_with_a_pager() {
     });
 }
 
+/// A directory whose whole reply passes the plugin's 256 KiB buffer is still
+/// listed, read a type at a time, and a page filtered to one type lists that
+/// type's groups alone.
+#[test]
+fn a_directory_larger_than_one_reply_lists_every_group() {
+    run_test(async {
+        let app = host_app();
+        let sfx = suffix();
+        let doc = doc_type(app).await;
+        let big = site(app, "big").await;
+        // Each title is 255 characters, most of them four bytes long: about a
+        // kilobyte a group in the reply, so the three types' 285 groups pass
+        // 256 KiB while each type's 95 fit.
+        const PER_TYPE: usize = 95;
+        let names: Vec<String> = (0..3).map(|t| format!("bg118b{t}{sfx}")).collect();
+        let mut titles: Vec<Vec<String>> = Vec::new();
+        for (t, name) in names.iter().enumerate() {
+            on(
+                big.id,
+                app.state.groups().save_type(&group_type(
+                    name,
+                    &format!("Big clubs {t} {sfx}"),
+                    GroupVisibility::Public,
+                    &doc,
+                )),
+            )
+            .await
+            .expect("the site's type");
+            let mut of_type = Vec::new();
+            for i in 0..PER_TYPE {
+                let prefix = format!("Big {sfx} {t} {i:03} ");
+                let fill = 255 - prefix.chars().count();
+                let title = format!("{prefix}{}", "\u{1D50A}".repeat(fill));
+                group(app, big.id, name, &title).await;
+                of_type.push(prefix);
+            }
+            titles.push(of_type);
+        }
+        let reply: usize = titles
+            .iter()
+            .flatten()
+            .map(|p| p.len() + (255 - p.chars().count()) * 4)
+            .sum();
+        assert!(reply > 256 * 1024, "the titles alone are {reply} bytes");
+
+        let (status, html) = get(app, &big.host, "", "/groups").await;
+        assert_eq!(status, StatusCode::OK, "the directory");
+        let listed = titles
+            .iter()
+            .flatten()
+            .filter(|p| html.contains(p.as_str()))
+            .count();
+        assert_eq!(listed, 3 * PER_TYPE, "every group is listed");
+
+        let (status, html) = get(app, &big.host, "", &format!("/groups?type={}", names[1])).await;
+        assert_eq!(status, StatusCode::OK, "the directory of one type");
+        for (t, of_type) in titles.iter().enumerate() {
+            let listed = of_type.iter().filter(|p| html.contains(p.as_str())).count();
+            let want = if t == 1 { PER_TYPE } else { 0 };
+            assert_eq!(listed, want, "type {t}'s groups on the page of type 1");
+        }
+    });
+}
+
 /// Count statements with the query listener, as in production. The binary's
 /// one global subscriber.
 fn count_statements() {
@@ -794,7 +848,7 @@ fn count_statements() {
 }
 
 /// One host's measure: the fewest statements of its warm `/groups`
-/// requests, those statements, and its page.
+/// requests, those statements, and the page that request answered.
 struct Measured {
     queries: u32,
     statements: Vec<String>,
@@ -814,17 +868,18 @@ async fn directory_statements<const N: usize>(app: &TestApp, hosts: [&str; N]) -
         statements: Vec::new(),
         html: String::new(),
     });
-    for (host, slot) in hosts.iter().zip(out.iter_mut()) {
+    for host in hosts {
         let (status, html, _, _) = get_counted(app, host, "", "/groups").await;
         assert_eq!(status, StatusCode::OK, "{html}");
-        slot.html = html;
     }
     for _ in 0..SAMPLES {
         for (host, slot) in hosts.iter().zip(out.iter_mut()) {
-            let (_, _, queries, statements) = get_counted(app, host, "", "/groups").await;
+            let (status, html, queries, statements) = get_counted(app, host, "", "/groups").await;
+            assert_eq!(status, StatusCode::OK, "{html}");
             if queries < slot.queries {
                 slot.queries = queries;
                 slot.statements = statements;
+                slot.html = html;
             }
         }
     }
@@ -902,11 +957,22 @@ fn the_directory_costs_the_same_statements_for_one_group_as_for_fifty() {
                 .filter(|s| s.contains(TYPE_CANDIDATES))
                 .count()
         };
-        assert!(
-            lists(&one_m.statements) >= 1 && lists(&many_m.statements) >= 1,
-            "each page lists its type's candidates: {:#?}",
-            one_m.statements
-        );
+        // Exactly one candidate list a type the page names, never one a group.
+        let types_named = |html: &str| html.matches("<li><a href=\"/groups?type=").count();
+        for m in [&one_m, &many_m] {
+            assert!(
+                types_named(&m.html) >= 1,
+                "the site's type is named: {}",
+                m.html
+            );
+            assert_eq!(
+                lists(&m.statements),
+                types_named(&m.html),
+                "one candidate list a type: {:#?}\n{}",
+                m.statements,
+                m.html
+            );
+        }
         assert_eq!(
             per_group(&one_m.statements),
             per_group(&many_m.statements),

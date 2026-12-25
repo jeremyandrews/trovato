@@ -620,12 +620,18 @@ impl GroupService {
 
     /// The group directory as `user` sees it here, by type label: every
     /// group type the current request's site sees (the network's and, on a
-    /// site, its own) and, for each, the published groups on `stages` of the
-    /// first [`DIRECTORY_GROUPS_PER_TYPE`] of that type that `user` may view,
-    /// most recently changed first, with their counts.
+    /// site, its own) and, for the type named `only` (every type when it is
+    /// `None`), its published groups on `stages` that `user` may view, with
+    /// their counts. A type not asked for, and a name of no type, gets no
+    /// groups, so a caller filtered to one type pays for that type alone.
+    ///
+    /// A type's groups are those `user` may view among its first
+    /// [`DIRECTORY_GROUPS_PER_TYPE`] published groups, most recently changed
+    /// first: the limit is on the candidates, so a viewer may be shown fewer
+    /// than the limit while viewable groups lie past it.
     ///
     /// The groups are decided by the item check
-    /// ([`ItemService::filter_viewable`]), the one rule every listing uses,
+    /// ([`ItemService::access_batch`]), the one rule every listing uses,
     /// and every read is filtered to the request's site, so another site's
     /// group, type or count never appears. A type costs the same statements
     /// whatever its number of groups: its candidates, the batch access
@@ -634,6 +640,7 @@ impl GroupService {
         &self,
         user: &UserContext,
         stages: &[Uuid],
+        only: Option<&str>,
     ) -> Result<Vec<DirectoryType>> {
         let set = self.rules().types().await?;
         let mut types: Vec<&GroupType> = set.iter().collect();
@@ -644,48 +651,11 @@ impl GroupService {
         });
         let mut out = Vec::with_capacity(types.len());
         for t in types {
-            let candidates = Item::list_filtered_on_stages(
-                &self.pool,
-                Some(&t.machine_name),
-                Some(1),
-                stages,
-                DIRECTORY_GROUPS_PER_TYPE,
-                0,
-            )
-            .await
-            .context("list a type's groups")?;
-            let visible = self.items.filter_viewable(candidates, user, "view").await;
-            let ids: Vec<Uuid> = visible.iter().map(|g| g.id).collect();
-            let counts: std::collections::HashMap<Uuid, (i32, i32)> = if ids.is_empty() {
-                std::collections::HashMap::new()
+            let groups = if only.is_none_or(|name| name == t.machine_name) {
+                self.directory_groups(&t.machine_name, user, stages).await?
             } else {
-                sqlx::query_as::<_, (Uuid, i32, i32)>(sqlx::AssertSqlSafe(format!(
-                    "SELECT s.group_id, s.member_count, s.content_count \
-                     FROM group_stats s JOIN item g ON g.id = s.group_id \
-                     WHERE s.group_id = ANY($1){}",
-                    crate::tenant_scope::sql_filter("g.tenant_id")
-                )))
-                .bind(&ids)
-                .fetch_all(&self.pool)
-                .await
-                .context("read a type's group counts")?
-                .into_iter()
-                .map(|(id, members, content)| (id, (members, content)))
-                .collect()
+                Vec::new()
             };
-            let groups = visible
-                .into_iter()
-                .map(|g| {
-                    let (member_count, content_count) =
-                        counts.get(&g.id).copied().unwrap_or((0, 0));
-                    DirectoryGroup {
-                        group_id: g.id,
-                        title: g.title,
-                        member_count,
-                        content_count,
-                    }
-                })
-                .collect();
             out.push(DirectoryType {
                 machine_name: t.machine_name.clone(),
                 label: t.label.clone(),
@@ -695,6 +665,65 @@ impl GroupService {
             });
         }
         Ok(out)
+    }
+
+    /// One type's groups of [`Self::directory`]: its candidates, the access
+    /// decision on them and their counts, a statement each.
+    async fn directory_groups(
+        &self,
+        machine_name: &str,
+        user: &UserContext,
+        stages: &[Uuid],
+    ) -> Result<Vec<DirectoryGroup>> {
+        let candidates = Item::list_filtered_on_stages(
+            &self.pool,
+            Some(machine_name),
+            Some(1),
+            stages,
+            DIRECTORY_GROUPS_PER_TYPE,
+            0,
+        )
+        .await
+        .context("list a type's groups")?;
+        // The decisions alone: the directory shows a group's id and title,
+        // never its fields, so field access has nothing to decide.
+        let allowed = self.items.access_batch(&candidates, "view", user).await;
+        let visible: Vec<Item> = candidates
+            .into_iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item))
+            .collect();
+        if visible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = visible.iter().map(|g| g.id).collect();
+        let counts: std::collections::HashMap<Uuid, (i32, i32)> =
+            sqlx::query_as::<_, (Uuid, i32, i32)>(sqlx::AssertSqlSafe(
+                crate::tenant_scope::scoped_sql(
+                    "SELECT group_id, member_count, content_count FROM group_stats \
+                     WHERE group_id = ANY($1) \
+                     AND group_id IN (SELECT id FROM item WHERE id = ANY($1) /*TENANT*/)",
+                ),
+            ))
+            .bind(&ids)
+            .fetch_all(&self.pool)
+            .await
+            .context("read a type's group counts")?
+            .into_iter()
+            .map(|(id, members, content)| (id, (members, content)))
+            .collect();
+        Ok(visible
+            .into_iter()
+            .map(|g| {
+                let (member_count, content_count) = counts.get(&g.id).copied().unwrap_or((0, 0));
+                DirectoryGroup {
+                    group_id: g.id,
+                    title: g.title,
+                    member_count,
+                    content_count,
+                }
+            })
+            .collect())
     }
 
     // -----------------------------------------------------------------------

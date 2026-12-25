@@ -724,11 +724,15 @@ interface group-api {
     save-group-type: func(type-json: string) -> result<_, string>;
     /// The group directory as the acting user sees it on the current site
     /// (BG118): a JSON array of the types the site sees, by label, each
-    /// `{machine_name, label, join_policy, visibility, groups}`, `groups` the
-    /// first 100 published groups of the type the user may view, each
-    /// `{group_id, title, member_count, content_count}`. A reply too large for
-    /// the buffer is -103; a background principal gets -112.
-    group-directory: func() -> result<string, string>;
+    /// `{machine_name, label, join_policy, visibility, groups}`. `groups` is
+    /// filled for the type named `type-name`, or for every type when it is
+    /// empty, and is empty for the others (so a name of no type gives the
+    /// types alone): the groups the user may view among the type's first 100
+    /// published groups, each `{group_id, title, member_count, content_count}`.
+    /// A reply too large for the buffer is -103, never cut short, so a caller
+    /// whose whole directory overflows asks again a type at a time; a
+    /// background principal gets -112.
+    group-directory: func(type-name: string) -> result<string, string>;
 }
 
 /// The plugin world — all imports and exports for a Trovato plugin.

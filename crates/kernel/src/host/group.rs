@@ -808,14 +808,17 @@ pub async fn group_info(
 }
 
 /// `group-directory`: the group directory as the acting user sees it in the
-/// request's site scope, a JSON array of [`crate::group::DirectoryType`]. The
-/// groups are the published ones on the request's read `stages` the item
-/// check lets the user view; a background principal is refused, as a plugin
-/// lists groups only for the person it serves.
+/// request's site scope, a JSON array of [`crate::group::DirectoryType`].
+/// Every type the site sees is listed; the groups are filled for the type
+/// named `type_name` alone, or for every type when it is empty. The groups
+/// are the published ones on the request's read `stages` the item check lets
+/// the user view; a background principal is refused, as a plugin lists
+/// groups only for the person it serves.
 pub async fn group_directory(
     services: &RequestServices,
     user: &UserContext,
     stages: &[Uuid],
+    type_name: &str,
 ) -> Result<String, i32> {
     if user.is_background() {
         return Err(host_errors::ERR_GROUP_DENIED);
@@ -825,8 +828,9 @@ pub async fn group_directory(
         return Err(host_errors::ERR_GROUP_DENIED);
     }
     let groups = service(services)?;
+    let only = (!type_name.is_empty()).then_some(type_name);
     let directory = groups
-        .directory(user, stages)
+        .directory(user, stages, only)
         .await
         .map_err(|e| code_of(&e))?;
     serde_json::to_string(&directory).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
@@ -838,15 +842,20 @@ pub fn register_group_info(linker: &mut Linker<PluginState>) -> Result<()> {
         .func_wrap_async_traced(
             "trovato:kernel/group-api",
             "group-directory",
-            |mut caller: wasmtime::Caller<'_, PluginState>, (out_ptr, out_max): (i32, i32)| {
+            |mut caller: wasmtime::Caller<'_, PluginState>,
+             (t_ptr, t_len, out_ptr, out_max): (i32, i32, i32, i32)| {
                 Box::new(async move {
                     let memory = memory_or_bail!(caller);
+                    let Ok(type_name) = read_string_from_memory(&memory, &caller, t_ptr, t_len)
+                    else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
                     let Some(services) = caller.data().request.services().cloned() else {
                         return host_errors::ERR_NO_SERVICES;
                     };
                     let user = caller.data().request.user.clone();
                     let stages = caller.data().request.read_stages().to_vec();
-                    let json = match group_directory(&services, &user, &stages).await {
+                    let json = match group_directory(&services, &user, &stages, &type_name).await {
                         Ok(j) => j,
                         Err(code) => return code,
                     };
