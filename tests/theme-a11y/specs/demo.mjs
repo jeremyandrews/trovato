@@ -41,6 +41,8 @@ export const fonts =
     ?.match(/"([a-z0-9-]+)"/g)
     .map((f) => f.slice(1, -1)) ?? [];
 export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
+// The theme's web font for code, when it has one.
+export const codeFont = inherited((text) => value(table(text, ''), 'font_code'));
 // Each structural option the theme offers, with its values.
 export const structural = Object.fromEntries(
   ['header_style', 'post_list', 'sidebar', 'featured_images'].flatMap((key) => {

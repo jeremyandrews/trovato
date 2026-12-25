@@ -1,4 +1,4 @@
-# Settings that are not secret (the SMTP credentials are in the Secret).
+# Settings that are not secret (the mail credentials are in the Secret).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,14 +14,21 @@ data:
   UPLOADS_DIR: "/tmp/uploads"
   PAGEFIND_OUTPUT_DIR: "/shared/pagefind"
   MIGRATE_ON_START: "false"
+  # Each server writes, reads and deletes a row and a file every minute, and
+  # says on /metrics whether it could (observability/rules.yaml pages on it).
+  WRITE_PROBE: "true"
   SHUTDOWN_DRAIN_SECS: "5"
   SHUTDOWN_TIMEOUT_SECS: "30"
-  # Six pods at most times ten is 60 connections (decision 3).
+  # Four pods at most times ten is 40 connections (decision 3).
   DATABASE_MAX_CONNECTIONS: "10"
   # The load balancer is in the VPC, and Cloudflare is in front of it.
   TRUSTED_PROXIES: "${TRUSTED_PROXIES}"
   COOKIE_SECURE: "always"
+  # Mail (README, Mail): the providers, in order. builtin is SMTP, here SES.
+  SLOT_MAIL_TRANSPORT: "${MAIL_TRANSPORT}"
+  # @if ses
   SMTP_HOST: "email-smtp.${AWS_REGION}.amazonaws.com"
   SMTP_PORT: "587"
   SMTP_ENCRYPTION: "starttls"
+  # @end
   SMTP_FROM_EMAIL: "${MAIL_FROM}"

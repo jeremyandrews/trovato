@@ -347,8 +347,8 @@ a {
 /* ═══ Page layout: one column on a phone, the sidebars after the content;
    from 60rem the sidebar sits at the inline end (`right`) or start
    (`left`), and the second sidebar, when it has tiles, on the other side.
-   With `none` the index runs the full width and the sidebar's tiles follow
-   it. An empty sidebar emits nothing, so its column is never drawn. ═══ */
+   With `none` the index runs the full width and both sidebars' tiles
+   follow it. An empty sidebar emits nothing, so its column is never drawn. ═══ */
 .page-layout {
     gap: var(--cr-gap) calc(2 * var(--cr-gap));
     padding-block-start: var(--cr-gap);
@@ -430,14 +430,12 @@ a {
         grid-template-areas: "first main second";
     }
 
-    .theme-sidebar--none .page-layout:has(> .region--sidebar) {
-        grid-template-columns: minmax(0, 1fr);
-        grid-template-areas: "main" "first";
+    .theme-sidebar--none .page-layout:has(> .page-layout__sidebar) {
+        grid-template: none / minmax(0, 1fr);
     }
 
-    .theme-sidebar--none .page-layout:has(> .region--sidebar):has(> .region--sidebar_second) {
-        grid-template-columns: minmax(0, 1fr) 15rem;
-        grid-template-areas: "main second" "first second";
+    .theme-sidebar--none .page-layout > * {
+        grid-area: auto;
     }
 }
 

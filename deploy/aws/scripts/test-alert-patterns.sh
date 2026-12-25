@@ -2,8 +2,8 @@
 #
 # Matches sample CloudTrail events against the event patterns that
 # modules/alerts renders (BG71), with EventBridge's matching rules for the
-# forms the module uses: literals, `wildcard`, `exists` and `anything-but` over
-# `wildcard`. A rule in the default state (ENABLED) is not shown a read-only
+# forms the module uses: literals, `wildcard`, `prefix`, `exists` and
+# `anything-but` over `wildcard`. A rule in the default state (ENABLED) is not shown a read-only
 # call, as in AWS, so the matcher skips such a rule for a `readOnly` event.
 # The input transformers of the targets (BG107) are rendered the way
 # EventBridge does, over sample events, and compared to the expected text.
@@ -46,6 +46,7 @@ module "global" {
   global                 = true
   guardduty              = true
   operator_role_patterns = local.operators
+  smtp_user_name         = "trovato-ses-smtp"
 }
 
 module "regional" {
@@ -54,6 +55,7 @@ module "regional" {
   account_id             = "$ACCT"
   global                 = false
   operator_role_patterns = local.operators
+  drill_role_patterns    = ["arn:aws:sts::$ACCT:assumed-role/trovato-drill-restore/*"]
 }
 
 locals {
@@ -87,15 +89,20 @@ rules() {
           if $x | has("wildcard") then
             ($v | type) == "string" and
             ($v | test("^" + ($x.wildcard | gsub("[.+?^${}()|\\[\\]\\\\]"; "\\\\" + .) | gsub("\\*"; ".*")) + "$"))
+          elif $x | has("exists") then ($v != null) == $x.exists
+          elif $x | has("prefix") then ($v | type) == "string" and ($v | startswith($x.prefix))
+          elif ($x["anything-but"] | type) == "object" and ($x["anything-but"] | has("prefix")) then
+            ($v | type) == "string" and ($v | startswith($x["anything-but"].prefix) | not)
           elif $x | has("anything-but") then
             ($v != null) and ([$x["anything-but"].wildcard[] | . as $w | leaf({wildcard: $w}; $v)] | any | not)
           else false end
         else $x == $v end;
       def m($p; $e):
         if ($p | type) == "object" then
-          ($e | type) == "object" and ($p | to_entries | all(. as $kv |
+          ($e // {}) as $e | ($e | type) == "object" and ($p | to_entries | all(. as $kv |
             if ($kv.value | type) == "array" and ($kv.value | length) == 1 and ($kv.value[0] | type) == "object" and ($kv.value[0] | has("exists"))
             then ($e | has($kv.key)) == $kv.value[0].exists
+            elif [$kv.value | .. | objects | select(.exists == false)] != [] then m($kv.value; $e[$kv.key])
             else ($e | has($kv.key)) and m($kv.value; $e[$kv.key]) end))
         else
           ($e | type) as $t | (if $t == "array" then $e[] else $e end) as $v | any($p[]; leaf(.; $v))
@@ -145,6 +152,43 @@ check "f) the service role event matches no morning rule" eks "-morning-" ""
 check "f) a service role's IAM change matches no rule" iamsvc "-" ""
 check "b) AWSServiceRoleForSSO provisioning stays a morning item" ssoprov "-morning-" "g-morning-iam-by-operator"
 check "b) ...and pages nobody" ssoprov "-page-" ""
+
+# BG16e: the SMTP user's rule is only where SES is on.
+event smtpapi aws.s3 "$API" s3.amazonaws.com ListBuckets IAMUser "arn:aws:iam::$ACCT:user/smtp" "" '{readOnly: true, userIdentity: {userName: "trovato-ses-smtp"}}'
+check "g) the SMTP key against an API pages where SES is on, and has no rule where it is off" smtpapi "-page-" "g-page-smtp-key-used-on-an-api"
+
+# BG16e: the restore drill deletes its own copy of the database unannounced;
+# anyone else's deletion, and anything else that role did, still pages.
+DRILL="arn:aws:sts::$ACCT:assumed-role/trovato-drill-restore/eks-trovato"
+event drilldelete aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "$DRILL" "" '{requestParameters: {dBInstanceIdentifier: "drill-20270106090012"}}'
+event drilltries aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "$DRILL" "" '{errorCode: "AccessDenied", requestParameters: {dBInstanceIdentifier: "trovato"}}'
+event drilldenied aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "$DRILL" "" '{errorCode: "AccessDenied", requestParameters: null}'
+event drillkey aws.kms "$API" kms.amazonaws.com ScheduleKeyDeletion AssumedRole "$DRILL" "" '{errorCode: "AccessDenied"}'
+event failoverkey aws.kms "$API" kms.amazonaws.com ScheduleKeyDeletion AssumedRole "arn:aws:sts::$ACCT:assumed-role/trovato-drill-failover/eks-trovato" "" '{errorCode: "AccessDenied"}'
+event otherdelete aws.rds "$API" rds.amazonaws.com DeleteDBInstance AssumedRole "arn:aws:sts::$ACCT:assumed-role/CiRole/run"
+event drillrule aws.events "$API" events.amazonaws.com DeleteRule AssumedRole "$DRILL"
+check "h) the restore drill deleting its copy alerts nobody" drilldelete "-" ""
+check "h) its role asking to delete the site's database pages" drilltries "-page-" "r-page-restore-drill-deleted-other"
+check "h) and so does a refused call that does not say which" drilldenied "-page-" "r-page-restore-drill-deleted-other"
+check "h) and any other tampering it tries" drillkey "r-page-restore" "r-page-restore-drill-changed-more"
+check "h) the failover drill's role is exempt from nothing" failoverkey "r-page-audit" "r-page-audit-or-backup-by-other"
+check "h) another role deleting a database pages" otherdelete "-page-" "r-page-audit-or-backup-by-other"
+check "h) the drill role touching an alert rule still pages" drillrule "r-page-" "r-page-alerting-by-other"
+
+# Identity Center's people and their second factors, and a second way into the
+# cluster, by anyone, an admin's own role too.
+event mfa aws.sso-directory "$API" sso-directory.amazonaws.com DeleteMfaDeviceForUser AssumedRole "$SSO" "" '{readOnly: false}'
+event source aws.sso-directory "$API" sso-directory.amazonaws.com DisableDirectory AssumedRole "$SSO" "" '{readOnly: false}'
+event people aws.sso-directory "$API" sso-directory.amazonaws.com ListMfaDevicesForUser AssumedRole "$SSO" "" '{readOnly: true}'
+event search aws.sso-directory "$API" sso-directory.amazonaws.com SearchUsers AssumedRole "$SSO" "" '{readOnly: true}'
+event oidc aws.eks "$API" eks.amazonaws.com AssociateIdentityProviderConfig AssumedRole "$SSO" "" '{readOnly: false}'
+event oidcother aws.eks "$API" eks.amazonaws.com AssociateIdentityProviderConfig AssumedRole "arn:aws:sts::$ACCT:assumed-role/CiRole/run" "" '{readOnly: false}'
+check "i) a second factor taken from an account pages, by an admin too" mfa "-page-" "r-page-identity-source-or-mfa"
+check "i) so does another source of people" source "-page-" "r-page-identity-source-or-mfa"
+check "i) looking at the people alerts nobody" people "" ""
+check "i) nor does a search" search "" ""
+check "i) an admin letting another identity provider into the cluster is a morning item" oidc "" "r-morning-cluster-access-by-operator"
+check "i) by anyone else it pages" oidcother "" "r-page-cluster-access-by-other"
 
 # BG107: root pages on what matters, once per console visit.
 ROOT_ARN="arn:aws:iam::953326304502:root"

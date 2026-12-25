@@ -196,3 +196,60 @@ fn without_a_metrics_token_only_the_same_host_reads_metrics() {
         assert_eq!(status, StatusCode::NOT_FOUND);
     });
 }
+
+/// The write probe (`WRITE_PROBE`): each store's result is on `/metrics`, a
+/// store that refuses writes reads 0 while the other still reads 1, and the
+/// probe leaves nothing behind.
+#[test]
+fn the_write_probe_reports_each_store_on_its_own() {
+    use trovato_kernel::write_probe;
+
+    run_test(async {
+        let app = TestApp::with_config(|c| c.runtime.metrics_token = None).await;
+        let metrics = app.state.metrics();
+        let files = tempfile::tempdir().unwrap();
+        let store = trovato_kernel::file::LocalFileStorage::new(files.path(), "/files");
+        let shown = |body: &str| {
+            ["database", "files"].map(|s| {
+                let series = format!("trovato_write_probe_ok{{store=\"{s}\"}} ");
+                body.lines()
+                    .find_map(|l| l.strip_prefix(series.as_str()))
+                    .map(str::to_owned)
+            })
+        };
+
+        // Not probed: no series at all, so no rule can read it as a failure.
+        let (_, body) = scrape(&app, &[]).await;
+        assert_eq!(shown(&body), [None, None]);
+
+        write_probe::run_once(&app.db, &store, metrics, [true; 2]).await;
+        let (_, body) = scrape(&app, &[]).await;
+        assert_eq!(shown(&body), [Some("1".into()), Some("1".into())]);
+        assert_eq!(std::fs::read_dir(files.path()).unwrap().count(), 0);
+
+        // A database that takes reads and refuses writes, as a demoted primary
+        // does.
+        let read_only = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                app.db
+                    .connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("default_transaction_read_only", "on")]),
+            )
+            .await
+            .unwrap();
+        write_probe::run_once(&read_only, &store, metrics, [true; 2]).await;
+        let (_, body) = scrape(&app, &[]).await;
+        assert_eq!(shown(&body), [Some("0".into()), Some("1".into())]);
+
+        // A file store that cannot be written: its directory is a file.
+        let not_a_directory = files.path().join("taken");
+        std::fs::write(&not_a_directory, b"x").unwrap();
+        let broken = trovato_kernel::file::LocalFileStorage::new(&not_a_directory, "/files");
+        write_probe::run_once(&app.db, &broken, metrics, [true; 2]).await;
+        let (_, body) = scrape(&app, &[]).await;
+        assert_eq!(shown(&body), [Some("1".into()), Some("0".into())]);
+    });
+}

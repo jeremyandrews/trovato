@@ -160,6 +160,13 @@ bound, and the model and tests that check it, are in
 [cache invalidation](../design/cache-invalidation.md). Sessions live in Redis
 too, so a Redis that loses its data logs everyone out.
 
+A server needs no restart when Postgres or Redis goes away and comes back, or
+fails over. Connections to both are replaced after 30 minutes at the latest,
+and after 10 minutes unused, so none outlives the server it was opened to for
+long. A Redis connection whose server has become a replica (it refuses writes
+with `READONLY`) is replaced at once. While either is away, requests that
+need it fail and the rest are served.
+
 Rate limits are counted in Redis: logins, the API, chat, the assistant, and
 each AI provider's requests per minute. A limit applies to the site, not to
 each server. In `host` mode each site's own request and write budget is
@@ -243,7 +250,10 @@ The proxy listens on port 8095 and Postgres on 25432 (`CLUSTER_PROXY_PORT` and
 or `b` goes to that server, and every response names the server that answered
 in `X-Trovato-Served-By`. Without `TROVATO_CLUSTER_URL` the cluster tests skip
 themselves, so `cargo test --all` does not need the harness. CI runs it in the
-`cluster` job.
+`cluster` job. One test stops Postgres, then Redis, for five seconds
+under load and checks that both servers serve again without a restart; another
+checks that users, roles, items and content types changed on one server are
+seen on the other at once.
 
 
 ## Turning AI off

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Once per cluster, after the environment's first apply (README, step 8):
 # kubectl access, the node class and pool, the two add-ons, the load balancer class, network
-# policy, External Secrets, and the database administration namespace.
+# policy, External Secrets and the rule on which role each namespace may read
+# secrets as, and the database administration namespace.
 #
 #   deploy/aws/scripts/platform.sh
 #
@@ -42,6 +43,13 @@ helm --kube-context "$KUBE_CONTEXT" upgrade --install external-secrets external-
     --repo https://charts.external-secrets.io --version 2.15.0 \
     --namespace external-secrets --create-namespace \
     --values "$platform/external-secrets-values.yaml" --wait
+
+# Each namespace's SecretStore reads as that namespace's own role, or is
+# refused (decision 6 (part 3)). Before the first store is made.
+ROLE_PREFIX="${DBA_READER_ROLE%dba}"
+[[ "$ROLE_PREFIX" == arn:*:role/*-secrets- ]] || die "$DBA_READER_ROLE is not a role named <install>-secrets-dba"
+export ROLE_PREFIX
+render "$platform/secretstore-policy.yaml" | kubectl apply -f -
 
 render "$AWS_DIR/kubernetes/dba/00-dba.yaml" | kubectl apply -f -
 kubectl -n trovato-dba create configmap create-site-sql \

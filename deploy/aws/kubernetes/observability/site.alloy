@@ -1,0 +1,40 @@
+// The servers of ${SITE}, each by its own address, with the site's own token.
+discovery.kubernetes "${ID}" {
+  role = "pod"
+  namespaces {
+    names = ["${SITE}"]
+  }
+  selectors {
+    role  = "pod"
+    label = "app.kubernetes.io/name=trovato,app.kubernetes.io/component=server"
+  }
+}
+
+discovery.relabel "${ID}" {
+  targets = discovery.kubernetes.${ID}.targets
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_port_number"]
+    regex         = "3000"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label  = "pod"
+  }
+  rule {
+    replacement  = "${SITE}"
+    target_label = "site"
+  }
+}
+
+prometheus.scrape "${ID}" {
+  targets         = discovery.relabel.${ID}.output
+  job_name        = "trovato"
+  scrape_interval = "60s"
+  scrape_timeout  = "20s"
+  authorization {
+    type             = "Bearer"
+    credentials_file = "/etc/collector/metrics-${SITE}"
+  }
+  forward_to = [prometheus.relabel.keep.receiver]
+}

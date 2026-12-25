@@ -44,3 +44,7 @@ output "certificate_validation_records" {
     value = o.resource_record_value
   }])
 }
+
+output "replication_rule_id" {
+  value = aws_s3_bucket_replication_configuration.files.rule[0].id
+}

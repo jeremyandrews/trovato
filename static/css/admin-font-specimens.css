@@ -1,0 +1,128 @@
+/* Each heading and body font's name in its own face, on the customise screen.
+   Written by `UPDATE_FONT_METRICS=1 cargo test -p trovato-kernel --lib fonts_tests`. */
+@font-face {
+    font-family: "Atkinson Hyperlegible Next";
+    font-style: normal;
+    font-weight: 200 800;
+    font-display: optional;
+    src: url(/static/fonts/atkinson-hyperlegible-next/roman.woff2?v=abde1ad5cf78b9ac) format("woff2");
+}
+@font-face {
+    font-family: "Atkinson Hyperlegible Next Fallback";
+    font-style: normal;
+    font-weight: 400;
+    src: local("Arial");
+    size-adjust: 100.04%;
+    ascent-override: 98.36%;
+    descent-override: 31.59%;
+    line-gap-override: 0%;
+}
+.font-specimen--atkinson-hyperlegible-next {
+    font-family: "Atkinson Hyperlegible Next", "Atkinson Hyperlegible Next Fallback", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+@font-face {
+    font-family: "Literata";
+    font-style: normal;
+    font-weight: 400;
+    font-display: optional;
+    src: url(/static/fonts/literata/roman.woff2?v=94f47c83bbae42da) format("woff2");
+}
+@font-face {
+    font-family: "Literata Fallback";
+    font-style: normal;
+    font-weight: 400;
+    src: local("Georgia");
+    size-adjust: 108.44%;
+    ascent-override: 108.54%;
+    descent-override: 28.40%;
+    line-gap-override: 0%;
+}
+.font-specimen--literata {
+    font-family: "Literata", "Literata Fallback", ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+}
+@font-face {
+    font-family: "Source Serif 4";
+    font-style: normal;
+    font-weight: 400;
+    font-display: optional;
+    src: url(/static/fonts/source-serif-4/roman.woff2?v=6b053e98f0838afe) format("woff2");
+}
+@font-face {
+    font-family: "Source Serif 4 Fallback";
+    font-style: normal;
+    font-weight: 400;
+    src: local("Georgia");
+    size-adjust: 101.78%;
+    ascent-override: 101.79%;
+    descent-override: 32.91%;
+    line-gap-override: 0%;
+}
+.font-specimen--source-serif-4 {
+    font-family: "Source Serif 4", "Source Serif 4 Fallback", ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+}
+@font-face {
+    font-family: "Fraunces";
+    font-style: normal;
+    font-weight: 600;
+    font-display: optional;
+    src: url(/static/fonts/fraunces/roman.woff2?v=7c535808bb92b240) format("woff2");
+}
+@font-face {
+    font-family: "Fraunces Fallback";
+    font-style: normal;
+    font-weight: 600;
+    src: local("Georgia Bold");
+    size-adjust: 110.14%;
+    ascent-override: 88.80%;
+    descent-override: 23.15%;
+    line-gap-override: 0%;
+}
+.font-specimen--fraunces {
+    font-family: "Fraunces", "Fraunces Fallback", ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+}
+@font-face {
+    font-family: "Newsreader";
+    font-style: normal;
+    font-weight: 700;
+    font-display: optional;
+    src: url(/static/fonts/newsreader/roman.woff2?v=4785c0388ea38c0b) format("woff2");
+}
+@font-face {
+    font-family: "Newsreader Fallback";
+    font-style: normal;
+    font-weight: 700;
+    src: local("Georgia Bold");
+    size-adjust: 110.54%;
+    ascent-override: 69.43%;
+    descent-override: 21.03%;
+    line-gap-override: 0%;
+}
+.font-specimen--newsreader {
+    font-family: "Newsreader", "Newsreader Fallback", ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+}
+@font-face {
+    font-family: "Public Sans";
+    font-style: normal;
+    font-weight: 400;
+    font-display: optional;
+    src: url(/static/fonts/public-sans/roman.woff2?v=f3931c3c3ec53010) format("woff2");
+}
+@font-face {
+    font-family: "Public Sans Fallback";
+    font-style: normal;
+    font-weight: 400;
+    src: local("Arial");
+    size-adjust: 105.51%;
+    ascent-override: 90.03%;
+    descent-override: 21.32%;
+    line-gap-override: 0%;
+}
+.font-specimen--public-sans {
+    font-family: "Public Sans", "Public Sans Fallback", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+.font-specimen--system-sans {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+.font-specimen--system-serif {
+    font-family: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+}

@@ -3,8 +3,10 @@
 Status: decided (BG16). Part 1 (`bg16-s3-storage`, the S3 file store) is built
 with this document. Part 2 (`bg16-infra`: `deploy/aws/`, the sleep profile, TLS
 to Postgres and Redis, the CI checks) is built; its additions are decisions 14
-to 18 and the changes marked "(part 2)" below. Part 3 (`bg16-ops`) builds the
-rest.
+to 18 and the changes marked "(part 2)" below. Part 3 (`bg16-ops`) is built:
+the drills, mail through Postmark and what a failover needs (decision 20),
+then paging, the status page, break glass and the release copy; its changes
+are marked "(part 3)".
 
 **Not applied to any cloud account.** Everything in `deploy/aws/` is checked by
 `tofu validate`, tflint, trivy and kubeconform in CI, and the SQL, the image
@@ -179,16 +181,18 @@ tofu would wait for one and fail the apply.
   a reclaim, which is a false alarm. Spot is safe, and worth a second pool,
   only for batch work that retries on its own (none yet; a future export or
   reindex job).
-- **Autoscaling.** A HorizontalPodAutoscaler on CPU, 3 to 6 replicas at launch
-  (one per zone; 1 to 2 asleep, decision 14), a PodDisruptionBudget of
+- **Autoscaling.** A HorizontalPodAutoscaler on CPU, 3 to 4 replicas at launch
+  (3 to 6 before part 3, which two zones could not hold: decision 20; 1 to 2
+  asleep, decision 14), a PodDisruptionBudget of
   `maxUnavailable: 1` (part 2: `minAvailable: 1` would block every node drain
   while asleep with one replica, until Auto Mode forced it), topology spread
-  across zones that refuses to place pods more than one zone apart and
-  counts all three zones (`DoNotSchedule` with `minDomains: 3`: with
-  `ScheduleAnyway`, consolidation could pack every server into one zone, and
-  without `minDomains` the spread counts only zones that already have nodes,
-  one after waking from a single node; during a zone outage a replacement
-  pod for that zone waits, and the other zones serve);
+  across zones that prefers one server a zone and refuses to place them more
+  than two apart, counting all three zones (`DoNotSchedule` with
+  `minDomains: 3`: with `ScheduleAnyway` alone, consolidation could pack every
+  server into one zone, and without `minDomains` the spread counts only zones
+  that already have nodes, one after waking from a single node). (Part 3) It
+  refused more than one apart before, which left a lost zone's servers
+  pending until the zone came back; two apart lets the other zones take them;
   Auto Mode adds and removes nodes for the pods. `DATABASE_MAX_CONNECTIONS=10`
   per pod (decision 3 sizes the database for the maximum).
 
@@ -216,7 +220,7 @@ it does now.
   about 5 minutes); daily snapshots by AWS Backup, copied to Frankfurt
   (decision 10).
 - **Connection pooling: none at launch, PgBouncer when needed, never RDS Proxy.**
-  Six pods at most times ten connections is 60, plus the migrate Job's few;
+  Four pods at most times ten connections is 40, plus the migrate Job's few;
   `db.t4g.medium`'s `max_connections` default is about 400 (RDS derives it
   from memory), and `db.m8g.xlarge`'s about 1,700. A pooler adds a moving part
   for no gain until pods times pool size passes about 60% of
@@ -517,7 +521,34 @@ BG16.
   16 characters) or passes `aws-access-key-id` to an action. The CI test MinIO
   uses credentials made at random per run by `scripts/ci-start-minio.sh`, never
   written into a workflow.
-- **The one long lived key: mail.** Trovato sends mail over SMTP, and SES
+- **(Part 3) Mail goes through Postmark, outside AWS.** Each site sends through
+  the kernel's `trovato_mail_postmark` plugin
+  (`SLOT_MAIL_TRANSPORT=plugin:trovato_mail_postmark`,
+  [mail slot](../deployment/mail-slot.md)), an HTTPS call to
+  `api.postmarkapp.com`. Milan has no SES SMTP endpoint, so SES could not send
+  from this region at all without the API transport nobody has written.
+  Postmark costs $15 a month for 10,000 mails, then $1.80 for each further
+  1,000 (https://postmarkapp.com/pricing).
+  - *The token* is one per install, in `trovato/shared/mail`.
+    `init-secrets.sh` takes it from a prompt or a file, never an argument.
+    External Secrets gives it to each site as the variable a config export
+    names (`TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_MAIL_POSTMARK_SERVER_TOKEN_VALUE`).
+  - *The order.* A server refuses to start on a mail plugin that is not
+    enabled, so `deploy.sh` runs a mail Job after the migrations and before
+    the first server: it enables the plugin and imports the token through its
+    `env:` reference.
+  - *Rotated* by `rotate-postmark-token.sh`: a Postmark server takes up to
+    three tokens at once, so the new one is stored and in use everywhere
+    before the old one is deleted. No server restarts.
+  - *What a leaked token can do* is send mail as the install's own verified
+    domains, from anywhere: unlike the SES key it is not tied to an address.
+    Postmark's activity page shows every message.
+  - *SES stays, off by default* (`ses_enabled`), for bulk mail later. The
+    module is small and tested, and rebuilding it would cost more than the
+    variable does. With it off there is no `trovato-ses-smtp` user, no
+    identity, no page on the key and no SMTP egress. The two items below hold
+    only for an install that turns it on.
+- **With `ses_enabled`: one long lived key, the SMTP key.** Over SMTP, SES
   takes SMTP only with a password derived from an IAM user's access key, so
   `trovato/mail` holds the one key that does not expire. It is held down
   instead: the IAM user `trovato-ses-smtp` has no console password and one
@@ -557,7 +588,7 @@ BG16.
      each site synced and rolled, then the old key deleted. The `CreateAccessKey` by an admin is a morning
      item, as any IAM change by an operator is.
 - **Rotation in one command with no downtime** (`deploy/aws/scripts/rotate-secrets.sh`,
-  part 3), every secret in turn:
+  later work), every secret in turn:
   - database: two app roles (`trovato_app_a`, `trovato_app_b`); the one not in
     use gets a new password, the secret switches to it, pods roll one at a
     time, then the old role's password is changed. Connections already open
@@ -565,14 +596,13 @@ BG16.
     Secrets Manager rotation);
   - Redis: ElastiCache's `ROTATE` strategy accepts the old and new AUTH tokens
     together until the pods have rolled, then `SET` retires the old one;
-  - Stripe, mail, Cloudflare: a new key from the provider's API (Stripe's
-    rolled key keeps the old one valid for a set time; SES SMTP credentials
-    are the IAM key pair named above, rotated by creating the second before
-    deleting the first; Cloudflare tokens are rolled by API), stored, pods rolled, old key
-    revoked;
+  - Stripe, Cloudflare: a new key from the provider's API (Stripe's
+    rolled key keeps the old one valid for a set time; Cloudflare tokens are
+    rolled by API), stored, pods rolled, old key revoked. Mail's token (and
+    the SES key, where it is on) has a script of its own already (above);
   - session and signing keys: a new key is added beside the old, pods roll,
     and the old is removed after the session lifetime.
-  The drill (part 3) runs it end to end against a local Postgres, Valkey and
+  Its drill, also later work, runs it end to end against a local Postgres, Valkey and
   MinIO while a load generator sends requests, and counts failed requests:
   the pass mark is zero.
 
@@ -612,17 +642,26 @@ BG16.
   the `trovato.io/previous-image` annotation, not `kubectl rollout undo`,
   which a restart would defeat; or a named digest), as BG10's upgrade
   procedure does. Neither calls the AWS CLI, the console or any provider API.
-  The kubeconfig `platform.sh` writes does (`aws eks get-token`), so until
-  part 3's break-glass kubeconfig exists they need an Identity Center session.
+  The kubeconfig `platform.sh` writes does (`aws eks get-token`); the
+  break-glass one below does not.
 - **Break glass.** Each of **two named admins** (Jeremy and a second person
   Jeremy names, README step 2) holds:
   1. an IAM Identity Center user with a hardware security key, for the normal
      path;
-  2. a break-glass kubeconfig for a `break-glass` Kubernetes service account
-     bound to deploy and rollback rights in the `trovato` namespace only, with a
-     token valid 30 days, re-issued monthly by the rotation script and kept in
-     the admin's password manager. Kubernetes validates it itself, so it works
-     when Identity Center, STS or the console do not;
+  2. (part 3) a break-glass kubeconfig for a Kubernetes service account of
+     their own, bound to deploy and rollback rights in the sites' namespaces
+     only, with a token valid 30 days, made again each month by
+     `scripts/break-glass.sh` and kept in the admin's password manager.
+     Kubernetes validates it itself, so it works when Identity Center, STS or
+     the console do not. It reads no Secret; but whoever may start a pod in a
+     namespace can have that pod read one, so it is kept like the site's own
+     secrets. The token is a Secret of the type
+     `kubernetes.io/service-account-token`, which has no expiry of its own
+     (https://docs.aws.amazon.com/eks/latest/userguide/service-accounts.html):
+     making a new one deletes the last, and an hourly job in the cluster
+     deletes any older than 30 days. One asked for with an expiry would need
+     no job, but the API server cuts what it is asked for to its own limit,
+     which EKS does not document and users report as 24 hours;
   3. the root user: (part 2) only the management account has root
      credentials (password in the password manager, a hardware security key,
      no access key). Member accounts have none at all: centralized root
@@ -633,9 +672,6 @@ BG16.
      for one task, such as deleting a bucket policy that locks everyone out.
      No organization policy denies root, because that session is the way
      out of such a lock. Any root use pages (decision 7).
-  The break-glass service account and its monthly token are part 3 (the
-  rotation script issues them); until then the Identity Center path and the
-  management account's root are the two ways in.
   The break-glass path is exercised by the quarterly drill in the on call
   guide, by each admin, so recovery never waits on one person.
 
@@ -655,9 +691,13 @@ BG16.
   build also pushes a `trovato-builder:<Cargo.lock hash>` image with the
   dependency sources fetched (`cargo fetch`, the cargo-chef layer the
   Dockerfile already has); an emergency build uses it with `--offline`, so a
-  crates.io or GitHub outage cannot block a fix. (The builder image is part 3,
-  with the release workflow that pushes to ECR; part 2 builds the
-  repositories and the push roles.)
+  crates.io or GitHub outage cannot block a fix. (Part 3) As built:
+  `docker-publish.yml` copies each `v*` release, digest unchanged, from GHCR
+  into `trovato/release`, and pushes the builder (arm64, the toolchain and
+  every crate `Cargo.lock` names) to `trovato/builder:<hash of Cargo.lock>`
+  when that lock file has none. It takes the push role with GitHub's own
+  token, and does nothing until the repository's variables name the role. A
+  build with `--build-context chef=docker-image://<builder>` fetches no crate.
 - **Known good images kept.** ECR lifecycle: keep the last 30 release images
   and every image tagged `known-good-*` (the deploy script tags an image
   `known-good-<date>` after it has served an hour without a page), expire
@@ -706,17 +746,36 @@ BG16.
   Versioning leaves a delete marker for every deleted object (and every
   startup check), so the lifecycle rule on both buckets also expires delete
   markers with no noncurrent version left (`ExpiredObjectDeleteMarker`).
-- **The restore runbook** (`docs/deployment/restore-runbook.md`, part 3) gives
-  each row's literal commands.
+- **Targets (part 3).** Recovery point 5 minutes, which is RDS's own ("typically
+  within the last 5 minutes", https://aws.amazon.com/rds/features/multi-az/),
+  and recovery time 60 minutes, the top of the
+  table's range. The drill fails when the copy takes longer than the hour, or
+  when the latest restorable time is more than 10 minutes old. Between 5 and
+  10 it says that the target was missed and passes: RDS ships its log every
+  five minutes, so one late upload explains it.
+- **The restore runbook** ([restore-runbook.md](../deployment/restore-runbook.md),
+  part 3) gives each row's literal commands.
 - **The restore drill** (`deploy/aws/scripts/restore-drill.sh`, part 3)
-  restores the latest recovery point into a scratch environment (a `drill-*`
+  restores the latest recovery point into a throwaway copy (a `drill-*`
   RDS instance and a separate `drill` bucket that production's web role cannot
   read and production never serves, on the on-demand pool), runs
-  `trovato migrate --status` and smoke tests (`/health/ready`, a known item
-  page, a known private file refused anonymously and served to an admin),
-  prints the measured restore time, and deletes the scratch environment. It is
-  scheduled monthly (a Kubernetes CronJob), and the same
-  script runs end to end against a local Postgres and MinIO in CI.
+  `trovato migrate --status` and smoke tests (`/health/ready`, the newest
+  published page, a private file refused anonymously and served to an admin,
+  no stored file without a row), prints the measured restore time, and deletes
+  the copy. It is scheduled monthly (a Kubernetes CronJob), and the same
+  script runs end to end against a local Postgres and MinIO in CI. As built:
+  - The copy is made in the production account, not in `trovato-scratch`: a
+    point in time restore works only where the automated backups are. The
+    restored site and its Valkey are sidecars of the drill's own pod, so
+    nothing else reaches the copy and it goes with the pod.
+  - The drill's role may read the bucket's versions and write only to the
+    drill bucket, and may delete only instances named `drill-*` that carry the
+    tag a drill gives its copy. A drill deletes its own copy, and one an
+    earlier drill left more than four hours ago; beside a newer one it does
+    not start. It uses the site's own database roles, never the RDS master.
+  - Mail, messages, jobs and timers waiting at the restore point are deleted
+    from the copy before it starts, and it has no mail provider, so it repeats
+    nothing the real site did.
 
 ### 11. Alerting: SLOs, and who gets woken
 
@@ -731,7 +790,9 @@ BG16.
 **Page now** (Pushover emergency priority: repeats until acknowledged):
 
 1. Writes failing: the availability SLO burning at 14.4 times over an hour and
-   five minutes (2% of the month's budget in an hour) and at least 20 failed
+   (part 3) over three minutes, for ten minutes on end: a failover that healed
+   in two must page nobody, on a quiet site either (2% of the month's budget
+   in an hour), and at least 20 failed
    requests in that hour (so a handful of failures among the few writes of a
    night is a morning item), or the external check
    of `/health/ready` failing from two locations for 10 minutes, checked both
@@ -741,15 +802,21 @@ BG16.
    than N minutes" rule, with N = 10. Neither request counts nor
    `/health/ready` see a write path failing while no one writes (a lost
    bucket permission at night), so a third input fires it on its own: a
-   write probe, a cron task every minute that writes, reads back and deletes
+   write probe, which every minute writes, reads back and deletes
    a row in Postgres and an object in the file store (the startup check's
    steps) and exports `trovato_write_probe_ok` (1 or 0, per store); rule 1
    also fires when it is 0 for 10 minutes on every pod. It needs no user
-   traffic, and the probe itself is part 3.
-2. Data loss risk: RDS instance not available for 10 minutes (a failover that
-   did not heal), database free storage under 5% with autoscaling at its
-   maximum. (Uploads failing count toward rule 1: they are writes.) Held
-   back while rule 1 is firing, so one outage is one page.
+   traffic. (Part 3) Each server probes (`WRITE_PROBE=true`), not one cron
+   task: a server whose own mount or credentials broke has to say so itself.
+   A site with no ready server for 10 minutes pages too: its probes are gone
+   with its servers, and the outside checks ask the main host only. On a quiet
+   site, where most minutes have no write, the rule looks at half an hour
+   instead of three minutes, so it takes about 20 minutes there.
+2. Data loss risk: database free storage under 5% with autoscaling at its
+   maximum. (Uploads failing count toward rule 1: they are writes.) (Part 3)
+   An RDS instance that is not available for 10 minutes has no page of its
+   own: the probe and the readiness check both fail then, so rule 1 always
+   covers it and a second page would say the same.
 3. Backups failing: no new AWS Backup recovery point in 48 hours (two missed
    days, not one late job), or point in time recovery disabled. Paged in
    daytime only (normal priority, which keeps quiet hours): point in time
@@ -757,7 +824,9 @@ BG16.
 4. Certificate or DNS: trovato.site not resolving, or the origin's TLS
    handshake failing, from the external checker for 10 minutes. A failure
    seen through Cloudflare only (its DNS or edge certificate) is a morning
-   item with a status page note, as in rule 1. The origin check needs the
+   item with a status page note, as in rule 1. (Part 3) The name must also
+   fail through Cloudflare: the DNS check asks one resolver from one place,
+   whose own trouble is no outage. The origin check needs the
    checker's probe addresses allowed through the load balancer's
    Cloudflare-only rule, or a header the rule accepts (part 2).
 5. Security: root sign-in, a new IAM user or access key, a policy change by
@@ -777,8 +846,18 @@ under target, storage over 80%, a certificate expiring within 21 days (and
 again at 7), a failed backup copy job to Frankfurt (the next day's retries
 it; point in time recovery covers the gap), S3 replication failures, a failed
 monthly restore drill, a medium GuardDuty finding, an image or dependency
-advisory. Everything here
-heals itself or can wait.
+advisory. (Part 3) Also a failed failover drill (decision 20): it has undone
+what it did, and the site was watched while it ran. Everything here
+heals itself or can wait. The failed drills reach the morning SNS topic of
+`modules/alerts` directly, so they need no Grafana. The restore drill deletes
+an RDS instance a month, which would otherwise page: its role deleting an
+instance named `drill-*` alerts nobody (the trail keeps the call). Anything
+else that role changes or tries to, another instance's deletion included,
+pages, and the failover drill's role is exempt from nothing.
+
+(Part 3) A drill, or the job that ends old break-glass tokens, that has not
+finished when it was due is a morning item too, and so is a collector or an
+outside check that went silent: a watch that stopped must say so.
 
 **Where.** Grafana Cloud's free tier (10,000 metric series, alerting, 3 IRM
 users, 100,000 synthetic checks a month; $19 a month Pro if outgrown,
@@ -787,16 +866,22 @@ https://grafana.com/pricing/) holds the rules and runs the external checks,
 external checks run every 2 minutes from two locations: `/health/ready` through
 Cloudflare and at the origin is 4 × 21,900 = 87,600 runs a month, and the TLS
 and DNS check every 5 minutes from one location adds 8,760, 96,360 in all (a
-10 minute rule still sees several failures in a row). Alloy drops the pod label from the request
-histograms before sending them (about 15 series per route, method and status
-instead of that times the pod count), which keeps the site well under 10,000
-series; if either limit is passed, Pro is the Grafana line in the cost
-table's growth column. Grafana Alloy in the cluster
-scrapes `/metrics` with `METRICS_TOKEN` and forwards CloudWatch metrics
-(RDS, ElastiCache, AWS Backup, S3 replication) through Grafana Cloud's
-CloudWatch integration with a read-only role; EventBridge security events go
-to an SNS topic that Grafana Cloud's alerting receives. Rules are code
-(`deploy/aws/observability/`, part 3). **Phone push: Pushover**, $4.99 one time
+10 minute rule still sees several failures in a row). (Part 3) Alloy sends
+only the series a rule reads: requests that write or are the admin's, and two
+buckets of their durations (1.024 s and all), which keeps the site well under
+10,000 series; the pod label stays, since dropping it would merge two servers'
+counters into one that jumps. If either limit is passed, Pro is the Grafana
+line in the cost table's growth column. Grafana Alloy in the cluster
+scrapes `/metrics` with `METRICS_TOKEN`. (Part 3) What AWS itself knows (RDS,
+ElastiCache, AWS Backup, S3 replication) is a CloudWatch alarm or EventBridge
+rule in the account (`modules/observability`), to the same SNS topics as the
+security events, not a forward to Grafana: no outside account needs a role
+here, and the storage and backup alerts work with Grafana down. Pushover
+receives those by its email gateway. Rules are code
+(`deploy/aws/observability/rules.yaml`, in Prometheus' own format, so that
+promtool tests them against made up outages and quiet nights in CI). What each
+alert means and what to do: [on-call.md](../deployment/on-call.md).
+**Phone push: Pushover**, $4.99 one time
 per platform per admin (https://pushover.net/pricing), with emergency priority
 (repeats every 60 seconds until acknowledged, overrides quiet hours). Chosen
 over PagerDuty's free tier (100 SMS a month, more to set up for two people)
@@ -883,7 +968,7 @@ range; the README's "Sleeping and waking the platform" has the commands.
 |---|---|---|
 | RDS | `db.t4g.medium`, Multi-AZ | `db.t4g.small`, single-AZ |
 | Valkey | 2 × `cache.t4g.small`, automatic failover | 1 × `cache.t4g.micro` |
-| Web servers per site | 3 to 6 | 1 to 2 |
+| Web servers per site | 3 to 4 | 1 to 2 |
 | Nodes | as the pods need (3 `t4g.medium` at launch) | as the pods need (1 `t4g.medium`) |
 | GuardDuty | detector, plus S3, EKS audit, RDS login and runtime protection | detector only (CloudTrail, VPC flow logs, DNS) |
 | GitHub Enterprise audit log streaming | on | off (a GitHub billing step, README) |
@@ -922,9 +1007,13 @@ tens of minutes of modification); the script prints the time of each step.
 
 **What is lost while asleep:**
 
-- Automatic database failover: an instance or zone failure is a restart or
-  a replacement of the single instance, minutes to tens of minutes without
-  writes, and it pages (decision 11, rule 2).
+- Automatic database failover: an instance failure is a restart or a
+  replacement of the single instance, minutes to tens of minutes without
+  writes, and it pages (decision 11, rule 2). (Part 3) A failure RDS cannot
+  heal in place, such as a lost zone or volume, needs a point in time restore by
+  hand, which AWS says can take several hours
+  (https://aws.amazon.com/rds/features/multi-az/). The failover drills do
+  nothing while asleep: there is nothing to fail over to.
 - The Valkey replica: a node failure empties Redis, so everyone signed in is
   signed out (decision 4).
 - Spare servers: with one pod per site, a node replacement or a deploy's pod
@@ -958,7 +1047,7 @@ security group, KMS keys, backups and alerts. Each site in the `sites` map
 | Files | its own bucket and Frankfurt replica, its own web role through Pod Identity (namespace `<site>`, service account `trovato`) |
 | Image | its own ECR repository `trovato/<site>`, pushed only by its own GitHub repository's role (`modules/github-oidc`: `main`, `v*` tags and the `production` environment, one hour) |
 | Secrets | `trovato/<site>/*` (decision 6) |
-| Mail | its own SES identity for `mail_domain` |
+| Mail | its own verified domain (`mail_domain`) in Postmark, through the install's one token (part 3; an SES identity as well with `ses_enabled`) |
 
 A site is added in two commands after a line in `terraform.tfvars`: `tofu
 apply`, then `deploy/aws/scripts/add-site.sh <site> <image@digest>`. That
@@ -1130,6 +1219,82 @@ B532 and now trusts the same roots as external login.
 their own manifests; it is never the process default, and the provider chosen
 above is what `redis` connects with.
 
+### 20. Failing over on purpose (part 3)
+
+Production fails over every month, on purpose, under load. A failover path
+that is only used in an emergency is assumed broken.
+
+`deploy/aws/scripts/failover-drill.sh` breaks one part, waits until the
+platform is whole again and compares the outage with a budget. The load runs
+throughout: a page view, an admin page (`/admin/people`) and a write (an API
+token made and revoked), straight to the load balancer, past Cloudflare's
+cache. The outage is the time from the first failed request of any kind to the
+end of the last one. It is measured the same way for every part.
+
+| Drill | What it does | Budget | Why that much |
+|---|---|---|---|
+| `database` | `aws rds reboot-db-instance --force-failover` | 150 s | RDS says 60 to 120 seconds for a failover (https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html); Trovato serves again within a second of the database answering (measured), and the rest is margin for the name to move |
+| `cache` | `aws elasticache test-failover` | 60 s | Promotion takes a few seconds once the loss is seen; a server's old connections are replaced on their first refused write |
+| `zone-planned` | with the most servers the site may have, a zonal shift away from one zone, then cordon and drain its nodes until no server stands there | 0 failed requests, and 95% of admin pages and writes within 1 second | Nothing is lost without warning, so nothing may fail; the second is the latency SLO (decision 11) |
+| `zone-unplanned` | one zone's subnets lose their network (AWS FIS), 6 minutes, no warning | 90 s | The load balancer drops a target after two failed checks 5 seconds apart, and a Valkey primary in that zone is replaced within a minute or so |
+| `pod` | a server is deleted with no grace | 15 s | The same two health checks, plus the requests it held |
+| `node` | every server on a node is deleted with no grace, and the machine with them, until it is gone and they stand elsewhere | 60 s | As a pod, with up to two servers gone at once |
+
+A drill never starts on a site that is not whole or while requests already
+fail, undoes what it did however it ends, and stores its one line result in the
+ConfigMap `failover-drill-results`. A failed drill is a morning item, never a
+page. Asleep it changes nothing and says so.
+
+- **What users lose when Valkey fails over.** Writes stop for "usually just a
+  few seconds", and since replication is asynchronous a small amount of data
+  may be gone
+  (https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html):
+  a session made in that moment (that person signs in again), a few counts
+  (a limit is a little looser for a minute), a lock a cron task held (it can
+  run again, and is idempotent). Every server sees the new primary and clears
+  its caches (decision 4). Requests that need a session fail until the
+  promotion; that is what the budget counts.
+- **Two zones carry the launch load.** Launch runs three servers, one a zone,
+  and four at most. Each asks for 350m of CPU, so two fit a `t4g.medium` beside
+  the platform's own pods, and the two nodes left after losing a zone hold all
+  four. Both zone drills raise the site to those four before they break
+  anything, and put the minimum back after. The planned one also fails when
+  fewer than 4 requests a second were served throughout: that is launch
+  traffic at ten times its average (the cost table's egress, about 50 GB a
+  month, is a million answers of 50 KB, 0.4 a second). The old maximum of six did not fit two zones. The three nodes are the
+  same, so this costs nothing; the price is that a site that outgrows four
+  servers needs larger nodes first (the growth column). A lost zone's servers
+  move after 60 seconds, not Kubernetes' default 5 minutes.
+- **The unplanned zone is a network cut, not stopped machines.** EKS Auto Mode
+  does not let anyone stop its instances, and what a zone outage looks like
+  from outside is a zone that no longer answers. FIS cuts the subnets of one
+  zone by itself and puts them back by itself after 6 minutes, even if the
+  drill dies. The machines come back with the network, so this drill shows
+  that a zone's servers are replaced, and the `node` drill that a machine is.
+  The drill takes a zone without the database's primary (that has
+  its own drill), and without Valkey's when it can.
+- **A deploy uses the same path.** A rollout replaces one server at a time:
+  the new one must pass its own readiness check and the load balancer's
+  (`eks.amazonaws.com` pod readiness gate) before the old one drains, and the
+  old ones leave zone by zone (`deploy.sh` sets their deletion cost). That is
+  the path `zone-planned` proves, so every deploy practises it
+  ([upgrades](../deployment/upgrades.md)).
+- **Connections do not outlive a failover.** Postgres connections live at most
+  30 minutes and 10 idle; Redis connections, the session pool's included, now
+  the same. A Redis connection that finds itself on a replica (a write refused
+  with `READONLY`) is replaced at once, which the lifetime alone would leave
+  for half an hour. `cluster_test` kills Postgres and Redis for five seconds
+  each under two serving nodes, and asserts that both serve again with no
+  restart; `redis_reuse_test` proves the lifetime, and the demoted primary
+  against a stand-in that answers `READONLY`.
+- **Schedule.** The restore drill on the first Wednesday of the month and the
+  failover drills on the first Thursday, both at 10:00 in Italy, as CronJobs
+  in the namespace `trovato-drill` (`deploy/aws/scripts/setup-drills.sh`).
+- **Still true for one process.** Two servers agree on users, roles, items and
+  content types at once (`cluster_test`). The set of enabled plugins does not
+  follow: a server reads it when it starts, so enabling one asks for a restart
+  of the servers.
+
 ## Monthly cost
 
 USD, on-demand, 730 hours a month, Milan prices from the AWS price list
@@ -1152,20 +1317,24 @@ in the price list (doubled from the next size down) or a usage guess.
 | Secrets Manager (5 per site, 2 shared, the RDS master: $0.40 each) and KMS (19 keys at $1: production 12, of them 3 for its alert topics; management 4; log archive 3) | 22 | 22 | 24 | 15 |
 | CloudTrail data events, GuardDuty, CloudWatch | 17 (est.) | 9 (est.: GuardDuty detector only) | 80 (est.) | 15 (est.) |
 | Log archive bucket (Object Lock) | 1 | 1 | 5 | shared |
-| ECR | 1 | 1 | 1 | 1 |
+| ECR (part 3: with Trovato's own releases and ten builder images) | 3 (est.) | 3 (est.) | 3 (est.) | 3 (est.) |
 | Internet egress to Cloudflare | 5 (est.) | 3 (est.) | 92 (est.) | 5 (est.) |
 | Grafana Cloud | 0 (free tier) | 0 | 50 (Pro, est.) | shared |
 | GitHub Enterprise Cloud (2 users) | 42 | 0 (streaming off, plan cancelled) | 42 | shared |
 | Pushover | about 10 once (2 admins) | | | shared |
+| Watching (part 3): 8 CloudWatch alarms at $0.10, a secret, and the write probe's file requests (one put, get, list and delete a minute for each server) | 4 (est.) | 3 (est.) | 6 (est.) | 4 (est.) |
 | Upptime status page | 0 | 0 | 0 | shared |
-| **Total a month** | **about 525** | **about 285** | **about 1,910** | **about 475** |
+| Mail: Postmark, Basic, 10,000 mails (part 3, decision 6) | 15 | 15 | 87 (est.: 50,000 mails) | shared |
+| The drills (part 3, decision 20): one FIS action in one zone, 6 minutes at $0.10 a minute, 0.60; the restored instance, about an hour, under 0.20; a secret, 0.40 | 1 | 1 | 2 (est.) | 1 |
+| Nodes for losing a zone (part 3, decision 20): four servers at most, which the same three nodes hold | 0 | none kept | 0 (est.: 4 nodes, at least one a zone) | 0 |
+| **Total a month** | **about 545** | **about 305** | **about 2,000** | **about 480** |
 
 Sleep prices are from the same Milan offer files (RDS `db.t4g.small`
 single-AZ PostgreSQL $0.036 an hour, gp3 single-AZ $0.133 per GB-month,
 ElastiCache Valkey `cache.t4g.micro` $0.0144 an hour). Asleep, the fixed
 costs dominate: the control plane, the NAT gateway and the load balancer are
-$140 of the $285, and the same in both profiles. The $285 assumes the GitHub
-Enterprise plan is cancelled while asleep; kept, it is about $325. The
+$140 of the $305, and the same in both profiles. The $305 assumes the GitHub
+Enterprise plan is cancelled while asleep; kept, it is about $345. The
 CloudTrail, GuardDuty and CloudWatch line is the least certain: the EKS
 audit log and the database's connection log grow with traffic, and
 Runtime Monitoring is billed per vCPU; measure it in the first month. Halving them would mean
@@ -1199,22 +1368,23 @@ argument is worth rechecking then.
 - (Part 2) What a compromised site's pod can reach: its own bucket prefix,
   its own database (as its owner, decision 3: it can change its own schema,
   never another site's), its own Redis database (others' too, with the
-  shared token: decision 4), mail (the SMTP key is shared, so it can send
+  shared token: decision 4), mail (the Postmark token is shared, so it can send
   as any site's verified domain), and the internet through the NAT. It cannot
   reach another site's pods (network policy), secrets or bucket (IAM and the
   bucket policy's principal list). Nor the shared EFS file system: an
   access point gives each site its own directory, but a pod speaking NFS
   itself would not be held to it and could rewrite another site's Pagefind
   index. The node mounts the volume, so the pods never need the NFS port,
-  and the site's egress policy allows only DNS, Postgres, Valkey, HTTPS,
-  SMTP and the Pod Identity agent.
+  and the site's egress policy allows only DNS, Postgres, Valkey, HTTPS
+  and the Pod Identity agent (and SMTP for a site that mails over SES).
 - (Part 2) The load balancer takes HTTPS from all of Cloudflare's address
   space, so another Cloudflare customer can point a zone at the origin and
   reach it without this site's Cloudflare rules (WAF, rate limits).
   `TRUSTED_PROXIES` still names the real client, so this bypasses
   Cloudflare's rules, not Trovato's. Authenticated origin pulls (the ALB's
-  mutual TLS against Cloudflare's origin pull authority) close it; that is
-  part 3, with the origin checker it also has to admit.
+  mutual TLS against Cloudflare's origin pull authority) would close it; not
+  built, since the outside checker and the drills' load, which ask the origin
+  directly, would each need a certificate of their own.
 - (Part 2) The audit trail and the backup copies cannot be made unreadable
   from production: their KMS keys are tagged `TrovatoProtected`, and the
   guardrail policy refuses deleting, disabling, re-tagging or re-policying
@@ -1234,11 +1404,12 @@ argument is worth rechecking then.
     role for all of them; per-site file systems would, at $0.30 a month
     each plus mount targets. The index is rebuilt from the database, so the
     loss is a wrong search result until the next rebuild.
-  - Secrets isolation between sites rests on Kubernetes RBAC: the External
-    Secrets controller may assume every `trovato-secrets-*` role, the dba
-    one included, so any SecretStore anyone creates may name any of them.
-    Only the admins can create SecretStores. An admission policy pinning
-    each namespace's store to its own role is part 3.
+  - Secrets isolation between sites: the External Secrets controller may
+    assume every `trovato-secrets-*` role, the dba one included. Only the
+    admins can create SecretStores, and (part 3) the API server refuses one
+    that names any role but its own namespace's, or that would act for every
+    namespace (`kubernetes/platform/secretstore-policy.yaml`, a
+    `ValidatingAdmissionPolicy`: no webhook that could be down).
   - `create-site.sql` sends the two roles' passwords as plain `PASSWORD`
     literals. If that statement failed, or took over a second (waiting on a
     lock: `log_min_duration_statement = 1000`), Postgres would log it, and the
@@ -1258,11 +1429,14 @@ argument is worth rechecking then.
     Confirming each subscription with `AuthenticateOnUnsubscribe=true`
     (https://docs.aws.amazon.com/sns/latest/api/API_ConfirmSubscription.html)
     closes it; that needs the confirmation token from the email, so it is
-    a step for part 3's on-call guide.
-  - Not watched yet: a change of Identity Center's identity source or an
-    admin's MFA (`sso-directory.amazonaws.com`) and an added EKS identity
-    provider (`AssociateIdentityProviderConfig`). Part 3, with the
-    availability alerts.
+    a step of the on call guide (part 3).
+  - (Part 3) Any change in Identity Center's directory (its source, a person,
+    a password, an MFA device; `sso-directory.amazonaws.com`) pages, by
+    anyone, and an added EKS identity provider
+    (`AssociateIdentityProviderConfig`) is watched like any other way into the
+    cluster. AWS publishes no list of the directory's event names, so the rule
+    takes them by verb (`Create`, `Update`, `Delete`, ...): one that starts
+    with another verb is not seen.
   - The External Secrets chart is pinned by version, not by digest, and the
     RDS master password stays in the `trovato-dba` namespace's Secret
     between site additions (refreshed hourly). Only the admins reach that
@@ -1271,6 +1445,21 @@ argument is worth rechecking then.
     the VPC and load balancer are IPv4 only; they are kept so that turning
     on dual stack needs no security group change. All five EKS control
     plane log types stay on (trivy AVD-AWS-0038 asks for all five).
+- (Part 3) What the drills add. Two roles that only the pods of the namespace
+  `trovato-drill` can take. The restore role makes and deletes `drill-*`
+  databases, reads the site's file versions and writes the drill bucket. The
+  failover role can cause an outage: it may reboot this one database with a
+  failover, fail over this one cache group, shift this one cluster away from a
+  zone and start the drill's own experiments, and in the cluster drain nodes
+  and delete servers. That is what it is for; it can read no secret but the
+  load's token and no data. That token is an administrator's API token of the
+  drilled site, valid a year at most, stored in Secrets Manager and named in no
+  log. Only the platform's admins can start a pod in that namespace. Two
+  limits are accepted: the drills' reader role may read every site's database
+  secrets and the restore role every site's file versions, though one site is
+  drilled; and the load balancer now also takes HTTPS from the cluster's own
+  outbound address, so a pod in the cluster can reach the sites past
+  Cloudflare's rules, as another Cloudflare customer already can (above).
 - (Part 2) One critical trivy finding is accepted: the EKS API endpoint is
   public, limited to the admins' networks (decision 13). The README's "Making
   the API private" turns it off if Jeremy prefers a VPN.
@@ -1283,11 +1472,14 @@ argument is worth rechecking then.
 - **Moving sites between regions**: later work, designed in [fleet.md](fleet.md).
 - **The Pagefind index in the file store**: a follow-up; launch uses EFS.
 - **Signed URLs**: rejected (decision 5).
-- **An SES API mail transport**: later work; until then the SES SMTP key is
-  the one long lived key, confined, paged on and rotated (decision 6).
+- **An SES API mail transport**: later work, with bulk mail; until then SES is
+  off, or on with its SMTP key confined, paged on and rotated (decision 6).
 - **The managed node group fallback**: not needed (decision 2).
-- **The builder image and the release workflow to ECR, the break-glass
-  service account, Grafana Cloud rules and the write probe**: part 3.
+- **`rotate-secrets.sh`, one command that rotates every secret, and its
+  drill** (decision 6): later work. The mail token has its script
+  (`rotate-postmark-token.sh`); the others are rotated by the steps in the
+  README.
+- **Authenticated origin pulls**: see the security review.
 - **RDS Proxy and Aurora**: rejected for now (decision 3), named upgrades.
 
 ## Parts
@@ -1305,10 +1497,15 @@ argument is worth rechecking then.
    items (decision 17), TLS to Postgres and Redis (decision 18), and the
    security alerts as EventBridge rules to two SNS topics (page and
    morning, by email to Pushover and the admins).
-3. `bg16-ops`: the restore drill and rotation drill scripts and their local CI
-   runs, the restore's bucket-against-rows check, the write probe
-   (`trovato_write_probe_ok`), alert rules, the Upptime configuration, the restore runbook, the on
-   call guide and the breach runbook.
+3. `bg16-ops`, in two pull requests:
+   - the drills (built): the restore drill with the bucket-against-rows check,
+     the failover drills, their schedule and roles, the restore runbook, mail
+     through Postmark, connections that survive a failover, and sizes that
+     survive a lost zone;
+   - paging: the write probe (`trovato_write_probe_ok`), alert rules, the
+     Upptime configuration, the on call guide, the breach runbook, break
+     glass, the builder image and release workflow, the rotation script and
+     its drill, and the remaining security watches.
 
 ## Tests (part 1)
 

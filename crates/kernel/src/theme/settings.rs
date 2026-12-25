@@ -304,6 +304,8 @@ pub struct SettingsInput {
     /// The slim bar with Menu and Back to top once the header has
     /// scrolled away (`sticky_bar`); off unless a theme or owner turns it on.
     pub sticky_bar: Option<bool>,
+    /// Code in the device's monospace font, giving up the theme's web one.
+    pub system_code_font: Option<bool>,
     /// The media item of the site's logo; an owner's to set, never a theme's
     /// (`theme::uploads`), as are the four below.
     pub logo: Option<String>,
@@ -486,6 +488,11 @@ pub struct ThemeSettings {
     /// over a theme whose default is on.
     #[serde(default)]
     pub sticky_bar: bool,
+    /// Code uses the device's monospace font, so that the heading and the
+    /// body may be two web families in a theme with a `font_code`; stored
+    /// only when on. The customise screen sets it, no control of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub system_code_font: bool,
     /// The media item of the logo, `None` for the site's name in type. That
     /// it is usable is `theme::uploads`' check.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -581,6 +588,7 @@ pub const FIELDS: &[&str] = &[
     "post_list",
     "featured_images",
     "sticky_bar",
+    "system_code_font",
     "logo",
     "logo_dark",
     "header_image",
@@ -641,11 +649,20 @@ pub fn font_kb(heading: FontId, body: FontId, code: Option<FontId>) -> u32 {
         .sum()
 }
 
-/// Whether a heading and body pair fits `schema`: at most two web families
-/// with the theme's web code face counted, and within the font budget.
-fn check_fonts(schema: &ThemeSchema, heading: FontId, body: FontId) -> Result<(), SettingsError> {
+/// Whether `heading`, `body` and a theme's web `code` face are more web
+/// families than a page may load.
+pub fn over_web_families(heading: FontId, body: FontId, code: FontId) -> bool {
+    web_families(&[heading, body, code]) > MAX_WEB_FAMILIES
+}
+
+/// Whether the fonts of `settings` fit `schema`: at most two web families
+/// with the theme's web code face counted unless the settings give it up,
+/// and within the font budget.
+fn check_fonts(schema: &ThemeSchema, settings: &ThemeSettings) -> Result<(), SettingsError> {
+    let (heading, body) = (settings.font_heading, settings.font_body);
+    let code = schema.font_code.filter(|_| !settings.system_code_font);
     let mut faces = vec![heading, body];
-    faces.extend(schema.font_code);
+    faces.extend(code);
     let families = web_families(&faces);
     if families > MAX_WEB_FAMILIES {
         return Err(SettingsError::field(
@@ -656,7 +673,7 @@ fn check_fonts(schema: &ThemeSchema, heading: FontId, body: FontId) -> Result<()
             ),
         ));
     }
-    let kb = font_kb(heading, body, schema.font_code);
+    let kb = font_kb(heading, body, code);
     if kb > schema.font_budget_kb {
         return Err(SettingsError::field(
             "font_body",
@@ -811,6 +828,7 @@ impl ThemeSettings {
             post_list: None,
             featured_images: None,
             sticky_bar: false,
+            system_code_font: false,
             logo: None,
             logo_dark: None,
             header_image: None,
@@ -852,7 +870,7 @@ impl ThemeSettings {
         base: &ThemeSettings,
     ) -> Result<Self, SettingsError> {
         let out = Self::from_input_fields(schema, input, base)?;
-        check_fonts(schema, out.font_heading, out.font_body)?;
+        check_fonts(schema, &out)?;
         Ok(out)
     }
 
@@ -893,6 +911,9 @@ impl ThemeSettings {
         }
         if let Some(v) = input.sticky_bar {
             out.sticky_bar = v;
+        }
+        if let Some(v) = input.system_code_font {
+            out.system_code_font = v;
         }
         let o = &schema.options;
         if let Some(v) = input.sidebar {
@@ -1006,9 +1027,10 @@ impl ThemeSettings {
                 }),
             }
         }
-        if let Err(e) = check_fonts(schema, out.font_heading, out.font_body) {
+        if let Err(e) = check_fonts(schema, &out) {
             out.font_heading = schema.defaults.font_heading;
             out.font_body = schema.defaults.font_body;
+            out.system_code_font = schema.defaults.system_code_font;
             issues.push(ReadIssue {
                 field: "font_body".to_string(),
                 message: format!("stored fonts no longer fit ({e}); the theme's fonts are used"),
@@ -1619,6 +1641,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.message.contains("3 web font families"), "{e}");
+        // Unless the write gives up the code face, whose file is then not
+        // counted against the budget either.
+        schema.font_budget_kb = 49 + 77 + 60;
+        let fonts = json!({
+            "font_heading": "atkinson-hyperlegible-next", "font_body": "source-serif-4",
+            "system_code_font": true,
+        });
+        let saved = ThemeSettings::validate(&schema, &fonts).unwrap();
+        assert_eq!(
+            ThemeSettings::read(&schema, &saved.to_stored()),
+            (saved, vec![])
+        );
+        schema.font_budget_kb = MAX_FONT_BUDGET_KB;
         // The same family for both leaves two.
         assert!(
             ThemeSettings::validate(

@@ -952,7 +952,8 @@ case "$5 $6" in
   "get deployment")
     if [ -e "$ROT_STATE/unreachable" ]; then echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1; fi
     if [ -e "$ROT_STATE/no-servers" ] && [ "$4" = second ]; then echo "Error from server (NotFound): deployments.apps \"trovato\" not found" >&2; exit 1; fi ;;
-  get*) if [ -e "$ROT_STATE/stale" ]; then printf OLDKEY; else jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n'; fi | openssl base64 -A ;;
+  get*) if [ -e "$ROT_STATE/on-postmark" ] && [ "$4" = second ]; then exit 0; fi
+    if [ -e "$ROT_STATE/stale" ]; then printf OLDKEY; else jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n'; fi | openssl base64 -A ;;
   annotate*) ;;
   rollout*) echo "$6 $4" >> "$ROT_STATE/log" ;;
   *) echo "unexpected kubectl $*" >&2; exit 1 ;;
@@ -977,7 +978,7 @@ rotate() {
   : > "$WORK/rot/state/log"
   [ -z "${3:-}" ] || touch "$WORK/rot/state/$3"
   PATH="$WORK/rot/bin:$PATH" ROT_STATE="$WORK/rot/state" TMPDIR="$WORK" \
-    INSTALL_JSON="$(jq '.sites.second = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    INSTALL_JSON="$(jq '.smtp_user_name = "trovato-ses-smtp" | .sites.second = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
     "$ROOT/deploy/aws/scripts/rotate-smtp-key.sh"
 }
 rot_state() { # rot_state <name>: keys, the key in the secret, what was deleted
@@ -1028,6 +1029,12 @@ rot_state skipped
 has "rotate: the key is still rotated" "$WORK/rot/skipped" "log: deleted OLDKEY"
 expect "rotate: the site with servers is restarted" 0 grep -q "restart trovato-rs" "$WORK/rot/skipped"
 expect "rotate: the site without servers is not restarted" 1 grep -q "restart second" "$WORK/rot/skipped"
+# A site on Postmark alone: its Secret has no SMTP login, and never takes one.
+expect "rotate: beside a site on Postmark" 0 rotate "OLDKEY" "OLDKEY" on-postmark
+rot_state postmark
+has "rotate: the old key is deleted there too" "$WORK/rot/postmark" "log: deleted OLDKEY"
+expect "rotate: the site on SES is restarted" 0 grep -q "restart trovato-rs" "$WORK/rot/postmark"
+expect "rotate: the one on Postmark is not" 1 grep -q "restart second" "$WORK/rot/postmark"
 expect "rotate: a cluster it cannot reach fails" 1 rotate "OLDKEY" "OLDKEY" unreachable
 rot_state unreachable
 expect "rotate: and deletes no key" 1 grep -q deleted "$WORK/rot/unreachable"
@@ -1060,15 +1067,21 @@ case "$1 $2" in
       *jsonpath*) echo "$state " ;;
     esac ;;
   "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
+  "get secret") printf token | openssl base64 -A ;;
   "logs job/"*) echo "migration error" ;;
   "apply -f")
     if [ "$3" = - ]; then
       name=$(sed -nE 's/^  name: //p' | head -n 1)
-      if [ -e "$s/fail" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
+      case "$name" in mail-*) broken="$s/fail-mail" ;; *) broken="$s/fail" ;; esac
+      if [ -e "$broken" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
       log "applied job $name"
     else
       sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
     fi ;;
+  "get pods") echo '{"items":[{"metadata":{"name":"p-b2"},"spec":{"nodeName":"n-b"}},{"metadata":{"name":"p-a"},"spec":{"nodeName":"n-a"}},{"metadata":{"name":"p-new"},"spec":{}},{"metadata":{"name":"p-b1"},"spec":{"nodeName":"n-b"}}]}' ;;
+  "get nodes") [ ! -e "$s/no-nodes" ] || { echo "Error from server (Forbidden)" >&2; exit 1; }
+    echo '{"items":[{"metadata":{"name":"n-a","labels":{"topology.kubernetes.io/zone":"za"}}},{"metadata":{"name":"n-b","labels":{"topology.kubernetes.io/zone":"zb"}}}]}' ;;
+  "annotate pod") log "cost $3 ${4#*=}" ;;
   "get deployment")
     case "$*" in *"-o name"*) [ ! -e "$s/unreachable" ] || { echo "Unable to connect to the server" >&2; exit 1; } ;; esac
     [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
@@ -1122,6 +1135,10 @@ dep_state second
 expect "deploy: the second release migrates, then sets the image" 0 before "$WORK/dep/second" "log: applied job migrate-222222222222" "log: set image $V2"
 has "deploy: the second release runs its image" "$WORK/dep/second" "image: $V2"
 has "deploy: the release it replaced is recorded" "$WORK/dep/second" "previous: $V1"
+# Its servers leave zone by zone: both of zone b after the one of zone a, and
+# one that stands nowhere yet has no place in the order.
+expect "deploy: the old servers' order is set before the image" 0 before "$WORK/dep/second" "log: cost p-a 0" "log: set image $V2"
+expect "deploy: one zone leaves before the next" 0 test "$(grep "^log: cost" "$WORK/dep/second" | sort | tr '\n' ';')" = "log: cost p-a 0;log: cost p-b1 100;log: cost p-b2 100;"
 
 touch "$WORK/dep/state/fail"
 expect "deploy: a release whose migration fails fails" 1 dep deploy.sh site "$V3"
@@ -1166,6 +1183,13 @@ expect "deploy: a restart" 0 restart
 expect "deploy: rollback after a restart" 0 dep rollback.sh site
 dep_state back
 has "deploy: rollback runs the release before" "$WORK/dep/back" "image: $V2"
+expect "deploy: and leaves zone by zone too" 0 before "$WORK/dep/back" "log: cost p-b1 100" "log: set image $V2"
+touch "$WORK/dep/state/no-nodes"
+expect "deploy: a session that may not see the nodes" 0 dep deploy.sh site "$V3"
+expect "deploy: rolls back all the same" 0 dep rollback.sh site
+rm "$WORK/dep/state/no-nodes"
+dep_state unordered
+expect "deploy: with no order set" 1 grep -q "^log: cost" "$WORK/dep/unordered"
 has "deploy: rollback records the release it left" "$WORK/dep/back" "previous: $V3"
 has "deploy: rollback updates the manifest" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V2"
 expect "deploy: rollback to a named release" 0 dep rollback.sh site "$V1"
@@ -1197,6 +1221,25 @@ expect "deploy: a deploy after it" 0 dep deploy.sh site "$V2"
 expect "deploy: ends that rollback" 1 test -e "$WORK/dep/state/from"
 expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh site registry.example/trovato:latest
 expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh site registry.example/trovato:latest
+
+# A site on Postmark (BG16e): its first release enables the plugin after the
+# migrations and before any server starts, for a server refuses to start on a
+# mail transport that is not enabled. Later releases do not run the job again.
+printf 'kind: Job\nmetadata:\n  name: mail-${RUN}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/site/mail-job.yaml.template"
+rm -rf "$WORK/dep/state" && mkdir "$WORK/dep/state"
+expect "deploy: the first release of a site on Postmark" 0 dep deploy.sh site "$V1"
+dep_state mail
+sed -E 's/(applied job mail)-[0-9a-z]+$/\1/' "$WORK/dep/mail" > "$WORK/dep/mail-named"
+expect "deploy: the plugin is enabled after the migrations" 0 before "$WORK/dep/mail-named" "log: applied job migrate-111111111111" "log: applied job mail"
+expect "deploy: and before any server starts" 0 before "$WORK/dep/mail-named" "log: applied job mail" "log: applied deployment"
+expect "deploy: a second release of it" 0 dep deploy.sh site "$V2"
+dep_state mail2
+expect "deploy: does not run the mail job again" 1 grep -q "applied job mail" "$WORK/dep/mail2"
+rm -rf "$WORK/dep/state" && mkdir "$WORK/dep/state" && touch "$WORK/dep/state/fail-mail"
+expect "deploy: a site whose mail job fails fails" 1 dep deploy.sh site "$V1"
+dep_state mail3
+expect "deploy: and starts no server" 1 grep -q "applied deployment" "$WORK/dep/mail3"
+rm -f "$WORK/dep/sites/site/mail-job.yaml.template"
 
 # ── deploy/aws/scripts/lib.sh check_site (BG16b) ────────────────────────────
 site_name() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
@@ -1316,18 +1359,20 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$WORK/init/bin/aws"
-# init <auth: none|optional|required> <redis secret JSON or ""> <keys> [mail]:
-# one run from that state; "mail" means the mail secret has a value.
+# init <auth: none|optional|required> <redis secret JSON or ""> <keys> [mail
+# secret JSON]: one run from that state with SES on, given a Postmark token.
+POSTMARK_TOKEN=11111111-2222-3333-4444-555555555555
 init() {
   local st="$WORK/init/state"
   rm -rf "$st" && mkdir "$st" && : > "$st/log"
   echo "$1" > "$st/auth"
   [ -z "$2" ] || printf '%s' "$2" > "$st/secret-trovato_shared_redis"
   printf '%s' "$3" > "$st/keys"
-  [ -z "${4:-}" ] || printf '{"smtp_username":"OLDKEY","smtp_password":"p"}' > "$st/secret-trovato_shared_mail"
+  [ -z "${4:-}" ] || printf '%s' "$4" > "$st/secret-trovato_shared_mail"
+  printf '%s\n' "$POSTMARK_TOKEN" > "$WORK/init/token"
   PATH="$WORK/init/bin:$PATH" INIT_STATE="$st" TMPDIR="$WORK" \
-    INSTALL_JSON="$(cat "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
-    "$ROOT/deploy/aws/scripts/init-secrets.sh"
+    INSTALL_JSON="$(jq "${INIT_JQ:-.smtp_user_name = \"trovato-ses-smtp\"}" "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/init-secrets.sh" ${INIT_ARGS---postmark-token-file "$WORK/init/token"} < /dev/null
 }
 # sent_is_stored <file> <n>: n tokens went to the cluster, each the stored one.
 sent_is_stored() {
@@ -1348,7 +1393,7 @@ expect "init: the token is stored before the cluster is touched" 0 before "$WORK
 has "init: the secret records that the token is required" "$WORK/init/new" "required: true"
 has "init: an SMTP key is made" "$WORK/init/new" "log: create key"
 expect "init: the cluster gets the stored token, at ROTATE and at SET" 0 sent_is_stored "$WORK/init/new" 2
-expect "init: a run again changes nothing" 0 init required "{\"token\":\"T1\",\"required\":true}" "OLDKEY" mail
+expect "init: a run again changes nothing" 0 init required "{\"token\":\"T1\",\"required\":true}" "OLDKEY" '{"smtp_username":"OLDKEY","smtp_password":"p","postmark_server_token":"kept"}'
 init_state again
 expect "init: and sends no SET to a token already required" 1 grep -q modify "$WORK/init/again"
 expect "init: and makes no key" 1 grep -q "create key" "$WORK/init/again"
@@ -1368,6 +1413,30 @@ has "init: and SET too" "$WORK/init/stored" "log: sent SET T1"
 expect "init: a key made by a run that never stored it" 0 init required "{\"token\":\"T1\",\"required\":true}" "STRAYKEY"
 init_state stray
 expect "init: is deleted before the new one is made" 0 before "$WORK/init/stray" "log: deleted STRAYKEY" "log: create key"
+
+# Postmark's server token (BG16e): from a file or a prompt, never an argument.
+mail_field() { jq -r --arg k "$1" '.[$k] // ""' "$WORK/init/state/secret-trovato_shared_mail" > "$WORK/init/field"; }
+SES_OFF='.smtp_user_name = null'
+INIT_JQ="$SES_OFF" expect "init: with SES off" 0 init none "" ""
+init_state noses
+mail_field postmark_server_token
+has "init: the Postmark token is stored" "$WORK/init/field" "$POSTMARK_TOKEN"
+expect "init: and no SMTP key is made" 1 grep -q "create key" "$WORK/init/noses"
+INIT_JQ="$SES_OFF" init none "" "" > "$WORK/init/printed" 2>&1 || true
+expect "init: the token is never printed" 1 grep -q "$POSTMARK_TOKEN" "$WORK/init/printed"
+INIT_JQ="$SES_OFF" expect "init: a token stored already is kept" 0 init required '{"token":"T1","required":true}' "" '{"smtp_username":"U","smtp_password":"P","postmark_server_token":"kept"}'
+mail_field postmark_server_token
+has "init: unchanged" "$WORK/init/field" "kept"
+INIT_JQ="$SES_OFF" expect "init: a mail secret with SES's keys only takes the token" 0 init required '{"token":"T1","required":true}' "" '{"smtp_username":"U","smtp_password":"P"}'
+mail_field smtp_username
+has "init: beside them" "$WORK/init/field" "U"
+mail_field postmark_server_token
+has "init: and has it" "$WORK/init/field" "$POSTMARK_TOKEN"
+INIT_JQ="$SES_OFF" INIT_ARGS="" expect "init: no file and no terminal to ask on fails" 1 init none "" ""
+INIT_JQ="$SES_OFF" INIT_ARGS="$POSTMARK_TOKEN" expect "init: a token as an argument is refused" 1 init none "" ""
+INIT_JQ="$SES_OFF" INIT_ARGS="$POSTMARK_TOKEN" init none "" "" > "$WORK/init/printed" 2>&1 || true
+expect "init: and is not repeated in the error" 1 grep -q "$POSTMARK_TOKEN" "$WORK/init/printed"
+POSTMARK_TOKEN="not a token" INIT_JQ="$SES_OFF" expect "init: a file that holds no token fails" 1 init none "" ""
 
 # ── ci-check-host-ports.sh (B371) ───────────────────────────────────────────
 # A published host port in Linux's ephemeral range can be held by an outgoing
@@ -2471,6 +2540,132 @@ cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci
 cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
   "rust-toolchain.toml's channel is \`1.0.0\`"
 expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
+
+# ── rotate-postmark-token.sh and run-drill.sh (BG16e) ────────────────────────
+# Against stand-ins that keep the shared mail secret in a file, and give each
+# site's Secret the stored token once it was told to sync.
+
+mkdir -p "$WORK/pm/bin" "$WORK/pm/sites"/{trovato-rs,network,third}
+cat > "$WORK/pm/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "aws $*" >> "$PM/calls"
+case "$1 $2" in
+  "secretsmanager describe-secret") echo 1 ;;
+  "secretsmanager get-secret-value") cat "$PM/secret" ;;
+  "secretsmanager put-secret-value") all="$*"; f="${all##*file://}"; cat "${f%% *}" > "$PM/secret" ;;
+  *) echo "unexpected aws $*" >&2; exit 1 ;;
+esac
+STUB
+cat > "$WORK/pm/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$PM/calls"
+case "$*" in
+  *"get deployment trovato -o name") [ "$4" != third ] || { echo "Error from server (NotFound): not found" >&2; exit 1; } ;;
+  *"get deployment trovato -o jsonpath"*) printf 'repo/%s@sha256:%064d' "$4" 0 ;;
+  *annotate*) echo "log: sync $4" >> "$PM/log" ;;
+  *"get secret trovato"*) if [ -e "$PM/stale" ]; then printf old; else jq -j .postmark_server_token "$PM/secret"; fi | openssl base64 -A ;;
+  *"apply -f -") cat >> "$PM/applied"; echo "log: mail job" >> "$PM/log" ;;
+  *"get job mail-"*) if [ -e "$PM/job-fails" ]; then printf 'Failed '; else printf 'Complete '; fi ;;
+  *"get jobs -o json") cat "$PM/jobs" ;;
+  *"get pods -l "*) echo pod/drill ;;
+  *"get deployment trovato -o json") jq -n --argjson skew "$([ -e "$PM/before-drills" ] && echo 1 || echo 2)" '{spec: {template: {spec: {topologySpreadConstraints: [{maxSkew: $skew, whenUnsatisfiable: "DoNotSchedule"}]}}}}' ;;
+  *"get namespace "*) if [ -e "$PM/no-gate" ]; then echo '{"metadata":{"labels":{}}}'; else echo '{"metadata":{"labels":{"eks.amazonaws.com/pod-readiness-gate-inject":"enabled"}}}'; fi ;;
+  *"create job"*) echo '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"FORCE","value":"no"},{"name":"DRILL","value":"all"}]}]}}}}' ;;
+  *"get job "*) printf '%s ' "$(cat "$PM/drill-ends")" ;;
+esac
+STUB
+printf '#!/bin/sh\n' > "$WORK/pm/bin/sleep"
+# No case builds an image: setup-drills.sh stops here, after its token.
+printf '#!/bin/sh\nexit 1\n' > "$WORK/pm/bin/docker"
+chmod +x "$WORK/pm/bin"/*
+for site in trovato-rs network; do printf 'image: ${IMAGE}\nname: mail-${RUN}\n' > "$WORK/pm/sites/$site/mail-job.yaml.template"; done
+cp "$WORK/pm/sites/network/mail-job.yaml.template" "$WORK/pm/sites/third/"
+NEW_TOKEN=11111111-2222-3333-4444-555555555555
+pm() { # pm <flag file or -> <script> <args>
+  local flag="$1" script="$2"; shift 2
+  rm -rf "$WORK/pm/state" && mkdir "$WORK/pm/state"
+  export PM="$WORK/pm/state"
+  echo '{"postmark_server_token":"old","smtp_username":"KEPT"}' > "$PM/secret"
+  echo '{"items":[]}' > "$PM/jobs"; echo Complete > "$PM/drill-ends"; : > "$PM/log"; : > "$PM/calls"
+  [ "$flag" = - ] || touch "$PM/$flag"
+  [ "$flag" != busy ] || echo '{"items":[{"metadata":{"name":"all-1"},"status":{"active":1}}]}' > "$PM/jobs"
+  [ "$flag" != fails ] || echo Failed > "$PM/drill-ends"
+  PATH="$WORK/pm/bin:$PATH" TMPDIR="$WORK" SITES_DIR="$WORK/pm/sites" \
+    INSTALL_JSON="$(jq '.sites.third = .sites["trovato-rs"] | .sites.fourth = .sites["trovato-rs"] | .profiles = {launch: {}}' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/$script" "$@"
+}
+echo "$NEW_TOKEN" > "$WORK/pm/token"
+expect "postmark: a new token goes to every site" 0 pm - rotate-postmark-token.sh --postmark-token-file "$WORK/pm/token"
+expect "postmark: it is stored beside the other mail credentials" 0 \
+  jq -e --arg t "$NEW_TOKEN" '. == {postmark_server_token: $t, smtp_username: "KEPT"}' "$WORK/pm/state/secret"
+expect "postmark: a site takes it before its mail job runs" 0 before "$WORK/pm/state/log" "log: sync network" "log: mail job"
+expect "postmark: with the image the site runs" 0 grep -q "image: repo/trovato-rs@sha256:" "$WORK/pm/state/applied"
+expect "postmark: a site not added yet is skipped" 1 grep -q "sync third" "$WORK/pm/state/log"
+expect "postmark: a site that takes no shared token is skipped" 1 grep -q "sync fourth" "$WORK/pm/state/log"
+expect "postmark: the token is on no command line" 1 grep -q "$NEW_TOKEN" "$WORK/pm/state/calls"
+expect "postmark: a token given as an argument is refused" 1 pm - rotate-postmark-token.sh "$NEW_TOKEN"
+expect "postmark: and nothing is stored" 0 grep -q '"old"' "$WORK/pm/state/secret"
+expect "postmark: a site whose secret never takes the token fails" 1 pm stale rotate-postmark-token.sh --postmark-token-file "$WORK/pm/token"
+expect "postmark: a failed mail job fails" 1 pm job-fails rotate-postmark-token.sh --postmark-token-file "$WORK/pm/token"
+
+expect "run-drill: one part, now" 0 pm - run-drill.sh cache
+expect "run-drill: it is told which, on any day" 0 jq -e '[.spec.template.spec.containers[0].env[].value] == ["yes", "cache"]' "$WORK/pm/state/applied"
+expect "run-drill: a drill that failed fails" 1 pm fails run-drill.sh restore
+expect "run-drill: never beside another" 1 pm busy run-drill.sh pod
+expect "run-drill: and starts nothing" 1 grep -q "create job" "$WORK/pm/state/calls"
+expect "run-drill: an unknown part is refused" 1 pm - run-drill.sh everything
+
+# setup-drills.sh, up to the token it stores first: a site whose zones would
+# fail their drills is refused before that.
+echo "load_token_0123456789" > "$WORK/pm/load-token"
+printf 'metadata:\n  name: trovato\n  namespace: network\n' > "$WORK/pm/sites/network/30-config.yaml"
+stores() { pm "$1" setup-drills.sh network --load-token-file "$WORK/pm/load-token" >"$WORK/pm/out" 2>&1; grep -q load_token_0123456789 "$WORK/pm/state/secret"; }
+expect "setup-drills: a site rendered for the drills gets on" 0 stores -
+expect "setup-drills: one that keeps a lost zone's servers waiting is refused" 1 stores before-drills
+expect "setup-drills: and told what to do" 0 grep -q "render and apply it first" "$WORK/pm/out"
+expect "setup-drills: one without the load balancer's readiness gate too" 1 stores no-gate
+expect "setup-drills: the token is on no command line" 1 grep -q load_token_0123456789 "$WORK/pm/state/calls"
+
+# ── deploy/aws/scripts/replay-erasures.sh, and the runbook that calls it ────
+# The Job it makes, from a Deployment with no servers.
+
+mkdir -p "$WORK/replay/bin"
+cat > "$WORK/replay/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"get deployment"*) jq -n --argjson n "$(cat "$REPLAY/replicas")" '{metadata: {name: "trovato", namespace: "site"}, spec: {replicas: $n, template: {metadata: {labels: {"app.kubernetes.io/component": "server"}}, spec: {serviceAccountName: "trovato", topologySpreadConstraints: [{maxSkew: 1}], containers: [{name: "trovato", image: "repo@sha256:1", envFrom: [{secretRef: {name: "trovato"}}], readinessProbe: {periodSeconds: 5}, lifecycle: {}, ports: []}]}}}}' ;;
+  *"apply -f -"*) cat > "$REPLAY/job" ;;
+  *"get job"*) printf '%s ' "$(cat "$REPLAY/ends")" ;;
+  *logs*) echo "replayed 1" ;;
+esac
+STUB
+chmod +x "$WORK/replay/bin/kubectl"
+replay() { # replay <servers> <how the job ends>
+  rm -f "$WORK/replay/job"; echo "$1" > "$WORK/replay/replicas"; echo "$2" > "$WORK/replay/ends"
+  PATH="$WORK/replay/bin:$PATH" REPLAY="$WORK/replay" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/replay-erasures.sh" site
+}
+expect "replay: a site with servers is refused" 1 replay 2 Complete
+expect "replay: and no job is made" 1 test -e "$WORK/replay/job"
+expect "replay: a site with none" 0 replay 0 Complete
+expect "replay: erasures first, then the caches, and either failing fails" 0 \
+  jq -e '.spec.template.spec.containers[0].command == ["sh", "-ec", "./trovato user replay-erasures; ./trovato cache clear"] and .spec.backoffLimit == 0' "$WORK/replay/job"
+expect "replay: with the servers' image and settings, and no request sent to it" 0 \
+  jq -e '.spec.template | .metadata.labels["app.kubernetes.io/component"] == "replay" and (.spec | .restartPolicy == "Never" and .serviceAccountName == "trovato" and (.containers[0] | .image == "repo@sha256:1" and .envFrom[0].secretRef.name == "trovato" and (has("readinessProbe") | not)))' "$WORK/replay/job"
+expect "replay: a job that fails fails, so the site stays closed" 1 replay 0 Failed
+
+# The runbook's commands in the order they must run: the data is replaced
+# before its files are named, and nothing serves before the erasures are done.
+runbook() { # runbook <heading>: the commands of that section
+  awk -v h="## $1" '/^## / { on = ($0 == h) } on && /^```/ { code = !code; next } on && code' "$ROOT/docs/deployment/restore-runbook.md"
+}
+runbook "One site, back to a moment" > "$WORK/replay/commands"
+awk '{ for (i = 1; i <= n; i++) if (index($0, want[i]) && !at[i]) at[i] = NR }
+  BEGIN { n = split("--replicas=0|create job hands|hands dump|hands replace then|hands names|--in-place --at \"$AT\" --names names.txt --dry-run|scripts/deploy.sh|scripts/replay-erasures.sh|--replicas=\"$(out .web_replicas.min)\"", want, "|") }
+  END { for (i = 1; i <= n; i++) { if (!at[i]) print "missing: " want[i]; else if (at[i] <= last) print "too early: " want[i]; last = at[i] } }' "$WORK/replay/commands" > "$WORK/replay/order"
+expect "runbook: a site is restored, cleaned, and only then opened" 0 test ! -s "$WORK/replay/order"
+grep -oE '^\*\*[0-9]+\.' "$ROOT/docs/deployment/restore-runbook.md" | head -n 8 | tr -dc '0-9' > "$WORK/replay/steps"
+expect "runbook: no step of it is missing" 0 test "$(cat "$WORK/replay/steps")" = 12345678
 
 # ── ci-check-site-manifests ──────────────────────────────────────────────────
 # ci.yml skips deploy/aws/sites/ and nothing else but Markdown, and

@@ -231,3 +231,60 @@ jobs:
             exit 1
           fi
           echo "${ref} carries linux/amd64 and linux/arm64."
+
+  # The release in the production account's own registry (docs/design/
+  # production-hosting.md, decision 9): the same manifest, digest and all, so a
+  # deploy needs no GHCR; and the builder it can be built again from with
+  # crates.io and GitHub down. Release tags only, and only once the repository
+  # variables name the role and the registry (deploy/aws/README.md, Releases):
+  # a fork, or this repository before its first apply, skips the job. AWS
+  # gives the role for an hour, by GitHub's own token; no key is stored.
+  ecr:
+    name: Copy to ECR
+    needs: [version, merge]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.AWS_RELEASE_ROLE_ARN != '' && vars.AWS_ECR_REGISTRY != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ECR: ${{ vars.AWS_ECR_REGISTRY }}/trovato
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Log in to Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Take the push role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Log in to ECR
+        run: aws ecr get-login-password | docker login --username AWS --password-stdin "${{ vars.AWS_ECR_REGISTRY }}"
+      - name: Copy the release, digest unchanged
+        run: |
+          digest_of() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest; }
+          from="${REGISTRY}/${IMAGE_NAME}:${VERSION}"
+          to="${ECR}/release:v${VERSION}"
+          want=$(digest_of "$from")
+          # The tags are immutable: a run that is tried again finds it there.
+          [ "$(digest_of "$to")" = "$want" ] || docker buildx imagetools create --tag "$to" "${REGISTRY}/${IMAGE_NAME}@${want}"
+          [ -n "$want" ] && [ "$(digest_of "$to")" = "$want" ] || { echo "::error::$to is not $want"; exit 1; }
+          echo "${ECR}/release@${want}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build and push the builder, unless this lock file has one
+        run: |
+          tag=$(sha256sum Cargo.lock | cut -c1-16)
+          if docker buildx imagetools inspect "${ECR}/builder:${tag}" >/dev/null 2>&1; then
+            echo "${ECR}/builder:${tag} is there already"
+            exit 0
+          fi
+          # arm64 alone: what the cluster runs.
+          docker buildx build --platform linux/arm64 --provenance=false --target offline-builder --push -t "${ECR}/builder:${tag}" .

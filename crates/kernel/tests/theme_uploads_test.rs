@@ -483,13 +483,26 @@ async fn post_images(
     s: &Site,
     parts: Vec<Part<'_>>,
 ) -> (StatusCode, Option<String>, String) {
-    let (status, _, page) = fetch(app, &s.host, &s.cookies, GALLERY).await;
+    post_images_from(app, s, GALLERY, parts).await
+}
+
+/// Open `page` as the owner and post its images form with `parts`.
+async fn post_images_from(
+    app: &TestApp,
+    s: &Site,
+    page: &str,
+    parts: Vec<Part<'_>>,
+) -> (StatusCode, Option<String>, String) {
+    let (status, _, page) = fetch(app, &s.host, &s.cookies, page).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let form = common::form_in(&page, IMAGES_FORM).expect("the images form is on the page");
     let mut all = Vec::new();
     for name in ["_token", "_form_build_id", "theme"] {
         let value = common::input_value_in(form, name).unwrap_or_else(|| panic!("no {name}"));
         all.push((name, None, value.into_bytes()));
+    }
+    if let Some(screen) = common::input_value_in(form, "screen") {
+        all.push(("screen", None, screen.into_bytes()));
     }
     all.extend(parts);
     let boundary = "bg27jboundary7MA4YWxkTrZu0gW";
@@ -1819,6 +1832,66 @@ fn an_owner_uploads_all_four_images_from_the_appearance_page() {
 }
 
 #[test]
+fn an_owner_uploads_from_the_customise_screen_and_returns_to_it() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "screen").await;
+        wear(app, &s, "cronaca").await;
+        let screen = |theme: &str| format!("/admin/appearance/customise?theme={theme}");
+        let images_of = |page: &str| common::form_in(page, IMAGES_FORM).map(str::to_string);
+
+        // Cronaca has no photo header; Bolina does, but is not worn yet.
+        let (_, _, page) = fetch(app, &s.host, &s.cookies, &screen("cronaca")).await;
+        let form = images_of(&page).expect("the images form");
+        assert!(form.contains("name=\"logo\""), "{form}");
+        assert!(!form.contains("name=\"header_image\""), "{form}");
+        let (_, _, page) = fetch(app, &s.host, &s.cookies, &screen("bolina")).await;
+        assert_eq!(images_of(&page), None, "only the worn theme takes images");
+
+        wear(app, &s, "bolina").await;
+        let page = screen("bolina");
+        let (status, _, body) = post_images_from(
+            app,
+            &s,
+            &page,
+            vec![
+                file("logo", "logo.png", png(400, 160)),
+                text("logo_alt", ""),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("The logo needs alternative text."), "{body}");
+        assert!(body.contains("id=\"customise_form\""), "the same screen");
+
+        let (status, location, body) = post_images_from(
+            app,
+            &s,
+            &page,
+            vec![
+                file("logo", "logo.png", png(400, 160)),
+                text("logo_alt", "Harbour Books"),
+                file("header_image", "bay.png", png(1200, 400)),
+                text("header_image_alt", "The bay at dusk"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(
+            location.as_deref(),
+            Some("/admin/appearance/customise?theme=bolina&said=images")
+        );
+        let (_, _, page) = fetch(app, &s.host, &s.cookies, &location.unwrap()).await;
+        let form = images_of(&page).unwrap();
+        assert_eq!(
+            common::input_value_in(&form, "header_image_alt").as_deref(),
+            Some("The bay at dusk")
+        );
+    });
+}
+
+#[test]
 fn a_replaced_image_goes_unless_something_else_uses_it() {
     run_test(async {
         let app = app();
@@ -1938,6 +2011,161 @@ fn an_owner_who_may_not_edit_anothers_image_cannot_describe_it() {
         assert_eq!(post_images(app, &s, parts).await.0, StatusCode::SEE_OTHER);
         let (status, _, body) = describe("Mine, again").await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    });
+}
+
+/// The text of a moderated image is described by its workflow's rules, as on
+/// every other write: never past a transition the person lacks, never over a
+/// draft that waits, and the state is recorded.
+#[test]
+fn a_moderated_image_is_described_only_by_a_permitted_transition() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "moderated").await;
+        let kind = format!("zz_b403_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let (db, name) = (app.db.clone(), kind.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("UPDATE item SET current_revision_id = NULL WHERE type = $1")
+                .bind(&name)
+                .execute(&db)
+                .await;
+            for sql in [
+                "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&name).execute(&db).await;
+            }
+            let _ = app.state.content_types().reload_from_db().await;
+        });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, kind, settings) \
+             SELECT $1, 'Moderated image', 'core', kind, settings || '{\"moderation\": true}' \
+             FROM item_type WHERE type = 'image'",
+        )
+        .bind(&kind)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.content_types().reload_from_db().await.unwrap();
+
+        let (file, _) = upload(app, &s, s.owner, "m.png", &png(64, 64)).await;
+        let admin = UserContext::administrator(s.owner, vec!["administer site".to_string()]);
+        let image = scope(
+            at(s.tenant),
+            app.state.items().create(
+                CreateItem {
+                    item_type: kind.clone(),
+                    title: "m.png".to_string(),
+                    author_id: s.owner,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({ "file": file.to_string(), "alt": "Reviewed" })),
+                    stage_id: None,
+                    language: None,
+                    log: None,
+                },
+                &admin,
+            ),
+        )
+        .await
+        .expect("create the published image");
+        choice::write(
+            &app.db,
+            app.state.theme(),
+            s.tenant,
+            Writer::NetworkAdmin,
+            "theme_settings.stock",
+            json!({ "logo": image.id }),
+        )
+        .await
+        .unwrap();
+
+        let describe = async |alt: &str, transitions: &[&str]| {
+            let held = transitions
+                .iter()
+                .map(|t| format!("use editorial transition {t}"))
+                .collect();
+            let user = UserContext::authenticated(s.owner, held);
+            let theme = registry::ThemeInfo::stock();
+            let saving = Saving {
+                tenant: s.tenant,
+                writer: Writer::SiteRole,
+                user: s.owner,
+                theme: &theme,
+                may_edit: &[],
+                person: Some(&user),
+            };
+            let change = Change::Describe {
+                alt: alt.to_string(),
+                decorative: false,
+            };
+            let storage = app.state.files().storage().clone();
+            scope(
+                at(s.tenant),
+                uploads::save(
+                    &app.db,
+                    app.state.theme(),
+                    storage.as_ref(),
+                    saving,
+                    &[(Slot::Logo, change)],
+                ),
+            )
+            .await
+        };
+        // What the item row says, and its newest revision's state.
+        let now = async || -> (String, i16, Option<String>) {
+            sqlx::query_as(
+                "SELECT i.fields->>'alt', i.status, (SELECT r.moderation_state \
+                 FROM item_revision r WHERE r.item_id = i.id \
+                 ORDER BY r.created DESC, r.id DESC LIMIT 1) FROM item i WHERE i.id = $1",
+            )
+            .bind(image.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        let live = |alt: &str| (alt.to_string(), 1, Some("published".to_string()));
+        assert_eq!(now().await, live("Reviewed"));
+
+        // No transition at all, then one that only starts a draft.
+        for held in [&[][..], &["create_new_draft"][..]] {
+            let refused = describe("Unreviewed", held).await.unwrap_err();
+            assert!(refused.to_string().contains("moderated"), "{refused}");
+            assert_eq!(now().await, live("Reviewed"), "with {held:?}");
+        }
+        describe("Published again", &["publish"]).await.unwrap();
+        assert_eq!(now().await, live("Published again"));
+
+        // A draft waits: writing the row would put it behind the new text.
+        scope(
+            at(s.tenant),
+            app.state.items().update_moderated(
+                image.id,
+                UpdateItem {
+                    title: Some("Draft".to_string()),
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    log: None,
+                    stage_id: None,
+                    author_id: None,
+                    created: None,
+                },
+                Some("draft"),
+                &admin,
+            ),
+        )
+        .await
+        .expect("save a draft");
+        let refused = describe("Over the draft", &["publish"]).await.unwrap_err();
+        assert!(refused.to_string().contains("moderated"), "{refused}");
+        let (alt, status, newest) = now().await;
+        assert_eq!((alt.as_str(), status), ("Published again", 1));
+        assert_eq!(newest.as_deref(), Some("draft"), "the draft still waits");
     });
 }
 
@@ -2088,6 +2316,7 @@ fn a_slow_file_store_does_not_hold_up_another_sites_theme() {
                 user,
                 theme: &theme,
                 may_edit: &[],
+                person: None,
             };
             let change = Change::Upload {
                 file: upload,

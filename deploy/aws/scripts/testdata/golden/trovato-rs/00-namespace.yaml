@@ -4,5 +4,8 @@ metadata:
   name: trovato-rs
   labels:
     app.kubernetes.io/part-of: trovato
+    # A server is ready only once the load balancer sends to it, so a deploy or
+    # a drained node never takes the last one that is served (decision 20).
+    eks.amazonaws.com/pod-readiness-gate-inject: enabled
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/enforce-version: latest

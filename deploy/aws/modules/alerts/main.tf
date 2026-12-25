@@ -1,6 +1,7 @@
 # Security alerts from the audit trail (decision 7 and decision 11, rule 5).
-# Two topics: `page` (Pushover emergency priority, through its email gateway;
-# repeats until acknowledged) and `morning` (plain email). EventBridge sees
+# Three topics: `page` (Pushover emergency priority, through its email gateway;
+# repeats until acknowledged), `day` (normal priority, which keeps quiet
+# hours; modules/observability uses it) and `morning` (plain email). EventBridge sees
 # CloudTrail's events in the region they happen in: IAM, STS, Organizations
 # and console sign-in in us-east-1, so this module is applied there with
 # `global = true`, and with `global = false` in every other region where
@@ -26,8 +27,8 @@
 # a console session (root has no access keys, so that is a stranger); a
 # read-only call from a console session pages nothing, the sign-in having
 # announced the session, and the trail keeps every call; any use at all of the
-# SES SMTP user's key against an AWS API (it is for SMTP only), read-only calls
-# included; any change by
+# SES SMTP user's key against an AWS API (it is for SMTP only, and there is one
+# only with ses_enabled), read-only calls included; any change by
 # anyone but an operator (the admins' Identity Center role, the bootstrap
 # role, Identity Center's own provisioning) or a service linked role, to IAM, cluster access, Identity
 # Center, the organization's policies, CloudTrail, a backup vault, a KMS key
@@ -50,9 +51,15 @@ locals {
   scopes                = concat(["any"], var.global ? ["global"] : ["regional"], var.guardduty ? ["guardduty"] : [])
   service_role_patterns = coalesce(var.aws_service_role_patterns, ["arn:${local.partition}:sts::${var.account_id}:assumed-role/AWSServiceRoleFor*/*"])
   # A page rule for a change is for anyone who is neither an operator nor an
-  # AWS service linked role.
-  paged_principals = [{ "anything-but" = { wildcard = concat(var.operator_role_patterns, local.service_role_patterns) } }]
-  an_operator      = [for p in var.operator_role_patterns : { wildcard = p }]
+  # AWS service linked role. The restore drill's one expected change, deleting
+  # its own copy of the database, has a rule of its own that lets it by
+  # (restore-drill-*, below); whatever else that role tries pages.
+  expected = concat(var.operator_role_patterns, local.service_role_patterns)
+  paged_principals = {
+    for k, w in local.watched : k => [{ "anything-but" = { wildcard = concat(local.expected, k == "audit-or-backup" ? var.drill_role_patterns : []) } }]
+  }
+  an_operator       = [for p in var.operator_role_patterns : { wildcard = p }]
+  the_restore_drill = [for p in var.drill_role_patterns : { wildcard = p }]
 
   # Changes watched by service, each paged when made by anyone but an
   # operator and a morning item when an operator makes it. scope: global
@@ -93,7 +100,7 @@ locals {
       events = [
         "CreateAccessEntry", "UpdateAccessEntry", "AssociateAccessPolicy",
         "CreatePodIdentityAssociation", "UpdatePodIdentityAssociation", "UpdateClusterConfig",
-        "PutResourcePolicy",
+        "AssociateIdentityProviderConfig", "PutResourcePolicy",
       ]
     }
     audit-or-backup = {
@@ -160,16 +167,6 @@ locals {
           }
         })
       }
-      smtp-key-used-on-an-api = {
-        scope       = "any"
-        all_events  = true
-        kind        = "smtp"
-        description = "The SES SMTP user's key was used against an AWS API"
-        pattern = jsonencode({
-          detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
-          detail      = { userIdentity = { userName = [var.smtp_user_name] } }
-        })
-      }
       access-role-changed = {
         scope       = "global"
         all_events  = false
@@ -195,6 +192,26 @@ locals {
           detail      = { eventName = ["StopLogging", "DeleteTrail"] }
         })
       }
+      # Where Identity Center takes its people from, and their second factors.
+      # The console's own calls (sso-directory) have no list of names from AWS,
+      # and a person who changes their own device is no role in the event: so
+      # every change, by anyone. A new admin's first device pages too, once.
+      identity-source-or-mfa = {
+        scope       = "regional"
+        all_events  = false
+        kind        = "api"
+        description = "Identity Center's directory changed: its source, a person, a password or an MFA device (by anyone)"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventSource = ["sso-directory.amazonaws.com"]
+            eventName = [for verb in [
+              "Add", "Associate", "Complete", "Create", "Delete", "Disable", "Disassociate", "Enable",
+              "Import", "Put", "Remove", "Start", "Update",
+            ] : { prefix = verb }]
+          }
+        })
+      }
       guardduty-high = {
         scope       = "guardduty"
         all_events  = false
@@ -207,6 +224,19 @@ locals {
         })
       }
     },
+    # Only where SES is on (ses_enabled): nothing else has such a user.
+    { for k, r in {
+      smtp-key-used-on-an-api = {
+        scope       = "any"
+        all_events  = true
+        kind        = "smtp"
+        description = "The SES SMTP user's key was used against an AWS API"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
+          detail      = { userIdentity = { userName = [var.smtp_user_name] } }
+        })
+      }
+    } : k => r if var.smtp_user_name != null },
     {
       for k, w in local.watched : "${k}-by-other" => {
         scope       = w.scope
@@ -215,7 +245,39 @@ locals {
         description = "${w.description} by a principal that is neither an operator nor an AWS service linked role"
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail"]
-          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.paged_principals } }
+          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.paged_principals[k] } }
+        })
+      }
+    },
+    # Only where the drills are (modules/install).
+    length(var.drill_role_patterns) == 0 ? {} : {
+      restore-drill-changed-more = {
+        scope       = "regional"
+        all_events  = false
+        kind        = "api"
+        description = "The restore drill's role changed what it never should"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventSource  = local.watched.audit-or-backup.sources
+            eventName    = [for e in local.watched.audit-or-backup.events : e if e != "DeleteDBInstance"]
+            userIdentity = { arn = local.the_restore_drill }
+          }
+        })
+      }
+      restore-drill-deleted-other = {
+        scope       = "regional"
+        all_events  = false
+        kind        = "api"
+        description = "The restore drill's role asked to delete a database that is not its copy"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventSource       = ["rds.amazonaws.com"]
+            eventName         = ["DeleteDBInstance"]
+            userIdentity      = { arn = local.the_restore_drill }
+            requestParameters = { dBInstanceIdentifier = [{ exists = false }, { "anything-but" = { prefix = "drill-" } }] }
+          }
         })
       }
     },
@@ -428,12 +490,20 @@ resource "aws_kms_key" "topics" {
         # (https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html).
         # The topic policy below keeps sns:Publish to this account's rules.
       },
+      # And the alarms of modules/observability.
+      {
+        Sid       = "CloudWatch"
+        Effect    = "Allow"
+        Principal = { Service = "cloudwatch.amazonaws.com" }
+        Action    = ["kms:GenerateDataKey*", "kms:Decrypt"]
+        Resource  = "*"
+      },
     ]
   })
 }
 
 resource "aws_sns_topic" "alerts" {
-  for_each          = toset(["page", "morning"])
+  for_each          = toset(["page", "day", "morning"])
   name              = "${var.name}-${each.value}"
   kms_master_key_id = aws_kms_key.topics.arn
 }
@@ -445,7 +515,7 @@ resource "aws_sns_topic_policy" "alerts" {
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
-      Principal = { Service = "events.amazonaws.com" }
+      Principal = { Service = ["events.amazonaws.com", "cloudwatch.amazonaws.com"] }
       Action    = "sns:Publish"
       Resource  = each.value.arn
       Condition = { StringEquals = { "aws:SourceAccount" = var.account_id } }
@@ -456,6 +526,13 @@ resource "aws_sns_topic_policy" "alerts" {
 resource "aws_sns_topic_subscription" "page" {
   for_each  = toset(var.page_emails)
   topic_arn = aws_sns_topic.alerts["page"].arn
+  protocol  = "email"
+  endpoint  = each.value
+}
+
+resource "aws_sns_topic_subscription" "day" {
+  for_each  = toset(var.day_emails)
+  topic_arn = aws_sns_topic.alerts["day"].arn
   protocol  = "email"
   endpoint  = each.value
 }

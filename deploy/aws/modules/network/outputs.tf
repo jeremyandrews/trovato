@@ -23,3 +23,8 @@ output "public_cidr" {
   description = "One range holding the public subnets (the load balancer, the NAT) and nothing else: the first /18 of the VPC."
   value       = cidrsubnet(aws_vpc.this.cidr_block, 2, 0)
 }
+
+output "private_subnet_arns" {
+  description = "Zone to its private subnet."
+  value       = { for s in aws_subnet.private : s.availability_zone => s.arn }
+}

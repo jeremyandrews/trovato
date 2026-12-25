@@ -173,8 +173,7 @@ pub(super) async fn render(
         };
         context.insert("form", &form);
     }
-    let (submitted, wrong) = images.map_or((None, &[][..]), |(s, e)| (Some(s), e));
-    match admin_theme_images::form(state, session, who, submitted, wrong).await {
+    match admin_theme_images::form(state, session, who, images, false).await {
         Ok(form) => context.insert("images_form", &form),
         Err(response) => return response,
     }

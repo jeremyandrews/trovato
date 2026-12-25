@@ -19,3 +19,7 @@ output "pod_identity_trust_policy" {
   description = "Trust policy for a role that pods assume through EKS Pod Identity."
   value       = local.pod_identity_trust
 }
+
+output "arn" {
+  value = aws_eks_cluster.this.arn
+}

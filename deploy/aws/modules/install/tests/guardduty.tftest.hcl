@@ -52,6 +52,12 @@ mock_provider "aws" {
   mock_resource "aws_iam_openid_connect_provider" {
     defaults = { arn = "arn:aws:mock:eu-south-1:123456789012:aws_iam_openid_connect_provider/mock" }
   }
+  mock_resource "aws_subnet" {
+    defaults = { arn = "arn:aws:ec2:eu-south-1:123456789012:subnet/subnet-mock" }
+  }
+  mock_resource "aws_eip" {
+    defaults = { public_ip = "192.0.2.20" }
+  }
   mock_resource "aws_secretsmanager_secret" {
     defaults = { arn = "arn:aws:mock:eu-south-1:123456789012:aws_secretsmanager_secret/mock" }
   }
@@ -115,6 +121,12 @@ mock_provider "aws" {
   mock_resource "aws_iam_openid_connect_provider" {
     defaults = { arn = "arn:aws:mock:eu-south-1:123456789012:aws_iam_openid_connect_provider/mock" }
   }
+  mock_resource "aws_subnet" {
+    defaults = { arn = "arn:aws:ec2:eu-south-1:123456789012:subnet/subnet-mock" }
+  }
+  mock_resource "aws_eip" {
+    defaults = { public_ip = "192.0.2.20" }
+  }
   mock_resource "aws_secretsmanager_secret" {
     defaults = { arn = "arn:aws:mock:eu-south-1:123456789012:aws_secretsmanager_secret/mock" }
   }
@@ -177,6 +189,12 @@ mock_provider "aws" {
   }
   mock_resource "aws_iam_openid_connect_provider" {
     defaults = { arn = "arn:aws:mock:eu-south-1:123456789012:aws_iam_openid_connect_provider/mock" }
+  }
+  mock_resource "aws_subnet" {
+    defaults = { arn = "arn:aws:ec2:eu-south-1:123456789012:subnet/subnet-mock" }
+  }
+  mock_resource "aws_eip" {
+    defaults = { public_ip = "192.0.2.20" }
   }
   mock_resource "aws_secretsmanager_secret" {
     defaults = { arn = "arn:aws:mock:eu-south-1:123456789012:aws_secretsmanager_secret/mock" }
@@ -261,5 +279,27 @@ run "sleep" {
       ECS_FARGATE_AGENT_MANAGEMENT = "DISABLED"
     }
     error_message = "RUNTIME_MONITORING (sleep) must declare all three DISABLED"
+  }
+}
+
+# SES only where it is asked for: no user, no identity and no key to watch.
+run "mail_is_not_ses" {
+  command = plan
+
+  assert {
+    condition     = length(module.mail) == 0 && output.smtp_user_name == null && length(output.dkim_records) == 0
+    error_message = "SES must be off by default"
+  }
+}
+
+run "mail_over_ses" {
+  command = plan
+  variables {
+    ses_enabled = true
+  }
+
+  assert {
+    condition     = length(module.mail) == 1 && output.smtp_user_name != null
+    error_message = "ses_enabled must bring the SES user back"
   }
 }

@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 130 tables: 91 site, 21 both, 18 operator (site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 131 tables: 91 site, 21 both, 19 operator (write_probe; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -280,6 +280,7 @@ so 29 are open.
 | `webauthn_credentials` | site | `user_id` | via user | - | `rp_id` names the host |
 | `webhook` | site | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
 | `webhook_delivery` | site | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
+| `write_probe` | operator | none | - | - | one row at a time per server, for `WRITE_PROBE` |
 
 Network rows that are code shipped (`item_type` and `text_format` rows the
 kernel and plugins seed, the gathers they seed, the `stages` category's

@@ -50,6 +50,12 @@ variable "sites" {
   }
 }
 
+variable "ses_enabled" {
+  description = "Also set up mail over SES: its identities, its SMTP user and the page on that user's key. Off: sites mail through Postmark (README, Mail)."
+  type        = bool
+  default     = false
+}
+
 variable "admin_permission_set" {
   description = "The Identity Center permission set the admins use here (envs/management)."
   type        = string
@@ -92,6 +98,12 @@ variable "page_emails" {
 variable "morning_emails" {
   type    = list(string)
   default = []
+}
+
+variable "day_emails" {
+  description = "Where an alert goes that must be acted on within the day but not at night: the page address with an ordinary Pushover priority (README, Alerts). Empty: the morning addresses."
+  type        = list(string)
+  default     = []
 }
 
 variable "scratch" {

@@ -38,6 +38,12 @@ variable "sites" {
   }))
 }
 
+variable "ses_enabled" {
+  description = "Also set up mail over SES (README, Mail over SES). Off: sites mail through Postmark."
+  type        = bool
+  default     = false
+}
+
 variable "admin_cidrs" {
   type = list(string)
 }
@@ -69,4 +75,10 @@ variable "kubernetes_version" {
   description = "The cluster's minor version: raised one minor at a time, scratch first (README, Upgrading Kubernetes)."
   type        = string
   default     = "1.35"
+}
+
+variable "day_emails" {
+  description = "What must be acted on within the day but not at night. Empty: morning_emails."
+  type        = list(string)
+  default     = []
 }

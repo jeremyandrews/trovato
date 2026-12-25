@@ -125,6 +125,23 @@ resource "aws_s3_bucket_lifecycle_configuration" "files" {
       days_after_initiation = 7
     }
   }
+  # The write probe (WRITE_PROBE) writes and deletes a file a minute from each
+  # server: about 11,000 versions and markers a day, of use to nobody a day
+  # later, and every restore reads the whole list. `days` takes a file a cut
+  # off probe left, and the delete markers of that age too.
+  rule {
+    id     = "write-probe"
+    status = "Enabled"
+    filter {
+      prefix = "files/.trovato-write-check-"
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+    expiration {
+      days = 1
+    }
+  }
   depends_on = [aws_s3_bucket_versioning.files]
 }
 
@@ -241,6 +258,23 @@ resource "aws_s3_bucket_lifecycle_configuration" "replica" {
     }
     abort_incomplete_multipart_upload {
       days_after_initiation = 7
+    }
+  }
+  # The write probe (WRITE_PROBE) writes and deletes a file a minute from each
+  # server: about 11,000 versions and markers a day, of use to nobody a day
+  # later, and every restore reads the whole list. `days` takes a file a cut
+  # off probe left, and the delete markers of that age too.
+  rule {
+    id     = "write-probe"
+    status = "Enabled"
+    filter {
+      prefix = "files/.trovato-write-check-"
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+    expiration {
+      days = 1
     }
   }
   depends_on = [aws_s3_bucket_versioning.replica]
@@ -374,6 +408,10 @@ resource "aws_s3_bucket_replication_configuration" "files" {
     destination {
       bucket        = aws_s3_bucket.replica.arn
       storage_class = "STANDARD_IA"
+      # A file that was not copied is a morning item (modules/observability).
+      metrics {
+        status = "Enabled"
+      }
       encryption_configuration {
         replica_kms_key_id = var.files_copy_kms_key_arn
       }

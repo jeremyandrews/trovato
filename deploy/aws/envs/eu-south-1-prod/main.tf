@@ -57,6 +57,7 @@ module "install" {
   profile              = var.profile
   db_transition        = var.db_transition
   sites                = var.sites
+  ses_enabled          = var.ses_enabled
   admin_cidrs          = var.admin_cidrs
   cloudflare_ipv4      = var.cloudflare_ipv4
   cloudflare_ipv6      = var.cloudflare_ipv6
@@ -64,6 +65,7 @@ module "install" {
   page_emails          = var.page_emails
   kubernetes_version   = var.kubernetes_version
   morning_emails       = var.morning_emails
+  day_emails           = var.day_emails
 }
 
 # The two default routes already exist in prod (they were inline routes of the

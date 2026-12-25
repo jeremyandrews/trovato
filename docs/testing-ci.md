@@ -53,7 +53,10 @@ drift and suite gates, which need every shard's timings, and a job summary
 of each shard and the suite against their budgets.
 
 **Cluster** builds the release image and runs `cluster_test` against two
-kernels behind a proxy, under nextest.
+kernels behind a proxy, under nextest. Then it runs the hosting's restore
+drill with the same image (`deploy/aws/scripts/test-restore-drill.sh`): a site
+with files is dumped, changed, restored to the moment of the dump into a second
+database and bucket, and checked.
 
 **Coverage**, six shards like the Test job, on every pull request as on every push to `main`.
 The number it reports gates nothing, but the job runs every test again under

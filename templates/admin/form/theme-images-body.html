@@ -3,7 +3,8 @@
     image the site's theme shows. The labels are fixed words here, so they are
     translated; `slots` says which groups to draw and what each holds. -#}
 <input type="hidden" name="theme" value="{{ theme }}">
-{% for slot in slots %}
+{% if on_customise %}<input type="hidden" name="screen" value="customise">
+{% endif %}{% for slot in slots %}
 {% if slot.key == "logo" %}
 {% set legend = t(s="Logo") %}
 {% set choose = t(s="Logo file") %}
@@ -53,6 +54,8 @@
 {% endif %}
 {{ f::fieldset_end() }}
 {% endfor %}
-<div class="form-actions">
-    <button class="button button--primary" type="submit">{{ t(s="Save images") }}</button>
+{#- admin-forms.js keeps a long form's `form-actions` in view, where the
+    customise screen's own action bar is. -#}
+<div{% if not on_customise %} class="form-actions"{% endif %}>
+    <button class="button{% if not on_customise %} button--primary{% endif %}" type="submit">{{ t(s="Save images") }}</button>
 </div>
