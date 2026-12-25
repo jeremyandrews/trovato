@@ -83,55 +83,29 @@ fn s3_config() -> Option<S3Config> {
     }
 }
 
+/// The app has a database of its own, dropped when the process exits. Two
+/// things are one per database: whether image styles are on, and the queue of
+/// files to erase, which any app that deletes an account sweeps with its own
+/// store. On the shared database another process could switch the first off, or
+/// take a row of the second.
 async fn build_fixture(s3: S3Config) -> Fixture {
-    trovato_test_utils::env::load_dotenv();
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    common::ensure_database_migrated(&database_url).await;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&database_url)
-        .await
-        .expect("failed to connect for fixture setup");
-    // Image styles enabled for this app only, as `file_serving_access_test`
-    // does: install, build, put the shared row back as it was.
-    let before: Option<i16> =
-        sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-            .bind(IMAGE_STYLES)
-            .fetch_optional(&pool)
-            .await
-            .expect("read plugin status");
-    trovato_kernel::plugin::status::install_plugin(&pool, IMAGE_STYLES, "1.0.0")
+    let db = common::migrated_db::migrated_scratch_db("s3_serving").await;
+    trovato_kernel::plugin::status::install_plugin(db.pool(), IMAGE_STYLES, "1.0.0")
         .await
         .unwrap_or_else(|e| panic!("failed to install '{IMAGE_STYLES}': {e:#}"));
+    let database_url = db.url();
+    db.keep_until_exit().await;
 
     let mut uploads_dir = std::path::PathBuf::new();
     let storage = StorageConfig::S3(s3.clone());
     let app = TestApp::with_config(|config| {
+        config.database_url = database_url;
         config.file_storage = storage;
         uploads_dir = config.uploads_dir.clone();
     })
     .await;
     assert_eq!(app.state.files().storage().scheme(), "s3");
     assert!(app.state.image_styles().is_some());
-
-    match before {
-        Some(status) => {
-            sqlx::query("UPDATE plugin_status SET status = $2 WHERE name = $1")
-                .bind(IMAGE_STYLES)
-                .bind(status)
-                .execute(&pool)
-                .await
-                .expect("restore plugin status");
-        }
-        None => {
-            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                .bind(IMAGE_STYLES)
-                .execute(&pool)
-                .await
-                .expect("remove fixture plugin status");
-        }
-    }
-    pool.close().await;
     Fixture {
         app,
         s3,
@@ -943,41 +917,19 @@ fn serve_unmanaged_files_false_refuses_only_the_unregistered_path() {
     });
 }
 
-/// An S3 backed app on a database of its own. The queue of files to erase is
-/// one per database, and any app that deletes an account sweeps all of it, with
-/// its own store: on the shared database another test's app could take this
-/// one's row, and this one could take another's.
-async fn app_with_its_own_erasure_queue() -> (TestApp, S3Config) {
-    let db = common::migrated_db::migrated_scratch_db("s3_erase").await;
-    trovato_kernel::plugin::status::install_plugin(db.pool(), IMAGE_STYLES, "1.0.0")
-        .await
-        .unwrap();
-    let s3 = s3_config().expect("an S3 test store (fake or real)");
-    let (url, storage) = (db.url(), StorageConfig::S3(s3.clone()));
-    common::defer_cleanup(move || async move { drop(db) });
-    let app = TestApp::with_config(move |config| {
-        config.database_url = url;
-        config.file_storage = storage;
-    })
-    .await;
-    (app, s3)
-}
-
 #[test]
 fn account_deletion_removes_owned_s3_bytes() {
     run_test(async {
-        let (app, s3) = Box::pin(app_with_its_own_erasure_queue()).await;
-        let owner = create_user(&app).await;
-        let (uri, path) = upload(
-            &app,
-            owner,
-            "account-picture.png",
-            "image/png",
-            &png_bytes(),
-        )
-        .await;
+        let f = fixture().expect("the S3 fixture supplies an in-process store");
+        let app = &f.app;
+        let owner = create_user(app).await;
+        let (uri, path) =
+            upload(app, owner, "account-picture.png", "image/png", &png_bytes()).await;
+        let derivative = format!("local://styles/{}/{path}", w8_dir());
+        let storage = other_server(f);
+        remove_when_done(&storage, [&uri, &derivative]);
         app.ensure_conference_type().await;
-        let item = item_referencing(&app, "Account picture", 1, &uri).await;
+        let item = item_referencing(app, "Account picture", 1, &uri).await;
         let db = app.db.clone();
         common::defer_cleanup(move || async move {
             sqlx::query("DELETE FROM item WHERE id=$1")
@@ -993,11 +945,8 @@ fn account_deletion_removes_owned_s3_bytes() {
                     .unwrap();
             assert!(!leftover);
         });
-        let response = get(&app, &format!("/files/styles/w8/{path}"), None).await;
+        let response = get(app, &format!("/files/styles/w8/{path}"), None).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let derivative = format!("local://styles/{}/{path}", w8_dir());
-        let storage = other_client(&s3);
-        remove_when_done(&storage, [&uri, &derivative]);
         assert!(storage.exists(&uri).await.unwrap());
         assert!(storage.exists(&derivative).await.unwrap());
         assert!(
