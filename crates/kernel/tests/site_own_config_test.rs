@@ -425,12 +425,12 @@ async fn enabled_plugin(app: &TestApp, name: &str) {
     });
 }
 
-/// `config import --site one` of a directory holding a name, a slogan, a
-/// front page, a variable of a plugin site one runs, one of a plugin it does
-/// not run, and `site_mail`: the first four are stored on site one, the last
-/// two are skipped with warnings naming them, nothing reaches the network or
-/// site two; a second import changes nothing, and so does importing site
-/// one's export, which holds the four.
+/// `config import --site one` of a directory holding a name, a slogan, an
+/// email address, a front page, a variable of a plugin site one runs, one of a
+/// plugin it does not run, and `user_registration`: the first five are stored
+/// on site one, the last two are skipped with warnings naming them, nothing
+/// reaches the network or site two; a second import changes nothing, and so
+/// does importing site one's export, which holds the five.
 #[test]
 fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
     run_test(async {
@@ -452,12 +452,13 @@ fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
         let stored = [
             ("site_name", json!(format!("BG52a One {m}"))),
             ("site_slogan", json!(format!("Slogan one {m}"))),
+            ("site_mail", json!(format!("one-{m}@bg52a.example.test"))),
             ("site_front_page", json!(format!("/item/{front}"))),
             (runs_key.as_str(), json!({ "setting": format!("one {m}") })),
         ];
         let skipped = [
             (absent_key.as_str(), json!("never")),
-            ("site_mail", json!(format!("one-{m}@bg52a.example.test"))),
+            ("user_registration", json!(format!("open-{m}"))),
         ];
         let files: Vec<_> = stored
             .iter()
@@ -486,9 +487,12 @@ fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
         if !result
             .warnings
             .iter()
-            .any(|w| w.contains("variable.site_mail.yml") && w.contains("network"))
+            .any(|w| w.contains("variable.user_registration.yml") && w.contains("network"))
         {
-            failures.push(format!("no warning names site_mail: {:?}", result.warnings));
+            failures.push(format!(
+                "no warning names user_registration: {:?}",
+                result.warnings
+            ));
         }
         if !result
             .warnings
@@ -528,7 +532,7 @@ fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
             failures.push(format!("second import changed something: {again:?}"));
         }
 
-        // The export holds the four, and imports back unchanged.
+        // The export holds the five, and imports back unchanged.
         let out = tempfile::tempdir().expect("export dir");
         export_from(app, &one_name, out.path()).await;
         for (key, _) in &stored {

@@ -8,7 +8,6 @@
 
 use super::flash;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
@@ -20,6 +19,7 @@ use crate::i18n::{UiMessage, data_html};
 use crate::models::SiteConfig;
 use crate::routes::admin_nav::AdminText;
 use crate::routes::sitemap::{AI_CRAWLERS, ROBOTS_TXT_CUSTOM_KEY};
+use crate::services::site_settings::{self, llms_txt_to_store};
 use crate::state::AppState;
 
 use super::admin_form;
@@ -33,7 +33,7 @@ const DEFAULT_ITEMS_PER_PAGE: &str = "10";
 const ROBOTS_TXT_CUSTOM_MAX_BYTES: usize = 8192;
 
 /// The page's address, where the settings form posts.
-const PATH: &str = "/admin/config/site";
+pub(super) const PATH: &str = "/admin/config/site";
 
 /// The form id of the site settings form.
 const SITE_FORM_ID: &str = "site_settings_form";
@@ -232,25 +232,6 @@ async fn save_robots(
 // =============================================================================
 // Helpers
 // =============================================================================
-
-/// The `llms.txt` text to store: a browser posts a textarea with `\r\n` line
-/// ends, which are stored as `\n`, and the text ends with one newline.
-/// `None` when it holds only white space: no text is stored.
-fn llms_txt_to_store(posted: &str) -> Option<String> {
-    let text = posted.replace("\r\n", "\n");
-    let text = text.trim_end();
-    (!text.is_empty()).then(|| format!("{text}\n"))
-}
-
-/// Basic email format validation (requires `@` with text on both sides).
-fn is_valid_email(email: &str) -> bool {
-    let parts: Vec<&str> = email.splitn(2, '@').collect();
-    parts.len() == 2
-        && !parts[0].is_empty()
-        && parts[1].contains('.')
-        && !parts[1].starts_with('.')
-        && !parts[1].ends_with('.')
-}
 
 /// `source` with its placeholders filled from `args`, in the viewer's admin
 /// language: for a description or an option label that names a value, which
@@ -709,6 +690,9 @@ async fn render_site(
 ///
 /// GET /admin/config/site
 async fn site_config_form(State(state): State<AppState>, session: Session) -> Response {
+    if let Some(site) = crate::services::people::site() {
+        return super::admin_site_settings::show(&state, &session, site).await;
+    }
     let user = match require_permission(&state, &session, "administer site").await {
         Ok(user) => user,
         Err(redirect) => return redirect,
@@ -732,55 +716,30 @@ async fn validate_site(
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
-    if values.site_name.trim().is_empty() {
-        errors.push(ValidationError::field(
-            "site_name",
-            "Site name is required.",
-        ));
+    // The checks a hosted site's own form makes too.
+    if let Some(message) = site_settings::name_problem(values.site_name.trim()) {
+        errors.push(ValidationError::field("site_name", message));
     }
-
+    if let Some(message) = site_settings::slogan_problem(values.site_slogan.trim()) {
+        errors.push(ValidationError::field("site_slogan", message));
+    }
     let site_mail = values.site_mail.trim();
     if site_mail.is_empty() {
         errors.push(ValidationError::field(
             "site_mail",
             "Site email is required.",
         ));
-    } else if !is_valid_email(site_mail) {
-        errors.push(ValidationError::field(
-            "site_mail",
-            "Please enter a valid email address.",
-        ));
+    } else if let Some(message) = site_settings::mail_problem(site_mail) {
+        errors.push(ValidationError::field("site_mail", message));
     }
-
-    // Any internal route may be the front page, but only an internal one:
-    // rejected here as well as at serve time, so an operator finds out at the
-    // form rather than at the home page.
-    //
-    // And it has to resolve. The site is asked for the path, anonymously,
-    // through the same router `/` will be served by, so every route type
-    // counts and nothing here lists them. Only "not found" is refused: a path
-    // an anonymous visitor may not see still resolves, and `/` will answer them
-    // as that path does.
     let front_page = values.front_page.trim();
-    if !front_page.is_empty() {
-        if super::front::local_front_path(front_page).is_none() {
-            errors.push(ValidationError::field(
-                "front_page",
-                "Front page must be a path on this site, beginning with \"/\" (for example /blog).",
-            ));
-        } else if let Some(status) = state.front_page().probe(front_page).await
-            && matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
-        {
-            errors.push(ValidationError::field(
-                "front_page",
-                words(
-                    state,
-                    text,
-                    "Front page {front_page} does not resolve: this site answers {status} there.",
-                    &[("front_page", front_page), ("status", &status.to_string())],
-                ),
-            ));
-        }
+    if !front_page.is_empty()
+        && let Some(message) = site_settings::front_page_problem(state, None, front_page).await
+    {
+        errors.push(ValidationError::field(
+            "front_page",
+            message.text(state.locale().map(|l| &**l), &text.lang),
+        ));
     }
 
     let items_per_page = values.items_per_page.trim();
@@ -835,6 +794,9 @@ async fn site_config_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
+    if let Some(site) = crate::services::people::site() {
+        return super::admin_site_settings::submit(&state, &session, site, &posted).await;
+    }
     let user = match require_permission(&state, &session, "administer site").await {
         Ok(user) => user,
         Err(redirect) => return redirect,

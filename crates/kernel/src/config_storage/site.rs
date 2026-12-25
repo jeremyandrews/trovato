@@ -54,7 +54,7 @@ pub async fn scope(pool: &PgPool, machine_name: &str) -> Result<crate::tenant_sc
 /// Why a variable is not a site's to hold, `None` for one it may (BG52a):
 ///
 /// - the keys of [`crate::models::site_config::SITE_CONFIG_KEYS`], its name,
-///   slogan and front page;
+///   slogan, email address and front page among them;
 /// - the keys a site role may write
 ///   ([`crate::models::SiteConfig::site_role_may_write`]), its theme choice
 ///   and theme settings;
@@ -275,7 +275,7 @@ mod tests {
         }
     }
 
-    /// A site holds its name, slogan, front page, theme keys and the
+    /// A site holds its name, slogan, email address, front page, theme keys and the
     /// variables of the plugins it runs; every other key is the network's.
     #[test]
     fn a_site_holds_its_own_settings_and_its_plugins_variables_only() {
@@ -283,6 +283,7 @@ mod tests {
         for key in [
             "site_name",
             "site_slogan",
+            "site_mail",
             "site_front_page",
             crate::theme::registry::DEFAULT_THEME_KEY,
             "plugin.trovato_field_access_ref.field_rules",
@@ -290,7 +291,6 @@ mod tests {
             assert_eq!(variable_not_per_site(key, &runs, false), None, "{key}");
         }
         for key in [
-            "site_mail",
             "allow_user_registration",
             "user_registration",
             "cron_interval_secs",
@@ -327,8 +327,8 @@ mod tests {
         assert!(reason.contains("trovato_seo"), "{reason}");
     }
 
-    /// The import rule is not a write right: a site role still may not
-    /// write the name, slogan or front page from a screen.
+    /// The import rule is not a write right: the theme screens' writers still
+    /// may not write the name, slogan, email address or front page.
     #[test]
     fn the_site_config_keys_are_not_site_role_write_rights() {
         for key in crate::models::site_config::SITE_CONFIG_KEYS {

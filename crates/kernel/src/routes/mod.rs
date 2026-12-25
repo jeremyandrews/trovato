@@ -42,6 +42,7 @@ pub mod admin_search_report;
 pub mod admin_security;
 pub mod admin_shell;
 pub mod admin_site_plugins;
+mod admin_site_settings;
 pub mod admin_stage;
 pub mod admin_stage_publish;
 pub mod admin_taxonomy;
