@@ -940,7 +940,7 @@ mod tests {
     fn a_consent_page_may_post_to_its_clients_origin_alone() {
         let security = SecurityHeaders::default();
         let mut headers = HeaderMap::new();
-        apply(&mut headers, &security, false, None);
+        apply(&mut headers, &security, false, None, None);
         let origin = FormActionOrigin::for_redirect("https://app.example.com:8443/cb?x=1").unwrap();
         widen_form_action(&mut headers, &security, &origin);
         let csp = headers[CSP_ENFORCE].to_str().unwrap();
@@ -957,7 +957,7 @@ mod tests {
         // In report only mode the report only policy is the one widened.
         let report_only = from_map(&[("CSP_REPORT_ONLY", "1")]);
         let mut headers = HeaderMap::new();
-        apply(&mut headers, &report_only, false, None);
+        apply(&mut headers, &report_only, false, None, None);
         widen_form_action(&mut headers, &report_only, &origin);
         assert!(
             headers[CSP_REPORT_ONLY]
