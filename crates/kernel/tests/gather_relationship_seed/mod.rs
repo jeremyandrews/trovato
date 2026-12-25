@@ -115,16 +115,17 @@ const TABLES: [&str; 6] = [
 /// its pages are all visible from the commit on.
 ///
 /// The planner prices an index only scan by the share of the table's pages
-/// that are all visible, and `VACUUM` marks a page so only when no transaction
-/// in the database is older than its rows. With one open anywhere (another
-/// test's, an autovacuum worker's `ANALYZE`) it marks none, and the follow
-/// feed's probe of `(author_id, created DESC, id DESC)` loses to a bitmap scan
+/// that are all visible, and `VACUUM` marks a page so only when every snapshot
+/// and every writing transaction still open in the database is newer than the
+/// page's rows. While one is older (another test's, an autovacuum worker's
+/// `ANALYZE`) it marks none, and at this seed's scale the follow feed's probe
+/// of `(author_id, created DESC, id DESC)` then costs more than a bitmap scan
 /// of `idx_item_author` and a sort. `COPY ... FREEZE` marks the pages itself,
 /// and waits for nobody: no other session can have seen a table that is not
 /// committed yet.
 ///
-/// The rows pass through this process: some 20 MB for the plan test, ten times
-/// that for the benchmark.
+/// The rows pass through this process, one table in memory at a time: 25 MB
+/// for the plan test's items, 256 MB for the benchmark's million.
 async fn freeze(conn: &mut PgConnection, schema: &str, table: &str) {
     let mut rows = Vec::new();
     {
