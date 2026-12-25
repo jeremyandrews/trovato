@@ -41,6 +41,19 @@ static MAINTENANCE: common::SiteLock = common::SiteLock::new("maintenance_mode")
 /// the tests then run beside each other on the apps they built.
 static PLUGIN_API: common::SiteLock = common::SiteLock::new("plugin_api");
 
+/// Every change this process makes to the lens registry, one at a time: an
+/// app's build, which loads the stored lenses, and a lens saved or deleted.
+///
+/// The registry is one for the process, and a load reads every stored lens
+/// and then replaces the registry with what it read, so two loads at once
+/// can end with the older read in place: a lens saved meanwhile is then
+/// missing and its type draws the generated default, with no map. The tests
+/// run beside each other, so their loads are taken in turn here. The cache
+/// generation watchers load too, after a lens change anywhere; [`types`]
+/// waits for every watcher to have acted on its own change, after which a
+/// watcher's load reads a database that already holds the lens.
+static LENSES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The app with the kernel's tile settings, built by the first test that
 /// asks for it and shared by every test that needs no other settings.
 static DEFAULT_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -96,8 +109,9 @@ async fn own_app(
 /// off again, so no other target finds it on.
 ///
 /// The turn runs on a thread of its own and the build on another, whose
-/// join catches a build that panics: the plugin is turned off again then
-/// too, and the panic goes on to the test.
+/// join catches a build that panics, as the spawn's result catches a thread
+/// that could not start: the plugin is turned off again then too, and the
+/// panic goes on to the test.
 fn with_plugin(
     customize: impl FnOnce(&mut trovato_kernel::config::Config) + Send + 'static,
 ) -> TestApp {
@@ -117,7 +131,13 @@ fn with_plugin(
             trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "1.0.0")
                 .await
                 .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
-            let built = std::thread::spawn(move || build_on.block_on(build(customize))).join();
+            let built = match std::thread::Builder::new()
+                .spawn(move || build_on.block_on(build(customize)))
+            {
+                Ok(thread) => thread.join(),
+                Err(e) => Err(Box::new(format!("could not start the build's thread: {e}"))
+                    as Box<dyn std::any::Any + Send>),
+            };
             sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
                 .bind(PLUGIN)
                 .execute(&pool)
@@ -135,8 +155,9 @@ fn with_plugin(
 }
 
 /// An app over the shared database and Redis with the page cache on and
-/// `customize` applied.
+/// `customize` applied, built in a turn of [`LENSES`].
 async fn build(customize: impl FnOnce(&mut trovato_kernel::config::Config)) -> TestApp {
+    let _lenses = LENSES.lock().await;
     TestApp::with_config(|config| {
         config.database_max_connections = 4;
         config.runtime.page_cache.ttl_secs = 300;
@@ -189,6 +210,7 @@ async fn types(app: &TestApp) -> (String, String) {
     let pool = app.db.clone();
     let owned = place_type.clone();
     common::defer_cleanup(move || async move {
+        let _lenses = LENSES.lock().await;
         let _ = trovato_kernel::display::store::delete(&pool, &owned, "full").await;
     });
     let lens: trovato_kernel::display::lens::LensConfig =
@@ -201,10 +223,18 @@ async fn types(app: &TestApp) -> (String, String) {
             ],
         }))
         .expect("the places' lens");
+    let lenses = LENSES.lock().await;
     trovato_kernel::display::store::save(&app.db, &place_type, "full", &lens, &fields)
         .await
         .unwrap()
         .expect("a valid lens");
+    // Every watcher's load since the save has read it (see `LENSES`). A
+    // bound for a hang, not a measure of time.
+    assert!(
+        trovato_kernel::cache::generation::settled(std::time::Duration::from_secs(120)).await,
+        "the cache generation watchers did not act on the lens change"
+    );
+    drop(lenses);
     (place_type, plain_type)
 }
 
