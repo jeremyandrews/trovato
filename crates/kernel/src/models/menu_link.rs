@@ -293,6 +293,15 @@ impl MenuLink {
         Self::delete_filtered_in(tx, id, "").await
     }
 
+    /// [`Self::delete_in`] on `site`, whatever scope the caller runs in.
+    pub(crate) async fn delete_of_site_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        site: Uuid,
+    ) -> Result<bool> {
+        Self::delete_filtered_in(tx, id, &format!(" AND tenant_id = '{site}'")).await
+    }
+
     /// [`Self::delete_in`] with `filter` (a `tenant_scope::sql_filter`, or
     /// nothing) after each statement's `WHERE`.
     async fn delete_filtered_in(

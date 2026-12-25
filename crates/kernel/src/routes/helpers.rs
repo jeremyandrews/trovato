@@ -464,8 +464,17 @@ pub async fn inject_site_context_with_sections(
         .and_then(|v| v.as_str())
         .unwrap_or(path)
         .to_string();
-    let site_menus =
+    //
+    // A hosted site's main menu is drawn by the tile it was given
+    // (`services::site_menu`), so the header is told of none and the visitor
+    // sees it once; `menus_by_name` still has it, for the tile and for the
+    // sticky bar's panel.
+    let mut site_menus =
         crate::menu::navigation::site_menus(state, viewer, &active_language, &requested_path).await;
+    if crate::services::site_menu::drawn_by_tile(state, &all_config) {
+        site_menus.main_menu_owned = false;
+        site_menus.main_menu.clear();
+    }
     context.insert("main_menu_owned", &site_menus.main_menu_owned);
     context.insert("main_menu", &site_menus.main_menu);
     context.insert("footer_menu", &site_menus.footer_menu);
