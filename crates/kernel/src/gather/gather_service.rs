@@ -10,6 +10,7 @@ use super::access;
 use super::access::GatherAccessConfig;
 use super::category_service::CategoryService;
 use super::extension::GatherExtensionRegistry;
+use super::facet::{FacetAccess, OptionValues};
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
 use super::paging;
@@ -150,10 +151,12 @@ pub struct GatherService {
     /// eviction, which a site with fewer registered queries than that never
     /// reaches.
     queries: Cache<String, GatherQuery>,
-    /// Cache of distinct field values per site and `"item_type::source_field"`
-    /// (the site is [`crate::tenant_scope::tenant`], `None` outside a `host`
-    /// mode request).
-    distinct_values_cache: Cache<(Option<Uuid>, String), Vec<String>>,
+    /// Cache of the values exposed filters offer (a field's distinct values,
+    /// a tag field's tags) per site, item type, field and access rule
+    /// ([`FacetAccess`]: the stages and the viewer's grants), so a list is
+    /// only ever shared by viewers the same items are open to. The site is
+    /// [`crate::tenant_scope::tenant`], `None` outside a `host` mode request.
+    distinct_values_cache: Cache<(Option<Uuid>, String), Arc<OptionValues>>,
     /// The outbound URL alias of `/gather/{query_id}`, with the alias row's
     /// own `changed`, per query id, for a feed with no argument home path and
     /// no `canonical_url` ([`Self::outbound_alias_for_gather`]). `None` is
@@ -1084,26 +1087,75 @@ impl GatherService {
             .map(|(_, path, placeholder)| (path, placeholder))
     }
 
-    /// Maximum number of distinct values returned by [`Self::fetch_distinct_values`].
-    const DISTINCT_VALUES_LIMIT: i64 = 200;
+    /// The item service, once wired ([`Self::set_item_service`]).
+    pub(super) fn item_service(&self) -> Option<&Arc<ItemService>> {
+        self.item_access.get()
+    }
 
-    /// Fetch distinct non-empty values for a field within an item type.
+    /// The database pool.
+    pub(super) fn db(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Maximum number of distinct values returned by [`Self::fetch_distinct_values`].
+    pub const DISTINCT_VALUES_LIMIT: usize = 200;
+
+    /// `values`, read one past [`Self::DISTINCT_VALUES_LIMIT`], cut to it.
+    fn option_values(mut values: Vec<String>) -> OptionValues {
+        let more = values.len() > Self::DISTINCT_VALUES_LIMIT;
+        values.truncate(Self::DISTINCT_VALUES_LIMIT);
+        OptionValues { values, more }
+    }
+
+    /// The cache key of the options `field` of `item_type` has under `access`,
+    /// or `None` when they must not be cached ([`FacetAccess::shareable`]).
+    /// The whole rule is in the key: two viewers read one entry only when the
+    /// same items are open to both.
+    fn options_cache_key(
+        what: &str,
+        item_type: &str,
+        field: &str,
+        access: &FacetAccess,
+    ) -> Option<(Option<Uuid>, String)> {
+        access.shareable().then(|| {
+            (
+                crate::tenant_scope::tenant(),
+                format!("{what}::{item_type}::{field}::{}", access.rows()),
+            )
+        })
+    }
+
+    /// The cached options under `key`, when there is a key and an entry.
+    fn cached_options(&self, key: Option<&(Option<Uuid>, String)>) -> Option<Arc<OptionValues>> {
+        self.metrics.cache_lookup(
+            CacheName::GatherDistinct,
+            self.distinct_values_cache.get(key?),
+        )
+    }
+
+    /// Fetch distinct non-empty values for a field within an item type, from
+    /// the items `access` admits.
     ///
     /// Only JSONB fields (path prefix `"fields."`) are supported. Returns an
     /// empty list for unrecognised or unsafe field names.
     ///
-    /// Results are capped at `DISTINCT_VALUES_LIMIT` and cached for
-    /// `DISTINCT_VALUES_TTL` (5 min) per `(item_type, source_field)` pair.
+    /// Results are capped at [`Self::DISTINCT_VALUES_LIMIT`], and
+    /// [`OptionValues::more`] says when the cap cut any.
     ///
-    /// **Stage note:** This query filters by `status = 1` but does not filter
-    /// by `stage_id`. Widget options therefore reflect published-status items
-    /// across all stages. This is intentional: widgets show the universe of
-    /// possible values; the query itself applies stage filtering to results.
+    /// **Access:** every value is held by at least one item the viewer may
+    /// open on the request's stages: `access` ([`Self::facet_access`]) is the
+    /// stage filter, group predicate and site rule the results are read by.
+    /// A list is cached for `DISTINCT_VALUES_TTL` (5 min) under the site, the
+    /// type, the field and that whole rule, and not at all when group
+    /// memberships or a plugin's answers shaped it. So a value whose last
+    /// visible item was just hidden can stay listed for up to that long to
+    /// viewers who share the rule, on a cached list.
     pub async fn fetch_distinct_values(
         &self,
         source_field: &str,
         item_type: &str,
-    ) -> Result<Vec<String>> {
+        access: &FacetAccess,
+    ) -> Result<Arc<OptionValues>> {
         self.load_content_type(Some(item_type)).await;
         if item_type.is_empty() {
             tracing::debug!(
@@ -1111,48 +1163,43 @@ impl GatherService {
                 "dynamic_options widget has no item_type; \
                  distinct values query skipped (would return nothing)"
             );
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         }
 
         // Per site in `host` mode: the values are the site's own items'.
         let tenant = crate::tenant_scope::sql_filter("tenant_id");
-        let cache_key = (
-            crate::tenant_scope::tenant(),
-            format!("{item_type}::{source_field}"),
-        );
-
-        if let Some(cached) = self.metrics.cache_lookup(
-            CacheName::GatherDistinct,
-            self.distinct_values_cache.get(&cache_key),
-        ) {
+        let cache_key = Self::options_cache_key("values", item_type, source_field, access);
+        if let Some(cached) = self.cached_options(cache_key.as_ref()) {
             return Ok(cached);
         }
 
         // Only JSONB paths (e.g. "fields.field_country") are supported.
         let Some(jsonb_key) = source_field.strip_prefix("fields.") else {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         };
 
         // Validate the key and the type: both are written into the SQL as
         // literals, so the reader is the one its index covers and the type
         // proves that index's partial predicate.
         if !is_valid_field_name(jsonb_key) || !is_safe_identifier(item_type) {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         }
 
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let indexed = self.field_kinds(Some(item_type)).get(jsonb_key) == Some(&FieldKind::Text)
             && self.field_served(item_type, jsonb_key);
+        let rows = access.rows();
         let sql = if indexed {
             // A walk down the field's index, one step per distinct value: each
-            // step finds the next value above the last, so a field with 12
-            // values costs 12 index probes, not a read of every item.
+            // step finds the next value above the last that an item the viewer
+            // may open holds, so a field with 12 values costs 12 index probes,
+            // not a read of every item.
             format!(
                 "WITH RECURSIVE o(v) AS ( \
-                   (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1{tenant} \
+                   (SELECT {reader} FROM item WHERE type = '{item_type}'{tenant}{rows} \
                       AND {reader} > '' ORDER BY 1 LIMIT 1) \
                    UNION ALL \
-                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1{tenant} \
+                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}'{tenant}{rows} \
                              AND {reader} > o.v ORDER BY 1 LIMIT 1) \
                    FROM o WHERE o.v IS NOT NULL) \
                  SELECT v FROM o WHERE v IS NOT NULL LIMIT $1"
@@ -1161,8 +1208,7 @@ impl GatherService {
             format!(
                 "SELECT DISTINCT {reader} \
                  FROM item \
-                 WHERE type = '{item_type}' \
-                   AND status = 1{tenant} \
+                 WHERE type = '{item_type}'{tenant}{rows} \
                    AND {reader} IS NOT NULL \
                    AND {reader} <> '' \
                  ORDER BY 1 \
@@ -1170,14 +1216,16 @@ impl GatherService {
             )
         };
         let values: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(Self::DISTINCT_VALUES_LIMIT)
+            .bind(Self::DISTINCT_VALUES_LIMIT as i64 + 1)
             .fetch_all(&self.pool)
             .await
             .context("failed to fetch distinct field values")?;
 
-        self.distinct_values_cache.insert(cache_key, values.clone());
-
-        Ok(values)
+        let options = Arc::new(Self::option_values(values));
+        if let Some(key) = cache_key {
+            self.distinct_values_cache.insert(key, options.clone());
+        }
+        Ok(options)
     }
 
     /// Build scope conditions for faceted-option queries.
@@ -1238,7 +1286,8 @@ impl GatherService {
         Ok((eq_scope, tag_scope))
     }
 
-    /// Fetch distinct values for `source_field` constrained by other active filters.
+    /// Fetch distinct values for `source_field` constrained by other active
+    /// filters, from the items `access` admits (as [`Self::fetch_distinct_values`]).
     ///
     /// Falls back to the cached [`Self::fetch_distinct_values`] when no scope conditions
     /// apply (initial page load with no active selections). Runs a live uncached
@@ -1251,25 +1300,28 @@ impl GatherService {
         all_exposed: &[QueryFilter],
         exclude_field: &str,
         active: &HashMap<String, FilterValue>,
-    ) -> Result<Vec<String>> {
+        access: &FacetAccess,
+    ) -> Result<Arc<OptionValues>> {
         self.load_content_type(Some(item_type)).await;
         let (eq_scope, tag_scope) = self
             .build_facet_scope(all_exposed, exclude_field, active)
             .await?;
 
         if eq_scope.is_empty() && tag_scope.is_empty() {
-            return self.fetch_distinct_values(source_field, item_type).await;
+            return self
+                .fetch_distinct_values(source_field, item_type, access)
+                .await;
         }
 
         if item_type.is_empty() || !is_safe_identifier(item_type) {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         }
 
         let Some(jsonb_key) = source_field.strip_prefix("fields.") else {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         };
         if !is_valid_field_name(jsonb_key) {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         }
 
         // Every key is validated by is_valid_field_name and the type by
@@ -1277,22 +1329,25 @@ impl GatherService {
         // are then the expressions the fields' indexes cover.
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
+        let rows = access.rows();
 
-        // With the field indexed and its whole option list known (fewer
-        // values than the cap), ask once per option whether any item in scope
+        // With the field indexed and its whole option list known (no
+        // more values than the cap), ask once per option whether any item in scope
         // has it. Each question stops at its first match and is answered from
         // an index, the option's or a scope field's, whichever the planner
         // finds cheaper; the alternative reads every item in scope.
         if self.field_kinds(Some(item_type)).get(jsonb_key) == Some(&FieldKind::Text)
             && self.field_served(item_type, jsonb_key)
         {
-            let options = self.fetch_distinct_values(source_field, item_type).await?;
-            if (options.len() as i64) < Self::DISTINCT_VALUES_LIMIT {
+            let options = self
+                .fetch_distinct_values(source_field, item_type, access)
+                .await?;
+            if !options.more {
                 let n = binds.len() + 1;
                 let sql = format!(
                     "SELECT o.v FROM unnest(${n}::text[]) WITH ORDINALITY AS o(v, i) \
                      WHERE EXISTS (SELECT 1 FROM item \
-                       WHERE type = '{item_type}' AND status = 1 \
+                       WHERE type = '{item_type}'{rows} \
                          AND {reader} = o.v{scope}) \
                      ORDER BY o.i"
                 );
@@ -1300,32 +1355,34 @@ impl GatherService {
                 for value in binds {
                     q = q.bind(value);
                 }
-                return q
-                    .bind(options)
+                let values = q
+                    .bind(&options.values)
                     .fetch_all(&self.pool)
                     .await
-                    .context("failed to fetch faceted distinct values");
+                    .context("failed to fetch faceted distinct values")?;
+                return Ok(Arc::new(Self::option_values(values)));
             }
         }
 
         let sql = format!(
             "SELECT DISTINCT {reader} \
              FROM item \
-             WHERE type = '{item_type}' \
-               AND status = 1 \
+             WHERE type = '{item_type}'{rows} \
                AND {reader} IS NOT NULL \
                AND {reader} <> ''{scope} \
              ORDER BY 1 LIMIT {}",
-            Self::DISTINCT_VALUES_LIMIT
+            Self::DISTINCT_VALUES_LIMIT + 1
         );
 
         let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
         for value in binds {
             q = q.bind(value);
         }
-        q.fetch_all(&self.pool)
+        let values = q
+            .fetch_all(&self.pool)
             .await
-            .context("failed to fetch faceted distinct values")
+            .context("failed to fetch faceted distinct values")?;
+        Ok(Arc::new(Self::option_values(values)))
     }
 
     /// The `AND …` conditions of a facet's scope, and the values bound to
@@ -1389,11 +1446,14 @@ impl GatherService {
         (sql, binds)
     }
 
-    /// Fetch UUIDs of tags appearing in `tag_field` for items matching the scope.
+    /// Fetch UUIDs of tags appearing in `tag_field` of the items `access`
+    /// admits that match the other active filters.
     ///
-    /// Returns `None` when no scope conditions are active, signalling the caller
-    /// to show the full category tree without filtering. Returns `Some(set)` (possibly
-    /// empty) when scope conditions are active.
+    /// Always the tags in use, with or without another active filter: a tag
+    /// that only an item the viewer may not open holds is not among them. With
+    /// no other filter active the answer is cached as
+    /// [`Self::fetch_distinct_values`] caches a field's values. An empty
+    /// `item_type` reads every type, as the results of such a gather do.
     pub async fn fetch_faceted_reachable_tag_ids(
         &self,
         tag_field: &str,
@@ -1401,28 +1461,42 @@ impl GatherService {
         all_exposed: &[QueryFilter],
         exclude_field: &str,
         active: &HashMap<String, FilterValue>,
-    ) -> Result<Option<HashSet<Uuid>>> {
-        self.load_content_type(Some(item_type)).await;
+        access: &FacetAccess,
+    ) -> Result<HashSet<Uuid>> {
+        let parse = |tags: &[String]| {
+            tags.iter()
+                .filter_map(|s| Uuid::parse_str(s).ok())
+                .collect()
+        };
+
+        self.load_content_type(Some(item_type).filter(|t| !t.is_empty()))
+            .await;
+        // A tag filter reads the field's key with or without the prefix
+        // (`GatherQueryBuilder::build_category_filter`).
+        let jsonb_key = tag_field.strip_prefix("fields.").unwrap_or(tag_field);
+        if !is_valid_field_name(jsonb_key)
+            || !(item_type.is_empty() || is_safe_identifier(item_type))
+        {
+            return Ok(HashSet::new());
+        }
         let (eq_scope, tag_scope) = self
             .build_facet_scope(all_exposed, exclude_field, active)
             .await?;
 
-        if eq_scope.is_empty() && tag_scope.is_empty() {
-            return Ok(None);
-        }
-
-        if item_type.is_empty() || !is_safe_identifier(item_type) {
-            return Ok(Some(HashSet::new()));
-        }
-
-        let Some(jsonb_key) = tag_field.strip_prefix("fields.") else {
-            return Ok(None);
-        };
-        if !is_valid_field_name(jsonb_key) {
-            return Ok(None);
+        let cache_key = (eq_scope.is_empty() && tag_scope.is_empty())
+            .then(|| Self::options_cache_key("tags", item_type, jsonb_key, access))
+            .flatten();
+        if let Some(cached) = self.cached_options(cache_key.as_ref()) {
+            return Ok(parse(&cached.values));
         }
 
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
+        let rows = access.rows();
+        let of_type = if item_type.is_empty() {
+            "TRUE".to_string()
+        } else {
+            format!("type = '{item_type}'")
+        };
         // key validated by is_valid_field_name above
         let list = self.item_reader(item_type, jsonb_key, FieldKind::List);
         let sql = format!(
@@ -1431,8 +1505,7 @@ impl GatherService {
              CROSS JOIN LATERAL jsonb_array_elements_text(\
                 CASE WHEN jsonb_typeof({list}) = 'array' THEN {list} ELSE '[]'::jsonb END\
              ) AS t(value) \
-             WHERE type = '{item_type}' \
-               AND status = 1{scope}"
+             WHERE {of_type}{rows}{scope}"
         );
 
         let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
@@ -1444,13 +1517,17 @@ impl GatherService {
             .fetch_all(&self.pool)
             .await
             .context("failed to fetch reachable tag IDs")?;
-
-        let tag_ids: HashSet<Uuid> = tag_strings
-            .iter()
-            .filter_map(|s| Uuid::parse_str(s).ok())
-            .collect();
-
-        Ok(Some(tag_ids))
+        let tag_ids = parse(&tag_strings);
+        if let Some(key) = cache_key {
+            self.distinct_values_cache.insert(
+                key,
+                Arc::new(OptionValues {
+                    values: tag_strings,
+                    more: false,
+                }),
+            );
+        }
+        Ok(tag_ids)
     }
 
     /// Load queries from database into memory cache.

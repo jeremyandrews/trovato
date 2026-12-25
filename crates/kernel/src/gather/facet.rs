@@ -1,0 +1,255 @@
+//! Which items the options of an exposed filter may come from (B436).
+//!
+//! A gather page's filter controls list values its items hold: the distinct
+//! values of a field, and the tags in use. A value can exist only in an item
+//! the viewer may not open (in a private group, unpublished, on a stage they
+//! do not read), and listing it would reveal what the results hide. So the
+//! options are drawn from the items the results may show this viewer:
+//! [`FacetAccess`] is that rule as SQL, built once per page by
+//! [`GatherService::facet_access`] from the builders the results use, and
+//! every option query adds it.
+
+use uuid::Uuid;
+
+use super::gather_service::GatherService;
+use super::handlers::is_safe_identifier;
+use super::types::{FilterOperator, QueryDefinition};
+use crate::access::ViewerFacts;
+use crate::access::decide::{ACCESS_CONTENT, has_permission};
+use crate::access::sql::{id_list, roles_may_grant};
+use crate::content::kind::{MEDIA_KIND, kinds_predicate};
+use crate::models::stage::LIVE_STAGE_ID;
+use crate::search::SearchVisibility;
+use crate::tap::UserContext;
+
+/// The items one viewer's filter options may come from, on the stages of one
+/// request.
+#[derive(Debug, Clone)]
+pub struct FacetAccess {
+    /// ` AND ...` over the `item` row: the kind, the stages and the access
+    /// rule. No parameters: every value is inlined, escaped by the query
+    /// builder.
+    rows: String,
+    /// Whether an option list read under this rule may be cached.
+    shareable: bool,
+}
+
+impl FacetAccess {
+    /// The conditions an option query adds, each led by ` AND `.
+    pub(super) fn rows(&self) -> &str {
+        &self.rows
+    }
+
+    /// This rule without the items of `types`: those on which a field an
+    /// option list reads is hidden from the viewer, in a gather of every type.
+    pub(crate) fn without_types(&self, types: &[&str]) -> Self {
+        let mut access = self.clone();
+        if types.iter().any(|t| !is_safe_identifier(t)) {
+            // Written into the SQL as a literal: no such type, no rows.
+            access.rows.push_str(" AND FALSE");
+        } else if !types.is_empty() {
+            access
+                .rows
+                .push_str(&format!(" AND item.type NOT IN ('{}')", types.join("', '")));
+        }
+        access
+    }
+
+    /// Whether an option list read under this rule may be kept and given to
+    /// whoever has the same rule. The rule's text is the whole of what a
+    /// viewer's grants decide (their id is in it only where an own item grant
+    /// reads it), except for two things that change under an unchanged text,
+    /// so neither is cached: a signed in viewer's group memberships, and the
+    /// rows a plugin decided for this viewer.
+    pub fn shareable(&self) -> bool {
+        self.shareable
+    }
+}
+
+/// The values an exposed filter offers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OptionValues {
+    /// The values, in order, at most the cap.
+    pub values: Vec<String>,
+    /// Whether more values exist than are listed.
+    pub more: bool,
+}
+
+/// The `status` a definition fixes for every visitor (a filter that is not
+/// exposed), as most listings of published content do.
+fn fixed_status(definition: &QueryDefinition) -> Option<i64> {
+    definition
+        .filters
+        .iter()
+        .find(|f| {
+            !f.exposed
+                && f.field == "status"
+                && f.table_alias.as_deref().is_none_or(|alias| alias == "item")
+                && matches!(f.operator, FilterOperator::Equals)
+        })
+        .and_then(|f| f.value.as_i64())
+}
+
+impl GatherService {
+    /// The rule for the options of `definition`'s exposed filters, for
+    /// `viewer` reading `stage_ids`: the kinds, the stages, the site rule and
+    /// the group predicate the results are read by.
+    ///
+    /// The rows a `tap_item_access` plugin may decide are put to the plugins
+    /// once, here, in one bounded batch
+    /// ([`crate::search::PLUGIN_REGION_LIMIT`]); past the bound all of them
+    /// are left out, so options go missing and none is revealed. A media
+    /// listing is read by the SQL media rule, which leaves out a media item
+    /// only a group or another stage opens.
+    ///
+    /// A `status` the definition fixes narrows the options too, so a listing
+    /// of published items never offers an editor the value of a draft.
+    ///
+    /// # Errors
+    ///
+    /// When the stages cannot be read for a gather that is not stage aware.
+    pub async fn facet_access(
+        &self,
+        definition: &QueryDefinition,
+        viewer: &UserContext,
+        stage_ids: &[Uuid],
+    ) -> anyhow::Result<FacetAccess> {
+        let facts = ViewerFacts::of(viewer);
+        let item_type = definition.item_type.as_deref();
+        // Written into the SQL as a literal below: no such type, no rows.
+        if item_type.is_some_and(|t| !is_safe_identifier(t)) {
+            return Ok(FacetAccess {
+                rows: " AND FALSE".to_string(),
+                shareable: false,
+            });
+        }
+        let mut visibility = match self.item_service() {
+            Some(items) => {
+                // A gather that is not stage aware lists every stage, and the
+                // rule still refuses what the viewer may not see on each.
+                let stages: Vec<Uuid> = if definition.stage_aware {
+                    stage_ids.to_vec()
+                } else {
+                    let view = items.stage_view().await?;
+                    view.stages().iter().map(|s| s.id).collect()
+                };
+                let queried = item_type.map(|t| vec![t.to_string()]);
+                items
+                    .item_visibility(viewer, &stages, &id_list(&[viewer.id]), queried.as_deref())
+                    .await
+            }
+            // A narrow test harness with no item service: published on Live.
+            None => SearchVisibility::public([LIVE_STAGE_ID]),
+        };
+
+        let status = fixed_status(definition);
+        // The results show an anonymous visitor no unpublished row unless a
+        // role or a group grants one (`GatherQueryBuilder::add_access_predicate`),
+        // whatever a plugin would answer; the options follow them.
+        let published_only = status == Some(1)
+            || (!viewer.authenticated
+                && !roles_may_grant(&facts, "view")
+                && !visibility
+                    .group
+                    .as_ref()
+                    .is_some_and(crate::group::GroupPredicate::may_allow_unpublished));
+        // A published item on Live is open to a holder of `access content`
+        // before any plugin is asked, so there is nothing to ask about.
+        if published_only
+            && has_permission(&facts, ACCESS_CONTENT)
+            && visibility.stage_ids.iter().all(|id| *id == LIVE_STAGE_ID)
+        {
+            visibility.plugins = None;
+        }
+
+        let without_plugins = visibility.item_rule_sql();
+        let mut rule = if visibility.plugins.is_some() {
+            let mut candidates = kinds_predicate(&definition.kinds);
+            if let Some(item_type) = item_type {
+                candidates.push_str(&format!(" AND item.type = '{item_type}'"));
+            }
+            if published_only {
+                candidates.push_str(" AND item.status = 1");
+            }
+            visibility
+                .item_rule_with_plugins(self.db(), &candidates)
+                .await
+        } else {
+            without_plugins.clone()
+        };
+        let shareable =
+            rule == without_plugins && (visibility.group.is_none() || !viewer.authenticated);
+
+        // The rule above decides content rows; media rows are decided by the
+        // media rule alone, as in the results.
+        if definition.kinds.iter().any(|k| k == MEDIA_KIND)
+            && let Some(media) = visibility
+                .site_rule
+                .as_ref()
+                .and_then(crate::access::sql::SiteRule::media_sql)
+        {
+            rule = format!("({rule} OR {media})");
+        }
+
+        let mut rows = format!(" AND {}", kinds_predicate(&definition.kinds));
+        if visibility.stage_ids.is_empty() {
+            rows.push_str(" AND FALSE");
+        } else {
+            rows.push_str(&format!(
+                " AND item.stage_id IN {}",
+                id_list(&visibility.stage_ids)
+            ));
+        }
+        if let Some(status) = status {
+            rows.push_str(&format!(" AND item.status = {status}"));
+        }
+        rows.push_str(&format!(" AND ({rule})"));
+        Ok(FacetAccess { rows, shareable })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn definition(filters: serde_json::Value) -> QueryDefinition {
+        serde_json::from_value(serde_json::json!({
+            "base_table": "item", "item_type": "page", "filters": filters
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn types_are_left_out_by_name_and_a_strange_name_leaves_out_everything() {
+        let access = FacetAccess {
+            rows: " AND TRUE".to_string(),
+            shareable: true,
+        };
+        assert_eq!(access.without_types(&[]).rows(), " AND TRUE");
+        assert_eq!(
+            access.without_types(&["page", "post"]).rows(),
+            " AND TRUE AND item.type NOT IN ('page', 'post')"
+        );
+        assert_eq!(
+            access.without_types(&["page", "x' OR 'a"]).rows(),
+            " AND TRUE AND FALSE"
+        );
+    }
+
+    #[test]
+    fn a_fixed_status_is_read_from_a_filter_no_visitor_sets() {
+        let fixed = definition(serde_json::json!([
+            { "field": "status", "operator": "equals", "value": 1 }
+        ]));
+        assert_eq!(fixed_status(&fixed), Some(1));
+        let exposed = definition(serde_json::json!([
+            { "field": "status", "operator": "equals", "value": 1, "exposed": true }
+        ]));
+        assert_eq!(fixed_status(&exposed), None);
+        let other = definition(serde_json::json!([
+            { "field": "status", "operator": "not_equals", "value": 1 }
+        ]));
+        assert_eq!(fixed_status(&other), None);
+    }
+}

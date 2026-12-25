@@ -309,9 +309,10 @@ Topic filter is:
       category: topics
 ```
 
-`category_select` draws the whole topic tree as a select, indented. Country and
-Language use `dynamic_options`: the choices are the values that occur in the
-data, so Country suggests every country as you type.
+`category_select` draws the topics in use, with their parents, as a select,
+indented. Country and Language use `dynamic_options`: the choices are the values
+that occur in the conferences, so Country suggests countries as you type. Both
+list only what comes from items the visitor may open.
 
 Type `Germany` in **Country** and click **Apply**. The address becomes:
 

@@ -60,6 +60,18 @@ fn admin_ctx() -> QueryContext {
     }
 }
 
+/// The rule an administrator's filter options are drawn by, on Live.
+async fn admin_facets(app: &TestApp) -> trovato_kernel::gather::FacetAccess {
+    let definition: QueryDefinition =
+        serde_json::from_value(serde_json::json!({ "item_type": ITEM_TYPE })).expect("definition");
+    let viewer = admin_ctx().viewer.expect("a viewer");
+    app.state
+        .gather()
+        .facet_access(&definition, &viewer, &[LIVE_STAGE_ID])
+        .await
+        .expect("facet access")
+}
+
 fn test_display() -> QueryDisplay {
     QueryDisplay {
         format: DisplayFormat::Table,
@@ -444,11 +456,11 @@ fn distinct_values_option_list_is_unwrapped_text() {
         let values = app
             .state
             .gather()
-            .fetch_distinct_values("fields.field_city", ITEM_TYPE)
+            .fetch_distinct_values("fields.field_city", ITEM_TYPE, &admin_facets(app).await)
             .await
             .expect("distinct values");
 
-        assert_eq!(values, vec!["Barga".to_string(), "Lucca".to_string()]);
+        assert_eq!(values.values, ["Barga", "Lucca"]);
     });
 }
 
@@ -477,11 +489,12 @@ fn faceted_distinct_values_unwraps_both_the_target_and_the_scope_field() {
                 &all_exposed,
                 "fields.field_city",
                 &active,
+                &admin_facets(app).await,
             )
             .await
             .expect("faceted distinct values");
 
-        assert_eq!(values, vec!["Barga".to_string(), "Lucca".to_string()]);
+        assert_eq!(values.values, ["Barga", "Lucca"]);
     });
 }
 
