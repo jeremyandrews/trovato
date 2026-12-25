@@ -1,0 +1,81 @@
+# Mail through Postmark (docs/deployment/mail-slot.md): enables the plugin and
+# stores its server token, which the site reads from its database. A server
+# refuses to start while SLOT_MAIL_TRANSPORT names a plugin that is not
+# enabled, so deploy.sh runs this before a site's first server, and
+# mail-setup.sh when a running site moves to Postmark or its token changes.
+# It takes the servers' own settings and Secret, with the built in transport
+# in place of the plugin it is here to enable.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mail-${RUN}
+  namespace: network
+  labels:
+    app.kubernetes.io/name: trovato
+    app.kubernetes.io/component: mail
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: trovato
+        app.kubernetes.io/component: mail
+    spec:
+      serviceAccountName: trovato
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        # Always repository@sha256:digest (mail-setup.sh); no CPU limit, the Job
+        # runs seconds (deploy/aws/.trivyignore.yaml).
+        - name: mail
+          image: ${IMAGE}
+          # The reference, never the token: the import reads the value from
+          # the environment, so it is in no file and on no command line.
+          command:
+            - sh
+            - -ec
+            - |
+              name=TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_MAIL_POSTMARK_SERVER_TOKEN_VALUE
+              if [ -z "$(printenv "$name")" ]; then echo "the Secret has no Postmark token (init-secrets.sh)" >&2; exit 1; fi
+              ./trovato plugin install trovato_mail_postmark
+              mkdir -p /tmp/mail
+              printf '%s\n' "key: plugin.trovato_mail_postmark.server_token" "value: env:$name" > /tmp/mail/variable.plugin.trovato_mail_postmark.server_token.yml
+              ./trovato config import /tmp/mail
+          envFrom:
+            - configMapRef:
+                name: trovato
+            - secretRef:
+                name: trovato
+          env:
+            - name: SLOT_MAIL_TRANSPORT
+              value: builtin
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: rds-ca
+          configMap:
+            name: rds-ca

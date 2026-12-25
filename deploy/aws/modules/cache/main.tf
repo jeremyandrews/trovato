@@ -21,7 +21,7 @@ resource "aws_elasticache_subnet_group" "this" {
 
 resource "aws_security_group" "cache" {
   name        = "${var.name}-cache"
-  description = "Valkey from the cluster's nodes only"
+  description = "Valkey from the cluster nodes only"
   vpc_id      = var.vpc_id
 }
 

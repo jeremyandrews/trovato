@@ -223,7 +223,8 @@ spec:
       containers:
         - name: alloy
           image: docker.io/grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74
-          args: ["run", "--server.http.listen-addr=0.0.0.0:12345", "--storage.path=/data", "--disable-reporting", "/etc/alloy"]
+          # experimental: foreach, which asks each server for the site's host (site.alloy).
+          args: ["run", "--stability.level=experimental", "--server.http.listen-addr=0.0.0.0:12345", "--storage.path=/data", "--disable-reporting", "/etc/alloy"]
           ports:
             - name: http
               containerPort: 12345

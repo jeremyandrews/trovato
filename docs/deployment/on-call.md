@@ -60,7 +60,8 @@ and still do. Readers of cached pages see nothing.
 ### WriteProbeFailing
 
 No server has been able to write to one store for ten minutes. The alert names
-it, `database` or `files`, whether or not a visitor tried.
+it, `database` or `files`, whether or not a visitor tried. This and OneServerCannotWrite
+need a kernel with the write probe (pull request 808): on an older one they never fire.
 
 - `database`: as WritesFailing. Status `storage-full` in `describe-db-instances`:
   raise it, `aws rds modify-db-instance --db-instance-identifier trovato
@@ -278,8 +279,8 @@ aws sns confirm-subscription --authenticate-on-unsubscribe true \
   --token 2336412f37...
 ```
 
-`--region` is the topic's own. For the page topics the mail arrives in Pushover, whose
-notification shows the address. Check, for each of the three regions, that every
+`--region` is the topic's own. The page topics' mail is in the mailbox that forwards to
+Pushover, and in the notification. Check, for each of the three regions, that every
 subscription says `true`:
 
 ```sh

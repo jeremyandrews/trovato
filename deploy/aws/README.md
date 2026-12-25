@@ -73,8 +73,9 @@ You also need:
 
 - a hardware security key for each admin (two admins at least, decision 8);
 - a Pushover account and app for each admin (https://pushover.net), with an
-  email alias set to **emergency priority** (Pushover: Settings, E-Mail
-  Aliases). These addresses are the `page_emails`;
+  email alias set to **emergency priority**, and a mail address of their own
+  that forwards to it (section 15, step 1). These forwarding addresses, not the
+  aliases, are the `page_emails`: Pushover drops the mail SNS sends;
 - a Postmark account with one server (https://postmarkapp.com, Basic, $15 a
   month for 10,000 mails), which every site mails through;
 - the Cloudflare zone for each site's host names;
@@ -187,7 +188,7 @@ password and share the password with the user". The AWS access portal URL is und
 Center, Settings ("AWS access portal URL").
 
 Each SNS subscription (`page_emails`, `morning_emails`) sends a confirmation
-email (for Pushover it arrives as a notification). **Do not click its link**:
+email (for a page it is in the forwarding mailbox, and a notification). **Do not click its link**:
 confirm it with the command in `docs/deployment/on-call.md`, "Joining", so
 that nobody who sees a later mail can unsubscribe you with its link.
 There are topics per account and region watched: management in
@@ -540,8 +541,13 @@ profile switch), render again and commit:
 
 ```sh
 deploy/aws/scripts/render-site.sh blog "$(kubectl -n blog get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
-kubectl apply -f deploy/aws/sites/blog/
+kubectl apply --server-side --force-conflicts -f deploy/aws/sites/blog/
 ```
+
+Server side, because the Deployment has two spread rules for the same key
+(zones), and a plain `kubectl apply` over a running Deployment merges the two
+into one that Kubernetes refuses (`minDomains` with `ScheduleAnyway`).
+`--force-conflicts` takes over the fields an earlier plain apply owned.
 
 Removing a site is not scripted, on purpose: its data is kept by versioning,
 backups and Vault Lock whatever is done. Scale it to zero
@@ -986,7 +992,7 @@ key that is not there:
 ```sh
 aws sso login --profile trovato-prod
 export AWS_PROFILE=trovato-prod
-deploy/aws/scripts/init-secrets.sh          # asks for the Postmark token
+deploy/aws/scripts/init-secrets.sh          # asks for the Postmark token; Valkey "already requires" its own: fine
 site=network
 image="$(kubectl --context trovato -n $site get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
 deploy/aws/scripts/render-site.sh $site "$image"
@@ -994,8 +1000,13 @@ git diff deploy/aws/sites/$site             # read it
 kubectl --context trovato apply -f deploy/aws/sites/$site/20-secrets.yaml
 kubectl --context trovato -n $site wait --for=condition=Ready externalsecret/trovato --timeout=5m
 deploy/aws/scripts/mail-setup.sh $site
-kubectl --context trovato apply -f deploy/aws/sites/$site/
+kubectl --context trovato apply --server-side --force-conflicts -f deploy/aws/sites/$site/
 ```
+
+`mail-setup.sh` says "Imported 0 config entities" when the site already holds
+this token: that is not a failure. The apply is server side for the reason in
+section 3. If the rendered manifests changed the Deployment, its servers are
+replaced one at a time.
 
 Then send a test mail: an admin's password reset is enough. Its delivery
 shows on the server's Activity page in Postmark. Last, take the old copy of
@@ -1047,7 +1058,8 @@ destroy the SES identities and the user `trovato-ses-smtp`. No site in Milan
 can be using them. To keep them, set `ses_enabled = true` first. To let them
 go, delete the user's keys before that apply: `init-secrets.sh` made them, tofu
 does not know them, and AWS refuses to delete a user that has one. Expect a
-morning email for each:
+morning email for each. The same plan destroys SES's configuration set and the
+`smtp-key-used-on-an-api` alert in three regions, which watched that user:
 
 ```sh
 aws sso login --profile trovato-prod
@@ -1338,7 +1350,7 @@ the site runs. If that apply stops because the account already has the role
    ```sh
    deploy/aws/scripts/render-site.sh network "$(kubectl --context trovato -n network get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
    git diff deploy/aws/sites/network          # read it
-   kubectl --context trovato apply -f deploy/aws/sites/network/
+   kubectl --context trovato apply --server-side --force-conflicts -f deploy/aws/sites/network/
    ```
 
 2. Make the load's token: sign in to the site as an administrator, open your
@@ -1431,15 +1443,24 @@ Three things send them:
 ### Setting them up, once
 
 1. **Pushover** (https://pushover.net, $4.99 once per person and kind of
-   phone). Each admin: install the app, sign in, and let it override the
+   phone; an account and licence you already have will do). Each admin: install the app, sign in, and let it override the
    phone's silent mode for high priority messages. The user key is on the page
    you see after signing in. One of you makes an application there named
    `trovato`; its page shows the API token. On that same first page, under
    "Your E-Mail Aliases", each admin makes two: one with **emergency**
-   priority, for `page_emails` in all three environments, and one with normal
-   priority, for `day_emails` in production's. Put them in the
-   `terraform.tfvars`, apply each environment, and confirm the subscriptions as
-   `docs/deployment/on-call.md`, "Joining", says.
+   priority, for pages, and one with normal priority, for the daytime alerts.
+
+   **Do not give AWS the aliases themselves.** Pushover's mail gateway
+   silently drops what SNS sends to an alias, the confirmation included. Make
+   an address of your own for each at a mail provider, with a rule there that
+   forwards what arrives to the matching alias. The page address goes in
+   `page_emails` in all three environments, the other in `day_emails` in
+   production's (empty: the daytime alerts go to `morning_emails`). Send each
+   address a mail from another account first: the phone must ring.
+
+   Put them in the `terraform.tfvars`, apply each environment, and confirm the
+   subscriptions as `docs/deployment/on-call.md`, "Joining", says; the mail to
+   confirm is in your mailbox too.
 2. **Grafana Cloud** (https://grafana.com, the free plan), a stack in the EU.
    Four values from it:
 
@@ -1454,8 +1475,8 @@ Three things send them:
    directly, which takes Cloudflare's addresses only. Read those of the two
    locations, Frankfurt and Paris, from
    https://allowlists.grafana.com/synthetics , put them in
-   `origin_checker_cidrs` in `envs/eu-south-1-prod/terraform.tfvars` (each with
-   `/32`) and apply. If they ever change, the `origin` check fails while the
+   `origin_checker_cidrs` in `envs/eu-south-1-prod/terraform.tfvars` (the list
+   gives each with its `/32`) and apply. If they ever change, the `origin` check fails while the
    site is fine: that would page, so Grafana's list is worth a look when it
    does.
 4. **The collector**, on the cluster. It asks for the `metrics:write` token
@@ -1467,7 +1488,9 @@ Three things send them:
    deploy/aws/scripts/setup-observability.sh https://prometheus-prod-NN-prod-eu-west-N.grafana.net/api/prom/push 1234567
    ```
 
-   Run it again with no arguments after adding a site.
+   Run it again with no arguments after adding a site. It reads each server's
+   `/metrics` by the site's own host name: a hosted network answers 404 to a
+   request that names a server by its address.
 5. **The rules and the checks.** The tokens are typed, never on the command
    line:
 
@@ -1478,6 +1501,7 @@ Three things send them:
    export AWS_PROFILE=trovato-management       # its state is kept there
    cd deploy/aws/observability
    export GRAFANA_URL=https://<stack>.grafana.net
+   export GRAFANA_SM_URL=https://synthetic-monitoring-api-<region>.grafana.net   # eu-west-2, for one
    read -rs "GRAFANA_AUTH?Service account token: " && export GRAFANA_AUTH
    read -rs "GRAFANA_SM_ACCESS_TOKEN?Synthetic Monitoring token: " && export GRAFANA_SM_ACCESS_TOKEN
    read -rs "TF_VAR_pushover_app_token?Pushover application token: " && export TF_VAR_pushover_app_token
@@ -1491,6 +1515,11 @@ Three things send them:
    tofu apply -var-file=../state.tfvars
    cd ../../..
    ```
+
+   `GRAFANA_SM_URL` is the Synthetic Monitoring address of the stack's own
+   region; Grafana's Synthetic Monitoring documentation lists one for each.
+   Without it the provider asks another region, and the apply stops at a 403
+   while it lists the probes.
 
    The prompts are zsh's; in bash write `read -rsp "Token: " GRAFANA_AUTH`.
    Commit `observability.auto.tfvars`: nothing in it is secret.
