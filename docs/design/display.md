@@ -1462,7 +1462,7 @@ the pins move together with the map and settle when it ends.
 `rem`), not the window's, so a list in a narrow region stacks. Beside its list
 the map is sticky inside the list's own grid: it stays in view while that list
 scrolls and stops at its end, under the sticky bar when it shows
-(`--sticky-bar-height`, set by `sticky-bar.js`). Stacked, the map is above its
+(`--layout-gap-top`, set by `sticky-bar.js`). Stacked, the map is above its
 list.
 
 **Paging.** With `load_more` a later page's rows join the list of their own

@@ -2305,10 +2305,10 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
        window beside it. */
     .map-list__map {
         position: sticky;
-        inset-block-start: calc(var(--sticky-bar-height, 0px) + 1rem);
+        inset-block-start: calc(var(--layout-gap-top, 0px) + 1rem);
     }
     .map-list__map .map__canvas {
-        max-block-size: calc(100vh - var(--sticky-bar-height, 0px) - 5rem);
+        max-block-size: calc(100vh - var(--layout-gap-top, 0px) - 5rem);
     }
 }
 
