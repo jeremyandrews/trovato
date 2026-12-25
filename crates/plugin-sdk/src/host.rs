@@ -1845,6 +1845,38 @@ pub fn group_info(_group_id: &str) -> Result<String, i32> {
     Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/group-api")]
+unsafe extern "C" {
+    #[link_name = "group-directory"]
+    fn __group_directory(t_ptr: i32, t_len: i32, out_ptr: i32, out_max: i32) -> i32;
+}
+
+/// The group directory as the acting user sees it on the current site
+/// (BG118): a JSON array of the group types the site sees, by label, each
+/// `{"machine_name", "label", "join_policy", "visibility", "groups"}`.
+/// `groups` is filled for the type named `type_name`, or for every type when
+/// it is empty, and is empty for the others, so a name of no type gives the
+/// types alone. A type's groups are those the user may view among its first
+/// 100 published groups, each `{"group_id", "title", "member_count",
+/// "content_count"}`. A reply larger than the buffer is
+/// [`ERR_SDK_OUTPUT_BUFFER_EXCEEDED`](crate::host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED),
+/// never cut short, so a caller whose whole directory overflows asks again a
+/// type at a time; a background principal gets
+/// [`ERR_GROUP_DENIED`](crate::host_errors::ERR_GROUP_DENIED).
+#[cfg(target_arch = "wasm32")]
+pub fn group_directory(type_name: &str) -> Result<String, i32> {
+    group_out(|o, m| unsafe {
+        __group_directory(type_name.as_ptr() as i32, type_name.len() as i32, o, m)
+    })
+}
+
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_directory(_type_name: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+
 /// Create a vocabulary owned by one owner of a type this plugin declares
 /// under `[[vocabulary_owners]]` (B108). Needs the `vocabulary` host
 /// interface.

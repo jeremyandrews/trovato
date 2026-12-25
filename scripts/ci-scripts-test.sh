@@ -910,6 +910,13 @@ if grep -q 'adding crates/kernel/tests/zz_recipe_check_test.rs changes the recip
 expect "recipe: a planner that splits the paths it finds fails" 1 recipe_with 'for m in $(find . -mindepth 2 -name Cargo.toml); do c=$(dirname "$m"); rm -rf "$c/tests" "$c/benches" "$c/examples" "$c/src/bin"; done && cargo chef prepare --recipe-path recipe.json'
 if grep -q 'deletes a/tests/kept.rs' "$WORK/out"; then pass "recipe: and what it deleted is named"; else fail "recipe: and what it deleted is named"; sed 's/^/     /' "$WORK/out"; fi
 if grep -q 'adding crates/ci-tools/src/main.rs changes the recipe' "$WORK/out"; then pass "recipe: a new main binary the image does not build is named"; else fail "recipe: a new main binary the image does not build is named"; sed 's/^/     /' "$WORK/out"; fi
+# Planners of its own, not edits of the Dockerfile's: the first keeps every
+# field, the second deletes one's name from any table.
+no_targets='rm -rf crates/*/tests crates/*/benches crates/*/examples crates/*/src/bin crates/ci-tools/src/main.rs plugins/*/tests benchmarks/*/tests'
+expect "recipe: a planner that keeps the descriptive manifest fields fails" 1 recipe_with "$no_targets && cargo chef prepare --recipe-path recipe.json"
+if grep -q "editing a manifest's description changes the recipe" "$WORK/out"; then pass "recipe: and the field is named"; else fail "recipe: and the field is named"; sed 's/^/     /' "$WORK/out"; fi
+expect "recipe: a planner that deletes those names from every table fails" 1 recipe_with "$no_targets && find . -name Cargo.toml -exec sed -i.orig '/^readme *=/d' {} + && cargo chef prepare --recipe-path recipe.json"
+if grep -q "what add_feature does" "$WORK/out"; then pass "recipe: and the feature it lost is named"; else fail "recipe: and the feature it lost is named"; sed 's/^/     /' "$WORK/out"; fi
 expect "recipe: a recipe that never changes fails" 1 recipe_with 'true cargo chef prepare; echo x > recipe.json'
 expect "recipe: a Dockerfile with no planner stage fails" 1 "$ROOT/scripts/ci-check-docker-recipe.sh" /dev/null
 
@@ -2505,11 +2512,11 @@ expect "registries: a comment passes" 0 reg '        # image: postgres:16 was he
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
 
-# ── ci-check-cache-env (B575an) ─────────────────────────────────────────────
-# The Flake gate's rust-cache step sees the CARGO and RUST variables Build
-# tests' does, or its key is one nothing saves. Each case edits a copy of the
-# real workflows with sed; one that changed nothing fails, and so does one that
-# fails for any reason but the finding it is for.
+# ── ci-check-cache-env (B575an, B575az) ─────────────────────────────────────
+# The Flake gate's and Cluster's rust-cache steps see the CARGO and RUST
+# variables Build tests' does, or their key is one nothing saves. Each case
+# edits a copy of the real workflows with sed; one that changed nothing fails,
+# and so does one that fails for any reason but the finding it is for.
 
 # cache_env <name> <file> <sed expression> <finding>
 cache_env() {
@@ -2530,13 +2537,17 @@ cache_env() {
 gate_yml=.github/workflows/flake-gate.yml
 expect "cache env: the repository passes" 0 "$CI_CHECK_CACHE_ENV"
 cache_env "the gate without RUST_TOOLCHAIN fails" "$gate_yml" '/^  RUST_TOOLCHAIN:/d' \
-  "variable RUST_TOOLCHAIN is not set for the Flake gate"
+  "variable RUST_TOOLCHAIN is not set for job flake-gate"
 cache_env "the gate with another toolchain fails" "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/' \
-  "variable RUST_TOOLCHAIN is \`1.0.0\` for the Flake gate"
+  "variable RUST_TOOLCHAIN is \`1.0.0\` for job flake-gate"
 cache_env "the gate installing another toolchain fails" "$gate_yml" 's/^\( *toolchain:\) .*/\1 1.0.0/' \
   "job flake-gate installs the toolchain \`1.0.0\`"
 cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
-  CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for the Flake gate"
+  CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for job flake-gate"
+cache_env "Cluster with another variable fails" .github/workflows/ci.yml "/^  cluster:/,/^  rollback:/s/^      RUST_LOG: warn$/      RUST_LOG: info/" \
+  "variable RUST_LOG is \`info\` for job cluster"
+cache_env "Cluster asking for a cache of its own fails" .github/workflows/ci.yml "/^  cluster:/,/^  rollback:/s/^          shared-key:/          key:/" \
+  "input shared-key is not set for job cluster"
 cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
   "rust-toolchain.toml's channel is \`1.0.0\`"
 expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
