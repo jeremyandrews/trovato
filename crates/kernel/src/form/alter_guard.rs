@@ -70,30 +70,57 @@ fn same_kind(a: &ElementType, b: &ElementType) -> bool {
     }
 }
 
-/// Every element of `elements`, children included, by name, with the name
-/// of its parent (`None` at the top).
+/// Where an element sits: its name, and how many elements of that name come
+/// before it, depth first. A setting of kind secret is a fieldset holding a
+/// password input of the same name, so a name alone is not enough.
+type Place<'a> = (&'a str, usize);
+
+/// Every element of `elements`, children included, depth first, with its
+/// place and its parent's (`None` at the top).
 fn flatten<'a>(
     elements: &'a BTreeMap<String, FormElement>,
-    parent: Option<&'a str>,
-    out: &mut Vec<(&'a str, Option<&'a str>, &'a FormElement)>,
+    parent: Option<Place<'a>>,
+    seen: &mut HashMap<&'a str, usize>,
+    out: &mut Vec<(Place<'a>, Option<Place<'a>>, &'a FormElement)>,
 ) {
     for (name, element) in elements {
-        out.push((name.as_str(), parent, element));
-        flatten(&element.children, Some(name.as_str()), out);
+        let count = seen.entry(name.as_str()).or_default();
+        let place = (name.as_str(), *count);
+        *count += 1;
+        out.push((place, parent, element));
+        flatten(&element.children, Some(place), seen, out);
     }
 }
 
-/// The element named `name` anywhere under `elements`.
+/// The element at `place` under `elements`: the one named `place.0` with
+/// `place.1` elements of that name before it, depth first.
 fn find_mut<'a>(
     elements: &'a mut BTreeMap<String, FormElement>,
-    name: &str,
+    place: Place<'_>,
 ) -> Option<&'a mut FormElement> {
-    if elements.contains_key(name) {
-        return elements.get_mut(name);
+    let mut before = place.1;
+    find_nth(elements, place.0, &mut before)
+}
+
+/// The element named `name` once `before` (counted down) earlier ones have
+/// been passed, depth first.
+fn find_nth<'a>(
+    elements: &'a mut BTreeMap<String, FormElement>,
+    name: &str,
+    before: &mut usize,
+) -> Option<&'a mut FormElement> {
+    for (key, element) in elements.iter_mut() {
+        if key == name {
+            if *before == 0 {
+                return Some(element);
+            }
+            *before -= 1;
+        }
+        if let Some(found) = find_nth(&mut element.children, name, before) {
+            return Some(found);
+        }
     }
-    elements
-        .values_mut()
-        .find_map(|element| find_mut(&mut element.children, name))
+    None
 }
 
 /// Remove the occurrences of each kernel element name past the number the
@@ -201,12 +228,12 @@ pub(crate) fn guard(plugin: &str, kernel: &Form, mut altered: Form) -> Form {
     }
 
     let mut built = Vec::new();
-    flatten(&kernel.elements, None, &mut built);
-    let names: HashSet<&str> = built.iter().map(|(name, _, _)| *name).collect();
+    flatten(&kernel.elements, None, &mut HashMap::new(), &mut built);
+    let names: HashSet<&str> = built.iter().map(|((name, _), _, _)| *name).collect();
 
     // A kernel element a plugin added again elsewhere is kept once.
     let mut left: HashMap<String, usize> = HashMap::new();
-    for (name, _, _) in &built {
+    for ((name, _), _, _) in &built {
         *left.entry((*name).to_string()).or_default() += 1;
     }
     let mut dropped = Vec::new();
@@ -217,17 +244,18 @@ pub(crate) fn guard(plugin: &str, kernel: &Form, mut altered: Form) -> Form {
 
     // Parents before children, so a removed fieldset is back before its
     // removed children are put back into it.
-    for (name, parent, ours) in &built {
-        let Some(theirs) = find_mut(&mut altered.elements, name) else {
+    for (place, parent, ours) in &built {
+        let name = place.0;
+        let Some(theirs) = find_mut(&mut altered.elements, *place) else {
             refused("it removed an element the kernel built", name);
             let mut restored = (*ours).clone();
             restored.children.clear();
             match parent.and_then(|p| find_mut(&mut altered.elements, p)) {
                 Some(parent) => {
-                    parent.children.insert((*name).to_string(), restored);
+                    parent.children.insert(name.to_string(), restored);
                 }
                 None => {
-                    altered.elements.insert((*name).to_string(), restored);
+                    altered.elements.insert(name.to_string(), restored);
                 }
             }
             continue;
@@ -467,5 +495,32 @@ mod tests {
         for id in ["item_page_edit", "trovato_contact_message", "users_list"] {
             assert!(!is_account_form(id), "{id}");
         }
+    }
+
+    /// A secret setting is a fieldset holding a password input of the same
+    /// name. Left as it is, it stays a fieldset with a password inside; a
+    /// plugin that turns the inner password into text gets it back.
+    #[test]
+    fn a_fieldset_holding_an_element_of_its_own_name_keeps_both() {
+        let kernel = Form::new("plugin_settings_form__p").element(
+            "secret",
+            FormElement::fieldset()
+                .child("secret", FormElement::password().title("New value"))
+                .child("secret.clear", FormElement::checkbox().title("Clear")),
+        );
+        let same = guard("p", &kernel, kernel.clone());
+        assert_eq!(
+            serde_json::to_value(&same).unwrap(),
+            serde_json::to_value(&kernel).unwrap()
+        );
+
+        let theirs = altered(&kernel, |f| {
+            f["elements"]["secret"]["children"]["secret"]["type"] = "textfield".into();
+        });
+        let kept = guard("p", &kernel, theirs);
+        assert_eq!(
+            serde_json::to_value(&kept).unwrap(),
+            serde_json::to_value(&kernel).unwrap()
+        );
     }
 }
