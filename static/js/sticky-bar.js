@@ -51,6 +51,8 @@ if (bar && header && "IntersectionObserver" in window) {
 
   const pad = () => {
     root.style.scrollPaddingTop = bar.hidden ? "" : `${inner.offsetHeight}px`;
+    // What else sticks to the top of the window (a list's map) clears it.
+    root.style.setProperty("--layout-gap-top", bar.hidden ? "0px" : `${inner.offsetHeight}px`);
   };
 
   const show = (visible) => {

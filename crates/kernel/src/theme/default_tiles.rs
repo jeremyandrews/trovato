@@ -68,6 +68,19 @@ pub(crate) fn check(
     Ok(())
 }
 
+/// Hold `tenant`'s tile names until `tx` ends: whoever adds a tile looks for
+/// its name first, and two at once would both find it free.
+pub(crate) async fn lock_names(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('theme_tiles_placed:' || $1::text))")
+        .bind(tenant)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Give `tenant` each of `tiles` it has never been given, on the live stage.
 /// A tile of the same name the site made itself is left as it is.
 pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> anyhow::Result<()> {
@@ -76,10 +89,7 @@ pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> 
     }
     let mut tx = pool.begin().await?;
     // Two saves at once must not both read the list before either writes it.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('theme_tiles_placed:' || $1::text))")
-        .bind(tenant)
-        .execute(&mut *tx)
-        .await?;
+    lock_names(&mut tx, tenant).await?;
     let mut placed: Vec<String> =
         crate::models::SiteConfig::get_own_for_tenant(&mut *tx, PLACED_KEY, tenant)
             .await?

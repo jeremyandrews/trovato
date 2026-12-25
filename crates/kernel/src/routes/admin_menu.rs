@@ -66,7 +66,7 @@ const CORE_PLUGIN: &str = "core";
 /// `footer_menu`). A site can hold links under any other name and this screen
 /// will list that menu, but it cannot invent a place for the theme to render it,
 /// so these two are the ones it always offers.
-const THEME_MENUS: [&str; 2] = ["main", "footer"];
+pub(crate) const THEME_MENUS: [&str; 2] = ["main", "footer"];
 
 /// How deep the indented tree renders before it stops descending.
 ///

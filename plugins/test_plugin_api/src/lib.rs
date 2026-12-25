@@ -361,6 +361,45 @@ fn map_markup(height: &str) -> String {
     )
 }
 
+/// The same four places as cards tied to a map, and a fifth card with no
+/// place, written to the kernel's markup contract (B628,
+/// `docs/design/display.md`, "A list with its map", whose example this is).
+fn map_cards_markup() -> String {
+    let mut cards = String::new();
+    for (n, (name, lat, lon)) in PLACES.iter().enumerate() {
+        let name = escape(name);
+        let number = n + 1;
+        cards.push_str(&format!(
+            "<li class=\"map-list__card\" data-map-card data-number=\"{number}\" \
+             data-name=\"{name}\" data-lat=\"{lat}\" data-lon=\"{lon}\">\
+             <span class=\"map-list__number\">{number}</span>\
+             <div class=\"map-list__body\"><h2>{name}</h2>\
+             <div class=\"map-list__actions\">\
+             <button type=\"button\" class=\"map-list__show\" data-map-show hidden>Show on map\
+             <span class=\"visually-hidden\">: {name}</span></button>\
+             <details class=\"look-maps\" data-behaviour=\"open_in_maps\">\
+             <summary class=\"look-maps__button\"><span class=\"look-maps__label\">Directions</span>\
+             <span class=\"visually-hidden\">: {name}</span></summary>\
+             <div class=\"look-maps__menu\"><ul class=\"look-maps__links\">\
+             <li><a class=\"look-maps__link\" \
+             href=\"https://www.google.com/maps/dir/?api=1&amp;destination={lat},{lon}&amp;travelmode=driving\" \
+             rel=\"noopener\">Google Maps<span class=\"visually-hidden\">: {name}</span></a></li>\
+             </ul></div></details></div></div></li>"
+        ));
+    }
+    let number = PLACES.len() + 1;
+    format!(
+        "<div class=\"map-lists\"><div class=\"map-list\" data-map-list>\
+         <div class=\"map map--large map-list__map\" data-behaviour=\"map\" role=\"region\" \
+         aria-label=\"Map: places to visit\" hidden></div>\
+         <ol class=\"map-list__cards\" role=\"list\">{cards}\
+         <li class=\"map-list__card\" data-map-card data-number=\"{number}\">\
+         <span class=\"map-list__number\">{number}</span>\
+         <div class=\"map-list__body\"><h2>A walk without an address</h2></div></li>\
+         </ol></div></div>"
+    )
+}
+
 /// Markup that only looks like a map to a pattern over text: the map in a
 /// comment, inside another attribute's value and in a template's inert
 /// content. A browser builds no map from any of it.
@@ -371,7 +410,8 @@ const NOT_A_MAP: &str = "<!-- <div data-behaviour=\"map\"></div> -->\
 /// A themed page with a map of four places ([`map_markup`]). With
 /// `?missing` the same page answers 404; with `?not-a-map` it holds only
 /// [`NOT_A_MAP`]; with `?far` the map comes after many paragraphs, well
-/// below the window; with `?small` it is drawn at the small height.
+/// below the window; with `?small` it is drawn at the small height; with
+/// `?cards` the places are cards tied to the map ([`map_cards_markup`]).
 fn show_map(request: &ApiRequest) -> ApiResponse {
     let height = if request.query.contains_key("small") {
         "small"
@@ -380,6 +420,8 @@ fn show_map(request: &ApiRequest) -> ApiResponse {
     };
     let map = if request.query.contains_key("not-a-map") {
         NOT_A_MAP.to_string()
+    } else if request.query.contains_key("cards") {
+        map_cards_markup()
     } else {
         map_markup(height)
     };

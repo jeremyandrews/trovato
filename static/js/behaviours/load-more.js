@@ -4,6 +4,53 @@
 // selector), moving focus to the first new row and recounting the gather's
 // result summary. Without this module it is an ordinary link to the next
 // page.
+
+/**
+ * A later page's section joined to those here: its rows to the list of the
+ * same group, or, of a group within one already here, the section after that
+ * group's last, without the headings already over it. Returns what was
+ * added; nothing for a group new at every level, which goes at the end.
+ */
+function joinSection(here, section) {
+  const path = (s) => JSON.parse(s.dataset.group || "[]");
+  const same = here.find((s) => s.dataset.group === section.dataset.group);
+  const list = same?.querySelector("[data-rows-list]");
+  const from = section.querySelector("[data-rows-list]");
+  if (list && from) {
+    const items = [...from.children];
+    numberOn(list, items);
+    list.append(...items);
+    return items;
+  }
+  const group = path(section);
+  for (let depth = group.length - 1; depth > 0; depth -= 1) {
+    const within = JSON.stringify(group.slice(0, depth));
+    const last = here.filter((s) => JSON.stringify(path(s).slice(0, depth)) === within).at(-1);
+    if (!last) continue;
+    const headings = [...section.querySelectorAll(":scope > .spread__group-heading")];
+    const own = group.slice(depth).filter((label) => label !== null).length;
+    headings.slice(0, Math.max(0, headings.length - own)).forEach((heading) => heading.remove());
+    last.after(section);
+    return [section];
+  }
+  return [];
+}
+
+/**
+ * `items` about to join `list` numbered on from its last row, when its rows
+ * are numbered (`data-rows-numbered`): in `data-number` and on the row.
+ */
+function numberOn(list, items) {
+  if (!list.hasAttribute("data-rows-numbered")) return;
+  let number = Number.parseInt(list.lastElementChild?.dataset.number, 10) || 0;
+  for (const item of items) {
+    number += 1;
+    item.dataset.number = String(number);
+    const shown = item.querySelector("[data-row-number]");
+    if (shown) shown.textContent = String(number);
+  }
+}
+
 // Only a page of this site is loaded in place: a link elsewhere is followed.
 for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
   const target = link.dataset.target && document.querySelector(link.dataset.target);
@@ -20,8 +67,17 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
       if (!response.ok) throw new Error(String(response.status));
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const rows = page.querySelector(link.dataset.target);
-      const nodes = rows ? [...rows.children] : [];
+      let nodes = rows ? [...rows.children] : [];
       const added = [];
+      // Sections that each hold a list (`[data-rows-section]`, the `map`
+      // spread's): the rows of a group already here join its list, wherever
+      // it is, and only a new group is appended.
+      nodes = nodes.filter((node) => {
+        if (!node.hasAttribute?.("data-rows-section")) return true;
+        const joined = joinSection([...target.children].filter((s) => s.hasAttribute("data-rows-section")), node);
+        added.push(...joined);
+        return joined.length === 0;
+      });
       // A spread's rows sit in a list or table inside the target: the next
       // page's first list or table continues the last one here when it is
       // the same kind (no group heading between them), so the rows stay one

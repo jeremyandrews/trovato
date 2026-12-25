@@ -675,6 +675,36 @@ session cookie, maintenance mode, the update check, audit handling, items per
 page, view counting and `robots.txt` stay the network's, on the main site's
 own settings page.
 
+## A site's own tiles
+
+A site's owner manages what stands in each region of the site's pages at
+`/admin/structure/tiles` on the site's own host (**Structure > Tiles**): add a
+tile, change it, move it to another region, reorder it by weight, hide it with
+the **Active** box, or delete it. An AI agent reads the tiles over MCP with
+`tile_list` and `tile_get`, and proposes a change with `tile_create`,
+`tile_update` and `tile_delete`. All of it takes `administer site tiles`,
+which every site's `owner` role holds; give it to another role of the site
+with `trovato site role add <site> <role> --permission "administer site
+tiles"`.
+
+- **What can be chosen.** The regions of the site's theme, the text formats
+  the person may use, and the gathers, menus and content types the site has.
+  The chat type is offered only while visitor chat is allowed. A tile that
+  names something no longer offered keeps it, marked, until another is chosen.
+- **The machine name** is used once on a site, and never changes. Two sites
+  may use the same one.
+- **A text format the owner may not use.** A tile the network placed in
+  `full_html`, say, can be moved, relabelled, hidden or deleted, and its body,
+  format and type stay as they are.
+- **A gather** runs as the visitor who sees the page. Placing it in a tile
+  shows nobody what they may not see.
+- **The theme's own tiles** are placed once. One the owner deletes or hides
+  stays that way when the theme is saved again or changed.
+
+A change shows on the next page and reaches no other site. Limits by path and
+role, and a gather tile's layout (`spread`, `row`, `offset`), have no field;
+one that an import set is kept when the tile is saved.
+
 ## A site's own item types and text formats
 
 Every site inherits the network's item types and text formats. A site may
@@ -865,8 +895,8 @@ What a load changes:
   is not in the directory. To take a tile off the page (a chat box in the
   sidebar, say), sign in on the network's address, open **Structure > Tiles**,
   find its row (the chat box's type is `chat`), choose **Delete** and confirm.
-  The tile form has no switch that only hides a tile. A menu link is deleted
-  the same way, from its menu under **Structure > Menus**.
+  To hide a tile and keep it, choose **Edit** instead, untick **Active** and
+  save. A menu link is deleted from its menu under **Structure > Menus**.
 
 Before the first load, check the contact address, `hosting@trovato.site`. It
 is the one value meant to be changed, and it is in three places: the two
