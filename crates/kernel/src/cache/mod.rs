@@ -137,7 +137,10 @@ impl CacheLayer {
 
     async fn get_one(&self, key: &str, versioned: bool) -> Option<String> {
         let span = cache_span("cache.get", key);
-        let found = self.get_inner(key, versioned).instrument(span.clone()).await;
+        let found = self
+            .get_inner(key, versioned)
+            .instrument(span.clone())
+            .await;
         span.record("cache.hit", found.is_some());
         found
     }
@@ -266,7 +269,9 @@ impl CacheLayer {
                 .invoke_async::<bool>(&mut conn)
                 .await
         } else {
-            conn.set_ex::<_, _, ()>(key, value, ttl).await.map(|()| true)
+            conn.set_ex::<_, _, ()>(key, value, ttl)
+                .await
+                .map(|()| true)
         };
         match stored {
             Ok(true) => {}

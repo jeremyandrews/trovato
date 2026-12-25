@@ -27,7 +27,8 @@ use uuid::Uuid;
 
 use crate::config::MailConfig;
 use crate::services::email::{
-    Attachment, EmailService, MailSecret, SECRET_MARKER, SITE_URL_MARKER, is_later_secret, resolve_base,
+    Attachment, EmailService, MailSecret, SECRET_MARKER, SITE_URL_MARKER, is_later_secret,
+    resolve_base,
 };
 use crate::services::mail_transport::{MailTransport, OutgoingMail, TransportError};
 
@@ -633,8 +634,11 @@ impl MailWorker {
         let mut stats = DrainStats::default();
 
         if row.secret.as_ref().is_some_and(is_later_secret) {
-            self.release(&[row.id], Some("left for a worker of the later release that queued it"))
-                .await;
+            self.release(
+                &[row.id],
+                Some("left for a worker of the later release that queued it"),
+            )
+            .await;
             return Ok(stats);
         }
 
