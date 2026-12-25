@@ -747,7 +747,11 @@ async fn may_open(state: &AppState, user: &UserContext, form_state: &FormState) 
             .unwrap_or(false);
     }
     if let Some(item_type) = &form_state.item_type {
-        return user.can(&format!("create {item_type} content"));
+        return state
+            .items()
+            .may_create_type(item_type, user, false)
+            .await
+            .unwrap_or(false);
     }
     // Any other form: the state was built for this user, which is the check.
     true

@@ -1,17 +1,56 @@
 {% extends "page--admin.html" %}
+{% import "admin/macros/form.html" as form %}
 
 {% block page_title %}{{ t(s="Customise {name}", name=theme.name) }}{% endblock page_title %}
+
+{% block head %}
+<link rel="stylesheet" href="/static/css/admin-font-specimens.css?v={{ asset_version() }}">
+{% endblock head %}
 
 {% block content %}
 <p><a href="/admin/appearance">{{ t(s="Back to the themes") }}</a></p>
 <h2>{{ theme.name }}</h2>
 {% if theme.for_line %}<p>{{ t(s="For: {who}", who=theme.for_line) }}</p>{% endif %}
 
-<div id="appearance-status" role="status" class="customise-status"{% if refusal %} data-message="{{ t(s="Nothing was saved.") }} {{ refusal }}"{% elif message %} data-message="{{ t(s=message) }}"{% endif %}></div>
-{% if refusal %}<noscript><p class="notice">{{ t(s="Nothing was saved.") }} {{ refusal }}</p></noscript>{% elif message %}<noscript><p class="notice">{{ t(s=message) }}</p></noscript>{% endif %}
+<div id="appearance-status" role="status" class="customise-status"{% if refusal %} data-message="{{ t(s="Nothing was saved.") }} {{ refusal }}"{% elif message %} data-message="{{ t(s=message) }}{% if code_switched %} {{ t(s=type.note) }}{% endif %}"{% endif %}></div>
+{% if refusal %}<noscript><p class="notice">{{ t(s="Nothing was saved.") }} {{ refusal }}</p></noscript>{% elif message %}<noscript><p class="notice">{{ t(s=message) }}{% if code_switched %} {{ t(s=type.note) }}{% endif %}</p></noscript>{% endif %}
 
 {% if confirm_form %}{{ confirm_form | safe }}{% endif %} {# SAFE: drawn by the form renderer from a kernel built Form #}
 
 {{ form | safe }} {# SAFE: drawn by the form renderer from a kernel built Form #}
+
+{#- The customise screen's Header and images group. It stands after the
+    screen's form, which its radio buttons join by `form`, because the images
+    are a form of their own (routes::admin_theme_images). -#}
+<section class="admin-card" aria-labelledby="group-header">
+    <h3 id="group-header">{{ t(s="Header and images") }}</h3>
+    {% if header.header_style %}
+    {{ form::picks(name="header_style", legend=t(s="Header"), choices=header.header_style, thumbs=thumbs, form=form_id) }}
+    {% endif %}
+    {% if header.featured_images %}
+    {{ form::picks(name="featured_images", legend=t(s="Photos in lists of posts"), choices=header.featured_images, thumbs=thumbs, form=form_id) }}
+    {% endif %}
+    <h4>{{ t(s="Logo and images") }}</h4>
+    {% if not is_current %}
+    <p>{{ t(s="Images are added to the theme your site uses. Use this theme first, then add its images here.") }}</p>
+    {% elif images_form %}
+    <p>{{ t(s="Images are saved on their own, by Save images. Save your other changes on this page first, or they are lost.") }}</p>
+    {{ images_form | safe }} {# SAFE: drawn by the form renderer from a kernel built Form #}
+    {% else %}
+    <p>{{ t(s="Uploading a logo, a header image or a favicon needs the Media plugin, which is off.") }}</p>
+    {% endif %}
+</section>
+
+<div class="action-bar">
+    {% if is_current %}
+    <button class="button button--primary" type="submit" form="{{ form_id }}" name="op" value="save">{{ t(s="Save") }}</button>
+    {% else %}
+    <button class="button button--primary" type="submit" form="{{ form_id }}" name="op" value="save_use">{{ t(s="Save and use this theme") }}</button>
+    <button class="button button--secondary" type="submit" form="{{ form_id }}" name="op" value="save">{{ t(s="Save for later") }}</button>
+    {% endif %}
+    <button class="button button--secondary" type="submit" form="{{ form_id }}" name="op" value="discard" formnovalidate>{{ t(s="Discard") }}</button>
+    <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}&amp;confirm=reset">{{ t(s="Reset to theme defaults") }}</a>
+</div>
+
 <script src="/static/js/customise.js?v={{ asset_version() }}" defer></script>
 {% endblock content %}

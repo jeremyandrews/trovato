@@ -6,11 +6,11 @@
 {% block page_actions %}{{ list::add_link(url="/admin/people/roles/add", label=t(s="Add role")) }}{% endblock page_actions %}
 
 {% block content %}
-<p>{{ t(s="Assign the permissions themselves on the permissions screen, which is a grid of every role against every permission.") }} <a href="/admin/people/permissions">{{ t(s="Go to the permissions") }}</a></p>
+<p>{% if on_site %}{{ t(s="What a role may do is set on its permissions page.") }}{% else %}{{ t(s="Assign the permissions themselves on the permissions screen, which is a grid of every role against every permission.") }}{% endif %} <a href="/admin/people/permissions">{{ t(s="Go to the permissions") }}</a></p>
 
 {% if roles %}
 <div class="table-scroll" role="region" aria-labelledby="roles-caption" tabindex="0">
-    <table class="table">
+    <table class="table{% if on_site %} table--stack{% endif %}">
         <caption id="roles-caption">{{ t(s="Roles and their members") }}</caption>
         <thead>
             <tr>
@@ -25,7 +25,11 @@
             {% for role in roles %}
             <tr>
                 <th scope="row">
+                    {% if role.can_edit %}
                     <a id="row-{{ role.id }}" href="/admin/people/roles/{{ role.id }}/edit">{{ role.name }}</a>
+                    {% else %}
+                    <span id="row-{{ role.id }}">{{ role.name }}</span>
+                    {% endif %}
                     {% if role.is_admin %}
                     <span class="badge">{{ t(s="Administrator role") }}</span>
                     {% endif %}
@@ -34,12 +38,20 @@
                     {% endif %}
                 </th>
                 <td><code>{{ role.machine_name }}</code></td>
-                <td><a href="/admin/people/permissions">{{ role.permissions }}</a></td>
+                <td><a href="{{ role.permissions_url }}">{{ role.permissions }}</a></td>
                 <td>{{ role.members }}</td>
                 <td class="operations">
+                    {% if role.can_edit %}
                     {{ list::row_action(href="/admin/people/roles/" ~ role.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ role.id, row_id="row-" ~ role.id) }}
-                    {% if not role.built_in %}
+                    {% endif %}
+                    {% if role.can_delete %}
                     {{ list::delete_link(href="/admin/people/roles/" ~ role.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ role.id, row_id="row-" ~ role.id) }}
+                    {% elif role.kept == "read_only" %}
+                    <span class="operations__note operations__note--below">{{ t(s="Read only: this is what the site's background work may do.") }}</span>
+                    {% elif role.kept == "not_covered" %}
+                    <span class="operations__note operations__note--below">{{ t(s="You cannot rename or delete a role carrying permissions you do not hold.") }}</span>
+                    {% elif role.kept == "every_site" %}
+                    <span class="operations__note operations__note--below">{{ t(s="Not deletable: every site has this role.") }}</span>
                     {% else %}
                     <span class="operations__note">{{ t(s="Not deletable: the kernel refers to the anonymous and authenticated roles by id.") }}</span>
                     {% endif %}

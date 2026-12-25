@@ -280,6 +280,11 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `oauth_client_revoke` | destructive | `administer oauth clients` |
 | `oauth_registration_set` | write | `administer oauth clients` |
 | `oauth_consent_revoke` | destructive | `access content` (the caller's own consents only) |
+| `role_list` | read | `administer users`; on a site's own host `administer site members`, that site's own roles only |
+| `role_create` | write | as `role_list` (the every permission setting: an administrator of the network, never on a site) |
+| `role_update` | write | as `role_list` (on a site, a role whose permissions the caller all holds, never `system`) |
+| `role_permissions_set` | write | as `role_list` (only permissions the caller holds; on a site, never `system`, nothing network only, and not what `owner` always keeps) |
+| `role_delete` | destructive | as `role_list` (a role whose permissions the caller all holds, and none the site keeps) |
 | `user_unlock` | write | `administer users`; on a site's own host `administer site members`, over that site's accounts (an account whose permissions the caller all holds) |
 | `user_password_reset_send` | write | `administer site members`, on a site's own host only (the same accounts) |
 | `site_settings_get` | read | `administer site settings`, on a site's own host only |

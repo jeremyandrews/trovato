@@ -206,7 +206,7 @@ tower-sessions-redis-store = "0.16"
 # TLS on rustls with the aws-lc-rs provider, which has the X25519MLKEM768 hybrid
 # key exchange that ring lacks (kernel `tls` module). Managed Redis and Postgres
 # take only encrypted connections (BG16, docs/design/production-hosting.md).
-fred = { version = "10", features = ["subscriber-client", "enable-rustls"] }
+fred = { version = "10", features = ["subscriber-client", "enable-rustls", "custom-reconnect-errors"] }
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "json", "chrono", "uuid"] }
 sea-query = { version = "0.32", features = ["backend-postgres", "with-uuid"] }
 wasmtime = "51.0.2"

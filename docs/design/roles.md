@@ -94,6 +94,19 @@ nothing a visitor or account holds. A site role's storage key
 Renaming a site's label never touches a network role: `Role::update` writes only
 rows with `tenant_id IS NULL`.
 
+A site's owner manages these roles on the site's own host (BG145). The role
+screens and the role tools act on the network's roles for a holder of
+`administer users` and, on a site's own host, on that site's for a holder of
+`administer site members`; the tools (`tools::role_ops`) decide who may change
+what, by `people::Authority`, so a form and an MCP client meet one set of
+rules. The site's writes are in `services::site_roles`, shared with `trovato
+site role`, and record the security events the network's do. Refused there for
+every caller: a network only permission, `administer site members` for an
+implicit role, and taking from `owner` what it always keeps
+(`site_roles::OWNER_KEEPS`). A label is checked against the site's other roles
+under an advisory lock instead of a unique index, because labels that were the
+same before stay.
+
 ## Migration
 
 `20261231003401_incompatible_role_machine_names.sql` adds `machine_name`,

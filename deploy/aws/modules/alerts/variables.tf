@@ -23,9 +23,9 @@ variable "operator_role_patterns" {
 }
 
 variable "smtp_user_name" {
-  description = "The SES SMTP user: any AWS API use of its key pages."
+  description = "The SES SMTP user, any AWS API use of whose key pages. Null: SES is off here and there is no such rule."
   type        = string
-  default     = "trovato-ses-smtp"
+  default     = null
 }
 
 variable "page_emails" {
@@ -36,6 +36,12 @@ variable "page_emails" {
 
 variable "morning_emails" {
   description = "Addresses for morning items."
+  type        = list(string)
+  default     = []
+}
+
+variable "drill_role_patterns" {
+  description = "Session ARN patterns of the restore drill's role (modules/drills). It deletes the database copy it made, drill-*, which alerts nobody; anything else it changes or tries to pages."
   type        = list(string)
   default     = []
 }

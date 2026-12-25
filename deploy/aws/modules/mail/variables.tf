@@ -16,9 +16,3 @@ variable "smtp_user_name" {
   type    = string
   default = "trovato-ses-smtp"
 }
-
-variable "scratch" {
-  description = "The scratch environment: destroy deletes the user and its key."
-  type        = bool
-  default     = false
-}

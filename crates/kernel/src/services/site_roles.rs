@@ -26,21 +26,36 @@
 //! These functions take a pool, not the server's state, so `trovato site`
 //! calls the same ones the admin screens do. Each bumps the generations it
 //! affects; a caller holding a [`crate::permissions::PermissionService`]
-//! clears its own copy at once with `invalidate_all`.
+//! clears its own copy at once with `clear_local_tenant`.
+//!
+//! A site's roles are changed in two ways (BG145). The command line names a
+//! site and a role by their machine names ([`add_role`],
+//! [`remove_permissions`], [`delete_role`]). The site's own role screens and
+//! the role tools (`tools::role_ops`) act on one role of one site by its id
+//! ([`create_site_role`], [`rename_site_role`], [`set_site_role_grants`],
+//! [`delete_site_role`]). Both write through the same functions here, so both
+//! meet the same refusals ([`RoleRefused`]) and leave the same security
+//! events the network's roles do. Who may make a change is the caller's
+//! question ([`crate::services::people::Authority`]).
 
 use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::audit::SecurityEventKind;
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
+use crate::i18n::UiMessage;
 use crate::middleware::SiteRateLimits;
 use crate::models::Role;
-use crate::models::role::is_network_only;
 use crate::models::role::well_known::{
     ANONYMOUS_MACHINE_NAME, ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_LABEL, AUTHENTICATED_MACHINE_NAME,
     AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_LABEL,
 };
+use crate::models::role::{GrantDiff, site_role_may_hold};
 use crate::models::tenant::{DEFAULT_TENANT_ID, Tenant};
+use crate::services::audit::AuditTrail;
+use crate::services::people::ADMINISTER_SITE_MEMBERS;
+use crate::services::role::{grants_event_in, record_grants, record_role, role_event};
 
 /// The site role every site's creator holds: everything on the site's
 /// content, its members and its groups.
@@ -189,14 +204,93 @@ fn validate_role_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The longest a site role's label may be, in characters.
+pub const LABEL_MAX: usize = 255;
+
+/// What a site's [`OWNER`] role always holds: without the first its holders
+/// cannot open the admin, and without the second nobody could give either
+/// back.
+pub const OWNER_KEEPS: [&str; 2] = ["access administration pages", ADMINISTER_SITE_MEMBERS];
+
+/// Why a change to a site's role was refused: what the caller asked for, not
+/// a failure of the database. The command line prints it, and the tools and
+/// screens show it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RoleRefused {
+    /// The site has no such role: also the answer for a role of the network
+    /// or of another site.
+    #[error("no such role")]
+    NotFound,
+    /// The label cannot be the role's.
+    #[error("{}", english(.0))]
+    Label(UiMessage),
+    /// The machine name cannot be a new role's.
+    #[error("{}", english(.0))]
+    MachineName(UiMessage),
+    /// The role may not gain or lose this permission.
+    #[error("{0}")]
+    Permission(String),
+    /// The role is one the site keeps, or keeps as it is.
+    #[error("{0}")]
+    Kept(String),
+}
+
+/// `message` in the words it was written in, its values filled in.
+pub(crate) fn english(message: &UiMessage) -> String {
+    message.text(None, "en")
+}
+
 /// Refuse every network only permission in `permissions`.
 fn refuse_network_only(tenant: Uuid, permissions: &[&str]) -> Result<()> {
-    // `use <format>` for a format the site owns is its own, not the network's.
-    if let Some(p) = permissions
-        .iter()
-        .find(|p| is_network_only(p) && !crate::models::role::is_site_format_permission(tenant, p))
-    {
-        bail!("{p:?} is a network permission and no site role may hold it");
+    if let Some(p) = permissions.iter().find(|p| !site_role_may_hold(tenant, p)) {
+        return Err(RoleRefused::Permission(format!(
+            "{p:?} is a network permission and no site role may hold it"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Whether the role `machine_name` always keeps `permission` ([`OWNER_KEEPS`]).
+pub fn always_keeps(machine_name: &str, permission: &str) -> bool {
+    machine_name == OWNER && OWNER_KEEPS.contains(&permission)
+}
+
+/// Whether the role `machine_name` may never be given `permission`: an
+/// implicit role is held by everyone it names, so managing the site's members
+/// is never its.
+pub fn never_holds(machine_name: &str, permission: &str) -> bool {
+    is_implicit(machine_name) && permission == ADMINISTER_SITE_MEMBERS
+}
+
+/// Refuse giving `add` to, or taking `remove` from, the site's role
+/// `machine_name`, whoever asks: a network only permission, a permission
+/// under the name it had before it was renamed, managing members to an
+/// implicit role, and what the [`OWNER`] role always keeps.
+///
+/// # Errors
+///
+/// [`RoleRefused::Permission`].
+pub fn refuse_grants(
+    tenant: Uuid,
+    machine_name: &str,
+    add: &[&str],
+    remove: &[&str],
+) -> Result<()> {
+    refuse_network_only(tenant, add)?;
+    refuse_renamed(add)?;
+    if let Some(p) = add.iter().find(|p| never_holds(machine_name, p)) {
+        return Err(RoleRefused::Permission(format!(
+            "{p:?} cannot be given to {machine_name:?}, which everyone it names holds"
+        ))
+        .into());
+    }
+    if let Some(p) = remove.iter().find(|p| always_keeps(machine_name, p)) {
+        return Err(RoleRefused::Permission(format!(
+            "a site's {OWNER:?} role always keeps {p:?}, so that someone can always manage \
+             the site"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -219,7 +313,7 @@ pub async fn find_site(pool: &PgPool, machine_name: &str) -> Result<Tenant> {
 fn refuse_renamed(permissions: &[&str]) -> Result<()> {
     for p in permissions {
         if let Some(current) = crate::models::role::renamed_site_permission(p) {
-            bail!("{p:?} is now {current:?}");
+            return Err(RoleRefused::Permission(format!("{p:?} is now {current:?}")).into());
         }
     }
     Ok(())
@@ -233,9 +327,14 @@ pub async fn create_role_in(
     name: &str,
     permissions: &[&str],
 ) -> Result<Uuid> {
-    Ok(create_role_counted_in(conn, tenant, name, permissions)
-        .await?
-        .id)
+    // Site creation's own roles, which the site's creation stands for.
+    let audit = AuditTrail::disabled();
+    Ok(
+        create_role_counted_in(conn, &audit, tenant, name, permissions)
+            .await?
+            .role
+            .id,
+    )
 }
 
 /// What [`add_role_counted`] did: the role, and how many of the permissions
@@ -248,62 +347,155 @@ pub struct RoleGrantsAdded {
     pub added: u64,
 }
 
+/// What [`create_role_counted_in`] did, for the rows written once it commits.
+struct RoleAdded {
+    role: Role,
+    /// Whether this made the role, rather than finding it.
+    created: bool,
+    diff: GrantDiff,
+}
+
+/// A role of the site as a write on it reads it, its label as
+/// [`Role::name`].
+const ROLE_COLUMNS: &str = "id, machine_name, COALESCE(local_name, machine_name) AS name, \
+     created, is_admin, tenant_id";
+
 /// [`create_role_in`], counting the grants it wrote.
 async fn create_role_counted_in(
     conn: &mut sqlx::PgConnection,
+    audit: &AuditTrail,
     tenant: Uuid,
     name: &str,
     permissions: &[&str],
-) -> Result<RoleGrantsAdded> {
+) -> Result<RoleAdded> {
     validate_role_name(name)?;
-    refuse_network_only(tenant, permissions)?;
-    refuse_renamed(permissions)?;
+    refuse_grants(tenant, name, permissions, &[])?;
     // A role of the site with this machine name is the role meant, whatever
     // its storage key is (a migrated site role keeps the key it was created
     // under): its permissions are added to rather than a second one made.
-    let existing: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
-            .bind(tenant)
-            .bind(name)
-            .fetch_optional(&mut *conn)
-            .await
-            .context("failed to look for the site role")?;
-    if let Some(id) = existing {
-        let mut added = 0;
-        for permission in permissions {
-            if crate::models::Role::add_permission(&mut *conn, id, permission).await? {
-                added += 1;
-            }
+    let (role, created) = match role_by_name_in(conn, tenant, name).await? {
+        Some(role) => (role, false),
+        None => {
+            let label = implicit_label(name).unwrap_or(name);
+            (
+                insert_role_in(conn, audit, tenant, name, label).await?,
+                true,
+            )
         }
-        return Ok(RoleGrantsAdded { id, added });
-    }
+    };
+    let diff = change_grants_in(conn, audit, tenant, &role, permissions, &[]).await?;
+    Ok(RoleAdded {
+        role,
+        created,
+        diff,
+    })
+}
+
+/// Insert the site's role `machine_name`, holding nothing, on `conn` with its
+/// `role.created`.
+async fn insert_role_in(
+    conn: &mut sqlx::PgConnection,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    machine_name: &str,
+    label: &str,
+) -> Result<Role> {
     // An existing row of the storage name is this site's role only when it
     // belongs to this site: a network role that happens to hold the name is
     // never updated, so it can never be given the site role's permissions.
-    let id: Option<Uuid> = sqlx::query_scalar(
+    let role = sqlx::query_as::<_, Role>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO roles (id, name, tenant_id, local_name, machine_name) \
          VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
-         WHERE roles.tenant_id = EXCLUDED.tenant_id RETURNING id",
-    )
+         WHERE roles.tenant_id = EXCLUDED.tenant_id RETURNING {ROLE_COLUMNS}"
+    )))
     .bind(Uuid::now_v7())
-    .bind(storage_name(tenant, name))
+    .bind(storage_name(tenant, machine_name))
     .bind(tenant)
-    .bind(implicit_label(name).unwrap_or(name))
-    .bind(name)
+    .bind(label)
+    .bind(machine_name)
     .fetch_optional(&mut *conn)
     .await
-    .context("failed to create the site role")?;
-    let id = id.with_context(|| {
-        format!("the role name {name:?} is taken by a network role on this install")
+    .context("failed to create the site role")?
+    .with_context(|| {
+        format!("the role name {machine_name:?} is taken by a network role on this install")
     })?;
-    let mut added = 0;
-    for permission in permissions {
-        if crate::models::Role::add_permission(&mut *conn, id, permission).await? {
-            added += 1;
+    audit
+        .security_in(
+            conn,
+            role_event(SecurityEventKind::RoleCreated, role.id, &role.name),
+        )
+        .await?;
+    Ok(role)
+}
+
+/// Give `add` to and take `remove` from the site's role `role` on `conn`, with
+/// the `role.permissions_changed` naming what changed. Every grant and
+/// revocation on a site's role goes through here, so through
+/// [`refuse_grants`].
+async fn change_grants_in(
+    conn: &mut sqlx::PgConnection,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    role: &Role,
+    add: &[&str],
+    remove: &[&str],
+) -> Result<GrantDiff> {
+    refuse_grants(tenant, &role.machine_name, add, remove)?;
+    let mut diff = GrantDiff::default();
+    for permission in add {
+        if Role::add_permission(&mut *conn, role.id, permission).await? {
+            diff.granted.push((*permission).to_string());
         }
     }
-    Ok(RoleGrantsAdded { id, added })
+    for permission in remove {
+        if Role::remove_permission(&mut *conn, role.id, permission).await? {
+            diff.revoked.push((*permission).to_string());
+        }
+    }
+    grants_event_in(audit, conn, role.id, &role.name, &diff).await?;
+    Ok(diff)
+}
+
+/// The site's own role named `machine_name`, locked until `conn`'s
+/// transaction ends; `None` when it has none.
+async fn role_by_name_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    machine_name: &str,
+) -> Result<Option<Role>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ROLE_COLUMNS} FROM roles WHERE tenant_id = $1 AND machine_name = $2 FOR UPDATE"
+    )))
+    .bind(tenant)
+    .bind(machine_name)
+    .fetch_optional(conn)
+    .await
+    .context("failed to look for the site role")
+}
+
+/// The site's own role `id`, locked as [`role_by_name_in`] does. A role of
+/// the network or of another site is [`RoleRefused::NotFound`], as one that
+/// does not exist is.
+async fn role_by_id_in(conn: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) -> Result<Role> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ROLE_COLUMNS} FROM roles WHERE tenant_id = $1 AND id = $2 \
+         AND machine_name IS NOT NULL FOR UPDATE"
+    )))
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+    .context("failed to look for the site role")?
+    .ok_or_else(|| RoleRefused::NotFound.into())
+}
+
+/// What follows a committed change to a site's roles: every server drops what
+/// it cached of the site's permissions, and the edge cache what it keeps, a
+/// page cached for a visitor the role no longer lets see it included.
+fn roles_changed(tenant: Uuid) {
+    bump_tenant(CacheKind::Permissions, tenant);
+    crate::edge_cache::purge_everything();
 }
 
 /// Seed [`SEEDED_ROLES`] on a new site and make `owner` a member holding
@@ -356,11 +548,23 @@ pub async fn add_role_counted(
     permissions: &[&str],
 ) -> Result<RoleGrantsAdded> {
     let tenant = find_site(pool, machine_name).await?;
+    let audit = AuditTrail::offline(pool.clone()).await;
     let mut tx = pool.begin().await?;
-    let added = create_role_counted_in(&mut tx, tenant.id, name, permissions).await?;
+    let RoleAdded {
+        role,
+        created,
+        diff,
+    } = create_role_counted_in(&mut tx, &audit, tenant.id, name, permissions).await?;
     tx.commit().await?;
     bump_tenant(CacheKind::Permissions, tenant.id);
-    Ok(added)
+    if created {
+        record_role(&audit, "create", role.id, &role.name).await;
+    }
+    record_grants(&audit, role.id, &role.name, &diff).await;
+    Ok(RoleGrantsAdded {
+        id: role.id,
+        added: diff.granted.len() as u64,
+    })
 }
 
 /// One of a site's own roles and the permissions stored for it, as
@@ -421,7 +625,7 @@ pub async fn list_role_grants(
 /// Why `name` may not be deleted from a site, `None` when it may: every site
 /// has its [`SEEDED_ROLES`] and its [`IMPLICIT_ROLES`], which the rest of
 /// the kernel names.
-fn kept_role(name: &str) -> Option<&'static str> {
+pub fn kept_role(name: &str) -> Option<&'static str> {
     if SEEDED_ROLES.iter().any(|(seeded, _)| *seeded == name) {
         Some("every site has it from its creation, and site creation and membership name it")
     } else if is_implicit(name) {
@@ -446,19 +650,37 @@ pub async fn delete_role(pool: &PgPool, machine_name: &str, name: &str) -> Resul
         );
     }
     let tenant = find_site(pool, machine_name).await?;
+    let audit = AuditTrail::offline(pool.clone()).await;
+    let mut tx = pool.begin().await?;
+    let role = role_by_name_in(&mut tx, tenant.id, name)
+        .await?
+        .with_context(|| format!("no role {name:?} on site {machine_name}"))?;
+    delete_in(tx, &audit, tenant.id, &role).await
+}
+
+/// Delete `role`, locked by `tx`, with its `role.deleted`, and commit.
+async fn delete_in(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    role: &Role,
+) -> Result<()> {
     // Its grants and assignments go by the foreign keys' cascade.
-    let deleted = sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND machine_name = $2")
-        .bind(tenant.id)
-        .bind(name)
-        .execute(pool)
+    sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(role.id)
+        .execute(&mut *tx)
         .await
-        .context("failed to delete the role")?
-        .rows_affected();
-    if deleted == 0 {
-        bail!("no role {name:?} on site {machine_name}");
-    }
-    bump_tenant(CacheKind::Permissions, tenant.id);
-    crate::edge_cache::purge_everything();
+        .context("failed to delete the role")?;
+    audit
+        .security_in(
+            &mut tx,
+            role_event(SecurityEventKind::RoleDeleted, role.id, &role.name),
+        )
+        .await?;
+    tx.commit().await?;
+    roles_changed(tenant);
+    record_role(audit, "delete", role.id, &role.name).await;
     Ok(())
 }
 
@@ -476,24 +698,316 @@ pub async fn remove_permissions(
     permissions: &[&str],
 ) -> Result<u64> {
     let tenant = find_site(pool, machine_name).await?;
-    let role = role_on_site(pool, tenant.id, name)
+    let audit = AuditTrail::offline(pool.clone()).await;
+    let mut tx = pool.begin().await?;
+    let role = role_by_name_in(&mut tx, tenant.id, name)
         .await?
         .with_context(|| format!("no role {name:?} on site {machine_name}"))?;
-    let removed =
-        sqlx::query("DELETE FROM role_permissions WHERE role_id = $1 AND permission = ANY($2)")
-            .bind(role)
-            .bind(permissions)
-            .execute(pool)
-            .await
-            .context("failed to remove the role's permissions")?
-            .rows_affected();
-    if removed == 0 {
+    let diff = change_grants_in(&mut tx, &audit, tenant.id, &role, &[], permissions).await?;
+    tx.commit().await?;
+    if diff.is_empty() {
         return Ok(0);
     }
-    bump_tenant(CacheKind::Permissions, tenant.id);
-    // A page cached for a visitor the role no longer lets see it.
-    crate::edge_cache::purge_everything();
-    Ok(removed)
+    roles_changed(tenant.id);
+    record_grants(&audit, role.id, &role.name, &diff).await;
+    Ok(diff.revoked.len() as u64)
+}
+
+/// One of a site's own roles as its role screens and tools show it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SiteRole {
+    /// The role, its label as [`Role::name`].
+    #[sqlx(flatten)]
+    pub role: Role,
+    /// How many people hold it: the site's active members it is assigned to,
+    /// never a service account. 0 for an implicit role, which nobody is
+    /// assigned.
+    pub members: i64,
+    /// Its permissions, sorted by byte order.
+    pub permissions: Vec<String>,
+}
+
+/// The site `tenant`'s own roles by label, or only the role `id`. A role of
+/// the network or of another site is never read, whatever its id.
+///
+/// # Errors
+///
+/// When the roles cannot be read.
+pub async fn site_roles(pool: &PgPool, tenant: Uuid, id: Option<Uuid>) -> Result<Vec<SiteRole>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ROLE_COLUMNS}, \
+                (SELECT COUNT(*) FROM user_tenant_role utr \
+                 JOIN user_tenant ut ON ut.user_id = utr.user_id \
+                   AND ut.tenant_id = utr.tenant_id AND ut.is_active \
+                 JOIN users u ON u.id = utr.user_id AND u.service_kind IS NULL \
+                 WHERE utr.role_id = roles.id AND utr.tenant_id = roles.tenant_id) AS members, \
+                ARRAY(SELECT p.permission::text FROM role_permissions p \
+                      WHERE p.role_id = roles.id ORDER BY p.permission COLLATE \"C\") \
+                  AS permissions \
+         FROM roles WHERE tenant_id = $1 AND machine_name IS NOT NULL \
+           AND ($2::uuid IS NULL OR id = $2) \
+         ORDER BY lower(COALESCE(local_name, machine_name)), id"
+    )))
+    .bind(tenant)
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the site's roles")
+}
+
+/// What is wrong with `label` (already trimmed) as the label of the site's
+/// role `editing`, or of a new one; `None` when nothing is. A label is
+/// refused when another role of the site has it. Labels that were the same
+/// before stay: no index says they differ.
+///
+/// # Errors
+///
+/// When the site's roles cannot be read.
+pub async fn label_problem<'e, E: sqlx::PgExecutor<'e>>(
+    conn: E,
+    tenant: Uuid,
+    editing: Option<Uuid>,
+    label: &str,
+) -> Result<Option<UiMessage>> {
+    if label.is_empty() {
+        return Ok(Some(UiMessage::new("Role name is required.")));
+    }
+    if label.chars().count() > LABEL_MAX {
+        return Ok(Some(
+            UiMessage::new("A role's label is at most {max} characters long.")
+                .arg("max", LABEL_MAX.to_string()),
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Ok(Some(UiMessage::new(
+            "A role's label cannot hold line breaks or other control characters.",
+        )));
+    }
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM roles WHERE tenant_id = $1 \
+           AND COALESCE(local_name, machine_name) = $2 AND ($3::uuid IS NULL OR id <> $3))",
+    )
+    .bind(tenant)
+    .bind(label)
+    .bind(editing)
+    .fetch_one(conn)
+    .await
+    .context("failed to look for a role with the label")?;
+    Ok(taken.then(|| UiMessage::new("A role named '{name}' already exists.").arg("name", label)))
+}
+
+/// What is wrong with `machine_name` for a new role of the site, `None` when
+/// nothing is.
+///
+/// # Errors
+///
+/// When the site's roles cannot be read.
+pub async fn machine_name_problem<'e, E: sqlx::PgExecutor<'e>>(
+    conn: E,
+    tenant: Uuid,
+    machine_name: &str,
+) -> Result<Option<UiMessage>> {
+    if !crate::models::role::is_valid_machine_name(machine_name) {
+        return Ok(Some(UiMessage::new(
+            "A machine name is lowercase letters, digits and underscores.",
+        )));
+    }
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM roles WHERE tenant_id = $1 AND machine_name = $2)",
+    )
+    .bind(tenant)
+    .bind(machine_name)
+    .fetch_one(conn)
+    .await
+    .context("failed to look for a role with the machine name")?;
+    Ok(taken.then(|| {
+        UiMessage::new("A role with the machine name '{name}' already exists.")
+            .arg("name", machine_name)
+    }))
+}
+
+/// Let one change at a time name a role of the site, until `conn`'s
+/// transaction ends: no index refuses a label twice, so the check and the
+/// write that relies on it must not have another's between them.
+async fn lock_labels(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(9403, hashtext($1::text))")
+        .bind(tenant)
+        .execute(conn)
+        .await
+        .context("failed to lock the site's role labels")?;
+    Ok(())
+}
+
+/// Create a role of the site's own, holding nothing, with its `role.created`.
+/// `label` is trimmed.
+///
+/// # Errors
+///
+/// [`RoleRefused`] when either name cannot be the role's, or a statement's
+/// failure; then nothing is written.
+pub async fn create_site_role(
+    pool: &PgPool,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    machine_name: &str,
+    label: &str,
+) -> Result<Role> {
+    let label = label.trim();
+    let mut tx = pool.begin().await?;
+    lock_labels(&mut tx, tenant).await?;
+    if let Some(problem) = label_problem(&mut *tx, tenant, None, label).await? {
+        return Err(RoleRefused::Label(problem).into());
+    }
+    if let Some(problem) = machine_name_problem(&mut *tx, tenant, machine_name).await? {
+        return Err(RoleRefused::MachineName(problem).into());
+    }
+    let role = insert_role_in(&mut tx, audit, tenant, machine_name, label).await?;
+    tx.commit().await?;
+    roles_changed(tenant);
+    record_role(audit, "create", role.id, &role.name).await;
+    Ok(role)
+}
+
+/// Refuse a change to the site's [`SYSTEM`] role, which its people see and do
+/// not change.
+///
+/// # Errors
+///
+/// [`RoleRefused::Kept`].
+pub fn refuse_read_only(machine_name: &str) -> Result<()> {
+    if machine_name == SYSTEM {
+        return Err(RoleRefused::Kept(READ_ONLY.to_string()).into());
+    }
+    Ok(())
+}
+
+/// Why the [`SYSTEM`] role is not changed from the site.
+pub const READ_ONLY: &str = "The system role is read only: it is what the site's background work \
+                             may do, and the network's operator sets it.";
+
+/// Change the label of the site's role `id`, with its `role.changed`. `label`
+/// is trimmed. The machine name stays, so nothing that refers to the role is
+/// affected. The label it already has is no change and no event.
+///
+/// # Errors
+///
+/// [`RoleRefused`], or a statement's failure; then nothing is written.
+pub async fn rename_site_role(
+    pool: &PgPool,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    id: Uuid,
+    label: &str,
+) -> Result<Role> {
+    let label = label.trim();
+    let mut tx = pool.begin().await?;
+    lock_labels(&mut tx, tenant).await?;
+    let mut role = role_by_id_in(&mut tx, tenant, id).await?;
+    refuse_read_only(&role.machine_name)?;
+    if role.name == label {
+        return Ok(role);
+    }
+    if let Some(problem) = label_problem(&mut *tx, tenant, Some(id), label).await? {
+        return Err(RoleRefused::Label(problem).into());
+    }
+    sqlx::query("UPDATE roles SET local_name = $3 WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .bind(label)
+        .execute(&mut *tx)
+        .await
+        .context("failed to change the role's label")?;
+    role.name = label.to_string();
+    audit
+        .security_in(
+            &mut tx,
+            role_event(SecurityEventKind::RoleChanged, role.id, &role.name),
+        )
+        .await?;
+    tx.commit().await?;
+    roles_changed(tenant);
+    record_role(audit, "update", role.id, &role.name).await;
+    Ok(role)
+}
+
+/// Make each role in `desired` hold exactly the permissions beside it among
+/// `rendered`, and leave every other permission it holds as it is, as
+/// [`Role::set_permissions_within`] does for the network's roles. The roles'
+/// grants and their `role.permissions_changed` commit together.
+///
+/// # Errors
+///
+/// [`RoleRefused`], or a statement's failure; then no role changed.
+pub async fn set_site_role_grants(
+    pool: &PgPool,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    desired: &[(Uuid, Vec<String>)],
+    rendered: &std::collections::HashSet<String>,
+) -> Result<()> {
+    let mut desired: Vec<&(Uuid, Vec<String>)> = desired.iter().collect();
+    // Two saves lock the roles in one order.
+    desired.sort_by_key(|(id, _)| *id);
+    let mut tx = pool.begin().await?;
+    let mut changes = Vec::new();
+    for (id, wanted) in desired {
+        let role = role_by_id_in(&mut tx, tenant, *id).await?;
+        refuse_read_only(&role.machine_name)?;
+        let current = Role::get_permissions(&mut *tx, role.id).await?;
+        let (add, remove) = grants_within(&current, wanted, rendered);
+        let add: Vec<&str> = add.iter().map(String::as_str).collect();
+        let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
+        let diff = change_grants_in(&mut tx, audit, tenant, &role, &add, &remove).await?;
+        changes.push((role, diff));
+    }
+    tx.commit().await?;
+    if changes.iter().any(|(_, diff)| !diff.is_empty()) {
+        roles_changed(tenant);
+    }
+    for (role, diff) in &changes {
+        record_grants(audit, role.id, &role.name, diff).await;
+    }
+    Ok(())
+}
+
+/// What makes a role holding `current` hold exactly `wanted` among `within`:
+/// the permissions to add and to remove, none of them outside `within`.
+pub fn grants_within(
+    current: &[String],
+    wanted: &[String],
+    within: &std::collections::HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let (mut add, mut remove) = crate::models::role::permission_diff(current, wanted);
+    add.retain(|p| within.contains(p));
+    remove.retain(|p| within.contains(p));
+    (add, remove)
+}
+
+/// Delete the site's role `id`, one the site added, with its `role.deleted`:
+/// its grants and every assignment of it go with it, and the accounts and
+/// their other roles stay.
+///
+/// # Errors
+///
+/// [`RoleRefused`], or a statement's failure; then nothing is written.
+pub async fn delete_site_role(
+    pool: &PgPool,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    id: Uuid,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let role = role_by_id_in(&mut tx, tenant, id).await?;
+    if let Some(why) = kept_role(&role.machine_name) {
+        return Err(RoleRefused::Kept(kept_words(&role.name, why)).into());
+    }
+    delete_in(tx, audit, tenant, &role).await
+}
+
+/// The sentence that refuses deleting the role labelled `label`, for the
+/// reason [`kept_role`] gives.
+pub fn kept_words(label: &str, why: &str) -> String {
+    format!("{label:?} cannot be deleted: {why}.")
 }
 
 /// The id of the site's own role named `name`, `None` when it has none. A
@@ -1112,6 +1626,7 @@ fn old_permission_name(current: &str) -> Option<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::models::role::is_network_only;
 
     /// The BG69 migration renames exactly the permissions the code knows as
     /// renamed, each to its current name, which is a kernel permission.

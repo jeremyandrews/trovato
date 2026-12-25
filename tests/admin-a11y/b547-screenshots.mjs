@@ -38,7 +38,7 @@ async function stickyBar(browser, on) {
   // Wait for the save's redirect, or closing the page could cancel it.
   await Promise.all([
     page.waitForURL(/said=saved/),
-    page.locator('form.customise button[name="op"]').first().click(),
+    page.locator('button[name="op"][value^="save"]').first().click(),
   ]);
   await context.close();
 }

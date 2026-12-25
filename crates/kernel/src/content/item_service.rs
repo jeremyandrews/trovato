@@ -20,6 +20,7 @@ use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
+use crate::models::item::{DecidedOn, MovedSinceRead};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
 use crate::models::{CreateItem, Item, ItemRevision, SiteConfig, UpdateItem};
@@ -492,6 +493,10 @@ pub const RETENTION_BATCH: i64 = 200;
 /// Batches of items one retention run deletes at most.
 pub const RETENTION_ROUNDS: usize = 10;
 
+/// Times a save of a moderated item is decided at most, counting the first.
+/// Each repeat means another save of the same item landed in between.
+const SAVE_ATTEMPTS: u32 = 5;
+
 /// What one [`ItemService::enforce_retention`] run deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetentionOutcome {
@@ -536,6 +541,14 @@ pub enum WriteDenied {
         from: String,
         /// The state the write asked for.
         to: String,
+    },
+    /// The type's moderation workflow is not valid or is not stored, so
+    /// nothing says which transitions its items may make.
+    Workflow {
+        /// The workflow the type names.
+        id: String,
+        /// Everything that keeps it from being used.
+        problems: Vec<String>,
     },
     /// The write would change the item's own comment override, and the user
     /// does not hold [`SET_ITEM_COMMENT_STATUS`].
@@ -595,6 +608,12 @@ impl std::fmt::Display for WriteDenied {
                     label(to)
                 )
             }
+            Self::Workflow { id, problems } => write!(
+                f,
+                "the moderation workflow '{id}' of this content type cannot be used until it is \
+                 corrected: {}",
+                problems.join("; ")
+            ),
             Self::ForwardWithMove => write!(
                 f,
                 "save the stage move separately from a draft saved over a published item"
@@ -617,6 +636,15 @@ impl std::fmt::Display for WriteDenied {
 }
 
 impl std::error::Error for WriteDenied {}
+
+impl From<moderation::Refusal> for WriteDenied {
+    fn from(refused: moderation::Refusal) -> Self {
+        Self::Transition {
+            from: refused.from,
+            to: refused.to,
+        }
+    }
+}
 
 /// A write refused because a page builder field holds a page the component
 /// registry does not accept: an unknown component, a value outside its
@@ -918,6 +946,32 @@ impl ItemService {
             storage: self.file_storage(),
             media,
         }
+    }
+
+    /// Whether `user` may create an item of `item_type`, as the routes, the
+    /// tools and the item host API ask before calling [`Self::create`]: for a
+    /// media type, the media rule's create
+    /// ([`crate::access::media::may_create_media`]), which no content grant
+    /// reaches; for any other type, `create {item_type} content`, or
+    /// `also_content` (`create content`, which the tools have always taken)
+    /// when the caller passes it. One statement.
+    ///
+    /// # Errors
+    ///
+    /// The type's kind could not be read.
+    pub async fn may_create_type(
+        &self,
+        item_type: &str,
+        user: &UserContext,
+        also_content: bool,
+    ) -> Result<bool> {
+        if self.is_media_type(item_type).await? {
+            return Ok(crate::access::media::may_create_media(
+                &crate::access::ViewerFacts::of(user),
+            ));
+        }
+        Ok((also_content && user.can("create content"))
+            || user.can(&format!("create {item_type} content")))
     }
 
     /// Whether `item_type` is a network type of kind media (a site's own
@@ -1228,19 +1282,12 @@ impl ItemService {
         // presave tap: a plugin's presave edits are trusted code, not user
         // input. Both return `WriteDenied`, which every caller maps to 403.
         let moderated_state =
-            if let Some(workflow) = self.moderation_workflow(&input.item_type).await {
-                let default_state = workflow.default_state.clone();
-                let requested = match (moderation_state, input.status) {
-                    (Some(name), _) => name.to_string(),
-                    (None, Some(1)) => workflow
-                        .first_published_target(&default_state)
-                        .or_else(|| workflow.first_published_state())
-                        .unwrap_or_else(|| default_state.clone()),
-                    (None, _) => default_state.clone(),
-                };
-                let to = Self::gate_transition(&workflow, user, &default_state, &requested)?;
-                input.status = Some(workflow.status_of(&to));
-                Some(to)
+            if let Some(workflow) = self.workflow_for_write(&input.item_type).await? {
+                let request = Self::moderation_request(moderation_state, input.status);
+                let saved = moderation::apply_create(&workflow, request, user, ())
+                    .map_err(WriteDenied::from)?;
+                input.status = Some(saved.row.status);
+                Some(saved.state)
             } else {
                 input.status = Self::gate_publish(user, input.status, None)?;
                 None
@@ -1342,6 +1389,15 @@ impl ItemService {
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
+        // A media item is created by the media rule's create alone, whatever
+        // the route checked before: no content grant (`create content`,
+        // `create {type} content`) makes one.
+        if media.is_some()
+            && !crate::access::media::may_create_media(&crate::access::ViewerFacts::of(user))
+        {
+            warn!(user_id = %user.id, item_type = %input.item_type, "create refused: no media create permission");
+            anyhow::bail!("access denied");
+        }
         // A media item is made on Live, and its source writes its metadata.
         if let Some(media) = &media {
             match input.stage_id {
@@ -1749,32 +1805,75 @@ impl ItemService {
     }
 
     /// The workflow `item_type` moderates its items with, `None` when the
-    /// type is not moderated or cannot be read.
-    ///
-    /// Reads the type's settings and the [`moderation::WORKFLOWS_KEY`]
-    /// variable each time, like [`Self::stage_view`] reads the stage
-    /// workflow: a change to either is seen at once by every server.
+    /// type is not moderated or cannot be read: what a page shows, with the
+    /// built-in workflow for one that cannot be used ([`moderation::resolve`]).
+    /// A write asks `load_workflow`, which refuses there.
     pub async fn moderation_workflow(&self, item_type: &str) -> Option<ModerationWorkflow> {
-        let row = match crate::models::ItemType::find_by_type(&self.inner.pool, item_type).await {
-            Ok(Some(row)) => row,
-            Ok(None) => return None,
-            Err(e) => {
-                warn!(error = %e, item_type, "reading the moderated type's settings failed");
-                return None;
-            }
+        let read = async {
+            let mut conn = self.inner.pool.acquire().await?;
+            Self::read_workflow(&mut conn, item_type).await
         };
-        if !moderation::is_moderated(&row.settings) {
-            return None;
-        }
-        let workflow_id = moderation::workflow_of(&row.settings);
-        let value = match SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await {
-            Ok(value) => value,
+        match read.await {
+            Ok(found) => found.map(|(id, value)| moderation::resolve(value.as_ref(), &id)),
             Err(e) => {
-                warn!(error = %e, "reading `moderation.workflows` failed; using the built-in editorial workflow");
+                warn!(error = %e, item_type, "reading the type's moderation workflow failed");
                 None
             }
+        }
+    }
+
+    /// The workflow `item_type` moderates its items with, `None` when the
+    /// type is not moderated or does not exist. What every write asks, on
+    /// the connection of its transaction when it has one: a second one from
+    /// the pool could wait on writes that wait on this one's locks.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteDenied::Workflow`] when the workflow is not valid or not
+    /// stored, and when it cannot be read. The write fails then: taken for a
+    /// type that is not moderated, or for one of another workflow, it would
+    /// go past the one it has.
+    pub(crate) async fn load_workflow(
+        conn: &mut sqlx::PgConnection,
+        item_type: &str,
+    ) -> Result<Option<ModerationWorkflow>> {
+        let Some((id, value)) = Self::read_workflow(conn, item_type).await? else {
+            return Ok(None);
         };
-        Some(moderation::resolve(value.as_ref(), &workflow_id))
+        moderation::find_stored(value.as_ref(), &id)
+            .map(Some)
+            .map_err(|problems| WriteDenied::Workflow { id, problems }.into())
+    }
+
+    /// The workflow id a moderated `item_type` names and the stored
+    /// [`moderation::WORKFLOWS_KEY`] value; `None` for any other type.
+    ///
+    /// Read each time, like [`Self::stage_view`] reads the stage workflow: a
+    /// change to either is seen at once by every server.
+    async fn read_workflow(
+        conn: &mut sqlx::PgConnection,
+        item_type: &str,
+    ) -> Result<Option<(String, Option<serde_json::Value>)>> {
+        let row = crate::models::ItemType::find_by_type(&mut *conn, item_type).await?;
+        let Some(row) = row.filter(|row| moderation::is_moderated(&row.settings)) else {
+            return Ok(None);
+        };
+        let value = SiteConfig::get(conn, moderation::WORKFLOWS_KEY).await?;
+        Ok(Some((moderation::workflow_of(&row.settings), value)))
+    }
+
+    /// `load_workflow` for a save that has no transaction yet.
+    async fn workflow_for_write(&self, item_type: &str) -> Result<Option<ModerationWorkflow>> {
+        let mut conn = self.inner.pool.acquire().await?;
+        Self::load_workflow(&mut conn, item_type).await
+    }
+
+    /// What keeps content of a type from being moderated by the workflow
+    /// named `workflow_id` ([`moderation::stored_problems`]); empty when it
+    /// may be.
+    pub async fn moderation_workflow_problems(&self, workflow_id: &str) -> Result<Vec<String>> {
+        let value = SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await?;
+        Ok(moderation::stored_problems(value.as_ref(), workflow_id))
     }
 
     /// Every workflow stored in `moderation.workflows`, for the content type
@@ -1869,7 +1968,16 @@ impl ItemService {
             Some(stage) => Item::pending_revision(&self.inner.pool, stage, item.id).await?,
             None => Item::latest_revision(&self.inner.pool, item.id).await?,
         };
-        let state = Self::moderation_state_of(&workflow, item, latest.as_ref());
+        let state = match &latest {
+            Some(_) => Self::moderation_state_of(&workflow, item, latest.as_ref()),
+            // A stage that has not edited the item yet starts from the item
+            // as it is, in the state its current revision records.
+            None => {
+                let recorded =
+                    Item::revision_state(&self.inner.pool, item.current_revision_id).await?;
+                workflow.state_of(recorded.as_deref(), item.status)
+            }
+        };
         let mut working = item.clone();
         if let Some(latest) = latest.filter(|r| Some(r.id) != item.current_revision_id) {
             working.title = latest.title;
@@ -1900,27 +2008,12 @@ impl ItemService {
             .filter(|r| Some(r.id) != item.current_revision_id))
     }
 
-    /// Decide a moderation transition: `to` must be a state of `workflow`,
-    /// and the user must hold the transition from `from` to it.
-    fn gate_transition(
-        workflow: &ModerationWorkflow,
-        user: &UserContext,
-        from: &str,
-        to: &str,
-    ) -> Result<String, WriteDenied> {
-        let Some(state) = workflow.state(to) else {
-            return Err(WriteDenied::Transition {
-                from: from.to_string(),
-                to: to.to_string(),
-            });
-        };
-        if workflow.may(from, &state.id, user) {
-            Ok(state.id.clone())
-        } else {
-            Err(WriteDenied::Transition {
-                from: from.to_string(),
-                to: to.to_string(),
-            })
+    /// What a save asks a workflow for: the state it names, else its status.
+    fn moderation_request(state: Option<&str>, status: Option<i16>) -> moderation::Request<'_> {
+        match (state, status) {
+            (Some(state), _) => moderation::Request::State(state),
+            (None, Some(status)) => moderation::Request::Status(status),
+            (None, None) => moderation::Request::Unnamed,
         }
     }
 
@@ -2384,12 +2477,15 @@ impl ItemService {
     /// Whether `user` may write a translation of `item`: `edit` access on it,
     /// or [`TRANSLATE_CONTENT`] and `view` access, the rule the admin
     /// translation screens apply. The background principal is decided the same
-    /// way, from its role's grants.
+    /// way, from its role's grants. A media item's translation is an edit of
+    /// it and nothing else: `translate content` is a content grant, which the
+    /// media rule never lets reach a media item (BG15 part 4).
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
             return true;
         }
-        user.has_permission(TRANSLATE_CONTENT)
+        item.kind != crate::content::kind::MEDIA_CODE
+            && user.has_permission(TRANSLATE_CONTENT)
             && self.check_access(item, "view", user).await.unwrap_or(false)
     }
 
@@ -2735,13 +2831,60 @@ impl ItemService {
     /// tap run as for any save; `tap_item_update` hears of it with the item's
     /// `stage_id` set to the stage, and the indexing taps do
     /// not run, as nothing Live changed. Returned is the stage's version.
+    ///
+    /// On a moderated type the whole save is decided again, up to
+    /// `SAVE_ATTEMPTS` times, when another one moves the item between the
+    /// read its decisions were taken on and its own write: what the first
+    /// read allowed says nothing about the state the item is in now. The
+    /// presave tap runs again only when what it is given has changed.
     pub async fn update_moderated_in(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        stage: Option<Uuid>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let mut attempt = 1;
+        let mut presaved = None;
+        loop {
+            let saved = Box::pin(self.update_once(
+                id,
+                input.clone(),
+                moderation_state,
+                stage,
+                user,
+                &mut presaved,
+            ))
+            .await;
+            match saved {
+                Err(e) if attempt < SAVE_ATTEMPTS && e.is::<MovedSinceRead>() => {
+                    attempt += 1;
+                    // The copy it was decided on, which may be the cache's.
+                    self.inner.cache.invalidate(&id);
+                }
+                saved => return saved,
+            }
+        }
+    }
+
+    /// One attempt of [`Self::update_moderated_in`]. `presaved` is what the
+    /// presave tap was given and answered in the attempt before, if any: a
+    /// plugin's presave may call a paid service, so the same question is not
+    /// asked twice for one save.
+    ///
+    /// # Errors
+    ///
+    /// Besides a refusal, [`MovedSinceRead`], with nothing written, when the
+    /// item was moved after this attempt read it.
+    async fn update_once(
         &self,
         id: Uuid,
         mut input: UpdateItem,
         moderation_state: Option<&str>,
         stage: Option<Uuid>,
         user: &UserContext,
+        presaved: &mut Option<(String, Vec<TapResult>)>,
     ) -> Result<Option<Item>> {
         Self::refuse_if_too_deep()?;
         // Load existing item
@@ -2766,6 +2909,7 @@ impl ItemService {
         // first edit records it as the base, so a Live save after this read
         // is a `live_modified` conflict rather than taken for the base.
         let base = existing.current_revision_id;
+        let row_status = existing.status;
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
         // Media items are Live only (BG15 part 2a): neither saved in a stage
         // nor moved to one.
@@ -2798,33 +2942,44 @@ impl ItemService {
         let mut filled_title = None;
         let mut filled_fields = None;
         let mut moderated_state = None;
+        // What a moderated save's decision was taken on, checked under the row
+        // lock.
+        let mut decided_on = None;
         let mut forward = false;
-        if let Some(workflow) = self.moderation_workflow(&existing.item_type).await {
+        if let Some(workflow) = self.workflow_for_write(&existing.item_type).await? {
             // In a stage the edit continues the stage's own revision (none
             // yet: the Live item as it is), never a draft on Live.
             let latest = match in_stage {
                 Some(stage) => Item::pending_revision(&self.inner.pool, stage, id).await?,
                 None => Item::latest_revision(&self.inner.pool, id).await?,
             };
-            let from = Self::moderation_state_of(&workflow, &existing, latest.as_ref());
-            let requested = match (moderation_state, input.status) {
-                (Some(name), _) => Some(name.to_string()),
-                (None, Some(status)) if status != existing.status => Some(if status == 1 {
-                    workflow
-                        .first_published_target(&from)
-                        .or_else(|| workflow.first_published_state())
-                        .unwrap_or_else(|| workflow.default_state.clone())
-                } else if workflow.is_published(&from) {
-                    workflow
-                        .first_archival_target(&from)
-                        .unwrap_or_else(|| workflow.default_state.clone())
-                } else {
-                    workflow.default_state.clone()
-                }),
-                (None, _) => workflow.default_target(&from, user),
+            let base_state = match (in_stage, &latest) {
+                (Some(_), None) => Item::revision_state(&self.inner.pool, base).await?,
+                _ => None,
             };
-            let requested = requested.unwrap_or_else(|| from.clone());
-            let to = Self::gate_transition(&workflow, user, &from, &requested)?;
+            let from = match &latest {
+                Some(_) => Self::moderation_state_of(&workflow, &existing, latest.as_ref()),
+                None => workflow.state_of(base_state.as_deref(), existing.status),
+            };
+            decided_on = Some(DecidedOn {
+                status: row_status,
+                current: base,
+                stage: in_stage,
+                latest: latest.as_ref().map(|r| r.id),
+                base_state,
+            });
+            let saved = moderation::apply_save(
+                &workflow,
+                &from,
+                Self::moderation_request(moderation_state, input.status),
+                user,
+                moderation::Row {
+                    status: existing.status,
+                    content: (),
+                },
+                (),
+            )
+            .map_err(WriteDenied::from)?;
             // A save starts from the latest revision: a draft ahead of the
             // published one is what the user is working on.
             if let Some(latest) = latest
@@ -2842,23 +2997,18 @@ impl ItemService {
                 draft_fields = Some(latest.fields.clone());
                 prior_title = Some(latest.title.clone());
             }
-            forward =
-                !workflow.state(&to).is_some_and(|s| s.default_revision) && existing.is_published();
+            forward = saved.forward;
             if forward && input.stage_id.is_some() {
                 return Err(WriteDenied::ForwardWithMove.into());
             }
-            input.status = Some(if forward {
-                existing.status
-            } else {
-                workflow.status_of(&to)
-            });
+            input.status = Some(saved.row.status);
             // In a stage, a draft over a published item is the stage's
             // revision, kept published as it is: the stage holds it until
             // it publishes, which is what a forward revision is for.
             if in_stage.is_some() {
                 forward = false;
             }
-            moderated_state = Some(to);
+            moderated_state = Some(saved.state);
         } else {
             input.status = Self::gate_publish(user, input.status, Some(existing.status))?;
         }
@@ -2900,12 +3050,17 @@ impl ItemService {
             "status": input.status.unwrap_or(existing.status),
         });
         let presave_input = serde_json::to_string(&presave_json).context("serialize presave")?;
-        let presave_results = self
-            .dispatch_write_tap("tap_item_presave", &presave_input, user)
-            .await;
+        let first = presaved.is_none();
+        let presave_results = match presaved.take() {
+            Some((given, results)) if given == presave_input => results,
+            _ => {
+                self.dispatch_write_tap("tap_item_presave", &presave_input, user)
+                    .await
+            }
+        };
 
         // Apply presave modifications — merge plugin-returned fields into input.
-        for result in presave_results {
+        for result in &presave_results {
             if let Ok(modified) = serde_json::from_str::<serde_json::Value>(&result.output)
                 && let Some(fields) = modified.get("fields")
                 && let Some(obj) = fields.as_object()
@@ -2918,6 +3073,7 @@ impl ItemService {
                 }
             }
         }
+        *presaved = Some((presave_input, presave_results));
 
         self.validate_page_builder_fields(
             &existing.item_type,
@@ -3013,7 +3169,9 @@ impl ItemService {
             }
             None => (None, None, None),
         };
-        crate::content::item_checks::test_hooks::after_first_check().await;
+        if first {
+            crate::content::item_checks::test_hooks::after_first_check().await;
+        }
 
         // A stage or forward save given back only what the fill read leaves
         // those to the revision it reads under the row lock, which may be newer.
@@ -3039,6 +3197,7 @@ impl ItemService {
                 input.log.as_deref(),
                 moderated_state.as_deref(),
                 base,
+                decided_on.as_ref(),
                 locked.as_ref(),
                 refs.as_ref()
                     .map(|refs| (self.adoption(media.as_ref()), refs)),
@@ -3076,6 +3235,7 @@ impl ItemService {
                 input.fields,
                 input.log.as_deref(),
                 &state,
+                decided_on.as_ref(),
                 locked.as_ref(),
             )
             .await?;
@@ -3095,6 +3255,7 @@ impl ItemService {
             input,
             refs.as_ref(),
             moderated_state.as_deref(),
+            decided_on.as_ref(),
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
         )
@@ -3405,7 +3566,14 @@ impl ItemService {
         let mut item_ids: Vec<Uuid> = files.iter().flat_map(|f| f.item_ids.clone()).collect();
         item_ids.sort();
         item_ids.dedup();
-        let items = Item::find_by_ids(&self.inner.pool, &item_ids).await?;
+        // A media item never vouches for a file here: serving through media is
+        // later work (BG15ga), and until then a file is served by the
+        // content items that use it, as before the media rule (BG15 part 4).
+        let items: Vec<Item> = Item::find_by_ids(&self.inner.pool, &item_ids)
+            .await?
+            .into_iter()
+            .filter(|item| item.kind != crate::content::kind::MEDIA_CODE)
+            .collect();
         let allowed = self.access_batch(&items, "view", viewer).await;
         let viewable: std::collections::HashSet<Uuid> = items
             .iter()
@@ -3830,7 +3998,9 @@ impl ItemService {
 
         let facts = crate::access::ViewerFacts::of(viewer);
         let site_rule = crate::access::sql::site_rule_sql(&facts, "view", &internal, author_param);
-        let own_unpublished_author = site_rule.reads_author().then_some(viewer.id);
+        // Search's rows are content alone (the media kind is not searchable),
+        // so only the content rule's own author read counts here.
+        let own_unpublished_author = site_rule.content_reads_author().then_some(viewer.id);
 
         // Group rules (B298b) inside both statements, so a grouped item the
         // viewer may not see is neither shown nor counted, and one a group
@@ -4006,6 +4176,61 @@ impl ItemService {
         }
     }
 
+    /// The media rule's fact "used by an item the viewer may view"
+    /// ([`crate::access::ItemFacts::used_by_viewable`], BG15 part 4): whether
+    /// a content item of the media item's own site, whose own row's values
+    /// use it (an `item_reference` row on the source's stage), is one `user`
+    /// may view, by the item check. Read in pages of sources, stopping at the
+    /// first page with a visible one. Each page is one statement that reads
+    /// the reference rows and the source rows together, so a source is
+    /// decided as it was when it used the media item, and one batch of item
+    /// checks ([`Self::access_batch`]: the group facts and stages read once
+    /// for the page). A page that cannot be read counts as no visible source.
+    async fn media_used_by_viewable(&self, media: &Item, user: &UserContext) -> bool {
+        const PAGE: i64 = 100;
+        let mut after = Uuid::nil();
+        loop {
+            let sources: Vec<Item> = match sqlx::query_as::<_, Item>(
+                "SELECT DISTINCT ON (s.id) s.id, s.current_revision_id, s.type, s.title, \
+                 s.author_id, s.status, s.created, s.changed, s.promote, s.sticky, s.fields, \
+                 s.stage_id, s.language, s.item_group_id, s.retention_days, s.comment_mode, \
+                 s.kind \
+                 FROM item_reference r \
+                 JOIN item t ON t.id = r.target_id \
+                 JOIN item s ON s.id = r.source_id AND s.stage_id = r.stage_id \
+                 WHERE r.target_id = $1 AND r.tenant_id = t.tenant_id \
+                   AND s.tenant_id = t.tenant_id AND s.kind = 0 AND r.source_id > $2 \
+                 ORDER BY s.id LIMIT $3",
+            )
+            .bind(media.id)
+            .bind(after)
+            .bind(PAGE)
+            .fetch_all(&self.inner.pool)
+            .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    warn!(item_id = %media.id, error = %e, "media usage could not be read; denying");
+                    return false;
+                }
+            };
+            // A source is content, so these checks never come back here.
+            if Box::pin(self.access_batch(&sources, "view", user))
+                .await
+                .into_iter()
+                .any(|allowed| allowed)
+            {
+                return true;
+            }
+            match sources.last() {
+                Some(last) if i64::try_from(sources.len()).is_ok_and(|n| n == PAGE) => {
+                    after = last.id;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// [`Self::check_access`] with the group facts of the batch `item` came
     /// in already fetched by [`Self::group_prefetch`].
     pub(crate) async fn check_access_prefetched(
@@ -4106,8 +4331,12 @@ impl ItemService {
 
         // The Kind step reads the item's kind alone: an item of any kind but
         // content is decided there, and nothing below is read for it (no
-        // plugin is asked about it).
-        if decide::step_kind(&facts).is_some() {
+        // plugin is asked about it). The media rule reads one fact more, and
+        // only when its other branches deny a view: whether an item the
+        // viewer may view uses the media item (BG15 part 4).
+        // A media item reads its stage first, below, as content does.
+        let media = item.kind == crate::content::kind::MEDIA_CODE;
+        if !media && decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
 
@@ -4140,6 +4369,12 @@ impl ItemService {
                     StageFacts::Missing
                 }
             };
+        }
+        if media {
+            if operation == "view" && !crate::access::media::step_media(&facts).allowed {
+                facts.item.used_by_viewable = self.media_used_by_viewable(item, user).await;
+            }
+            return Ok(facts);
         }
         if decide::step_stage(&facts).is_some() {
             return Ok(facts);
@@ -4364,6 +4599,7 @@ impl ItemService {
                     author_id: row.author_id,
                     published: row.status == 1,
                     kind: row.kind,
+                    used_by_viewable: false,
                 },
                 stage,
                 groups: GroupAccessFacts::none(),
@@ -6819,6 +7055,7 @@ mod tests {
                     author_id: Uuid::from_u128(2),
                     published: true,
                     kind: 0,
+                    used_by_viewable: false,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

@@ -46,7 +46,7 @@ need() {
 check_site() {
     [[ "$1" =~ ^[a-z][a-z0-9-]{1,18}[a-z0-9]$ ]] || die "'$1' is not a site name: 3 to 20 of a-z, 0-9 and -, starting with a letter"
     case "$1" in
-        default | dba | shared | external-secrets | trovato-dba | kube-* | eks-* | amazon-* | aws-*)
+        default | dba | drill | shared | external-secrets | trovato-dba | trovato-drill | kube-* | eks-* | amazon-* | aws-*)
             die "'$1' is a name the platform uses itself (modules/site)" ;;
         # The site is also its database's name: never one Postgres or RDS has.
         postgres | template0 | template1 | rdsadmin)
@@ -154,6 +154,42 @@ site_has() {
     return 1
 }
 
+# Whether a site sends any mail over SES. A route that cannot be read ends the
+# script: taken for "no", it would cost a site its mail.
+mails_over_ses() {
+    local route
+    route="$(mail_route "$1")" || exit 1
+    [[ ",$route," == *,builtin,* ]]
+}
+
+# Have a rollout take a site's running servers away zone by zone, the way a zone
+# is emptied for a failure: Kubernetes removes the pods of the old release in
+# the order of this annotation, lowest first, each once a new one is ready. It
+# is an order, not a condition, so a cluster that will not say where the
+# servers stand gets the release all the same.
+zone_by_zone() { # zone_by_zone <site>
+    local pods nodes pod cost
+    if pods="$(kubectl -n "$1" get pods -l app.kubernetes.io/name=trovato,app.kubernetes.io/component=server -o json)" &&
+        nodes="$(kubectl get nodes -o json)"; then
+        while read -r pod cost; do
+            [[ -z "$pod" ]] || kubectl -n "$1" annotate pod "$pod" "controller.kubernetes.io/pod-deletion-cost=$cost" --overwrite >/dev/null || true
+        done < <(jq -rn --argjson pods "$pods" --argjson nodes "$nodes" '
+            ($nodes.items | map({key: .metadata.name, value: .metadata.labels["topology.kubernetes.io/zone"]}) | from_entries) as $zone
+            | ([$pods.items[] | $zone[.spec.nodeName // ""] // empty] | unique) as $zones
+            | $pods.items[] | $zone[.spec.nodeName // ""] as $z | select($z != null) | "\(.metadata.name) \(($zones | index($z)) * 100)"')
+    else
+        echo "where $1's servers stand could not be read: they are replaced in any order" >&2
+    fi
+}
+
+# The restore drill runs the copy from the release that serves. It is no part
+# of the release: a cluster without the drills, or a session that may not touch
+# them, does the same.
+drill_follows() { # drill_follows <site> <image>
+    [[ "$(kubectl -n trovato-drill get cronjob restore-drill --ignore-not-found -o jsonpath='{.metadata.labels.trovato\.io/site}' 2>/dev/null)" == "$1" ]] || return 0
+    kubectl -n trovato-drill set image cronjob/restore-drill "trovato=$2" || echo "the restore drill still names another release: run setup-drills.sh $1" >&2
+}
+
 # A random value safe in a URL, a header and JSON.
 random_hex() {
     openssl rand -hex "${1:-32}"
@@ -176,4 +212,82 @@ smtp_password() {
     # 33 bytes are 44 characters: anything else is not a password to store.
     [[ "$out" =~ ^[A-Za-z0-9+/]{44}$ ]] || die "could not derive the SMTP password (perl with Digest::SHA is needed)"
     printf '%s' "$out"
+}
+
+# Print a secret an operator gives: read_typed <flag> <what> <pattern> [args].
+# From the file after the flag, or typed at a prompt that does not show it. An
+# argument is refused without being repeated: it would be in the shell's
+# history and every process list, and an error is often pasted somewhere.
+read_typed() {
+    local flag="$1" what="$2" pattern="$3" value=""
+    shift 3
+    if [[ $# -eq 2 && "$1" == "$flag" ]]; then
+        [[ -r "$2" ]] || die "cannot read the file after $flag"
+        value="$(tr -d '[:space:]' <"$2")"
+    elif [[ $# -ne 0 ]]; then
+        die "unknown argument: give $flag <file>, never the token itself, which would stay in the shell's history"
+    elif [[ -t 0 ]]; then
+        read -rsp "$what: " value
+        echo >&2
+    else
+        die "no terminal to ask for $what: give $flag <file>"
+    fi
+    [[ "$value" =~ $pattern ]] || die "that is not $what"
+    printf '%s' "$value"
+}
+
+# The Postmark server token, 8-4-4-4-12 hexadecimal digits.
+read_postmark_token() {
+    POSTMARK_TOKEN="$(read_typed --postmark-token-file "a Postmark server token (Postmark, the server's API Tokens page)" \
+        '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' "$@")" || exit 1
+}
+
+# Print a JSON object with fields set and its others kept:
+# with_fields <json> <field> <value> [<field> <value>...]. The values reach jq
+# through its environment, never a command line.
+with_fields() {
+    local json="$1"
+    shift
+    while [[ $# -gt 0 ]]; do
+        json="$(FIELD="$1" VALUE="$2" jq -c '. + {(env.FIELD): env.VALUE}' <<<"$json")" || return 1
+        shift 2
+    done
+    printf '%s' "$json"
+}
+
+# Set fields of a Secrets Manager secret that holds a JSON object, keeping its
+# others: merge_secret <name> <field> <value> [<field> <value>...].
+merge_secret() {
+    local name="$1" old='{}' merged
+    shift
+    if has_value "$name"; then
+        old="$(aws secretsmanager get-secret-value --secret-id "$name" --query SecretString --output text)" ||
+            die "could not read $name (nothing is written over it)"
+    fi
+    merged="$(with_fields "$old" "$@")" || die "$name does not hold a JSON object"
+    put_secret "$name" "$merged"
+}
+
+# A site's mail route (README, Mail), as SLOT_MAIL_TRANSPORT takes it:
+# Postmark, unless the committed deploy/aws/mail-transport.json has another
+# chain of providers for the site. `builtin` in one is SES over SMTP.
+mail_route() {
+    local routes="${MAIL_ROUTES:-$AWS_DIR/mail-transport.json}" route
+    route="$(jq -r --arg s "$1" '.[$s] // "plugin:trovato_mail_postmark"' "$routes")" || die "could not read $routes"
+    [[ "$route" =~ ^(builtin|plugin:[a-z0-9_]+)(,(builtin|plugin:[a-z0-9_]+))*$ ]] ||
+        die "$1 in $routes must be a chain of providers, such as plugin:trovato_mail_postmark"
+    printf '%s' "$route"
+}
+
+# Log docker in to an ECR registry with a config of this run's own, in the
+# private directory: nothing is left in the operator's credential store.
+ecr_login() { # ecr_login <registry> <region>
+    local token
+    export DOCKER_CONFIG="$PRIVATE_DIR/docker"
+    mkdir -p "$DOCKER_CONFIG"
+    if [[ -d "$HOME/.docker/cli-plugins" && ! -e "$DOCKER_CONFIG/cli-plugins" ]]; then
+        ln -s "$HOME/.docker/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
+    fi
+    token="$(aws ecr get-login-password --region "$2")" || die "no ECR login"
+    printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$1" "$(printf 'AWS:%s' "$token" | base64 | tr -d '\n')" >"$DOCKER_CONFIG/config.json"
 }

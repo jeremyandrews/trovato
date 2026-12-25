@@ -1114,6 +1114,13 @@
             min-inline-size: min(14rem, 40vw);
             white-space: normal;
         }
+
+        /* A note under the row's actions instead of beside them. */
+        .operations__note--below {
+            display: block;
+            min-inline-size: 16rem;
+            margin-inline-start: 0;
+        }
     }
 
     /* A time on the timers report (B278): a date and a clock time, kept on one
@@ -2238,6 +2245,11 @@
         margin-block: var(--space-4);
     }
 
+    .customise-field > legend {
+        padding: 0;
+        margin-block-end: var(--space-2);
+    }
+
     .palette-picks,
     .accent-picks,
     .own-colour-picks {
@@ -2278,6 +2290,61 @@
         gap: var(--space-2);
         min-block-size: var(--target-primary);
         margin-inline-end: var(--space-4);
+    }
+
+    /* One option as radio buttons, each with its name, and a thumbnail or the
+       name in its own font or size. */
+    .look-picks {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-3);
+    }
+
+    .look-pick {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--space-2);
+        min-block-size: var(--target-primary);
+        padding: var(--space-2) var(--space-3);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .look-pick:has(input:checked) {
+        border-color: var(--accent);
+        outline: 2px solid var(--accent);
+    }
+
+    .look-thumb {
+        inline-size: 4.5rem;
+        aspect-ratio: 4 / 3;
+        border: 1px solid var(--border);
+        fill: var(--text-muted);
+    }
+
+    /* A right to left site reads the page the other way round. */
+    .look-thumb--mirrored {
+        transform: scaleX(-1);
+    }
+
+    .font-specimen {
+        font-size: 1.25rem;
+    }
+
+    .text-size--105 { font-size: 1.05em; }
+    .text-size--110 { font-size: 1.1em; }
+    .text-size--115 { font-size: 1.15em; }
+    .text-size--120 { font-size: 1.2em; }
+    .text-size--125 { font-size: 1.25em; }
+
+    .customise-note {
+        margin: 0;
+    }
+
+    .customise-more > summary {
+        min-block-size: var(--target-primary);
+        align-content: center;
+        cursor: pointer;
     }
 
     .own-colours {
@@ -2806,6 +2873,21 @@
     .permissions-table__provider {
         white-space: nowrap;
         color: var(--text-muted);
+    }
+
+    /* One role's permissions on a site's own host
+       (admin/site-role-permissions.html): the box is before the name it is
+       for, and who declared the permission is left out on a phone. */
+    .permissions-table--one-role .permissions-table__role,
+    .permissions-table--one-role .permissions-table__cell {
+        inline-size: 1%;
+        min-inline-size: 0;
+    }
+
+    @media (max-width: 40rem) {
+        .permissions-table--one-role .permissions-table__provider {
+            display: none;
+        }
     }
 
     /* Plugins (admin/plugin-list.html). */

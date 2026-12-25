@@ -2487,6 +2487,13 @@ jobs:
         run: cargo nextest run --no-fail-fast -p trovato-kernel --test cluster_test --profile ci
       - name: Slow test budget
         run: ./scripts/ci-slow-tests.sh target/nextest/ci/junit.xml
+      # The restore drill (BG16e) against a PostgreSQL and a MinIO of its own,
+      # with the image built above: about a minute.
+      - name: Restore drill
+        env:
+          POSTGRES_IMAGE: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+          REDIS_IMAGE: ghcr.io/jeremyandrews/ci-mirror/redis:7-alpine
+        run: ./deploy/aws/scripts/test-restore-drill.sh trovato-cluster:local
       - name: Kernel logs
         if: failure()
         run: |

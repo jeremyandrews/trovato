@@ -274,7 +274,7 @@ pub struct Changes {
     #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub site_mail: Change,
     /// The path / shows, beginning with "/", which must exist on this site
-    /// (/item/<id>, or an alias). null or an empty string shows the promoted
+    /// (`/item/<id>`, or an alias). null or an empty string shows the promoted
     /// items listing.
     #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub front_page: Change,

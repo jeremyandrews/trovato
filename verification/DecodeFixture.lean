@@ -11,7 +11,8 @@ private def field [BEq α] [Repr α] (name : String) (actual expected : α) : Ex
 private def steps : Array AccessStep := #[
   .Bypass, .KindDeny, .StageMissing, .InternalStageAnonymous, .GroupUnreadable, .GroupAllow,
   .GroupDeny, .PublishedFastPath, .PluginDeny, .PluginGrant, .RoleAny, .RoleOwn,
-  .RoleOwnUnpublished, .NoGrant]
+  .RoleOwnUnpublished, .NoGrant, .MediaAdminister, .MediaAny, .MediaOwn, .MediaUsedBy,
+  .MediaCreate, .MediaDeny]
 
 private def memberships : Array Trovato.Access.Membership := #[.NotMember, .Pending, .Invited, .Active]
 private def visibilities : Array StageVisibilityFact := #[.Public, .Accessible, .Internal]
@@ -33,6 +34,7 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
   field "item.item_type" f.item.item_type "item type"
   field "item.published" f.item.published (i == 3)
   field "item.kind" f.item.kind (i : Int)
+  field "item.used_by_viewable" f.item.used_by_viewable (i == 9)
   field "plugins" f.plugins [.Neutral, .Deny, .GrantUnpublished, .Grant]
   field "decision.allowed" d.allowed (i == 7)
   field "decision.step" d.step steps[i]!

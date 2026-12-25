@@ -1,4 +1,4 @@
-# Settings that are not secret (the SMTP credentials are in the Secret).
+# Settings that are not secret (the mail credentials are in the Secret).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,12 +16,11 @@ data:
   MIGRATE_ON_START: "false"
   SHUTDOWN_DRAIN_SECS: "5"
   SHUTDOWN_TIMEOUT_SECS: "30"
-  # Six pods at most times ten is 60 connections (decision 3).
+  # Four pods at most times ten is 40 connections (decision 3).
   DATABASE_MAX_CONNECTIONS: "10"
   # The load balancer is in the VPC, and Cloudflare is in front of it.
   TRUSTED_PROXIES: "10.40.0.0/18,173.245.48.0/20,2400:cb00::/32"
   COOKIE_SECURE: "always"
-  SMTP_HOST: "email-smtp.eu-south-1.amazonaws.com"
-  SMTP_PORT: "587"
-  SMTP_ENCRYPTION: "starttls"
+  # Mail (README, Mail): the providers, in order. builtin is SMTP, here SES.
+  SLOT_MAIL_TRANSPORT: "plugin:trovato_mail_postmark"
   SMTP_FROM_EMAIL: "noreply@trovato.rs"

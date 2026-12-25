@@ -77,37 +77,45 @@ export LOAD_BALANCER_CIDR
 HOST_RULES="$(jq -er '.hostnames[] | (if startswith("*") then "\"\(.)\"" else . end) | "    - host: \(.)\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: trovato\n                port:\n                  name: http"' <<<"$s")"
 export HOST_RULES
 
+MAIL_TRANSPORT="$(mail_route "$site")"
+export MAIL_TRANSPORT
+# What of the templates' mail parts this site keeps.
+ses=no
+mails_over_ses "$site" && ses=yes
+postmark=no
+[[ ",$MAIL_TRANSPORT," == *,plugin:trovato_mail_postmark,* ]] && postmark=yes
+if [[ "$ses" == yes && -z "$(jq -r '.smtp_user_name // empty' <<<"$json")" ]]; then
+    die "$site mails over SES ($MAIL_TRANSPORT), which is off here: set ses_enabled = true and apply first (README, Mail over SES)"
+fi
+
+# A template's lines between `# @if <part>` and `# @end` are kept only when
+# the site uses that part; the markers never are.
+choose() {
+    awk -v ses="$ses" -v postmark="$postmark" '
+        /^ *# @if ses$/ { drop = (ses != "yes"); next }
+        /^ *# @if postmark$/ { drop = (postmark != "yes"); next }
+        /^ *# @if / { print "unknown part: " $0 > "/dev/stderr"; exit 1 }
+        /^ *# @end$/ { drop = 0; next }
+        !drop { print }'
+}
+
 out="$SITES_DIR/$site"
 mkdir -p "$out"
-# The site's mail route (README, Mail): its entry in the committed file
-# deploy/aws/mail-transport.json, as SLOT_MAIL_TRANSPORT takes it. No entry:
-# SES over SMTP. A site gets its entry only once the plugin is enabled there,
-# because a server refuses to start on a plugin that is not.
-MAIL_ROUTES="${MAIL_ROUTES:-$AWS_DIR/mail-transport.json}"
-MAIL_TRANSPORT="$(jq -r --arg s "$site" '.[$s] // ""' "$MAIL_ROUTES")" || die "could not read $MAIL_ROUTES"
-[[ -z "$MAIL_TRANSPORT" || "$MAIL_TRANSPORT" =~ ^(builtin|plugin:[a-z0-9_]+)(,(builtin|plugin:[a-z0-9_]+))*$ ]] ||
-    die "$site in $MAIL_ROUTES must be a chain of providers, such as plugin:trovato_mail_postmark"
-rm -f "$out/85-cron.yaml"
+rm -f "$out/85-cron.yaml" "$out/mail-job.yaml.template"
 for template in "$AWS_DIR"/kubernetes/site/[0-9]*.yaml; do
+    name="$(basename "$template")"
     # The cron is a hosted site's alone.
-    [[ "$(basename "$template")" == 85-cron.yaml && "$HOSTED" != yes ]] && continue
-    render "$template" >"$out/$(basename "$template")"
-    if [[ "$(basename "$template")" == 30-config.yaml && -n "$MAIL_TRANSPORT" ]]; then
-        # The SES settings stay only when the built in transport is in the chain.
-        keep=no
-        [[ ",$MAIL_TRANSPORT," == *,builtin,* ]] && keep=yes
-        awk -v mail="$MAIL_TRANSPORT" -v keep="$keep" '
-            /^  SMTP_HOST: / { print "  SLOT_MAIL_TRANSPORT: \"" mail "\"" }
-            /^  SMTP_(HOST|PORT|ENCRYPTION): / && keep != "yes" { next }
-            { print }' "$out/30-config.yaml" >"$out/30-config.yaml.new"
-        mv "$out/30-config.yaml.new" "$out/30-config.yaml"
-        grep -q '^  SLOT_MAIL_TRANSPORT: ' "$out/30-config.yaml" || die "the template has no SMTP_HOST line to put the mail route at"
-    fi
-    if [[ "$(basename "$template")" == 30-config.yaml && "$HOSTED" == yes ]]; then
+    [[ "$name" == 85-cron.yaml && "$HOSTED" != yes ]] && continue
+    render "$template" | choose >"$out/$name"
+    if [[ "$name" == 30-config.yaml && "$HOSTED" == yes ]]; then
         printf '  TENANT_RESOLUTION_METHOD: "host"\n  NETWORK_HOST: "%s"\n  BASE_DOMAIN: "%s"\n' "$NETWORK_HOST" "$BASE_DOMAIN" >>"$out/30-config.yaml"
     fi
 done
-# deploy.sh fills IMAGE and RELEASE per release; keep the rest.
+# deploy.sh and mail-setup.sh fill these per run; keep the rest.
 # shellcheck disable=SC2016 # the literal placeholders are the point
 RELEASE='${RELEASE}' IMAGE='${IMAGE}' render "$AWS_DIR/kubernetes/site/migrate-job.yaml" >"$out/migrate-job.yaml.template"
+if [[ "$postmark" == yes ]]; then
+    # shellcheck disable=SC2016
+    RUN='${RUN}' IMAGE='${IMAGE}' render "$AWS_DIR/kubernetes/site/mail-job.yaml" >"$out/mail-job.yaml.template"
+fi
 echo "rendered $out"

@@ -182,14 +182,39 @@ implicitly, like every permission here.
 | `/admin/content/files/{id}/alt-text` | POST | `administer files` |
 | `/admin/media` | GET | `access files` |
 
+### Media items
+
+A media item (an image, a document, a video, an audio file or a remote video,
+an item of kind `media`) is decided by its own rule, never by the content
+permissions: `view any content` and `edit any content` do not reach it. The
+`trovato_media` plugin declares the eight media permissions. No role holds
+them by default yet; the files move into media later, and that change grants
+them in place of the older `view media content`, `create media content`,
+`edit media content` and `delete media content`, which stay until then.
+
+| Permission | Grants |
+|---|---|
+| `access media overview` | see every media item of the site, published or not (what the media library and the picker will list, when they are built) |
+| `create media` | create media items of any type |
+| `edit own media` | edit the media items you uploaded |
+| `edit any media` | see and edit every media item of the site |
+| `delete own media` | delete the media items you uploaded |
+| `delete any media` | delete any media item of the site |
+| `administer media` | create media items, and see, edit and delete every media item of the site |
+| `administer media types` | add and edit media types and their fields |
+
+Without any of them, a signed in person sees the media items they uploaded,
+and every viewer sees a media item that an item they may view uses, published
+or not: a picture is visible wherever the post using it is.
+
 ## People
 
 | Route | Method | Permission |
 |---|---|---|
 | `/admin/people`, all add, edit, cancel and delete routes, and `/admin/people/{id}/unlock` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's accounts only; a non-administrator may edit, unlock, reset, block or delete only an account whose permissions they all hold, and never an administrator's |
 | `/admin/people/{id}/password-reset` | POST | `administer site members`, on a site's own host only; the same accounts |
-| `/admin/people/roles` and all add, edit and delete routes | GET, POST | `administer users`; a non-administrator may delete only a role whose permissions they all hold |
-| `/admin/people/permissions` | GET, POST | `administer users`; a non-administrator may grant or revoke only a permission they hold |
+| `/admin/people/roles` and all add, edit and delete routes | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's own roles only; a non-administrator may delete, and on a site rename, only a role whose permissions they all hold |
+| `/admin/people/permissions` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's own roles only; a non-administrator may grant or revoke only a permission they hold |
 | `/admin/users/{id}/sessions` and its revoke route | GET, POST | `administer users` |
 | `/admin/recovery` | GET, POST | `administer users` |
 | `/admin/people/rules`, its check box, and its add, edit and delete routes | GET, POST | `administer access rules` |
@@ -219,7 +244,23 @@ another site answers there exactly as one that does not exist.
 - The edit page has **Send password reset**, which mails the account the link
   the "Forgot your password?" page sends; the two share its limit of three an
   hour for one address.
-- Roles, the permission grid and access rules stay the network's.
+- **Roles** lists the site's own roles, with their members and permissions. An
+  owner adds a role, changes its label, sets what it may do and deletes it. A
+  role of the network or of another site answers as one that does not exist.
+- **Permissions** shows one role at a time, with a link to each of the others.
+  It offers only what a site's role may hold. A permission the owner does not
+  hold is shown as it is, disabled, with the reason; a save leaves it alone.
+- The `owner` role always keeps `access administration pages` and `administer
+  site members`, so a site can always be managed. `administer site members` is
+  never given to `anonymous` or `authenticated`. The admin, the role tools and
+  `trovato site role` all refuse these.
+- `owner`, `author`, `moderator`, `anonymous`, `authenticated` and `system`
+  cannot be deleted. `system` is shown and cannot be changed from the site.
+- A label is at most 255 characters, holds no control character and is not
+  another role's of the site. The machine name never changes.
+- The every permission setting is the network's: a site's screens and tools
+  neither show nor accept it.
+- Access rules, and "Who can do this?", stay the network's.
 
 ### Unlocking a sign in
 
@@ -602,9 +643,9 @@ Both accounts are protected in the user model, which every path goes through
 - Neither can be unblocked, given a password, or have its service account
   marker cleared.
 - The `system` role cannot be removed from the `system` account, renamed or
-  deleted. A site's `system` role is edited like the site's other roles
-  (`trovato site role`), but it cannot be deleted and is never assigned to a
-  person.
+  deleted. A site's `system` role is changed with `trovato site role` only: the
+  site's own admin and tools show it and refuse to change it. It cannot be
+  deleted and is never assigned to a person.
 
 The people list shows no delete or block control for them, and an edit attempt
 shows the refusal. The `system` role's grants stay editable like any role's.

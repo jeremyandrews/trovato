@@ -42,12 +42,97 @@ theorem step_bypass_some {f d} (h : step_bypass f = some d) :
 theorem step_bypass_none {f} : step_bypass f = none ↔ f.viewer.admin = false := by
   unfold step_bypass; split <;> rename_i h <;> cases ha : f.viewer.admin <;> simp_all
 
+/-- The Kind step decides a media item by the media rule, and every other
+kind but content by its deny. -/
 theorem step_kind_some {f d} (h : step_kind f = some d) :
-    d = deny .KindDeny ∧ f.item.kind ≠ CONTENT_CODE := by
-  unfold step_kind at h; split at h <;> simp_all
+    (d = deny .KindDeny ∧ f.item.kind ≠ CONTENT_CODE ∧ f.item.kind ≠ MEDIA_CODE)
+    ∨ (d = step_media f ∧ f.item.kind = MEDIA_CODE) := by
+  unfold step_kind at h
+  split at h
+  · cases h
+  · split at h <;> simp_all
 
 theorem step_kind_none {f} : step_kind f = none ↔ f.item.kind = CONTENT_CODE := by
-  unfold step_kind; split <;> simp_all
+  unfold step_kind; split
+  · simp_all
+  · split <;> simp_all
+
+theorem step_kind_media {f} (h : f.item.kind = MEDIA_CODE) : step_kind f = some (step_media f) := by
+  unfold step_kind; simp [h, MEDIA_CODE, CONTENT_CODE]
+
+theorem step_kind_other {f} (hc : f.item.kind ≠ CONTENT_CODE) (hm : f.item.kind ≠ MEDIA_CODE) :
+    step_kind f = some (deny .KindDeny) := by
+  unfold step_kind; simp [hc, hm]
+
+/-- The steps the media rule answers with. -/
+def media_step : AccessStep → Bool
+  | .MediaAdminister | .MediaAny | .MediaOwn | .MediaUsedBy | .MediaCreate | .MediaDeny => true
+  | _ => false
+
+/-- The six answers of the media rule. -/
+def media_answers : List AccessDecision :=
+  [allow .MediaAdminister, allow .MediaAny, allow .MediaOwn, allow .MediaUsedBy,
+   allow .MediaCreate, deny .MediaDeny]
+
+theorem media_write_answers (f : AccessFacts) (a o : String) :
+    media_write f a o ∈ media_answers := by
+  unfold media_write; repeat' split
+  all_goals simp [media_answers]
+
+theorem step_media_answers (f : AccessFacts) : step_media f ∈ media_answers := by
+  unfold step_media; split
+  · simp [media_answers]
+  · unfold media_op; split
+    · unfold media_view; repeat' split
+      all_goals simp [media_answers]
+    · unfold media_create; repeat' split
+      all_goals simp [media_answers]
+    all_goals first | exact media_write_answers f _ _ | simp [media_answers]
+
+/-- The media rule answers with a media step, and allows exactly when that
+step is not its deny. -/
+theorem step_media_step (f : AccessFacts) :
+    media_step (step_media f).step = true
+    ∧ ((step_media f).allowed = true ↔ (step_media f).step ≠ .MediaDeny) := by
+  have h := step_media_answers f
+  simp only [media_answers, List.mem_cons, List.mem_nil_iff, or_false] at h
+  rcases h with h | h | h | h | h | h <;> rw [h] <;> simp [allow, deny, media_step]
+
+/-- What the media rule needs to allow a view: `administer media`, `access
+media overview` or `edit any media`, or the signed in author, or an item
+using it that the viewer may view. -/
+theorem step_media_view_allowed {f : AccessFacts} (view : f.operation = "view")
+    (h : (step_media f).allowed = true) :
+    has_permission f.viewer ADMINISTER_MEDIA = true
+    ∨ has_permission f.viewer ACCESS_MEDIA_OVERVIEW = true
+    ∨ has_permission f.viewer EDIT_ANY_MEDIA = true
+    ∨ viewer_is_author f.viewer f.item.author_id = true
+    ∨ f.item.used_by_viewable = true := by
+  unfold step_media at h; split at h
+  · simp [deny] at h
+  · unfold media_op at h; rw [view] at h; simp only at h
+    unfold media_view at h
+    repeat' split at h
+    all_goals simp_all [allow, deny]
+
+/-- Every grant through which the media rule allows anything. -/
+theorem step_media_allowed (f : AccessFacts) (h : (step_media f).allowed = true) :
+    has_permission f.viewer ADMINISTER_MEDIA = true
+    ∨ has_permission f.viewer ACCESS_MEDIA_OVERVIEW = true
+    ∨ has_permission f.viewer EDIT_ANY_MEDIA = true
+    ∨ has_permission f.viewer DELETE_ANY_MEDIA = true
+    ∨ has_permission f.viewer CREATE_MEDIA = true
+    ∨ viewer_is_author f.viewer f.item.author_id = true
+    ∨ f.item.used_by_viewable = true := by
+  unfold step_media at h; split at h
+  · simp [deny] at h
+  · unfold media_op at h; split at h
+    · unfold media_view at h; repeat' split at h
+      all_goals simp_all [allow, deny]
+    · unfold media_create at h; repeat' split at h
+      all_goals simp_all [allow, deny]
+    all_goals (try unfold media_write at h); (try repeat' split at h)
+    all_goals simp_all [allow, deny]
 
 theorem step_stage_some {f d} (h : step_stage f = some d) :
     d = deny .StageMissing ∨ d = deny .InternalStageAnonymous := by
@@ -171,13 +256,22 @@ theorem decide_cases (f : AccessFacts) :
 /-- The steps that allow. -/
 def allowing : AccessStep → Bool
   | .Bypass | .GroupAllow | .PublishedFastPath | .PluginGrant
-  | .RoleAny | .RoleOwn | .RoleOwnUnpublished => true
+  | .RoleAny | .RoleOwn | .RoleOwnUnpublished
+  | .MediaAdminister | .MediaAny | .MediaOwn | .MediaUsedBy | .MediaCreate => true
   | _ => false
+
+theorem step_media_allowing (f : AccessFacts) :
+    (step_media f).allowed = allowing (step_media f).step := by
+  have h := step_media_answers f
+  simp only [media_answers, List.mem_cons, List.mem_nil_iff, or_false] at h
+  rcases h with h | h | h | h | h | h <;> rw [h] <;> rfl
 
 theorem allowed_iff_step (f : AccessFacts) :
     (decide_item_access f).allowed = allowing (decide_item_access f).step := by
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · obtain ⟨h, _⟩ := step_kind_some h; rw [h]; rfl
+  · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, _⟩
+    · rw [h]; rfl
+    · rw [h]; exact step_media_allowing f
   · obtain ⟨h, _⟩ := step_bypass_some h; rw [h]; rfl
   · rcases step_stage_some h with h | h <;> rw [h] <;> rfl
   · rcases step_groups_some h with h | ⟨h, _⟩ | ⟨h, _⟩ <;> rw [h] <;> rfl
@@ -327,11 +421,24 @@ theorem default_deny (f : AccessFacts)
     (no_role_any : any_grant f = false)
     (no_role_own : is_author f → own_grant f = false ∧
       ¬(f.operation = "view" ∧ f.item.published = false
-        ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true)) :
+        ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true))
+    (no_media_grant : f.item.kind = MEDIA_CODE →
+      ¬(has_permission f.viewer ADMINISTER_MEDIA = true
+        ∨ has_permission f.viewer ACCESS_MEDIA_OVERVIEW = true
+        ∨ has_permission f.viewer EDIT_ANY_MEDIA = true
+        ∨ has_permission f.viewer DELETE_ANY_MEDIA = true
+        ∨ has_permission f.viewer CREATE_MEDIA = true
+        ∨ viewer_is_author f.viewer f.item.author_id = true
+        ∨ f.item.used_by_viewable = true)) :
     (decide_item_access f).allowed = false := by
   rw [allowed_iff_step]
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rw [(step_kind_some h).1]; rfl
+  · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, hm⟩
+    · rw [h]; rfl
+    · rw [h, ← step_media_allowing]
+      cases hx : (step_media f).allowed
+      · rfl
+      · exact absurd (step_media_allowed f hx) (no_media_grant hm)
   · have := (step_bypass_some h).2; simp_all
   · rcases step_stage_some h with h | h <;> rw [h] <;> rfl
   · rcases step_groups_some h with h | ⟨h, hg⟩ | ⟨h, _⟩
@@ -351,12 +458,13 @@ theorem default_deny (f : AccessFacts)
 /-! ## Theorem 2: Internal stages -/
 
 /-- The anonymous visitor is denied every operation on an item on an Internal
-stage: by the stage step on content, by the Kind step, which decides first, on
-any other kind. -/
+stage: by the stage step on content, by the media rule's own stage step on a
+media item, and by the Kind step, which decides first, on any other kind. -/
 theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.viewer)
     (internal : stage_is_internal f.stage = true) :
     decide_item_access f =
-      deny (if f.item.kind = CONTENT_CODE then .InternalStageAnonymous else .KindDeny) := by
+      deny (if f.item.kind = CONTENT_CODE then .InternalStageAnonymous
+        else if f.item.kind = MEDIA_CODE then .MediaDeny else .KindDeny) := by
   obtain ⟨hauth, hadmin, hbg⟩ := anon
   have hb : step_bypass f = none := step_bypass_none.mpr hadmin
   have hs : step_stage f = some (deny .InternalStageAnonymous) := by
@@ -366,12 +474,15 @@ theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.
     | Found _ v => cases v <;> simp_all [stage_is_internal]
   by_cases hk : f.item.kind = CONTENT_CODE
   · rw [decide_eq, hb, step_kind_none.mpr hk, hs]; simp [hk]
-  · have hkd : step_kind f = some (deny .KindDeny) := by unfold step_kind; simp [hk]
-    rw [decide_eq, hb, hkd]; simp [hk]
+  · by_cases hm : f.item.kind = MEDIA_CODE
+    · have hmd : step_media f = deny .MediaDeny := by
+        unfold step_media; simp [internal, hauth]
+      rw [decide_eq, hb, step_kind_media hm, hmd]; simp [hm, MEDIA_CODE, CONTENT_CODE]
+    · rw [decide_eq, hb, step_kind_other hk hm]; simp [hk, hm]
 
 /-! ## Theorem 3: unpublished items -/
 
-/-- Viewing an unpublished item: the fast path never decides it, and it is allowed exactly when one of six steps decides it with its condition holding. -/
+/-- Viewing an unpublished item: the fast path never decides it, and it is allowed exactly when one of six steps decides it with its condition holding, or, for a media item, the media rule allows it. -/
 theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
     (unpublished : f.item.published = false) :
     (decide_item_access f).step ≠ .PublishedFastPath ∧
@@ -395,11 +506,15 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
       ∨ ((decide_item_access f).step = .RoleOwnUnpublished
         ∧ f.viewer.authenticated = true ∧ f.viewer.background = false
         ∧ f.viewer.id = f.item.author_id
-        ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true)) := by
+        ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true)
+      ∨ (decide_item_access f = step_media f ∧ f.item.kind = MEDIA_CODE
+        ∧ f.viewer.admin = false ∧ (step_media f).allowed = true)) := by
   have cases' := decide_cases f
   constructor
   · rcases cases' with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-    · rw [(step_kind_some h).1]; decide
+    · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, _⟩
+      · rw [h]; decide
+      · rw [h]; intro he; have := (step_media_step f).1; rw [he] at this; simp [media_step] at this
     · rw [(step_bypass_some h).1]; decide
     · rcases step_stage_some h with h | h <;> rw [h] <;> decide
     · rcases step_groups_some h with h | ⟨h, _⟩ | ⟨h, _⟩ <;> rw [h] <;> decide
@@ -408,8 +523,12 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
     · rw [h]; rcases step_roles_cases f with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ <;> rw [h] <;> decide
   constructor
   · intro hallowed
-    rcases cases' with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, hs, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, hg, _, h⟩ | ⟨_, _, _, _, _, h⟩
-    · rw [(step_kind_some h).1] at hallowed; simp [deny] at hallowed
+    rcases cases' with ⟨hb0, h⟩ | h | ⟨_, h⟩ | ⟨_, hs, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, hg, _, h⟩ | ⟨_, _, _, _, _, h⟩
+    · rcases step_kind_some h with ⟨hd, _⟩ | ⟨hd, hm⟩
+      · rw [hd] at hallowed; simp [deny] at hallowed
+      · right; right; right; right; right; right
+        rw [hd] at hallowed
+        exact ⟨hd, hm, step_bypass_none.mp hb0, hallowed⟩
     · obtain ⟨hd, hc⟩ := step_bypass_some h; left; rw [hd]; exact ⟨rfl, hc⟩
     · rcases step_stage_some h with hd | hd <;> rw [hd] at hallowed <;> simp [deny] at hallowed
     · rcases step_groups_some h with hd | ⟨hd, hc⟩ | ⟨hd, _⟩
@@ -426,23 +545,33 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
       rcases step_roles_cases f with ⟨hr, ha⟩ | ⟨hr, _, ⟨hau, hbg, hid⟩, ho⟩ | ⟨hr, _, ⟨hau, hbg, hid⟩, _, _, _, hv⟩ | ⟨hr, _⟩
       · right; right; right; left; rw [hr]; exact ⟨rfl, (any_grant_view view).mp ha⟩
       · right; right; right; right; left; rw [hr]; exact ⟨rfl, hau, hbg, hid, (own_grant_view view).mp ho⟩
-      · right; right; right; right; right; rw [hr]; exact ⟨rfl, hau, hbg, hid, hv⟩
+      · right; right; right; right; right; left; rw [hr]; exact ⟨rfl, hau, hbg, hid, hv⟩
       · rw [hr] at hallowed; simp [deny] at hallowed
-  · rintro (⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩) <;> exact allowed_of_step h rfl
+  · rintro (⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _, _, ha⟩)
+    all_goals first | exact allowed_of_step h rfl | (rw [h]; exact ha)
 
-/-- An anonymous visitor with no plugin unpublished grant, no group allow and no `view any` permission never sees an unpublished item. -/
+/-- An anonymous visitor with no plugin unpublished grant, no group allow and no `view any` permission never sees an unpublished item. On a media item, nor without `administer media`, `access media overview`, `edit any media` or an item using it that they may view. -/
 theorem anonymous_never_sees_unpublished (f : AccessFacts) (view : f.operation = "view")
     (unpublished : f.item.published = false) (anon : anonymous f.viewer)
     (no_plugin_grant : .GrantUnpublished ∉ f.plugins) (no_group_allow : group_decision f ≠ .Allow)
     (no_view_any : has_permission f.viewer "view any content" = false
       ∧ has_permission f.viewer ("view any " ++ f.item.item_type) = false
-      ∧ has_permission f.viewer ("view " ++ f.item.item_type ++ " content") = false) :
+      ∧ has_permission f.viewer ("view " ++ f.item.item_type ++ " content") = false)
+    (no_media : f.item.kind = MEDIA_CODE →
+      has_permission f.viewer ADMINISTER_MEDIA = false
+      ∧ has_permission f.viewer ACCESS_MEDIA_OVERVIEW = false
+      ∧ has_permission f.viewer EDIT_ANY_MEDIA = false
+      ∧ f.item.used_by_viewable = false) :
     (decide_item_access f).allowed = false := by
   obtain ⟨hauth, hadmin, hbg⟩ := anon
   cases hd : (decide_item_access f).allowed
   · rfl
   · rcases ((unpublished_view f view unpublished).2.mp hd) with
-      ⟨_, h⟩ | ⟨_, h, _⟩ | ⟨_, h, _⟩ | ⟨_, h⟩ | ⟨_, h, _⟩ | ⟨_, h, _⟩ <;> simp_all
+      ⟨_, h⟩ | ⟨_, h, _⟩ | ⟨_, h, _⟩ | ⟨_, h⟩ | ⟨_, h, _⟩ | ⟨_, h, _⟩ | ⟨_, hm, _, ha⟩
+    all_goals first
+      | (simp_all; done)
+      | (rcases step_media_view_allowed view ha with h | h | h | h | h <;>
+          simp_all [viewer_is_author])
 
 theorem step_stage_none_of {f : AccessFacts} (found : f.stage ≠ .Missing)
     (h : ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)) :
@@ -628,6 +757,7 @@ itself a group. A type that does not govern view hides nothing, the
 administrator skips group rules, and
 `bypass group access` keeps only what a group allows. -/
 theorem private_groups (f : AccessFacts) (view : f.operation = "view")
+    (not_media : f.item.kind ≠ MEDIA_CODE)
     (own_type : Option GroupTypeFacts) (own_standing : Standing) (listed : Bool)
     (gs : List GroupStanding)
     (facts : f.groups = .Read own_type own_standing listed gs) :
@@ -684,7 +814,9 @@ theorem private_groups (f : AccessFacts) (view : f.operation = "view")
     have hgs : step_groups f ≠ none := fun h => by
       have := step_groups_none h; rcases key.1 with k | k <;> rw [k] at this <;> cases this
     rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩
-    · rw [(step_kind_some h).1] at hallowed; cases hallowed
+    · rcases step_kind_some h with ⟨hd, _⟩ | ⟨_, hm⟩
+      · rw [hd] at hallowed; cases hallowed
+      · exact absurd hm not_media
     · have := (step_bypass_some h).2; simp_all
     · rcases step_stage_some h with hd | hd <;> rw [hd] at hallowed <;> cases hallowed
     · rcases step_groups_some h with hd | ⟨hd, hg⟩ | ⟨hd, _⟩ <;> rw [hd] at hallowed
@@ -719,6 +851,7 @@ pending member and an invited member of each never see it, unless the item
 is a group they are an active member of: whether or not the item is itself
 a group. -/
 theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "view")
+    (not_media : f.item.kind ≠ MEDIA_CODE)
     (own_type : Option GroupTypeFacts) (own_standing : Standing) (gs : List GroupStanding)
     (facts : f.groups = .Read own_type own_standing true gs)
     (ha : f.viewer.admin = false)
@@ -729,7 +862,7 @@ theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "vi
       ∧ g.standing.membership ∈ [.NotMember, .Pending, .Invited])
     (not_own_member : own_type.isSome = true → own_standing.membership ≠ .Active) :
     (decide_item_access f).allowed = false := by
-  obtain ⟨rule, _, _, _⟩ := private_groups f view own_type own_standing true gs facts
+  obtain ⟨rule, _, _, _⟩ := private_groups f view not_media own_type own_standing true gs facts
   obtain ⟨only_group, _⟩ := rule ha hbp rfl governed
   cases hallowed : (decide_item_access f).allowed
   · rfl
@@ -769,7 +902,9 @@ theorem bypass_never_denies (f : AccessFacts)
     group_decision f ≠ .Deny ∧ (decide_item_access f).step ≠ .GroupDeny := by
   refine ⟨group_decision_ne_deny_of_bypass bypass, fun hstep => ?_⟩
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rw [(step_kind_some h).1] at hstep; cases hstep
+  · rcases step_kind_some h with ⟨hd, _⟩ | ⟨hd, _⟩
+    · rw [hd] at hstep; cases hstep
+    · rw [hd] at hstep; have := (step_media_step f).1; rw [hstep] at this; simp [media_step] at this
   · rw [(step_bypass_some h).1] at hstep; cases hstep
   · rcases step_stage_some h with hd | hd <;> rw [hd] at hstep <;> cases hstep
   · rcases step_groups_some h with hd | ⟨hd, _⟩ | ⟨_, hg⟩
@@ -1045,8 +1180,69 @@ theorem MoreGrants.group_ungoverned (h : group_decision f = .Ungoverned) :
 theorem MoreGrants.bypass_eq : step_bypass f' = step_bypass f := by
   unfold step_bypass; rw [m.admin]
 
-theorem MoreGrants.kind_eq : step_kind f' = step_kind f := by
-  unfold step_kind; rw [m.item]
+theorem MoreGrants.kind_none (h : step_kind f = none) : step_kind f' = none := by
+  rw [step_kind_none] at h ⊢; rw [m.item]; exact h
+
+theorem MoreGrants.kind_media (h : f.item.kind = MEDIA_CODE) :
+    step_kind f' = some (step_media f') := step_kind_media (by rw [m.item]; exact h)
+
+theorem MoreGrants.author_eq :
+    viewer_is_author f'.viewer f'.item.author_id = viewer_is_author f.viewer f.item.author_id := by
+  simp [viewer_is_author, m.authenticated, m.background, m.id, m.item]
+
+theorem MoreGrants.media_write_mono {a o : String} (h : (media_write f a o).allowed = true) :
+    (media_write f' a o).allowed = true := by
+  have hau := m.author_eq
+  unfold media_write at h ⊢
+  by_cases h1 : has_permission f.viewer ADMINISTER_MEDIA = true
+  · simp [m.has_mono h1, allow]
+  by_cases h2 : has_permission f.viewer a = true
+  · by_cases h1' : has_permission f'.viewer ADMINISTER_MEDIA = true <;> simp [h1', m.has_mono h2, allow]
+  · simp only [h1, h2] at h
+    by_cases h3 : (viewer_is_author f.viewer f.item.author_id && has_permission f.viewer o) = true
+    · have ⟨ha, ho⟩ := Bool.and_eq_true_iff.mp h3
+      simp only [hau, ha, m.has_mono ho]
+      repeat' split
+      all_goals simp_all [allow, deny]
+    · simp_all [allow, deny]
+
+theorem MoreGrants.media_mono (h : (step_media f).allowed = true) :
+    (step_media f').allowed = true := by
+  have hau := m.author_eq
+  unfold step_media at h ⊢
+  rw [m.stage, m.authenticated]
+  split at h
+  · simp [deny] at h
+  · rename_i hopen
+    simp only [hopen, Bool.false_eq_true, ite_false]
+    unfold media_op at h ⊢
+    rw [m.operation]
+    split at h
+    · unfold media_view at h ⊢
+      rw [hau, m.item]
+      by_cases h1 : has_permission f.viewer ADMINISTER_MEDIA = true
+      · simp [m.has_mono h1, allow]
+      by_cases h2 : has_permission f.viewer ACCESS_MEDIA_OVERVIEW = true
+      · by_cases h1' : has_permission f'.viewer ADMINISTER_MEDIA = true <;>
+          simp [h1', m.has_mono h2, allow]
+      by_cases h3 : has_permission f.viewer EDIT_ANY_MEDIA = true
+      · by_cases h1' : has_permission f'.viewer ADMINISTER_MEDIA = true <;>
+          by_cases h2' : has_permission f'.viewer ACCESS_MEDIA_OVERVIEW = true <;>
+          simp [h1', h2', m.has_mono h3, allow]
+      simp only [h1, h2, h3, Bool.false_eq_true, ite_false] at h
+      repeat' split
+      all_goals simp_all [allow, deny]
+    · unfold media_create at h ⊢
+      by_cases h1 : has_permission f.viewer ADMINISTER_MEDIA = true
+      · simp [m.has_mono h1, allow]
+      by_cases h2 : has_permission f.viewer CREATE_MEDIA = true
+      · by_cases h1' : has_permission f'.viewer ADMINISTER_MEDIA = true <;>
+          simp [h1', m.has_mono h2, allow]
+      simp_all [allow, deny]
+    · exact m.media_write_mono h
+    · exact m.media_write_mono h
+    · exact m.media_write_mono h
+    · simp [deny] at h
 
 theorem MoreGrants.stage_eq : step_stage f' = step_stage f := by
   unfold step_stage; rw [m.stage, m.authenticated]
@@ -1123,15 +1319,27 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
     (allowed : (decide_item_access f).allowed = true) :
     (decide_item_access f').allowed = true := by
   have m := more
-  -- An allowed `f` is the administrator's or content: past the bypass, the
-  -- Kind step leaves it to the later steps, and `f'` too.
+  -- A media item: the media rule decides both, and it is monotone.
+  by_cases hmk : f.item.kind = MEDIA_CODE
+  · cases ha : f.viewer.admin
+    · have hd : decide_item_access f = step_media f := by
+        rw [decide_eq, step_bypass_none.mpr ha, step_kind_media hmk]
+      have hd' : decide_item_access f' = step_media f' := by
+        rw [decide_eq, step_bypass_none.mpr (by rw [m.admin, ha]), m.kind_media hmk]
+      rw [hd] at allowed; rw [hd']; exact m.media_mono allowed
+    · have : step_bypass f' = some (allow .Bypass) := by simp [step_bypass, m.admin, ha]
+      rw [decide_eq, this]; rfl
+  -- Otherwise an allowed `f` is the administrator's or content: past the
+  -- bypass, the Kind step leaves it to the later steps, and `f'` too.
   have kind_none : step_bypass f = none → step_kind f = none := by
     intro hb
     cases hk : step_kind f with
     | none => rfl
     | some d =>
       have : decide_item_access f = d := by rw [decide_eq, hb, hk]
-      rw [this, (step_kind_some hk).1] at allowed; cases allowed
+      rcases step_kind_some hk with ⟨hd, _⟩ | ⟨_, hm⟩
+      · rw [this, hd] at allowed; cases allowed
+      · exact absurd hm hmk
   -- Once `f` passes steps 1 to 3, `f'` passes steps 1 and 2 and group rules
   -- either allow it or pass it on; if the fast path then allows `f'`, it is
   -- allowed.
@@ -1144,13 +1352,15 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
       · exact k hg' hp'
       · rename_i d'
         have : decide_item_access f' = d' := by
-          rw [decide_eq, m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hg', hp']
+          rw [decide_eq, m.bypass_eq, hb, m.kind_none (kind_none hb), m.stage_eq, hs, hg', hp']
         rw [this, (step_published_some hp').1]; rfl
     · have : decide_item_access f' = allow .GroupAllow := by
-        rw [decide_eq, m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hg']
+        rw [decide_eq, m.bypass_eq, hb, m.kind_none (kind_none hb), m.stage_eq, hs, hg']
       rw [this]; rfl
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨hb, h⟩ | ⟨hb, hs, h⟩ | ⟨hb, hs, hg, h⟩ | ⟨hb, hs, hg, hp, h⟩ | ⟨hb, hs, hg, hp, hpl, h⟩
-  · rw [(step_kind_some h).1] at allowed; cases allowed
+  · rcases step_kind_some h with ⟨hd, _⟩ | ⟨_, hm⟩
+    · rw [hd] at allowed; cases allowed
+    · exact absurd hm hmk
   · have : decide_item_access f' = decide_item_access f := by rw [decide_eq f', m.bypass_eq, h]
     rw [this]; exact allowed
   · rcases step_stage_some h with hd | hd <;> rw [hd] at allowed <;> cases allowed
@@ -1158,18 +1368,18 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
     · rw [hd] at allowed; cases allowed
     · have hsg' := m.groups_allow (by rw [h, hd])
       have : decide_item_access f' = allow .GroupAllow := by
-        rw [decide_eq, m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hsg']
+        rw [decide_eq, m.bypass_eq, hb, m.kind_none (kind_none hb), m.stage_eq, hs, hsg']
       rw [this]; rfl
     · rw [hd] at allowed; cases allowed
   · refine past_groups hb hs hg fun _ hp' => ?_
     rw [m.published_mono h] at hp'; cases hp'
   · refine past_groups hb hs hg fun hg' hp' => ?_
     have : decide_item_access f' = decide_item_access f := by
-      rw [decide_eq f', m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hg', hp', m.plugins_eq, h]
+      rw [decide_eq f', m.bypass_eq, hb, m.kind_none (kind_none hb), m.stage_eq, hs, hg', hp', m.plugins_eq, h]
     rw [this]; exact allowed
   · refine past_groups hb hs hg fun hg' hp' => ?_
     have : decide_item_access f' = step_roles f' := by
-      rw [decide_eq f', m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hg', hp', m.plugins_eq, hpl]
+      rw [decide_eq f', m.bypass_eq, hb, m.kind_none (kind_none hb), m.stage_eq, hs, hg', hp', m.plugins_eq, hpl]
     rw [this]; rw [h] at allowed; exact m.roles_mono allowed
 
 /-- A club type whose outsider role grants `view content` and which has no
@@ -1349,30 +1559,83 @@ theorem group_floor (f : AccessFacts) (anon : ViewerFacts) (ha : anon.authentica
       cases h
   all_goals rw [group_decision_of_skip (by simp [hfa])]; simp
 
-/-! ## Theorem 8: the Kind step (BG11 part 6) -/
+/-! ## Theorem 8: the Kind step (BG11 part 6) and the media rule (BG15 part 4) -/
 
-/-- Every item of a kind but content is denied, at the Kind step, to every
-viewer but the administrator, whom the bypass lets through: whatever they
-hold, no role grant for content (`view any content`, `edit any content`,
+/-- Every item of a kind but content and media is denied, at the Kind step,
+to every viewer but the administrator, whom the bypass lets through: whatever
+they hold, no role grant for content (`view any content`, `edit any content`,
 `{op} any {type}`), no plugin, no group and no stage reaches it, and the
 background principal is no exception. A form submission is such an item, so it
 is never visible to a viewer without a grant on its form, the administrator
-aside: no kind has a grant yet. -/
+aside: no kind but media has a grant yet. -/
 theorem non_content_denied (f : AccessFacts) (not_admin : f.viewer.admin = false)
-    (other_kind : f.item.kind ≠ CONTENT_CODE) :
+    (other_kind : f.item.kind ≠ CONTENT_CODE) (not_media : f.item.kind ≠ MEDIA_CODE) :
     decide_item_access f = deny .KindDeny := by
-  have hk : step_kind f = some (deny .KindDeny) := by unfold step_kind; simp [other_kind]
-  rw [decide_eq, step_bypass_none.mpr not_admin, hk]
+  rw [decide_eq, step_bypass_none.mpr not_admin, step_kind_other other_kind not_media]
 
-/-- Whatever the rule allows is the administrator's or a content item's. -/
+/-- A media item is decided by the media rule alone, for every viewer but the
+administrator: no content grant, group, plugin answer or later step reaches it. -/
+theorem media_decided_by_its_rule (f : AccessFacts) (not_admin : f.viewer.admin = false)
+    (media : f.item.kind = MEDIA_CODE) :
+    decide_item_access f = step_media f := by
+  rw [decide_eq, step_bypass_none.mpr not_admin, step_kind_media media]
+
+/-- A media item is visible to a viewer only if the viewer is the
+administrator, holds `administer media`, `edit any media` or `access media
+overview`, is its signed in author, or an item using it is visible to them
+(`used_by_viewable`). -/
+theorem media_visible_only_if (f : AccessFacts) (view : f.operation = "view")
+    (media : f.item.kind = MEDIA_CODE) (allowed : (decide_item_access f).allowed = true) :
+    f.viewer.admin = true
+    ∨ has_permission f.viewer ADMINISTER_MEDIA = true
+    ∨ has_permission f.viewer EDIT_ANY_MEDIA = true
+    ∨ has_permission f.viewer ACCESS_MEDIA_OVERVIEW = true
+    ∨ (f.viewer.authenticated = true ∧ f.viewer.background = false
+        ∧ f.viewer.id = f.item.author_id)
+    ∨ f.item.used_by_viewable = true := by
+  cases ha : f.viewer.admin
+  · right
+    rw [media_decided_by_its_rule f ha media] at allowed
+    rcases step_media_view_allowed view allowed with h | h | h | h | h
+    · exact Or.inl h
+    · exact Or.inr (Or.inr (Or.inl h))
+    · exact Or.inr (Or.inl h)
+    · right; right; right; left; simp [viewer_is_author] at h; exact ⟨h.1.1, h.1.2, h.2⟩
+    · right; right; right; right; exact h
+  · left; rfl
+
+/-- No content grant reaches a media item: a viewer who is not the
+administrator, holds none of the media permissions, is not its author and sees
+no item using it is denied every operation, whatever content grants, plugin
+answers and group standing they have. -/
+theorem no_content_grant_reaches_media (f : AccessFacts) (not_admin : f.viewer.admin = false)
+    (media : f.item.kind = MEDIA_CODE)
+    (no_media_grant : has_permission f.viewer ADMINISTER_MEDIA = false
+      ∧ has_permission f.viewer ACCESS_MEDIA_OVERVIEW = false
+      ∧ has_permission f.viewer EDIT_ANY_MEDIA = false
+      ∧ has_permission f.viewer DELETE_ANY_MEDIA = false
+      ∧ has_permission f.viewer CREATE_MEDIA = false)
+    (not_author : viewer_is_author f.viewer f.item.author_id = false)
+    (unused : f.item.used_by_viewable = false) :
+    (decide_item_access f).allowed = false := by
+  rw [media_decided_by_its_rule f not_admin media]
+  cases h : (step_media f).allowed
+  · rfl
+  · obtain ⟨h1, h2, h3, h4, h5⟩ := no_media_grant
+    rcases step_media_allowed f h with h | h | h | h | h | h | h <;> simp_all
+
+/-- Whatever the rule allows is the administrator's, a content item's or a
+media item's, the last by the media rule. -/
 theorem allowed_only_admin_or_content (f : AccessFacts)
     (allowed : (decide_item_access f).allowed = true) :
-    f.viewer.admin = true ∨ f.item.kind = CONTENT_CODE := by
+    f.viewer.admin = true ∨ f.item.kind = CONTENT_CODE ∨ f.item.kind = MEDIA_CODE := by
   cases ha : f.viewer.admin
   · right
     by_cases hk : f.item.kind = CONTENT_CODE
-    · exact hk
-    · rw [non_content_denied f ha hk] at allowed; cases allowed
+    · exact Or.inl hk
+    · by_cases hm : f.item.kind = MEDIA_CODE
+      · exact Or.inr hm
+      · rw [non_content_denied f ha hk hm] at allowed; cases allowed
   · left; rfl
 
 /-- On a content item the Kind step decides nothing: the rule is the six steps

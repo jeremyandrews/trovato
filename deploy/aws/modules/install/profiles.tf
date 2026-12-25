@@ -8,6 +8,10 @@
 # class with Multi-AZ on, so that each switch costs one failover and never a
 # reboot of a single instance (to sleep: change the class while Multi-AZ,
 # then drop the standby; to wake: add the standby, then change the class).
+#
+# Awake, any two of the three zones carry the whole launch load (decision 20
+# (part 3)): three servers, one a zone, and four at most, two a node, so that
+# after losing a zone the other two nodes hold them all.
 
 locals {
   profiles = {
@@ -17,7 +21,7 @@ locals {
       cache_node_type     = "cache.t4g.small"
       cache_nodes         = 2
       web_min_replicas    = 3
-      web_max_replicas    = 6
+      web_max_replicas    = 4
       guardduty_protected = true
     }
     sleep = {
