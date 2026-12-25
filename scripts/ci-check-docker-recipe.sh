@@ -85,7 +85,13 @@ fi
 # crate's src are no target.
 (cd "$root" && git ls-files --cached --others --exclude-standard -- \
         Cargo.lock rust-toolchain.toml '*Cargo.toml' '*.rs' scripts/docker-recipe-manifests.pl \
-    | awk '!/\.rs$/ || !/\/src\// || /\/src\/(lib|main)\.rs$/ || /\/src\/bin\//' \
+    | awk '!/\.rs$/ || !/\/src\// || /\/src\/(lib|main)\.rs$/ || /\/src\/bin\// {
+            # One file for each directory of tests, benches or examples: the
+            # kernel has over five hundred, all alike to cargo, and copying them
+            # was most of the time this takes.
+            if (/\.rs$/ && /\/(tests|benches|examples)\/[^\/]*$/ && seen[dir($0)]++) next
+            print }
+        function dir(path) { sub(/\/[^\/]*$/, "", path); return path }' \
     | while IFS= read -r file; do if [ -f "$file" ]; then printf '%s\n' "$file"; fi; done) > "$work/files"
 sed -n "s,/[^/]*\$,,p" "$work/files" | sort -u | tr "\n" "\0" | (cd "$work/tree" && xargs -0 mkdir -p)
 grep "\.rs$" "$work/files" | tr "\n" "\0" | (cd "$work/tree" && xargs -0 touch)
@@ -94,18 +100,31 @@ grep "\.rs$" "$work/files" | tr "\n" "\0" | (cd "$work/tree" && xargs -0 touch)
 # add <file>: an empty file in the current directory's copy of the workspace.
 add() { mkdir -p "$(dirname "$1")" && : > "$1"; }
 
-# recipe <name> <function run in the copy first>: writes $work/<name>.json
+# recipe <name> <function run in the copy first>: writes $work/<name>.json, and
+# leaves the copy in $work/run.<name>
 recipe() {
-    rm -rf "${work:?}/run"
-    cp -R "$work/tree" "$work/run"
-    (cd "$work/run" && "$2")
-    if ! (cd "$work/run" && PATH="$work/bin:$PATH" sh -e "$work/planner.sh") > "$work/log" 2>&1; then
+    local run="$work/run.$1"
+    cp -R "$work/tree" "$run"
+    (cd "$run" && "$2") || return $?
+    if ! (cd "$run" && PATH="$work/bin:$PATH" sh -e "$work/planner.sh") > "$work/log.$1" 2>&1; then
         echo "$dockerfile: the planner stage's commands failed ($1):" >&2
-        cat "$work/log" >&2
-        exit 1
+        cat "$work/log.$1" >&2
+        return 1
     fi
-    [ -s "$work/run/recipe.json" ] || { echo "$dockerfile: the planner stage wrote no recipe.json" >&2; exit 1; }
-    cp "$work/run/recipe.json" "$work/$1.json"
+    [ -s "$run/recipe.json" ] || { echo "$dockerfile: the planner stage wrote no recipe.json" >&2; return 1; }
+    cp "$run/recipe.json" "$work/$1.json"
+}
+# recipes <name> <function> [<name> <function>...]: each, four at a time
+recipes() {
+    local started=0
+    while [ "$#" -gt 0 ]; do
+        (recipe "$1" "$2" || echo "$?" > "$work/failed") &
+        shift 2
+        started=$((started + 1))
+        if [ $((started % 4)) = 0 ]; then wait; fi
+    done
+    wait
+    if [ -f "$work/failed" ]; then exit "$(cat "$work/failed")"; fi
 }
 
 status=0
@@ -123,35 +142,33 @@ odd_paths() {
     add "crates/zz[r]/tests/gone.rs"
     add "crates/zzr/Cargo.toml"
 }
-recipe unchanged odd_paths
+added="crates/kernel/tests/zz_recipe_check_test.rs crates/kernel/benches/zz_recipe_check_bench.rs \
+crates/kernel/examples/zz_recipe_check_example.rs crates/ci-tools/src/bin/zz_recipe_check_bin.rs \
+crates/ci-tools/src/main.rs"
+add_targets() { local file; for file in $added; do add "$file"; done; }
+recipes unchanged odd_paths added add_targets
 for file in a/tests/kept.rs b/tests/kept.rs; do
-    if [ ! -f "$work/run/$file" ]; then
+    if [ ! -f "$work/run.unchanged/$file" ]; then
         echo "$dockerfile: the planner stage deletes $file, a piece of another path: it splits the paths it finds"
         status=1
     fi
 done
 # Only a planner that deletes test targets at all has to find these.
-if [ ! -d "$work/run/crates/kernel/tests" ]; then
+if [ ! -d "$work/run.unchanged/crates/kernel/tests" ]; then
     for file in "crates/zz a/zz_split b/tests/gone.rs" "crates/zz[r]/tests/gone.rs"; do
-        if [ -f "$work/run/$file" ]; then
+        if [ -f "$work/run.unchanged/$file" ]; then
             echo "$dockerfile: the planner stage leaves $file: it splits or expands the paths it finds"
             status=1
         fi
     done
 fi
-
-added="crates/kernel/tests/zz_recipe_check_test.rs crates/kernel/benches/zz_recipe_check_bench.rs \
-crates/kernel/examples/zz_recipe_check_example.rs crates/ci-tools/src/bin/zz_recipe_check_bin.rs \
-crates/ci-tools/src/main.rs"
-add_targets() { local file; for file in $added; do add "$file"; done; }
-recipe added add_targets
 if ! cmp -s "$work/unchanged.json" "$work/added.json"; then
     status=1
     # Each on its own, to name the ones that do it.
     for file in $added; do
         add_one() { add "$file"; }
-        recipe one add_one
-        cmp -s "$work/unchanged.json" "$work/one.json" \
+        recipes "one-${file//\//-}" add_one
+        cmp -s "$work/unchanged.json" "$work/one-${file//\//-}.json" \
             || echo "$dockerfile: adding $file changes the recipe, so it rebuilds the dependency layer (see the planner stage's comment)"
     done
 fi
@@ -192,29 +209,32 @@ TOML
     printf '\n [ package . repository ]\n workspace = true\n' >> "$manifest"
     grep -q "zz recipe" "$manifest" || { echo "ci-check-docker-recipe.sh: no [package] in $manifest" >&2; exit 2; }
 }
-recipe spelled spell_fields
+as_is() { :; }
+recipes spelled spell_fields left as_is described edit_fields
 if ! cmp -s "$work/unchanged.json" "$work/spelled.json"; then
     echo "$dockerfile: a descriptive field that is indented, in single quotes, on several lines or in a table of its own changes the recipe, so editing it rebuilds the dependency layer"
     status=1
 fi
 # Whatever way the manifests in the tree write them, cargo finds none after the
 # planner's commands.
-as_is() { :; }
-recipe left as_is
-left="$(cd "$work/run" && "$REAL_CARGO" metadata --no-deps --offline --format-version 1 | jq -r '.packages[]
+left="$(cd "$work/run.left" && "$REAL_CARGO" metadata --no-deps --offline --format-version 1 | jq -r '.packages[]
     | . as $p | ("description", "keywords", "categories", "homepage", "documentation", "readme", "authors", "repository", "license", "license_file")
     | select($p[.] != null and $p[.] != []) | "\($p.name): \(.)"')"
 if [ -n "$left" ]; then
     echo "$dockerfile: the planner stage leaves descriptive fields in the manifests, so editing one rebuilds the dependency layer: $(printf '%s' "$left" | head -5 | tr '\n' ' ')"
     status=1
 fi
-recipe described edit_fields
 if ! cmp -s "$work/unchanged.json" "$work/described.json"; then
     status=1
+    probes=""
     for field in $fields; do
-        edit_one() { edit_field "$field"; }
-        recipe one edit_one
-        cmp -s "$work/unchanged.json" "$work/one.json" && continue
+        eval "edit_$(printf %s "$field" | tr - _)() { edit_field $field; }"
+        probes="$probes $field edit_$(printf %s "$field" | tr - _)"
+    done
+    # shellcheck disable=SC2086 # a built-up argument list
+    recipes $probes
+    for field in $fields; do
+        cmp -s "$work/unchanged.json" "$work/$field.json" && continue
         echo "$dockerfile: editing a manifest's $field changes the recipe, so it rebuilds the dependency layer (see the planner stage's comment)"
     done
 fi
@@ -238,8 +258,12 @@ add_indented_feature() {
     grep -q '^  \[features\]' crates/money/Cargo.toml || { echo "ci-check-docker-recipe.sh: no [lints] in crates/money/Cargo.toml" >&2; exit 2; }
 }
 add_profile() { printf '\n[profile.release.package.serde]\nopt-level = 1\n' >> Cargo.toml; }
-for edit in add_dependency change_version add_dependency_feature add_feature add_indented_feature add_profile; do
-    recipe "$edit" "$edit"
+edits="add_dependency change_version add_dependency_feature add_feature add_indented_feature add_profile"
+pairs=""
+for edit in $edits; do pairs="$pairs $edit $edit"; done
+# shellcheck disable=SC2086 # a built-up argument list
+recipes $pairs
+for edit in $edits; do
     if cmp -s "$work/unchanged.json" "$work/$edit.json"; then
         echo "$dockerfile: what $edit does to a manifest does not change the recipe, so the dependency layer would go stale"
         status=1
