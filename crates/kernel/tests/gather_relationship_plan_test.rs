@@ -63,7 +63,16 @@ fn relationship_gathers_keep_their_indexes() {
         defer_cleanup(move || async move {
             seed::drop_schema(&admin, &owned).await;
         });
+        // A snapshot older than the seed's rows, open until they are vacuumed:
+        // `VACUUM` marks no page all visible while it is, so a seed that needs
+        // a quiet server fails here every time, not once in a while.
+        let mut older = app.db.begin().await.unwrap();
+        sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT 1")
+            .execute(&mut *older)
+            .await
+            .unwrap();
         seed::seed(&app.db, &schema, scale()).await;
+        older.rollback().await.unwrap();
         let pool = seed::scoped_pool(&url, &schema).await;
 
         // The content only index keeps the predicate every listing proves
