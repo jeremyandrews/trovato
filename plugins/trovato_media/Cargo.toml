@@ -3,7 +3,7 @@ name = "trovato_media"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Media content type plugin for Trovato"
+description = "Media types and permissions plugin for Trovato"
 
 [lints]
 workspace = true

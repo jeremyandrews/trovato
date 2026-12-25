@@ -1,0 +1,13 @@
+-- no-transaction
+-- Files move into media, 2 of 3: the move itself (BG15 part 5).
+--
+-- Runs the procedure of `20261231045156_incompatible_files_into_media.sql`,
+-- 10,000 rows a batch, each batch committed on its own. A procedure may commit
+-- only when nothing holds a transaction around it, so this `CALL` is alone in
+-- a file that sqlx runs outside one.
+--
+-- It lifts two checks on an item's kind for its own transactions only; the
+-- first file's header says which and why. Interrupted, it is run again when
+-- the upgrade is started again: committed batches stay done, and it walks past
+-- them.
+CALL files_into_media(10000);

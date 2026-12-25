@@ -1,0 +1,1 @@
+On a hosted site's own host, `/groups` lists the site's own groups with their member and item counts. The `trovato_groups` directory read only the network's group types and read its counts from `group_stats`, which plugin SQL may not read on a site's host; it now reads the new `group-api` call `group-directory`.

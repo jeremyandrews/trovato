@@ -2797,10 +2797,14 @@ places, and the code was followed:
 **Left for later.** Group roles still map from the network's roles, and
 `bypass group access` is the network's, until site roles (BG4i). The
 `trovato_groups` plugin's directory, content tab and counts read the group
-tables with their own SQL, which is now refused on a site host, so on a site
-those three show nothing until the plugin reads them through host calls
-(the member pages, joining and group type administration go through
-`group-api` and work). `tap_group_relationship` carries no site field; it
+tables with their own SQL, which this part refused on a site host. They work
+on a site since: the content tab's statements over `group_relationship` are
+scoped to the site by the plugin SQL scoping (BG54b), and the directory and
+its counts read the kernel's `group-directory` call (BG118), which lists the
+types the site sees and the groups of each the viewer may view, with counts
+read once a type; plugin SQL over `group_stats`, which has no site column,
+stays refused. The member pages, joining and group type administration go
+through `group-api`. `tap_group_relationship` carries no site field; it
 runs inside the request's scope. Outside a site scope in `host` mode (the CLI, a network
 wide job) the item check and predicate see the network's types only.
 

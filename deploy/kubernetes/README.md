@@ -24,5 +24,5 @@ What you supply:
 Validate them (CI does this on every pull request):
 
 ```sh
-kubeconform -strict -summary deploy/kubernetes/
+./scripts/kubeconform.sh deploy/kubernetes/
 ```

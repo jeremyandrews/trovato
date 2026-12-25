@@ -1666,6 +1666,25 @@ async fn liveness_survives_postgres_going_away_and_readiness_does_not() {
     server.stop().await;
 }
 
+/// A server records the store it keeps files in, so that a command run with
+/// other storage settings leaves the site's files alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_records_the_file_store_it_uses() {
+    let db = ScratchDb::create("file_store").await;
+    migrated(&db).await;
+    let mut server = Server::start(&this_bin(), &db.url(), &[]).await;
+    server
+        .wait_for("/health/ready", 200, Duration::from_secs(60))
+        .await;
+    let store: serde_json::Value =
+        sqlx::query_scalar("SELECT value FROM site_config WHERE key = 'file_store'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(store, "local");
+    server.stop().await;
+}
+
 /// The anonymous answer is the status word. Pool statistics and the services
 /// report go only to a loopback caller with no forwarding header (an operator
 /// on the box) or to a caller with the configured token.

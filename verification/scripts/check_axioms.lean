@@ -4,14 +4,17 @@ import Trovato.AccessTheorems
 import Trovato.EdgeCacheTheorems
 import Trovato.GatherPagingTheorems
 import Trovato.FieldFilterTheorems
+import Trovato.PermissionsTheorems
+import Trovato.Main
 
 /-!
 # Proof hygiene
 
 Prints the axioms each theorem in `Trovato.JsonTheorems`,
 `Trovato.AccessTheorems`, `Trovato.EdgeCacheTheorems`, `Trovato.GatherPagingTheorems`,
-`Trovato.FieldFilterTheorems` and the models' own `Trovato.Access`, `Trovato.EdgeCache`,
-`Trovato.GatherPaging` and `Trovato.FieldFilter` depends on, and fails if any depends on
+`Trovato.FieldFilterTheorems`, `Trovato.PermissionsTheorems`, the composed `Trovato.Main` and
+the models' own `Trovato.Access`, `Trovato.EdgeCache`, `Trovato.GatherPaging`,
+`Trovato.FieldFilter` and `Trovato.Permissions` depends on, and fails if any depends on
 `sorryAx` or on an axiom other than `propext`, `Classical.choice` and
 `Quot.sound`. `native_decide` would show up here as `Lean.ofReduceBool`.
 Run it after `lake build`:
@@ -29,7 +32,8 @@ def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 def checkedModules : List Name :=
   [`Trovato.JsonTheorems, `Trovato.AccessTheorems, `Trovato.Access, `Trovato.EdgeCacheTheorems,
     `Trovato.EdgeCache, `Trovato.GatherPagingTheorems, `Trovato.GatherPaging,
-    `Trovato.FieldFilterTheorems, `Trovato.FieldFilter]
+    `Trovato.FieldFilterTheorems, `Trovato.FieldFilter, `Trovato.PermissionsTheorems,
+    `Trovato.Permissions, `Trovato.Main]
 
 #eval show CommandElabM Unit from do
   let env ← getEnv

@@ -1,5 +1,5 @@
-//! The Flake gate's `Swatinem/rust-cache` step computes the key Build tests
-//! saves (B575an).
+//! The Flake gate's and the Cluster job's `Swatinem/rust-cache` steps compute
+//! the key Build tests saves (B575an, B575az).
 //!
 //! rust-cache hashes every environment variable whose name starts with one of
 //! [`PREFIXES`] into its key. The gate lacked ci.yml's `RUST_TOOLCHAIN`, so it
@@ -7,16 +7,16 @@
 //! things are checked:
 //!
 //! * the variables with those prefixes that the rust-cache step of
-//!   [`GATE`] sees, and the inputs that enter the key ([`KEY_INPUTS`]), are
+//!   each of [`READERS`] sees, and the inputs that enter the key ([`KEY_INPUTS`]), are
 //!   those of [`BUILD_TESTS`]'s. A step sees its workflow's `env`, its job's,
 //!   what an earlier step's `run` text writes to `$GITHUB_ENV`, and its own;
 //! * every `RUST_TOOLCHAIN` in a workflow is the `channel` of
-//!   `rust-toolchain.toml`, the one source of the version, and both jobs set
+//!   `rust-toolchain.toml`, the one source of the version, and these jobs set
 //!   it and install their toolchain from it (the installed versions enter the
 //!   key too).
 //!
 //! What it cannot see: a variable an action or a script called by a step
-//! writes, and the runner image's own. Both jobs run the same actions before
+//! writes, and the runner image's own. The jobs run the same actions before
 //! the cache step, on the same image.
 //!
 //! Values are compared as the workflow writes them, so an expression matches
@@ -47,8 +47,11 @@ pub const KEY_INPUTS: [&str; 7] = [
 
 /// The workflow and job that save the cache.
 pub const BUILD_TESTS: (&str, &str) = (".github/workflows/ci.yml", "build-tests");
-/// The workflow and job that restore it.
-pub const GATE: (&str, &str) = (".github/workflows/flake-gate.yml", "flake-gate");
+/// The workflows and jobs that restore it.
+pub const READERS: [(&str, &str); 2] = [
+    (".github/workflows/flake-gate.yml", "flake-gate"),
+    (".github/workflows/ci.yml", "cluster"),
+];
 
 /// The `if` of a step that never runs on the hosted runner the cache is for.
 const SELF_HOSTED: &str = "runner.environment == 'self-hosted'";
@@ -261,27 +264,31 @@ pub fn key_parts(text: &str, job: &str) -> Result<KeyParts, String> {
     found.ok_or_else(|| format!("job {job} has no rust-cache step"))
 }
 
-/// The differences between Build tests' parts and the gate's, one line each.
-pub fn differences(build: &KeyParts, gate: &KeyParts) -> Vec<String> {
+/// The differences between Build tests' parts and those of a job that restores
+/// its cache, one line each.
+pub fn differences(
+    build: &KeyParts,
+    (workflow, job): (&str, &str),
+    reader: &KeyParts,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for (what, b, g) in [
-        ("variable", &build.env, &gate.env),
-        ("input", &build.inputs, &gate.inputs),
+    for (what, b, r) in [
+        ("variable", &build.env, &reader.env),
+        ("input", &build.inputs, &reader.inputs),
     ] {
-        let mut names: Vec<&String> = b.keys().chain(g.keys()).collect();
+        let mut names: Vec<&String> = b.keys().chain(r.keys()).collect();
         names.sort();
         names.dedup();
         for name in names {
-            let (b, g) = (b.get(name), g.get(name));
-            if b != g {
+            let (b, r) = (b.get(name), r.get(name));
+            if b != r {
                 let show = |v: Option<&String>| {
                     v.map_or_else(|| "not set".to_string(), |v| format!("`{v}`"))
                 };
                 out.push(format!(
-                    "{}: the {what} {name} is {} for the Flake gate's rust-cache step and {} for \
-                     Build tests' ({}), so the gate cannot restore the cache Build tests saves",
-                    GATE.0,
-                    show(g),
+                    "{workflow}: the {what} {name} is {} for job {job}'s rust-cache step and {} for \
+                     Build tests' ({}), so {job} cannot restore the cache Build tests saves",
+                    show(r),
                     show(b),
                     BUILD_TESTS.0
                 ));
@@ -333,10 +340,13 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let parts = |(name, job): (&str, &str)| {
         read(name).and_then(|t| key_parts(&t, job).map_err(|e| format!("{name}: {e}")))
     };
-    let (build, gate) = (parts(BUILD_TESTS)?, parts(GATE)?);
-    let mut out = differences(&build, &gate);
-    out.extend(pin_findings(BUILD_TESTS, &build));
-    out.extend(pin_findings(GATE, &gate));
+    let build = parts(BUILD_TESTS)?;
+    let mut out = pin_findings(BUILD_TESTS, &build);
+    for reader in READERS {
+        let found = parts(reader)?;
+        out.extend(differences(&build, reader, &found));
+        out.extend(pin_findings(reader, &found));
+    }
 
     let toolchain: toml::Table = read("rust-toolchain.toml")?
         .parse()
@@ -421,7 +431,8 @@ jobs:
     #[test]
     fn a_missing_changed_or_added_variable_is_a_difference() {
         let build = parts(WORKFLOW);
-        assert!(differences(&build, &build).is_empty());
+        let reader = ("w.yml", "job");
+        assert!(differences(&build, reader, &build).is_empty());
         for (from, to, name) in [
             ("  RUST_TOOLCHAIN: \"1.97.0\"\n", "", "RUST_TOOLCHAIN"),
             ("RUST_LOG: warn", "RUST_LOG: info", "RUST_LOG"),
@@ -430,7 +441,7 @@ jobs:
         ] {
             let gate = WORKFLOW.replacen(from, to, 1);
             assert_ne!(gate, WORKFLOW);
-            let found = differences(&build, &parts(&gate));
+            let found = differences(&build, reader, &parts(&gate));
             assert_eq!(found.len(), 1, "{found:?}");
             assert!(found[0].contains(name), "{found:?}");
         }

@@ -1009,7 +1009,20 @@ impl FileStorage for LocalFileStorage {
 
     async fn exists(&self, uri: &str) -> Result<bool> {
         let path = self.parse_uri(uri)?;
-        Ok(path.exists())
+        match fs::try_exists(&path).await {
+            Ok(found) => Ok(found),
+            // Neither can exist: a path under a regular file, and a name longer
+            // than the file system takes.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotADirectory | std::io::ErrorKind::InvalidFilename
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(anyhow::Error::new(e).context("failed to look for file")),
+        }
     }
 
     fn public_url(&self, uri: &str) -> String {
@@ -1096,6 +1109,22 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert!(left.is_empty(), "the sentinel was left behind: {left:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A path no file can have is absent, not a failed lookup.
+    #[tokio::test]
+    async fn a_path_that_cannot_exist_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFileStorage::new(dir.path(), "/files");
+        storage.write("local://a.txt", b"a").await.unwrap();
+        assert!(storage.exists("local://a.txt").await.unwrap());
+        for uri in [
+            "local://b.txt".to_owned(),
+            "local://a.txt/b.txt".to_owned(),
+            format!("local://{}", "n".repeat(400)),
+        ] {
+            assert!(!storage.exists(&uri).await.unwrap(), "{uri}");
+        }
     }
 
     /// Two servers removing the same file at once (an import's upload: the

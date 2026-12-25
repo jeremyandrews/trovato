@@ -28,8 +28,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use proptest::strategy::ValueTree;
+use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use trovato_kernel::access::decide::{
     anonymous_floor_has, holds_site_role, insider_has, role_grants, scope_has,
 };
@@ -38,7 +40,13 @@ use trovato_kernel::access::{
     GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact,
     Standing, ViewerFacts, decide_item_access,
 };
+use trovato_kernel::auth_scope::{Scope, TokenGrant, effective_rights};
 use trovato_kernel::group::{RoleScope, normalize_operation};
+use trovato_kernel::models::role::well_known;
+use trovato_kernel::permission_model::{
+    Kind, Principal, RoleGrants, RoleId, effective_permissions,
+};
+use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// The oracle, started once per test.
@@ -1087,4 +1095,312 @@ fn the_lean_decoder_assigns_each_serde_field() {
     drop(input);
     assert!(child.wait().expect("wait for decode test").success());
     println!("direct decode fixtures: {:?}", started.elapsed());
+}
+
+// ---------------------------------------------------------------------------
+// Viewers that are principals (B400c)
+// ---------------------------------------------------------------------------
+
+/// The principal as `trovato_spec --access-principal` reads it (the shape of
+/// `permission_lean_differential_test`). Exhaustive, so a new [`Kind`] fails
+/// to build here until the model learns it.
+fn principal_json(p: &Principal) -> serde_json::Value {
+    let (kind, roles): (&str, Vec<String>) = match &p.kind {
+        Kind::Anonymous => ("anonymous", Vec::new()),
+        Kind::User { roles } => ("user", roles.iter().map(Uuid::to_string).collect()),
+        Kind::Admin { roles } => ("admin", roles.iter().map(Uuid::to_string).collect()),
+        Kind::System { roles } => ("system", roles.iter().map(Uuid::to_string).collect()),
+    };
+    let token = p
+        .token
+        .as_ref()
+        .map(|s| s.iter().map(|s| scope_name(*s)).collect::<Vec<_>>());
+    serde_json::json!({ "kind": kind, "roles": roles, "token": token })
+}
+
+/// A scope's stored name. Exhaustive, like [`principal_json`], so a new
+/// [`Scope`] fails to build here until the model learns it.
+fn scope_name(s: Scope) -> &'static str {
+    match s {
+        Scope::ContentRead | Scope::ContentWrite | Scope::Full => s.as_str(),
+    }
+}
+
+fn principal_role_ids() -> Vec<RoleId> {
+    let mut ids = vec![
+        well_known::ANONYMOUS_ROLE_ID,
+        well_known::AUTHENTICATED_ROLE_ID,
+    ];
+    ids.extend((10u128..13).map(Uuid::from_u128));
+    ids
+}
+
+/// The site's role grants, drawn from the permissions the access rule reads.
+/// Each role grants `access content` half the time, as `viewer()` biases it.
+fn role_grants_map() -> impl Strategy<Value = RoleGrants> {
+    let one = (
+        prop::collection::btree_set(prop::sample::select(site_permissions()), 0..=4),
+        prop::bool::weighted(0.3),
+        prop::bool::weighted(0.1),
+        prop::bool::weighted(0.1),
+    )
+        .prop_map(|(mut perms, access, bypass, own)| {
+            for (on, p) in [
+                (access, "access content"),
+                (bypass, "bypass group access"),
+                (own, "view own unpublished content"),
+            ] {
+                if on {
+                    perms.insert(p.to_string());
+                }
+            }
+            perms
+        });
+    prop::collection::vec(one, 5)
+        .prop_map(|sets| principal_role_ids().into_iter().zip(sets).collect())
+}
+
+fn access_principal() -> impl Strategy<Value = Principal> {
+    let roles = prop::sample::subsequence(principal_role_ids(), 0..=3)
+        .prop_map(|v| v.into_iter().collect::<BTreeSet<_>>());
+    let scopes = prop::sample::subsequence(
+        vec![Scope::ContentRead, Scope::ContentWrite, Scope::Full],
+        0..=2,
+    )
+    .prop_map(|v| v.into_iter().collect::<BTreeSet<_>>());
+    (
+        prop_oneof![3 => Just(0u8), 4 => Just(1u8), 1 => Just(2u8), 1 => Just(3u8)],
+        roles,
+        prop::option::weighted(0.5, scopes),
+    )
+        .prop_map(|(k, roles, token)| Principal {
+            kind: match k {
+                0 => Kind::Anonymous,
+                1 => Kind::User { roles },
+                2 => Kind::Admin { roles },
+                _ => Kind::System { roles },
+            },
+            token,
+        })
+}
+
+/// The viewer the principal `p` is under `g`, as the kernel builds it: the
+/// account id and site role names from `base`, everything else from the
+/// permission model. For a signed in principal this is checked against the
+/// request path itself, the role union in a [`UserContext`] narrowed by
+/// [`effective_rights`] and read by [`ViewerFacts::of`].
+fn viewer_of_principal(p: &Principal, g: &RoleGrants, base: &ViewerFacts) -> ViewerFacts {
+    let model = ViewerFacts {
+        id: base.id,
+        authenticated: !matches!(p.kind, Kind::Anonymous),
+        admin: p.bypasses_access(),
+        background: p.is_background(),
+        permissions: effective_permissions(p, g).into_iter().collect(),
+        site_roles: base.site_roles.clone(),
+    };
+    let union: Vec<String> = p
+        .roles()
+        .iter()
+        .filter_map(|r| g.get(r))
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let ctx = match p.kind {
+        Kind::Anonymous => None,
+        Kind::User { .. } => Some(UserContext::authenticated(base.id, union)),
+        Kind::Admin { .. } => Some(UserContext::administrator(base.id, union)),
+        Kind::System { .. } => Some(UserContext::system(base.id, union)),
+    };
+    if let Some(ctx) = ctx {
+        let grant = p
+            .token
+            .as_ref()
+            .map(|s| TokenGrant::new(&s.iter().copied().collect::<Vec<_>>()));
+        let of = ViewerFacts::of(&effective_rights(ctx, grant.as_ref()));
+        let as_set = |v: &ViewerFacts| v.permissions.iter().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(
+            (of.authenticated, of.admin, of.background, as_set(&of)),
+            (
+                model.authenticated,
+                model.admin,
+                model.background,
+                as_set(&model)
+            ),
+            "the request path and the permission model build different viewers for {p:?}"
+        );
+    }
+    model
+}
+
+/// The Rust decision for `principal` under `grants` on `facts`, its viewer
+/// built from the permission model.
+fn rust_decision_for_principal(
+    principal: &Principal,
+    grants: &RoleGrants,
+    facts: &AccessFacts,
+) -> AccessDecision {
+    let viewer = viewer_of_principal(principal, grants, &facts.viewer);
+    decide_item_access(&AccessFacts {
+        viewer,
+        ..facts.clone()
+    })
+}
+
+/// Asks the oracle for the same case and says how the answers differ, if
+/// they do.
+fn compare_with_lean(
+    oracle: &mut Oracle,
+    principal: &Principal,
+    grants: &RoleGrants,
+    facts: &AccessFacts,
+    rust: &AccessDecision,
+) -> Result<(), String> {
+    let line = serde_json::json!({
+        "principal": principal_json(principal),
+        "role_grants": grants.iter().map(|(r, ps)| serde_json::json!([r, ps])).collect::<Vec<_>>(),
+        "facts": facts,
+    });
+    let lean = oracle.ask_line(&line.to_string());
+    let rust_json = serde_json::to_value(rust).expect("decision serializes");
+    if lean == rust_json {
+        Ok(())
+    } else {
+        Err(format!(
+            "the Rust rule and the Lean model disagree for a principal\n  Rust: {rust_json}\n  Lean: {lean}\n  case: {line}"
+        ))
+    }
+}
+
+/// The row of the per kind counts: anonymous, user, admin, system.
+fn kind_index(principal: &Principal) -> usize {
+    match principal.kind {
+        Kind::Anonymous => 0,
+        Kind::User { .. } => 1,
+        Kind::Admin { .. } => 2,
+        Kind::System { .. } => 3,
+    }
+}
+
+/// Whether a token holder was allowed by one of its roles' grants.
+fn token_allowed_by_role(principal: &Principal, rust: &AccessDecision) -> bool {
+    principal.token.is_some() && matches!(rust.step, AccessStep::RoleAny | AccessStep::RoleOwn)
+}
+
+/// Every principal kind and deciding step pair that must be compared with the
+/// model, and a token holder allowed by a role grant, each found by a search
+/// with a fixed seed so the cases are the same on every run, then decided by
+/// Rust and Lean alike. The random comparison above reaches each of these only
+/// by chance at a small case count; this one reaches each every time.
+#[test]
+fn every_principal_kind_and_deciding_step_is_compared() {
+    let Some(mut oracle) = Oracle::with_args(&["--access-principal"]) else {
+        return;
+    };
+    const WANTED: &[(usize, AccessStep)] = &[
+        (0, AccessStep::PublishedFastPath),
+        (0, AccessStep::NoGrant),
+        (1, AccessStep::PublishedFastPath),
+        (1, AccessStep::RoleAny),
+        (1, AccessStep::RoleOwn),
+        (1, AccessStep::NoGrant),
+        (2, AccessStep::Bypass),
+        (3, AccessStep::RoleAny),
+        (3, AccessStep::NoGrant),
+    ];
+    // The search reads only the Rust; it finds every case well inside this.
+    const DRAWS: usize = 200_000;
+    let strategy = (access_principal(), role_grants_map(), facts());
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]),
+    );
+    let mut found: Vec<Option<(Principal, RoleGrants, AccessFacts)>> = vec![None; WANTED.len()];
+    let mut token_case = None;
+    for _ in 0..DRAWS {
+        if found.iter().all(Option::is_some) && token_case.is_some() {
+            break;
+        }
+        let (principal, grants, facts) = strategy
+            .new_tree(&mut runner)
+            .expect("the generators always produce a value")
+            .current();
+        let rust = rust_decision_for_principal(&principal, &grants, &facts);
+        let key = (kind_index(&principal), rust.step);
+        if let Some(i) = WANTED.iter().position(|w| *w == key)
+            && found[i].is_none()
+        {
+            found[i] = Some((principal.clone(), grants.clone(), facts.clone()));
+        }
+        if token_case.is_none() && token_allowed_by_role(&principal, &rust) {
+            token_case = Some((principal, grants, facts));
+        }
+    }
+    let token_case =
+        token_case.expect("the search should find a token holder allowed by a role grant");
+    for (case, (kind, step)) in found.into_iter().zip(WANTED) {
+        let (principal, grants, facts) = case.unwrap_or_else(|| {
+            panic!("the search should find principal kind {kind} decided by {step:?}")
+        });
+        let rust = rust_decision_for_principal(&principal, &grants, &facts);
+        assert_eq!(rust.step, *step);
+        if let Err(e) = compare_with_lean(&mut oracle, &principal, &grants, &facts, &rust) {
+            panic!("{e}");
+        }
+    }
+    let (principal, grants, facts) = token_case;
+    let rust = rust_decision_for_principal(&principal, &grants, &facts);
+    assert!(token_allowed_by_role(&principal, &rust));
+    if let Err(e) = compare_with_lean(&mut oracle, &principal, &grants, &facts, &rust) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn the_rust_rule_and_the_lean_model_agree_for_generated_principals() {
+    let Some(oracle) = Oracle::with_args(&["--access-principal"]) else {
+        return;
+    };
+    let oracle = RefCell::new(oracle);
+    // Per kind (anonymous, user, admin, system), per deciding step.
+    let counts = RefCell::new([[0u64; EVERY_STEP.len()]; 4]);
+    let tokens_allowed_by_role = RefCell::new(0u64);
+    let config = Config {
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let cases = config.cases;
+    let mut runner = TestRunner::new(config);
+    let result = runner.run(
+        &(access_principal(), role_grants_map(), facts()),
+        |(principal, grants, facts)| {
+            let rust = rust_decision_for_principal(&principal, &grants, &facts);
+            counts.borrow_mut()[kind_index(&principal)][step_index(rust.step)] += 1;
+            if token_allowed_by_role(&principal, &rust) {
+                *tokens_allowed_by_role.borrow_mut() += 1;
+            }
+            compare_with_lean(&mut oracle.borrow_mut(), &principal, &grants, &facts, &rust)
+                .map_err(TestCaseError::fail)
+        },
+    );
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    let counts = counts.into_inner();
+    let total: u64 = counts.iter().flatten().sum();
+    println!(
+        "{total} generated principals ({cases} asked for), each decided alike by Rust and Lean"
+    );
+    for (name, row) in ["anonymous", "user", "admin", "system"].iter().zip(&counts) {
+        println!("  {name}:");
+        for &step in EVERY_STEP {
+            let n = row[step_index(step)];
+            if n > 0 {
+                println!("    {:<24} {n:>9}", format!("{step:?}"));
+            }
+        }
+    }
+    let tokens = tokens_allowed_by_role.into_inner();
+    println!("  a token holder allowed by a role grant: {tokens}");
 }

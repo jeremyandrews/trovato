@@ -510,7 +510,7 @@ it.
 | trovato_field_access_ref: reference tap_field_access (default off) | developer | `plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml` | no | not taught: reference plugin for tap_field_access |
 | trovato_image_styles: image derivatives with effects | admin | `plugins/trovato_image_styles/trovato_image_styles.info.toml` | no | P3.6 |
 | trovato_locale: interface strings with .po import | admin | `plugins/trovato_locale/trovato_locale.info.toml` | yes: demo/config/locale/it.po | P7.6 |
-| trovato_media: media entity over file_managed | admin | `plugins/trovato_media/trovato_media.info.toml` | no | not taught: Ritrovo uses file fields, not media entities |
+| trovato_media: media types and permissions | admin | `plugins/trovato_media/trovato_media.info.toml` | no | not taught: Ritrovo uses file fields, not media entities |
 | trovato_oauth2: OAuth2 server with JWT (missing migration fixed in 0.105; off for a new site from 0.107) | developer | `plugins/trovato_oauth2/trovato_oauth2.info.toml` | no | not taught: Ritrovo issues no OAuth2 tokens; P8.1 sets its `JWT_SECRET` |
 | trovato_page_builder: Puck page composition (default on) | user | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
 | trovato_record_ref: reference lightweight-record type (default off) | developer | `plugins/trovato_record_ref/trovato_record_ref.info.toml` | no | not taught: reference plugin for record types |

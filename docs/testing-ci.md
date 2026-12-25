@@ -99,6 +99,37 @@ the path filters skip starts none and cancels none. Runs on `main`, the nightly
 run and runs started by hand are never cancelled by another run and never wait
 for one: each has a group of its own.
 
+### Kubernetes schemas
+
+The Kubernetes manifests job checks `deploy/kubernetes/`, and the
+infrastructure checks the manifests of `deploy/aws/`. Both run
+`scripts/kubeconform.sh`: kubeconform in strict mode against the schemas in
+`deploy/kubernetes-schemas/`, with no download. They are copied from the one
+upstream commit named in `COMMIT` there, and the check fails if a file differs
+from `SHA256SUMS` (source and licence: `SOURCE.md` there).
+
+A manifest of a kind with no schema there fails the check, which names the
+missing file. If the kind and `apiVersion` are right, add it and commit what the
+script wrote:
+
+```sh
+./scripts/refresh-kubernetes-schemas.sh job-batch-v1.json
+```
+
+To take newer schemas, move every file to a later commit of
+[the schema repository](https://github.com/yannh/kubernetes-json-schema), then
+run both checks:
+
+```sh
+./scripts/refresh-kubernetes-schemas.sh --commit <full commit SHA>
+```
+
+With no argument the script fetches every listed file again, which undoes a
+local edit or deletion. To drop a schema no manifest needs any more, delete the
+file and its line in `SHA256SUMS`. A custom resource has no schema upstream;
+`scripts/ci-infra-check.sh` skips the five it knows by kind (`SKIP_KINDS`), and
+the summary line counts them.
+
 ### Site manifest changes
 
 A deploy or a rollback commits new image digests to `deploy/aws/sites/<site>/`,
@@ -114,9 +145,8 @@ and no Rust code or image is built from that directory. So `ci.yml` and
   two tools, each `tofu init`, `tflint --init` and the images) are tried
   three times in all, through curl's own retry and `scripts/ci-retry.sh`,
   and every `tofu init` shares one provider cache, so the AWS provider is
-  fetched once per job; kubeconform, which retries its own schema downloads,
-  keeps them in one cache for both of its runs. A check that fails is never
-  tried again.
+  fetched once per job. kubeconform's schemas are in the repository
+  ([above](#kubernetes-schemas)). A check that fails is never tried again.
 - **Provenance comments**: `scripts/provenance-check.sh`, which reads every
   tracked file.
 
@@ -909,7 +939,7 @@ With a budget the gate waits for the prebuilt binaries the tests the pull
 request adds or changes need, and for the unit tests whenever any selected
 test is one (the Unit tests job ends before Build tests does). A target
 selected only through a changed helper whose binary comes from a slower job
-(`cluster_test`, from Cluster, about 27 minutes; the Pagefind harness) would
+(`cluster_test`, from Cluster, about 19 minutes; the Pagefind harness) would
 spend the whole budget waiting, so it is left to the daily run and the gate
 says so.
 
@@ -999,7 +1029,7 @@ issues=true`. A pull request's gate ignores these inputs.
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
-| Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
+| Cluster | 40 minutes: expected up to 35 (a pull request that changes a dependency: 31 and 35 in two runs; 19 when none does) | `timeout-minutes` on the Cluster job |
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
 `ci` profile, `.config/nextest.toml`). That is a warning; the 30 s line is the
@@ -1370,6 +1400,8 @@ comments. A cold dependency cache (a new toolchain, a change to the dev
 profile) adds about six minutes to a Test shard. Caches are saved on `main`
 only: the repository has 10 GB of cache storage, and when pull requests saved
 their own copies they pushed `main`'s out, so `main`'s next run started cold.
+Cluster reads Build tests' cache for the same reason: its own copy was evicted
+so often that a third of its runs compiled every crate (B575az).
 Keep `main`'s caches together under 10 GB (the Actions caches page, or
 `gh api repos/{owner}/{repo}/actions/cache/usage`); a job that adds one should
 say what it costs.

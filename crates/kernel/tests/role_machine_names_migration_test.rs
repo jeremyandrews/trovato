@@ -6,7 +6,9 @@
 //! a site with its own roles, and every stored reference to a role by its
 //! label. After the migration each role has a machine name, the duplicate
 //! built in role is merged, each reference names a machine name, and no
-//! account holds a permission it did not hold before.
+//! account holds a permission it did not hold before, but for the media
+//! permissions the files move (BG15f) gives a role that writes content or
+//! holds `access files`.
 //!
 //! Requires Postgres (a user allowed to create a database). Touches no other
 //! database, and drops the scratch one when it ends.
@@ -323,9 +325,31 @@ async fn run(database: &str) {
         "one authenticated entry, the more generous"
     );
 
+    let mut expected = before;
+    for (held, given) in [
+        ("edit any content", &["create media", "edit own media"][..]),
+        (
+            "access files",
+            &[
+                "access media overview",
+                "create media",
+                "edit own media",
+                "delete own media",
+            ],
+        ),
+    ] {
+        let holders: Vec<String> = expected
+            .iter()
+            .filter(|(_, p)| p == held)
+            .map(|(who, _)| who.clone())
+            .collect();
+        for who in holders {
+            expected.extend(given.iter().map(|p| (who.clone(), (*p).to_string())));
+        }
+    }
     assert_eq!(
-        before,
+        expected,
         permissions(&pool).await,
-        "nobody gained or lost a permission"
+        "nobody gained or lost any other permission"
     );
 }
