@@ -710,7 +710,8 @@ one that an import set is kept when the tile is saved.
 Every site has a main menu of its own. A new site's holds **Home** and, when
 the site runs `trovato_blog`, **Blog**, which leads to the posts at `/blog`. A
 visitor sees those links and no others: what plugins register is never a hosted
-site's main navigation.
+site's main navigation. The menu is made once, with the site: a site given
+`trovato_blog` later starts with Home alone, and its owner adds the link.
 
 The site's owner edits it at `/admin/structure/menus` on the site's own host
 (**Structure > Menus > main**): add a link, change it, reorder it by weight,

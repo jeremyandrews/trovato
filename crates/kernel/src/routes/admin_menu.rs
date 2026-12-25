@@ -43,6 +43,7 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateMenuLink, MenuLink, UpdateMenuLink, User};
+use crate::plugin::site_plugins::{self, SitePolicy};
 use crate::services::people::site;
 use crate::services::site_menu::permission_here;
 use crate::state::AppState;
@@ -451,12 +452,17 @@ async fn menu_links(state: &AppState, menu_name: &str) -> Result<Vec<MenuLink>, 
 /// One row per path (`by_path`) rather than one per registration (`all`): a path
 /// a plugin serves for both `GET` and `POST` is one page in a listing that has no
 /// method column, and showing it twice would read as a duplicate rather than as
-/// a form. On a site's own host, only the entries of the plugins the site runs.
+/// a form. On a site's own host, only the entries of the plugins the site runs, without those the operator
+/// assigned to it, which no site role is shown (`plugin::site_plugins`).
 fn plugin_entries(state: &AppState) -> Vec<PluginEntry> {
     let mut entries: Vec<PluginEntry> = state
         .menu_registry()
         .by_path()
-        .filter(|menu| site().is_none() || crate::plugin::site_plugins::active_here(&menu.plugin))
+        .filter(|menu| {
+            site().is_none()
+                || (site_plugins::active_here(&menu.plugin)
+                    && site_plugins::policy_of(&menu.plugin) != SitePolicy::OperatorAssigned)
+        })
         .map(|menu| PluginEntry {
             path: menu.path.clone(),
             title: menu.title.clone(),
@@ -511,11 +517,13 @@ async fn list_menus(
         Err(redirect) => return redirect,
     };
 
-    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
-         FROM menu_link WHERE stage_id = $2{} GROUP BY menu_name ORDER BY menu_name",
-        crate::tenant_scope::sql_filter("tenant_id")
-    )))
+    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::services::site_menu::without_seeded_links(&crate::tenant_scope::scoped_sql(
+            "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
+             FROM menu_link WHERE stage_id = $2 /*TENANT*//*SEEDED*/ \
+             GROUP BY menu_name ORDER BY menu_name",
+        )),
+    ))
     .bind(CORE_PLUGIN)
     .bind(LIVE_STAGE_ID)
     .fetch_all(state.db())

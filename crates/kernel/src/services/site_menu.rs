@@ -114,30 +114,62 @@ fn draws_main_menu(tile_type: &str, config: &Value) -> bool {
     tile_type == "menu" && matches!(text("menu_name"), "" | "main") && text("display").is_empty()
 }
 
+/// For a read of `menu_link` made in no site's scope: `sql` with a condition
+/// at the marker `/*SEEDED*/` that leaves out the links other sites were
+/// seeded with. Such a read (a page of an install not in `host` mode, an
+/// export of the network) is of every tenant's rows, and every site there ever
+/// was has a link to `/`: a single site would draw them all, and an export
+/// could not be loaded anywhere. In a scope, which already reads one site's
+/// rows, the marker is dropped.
+pub(crate) fn without_seeded_links(sql: &str) -> String {
+    without_seeded(sql, " || ':' || path")
+}
+
+/// [`without_seeded_links`] for a read of `tile`.
+pub(crate) fn without_seeded_tiles(sql: &str) -> String {
+    without_seeded(sql, "")
+}
+
+fn without_seeded(sql: &str, path: &str) -> String {
+    let condition = if crate::tenant_scope::tenant().is_some() {
+        String::new()
+    } else {
+        format!(
+            " AND (tenant_id = '{DEFAULT_TENANT_ID}'::uuid \
+             OR id <> md5(tenant_id::text || ':main_menu'{path})::uuid)"
+        )
+    };
+    sql.replace("/*SEEDED*/", &condition)
+}
+
 /// What a set of links and tiles about to be written to a site brings for its
 /// main menu, and so which seeded rows it takes the place of.
 #[derive(Debug, Default)]
 pub struct Replacement {
-    /// The `main` links the set brings, and the links it nests others under.
+    /// Every link and tile the set names, so none of them is taken away.
     kept: HashSet<Uuid>,
-    /// Whether it brings a link of the `main` menu.
-    links: bool,
-    /// Whether it brings a tile that draws the menu.
-    tile: bool,
+    /// The links it brings for the `main` menu.
+    links: Vec<Uuid>,
+    /// The tiles it brings that draw the menu.
+    tiles: Vec<Uuid>,
 }
 
 impl Replacement {
-    /// A set known to bring links for the `main` menu, none under a seeded id.
-    pub fn of_links() -> Self {
+    /// A set of these new links for the `main` menu and nothing else.
+    pub(crate) fn of_main_links(links: impl Iterator<Item = Uuid>) -> Self {
+        let links: Vec<Uuid> = links.collect();
         Self {
-            links: true,
-            ..Self::default()
+            kept: links.iter().copied().collect(),
+            links,
+            tiles: Vec::new(),
         }
     }
 
     /// Note a link of the set.
     pub fn link(&mut self, link: &MenuLink) {
-        self.links |= link.menu_name == "main" && link.stage_id == LIVE_STAGE_ID;
+        if link.menu_name == "main" && link.stage_id == LIVE_STAGE_ID {
+            self.links.push(link.id);
+        }
         self.kept.insert(link.id);
         self.kept.extend(link.parent_id);
     }
@@ -145,9 +177,12 @@ impl Replacement {
     /// Note a tile of the set. One that is switched off draws nothing.
     pub fn tile(&mut self, tile: &Tile) {
         self.kept.insert(tile.id);
-        self.tile |= tile.status == 1
+        if tile.status == 1
             && tile.stage_id == LIVE_STAGE_ID
-            && draws_main_menu(&tile.tile_type, &tile.config);
+            && draws_main_menu(&tile.tile_type, &tile.config)
+        {
+            self.tiles.push(tile.id);
+        }
     }
 
     /// Take away the rows `site` was seeded with that the set replaces: every
@@ -156,13 +191,35 @@ impl Replacement {
     /// set itself names stays, to be written over, and so does every link the
     /// owner added.
     pub async fn apply(&self, pool: &PgPool, site: Uuid) -> Result<()> {
-        if !self.links && !self.tile {
+        if self.links.is_empty() && self.tiles.is_empty() {
             return Ok(());
         }
         let kept: Vec<Uuid> = self.kept.iter().copied().collect();
         let mut tx = pool.begin().await?;
         let mut gone = 0;
-        if self.links {
+        // A set of the whole network names other sites' rows too, and writes
+        // them where they are: those are no menu of this site's.
+        let brings_links: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM unnest($2::uuid[]) AS brought (id) \
+             WHERE NOT EXISTS (SELECT 1 FROM menu_link m \
+                               WHERE m.id = brought.id AND m.tenant_id <> $1))",
+        )
+        .bind(site)
+        .bind(&self.links)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to read whose menu links these are")?;
+        let brings_tile: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM unnest($2::uuid[]) AS brought (id) \
+             WHERE NOT EXISTS (SELECT 1 FROM tile t \
+                               WHERE t.id = brought.id AND t.tenant_id <> $1))",
+        )
+        .bind(site)
+        .bind(&self.tiles)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to read whose tiles these are")?;
+        if brings_links {
             let seeded: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM menu_link WHERE tenant_id = $1 AND menu_name = 'main' \
                  AND id = md5($1::text || ':main_menu:' || path)::uuid AND id <> ALL($2)",
@@ -176,7 +233,7 @@ impl Replacement {
                 gone += u64::from(MenuLink::delete_of_site_in(&mut tx, id, site).await?);
             }
         }
-        if self.tile {
+        if brings_tile {
             gone += sqlx::query(
                 "DELETE FROM tile WHERE tenant_id = $1 \
                  AND id = md5($1::text || ':main_menu')::uuid AND id <> ALL($2)",

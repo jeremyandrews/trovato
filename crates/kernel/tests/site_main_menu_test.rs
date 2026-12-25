@@ -569,7 +569,9 @@ fn the_owner_decides_where_the_menu_is_drawn() {
         };
         set("UPDATE tile SET region = 'sidebar' WHERE tenant_id = $1 AND machine_name = 'main_menu'")
             .await;
-        assert_eq!(visitor.nav("/").await, ["/", "/blog"], "moved");
+        let page = visitor.page("/").await;
+        assert_eq!(main_nav(&page), ["/", "/blog"], "moved");
+        assert!(!page.contains("region--navigation"), "moved: {page}");
         set("UPDATE tile SET status = 0 WHERE tenant_id = $1 AND machine_name = 'main_menu'").await;
         assert!(visitor.nav("/").await.is_empty(), "hidden");
         let id: Uuid = sqlx::query_scalar(
@@ -942,6 +944,43 @@ fn the_item_form_offers_the_owner_a_menu_link() {
                 .await;
             assert_eq!(page.contains("name=\"menu_enabled\""), offered, "{name}");
         }
+        // The owner's own link is taken, and one under another site's is not.
+        let b = seed_site("bg79itemb").await;
+        let theirs = b.link_id("/").await;
+        let owner = Browser::sign_in(app(), &a.host, "owner").await;
+        for (title, parent, taken) in [
+            ("Under theirs", format!("main:{theirs}"), false),
+            ("In our menu", "main:".to_string(), true),
+        ] {
+            let html = owner.page("/item/add/blog").await;
+            let form = form_in(&html, "item_add_blog").expect("the item form");
+            let mut fields = Vec::new();
+            for name in ["_token", "_form_build_id", "_menu_rendered"] {
+                fields.push((
+                    name.to_string(),
+                    common::input_value_in(form, name).unwrap_or_else(|| panic!("no {name}")),
+                ));
+            }
+            for (name, value) in [
+                ("title", title),
+                ("field_body", "A post."),
+                ("field_body_format", "filtered_html"),
+                ("menu_enabled", "1"),
+                ("menu_title", title),
+                ("menu_parent", parent.as_str()),
+                ("menu_weight", "3"),
+                ("_menu_link", ""),
+            ] {
+                fields.push((name.to_string(), value.to_string()));
+            }
+            saved(&owner.post("/item/add/blog", encoded(&fields)).await);
+            assert_eq!(
+                a.main().await.iter().any(|link| link.0 == title),
+                taken,
+                "{title}"
+            );
+        }
+        assert_eq!(b.main().await, [home(), posts()]);
     });
 }
 
@@ -1039,6 +1078,101 @@ fn an_imported_menu_tile_replaces_the_seeded_one() {
             Browser::anonymous(app(), &a.host).nav("/").await,
             ["/", "/blog"]
         );
+    });
+}
+
+/// A site takes a tile called `main_menu` back after deleting it, though every
+/// other site has one of that name.
+#[test]
+fn a_site_restores_its_exported_menu() {
+    run_test(async {
+        let a = seed_site("bg79back").await;
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope_of(a.tenant);
+        let storage = DirectConfigStorage::new(app().db.clone());
+        let exported = tenant_scope::scope(
+            scope,
+            config_yaml::export_config(&storage, &app().db, dir.path(), false),
+        )
+        .await
+        .expect("export the site");
+        assert!(
+            !exported
+                .warnings
+                .iter()
+                .any(|w| w.contains("theme_tiles_placed")),
+            "{:?}",
+            exported.warnings
+        );
+        for table in ["tile", "menu_link"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE tenant_id = $1"
+            )))
+            .bind(a.tenant)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        }
+        import_into(&a.machine, dir.path()).await;
+        assert_eq!(a.main().await, [home(), posts()]);
+        assert_eq!(main_tiles(&app().db, a.tenant).await.len(), 1);
+        let again = import_into(&a.machine, dir.path()).await;
+        assert_eq!(again.total(), 0);
+    });
+}
+
+/// The network's own export holds no other site's seeded menu, which no
+/// database could load beside its own, and loading it back takes nothing from
+/// the main site for another site's links.
+#[test]
+fn a_network_export_leaves_out_the_sites_seeded_menus() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("bg79_export").await;
+        let pool = db.pool();
+        let site = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'one', 'one')")
+            .bind(site)
+            .execute(pool)
+            .await
+            .unwrap();
+        for tenant in [site, DEFAULT_TENANT_ID] {
+            sqlx::query("SELECT seed_site_main_menu($1)")
+                .bind(tenant)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        insert_link(pool, site, "main", "/made-by-hand", false).await;
+        let storage = DirectConfigStorage::new(pool.clone());
+        let dir = tempfile::tempdir().unwrap();
+        config_yaml::export_config(&storage, pool, dir.path(), false)
+            .await
+            .expect("export the network");
+        let count = |kind: &str| {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter(|f| {
+                    let name = f.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with(kind)
+                })
+                .count()
+        };
+        // The main site's seeded link and the one the site's owner made.
+        assert_eq!((count("menu_link."), count("tile.")), (2, 1));
+
+        // A set with that site's link alone replaces nothing of the main site's.
+        let only = tempfile::tempdir().unwrap();
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let file = file.unwrap().path();
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if text.contains("/made-by-hand") {
+                std::fs::copy(&file, only.path().join(file.file_name().unwrap())).unwrap();
+            }
+        }
+        config_yaml::import_config(&storage, pool, only.path(), false)
+            .await
+            .expect("import it back");
+        assert_eq!(main_menu(pool, DEFAULT_TENANT_ID).await, [home()]);
     });
 }
 
@@ -1419,6 +1553,27 @@ fn a_single_site_without_a_menu_draws_the_plugin_entries() {
         assert_eq!(main_nav(&page), ["/", "/blog"], "{page}");
         assert!(!page.contains("tile-menu__link"), "{page}");
         assert!(main_menu(&app.db, DEFAULT_TENANT_ID).await.is_empty());
+
+        // Sites left from a time the install hosted some, seeded as every site
+        // is, are not on its pages.
+        for name in ["left_one", "left_two"] {
+            let id = Uuid::now_v7();
+            sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+                .bind(id)
+                .bind(name)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            sqlx::query("SELECT seed_site_main_menu($1)")
+                .bind(id)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        trovato_kernel::menu::invalidate_config_menus();
+        let page = Browser::anonymous(&app, "localhost").page("/").await;
+        assert_eq!(main_nav(&page), ["/", "/blog"], "{page}");
+        assert!(!page.contains("tile-menu__link"), "{page}");
     });
 }
 

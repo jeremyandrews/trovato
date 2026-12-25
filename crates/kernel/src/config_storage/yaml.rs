@@ -1728,6 +1728,11 @@ async fn site_rows(
                 let ConfigEntity::Variable { key, .. } = entity else {
                     return true;
                 };
+                // The site's own record of the tiles it was given, which every
+                // site has: nothing an operator could act on.
+                if key == crate::theme::default_tiles::PLACED_KEY {
+                    return false;
+                }
                 let reason = super::site::variable_not_per_site(
                     key,
                     &runs,

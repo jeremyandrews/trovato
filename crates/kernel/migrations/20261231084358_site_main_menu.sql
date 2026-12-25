@@ -65,7 +65,8 @@ BEGIN
                                created, changed, tenant_id)
         VALUES (md5(site::text || ':main_menu:' || link.path)::uuid, 'main', link.path,
                 left(COALESCE(translated, link.title), 255), link.weight, FALSE, 'core', live,
-                at, at, site);
+                at, at, site)
+        ON CONFLICT DO NOTHING;
     END LOOP;
 
     -- The site remembers the tile's name, which is what tells a page that a

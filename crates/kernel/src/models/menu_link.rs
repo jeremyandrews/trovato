@@ -12,6 +12,12 @@ use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
 
+/// [`scoped`] for a statement that lists links, which outside a scope leaves
+/// out what other sites were seeded with.
+fn own_links(sql: &str) -> String {
+    crate::services::site_menu::without_seeded_links(&scoped(sql))
+}
+
 /// Menu link record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct MenuLink {
@@ -134,11 +140,11 @@ impl MenuLink {
         menu_name: &str,
         stage_id: Uuid,
     ) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
+        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(own_links(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
             FROM menu_link
-            WHERE menu_name = $1 AND stage_id = $2 /*TENANT*/
+            WHERE menu_name = $1 AND stage_id = $2 /*TENANT*//*SEEDED*/
             ORDER BY weight ASC, title ASC
             "#,
         )))
@@ -154,11 +160,11 @@ impl MenuLink {
     /// Every menu link of a stage, in every menu, ordered by menu name, weight
     /// and title: what navigation is built from, in one query.
     pub async fn find_by_stage(pool: &PgPool, stage_id: Uuid) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
+        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(own_links(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
             FROM menu_link
-            WHERE stage_id = $1 /*TENANT*/
+            WHERE stage_id = $1 /*TENANT*//*SEEDED*/
             ORDER BY menu_name ASC, weight ASC, title ASC
             "#,
         )))
@@ -362,8 +368,8 @@ impl MenuLink {
 
     /// The names of the menus with a live link, in order.
     pub async fn menu_names(pool: &PgPool) -> Result<Vec<String>> {
-        sqlx::query_scalar(AssertSqlSafe(scoped(
-            "SELECT DISTINCT menu_name FROM menu_link WHERE stage_id = $1 /*TENANT*/ \
+        sqlx::query_scalar(AssertSqlSafe(own_links(
+            "SELECT DISTINCT menu_name FROM menu_link WHERE stage_id = $1 /*TENANT*//*SEEDED*/ \
              ORDER BY menu_name",
         )))
         .bind(LIVE_STAGE_ID)

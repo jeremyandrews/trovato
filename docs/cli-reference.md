@@ -40,7 +40,7 @@ account; the content importer keeps each record's own author.
 | `trovato user unlock <user> [--site <name>]` | Clear the lock too many wrong passwords put on an account's sign in, typed as its username or its email address, from every address; says whether there was one. The password is not changed. With `--site`, the account of that site; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` (alias `grant-role`) / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. `role-add <user> <role>` with a role that has the every permission setting (`administrator` unless an ordinary role already held the name) is the way back in when no active user holds an administrator role; it needs shell access. `role-remove` refuses to take the last administrator role from the last active holder. |
-| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles, and create the owner as an account of the site (no password) holding `owner`. |
+| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles and its main menu, and create the owner as an account of the site (no password) holding `owner`. |
 | `trovato site domain add <machine_name> <hostname>` | Route a further host name to an existing site; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato site domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a site's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
 | `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. The plugin's `tap_enable` or `tap_disable` runs on that site alone. |
@@ -260,7 +260,8 @@ trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--na
 Creates a site (BG4 part a, hosted tenancy): a tenant row, its primary domain
 under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
 set), an optional custom domain, the site's own `owner`, `author` and
-`moderator` roles, and `--owner`: a new account of that name (with
+`moderator` roles, its main menu (Home, and Blog when the site already runs
+`trovato_blog`), and `--owner`: a new account of that name (with
 `--owner-mail` as its address) on the new site, a member holding `owner`
 there. The account belongs to the site, not the network, and has no password:
 set one with `trovato user reset-password --site <machine_name> <user>`, after
