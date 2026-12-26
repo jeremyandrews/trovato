@@ -353,19 +353,12 @@ where
     let mut between = Some(between);
     for scope in scopes_of(name)? {
         let mut tx = pool.begin().await.context("failed to start a recount")?;
-        sqlx::query(
-            "INSERT INTO item_aggregate (name, key, scope, value) VALUES ($1, $2, $3, 0) \
-             ON CONFLICT (name, key, scope) DO NOTHING",
-        )
-        .bind(name)
-        .bind(key)
-        .bind(scope)
-        .execute(&mut *tx)
-        .await
-        .context("failed to claim an aggregate row")?;
+        // One statement makes the row or locks the one there. Were they two, a
+        // row deleted between them, as its item is, would leave none to lock.
         let pid: i32 = sqlx::query_scalar(
-            "SELECT pg_backend_pid() FROM item_aggregate \
-             WHERE name = $1 AND key = $2 AND scope = $3 FOR UPDATE",
+            "INSERT INTO item_aggregate (name, key, scope, value) VALUES ($1, $2, $3, 0) \
+             ON CONFLICT (name, key, scope) DO UPDATE SET value = item_aggregate.value \
+             RETURNING pg_backend_pid()",
         )
         .bind(name)
         .bind(key)

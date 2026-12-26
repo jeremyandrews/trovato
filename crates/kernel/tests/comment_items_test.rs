@@ -1887,6 +1887,57 @@ fn the_counts_follow_a_deleted_host_and_an_erased_account() {
     });
 }
 
+/// A recount whose row is deleted under it, as the deletion of the item does,
+/// counts all the same: finding the row and locking it is one step.
+#[test]
+fn a_recount_survives_the_deletion_of_its_row() {
+    run_test(async {
+        let app = shared_app().await;
+        DEFAULT_STATUS.hold_shared().await;
+        let h = host(app).await;
+        post(app, h, None, "counted").await;
+        // Another transaction holds the row until the recount waits for it, and
+        // then deletes it.
+        let mut other = app.db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM item_aggregate \
+             WHERE name = 'comments' AND key = $1 AND scope = 'public' FOR UPDATE",
+        )
+        .bind(h.to_string())
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+        let db = app.db.clone();
+        let recount = tokio::spawn(async move {
+            aggregate::rebuild_key_with(&db, aggregate::COMMENTS, &h.to_string(), |_| async {})
+                .await
+        });
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            assert!(!recount.is_finished(), "the recount waits for the row");
+            tokio::task::yield_now().await;
+        }
+        sqlx::query("DELETE FROM item_aggregate WHERE name = 'comments' AND key = $1")
+            .bind(h.to_string())
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        other.commit().await.unwrap();
+        recount.await.unwrap().expect("the recount");
+        assert_eq!(counts(app, h).await, (1, 1));
+    });
+}
+
 /// `trovato aggregates rebuild comments` puts back every wrong count and
 /// removes one of an item that is gone.
 #[test]
