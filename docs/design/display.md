@@ -1289,7 +1289,7 @@ and what a plugin's page may write; every value escaped by whoever writes it:
   the place's "open in maps" menu, the markup of "Open in maps" above
   (`templates/looks/_maps_menu.html`, which both looks include).
 - `data-zoom` is the zoom a map of one place opens at (1 to 19, 15 by
-  default, a street). A map of several places opens showing them all.
+  default, a street), unless the place has a route to show whole. A map of several places opens showing them all.
 - `map--small`, `map--medium` and `map--large` set the height. No `style`
   attribute is needed or allowed.
 - The words are the `data-label-*` attributes, written from the locale
@@ -1311,7 +1311,8 @@ and brings `open_in_maps` with it for its popups. The module waits until the
 map comes within 300 px of the window, then loads Leaflet, draws the map and
 hides the list:
 
-- It opens on all its places (`fitBounds`), or on one place at `data-zoom`.
+- It opens on all its places (`fitBounds`), or on one place at `data-zoom`;
+  with routes, on those and the start too ("Driving routes" below).
 - Zoom buttons, double click, pinch and the keyboard move it (Tab to the
   map, then the arrow keys, `+` and `-`). The mouse wheel scrolls the page
   and does not zoom (`scrollWheelZoom: false`).
@@ -1375,7 +1376,7 @@ or a Float latitude beside a Float longitude, with `latitude_field`,
 | Setting | Default | Meaning |
 |---|---|---|
 | `height` | `medium` | `small`, `medium` or `large`. |
-| `zoom` | 15 | The zoom a map of one place opens at, 1 to 19. |
+| `zoom` | 15 | The zoom a map of one place opens at, 1 to 19; not used when the place has a route. |
 | `menu` | on | Whether each place's popup and the list carry the map apps menu. |
 | `numbered` | off | The markers show 1, 2, 3 in the field's order, and the list is an `ol`. |
 
@@ -1568,7 +1569,8 @@ directions menus start there. Both have three more settings:
   is refused when it puts a point out of range. A route that fails is left out
   and logged once with the item's id and the reason; the place, its pin and
   its time still show. The page carries each point to six decimals and no
-  heights.
+  heights. Stored text over 256 KB is refused unread, and a distance that is
+  not above zero and at most 20,000 km is not said.
 - **What needs what.** The minutes are the drive: a route without them is not
   drawn, and minutes without a route are said as text and draw nothing. Zero,
   a negative number and more than a week are no time.
@@ -1624,7 +1626,8 @@ The route's data, before escaping, is what a site stores in the text field too:
   `data-route-distance`, in kilometres, is optional. The module makes the
   checks above again and draws no route that fails one.
 - The time in words is the page's to write, so it is there without script. The
-  module says the same words over the map, from the minutes and the page's
+  popup of a plain map's place repeats it from `.map__time`, and the module
+  says the same words over the map, from the minutes and the page's
   translated table: "About 45 min by car", "About 1 h 10 min by car, 62 km".
 
 `test_plugin_api`'s pages `/tpa/map?routes` and `/tpa/map?cards&routes` write
@@ -1638,9 +1641,11 @@ this for a map of places and for cards tied to a map.
   does Escape.
 - **Tapping.** A tap on a pin or a card (not on a link or button in it) shows
   the route; a second tap there, or a tap elsewhere on the map, hides it. On a
-  plain map it goes with the popup the tap opens.
+  plain map it goes with the popup the tap opens. On a list's map the tap
+  selects the place too; a tap on a card does not scroll the page to the map.
 - **Selecting.** On a list's map, a pin clicked or "Show on map" keeps the
-  place's route as the one shown while nothing is pointed at. Pointing at
+  place's route as the one shown while nothing is pointed at; on a plain map
+  a pin clicked does while its popup is open. Pointing at
   another place still shows that one's. The first place, selected when the
   page opens, shows none until the visitor asks.
 - **Tap or mouse** is read at `pointerdown`: WebKit reports the click that
@@ -1652,7 +1657,8 @@ this for a map of places and for cards tied to a map.
 - **The line** is dark blue over a wider white one, readable on any tile, in
   the pane below the pins. It draws itself in over half a second; with reduced
   motion asked for it is there at once.
-- **The label** is a polite live region in the map's corner.
+- **The label** is a polite live region in the map's corner. While the place's
+  own popup is open, which says the time, only screen readers get the label.
 
 **Checks.** `display::route` (each reason a route is refused, the time, the
 log), `map_spread_test.rs` (the card's data and time, a bad route, fields the

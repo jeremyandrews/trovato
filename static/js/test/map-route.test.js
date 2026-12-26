@@ -42,6 +42,7 @@ test('what the kernel would leave out is no route', async () => {
   for (const [why, data] of [
     ['no route', { routeMinutes: '45' }],
     ['no minutes', { route: line(two) }],
+    ['more than a week', { route: line(two), routeMinutes: '10081' }],
     ['not JSON', { route: 'x', routeMinutes: '45' }],
     ['null', { route: 'null', routeMinutes: '45' }],
     ['another type', { route: line(two, 'MultiPoint'), routeMinutes: '45' }],

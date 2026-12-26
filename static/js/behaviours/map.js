@@ -154,6 +154,9 @@ function places(root) {
 
 /** The most points a route may have, as the kernel checks (display/route.rs). */
 const MAX_ROUTE_POINTS = 2000;
+/** The longest drive, in minutes (a week), and distance, in kilometres. */
+const MAX_MINUTES = 7 * 24 * 60;
+const MAX_KILOMETRES = 20000;
 
 const inRange = (lat, lon) => Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
 
@@ -164,7 +167,7 @@ function driveText(minutes, distance) {
   let time = tr("{minutes} min", { minutes: rest });
   if (hours && rest) time = tr("{hours} h {minutes} min", { hours, minutes: rest });
   else if (hours) time = tr("{hours} h", { hours });
-  return distance > 0
+  return distance > 0 && distance <= MAX_KILOMETRES
     ? tr("About {time} by car, {distance} km", { time, distance: Math.max(1, Math.round(distance)) })
     : tr("About {time} by car", { time });
 }
@@ -175,7 +178,7 @@ function driveText(minutes, distance) {
  */
 export function readRoute(data) {
   const minutes = Number(data.routeMinutes);
-  if (!data.route || !(minutes > 0)) return null;
+  if (!data.route || !(minutes > 0 && minutes <= MAX_MINUTES)) return null;
   let line = null;
   try {
     line = JSON.parse(data.route);
@@ -226,10 +229,13 @@ function markerButton(place) {
  */
 const keepDoubleTap = () => {};
 
-/** A popup's content: the place's menu, open, or its name alone. */
+/** A popup's content: the place's driving time, and its menu, open, or its name alone. */
 function popupContent(L, place) {
   const content = document.createElement("div");
   content.className = "map__popup";
+  // The list that says the time is hidden once the map is drawn.
+  const time = place.item.querySelector(".map__time");
+  if (time) content.append(time.cloneNode(true));
   const menu = place.item.querySelector(MENU);
   if (menu) {
     // Opened each time the popup opens (`popupopen` below).
@@ -342,10 +348,11 @@ const CONTROLS = "a, button, summary, input, select, textarea, label";
  * which element is whose with `own(element, place)`.
  *
  * The route shown is that of the place pointed at or focused, whichever came
- * last, else of the one chosen: tapped, or selected on a list's map. So a
- * place chosen with a click never keeps the next one pointed at from showing.
+ * last, else of the one chosen: tapped, its popup open, or selected on a list's
+ * map. So a place chosen with a click never keeps the next one pointed at from
+ * showing. `tapped` is told of a tap on an element of `scope` off the map.
  */
-function showRoutes(L, map, root, canvas, scope) {
+function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
   const start = startOf(root);
   if (start) {
     const name = (root.dataset.originLabel || "").trim();
@@ -370,6 +377,7 @@ function showRoutes(L, map, root, canvas, scope) {
   let chosen = null;
   let focusLast = false;
   let shown = null;
+  let opened = null; // the place whose popup is open
   // How the click now arriving began. Read at `pointerdown`: WebKit says the
   // click after a tap came from a mouse.
   let began = "";
@@ -404,7 +412,7 @@ function showRoutes(L, map, root, canvas, scope) {
       return x >= 0 && y >= 0 && x <= size.x && y <= size.y;
     });
     if (fits) return;
-    if (pointed) rest = pointer;
+    rest = pointer;
     map.fitBounds(L.latLngBounds(points), { ...CLEAR, maxZoom: map.getZoom(), animate: !reducedMotion() });
   };
   map.on("zoomstart", () => (zooming = true));
@@ -418,6 +426,9 @@ function showRoutes(L, map, root, canvas, scope) {
   const update = () => {
     const current = (focusLast ? focused || pointed : pointed || focused) || chosen;
     const next = current && routeOf(current) ? current : null;
+    // An open popup says its place's time itself: the label, which would lie
+    // over the popup's corner, is then for screen readers alone.
+    label.classList.toggle("visually-hidden", next !== null && next === opened);
     if (next === shown) return;
     shown = next;
     drawing.clearLayers();
@@ -472,7 +483,7 @@ function showRoutes(L, map, root, canvas, scope) {
   scope.addEventListener("click", (event) => {
     if (!tapping() || canvas.contains(event.target) || event.target.closest(CONTROLS)) return;
     const place = placeAt(event.target);
-    if (place) toggle(place);
+    if (place) tapped(place);
   });
   document.addEventListener("keydown", (event) => {
     began = "key";
@@ -488,9 +499,18 @@ function showRoutes(L, map, root, canvas, scope) {
     tapping,
     choose,
     toggle,
-    /** `place` is no longer chosen, if it was. */
-    release: (place) => {
-      if (chosen === place) choose(null);
+    /** The popup of `place` opened: all of it stands for the place. */
+    open: (place, popup) => {
+      owners.set(popup, place);
+      opened = place;
+      choose(place);
+    },
+    /** That popup closed. */
+    close: (place) => {
+      if (opened === place) opened = null;
+      if (chosen === place) chosen = null;
+      if (tapping()) pointed = focused = null;
+      update();
     },
   };
 }
@@ -516,7 +536,6 @@ function drawPopups(L, map, root, canvas, found, drives) {
     const popupFor = () => {
       if (content) return content;
       content = popupContent(L, place);
-      drives.own(content, place);
       // Escape inside the popup closes it and puts focus back on its marker.
       content.addEventListener("keydown", (key) => {
         if (key.key !== "Escape") return;
@@ -538,9 +557,9 @@ function drawPopups(L, map, root, canvas, found, drives) {
     });
     marker.on("popupopen", (event) => {
       button.setAttribute("aria-expanded", "true");
-      // A tapped place's route stays as long as its popup.
-      if (drives.tapping()) drives.choose(place);
       const popup = event.popup;
+      // The place's route stays as long as its popup.
+      drives.open(place, popup.getElement());
       const closeButton = popup.getElement()?.querySelector(".leaflet-popup-close-button");
       if (closeButton) {
         closeButton.setAttribute("aria-label", close);
@@ -564,7 +583,7 @@ function drawPopups(L, map, root, canvas, found, drives) {
     });
     marker.on("popupclose", (event) => {
       button.setAttribute("aria-expanded", "false");
-      drives.release(place);
+      drives.close(place);
       const popup = event.popup.getElement();
       if (popup && popup.contains(document.activeElement)) button.focus();
     });
@@ -773,7 +792,10 @@ function tie(root, list) {
       return false;
     }
     fit(L, map, root, places(root));
-    drives = showRoutes(L, map, root, canvas, list);
+    drives = showRoutes(L, map, root, canvas, list, (place) => {
+      select(place.item);
+      drives.toggle(place);
+    });
     addPins();
     select(places(root)[0].item);
     // After the first selection, so only a change is announced.

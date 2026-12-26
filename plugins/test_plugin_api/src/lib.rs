@@ -333,7 +333,12 @@ const START: &str = " data-origin-latitude=\"43.4703\" data-origin-longitude=\"1
 /// first, which puts its points out of range, so it is not drawn.
 fn drive(n: usize) -> (String, &'static str) {
     let (line, minutes, distance, time) = match n {
-        1 => ("[[35.68,139.76],[35.7,139.8]]", 12, "", ""),
+        1 => (
+            "[[35.68,139.76],[35.7,139.8]]",
+            12,
+            "",
+            "About 12 min by car",
+        ),
         2 => (
             "[[11.0436,43.4703],[11.12,43.44],[11.17,43.40],[11.2235,43.3896]]",
             70,

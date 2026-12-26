@@ -2222,6 +2222,8 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 .map__popup .look-maps { display: block; }
 .map__popup .look-maps__menu { box-shadow: none; border: 0; padding: 0; }
 .map__popup-name { margin: 0; font-weight: 600; }
+/* Clear of the popup's close button. */
+.map__popup .map__time { display: block; margin-block-end: 0.5rem; padding-inline-end: 1rem; color: #374151; font-size: 0.875rem; }
 
 .map__note {
     margin-block: 0.5rem 0;

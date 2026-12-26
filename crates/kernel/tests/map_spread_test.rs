@@ -573,27 +573,37 @@ fn a_hidden_route_never_reaches_the_page() {
         let marker = stamp();
         let secret =
             r#"{"type":"LineString","coordinates":[[11.0436,43.4703],[8.765432,47.654321]]}"#;
+        let open = r#"{"type":"LineString","coordinates":[[11.0436,43.4703],[11.5,43.4]]}"#;
         for (n, limited) in [
             (1, &["field_route"][..]),
             (2, &["field_drive"][..]),
             (3, &["field_lat"][..]),
+            (4, &["field_km"][..]),
         ] {
             let kind = place_type_limiting(app, limited).await;
-            place(
-                app,
-                &kind,
-                &format!("Place {n} {marker}"),
-                with_route(n, secret, serde_json::json!(130 + n)),
-            )
-            .await;
+            let mut fields = with_route(n, secret, serde_json::json!(130 + n));
+            fields["field_km"] = serde_json::json!(if n == 4 { 98.0 } else { 71.0 });
+            // The fourth may be seen: a route with nothing secret in it.
+            if n == 4 {
+                fields["field_route"]["value"] = serde_json::json!(open);
+            }
+            place(app, &kind, &format!("Place {n} {marker}"), fields).await;
         }
         let id = gather(app, &marker, routed()).await;
         let html = get(app, &format!("/gather/{id}")).await;
-        assert_eq!(lists(&html)[0].1.len(), 3, "every card stays");
-        for hidden in ["data-route", "47.65", "8.76", "2 h 12 min", "2 h 13 min"] {
+        assert_eq!(lists(&html)[0].1.len(), 4, "every card stays");
+        for hidden in ["47.65", "8.76", "2 h 12 min", "2 h 13 min", "98"] {
             assert!(!html.contains(hidden), "{hidden} is in the page source");
         }
-        assert!(html.contains("About 2 h 11 min by car"), "a time in sight");
+        assert!(
+            html.contains("About 2 h 11 min by car, 71 km"),
+            "a time in sight"
+        );
+        assert!(
+            html.contains("About 2 h 14 min by car</p>"),
+            "no distance in sight"
+        );
+        assert_eq!(html.matches("data-route=\"").count(), 1, "the fourth's");
 
         let (_, cookies) = common::owned_login(app, "b629admin", true).await;
         let response = app
@@ -608,6 +618,6 @@ fn a_hidden_route_never_reaches_the_page() {
             .await
             .unwrap();
         let html = String::from_utf8_lossy(&bytes);
-        assert_eq!(html.matches("data-route=\"").count(), 3, "all three");
+        assert_eq!(html.matches("data-route=\"").count(), 4, "all of them");
     });
 }

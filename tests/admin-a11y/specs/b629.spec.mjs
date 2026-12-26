@@ -130,10 +130,16 @@ for (const width of WIDTHS) {
       const spot = await emptySpot(map);
       await page.touchscreen.tap(spot.x, spot.y);
       await expectNoRoute(map);
-      // The card itself, the same way.
+      // A finger, then a mouse, on one page.
+      await pin(map, 'Siena').hover();
+      await expectRoute(map, SIENA_TIME);
+      await away(page);
+      await expectNoRoute(map);
+      // The card itself, the same way; it is selected too.
       const note = card(page, 'Monteriggioni').getByText('A ring of walls');
       await note.tap();
       await expectRoute(map, MONTERIGGIONI_TIME);
+      await expect(card(page, 'Monteriggioni')).toHaveAttribute('aria-current', 'true');
       await note.tap();
       await expectNoRoute(map);
       await context.close();
@@ -165,13 +171,20 @@ for (const width of WIDTHS) {
     test('the map moves only when the route would not fit, and the route then stays', async ({ browser }, info) => {
       const { context, page } = await open(browser, info, TOWNS, { width });
       const map = await drawn(page);
-      for (let i = 0; i < 2; i += 1) {
+      for (let i = 0; i < 3; i += 1) {
         await map.getByRole('button', { name: 'Zoom in' }).click();
         await expect(map.locator('.leaflet-zoom-anim')).toHaveCount(0);
       }
+      // Siena's pin, an end of its route, is now outside the map.
+      const box = await map.locator('.map__canvas').boundingBox();
+      const siena = await pin(map, 'Siena').boundingBox();
+      const outside = siena.x > box.x + box.width || siena.y > box.y + box.height;
+      expect(outside, 'the route does not fit at first').toBe(true);
+      const before = await view(map);
       await card(page, 'Siena').getByText('The Campo').hover();
       await expectRoute(map, SIENA_TIME);
       await expectRouteInView(map);
+      expect(await view(map)).not.toBe(before);
       await context.close();
     });
 
@@ -199,8 +212,13 @@ for (const width of WIDTHS) {
       const touch = await open(browser, info, SIENA, { width, hasTouch: true });
       const tapped = await drawn(touch.page);
       await pin(tapped, 'Siena').tap();
-      await expect(tapped.locator('.leaflet-popup')).toBeVisible();
+      const popup = tapped.locator('.leaflet-popup');
+      await expect(popup).toBeVisible();
+      await expect(popup.locator('.map__time')).toHaveText(SIENA_TIME);
       await expectRoute(tapped, SIENA_TIME);
+      // The popup says the time: the label does not lie over it.
+      await expect(tapped.locator('.map__route')).toHaveClass(/visually-hidden/);
+      await expectNoAxeViolations(touch.page, `the look's popup with a route at ${width}`);
       await touch.page.locator('.leaflet-popup-close-button').tap();
       await expectNoRoute(tapped);
       await touch.context.close();
@@ -213,9 +231,17 @@ for (const width of WIDTHS) {
       await pin(map, 'Volterra').hover();
       await expectRoute(map, 'About 45 min by car');
       await pin(map, 'Volterra').click();
-      await expect(map.locator('.leaflet-popup')).toBeVisible();
-      await map.locator('.leaflet-popup-close-button').click();
-      await expect(map.locator('.leaflet-popup')).toHaveCount(0);
+      const popup = map.locator('.leaflet-popup');
+      await expect(popup).toBeVisible();
+      // From the pin into its popup and out: one unbroken route.
+      await map.locator('path.map__line').evaluate((line) => (line.dataset.first = 'yes'));
+      await popup.locator('a.look-maps__link--google').hover();
+      await away(page);
+      await expect(map.locator('path.map__line[data-first]')).toHaveCount(1);
+      await popup.locator('.leaflet-popup-close-button').click();
+      await expect(popup).toHaveCount(0);
+      await away(page);
+      await expectNoRoute(map);
       await pin(map, 'Monteriggioni').hover();
       await expectRoute(map, 'About 1 h 10 min by car, 28 km');
       // A route written latitude first is no route, and no route is none.
@@ -223,7 +249,10 @@ for (const width of WIDTHS) {
         await pin(map, name).hover();
         await expectNoRoute(map);
       }
-      await expect(pin(map, 'viewpoint')).toBeVisible();
+      // A time with no route to draw is said in the popup.
+      await pin(map, 'viewpoint').click();
+      await expect(popup.locator('.map__time')).toHaveText('About 12 min by car');
+      await expectNoRoute(map);
       expect(errors).toEqual([]);
       await expectNoAxeViolations(page, `a plugin's map with routes at ${width}`);
       await context.close();
@@ -246,7 +275,7 @@ for (const width of WIDTHS) {
       for (const [path, times] of [
         [TOWNS, [VOLTERRA_TIME, MONTERIGGIONI_TIME, SIENA_TIME]],
         [SIENA, [SIENA_TIME]],
-        [PLUGIN, ['About 1 h 10 min by car, 28 km', 'About 45 min by car']],
+        [PLUGIN, ['About 12 min by car', 'About 1 h 10 min by car, 28 km', 'About 45 min by car']],
       ]) {
         const { context, page } = await open(browser, info, path, { width, blockScripts: true });
         const said = page.locator('.map-list__time, .map__time');
@@ -289,4 +318,53 @@ test('the route draws itself in, and with reduced motion is there at once', asyn
     await expect(lines(map)).toHaveCSS('animation-name', name);
     await context.close();
   }
+});
+
+test('the keyboard: the route stays through the popup, and Escape ends both', async ({ browser }, info) => {
+  const { context, page } = await open(browser, info, PLUGIN);
+  const map = await drawn(page);
+  await page.keyboard.press('Shift');
+  await pin(map, 'Volterra').focus();
+  await page.keyboard.press('Enter');
+  await expect(map.locator('.leaflet-popup a.look-maps__link--apple')).toBeFocused();
+  await expectRoute(map, 'About 45 min by car');
+  await map.locator('.leaflet-popup-close-button').focus();
+  await expectRoute(map, 'About 45 min by car');
+  await map.locator('.leaflet-popup a.look-maps__link--apple').focus();
+  await page.keyboard.press('Escape');
+  await expect(map.locator('.leaflet-popup')).toHaveCount(0);
+  // Focus is back on the pin, which shows its route until focus leaves.
+  await expect(pin(map, 'Volterra')).toBeFocused();
+  await pin(map, 'Volterra').evaluate((b) => b.blur());
+  await expectNoRoute(map);
+  await context.close();
+});
+
+test('rows loaded later bring their routes', async ({ browser }, info) => {
+  const { context, page } = await open(browser, info, '/gather/b629_more');
+  const map = await drawn(page);
+  await expect(map.locator('.map__marker')).toHaveCount(1);
+  await page.getByRole('link', { name: 'Load more' }).click();
+  await expect(map.locator('.map__marker')).toHaveCount(2);
+  await pin(map, 'Monteriggioni').hover();
+  await expectRoute(map, MONTERIGGIONI_TIME);
+  await expectRouteInView(map);
+  await context.close();
+});
+
+test('with reduced motion the map jumps to a route that would not fit', async ({ browser }, info) => {
+  const { context, page } = await open(browser, info, TOWNS, { reducedMotion: 'reduce' });
+  const map = await drawn(page);
+  for (let i = 0; i < 3; i += 1) await map.getByRole('button', { name: 'Zoom in' }).click();
+  await map.evaluate((m) => {
+    m.dataset.animated = 'no';
+    new MutationObserver(() => {
+      if (m.querySelector('.leaflet-zoom-anim, .leaflet-pan-anim')) m.dataset.animated = 'yes';
+    }).observe(m, { subtree: true, attributes: true, attributeFilter: ['class'] });
+  });
+  await card(page, 'Siena').getByText('The Campo').hover();
+  await expectRoute(map, SIENA_TIME);
+  await expectRouteInView(map);
+  await expect(map).toHaveAttribute('data-animated', 'no');
+  await context.close();
 });
