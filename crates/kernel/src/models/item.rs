@@ -536,7 +536,18 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None, None, None).await
+        Self::create_with_file_refs(
+            pool,
+            input,
+            &crate::content::item_alias::AliasWrite::Keep,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
@@ -556,6 +567,7 @@ impl Item {
     pub(crate) async fn create_with_file_refs(
         pool: &PgPool,
         input: CreateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
         moderation_state: Option<&str>,
@@ -569,6 +581,7 @@ impl Item {
             &mut tx,
             item_id,
             input,
+            alias,
             refs,
             created,
             moderation_state,
@@ -597,6 +610,7 @@ impl Item {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         item_id: Uuid,
         input: CreateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
         moderation_state: Option<&str>,
@@ -609,7 +623,7 @@ impl Item {
         let revision_id = Uuid::now_v7();
 
         // Insert item (without current_revision_id first)
-        sqlx::query(
+        let row_stage: Uuid = sqlx::query_scalar(
             r#"
             INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
@@ -618,6 +632,7 @@ impl Item {
                     CASE WHEN $17::uuid IS NULL THEN
                         COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4))
                     END, $17, $18)
+            RETURNING stage_id
             "#,
         )
         .bind(item_id)
@@ -647,16 +662,32 @@ impl Item {
         // its author's default is for the items they write.
         .bind(comment.map(|(host, _)| host))
         .bind(comment.map(|(_, key)| key))
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await
         .context("failed to insert item")?;
+
+        // The new item's address, which its first revision records.
+        let recorded = crate::content::item_alias::write(
+            tx,
+            crate::content::item_alias::Holder {
+                id: item_id,
+                language: input.language.as_deref().unwrap_or("en"),
+                row_stage,
+                pending: None,
+                revision: revision_id,
+                by: Some(input.author_id),
+            },
+            alias,
+        )
+        .await?;
 
         // Insert initial revision
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
-                    (SELECT retention_days FROM item WHERE id = $2))
+                    (SELECT retention_days FROM item WHERE id = $2),
+                    COALESCE($10, item_alias_value($2, NULL)))
             "#,
         )
         .bind(revision_id)
@@ -668,6 +699,7 @@ impl Item {
         .bind(now)
         .bind(input.log.as_deref().unwrap_or("Initial revision"))
         .bind(moderation_state)
+        .bind(recorded)
         .execute(&mut **tx)
         .await
         .context("failed to insert initial revision")?;
@@ -711,7 +743,17 @@ impl Item {
         input: UpdateItem,
     ) -> Result<Option<Self>> {
         Self::update_with_file_refs(
-            pool, id, author_id, input, None, None, None, None, None, None,
+            pool,
+            id,
+            author_id,
+            input,
+            &crate::content::item_alias::AliasWrite::Keep,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -753,6 +795,7 @@ impl Item {
         id: Uuid,
         author_id: Uuid,
         input: UpdateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
         decided_on: Option<&DecidedOn>,
@@ -766,6 +809,7 @@ impl Item {
             id,
             author_id,
             input,
+            alias,
             refs,
             moderation_state,
             decided_on,
@@ -801,6 +845,7 @@ impl Item {
         id: Uuid,
         author_id: Uuid,
         input: UpdateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
         decided_on: Option<&DecidedOn>,
@@ -850,12 +895,28 @@ impl Item {
         let item_author = input.author_id.unwrap_or(current.author_id);
         let created = input.created.unwrap_or(current.created);
 
+        // The item's address on its own stage, which the revision records.
+        let recorded = crate::content::item_alias::write(
+            tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &current.language,
+                row_stage: current.stage_id,
+                pending: None,
+                revision: revision_id,
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
+
         // Create new revision FIRST (before updating item to point to it)
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
-                    (SELECT retention_days FROM item WHERE id = $2))
+                    (SELECT retention_days FROM item WHERE id = $2),
+                    COALESCE($10, item_alias_value($2, NULL)))
             "#,
         )
         .bind(revision_id)
@@ -867,6 +928,7 @@ impl Item {
         .bind(now)
         .bind(log)
         .bind(moderation_state)
+        .bind(recorded)
         .execute(&mut **tx)
         .await
         .context("failed to insert revision")?;
@@ -1439,8 +1501,8 @@ impl Item {
             ),
         };
         let inserted = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
-             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days FROM item WHERE id = $2{}",
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias) \
+             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days, item_alias_value($2, NULL) FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1495,6 +1557,7 @@ impl Item {
             None,
             None,
             None,
+            &crate::content::item_alias::AliasWrite::Keep,
         )
         .await
         .map(|(revision_id, _, _)| revision_id)
@@ -1528,6 +1591,7 @@ impl Item {
             crate::content::media::Adoption<'_>,
             &crate::content::file_refs::FileReferences,
         )>,
+        alias: &crate::content::item_alias::AliasWrite,
     ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
@@ -1539,14 +1603,16 @@ impl Item {
         Self::unmoved(&mut tx, id, decided_on).await?;
         // Always read: the version continued is also what the stage held
         // before, whose unique claims the save may release.
-        let (item_type, pending_title, previous, pending_status): (
+        let (item_type, pending_title, previous, pending_status, language, row_stage): (
             String,
             String,
             serde_json::Value,
             i16,
+            String,
+            Uuid,
         ) = sqlx::query_as(
             "SELECT i.type, COALESCE(r.title, i.title), COALESCE(r.fields, i.fields), \
-                 COALESCE(r.status, i.status) \
+                 COALESCE(r.status, i.status), i.language, i.stage_id \
                  FROM item i \
                  LEFT JOIN stage_item_revision p ON p.item_id = i.id AND p.stage_id = $2 \
                  LEFT JOIN item_revision r ON r.id = p.revision_id \
@@ -1576,10 +1642,25 @@ impl Item {
             Some(fields) => (fields, Some(previous)),
             None => (previous, None),
         };
+        // The stage's address of the item, which its revision records.
+        let recorded = crate::content::item_alias::write(
+            &mut tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &language,
+                row_stage,
+                pending: Some(stage),
+                revision: revision_id,
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
-             log, moderation_state, tenant_id, stage_id, retention_days) \
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days FROM item WHERE id = $2{}",
+             log, moderation_state, tenant_id, stage_id, retention_days, alias) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days, \
+                    COALESCE($11, item_alias_value($2, $10)) FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1592,6 +1673,7 @@ impl Item {
         .bind(log)
         .bind(moderation_state)
         .bind(stage)
+        .bind(recorded)
         .execute(&mut *tx)
         .await
         .context("failed to insert the stage's revision")?;

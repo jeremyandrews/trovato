@@ -162,10 +162,21 @@ pub async fn get_pattern(pool: &PgPool, item_type: &str) -> Result<Option<String
 /// The alias an item's pattern expands to, with its leading slash, or `None`
 /// when the expansion is empty (a title of nothing but non-ASCII, say).
 fn base_alias(pattern: &str, item: &Item) -> Option<String> {
-    let created = DateTime::from_timestamp(item.created, 0).unwrap_or_else(Utc::now);
-    let expanded = expand_pattern(pattern, &item.title, &item.item_type, created);
-    if expanded.trim_matches('/').is_empty() {
-        tracing::debug!(item_id = %item.id, "skipping pathauto: expanded pattern is empty");
+    base_alias_for(pattern, &item.title, &item.item_type, item.created)
+}
+
+/// [`base_alias`] of an item not yet written: its `title`, `item_type` and
+/// `created` time. `None` too when the expansion holds a sequence an alias
+/// may not ([`generate_unique_alias`]).
+pub fn base_alias_for(pattern: &str, title: &str, item_type: &str, created: i64) -> Option<String> {
+    let created = DateTime::from_timestamp(created, 0).unwrap_or_else(Utc::now);
+    let expanded = expand_pattern(pattern, title, item_type, created);
+    if expanded.trim_matches('/').is_empty()
+        || expanded.contains("..")
+        || expanded.contains("//")
+        || expanded.chars().any(char::is_control)
+    {
+        tracing::debug!(%item_type, "skipping pathauto: expanded pattern is empty or invalid");
         return None;
     }
     Some(if expanded.starts_with('/') {

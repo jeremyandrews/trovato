@@ -30,6 +30,7 @@ pub(crate) mod file_refs;
 mod filter;
 mod form;
 pub mod headings;
+pub mod item_alias;
 pub mod item_checks;
 pub(crate) mod item_service;
 pub mod item_write;

@@ -1324,8 +1324,16 @@ impl ItemService {
         moderation_state: Option<&str>,
         user: &UserContext,
     ) -> Result<Item> {
-        self.create_inner(input, created, moderation_state, user, None, None)
-            .await
+        self.create_inner(
+            input,
+            created,
+            moderation_state,
+            user,
+            None,
+            None,
+            crate::content::item_alias::AliasWrite::Keep,
+        )
+        .await
     }
 
     /// [`Self::create`] with a seed the caller made: a new group's
@@ -1337,8 +1345,16 @@ impl ItemService {
         user: &UserContext,
         group: &crate::group::GroupSeed,
     ) -> Result<Item> {
-        self.create_inner(input, None, None, user, Some(group), None)
-            .await
+        self.create_inner(
+            input,
+            None,
+            None,
+            user,
+            Some(group),
+            None,
+            crate::content::item_alias::AliasWrite::Keep,
+        )
+        .await
     }
 
     /// The one create every route ends in. An item whose type is a group type
@@ -1353,6 +1369,7 @@ impl ItemService {
         user: &UserContext,
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
+        alias: crate::content::item_alias::AliasWrite,
     ) -> Result<Item> {
         Self::refuse_if_too_deep()?;
         Self::gate_retention(user, retention_days, None)?;
@@ -1546,10 +1563,14 @@ impl ItemService {
         };
         let group = group.or(new_group.as_ref());
 
+        // The address: the one asked for, or the type's automatic one.
+        let alias = self.address_of_new(&input, created, alias).await?;
+
         // Create the item in the database
         let item = Item::create_with_file_refs(
             &self.inner.pool,
             input,
+            &alias,
             Some(&refs),
             created,
             moderated_state.as_deref(),
@@ -1559,12 +1580,15 @@ impl ItemService {
         )
         .await?;
 
+        // The address it was written at: menus and the alias lookups read it.
+        if alias != crate::content::item_alias::AliasWrite::Keep {
+            crate::menu::invalidate_config_menus();
+        }
+
         // Before any tap below reads the new group as its creator.
         if let Some(group) = group {
             group.forget_creator(&self.inner.groups).await;
         }
-
-        self.write_alias(&item, true).await;
 
         // The CDN purge: a new item is a page a visitor had never asked for,
         // but it can appear on every listing page that already is one.
@@ -2147,12 +2171,105 @@ impl ItemService {
         (flag("promote_default"), flag("sticky_default"))
     }
 
+    /// Refuse an address that is a kernel path (`/user/login` and the like,
+    /// [`crate::services::reserved_path`]) before anything is written: the
+    /// `invalid` refusal of `url_alias`.
+    async fn refuse_reserved_address(
+        &self,
+        alias: &crate::content::item_alias::AliasWrite,
+    ) -> Result<()> {
+        let crate::content::item_alias::AliasWrite::Set(path) = alias else {
+            return Ok(());
+        };
+        if crate::services::reserved_path::is_reserved_alias(&self.inner.pool, path).await? {
+            return Err(crate::content::InvalidFieldValues(vec![
+                crate::content::field_values::FieldValueError::coded(
+                    crate::content::item_alias::FIELD,
+                    "invalid",
+                    format!("{path} is a kernel path and cannot be an address."),
+                ),
+            ])
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The address a new item is written at: the one asked for, or, when the
+    /// create asks for none (or for none on the add form, which leaves the
+    /// automatic one), its type's pathauto pattern expanded, which takes the
+    /// next free suffix rather than refuse.
+    async fn address_of_new(
+        &self,
+        input: &CreateItem,
+        created: Option<i64>,
+        alias: crate::content::item_alias::AliasWrite,
+    ) -> Result<crate::content::item_alias::AliasWrite> {
+        use crate::content::item_alias::AliasWrite;
+        match alias {
+            AliasWrite::Set(_) => {
+                self.refuse_reserved_address(&alias).await?;
+                Ok(alias)
+            }
+            AliasWrite::Auto(_) => Ok(alias),
+            AliasWrite::Keep | AliasWrite::Clear => {
+                let Some(pattern) =
+                    crate::services::pathauto::get_pattern(&self.inner.pool, &input.item_type)
+                        .await?
+                else {
+                    return Ok(AliasWrite::Keep);
+                };
+                let created = created.unwrap_or_else(|| chrono::Utc::now().timestamp());
+                Ok(crate::services::pathauto::base_alias_for(
+                    &pattern,
+                    &input.title,
+                    &input.item_type,
+                    created,
+                )
+                .map_or(AliasWrite::Keep, AliasWrite::Auto))
+            }
+        }
+    }
+
+    /// Write `alias` on item `id`'s own stage in a transaction of its own,
+    /// for a save that makes no revision of the row (a draft ahead of the
+    /// published revision, which leaves the row as it is): the address is
+    /// the item's, as it was before addresses were revision values.
+    async fn write_address_now(
+        &self,
+        id: Uuid,
+        alias: &crate::content::item_alias::AliasWrite,
+        user: &UserContext,
+    ) -> Result<()> {
+        if *alias == crate::content::item_alias::AliasWrite::Keep {
+            return Ok(());
+        }
+        let mut tx = self.inner.pool.begin().await?;
+        let Some(row) = Item::lock_row(&mut tx, id).await? else {
+            return Ok(());
+        };
+        crate::content::item_alias::write(
+            &mut tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &row.language,
+                row_stage: row.stage_id,
+                pending: None,
+                revision: row.current_revision_id.unwrap_or(id),
+                by: Some(user.id),
+            },
+            alias,
+        )
+        .await?;
+        tx.commit().await?;
+        crate::menu::invalidate_config_menus();
+        Ok(())
+    }
+
     /// Give `item` the alias its type's pathauto pattern asks for, on its
-    /// stage and in its language: a new one after a create, a regenerated one
-    /// after an update whose title or date moved it. Every item write runs
-    /// this, so an item gets its alias whichever route, plugin, bulk action or
-    /// revert made it. A failure is logged and does not fail the write, which
-    /// has already committed.
+    /// stage and in its language, after an update whose title or date moved
+    /// it and that kept the address (a new item takes its automatic address in
+    /// its own transaction, [`Self::address_of_new`]). A failure is logged and
+    /// does not fail the write, which has already committed.
     async fn write_alias(&self, item: &Item, created: bool) {
         let result = if created {
             crate::services::pathauto::auto_alias_item(&self.inner.pool, item).await
@@ -2959,7 +3076,38 @@ impl ItemService {
         stage: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        self.update_checked(id, input, moderation_state, stage, None, user)
+        self.update_checked(
+            id,
+            input,
+            moderation_state,
+            stage,
+            None,
+            crate::content::item_alias::AliasWrite::Keep,
+            user,
+        )
+        .await
+    }
+
+    /// [`Self::update_moderated_in`] at the address `alias` asks for, written in
+    /// the save's own transaction ([`crate::content::item_alias`]): on the
+    /// item's own stage for a save of its row, on the stage only for a
+    /// revision pending there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_moderated_in`], and the `unique` refusal of
+    /// `url_alias` when another item holds the address on Live or in an open
+    /// stage.
+    pub async fn update_addressed(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        stage: Option<Uuid>,
+        alias: crate::content::item_alias::AliasWrite,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_checked(id, input, moderation_state, stage, None, alias, user)
             .await
     }
 
@@ -2980,12 +3128,21 @@ impl ItemService {
         expected: Uuid,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        self.update_checked(id, input, None, None, Some(expected), user)
-            .await
+        self.update_checked(
+            id,
+            input,
+            None,
+            None,
+            Some(expected),
+            crate::content::item_alias::AliasWrite::Keep,
+            user,
+        )
+        .await
     }
 
-    /// Every update: [`Self::update_moderated_in`] and
-    /// [`Self::update_expecting`].
+    /// Every update: [`Self::update_moderated_in`], [`Self::update_addressed`]
+    /// and [`Self::update_expecting`].
+    #[allow(clippy::too_many_arguments)] // One update's every input; a struct would only rename them.
     async fn update_checked(
         &self,
         id: Uuid,
@@ -2993,8 +3150,10 @@ impl ItemService {
         moderation_state: Option<&str>,
         stage: Option<Uuid>,
         expected: Option<Uuid>,
+        alias: crate::content::item_alias::AliasWrite,
         user: &UserContext,
     ) -> Result<Option<Item>> {
+        self.refuse_reserved_address(&alias).await?;
         // A comment is saved by its own rule, with its own taps.
         if self
             .load(id)
@@ -3013,6 +3172,7 @@ impl ItemService {
                 moderation_state,
                 stage,
                 expected,
+                &alias,
                 user,
                 &mut presaved,
             ))
@@ -3045,6 +3205,7 @@ impl ItemService {
         moderation_state: Option<&str>,
         stage: Option<Uuid>,
         expected: Option<Uuid>,
+        alias: &crate::content::item_alias::AliasWrite,
         user: &UserContext,
         presaved: &mut Option<(String, Vec<TapResult>)>,
     ) -> Result<Option<Item>> {
@@ -3381,8 +3542,12 @@ impl ItemService {
                 locked.as_ref(),
                 refs.as_ref()
                     .map(|refs| (self.adoption(media.as_ref()), refs)),
+                alias,
             )
             .await?;
+            if *alias != crate::content::item_alias::AliasWrite::Keep {
+                crate::menu::invalidate_config_menus();
+            }
             let mut staged = existing;
             staged.title = title;
             staged.fields = fields;
@@ -3407,6 +3572,10 @@ impl ItemService {
             // `forward` is only set inside the moderated branch above, which
             // always assigns `moderated_state` before setting it.
             let state = moderated_state.clone().unwrap_or_default();
+            // An address given with the draft is written first, on the item's row
+            // as before addresses were revision values: refused, nothing is
+            // saved, and the draft records it.
+            self.write_address_now(id, alias, user).await?;
             let revision_id = Item::insert_forward_revision_checked(
                 &self.inner.pool,
                 id,
@@ -3434,6 +3603,7 @@ impl ItemService {
             id,
             user.id,
             input,
+            alias,
             refs.as_ref(),
             moderated_state.as_deref(),
             decided_on.as_ref(),
@@ -3454,7 +3624,10 @@ impl ItemService {
                     }
                 }
             }
-            self.write_alias(i, false).await;
+            // An address the save gave is the item's; otherwise its pattern's.
+            if *alias == crate::content::item_alias::AliasWrite::Keep {
+                self.write_alias(i, false).await;
+            }
 
             // tap_item_update is a notification, as tap_item_insert is.
             let item_json = serde_json::to_string(i).context("serialize item")?;
@@ -5839,8 +6012,45 @@ impl ItemService {
         retention_days: Option<i32>,
         user: &UserContext,
     ) -> Result<Item> {
-        self.create_inner(input, created, moderation_state, user, None, retention_days)
-            .await
+        self.create_inner(
+            input,
+            created,
+            moderation_state,
+            user,
+            None,
+            retention_days,
+            crate::content::item_alias::AliasWrite::Keep,
+        )
+        .await
+    }
+
+    /// [`Self::create_retained`] at the address `alias` asks for, written in
+    /// the item's own transaction ([`crate::content::item_alias`]). Keeping or
+    /// clearing it gives a type with a pathauto pattern its automatic address.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_retained`], and the `unique` refusal of `url_alias`
+    /// when another item holds the address on Live or in an open stage.
+    pub async fn create_addressed(
+        &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        retention_days: Option<i32>,
+        alias: crate::content::item_alias::AliasWrite,
+        user: &UserContext,
+    ) -> Result<Item> {
+        self.create_inner(
+            input,
+            created,
+            moderation_state,
+            user,
+            None,
+            retention_days,
+            alias,
+        )
+        .await
     }
 
     /// Set `id`'s retention window (`None` keeps it indefinitely), as
@@ -6679,6 +6889,19 @@ impl ItemService {
         if revision.item_id != item_id {
             anyhow::bail!("revision does not belong to this item");
         }
+        // The address the revision recorded, when it recorded one (BG15x): a
+        // revision saved before addresses were recorded keeps the current one.
+        let recorded: Option<String> =
+            sqlx::query_scalar("SELECT alias FROM item_revision WHERE id = $1")
+                .bind(revision_id)
+                .fetch_one(&self.inner.pool)
+                .await
+                .context("failed to read the revision's address")?;
+        let alias = match recorded {
+            None => crate::content::item_alias::AliasWrite::Keep,
+            Some(alias) if alias.is_empty() => crate::content::item_alias::AliasWrite::Clear,
+            Some(alias) => crate::content::item_alias::AliasWrite::Set(alias),
+        };
 
         // A revert is an update whose values are the revision's, so it is one:
         // the same gates (a published state that differs needs `publish
@@ -6686,7 +6909,7 @@ impl ItemService {
         // rather than reverted), the same presave tap, file references, alias,
         // index and taps as any other edit.
         let updated = self
-            .update(
+            .update_addressed(
                 item_id,
                 UpdateItem {
                     author_id: None,
@@ -6702,6 +6925,9 @@ impl ItemService {
                     fields: Some(revision.fields),
                     log: Some(format!("Reverted to revision {revision_id}")),
                 },
+                None,
+                None,
+                alias,
                 user,
             )
             .await?
