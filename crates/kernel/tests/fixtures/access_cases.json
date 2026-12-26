@@ -1846,7 +1846,7 @@
   },
   {
     "name": "comment_item_closed_to_anonymous_access_content",
-    "why": "A published comment (kind 1) never takes the published fast path: access content opens content, and the Kind step decides first.",
+    "why": "A published comment (kind 1) never takes the published fast path: access content opens content, and the comment rule, which decides first, needs the item the comment is on to be visible, which these facts do not say. A plugin's Grant is not read for a view.",
     "facts": {
       "operation": "view",
       "viewer": {
@@ -1887,7 +1887,7 @@
     },
     "expected": {
       "allowed": false,
-      "step": "kind_deny"
+      "step": "comment_deny"
     }
   },
   {
@@ -2680,6 +2680,918 @@
     "expected": {
       "allowed": true,
       "step": "media_create"
+    }
+  },
+  {
+    "name": "published_comment_seen_with_its_host",
+    "why": "A published comment is seen by whoever may view the item it is on, with no permission at all.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_published"
+    }
+  },
+  {
+    "name": "comment_hidden_with_its_host",
+    "why": "Who may not view the item a comment is on does not see the comment, not its author holding administer comments.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "administer comments"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": true,
+        "kind": 1
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
+    }
+  },
+  {
+    "name": "unpublished_comment_seen_by_its_author",
+    "why": "The signed in author sees their own comment before it is published.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": false,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_own"
+    }
+  },
+  {
+    "name": "unpublished_comment_seen_with_administer_comments",
+    "why": "A moderator sees an unpublished comment.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer comments"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_administer"
+    }
+  },
+  {
+    "name": "unpublished_comment_closed_to_view_any_content",
+    "why": "No content grant reaches a comment: not view any content, view any comment or bypass group access.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content",
+          "view any comment",
+          "bypass group access"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant_unpublished"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
+    }
+  },
+  {
+    "name": "unpublished_comment_closed_to_edit_any_comment",
+    "why": "Edit any comment and delete any comment do not show an unpublished comment.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit any comment",
+          "delete any comment"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
+    }
+  },
+  {
+    "name": "anonymous_owns_no_comment",
+    "why": "A comment whose author id is the anonymous visitor's is nobody's own: the anonymous visitor does not edit it.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit own comments"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-0000-0000-000000000000",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
+    }
+  },
+  {
+    "name": "edit_own_comments_edits_own",
+    "why": "The signed in author edits their own comment with edit own comments.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit own comments"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_own"
+    }
+  },
+  {
+    "name": "edit_own_comments_not_anothers",
+    "why": "Edit own comments does not reach another person's comment.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit own comments"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
+    }
+  },
+  {
+    "name": "edit_own_comments_deletes_nothing",
+    "why": "Each operation reads its own permission: edit own comments does not delete.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit own comments",
+          "edit any comment"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
+    }
+  },
+  {
+    "name": "edit_any_comment_edits_anothers",
+    "why": "Edit any comment edits another person's comment, asked as update too.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit any comment"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_any"
+    }
+  },
+  {
+    "name": "delete_any_comment_deletes_anothers",
+    "why": "Delete any comment deletes another person's comment.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "delete any comment"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_any"
+    }
+  },
+  {
+    "name": "administer_comments_deletes_anothers",
+    "why": "Administer comments deletes any comment.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer comments"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_administer"
+    }
+  },
+  {
+    "name": "edit_any_content_edits_no_comment",
+    "why": "A content grant edits no comment.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit any content",
+          "update any content",
+          "edit any comment content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant_unpublished"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
+    }
+  },
+  {
+    "name": "post_comments_creates",
+    "why": "Post comments creates a comment.",
+    "facts": {
+      "operation": "create",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "post comments"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-0000-0000-000000000000",
+        "published": false,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_create"
+    }
+  },
+  {
+    "name": "administer_comments_does_not_create",
+    "why": "Creating a comment reads post comments alone.",
+    "facts": {
+      "operation": "create",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer comments"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": false,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
+    }
+  },
+  {
+    "name": "plugin_grant_edits_a_comment",
+    "why": "A plugin's Grant from tap_comment_access opens an operation other than view.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "neutral",
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_plugin_grant"
+    }
+  },
+  {
+    "name": "plugin_deny_beats_administer_comments",
+    "why": "A plugin's Deny beats a plugin's Grant and every comment permission.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer comments",
+          "delete any comment"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant",
+        "deny"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_plugin_deny"
+    }
+  },
+  {
+    "name": "plugin_deny_does_not_hide_a_comment",
+    "why": "A view asks no plugin: a Deny does not hide a published comment.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "deny"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "comment_published"
+    }
+  },
+  {
+    "name": "comment_on_internal_stage_hidden_from_anonymous",
+    "why": "The stage step holds for a comment as for content: nothing on an Internal stage is seen by the anonymous visitor.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1,
+        "host_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "comment_deny"
     }
   }
 ]

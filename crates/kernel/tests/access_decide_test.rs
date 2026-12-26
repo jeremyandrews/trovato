@@ -43,7 +43,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 49, "the fixture holds 49 cases");
+    assert_eq!(cases.len(), 69, "the fixture holds 69 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -95,6 +95,14 @@ fn the_cases_reach_every_step_but_none() {
         AccessStep::MediaUsedBy,
         AccessStep::MediaCreate,
         AccessStep::MediaDeny,
+        AccessStep::CommentPublished,
+        AccessStep::CommentOwn,
+        AccessStep::CommentAdminister,
+        AccessStep::CommentAny,
+        AccessStep::CommentCreate,
+        AccessStep::CommentPluginGrant,
+        AccessStep::CommentPluginDeny,
+        AccessStep::CommentDeny,
     ] {
         assert!(
             reached.contains(&format!("{step:?}")),
@@ -208,6 +216,7 @@ fn every_variant_round_trips_through_json() {
                 published: false,
                 kind: 0,
                 used_by_viewable: false,
+                host_viewable: false,
             },
             stage,
             groups,
@@ -249,14 +258,15 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every kind but content and media is denied at the Kind step, whatever
-/// the viewer holds, unless the administrator asks; content is decided as
-/// before. Media (kind 5) has its own rule, below.
+/// Every kind but content, media and comment is denied at the Kind step,
+/// whatever the viewer holds, unless the administrator asks; content is
+/// decided as before. Media (kind 5) and comments (kind 1) have their own
+/// rules, below.
 #[test]
-fn the_kind_step_closes_every_kind_but_content_and_media() {
+fn the_kind_step_closes_every_kind_but_content_media_and_comment() {
     let (_, cases) = cases();
     for case in &cases {
-        for kind in [1_i16, 2, 3, 4, 6, 42] {
+        for kind in [2_i16, 3, 4, 6, 42] {
             let mut facts = case.facts.clone();
             facts.item.kind = kind;
             let got = decide_item_access(&facts);
@@ -324,6 +334,64 @@ fn a_media_item_is_decided_by_the_media_rule_alone() {
         facts.item.used_by_viewable = true;
         if facts.operation == "view" && !stage_closed {
             assert!(decide_item_access(&facts).allowed, "{} used", case.name);
+        }
+    }
+}
+
+/// A comment (kind 1) is decided by the comment rule alone. Every case's
+/// facts are read as a comment, by a viewer with none of the comment
+/// permissions. The administrator is allowed. Anybody else may view it only
+/// when the item it is on is visible to them, and then once it is published or
+/// as its signed in author; any other operation is open only to a plugin's
+/// Grant that no Deny meets. No content grant or group reaches it, and the
+/// stage step holds for it as for content.
+#[test]
+fn a_comment_is_decided_by_the_comment_rule_alone() {
+    let (_, cases) = cases();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 1) {
+        for (host_viewable, published) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut facts = case.facts.clone();
+            facts.item.kind = 1;
+            facts.item.host_viewable = host_viewable;
+            facts.item.published = published;
+            let stage_closed = facts.stage == StageFacts::Missing
+                || (matches!(
+                    facts.stage,
+                    StageFacts::Found {
+                        visibility: StageVisibilityFact::Internal,
+                        ..
+                    }
+                ) && !facts.viewer.authenticated);
+            let author = facts.viewer.is_author(facts.item.author_id);
+            let step = if facts.viewer.admin {
+                AccessStep::Bypass
+            } else if stage_closed {
+                AccessStep::CommentDeny
+            } else if facts.operation == "view" {
+                match (host_viewable, published, author) {
+                    (true, true, _) => AccessStep::CommentPublished,
+                    (true, false, true) => AccessStep::CommentOwn,
+                    _ => AccessStep::CommentDeny,
+                }
+            } else if facts.plugins.contains(&PluginVerdict::Deny) {
+                AccessStep::CommentPluginDeny
+            } else if facts.plugins.contains(&PluginVerdict::Grant) {
+                AccessStep::CommentPluginGrant
+            } else {
+                AccessStep::CommentDeny
+            };
+            let allowed = !matches!(
+                step,
+                AccessStep::CommentDeny | AccessStep::CommentPluginDeny
+            );
+            assert_eq!(
+                decide_item_access(&facts),
+                AccessDecision { allowed, step },
+                "{} as a comment, host_viewable {host_viewable}, published {published}",
+                case.name
+            );
         }
     }
 }

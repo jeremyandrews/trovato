@@ -103,6 +103,9 @@ instance : FromJson ItemFacts where
     -- `#[serde(default)]` too: a fact file without it reads as false.
     used_by_viewable := ← match j.getObjVal? "used_by_viewable" with
       | .ok b => fromJson? b
+      | .error _ => pure false
+    host_viewable := ← match j.getObjVal? "host_viewable" with
+      | .ok b => fromJson? b
       | .error _ => pure false }
 
 instance : FromJson StageFacts where
@@ -195,6 +198,7 @@ instance : ToJson ItemFacts where
     ("kind", toJson f.kind)]
     -- serde's `skip_serializing_if`: false is left out.
     ++ (if f.used_by_viewable then [("used_by_viewable", toJson true)] else [])
+    ++ (if f.host_viewable then [("host_viewable", toJson true)] else [])
 
 instance : ToJson StageFacts where
   toJson

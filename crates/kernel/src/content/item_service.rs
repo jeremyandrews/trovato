@@ -7404,6 +7404,7 @@ mod tests {
                     published: true,
                     kind: 0,
                     used_by_viewable: false,
+                    host_viewable: false,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),
