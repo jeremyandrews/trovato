@@ -1532,7 +1532,6 @@ pre .tok-comment { color: var(--code-comment); }
     grid-template-areas: "media" "header" "body" "footer";
 }
 
-/* Its own stacking context: the numbers of its regions stay in it. */
 .lens-layout--overlay {
     isolation: isolate;
     grid-template-areas: "media" "header" "body" "footer";
@@ -2054,10 +2053,10 @@ pre .tok-comment { color: var(--code-comment); }
 .look-maps__link:hover { background: var(--gray-100, #f3f4f6); text-decoration: underline; }
 
 /* A map (docs/design/display.md, "Maps"; static/js/behaviours/map.js over
-   Leaflet). Without script, or with maps switched off, the list of places:
-   each name with its "open in maps" menu. Drawn, the list is hidden and
-   the canvas takes the look's height; Leaflet's own rules come from its
-   stylesheet, attached only on a page with a map. */
+   Leaflet). Without script, or with maps off, the list of places: each name
+   with its "open in maps" menu. Drawn, the list is hidden and the canvas
+   takes the look's height, isolated: Leaflet's z-index stays inside it, under
+   a menu open over the map. */
 .map {
     margin-block: 1rem;
     max-inline-size: 100%;
@@ -2085,9 +2084,6 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 
 .map__name { font-weight: 600; }
 
-/* Its own stacking context: Leaflet numbers its layers and controls up to
-   1000, and without one those numbers compete with the whole page and put the
-   map over a menu or bar opened above it. */
 .map__canvas {
     isolation: isolate;
     block-size: 22rem;
