@@ -93,7 +93,8 @@ async fn use_theme(app: &TestApp, tenant: Uuid, theme: &str) {
 /// The site's tiles: machine name, region and config, by name.
 async fn tiles(app: &TestApp, tenant: Uuid) -> Vec<(String, String, serde_json::Value)> {
     sqlx::query_as(
-        "SELECT machine_name, region, config FROM tile WHERE tenant_id = $1 ORDER BY machine_name",
+        "SELECT machine_name, region, config FROM tile WHERE tenant_id = $1 \
+         AND id <> md5($1::text || ':main_menu')::uuid ORDER BY machine_name",
     )
     .bind(tenant)
     .fetch_all(&app.db)

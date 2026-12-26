@@ -56,12 +56,14 @@ pub use plugin_config::{ConfigPluginStatus, PluginConfigSet, PluginRow};
 /// - `update_status`: the last release check's answer.
 /// - `update_check`: whether this deployment checks for releases.
 /// - `queue_runner`: whether this deployment runs the resident queue runner.
+/// - `main_menu_seeded`: whether the main site was given its first menu.
 /// - `file_store`: the store this site's servers keep files in.
 pub const RUNTIME_STATE_KEYS: &[&str] = &[
     "installed",
     crate::update_status::UPDATE_STATUS_KEY,
     crate::update_status::UPDATE_CHECK_KEY,
     "queue_runner",
+    crate::services::site_menu::MAIN_SITE_KEY,
     crate::file::FILE_STORE_KEY,
 ];
 

@@ -122,8 +122,11 @@
             <ul class="sticky-bar__menu-list container">
             {% if main_menu_owned | default(value=false) or main_menu | default(value=[]) | length > 0 %}
             {{ menu::items(links=main_tree, prefix="sticky-bar") }}
-            {% elif menus_tree is defined %}
+            {% elif menus_tree is defined and menus_tree | length > 0 %}
             {{ menu::items(links=menus_tree, prefix="sticky-bar") }}
+            {% else %}
+            {#- A hosted site's main menu, which a tile draws in the page. -#}
+            {{ menu::items(links=main_tree, prefix="sticky-bar") }}
             {% endif %}
             </ul>
         </nav>

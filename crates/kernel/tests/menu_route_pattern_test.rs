@@ -8,11 +8,13 @@
 //! navigation, and before BG78 that drew a "Post" link to the literal
 //! `/blog/:slug` on every site: a route pattern, not a page anyone can open.
 //!
-//! These tests boot a `host` mode app whose only plugins are `trovato_blog` and
-//! `trovato_media`, read the stock `templates/page.html` front page on the
-//! network host and on a hosted site's own host, and check the `site-nav`: the
-//! real page (`/blog`) is there, `/media` (no public page since the files moved
-//! into media) is not, and no link carries a `:` or `{`.
+//! These tests boot a single site and a `host` mode app whose only plugins are
+//! `trovato_blog` and `trovato_media`, and read the stock `templates/page.html`
+//! front page. On the single site the `site-nav` holds the real page (`/blog`),
+//! not `/media` (no public page since the files moved into media), and no link
+//! carries a `:` or `{`. On a hosted site `/blog` is in the site's own main
+//! menu, which a tile draws, and on the network host and the hosted site no
+//! navigation of any kind holds a pattern or, since BG79, a plugin entry.
 //! A post aliased to `/blog/<slug>` still answers 200: leaving the pattern
 //! out of navigation takes no page away. That the pattern still matches as a
 //! route is the registry's own unit test (`menu::registry`).
@@ -39,18 +41,24 @@ const PASSWORD: &str = "test-password-123";
 const PLUGINS: [&str; 2] = ["trovato_blog", "trovato_media"];
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
-
-/// Taken shared by every test here: `menu_tree_test` writes `main` links on
-/// the default site under the same lock, and a `main` menu there would draw
-/// instead of the plugin entries this file reads.
-static MENU_MAIN: common::SiteLock = common::SiteLock::new("menu:main");
+static SINGLE_SITE: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
+        std::thread::spawn(move || handle.block_on(build_app(TenantResolution::Host)))
             .join()
             .expect("route pattern test app init thread panicked")
+    })
+}
+
+/// The same app on an install that hosts no sites.
+fn single_site() -> &'static TestApp {
+    SINGLE_SITE.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || handle.block_on(build_app(TenantResolution::Default)))
+            .join()
+            .expect("single site test app init thread panicked")
     })
 }
 
@@ -78,19 +86,34 @@ fn plugins_dir() -> tempfile::TempDir {
     dir
 }
 
-/// The app, booted from a plugins directory that is removed again once the
-/// boot has loaded the plugins: a static is never dropped, so a directory kept
-/// beside the app would outlive the process. Nothing these tests request
-/// reads the directory after the boot (only the plugin admin pages do).
-async fn build_app() -> TestApp {
+/// The app, on a scratch database of its own where both plugins stay enabled:
+/// a new site's main menu holds `/blog` only while `trovato_blog` is, which on
+/// the shared database is true for the moment of a boot. It boots from a
+/// plugins directory that is removed again once the boot has loaded the
+/// plugins: a static is never dropped, so a directory kept beside the app
+/// would outlive the process. Nothing these tests request reads the directory
+/// after the boot (only the plugin admin pages do).
+async fn build_app(mode: TenantResolution) -> TestApp {
+    let db = common::migrated_db::migrated_scratch_db("bg78").await;
+    let url = db.url();
+    for name in PLUGINS {
+        trovato_kernel::plugin::status::install_plugin(db.pool(), name, "1.0.0")
+            .await
+            .expect("enable the plugin");
+    }
+    db.keep_until_exit().await;
     let dir = plugins_dir();
     let path = dir.path().to_path_buf();
-    let app = common::boot_with_plugins_enabled(&PLUGINS, move |config| {
+    let app = TestApp::with_config(move |config| {
+        config.database_url = url;
         config.plugins_dirs = vec![path];
+        config.disabled_plugins = Vec::new();
         config.database_max_connections = 8;
-        config.runtime.tenant_resolution = TenantResolution::Host;
-        config.runtime.network_host = Some(NETWORK_HOST.to_string());
-        config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+        if mode == TenantResolution::Host {
+            config.runtime.tenant_resolution = mode;
+            config.runtime.network_host = Some(NETWORK_HOST.to_string());
+            config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+        }
     })
     .await;
     dir.close().expect("remove the plugins directory");
@@ -241,19 +264,33 @@ fn hrefs(html: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The front page's navigation on `host` holds the real pages and no pattern.
-fn assert_nav_has_pages_and_no_patterns(host: &str, html: &str) {
-    let full_nav = {
-        let start = html.find("<nav class=\"site-nav\"").expect("site-nav");
-        let end = html[start..].find("</nav>").expect("end of site-nav") + start;
-        &html[start..end]
-    };
-    let links = hrefs(main_nav(html));
+/// Every link of the page's navigation: the whole `site-nav`, account area
+/// and all, and every menu tile.
+fn all_nav_links(html: &str) -> Vec<&str> {
+    let start = html.find("<nav class=\"site-nav\"").expect("site-nav");
+    let end = html[start..].find("</nav>").expect("end of site-nav") + start;
+    let mut links = hrefs(&html[start..end]);
+    links.extend(tile_links(html));
+    links
+}
+
+/// The links every menu tile on the page draws.
+fn tile_links(html: &str) -> Vec<&str> {
+    html.split("<nav class=\"tile-menu\"")
+        .skip(1)
+        .flat_map(|rest| hrefs(&rest[..rest.find("</nav>").expect("the end of the tile")]))
+        .collect()
+}
+
+/// `links`, the main navigation of the front page on `host`, hold the real
+/// page when `posts`, never the media grid, and nothing the page draws as
+/// navigation is a route pattern.
+fn assert_nav_has_pages_and_no_patterns(host: &str, html: &str, links: &[&str], posts: bool) {
     assert!(
-        links.contains(&"/blog") && !links.contains(&"/media"),
-        "the plugin entry for a real page, and no media grid, is the navigation on {host}: {links:?}"
+        links.contains(&"/blog") == posts && !links.contains(&"/media"),
+        "the real page (expected: {posts}), and no media grid, is the navigation on {host}: {links:?}"
     );
-    let patterns: Vec<&str> = hrefs(full_nav)
+    let patterns: Vec<&str> = all_nav_links(html)
         .into_iter()
         .filter(|href| href.contains(':') || href.contains('{'))
         .collect();
@@ -263,16 +300,29 @@ fn assert_nav_has_pages_and_no_patterns(host: &str, html: &str) {
     );
 }
 
+/// A single site without a `main` menu draws the plugins' entries: the page,
+/// never the pattern.
+#[test]
+fn a_single_sites_front_page_draws_no_route_pattern() {
+    run_test(async {
+        let app = single_site();
+        let (status, html) = get(app, "localhost", "/", "").await;
+        assert_eq!(status, StatusCode::OK, "front page of a single site");
+        assert_nav_has_pages_and_no_patterns("localhost", &html, &hrefs(main_nav(&html)), true);
+    });
+}
+
+/// The network's own site has no main menu on this database, and no plugin
+/// entry stands in for one.
 #[test]
 fn the_network_front_page_draws_no_route_pattern() {
     run_test(async {
         let app = app();
-        MENU_MAIN.hold_shared().await;
         let (_, name) = admin(app).await;
         let cookies = login_on(app, NETWORK_HOST, &name).await;
         let (status, html) = get(app, NETWORK_HOST, "/", &cookies).await;
         assert_eq!(status, StatusCode::OK, "front page on {NETWORK_HOST}");
-        assert_nav_has_pages_and_no_patterns(NETWORK_HOST, &html);
+        assert_nav_has_pages_and_no_patterns(NETWORK_HOST, &html, &hrefs(main_nav(&html)), false);
     });
 }
 
@@ -280,14 +330,14 @@ fn the_network_front_page_draws_no_route_pattern() {
 fn a_hosted_sites_front_page_draws_no_route_pattern_and_its_posts_still_open() {
     run_test(async {
         let app = app();
-        MENU_MAIN.hold_shared().await;
         let (owner, name) = admin(app).await;
         let (host, tenant) = hosted_site(app, owner).await;
         let cookies = login_on(app, &host, &name).await;
 
         let (status, html) = get(app, &host, "/", &cookies).await;
         assert_eq!(status, StatusCode::OK, "front page on {host}");
-        assert_nav_has_pages_and_no_patterns(&host, &html);
+        assert!(hrefs(main_nav(&html)).is_empty(), "the tile draws the menu");
+        assert_nav_has_pages_and_no_patterns(&host, &html, &tile_links(&html), true);
 
         // A real post on the site, aliased to `/blog/<slug>`: leaving the
         // pattern out of navigation takes no page away.

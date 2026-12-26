@@ -737,7 +737,9 @@ pub struct SiteMenus {
     pub footer_menu: Vec<MenuLink>,
     /// Whether the site has a `main` config menu at all, whoever is looking.
     pub main_menu_owned: bool,
-    /// Plugin root entries this viewer may see.
+    /// Plugin root entries this viewer may see: what a single site's header
+    /// draws when it has no `main` menu. None on a hosted network, where a
+    /// site's main navigation is its own `main` menu and nothing else (BG79).
     pub menus: Vec<MenuDefinition>,
     /// The same entries as a tree, each with the entries under it and its
     /// active flag.
@@ -777,12 +779,17 @@ pub async fn site_menus(
         &known_languages,
         !languages.prefix(language).is_empty(),
     );
-    let (menus_tree, menus_by_parent) = plugin_trees(state, viewer, &requested);
+    let (mut menus_tree, menus_by_parent) = plugin_trees(state, viewer, &requested);
+    let mut menus = state.menu_registry().root_menus_for(viewer);
+    if state.runtime().tenant_resolution == crate::middleware::TenantResolution::Host {
+        menus.clear();
+        menus_tree.clear();
+    }
     SiteMenus {
         main_menu: menu("main"),
         footer_menu: menu("footer"),
         main_menu_owned: config.has_menu("main"),
-        menus: state.menu_registry().root_menus_for(viewer),
+        menus,
         menus_tree,
         menus_by_name: config_trees(&followable, &requested),
         menus_by_parent,
