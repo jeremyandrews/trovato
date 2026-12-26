@@ -18,9 +18,14 @@ const ROLE: &str = "TROVATO_MIGRATED_DB_TEST_ROLE";
 /// What a child prints before the name of its database.
 const MARK: &str = "scratch database: ";
 
-/// Take a database, say its name, and end as `role` says.
+/// Take a database, and one copied file by file that is dropped only as the
+/// process exits (the kind `config_import_test` takes), say the first one's
+/// name, and end as `role` says.
 async fn as_child(role: &str) {
     let db = common::migrated_db::migrated_scratch_db("child").await;
+    common::migrated_db::migrated_scratch_file_copy("childexit")
+        .await
+        .drop_at_exit();
     println!("\n{MARK}{}", db.name());
     assert_ne!(role, "fail", "this child fails on purpose");
     // Until the parent closes the pipe, or kills this process.
@@ -88,8 +93,16 @@ async fn no_run_leaves_a_database_behind() {
 
     let (mut living, living_tag) = start("wait");
     let (mut killed, killed_tag) = start("wait");
-    assert_eq!(count(&mut admin, &living_tag).await, 2, "template and copy");
-    assert_eq!(count(&mut admin, &killed_tag).await, 2, "template and copy");
+    assert_eq!(
+        count(&mut admin, &living_tag).await,
+        3,
+        "template and copies"
+    );
+    assert_eq!(
+        count(&mut admin, &killed_tag).await,
+        3,
+        "template and copies"
+    );
     killed.kill().unwrap();
     killed.wait().unwrap();
     // The server notices the closed connection in its own time, and until
@@ -115,7 +128,7 @@ async fn no_run_leaves_a_database_behind() {
     assert!(!failing.wait().unwrap().success(), "this child fails");
     assert_eq!(count(&mut admin, &killed_tag).await, 0, "the killed run");
     assert_eq!(count(&mut admin, &failing_tag).await, 0, "the failed run");
-    assert_eq!(count(&mut admin, &living_tag).await, 2, "the living run");
+    assert_eq!(count(&mut admin, &living_tag).await, 3, "the living run");
     let former_left: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
             .bind(&former)
