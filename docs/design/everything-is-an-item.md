@@ -640,9 +640,15 @@ CREATE TABLE item_aggregate (
   repair and after a migration.
 - Contention: every new comment on one post updates one row and holds its
   lock until the transaction commits; the same lock serializes thread key
-  allocation (below). The comment items part measures the lock hold and wait
-  on one host under concurrent inserts in its performance test and records
-  the result here; no throughput is claimed before that.
+  allocation (below). Measured (BG11p8,
+  `the_lock_cost_of_twenty_concurrent_comments`: 20 comments posted at once on
+  one host, five times over, three runs; a debug build beside PostgreSQL 17 in a
+  container on one shared 32 core machine): the lock is held for a median of 6
+  to 10 ms (95th percentile 15 to 30 ms, greatest 37 ms), and a comment waits a
+  median of 65 to 116 ms for it (95th 200 to 346 ms, greatest 486 ms), which is
+  its place in a queue of 20. The hold is the insert of the item, its revision
+  and its index rows, and the commit. Comments on different hosts do not wait
+  for each other.
 - `item.comment_count` and its trigger are dropped by the comment move; it
   counted spam and pending and nothing read it. `group_stats` and
   `item_counter` (view statistics) are left alone: they are not counts of
