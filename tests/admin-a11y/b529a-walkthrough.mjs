@@ -416,7 +416,6 @@ async function shots(page, browser) {
   await setBody(page, path, text);
   try {
     await page.goto(path);
-    await editor(page).evaluate((e) => e.closest('.form-item').scrollIntoView());
     await capture(page, 'item-form');
     const me = new Person(page);
     await me.select(editor(page), 'Indexes grow');

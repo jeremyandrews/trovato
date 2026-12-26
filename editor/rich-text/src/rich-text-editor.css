@@ -64,6 +64,16 @@
   font-variant-ligatures: none;
 }
 
+.rich-text__text > :first-child {
+  margin-block-start: 0;
+}
+
+/* The editor holds an item's text in a paragraph that is not stored. */
+.rich-text__text li > p:only-of-type,
+.rich-text__text dd > p:only-of-type {
+  margin-block: 0;
+}
+
 .rich-text__text blockquote {
   margin-inline: 0;
   padding-inline-start: var(--space-4, 1rem);
