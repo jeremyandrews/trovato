@@ -46,3 +46,6 @@ TROVATO="$TROVATO" "$(dirname "$0")/seed-b626.sh"
 
 # The lists with their maps the B628 checks draw (specs/b628.spec.mjs).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-b628.sh"
+
+# The places with driving routes the B629 checks draw (specs/b629.spec.mjs).
+TROVATO="$TROVATO" "$(dirname "$0")/seed-b629.sh"

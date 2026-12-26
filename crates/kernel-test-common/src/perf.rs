@@ -30,10 +30,16 @@ use trovato_kernel::telemetry::RequestProfileSnapshot;
 use super::TestApp;
 
 /// The plugin modules a performance site loads: the blog (its type, listing,
-/// tag pages and feed) and search. CI builds both. The site sees a plugin
+/// tag pages and feed), search, and the display example (the `ribbon`
+/// spread a plugin adds, B478i). CI builds all three. The site sees a plugin
 /// directory holding only these, so the counts do not depend on which other
 /// plugin modules a machine happens to have built.
-pub const SITE_PLUGINS: &[&str] = &["trovato_blog", "trovato_search"];
+pub const SITE_PLUGINS: &[&str] = &["trovato_blog", "trovato_search", DISPLAY_EXAMPLE];
+
+/// The plugin whose spread, look, layout and lens preset the performance
+/// site measures. It is not enabled by default, and what it adds to the
+/// display layer is read at startup, so the site enables it before it starts.
+const DISPLAY_EXAMPLE: &str = "trovato_display_example";
 
 /// Enabled without a module: `trovato_comments` turns on the kernel's comment
 /// threads, which is all the item page needs from it (its module only
@@ -412,6 +418,14 @@ impl PerfSite {
                 .expect("flush the perf Redis database");
         }
         let plugins = site_plugins_dir();
+        trovato_kernel::plugin::status::install_plugin(db.pool(), DISPLAY_EXAMPLE, "1.0.0")
+            .await
+            .expect("install the display example");
+        sqlx::query("UPDATE plugin_status SET status = 1 WHERE name = $1")
+            .bind(DISPLAY_EXAMPLE)
+            .execute(db.pool())
+            .await
+            .expect("enable the display example");
         let url = db.url();
         let app = TestApp::for_site(|c| {
             c.database_url = url;

@@ -1,0 +1,11 @@
+/* The `badge` lens layout of trovato_display_example. */
+.lens-layout-badge {
+  display: flex;
+  gap: var(--gap-sm, 0.5rem);
+  align-items: center;
+  padding: var(--gap-sm, 0.5rem) var(--gap-md, 1rem);
+}
+
+.lens-layout-badge__body {
+  min-width: 0;
+}

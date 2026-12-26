@@ -33,7 +33,13 @@
 //! through `feed`, search results through `search_result`.
 //!
 //! Display templates are checked by [`lint`] when they load: `safe` only on
-//! the tree's `html` and the sanitised `plugin_output`.
+//! the tree's `html` and the sanitised `plugin_output`. A spread's drawn
+//! markup, and a plugin look's or layout's, passes the display policy as
+//! well ([`walls`]).
+//!
+//! Plugins add spreads, looks, lens presets and lens layouts as data, read
+//! at startup into the same registries ([`plugin_defs`]); nothing a plugin
+//! adds runs at render time.
 
 pub mod behaviour;
 pub mod brief;
@@ -50,14 +56,17 @@ pub mod looks;
 pub mod map;
 pub mod maps;
 pub mod plan;
+pub mod plugin_defs;
 pub mod plugin_output;
 pub mod post_list;
 pub mod prepare;
+pub mod route;
 pub mod spread;
 pub mod spread_plan;
 pub mod spread_render;
 pub mod store;
 pub mod tree;
+pub mod walls;
 
 pub use plan::{DisplayInput, FieldVisibility, plan_display};
 pub use tree::DisplayTree;
