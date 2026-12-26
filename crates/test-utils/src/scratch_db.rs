@@ -59,19 +59,95 @@ fn hold_while_running(server_url: &str, name: &str) {
 /// The scratch databases to drop when this process exits.
 static DROP_AT_EXIT: std::sync::Mutex<Vec<ScratchDb>> = std::sync::Mutex::new(Vec::new());
 
-/// Drop every database in [`DROP_AT_EXIT`]. The C runtime calls it as the
-/// process exits, after a passing run and a failing one alike.
+/// How many of [`DROP_AT_EXIT`] are dropped at once. Their checkpoints then
+/// run together, and two test processes that exit side by side still hold a
+/// handful of the server's connections, not one per database.
+const EXIT_DROP_LANES: usize = 4;
+
+/// Put `db` in [`DROP_AT_EXIT`], and have the C runtime drop it as this
+/// process exits.
+///
+/// # Panics
+///
+/// If `atexit` refuses.
+fn drop_at_process_exit(db: ScratchDb) {
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+    static EXIT_DROP_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+    EXIT_DROP_REGISTERED.call_once(|| {
+        // SAFETY: `atexit` is the C standard library's, which std links on
+        // every platform, declared here with its own signature; the callback
+        // is a plain function that never unwinds.
+        let refused = unsafe { atexit(drop_databases_at_exit) };
+        assert_eq!(refused, 0, "atexit refused the database cleanup");
+    });
+    DROP_AT_EXIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(db);
+}
+
+/// Drop every database in [`DROP_AT_EXIT`], on [`EXIT_DROP_LANES`] threads
+/// that each take the next one left until none is. The C runtime calls it as
+/// the process exits, after a passing run and a failing one alike.
 ///
 /// What cannot be dropped is left for the next [`ScratchRun::begin_scratch_run`].
 extern "C" fn drop_databases_at_exit() {
     // A panic cannot leave an `extern "C"` function.
     let _ = std::panic::catch_unwind(|| {
-        let databases = std::mem::take(
-            &mut *DROP_AT_EXIT
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        let databases = std::sync::Mutex::new(
+            std::mem::take(
+                &mut *DROP_AT_EXIT
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .into_iter(),
         );
-        drop(databases);
+        std::thread::scope(|scope| {
+            for _ in 0..EXIT_DROP_LANES {
+                scope.spawn(|| {
+                    loop {
+                        let next = databases
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .next();
+                        let Some(mut db) = next else { break };
+                        // No runtime runs on this thread, so the drop can
+                        // block here rather than on a thread of its own.
+                        db.pool.take();
+                        let server_url = std::mem::take(&mut db.server_url);
+                        let name = std::mem::take(&mut db.name);
+                        drop_database_blocking(&server_url, &name);
+                    }
+                });
+            }
+        });
+    });
+}
+
+/// `DROP DATABASE name WITH (FORCE)` on the server at `server_url`, on a
+/// runtime of this thread's own, ignoring any failure: what is left behind
+/// the next [`ScratchRun::begin_scratch_run`] drops.
+///
+/// Must not be called from inside a Tokio runtime, where `block_on` panics.
+fn drop_database_blocking(server_url: &str, name: &str) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    rt.block_on(async move {
+        if let Ok(mut admin) = PgConnection::connect(&format!("{server_url}/postgres")).await {
+            let _ = admin
+                .execute(AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                    quote_ident(name)
+                )))
+                .await;
+        }
     });
 }
 
@@ -191,6 +267,28 @@ impl ScratchDb {
     /// does while anybody is connected to `template`).
     pub async fn create_from_template(label: &str, template: &str) -> Self {
         Self::create_with(label, &format!(" TEMPLATE {}", quote_ident(template))).await
+    }
+
+    /// [`ScratchDb::create_from_template`], with Postgres copying the
+    /// template's files as they are (`STRATEGY FILE_COPY`) rather than writing
+    /// every page of the copy to its log, the default since Postgres 15.
+    ///
+    /// For a test file that makes many copies and drops them with
+    /// [`ScratchDb::drop_at_exit`]: a copy made this way has nothing left to
+    /// write out at a later checkpoint, where a logged copy leaves every page
+    /// for the next one, and Postgres checkpoints for every `DROP DATABASE`.
+    /// Measured on `config_import_test`, its 55 copies cost the server about
+    /// 360 MB of log a run the default way.
+    ///
+    /// # Panics
+    ///
+    /// As [`ScratchDb::create_from_template`].
+    pub async fn create_from_template_file_copy(label: &str, template: &str) -> Self {
+        Self::create_with(
+            label,
+            &format!(" TEMPLATE {} STRATEGY FILE_COPY", quote_ident(template)),
+        )
+        .await
     }
 
     async fn create_with(label: &str, clause: &str) -> Self {
@@ -344,29 +442,44 @@ impl ScratchDb {
     ///
     /// If `atexit` refuses.
     pub async fn keep_until_exit(mut self) -> String {
-        unsafe extern "C" {
-            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
-        }
-        static EXIT_DROP_REGISTERED: std::sync::Once = std::sync::Once::new();
-
         if let Some(pool) = self.pool.take() {
             // Waits for every connection to close: Postgres refuses to copy a
             // database anybody is connected to.
             pool.close().await;
         }
-        EXIT_DROP_REGISTERED.call_once(|| {
-            // SAFETY: `atexit` is the C standard library's, which std links on
-            // every platform, declared here with its own signature; the
-            // callback is a plain function that never unwinds.
-            let refused = unsafe { atexit(drop_databases_at_exit) };
-            assert_eq!(refused, 0, "atexit refused the database cleanup");
-        });
         let name = self.name.clone();
-        DROP_AT_EXIT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(self);
+        drop_at_process_exit(self);
         name
+    }
+
+    /// Release this value's handle on the database's pool now and drop the
+    /// database when this process exits, with the template
+    /// [`ScratchDb::keep_until_exit`] keeps, instead of now. A clone of the
+    /// pool held elsewhere keeps its connections until it is dropped; the drop
+    /// at exit forces off any still open then.
+    ///
+    /// For a test file whose tests each take a copy of one template, several
+    /// at once. Postgres checkpoints for every `DROP DATABASE`, and the
+    /// checkpoint writes out what every other database still alive has
+    /// changed, so a test that drops its copy as it ends waits for the copies
+    /// the tests beside it have just made. Dropped at exit, after every test,
+    /// the copies are dropped whether the tests passed or failed; a process
+    /// that was killed leaves them to the next
+    /// [`ScratchRun::begin_scratch_run`], as long as they were created with
+    /// its label.
+    ///
+    /// Every copy a process hands over stays on the server until it exits, so
+    /// this suits a file with a fixed, modest number of tests (fifty five
+    /// copies for `config_import_test`), not one that makes copies in a loop.
+    ///
+    /// # Panics
+    ///
+    /// If `atexit` refuses.
+    pub fn drop_at_exit(mut self) {
+        // Only this handle: a clone held elsewhere closes when it is dropped,
+        // and the drop at exit forces off whatever is still connected.
+        self.pool.take();
+        drop_at_process_exit(self);
     }
 
     /// The pool connected to this database.
@@ -402,27 +515,7 @@ impl Drop for ScratchDb {
         // test's runtime, where `Runtime::block_on` panics, and dropping a
         // database is work that has to be awaited. Joined, so the database is
         // gone before the test function returns.
-        let _ = std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async move {
-                if let Ok(mut admin) =
-                    PgConnection::connect(&format!("{server_url}/postgres")).await
-                {
-                    let _ = admin
-                        .execute(AssertSqlSafe(format!(
-                            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                            quote_ident(&name)
-                        )))
-                        .await;
-                }
-            });
-        })
-        .join();
+        let _ = std::thread::spawn(move || drop_database_blocking(&server_url, &name)).join();
     }
 }
 
