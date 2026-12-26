@@ -171,30 +171,51 @@ gather cannot ask it of every row in SQL, so what it does depends on whether
 SQL can hold the whole answer (`PagePath::choose` in
 `crates/kernel/src/gather/access.rs`).
 
-**No plugin votes: one count and one page query.** When no plugin active on
-the site implements `tap_item_access`, which the kernel reads from the tap
-registry in memory, the answer is the site rule (`access::sql::site_rule_sql`)
-and the group predicate, both exact in SQL. The gather puts them in its
+**No plugin's vote can count: one count and one page query.** When no plugin
+active on the site implements `tap_item_access`, which the kernel reads from
+the tap registry in memory, or when one does and the reader is a visitor its
+vote cannot matter to (below), the answer is the site rule
+(`access::sql::site_rule_sql`) and the group predicate, both exact in SQL. The
+gather puts them in its
 `WHERE`, takes `total` from `build_count` and the rows from one page query in
 the same snapshot, and scans nothing. The total and the pager cover the whole
 listing, and `total_is_lower_bound`, `access_capped` and `page_at` never
 appear. Field visibility is applied to the page as below. The proof is
 `a_page_without_an_access_plugin_is_filter_then_paginate` in
 `crates/kernel/tests/gather_counted_page_test.rs`, which compares random
-gathers and viewers with `check_access`. The count reads one
+gathers and viewers with `check_access`, and its two companions there do the
+same on a site whose plugin votes every way there is. The count reads one
 entry of `idx_item_listing_count` for every row it counts, and the rows
 themselves where group rules apply or the gather filters on another column.
-Page N skips the rows before it. Both grow with the listing.
+Page N skips the rows before it. Both grow with the listing, and a read that
+outlasts the gather's statement timeout (10 seconds) fails rather than showing a
+partial count.
 
-**Otherwise: the access scan.** Any plugin that votes sends every item gather
-of the site to the scan, whatever its type: a manifest's `[access]` table says
-which fields a plugin reads, not which types it votes on. Of the plugins in
-this repository, `trovato_blog` and `trovato_media` vote. Four reads take the
-scan with no such plugin, because the SQL does not decide them: a gather that
-is not `stage_aware` (unless the viewer is an administrator), an anonymous read
-of an Internal stage, a read naming a stage that does not exist, and a gather
-whose own field takes the row's `id` or `type` key, which field access reads. A
-tag page read by cursor (above) is neither: it counts nothing.
+**Whom a vote cannot matter to.** An anonymous visitor who holds `access
+content`, when nothing can open a draft to them: no role grant beyond the
+published items (`view any content`, `view any {type}`, `view {type} content`)
+and no group role that shows drafts to the anonymous (any such group type counts
+for every listing that may hold grouped content). A group rule decides a
+governed item, and the published fast path every other published one, before the
+plugins are asked; and the scan would read published content alone for this
+visitor, so no plugin is ever asked about a draft. That last test is one
+function, `GatherQueryBuilder::scan_reads_published_only`: the scan narrows its
+query by it and `PagePath::choose` reads it, so the two cannot disagree. This
+holds on a stock site, where `trovato_blog` and `trovato_media` vote. A plugin's
+unpublished grant to such a visitor opens the item's own page and leaves it out
+of listings.
+
+**Otherwise: the access scan.** Any plugin that votes sends every other
+reader's item gathers to the scan, whatever their type: a manifest's `[access]`
+table says which fields a plugin reads, not which types it votes on. Those
+readers are everyone signed in, administrators included, a visitor without
+`access content`, who sees the published items a plugin grants, and a visitor a
+draft may be open to, whose drafts a plugin's vote shows or hides. Four reads
+take the scan whether or not a plugin votes, because the SQL does not decide
+them: a gather that is not `stage_aware` and a read naming a stage that does not
+exist (unless the viewer is an administrator), an anonymous read of an Internal
+stage, and a gather that lists media items to a viewer who does not see them
+all. A tag page read by cursor (above) is neither: it counts nothing.
 
 On the scan path the query carries a predicate that is an over approximation of
 what the viewer may see: group rules, and `status = 1` for an anonymous viewer
