@@ -711,6 +711,217 @@ fn a_pending_revision_of_an_item_the_stage_deletes_does_not_publish() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Skip of a Live alias or menu link (B400f)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Item 1 on Live with an alias and a menu link to it, both edited since the
+/// stage recorded their deletions, and the stage's deletion of the item,
+/// against its current revision (`by_revision`) or by a later time.
+fn edited_dependents(by_revision: bool) -> PublishSnapshot {
+    let (x, a, l) = (item(1), Uuid::from_u128(1500), Uuid::from_u128(2500));
+    let row = |entity: &str, id, label: &str| LiveRow {
+        entity_type: entity.into(),
+        id,
+        version: "v1".into(),
+        label: label.into(),
+        changed: 1,
+    };
+    PublishSnapshot {
+        stage_id: stage(),
+        deletions: vec![
+            Deletion::Item {
+                id: x,
+                deleted_at: 20,
+                base: by_revision.then(|| rev(0)),
+            },
+            Deletion::UrlAlias {
+                id: a,
+                base: Some("v0".into()),
+            },
+            Deletion::MenuLink {
+                id: l,
+                base: Some("v0".into()),
+            },
+        ],
+        live: LiveState {
+            items: vec![live_item_row(x, 5)],
+            aliases: vec![LiveAlias {
+                id: a,
+                alias: "/a0".into(),
+                source: format!("/item/{x}"),
+                tenant: None,
+            }],
+            menu_links: vec![LiveMenuLink {
+                id: l,
+                path: format!("/item/{x}"),
+                tenant: None,
+            }],
+            current: vec![live_current(x, Some(rev(0)))],
+            rows: vec![row(URL_ALIAS, a, "/a0"), row(MENU_LINK, l, "Link")],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    }
+}
+
+/// Overwrite for each of `keys`, Skip for every other conflict.
+fn overwrite(keys: &[String]) -> ConflictResolution {
+    ConflictResolution::PerEntity(
+        keys.iter()
+            .map(|k| (k.clone(), Resolution::Overwrite))
+            .collect(),
+    )
+}
+
+/// Whether the plan says the deletion of `entity_type:entity_id` is held
+/// because a skipped row needs it.
+fn reports_needed(plan: &PublishPlan, entity_type: &str, entity_id: &str) -> bool {
+    let conflicts = serde_json::to_value(plan.conflicts()).unwrap();
+    conflicts.as_array().unwrap().iter().any(|c| {
+        c["entity_type"] == entity_type
+            && c["entity_id"] == entity_id
+            && c["conflict_type"]["kind"] == "needed_by_skipped"
+    })
+}
+
+#[test]
+fn skipping_an_edited_alias_and_link_holds_an_overwritten_item_deletion() {
+    let s = edited_dependents(true);
+    let x = item(1).to_string();
+    let plan = plan_publish(&s, &overwrite(&[format!("item:{x}")]));
+    assert!(plan.steps().is_empty(), "{:?}", plan.steps());
+    assert!(reports_needed(&plan, ITEM, &x), "{plan:?}");
+    // Either row alone holds it, and only when both go does it go.
+    for (kept, gone) in [
+        (
+            Uuid::from_u128(1500),
+            format!("menu_link:{}", Uuid::from_u128(2500)),
+        ),
+        (
+            Uuid::from_u128(2500),
+            format!("url_alias:{}", Uuid::from_u128(1500)),
+        ),
+    ] {
+        let plan = plan_publish(&s, &overwrite(&[format!("item:{x}"), gone]));
+        assert!(reports_needed(&plan, ITEM, &x), "{plan:?}");
+        let taken = [
+            PublishStep::DeleteItem { id: item(1) },
+            PublishStep::DeleteAlias { id: kept },
+            PublishStep::DeleteMenuLink { id: kept },
+        ];
+        let steps = plan.steps();
+        assert!(steps.iter().all(|st| !taken.contains(st)), "{steps:?}");
+    }
+    let all = plan_publish(&s, &ConflictResolution::OverwriteAll);
+    assert_eq!(all.steps().len(), 3, "{:?}", all.steps());
+    assert!(!reports_needed(&all, ITEM, &x));
+}
+
+#[test]
+fn skipping_an_edited_alias_and_link_holds_an_item_deletion_decided_by_time() {
+    let plan = plan_publish(&edited_dependents(false), &ConflictResolution::SkipAll);
+    assert!(plan.steps().is_empty(), "{:?}", plan.steps());
+    assert!(
+        reports_needed(&plan, ITEM, &item(1).to_string()),
+        "{plan:?}"
+    );
+}
+
+/// A menu link that reaches the item through its alias holds the item, and
+/// the alias it goes through, though nobody changed the alias. Another
+/// alias of the item, which no kept link goes through, is the stage's to
+/// delete all the same.
+#[test]
+fn a_skipped_link_through_an_alias_holds_the_item_and_that_alias() {
+    let mut s = edited_dependents(true);
+    let (x, a, l) = (item(1), Uuid::from_u128(1500), Uuid::from_u128(2500));
+    let other = Uuid::from_u128(1501);
+    s.live.menu_links[0].path = "/a0".into();
+    s.live.rows.remove(0);
+    s.live.aliases.push(LiveAlias {
+        id: other,
+        alias: "/a1".into(),
+        source: format!("/item/{x}"),
+        tenant: None,
+    });
+    s.deletions.push(Deletion::UrlAlias {
+        id: other,
+        base: None,
+    });
+    for resolution in [
+        overwrite(&[format!("item:{x}")]),
+        ConflictResolution::SkipAll,
+    ] {
+        let plan = plan_publish(&s, &resolution);
+        assert_eq!(
+            plan.steps(),
+            &[PublishStep::DeleteAlias { id: other }],
+            "{resolution:?}"
+        );
+        assert!(reports_needed(&plan, ITEM, &x.to_string()), "{plan:?}");
+        assert!(reports_needed(&plan, URL_ALIAS, &a.to_string()), "{plan:?}");
+        assert!(!reports_needed(&plan, URL_ALIAS, &other.to_string()));
+    }
+    // Another site's link to the same path is not a way to this item.
+    s.live.aliases[0].tenant = Some(Uuid::from_u128(1));
+    s.live.menu_links[0].tenant = Some(Uuid::from_u128(2));
+    let plan = plan_publish(&s, &overwrite(&[format!("item:{x}")]));
+    assert!(plan.steps().contains(&PublishStep::DeleteItem { id: x }));
+    assert!(
+        !plan
+            .steps()
+            .contains(&PublishStep::DeleteMenuLink { id: l })
+    );
+}
+
+/// A held deletion is a skipped item to the rest of the plan: its pending
+/// revision, its staged aliases and links, and the links under those stay
+/// on the stage, and what points at it on Live stays there. A second item
+/// the stage deletes, which no skipped row needs, goes as before.
+#[test]
+fn a_held_item_deletion_holds_everything_that_depends_on_it() {
+    let mut s = edited_dependents(true);
+    let (x, y) = (item(1), item(2));
+    let path = format!("/item/{x}");
+    s.live.items.push(live_item_row(y, 5));
+    s.deletions.push(Deletion::Item {
+        id: y,
+        deleted_at: 20,
+        base: None,
+    });
+    s.revisions
+        .push(pending(x, Uuid::from_u128(5000), Some(rev(0)), 10));
+    s.aliases.push(StagedAlias {
+        id: Uuid::from_u128(1000),
+        alias: "/staged".into(),
+        language: "en".into(),
+        source: path.clone(),
+        tenant: None,
+    });
+    let link = |n: u128, path: &str, parent: Option<u128>| StagedMenuLink {
+        id: Uuid::from_u128(n),
+        path: path.into(),
+        parent: parent.map(Uuid::from_u128),
+        tenant: None,
+    };
+    s.menu_links = vec![
+        link(2000, "/staged", None),
+        link(2001, "/contact", Some(2000)),
+        link(2002, "/contact", None),
+    ];
+    let plan = plan_publish(&s, &overwrite(&[format!("item:{x}")]));
+    assert_eq!(
+        plan.steps(),
+        &[
+            PublishStep::DeleteItem { id: y },
+            PublishStep::MoveMenuLink {
+                id: Uuid::from_u128(2002)
+            },
+        ]
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Random snapshots
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1346,6 +1557,13 @@ proptest! {
         let skipped = skipped_by(&plan, &resolution);
         let (_, alias_records, link_records) = recorded(&s);
         for step in plan.steps() {
+            // Whatever deletes it, recorded or taken with its item (B400f).
+            if let PublishStep::DeleteAlias { id } = step {
+                prop_assert!(!skipped.contains(&(URL_ALIAS.into(), id.to_string())), "{step:?}");
+            }
+            if let PublishStep::DeleteMenuLink { id } = step {
+                prop_assert!(!skipped.contains(&(MENU_LINK.into(), id.to_string())), "{step:?}");
+            }
             match step {
                 PublishStep::MoveItem { id }
                 | PublishStep::DeleteItem { id }
@@ -1612,18 +1830,15 @@ proptest! {
         }
     }
 
-    /// B432: a Live alias or menu link changed since a based deletion was
-    /// recorded is deleted only by an Overwrite: of the row itself, or of
-    /// an item whose deletion takes it (a deletion by time takes what points
-    /// at its item, as it always has).
+    /// A Live alias or menu link changed since a based deletion was recorded
+    /// (B432) is deleted only by an Overwrite of that row itself: not by
+    /// the deletion of the item it points at, whether that deletion is by
+    /// revision or by time and whatever the item's own resolution (B400f).
     #[test]
     fn a_changed_row_goes_only_by_an_overwrite(raw in raw(), resolution in resolution()) {
         let s = build(&raw);
         let PublishPlan::Writes { steps, .. } = plan_publish(&s, &resolution) else {
             return Ok(());
-        };
-        let overwritten = |entity: &str, id: Uuid| {
-            resolution.resolution_for(entity, &id.to_string()) == Some(Resolution::Overwrite)
         };
         for (entity, id) in modified_rows(&s) {
             let step = if entity == URL_ALIAS {
@@ -1631,22 +1846,97 @@ proptest! {
             } else {
                 PublishStep::DeleteMenuLink { id }
             };
-            if !steps.contains(&step) || overwritten(entity, id) {
+            let overwritten = resolution.resolution_for(entity, &id.to_string())
+                == Some(Resolution::Overwrite);
+            prop_assert!(
+                overwritten || !steps.contains(&step),
+                "{entity} {id} deleted without an Overwrite"
+            );
+        }
+    }
+
+    /// A row an editor skipped leads where it led (B400f): the item it
+    /// points at is still on Live, and so is the alias a kept menu link goes
+    /// through to an item the stage deletes.
+    #[test]
+    fn a_skipped_live_row_keeps_what_it_leads_to(raw in raw(), resolution in resolution()) {
+        let s = build(&raw);
+        let plan = plan_publish(&s, &resolution);
+        let skipped = skipped_by(&plan, &resolution);
+        let (item_records, _, _) = recorded(&s);
+        let before = initial_world(&s);
+        let mut after = before.clone();
+        for step in plan.steps() {
+            apply(&s, &mut after, step);
+        }
+        for (id, (_, source)) in &before.aliases {
+            if skipped.contains(&(URL_ALIAS.into(), id.to_string())) {
+                prop_assert!(after.aliases.contains_key(id));
+                if let Some(item) = item_of_path(source).filter(|i| before.items.contains(i)) {
+                    prop_assert!(after.items.contains(&item), "alias {id} leads to {item}, gone");
+                }
+            }
+        }
+        for (id, path) in &before.links {
+            if !skipped.contains(&(MENU_LINK.into(), id.to_string())) {
                 continue;
             }
-            let by_item = steps.iter().any(|st| match st {
-                PublishStep::DeleteItem { id: item } => {
-                    let (aliases, links) =
-                        cascade_of_deletions(&s, &BTreeSet::new(), &BTreeSet::from([*item]));
-                    let takes = aliases.contains(&id) || links.contains(&id);
-                    let unbased = s.deletions.iter().any(|d| {
-                        matches!(d, Deletion::Item { id: d_id, base: None, .. } if d_id == item)
-                    });
-                    takes && (unbased || overwritten(ITEM, *item))
+            prop_assert!(after.links.contains_key(id));
+            if let Some(item) = item_of_path(path).filter(|i| before.items.contains(i)) {
+                prop_assert!(after.items.contains(&item), "link {id} leads to {item}, gone");
+            }
+            for (alias, (text, source)) in &before.aliases {
+                if text == path
+                    && let Some(item) = item_of_path(source)
+                    && item_records.contains(&item)
+                {
+                    prop_assert!(after.aliases.contains_key(alias), "link {id} lost alias {alias}");
+                    let kept = after.items.contains(&item) || !before.items.contains(&item);
+                    prop_assert!(
+                        kept,
+                        "link {id} leads through {alias} to {item}, gone"
+                    );
                 }
-                _ => false,
-            });
-            prop_assert!(by_item, "{entity} {id} deleted without an Overwrite");
+            }
+        }
+    }
+
+    /// An item deletion is reported as needed exactly when a skipped Live
+    /// row needs it: an alias to the item, or a menu link to it or through
+    /// one of its aliases (B400f). None is held without that cause.
+    #[test]
+    fn a_deletion_is_held_for_a_skipped_row_only_when_one_needs_it(raw in raw(), resolution in resolution()) {
+        let s = build(&raw);
+        let plan = plan_publish(&s, &resolution);
+        let skipped = skipped_by(&plan, &resolution);
+        let (item_records, _, _) = recorded(&s);
+        for x in item_records {
+            let paths = item_paths(x).to_vec();
+            let skip = |entity: &str, id: Uuid| skipped.contains(&(entity.to_string(), id.to_string()));
+            // The texts of the aliases deleting `x` would take: Live's, and
+            // staged ones unless the path is a cross stage conflict skipped.
+            let cross = |a: &StagedAlias| {
+                plan.conflicts().iter().any(|c| {
+                    c.entity_type == URL_ALIAS
+                        && c.entity_id == a.alias
+                        && matches!(c.conflict_type, ConflictType::CrossStage { .. })
+                })
+            };
+            let texts: BTreeSet<&str> = s.live.aliases.iter()
+                .filter(|a| paths.contains(&a.source)).map(|a| a.alias.as_str())
+                .chain(s.aliases.iter()
+                    .filter(|a| paths.contains(&a.source)
+                        && !(cross(a) && skipped.contains(&(URL_ALIAS.to_string(), a.alias.clone()))))
+                    .map(|a| a.alias.as_str()))
+                .collect();
+            let needed = s.live.aliases.iter().any(|a| paths.contains(&a.source) && skip(URL_ALIAS, a.id))
+                || s.live.menu_links.iter().any(|l| skip(MENU_LINK, l.id)
+                    && (paths.contains(&l.path) || texts.contains(l.path.as_str())));
+            prop_assert_eq!(reports_needed(&plan, ITEM, &x.to_string()), needed, "item {}", x);
+            if needed {
+                let goes = plan.steps().contains(&PublishStep::DeleteItem { id: x });
+                prop_assert!(!goes, "item {} is needed and deleted", x);
+            }
         }
     }
 

@@ -1963,3 +1963,92 @@ fn the_cli_undoes_a_publish_and_prunes_old_records() {
         assert_eq!(gone, 0);
     });
 }
+
+/// A page the publish made, with an alias and a menu link through that alias
+/// it made too. The alias or the link is edited on Live since, and the undo
+/// is asked to Overwrite the page and Skip the edited row. Deleting the page
+/// would take that row with it, so the page's deletion is held back too:
+/// the row the editor skipped stays as it was edited, the page it leads to
+/// stays, and the review says so. The alias a kept link goes through stays
+/// with it, though nobody changed it.
+#[test]
+fn a_skipped_alias_or_menu_link_holds_the_deletion_of_its_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b400fsk").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+
+        for edited in ["url_alias", "menu_link"] {
+            let stage = create_stage(&app.db, &owned, "b400fsk").await;
+            let item = insert_item(&app.db, stage.id, author, "B400f page", at).await;
+            let path = format!("/b400f-{edited}-{tag}");
+            let alias = insert_alias(&app.db, stage.id, &format!("/item/{item}"), &path).await;
+            let link = insert_link(&app.db, stage.id, &path, "B400f link").await;
+            let published = owned.publish(publish(app, &cookies, stage.id).await);
+
+            let later = format!("{path}-later");
+            let (sql, value, id) = if edited == "url_alias" {
+                (
+                    "UPDATE url_alias SET alias = $1 WHERE id = $2",
+                    later.as_str(),
+                    alias,
+                )
+            } else {
+                (
+                    "UPDATE menu_link SET title = $1 WHERE id = $2",
+                    "B400f edited",
+                    link,
+                )
+            };
+            sqlx::query(sql)
+                .bind(value)
+                .bind(id)
+                .execute(&app.db)
+                .await
+                .unwrap();
+
+            let item_key = format!("item:{item}");
+            let row_key = format!("{edited}:{id}");
+            let chosen = vec![item_key.clone()];
+            let review = undo_review(app, &cookies, published, &chosen).await;
+            let conflict = conflict_on(&review, &row_key)
+                .unwrap_or_else(|| panic!("the edit of {row_key} is a conflict: {review}"));
+            assert_eq!(conflict["choice"], "skip", "{conflict}");
+
+            undo_with(app, &owned, &cookies, published, &chosen).await;
+            if edited == "url_alias" {
+                assert_eq!(
+                    live_alias(&app.db, alias).await,
+                    Some(later),
+                    "Skip keeps the alias"
+                );
+            } else {
+                assert_eq!(
+                    live_link(&app.db, link).await.as_deref(),
+                    Some("B400f edited"),
+                    "Skip keeps the menu link"
+                );
+                assert_eq!(
+                    live_alias(&app.db, alias).await,
+                    Some(path),
+                    "the alias the kept link goes through stays"
+                );
+            }
+            assert!(
+                current_title(&app.db, item).await.is_some(),
+                "the page the kept {edited} leads to stays"
+            );
+            let said =
+                review["conflicts"].as_array().unwrap().iter().find(|c| {
+                    c["entity_key"] == item_key.as_str() && c["code"] == "needed_by_skipped"
+                });
+            assert!(
+                said.is_some(),
+                "the review says the page's deletion is held: {review}"
+            );
+        }
+    });
+}
