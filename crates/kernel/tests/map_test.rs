@@ -525,3 +525,133 @@ fn with_maps_off_a_map_page_shows_its_places_and_loads_no_tiles() {
         assert!(html.contains("role=\"list\"><li class=\"map-list__card\""));
     });
 }
+
+/// Italian for the words of a drive, as a translator would send them.
+const ITALIAN_PO: &str = r#"
+msgid ""
+msgstr ""
+"Language: it\n"
+
+msgid "About {time} by car"
+msgstr "Circa {time} in auto"
+
+msgid "{hours} h {minutes} min"
+msgstr "{hours} ore e {minutes} min"
+"#;
+
+/// B629: the `map` look writes a place's stored route and says its time in
+/// the page's language, as text a visitor without script reads; a route the
+/// viewer may not see is not in the page.
+#[test]
+fn the_look_carries_a_route_and_says_its_time_in_two_languages() {
+    use trovato_kernel::content::field_limits::FieldLimits;
+    run_test(async {
+        let shared = common::shared_app().await;
+        common::ensure_plugin_tables(shared, "trovato_locale");
+        shared.ensure_plugin_enabled("trovato_locale").await;
+        let app = app(|_| {}).await;
+        let kind = format!("b629_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        app.cleanup_content_type_on_exit(&kind);
+        let fields = vec![
+            FieldDefinition::new("field_lat", FieldType::Float),
+            FieldDefinition::new("field_lon", FieldType::Float),
+            FieldDefinition::new("field_route", FieldType::TextLong),
+            FieldDefinition::new("field_drive", FieldType::Integer),
+        ];
+        app.state
+            .content_types()
+            .create(
+                &kind,
+                "Route probe",
+                None,
+                serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+            )
+            .await
+            .unwrap();
+        let (pool, name) = (app.db.clone(), kind.clone());
+        common::defer_cleanup(move || async move {
+            let _ = trovato_kernel::display::store::delete(&pool, &name, "full").await;
+        });
+        let lens: trovato_kernel::display::lens::LensConfig =
+            serde_json::from_value(serde_json::json!({ "fields": [
+                { "field": "field_lat", "look": "map", "label": "hidden", "settings": {
+                    "longitude_field": "field_lon",
+                    "route_field": "field_route", "route_minutes_field": "field_drive",
+                    "origin_latitude": 43.4703, "origin_longitude": 11.0436,
+                } },
+            ] }))
+            .expect("the lens");
+        trovato_kernel::display::store::save(&app.db, &kind, "full", &lens, &fields)
+            .await
+            .unwrap()
+            .expect("a valid lens");
+        let place = item(
+            &app,
+            &kind,
+            "Volterra",
+            serde_json::json!({
+                "field_lat": 43.4022, "field_lon": 10.8609, "field_drive": 70,
+                "field_route": { "format": "plain_text", "value":
+                    r#"{"type":"LineString","coordinates":[[11.0436,43.4703],[10.8609,43.4022]]}"# },
+            }),
+        )
+        .await;
+        let locale = app.state.locale().expect("a locale service").clone();
+        let italian = trovato_kernel::i18n::po::parse(ITALIAN_PO).unwrap();
+        locale.import_translations("it", &italian).await.unwrap();
+
+        let english = body(get(&app, &unique(&format!("/item/{place}"))).await).await;
+        let translated = body(get(&app, &unique(&format!("/it/item/{place}"))).await).await;
+        app.state
+            .content_types()
+            .set_field_limits(
+                &kind,
+                &[(
+                    "field_route".into(),
+                    FieldLimits {
+                        view: true,
+                        edit: false,
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+        let hidden = body(get(&app, &unique(&format!("/item/{place}"))).await).await;
+
+        // Cleaned up before asserting, so no other test reads the words.
+        sqlx::query("DELETE FROM locale_string WHERE language = 'it' AND source = ANY($1)")
+            .bind(vec!["About {time} by car", "{hours} h {minutes} min"])
+            .execute(&app.db)
+            .await
+            .unwrap();
+        locale.clear_cache();
+
+        for (html, time) in [
+            (&english, "About 1 h 10 min by car"),
+            (&translated, "Circa 1 ore e 10 min in auto"),
+        ] {
+            assert!(
+                html.contains(&format!("<span class=\"map__time\">{time}</span>")),
+                "{time}: {html}"
+            );
+            assert!(
+                html.contains(
+                    "data-route=\"{&quot;type&quot;:&quot;LineString&quot;,&quot;coordinates&quot;:\
+                     [[11.0436,43.4703],[10.8609,43.4022]]}\" data-route-minutes=\"70\""
+                ),
+                "the route: {html}"
+            );
+            assert!(
+                html.contains("data-origin-latitude=\"43.4703\" data-origin-longitude=\"11.0436\""),
+                "the start: {html}"
+            );
+        }
+        // The script says the time from the same table, in the page's language.
+        assert!(
+            translated.contains("<span data-s=\"About {time} by car\">Circa {time} in auto</span>")
+        );
+        assert!(!hidden.contains("data-route"), "a hidden route: {hidden}");
+        assert!(!hidden.contains("LineString"), "a hidden route: {hidden}");
+        assert!(hidden.contains("data-lat=\"43.4022\""), "its place stays");
+    });
+}

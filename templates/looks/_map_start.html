@@ -1,0 +1,2 @@
+{#- Where a map's drives start (docs/design/display.md, "Driving routes"), as the attributes of its region; the names are the `origin_*` settings'. Context: `origin` ({lat, lon, label}), or nothing. -#}
+{%- if origin %} data-origin-latitude="{{ origin.lat }}" data-origin-longitude="{{ origin.lon }}"{% if origin.label %} data-origin-label="{{ origin.label }}"{% endif %}{% endif -%}

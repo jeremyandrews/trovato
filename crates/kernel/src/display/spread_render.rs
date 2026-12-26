@@ -910,7 +910,8 @@ fn name_rows(
 /// Give each row its place for the `map` spread, read as the `map` look
 /// reads one ([`super::maps::located_by`]) from the gather's own row: a
 /// field the viewer may not see is already gone from it, so neither the
-/// place nor its links are ever written, and nothing is loaded. A row has
+/// place, its links nor its stored route ([`super::route`]) is ever written,
+/// and nothing is loaded. A row has
 /// one pin: the first place of a field that holds several.
 fn place_rows(
     page: &Page<'_>,
@@ -961,6 +962,11 @@ fn place_rows(
                 } else {
                     Vec::new()
                 },
+                drive: super::route::drive(
+                    raw.get("id").and_then(Value::as_str).unwrap_or_default(),
+                    &settings,
+                    &sibling,
+                ),
             });
     }
 }

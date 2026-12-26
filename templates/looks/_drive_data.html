@@ -1,0 +1,2 @@
+{#- A place's stored route as the attributes of its element (docs/design/display.md, "Driving routes"), checked by crates/kernel/src/display/route.rs. Context: `drive` ({line, total, distance}), or nothing. -#}
+{%- if drive and drive.line %} data-route="{{ drive.line }}" data-route-minutes="{{ drive.total }}"{% if drive.distance %} data-route-distance="{{ drive.distance }}"{% endif %}{% endif -%}

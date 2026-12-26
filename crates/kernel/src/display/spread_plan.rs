@@ -102,6 +102,8 @@ pub struct RowPlace {
     pub origin_label: Option<String>,
     /// The menu's links, `[{kind, href}]`; none draws no menu.
     pub links: Vec<Value>,
+    /// The drive to it from the map's start, when the row stores one.
+    pub drive: Option<super::route::Drive>,
 }
 
 /// One column of a `fields` spread.
@@ -822,6 +824,10 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         }
         widget.insert("maps".into(), Value::Bool(maps));
         widget.insert(
+            "origin".into(),
+            super::maps::start(&settings).unwrap_or_default(),
+        );
+        widget.insert(
             "label".into(),
             Value::from(title_text.unwrap_or(input.gather_label)),
         );
@@ -1199,6 +1205,7 @@ mod tests {
             numbered: true,
             origin_label: None,
             links: Vec::new(),
+            drive: None,
         });
         let tree = plan_spread(input(map, &settings, &tokens, &wrapper, &levels, planned));
         assert_eq!(
