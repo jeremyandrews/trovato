@@ -181,6 +181,8 @@ pub(crate) async fn write(
 ) -> Result<()> {
     let (fields, targets): (Vec<&str>, Vec<Uuid>) =
         held.named.iter().map(|(f, id)| (f.as_str(), *id)).unzip();
+    // An embedded path names a file by its storage key or, for a file under
+    // its site's prefix, by its public path (`/files/{path}`, hosted tenancy S16).
     let (embedded_in, uris): (Vec<&str>, Vec<&str>) = held
         .embedded
         .iter()
@@ -204,7 +206,9 @@ pub(crate) async fn write(
                  UNION ALL \
                  SELECT e.field, f.media_id \
                  FROM unnest($7::text[], $8::text[]) AS e(field, uri) \
-                 JOIN file_managed f ON f.uri = e.uri AND f.tenant_id = s.tenant_id \
+                 JOIN file_managed f ON (f.uri = e.uri \
+                     OR f.public_path = '/files/' || substr(e.uri, 9)) \
+                     AND f.tenant_id = s.tenant_id \
              ) AS w(field, target_id) \
              JOIN item t ON t.id = w.target_id AND t.tenant_id = s.tenant_id \
              WHERE t.id <> s.id), \
