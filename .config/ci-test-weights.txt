@@ -309,7 +309,7 @@ trovato-kernel::mail_admin_test 8.6
 trovato-kernel::mail_queue_test 7.6
 trovato-kernel::mail_slot_test 26.8 0.3
 trovato-kernel::maintenance_mode_test 4.2
-trovato-kernel::map_test 47.2
+trovato-kernel::map_test 18.1
 trovato-kernel::mcp_http_test 18.6
 trovato-kernel::mcp_oauth_test 6.4
 trovato-kernel::mcp_switch_test 2.4

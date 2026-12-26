@@ -187,7 +187,9 @@ gathers and viewers with `check_access`, and its two companions there do the
 same on a site whose plugin votes every way there is. The count reads one
 entry of `idx_item_listing_count` for every row it counts, and the rows
 themselves where group rules apply or the gather filters on another column.
-Page N skips the rows before it. Both grow with the listing.
+Page N skips the rows before it. Both grow with the listing, and a read that
+outlasts the gather's statement timeout (10 seconds) fails rather than showing a
+partial count.
 
 **Whom a vote cannot matter to.** An anonymous visitor who holds `access
 content`, when nothing can open a draft to them: no role grant beyond the

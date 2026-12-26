@@ -385,6 +385,7 @@ struct Site {
     types: Vec<String>,
     items: Vec<Item>,
     viewers: Vec<Viewer>,
+    internal: Uuid,
     extra: Extra,
 }
 
@@ -490,7 +491,7 @@ async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
     let drafts = "view own unpublished content";
     // Name, permissions, stages, and whether they open more than the
     // published items.
-    let visitors: [(&'static str, Vec<&str>, Vec<Uuid>, bool); 7] = [
+    let visitors: [(&'static str, Vec<&str>, Vec<Uuid>, bool); 8] = [
         ("anonymous", vec![content], live.clone(), false),
         (
             "anonymous without access content",
@@ -520,6 +521,12 @@ async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
             "anonymous past the group rules",
             vec![content, "bypass group access"],
             live.clone(),
+            false,
+        ),
+        (
+            "anonymous on the Accessible stage",
+            vec![content],
+            staged(accessible),
             false,
         ),
         (
@@ -703,6 +710,7 @@ async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
         types,
         items,
         viewers,
+        internal,
         extra,
     }
 }
@@ -861,7 +869,7 @@ async fn pages_agree(app: &TestApp, extra: Extra) {
             // Who is counted by SQL, and who keeps the scan.
             if extra != Extra::Nothing && !viewer.ctx.authenticated {
                 let by_sql = published_only
-                    && viewer.stages == [LIVE_STAGE_ID]
+                    && !viewer.stages.contains(&site.internal)
                     && viewer.ctx.permissions.iter().any(|p| p == "access content");
                 assert!(
                     reads_by_scan(&inside) != by_sql,
@@ -1343,14 +1351,17 @@ impl Voted {
     /// The titles a listing of every type shows `viewer`, without the marker,
     /// sorted; and whether the scan read it.
     async fn listed(&self, app: &TestApp, viewer: &UserContext) -> (Vec<String>, bool) {
+        self.listed_in(app, &as_viewer(viewer.clone())).await
+    }
+
+    async fn listed_in(&self, app: &TestApp, context: &QueryContext) -> (Vec<String>, bool) {
         let definition: QueryDefinition = serde_json::from_value(json!({
             "base_table": "item",
             "filters": [{ "field": "title", "operator": "contains", "value": self.marker }]
         }))
         .expect("the definition");
-        let context = as_viewer(viewer.clone());
         let (result, inside, _) =
-            profiled(app, &definition, 20, 1, &[LIVE_STAGE_ID], &context).await;
+            profiled(app, &definition, 20, 1, &[LIVE_STAGE_ID], context).await;
         assert_eq!(result.total, result.items.len() as u64, "the total");
         let mut titles: Vec<String> = result
             .items
@@ -1427,6 +1438,22 @@ fn a_visitor_without_access_content_keeps_the_scan() {
         let voted = Voted::new(app).await;
         let (titles, scanned) = voted.listed(app, &anonymous(&[])).await;
         assert_eq!(titles, ["granted published", "opened published"]);
+        assert!(scanned);
+    });
+}
+
+/// A read that names no viewer holds no permission, and its scan is not
+/// narrowed to published items: the plugin is asked about each of them.
+#[test]
+fn a_read_with_no_viewer_keeps_the_scan() {
+    run_test(async {
+        let app = deciding_app();
+        let voted = Voted::new(app).await;
+        let (titles, scanned) = voted.listed_in(app, &QueryContext::default()).await;
+        assert_eq!(
+            titles,
+            ["granted published", "opened draft", "opened published"]
+        );
         assert!(scanned);
     });
 }

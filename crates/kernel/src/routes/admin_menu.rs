@@ -17,6 +17,13 @@
 //! with its own name is treated the same way: shown, labelled, not editable
 //! here. `core` is what this form writes and what it will edit.
 //!
+//! ## Whose menus
+//!
+//! The menus of where the request is, for whoever holds
+//! [`permission_here`]: a hosted site's own on the site's own host (its owner,
+//! with `administer site menus`), and the network's or the single site's with
+//! `administer site`. A link or a menu of anywhere else is not found.
+//!
 //! ## No cache to invalidate
 //!
 //! An edit is visible on the next request without a restart, and that needs no
@@ -36,6 +43,9 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateMenuLink, MenuLink, UpdateMenuLink, User};
+use crate::plugin::site_plugins::{self, SitePolicy};
+use crate::services::people::site;
+use crate::services::site_menu::permission_here;
 use crate::state::AppState;
 
 use super::admin_form;
@@ -442,11 +452,17 @@ async fn menu_links(state: &AppState, menu_name: &str) -> Result<Vec<MenuLink>, 
 /// One row per path (`by_path`) rather than one per registration (`all`): a path
 /// a plugin serves for both `GET` and `POST` is one page in a listing that has no
 /// method column, and showing it twice would read as a duplicate rather than as
-/// a form.
+/// a form. On a site's own host, only the entries of the plugins the site runs, without those the operator
+/// assigned to it, which no site role is shown (`plugin::site_plugins`).
 fn plugin_entries(state: &AppState) -> Vec<PluginEntry> {
     let mut entries: Vec<PluginEntry> = state
         .menu_registry()
         .by_path()
+        .filter(|menu| {
+            site().is_none()
+                || (site_plugins::active_here(&menu.plugin)
+                    && site_plugins::policy_of(&menu.plugin) != SitePolicy::OperatorAssigned)
+        })
         .map(|menu| PluginEntry {
             path: menu.path.clone(),
             title: menu.title.clone(),
@@ -457,6 +473,31 @@ fn plugin_entries(state: &AppState) -> Vec<PluginEntry> {
         .collect();
     entries.sort_by(|a, b| a.plugin.cmp(&b.plugin).then_with(|| a.path.cmp(&b.path)));
     entries
+}
+
+/// The person asking, when they may edit the menus here and there is a menu
+/// called `menu_name` for them to edit.
+///
+/// On a site's own host a menu is one the site has, or one the theme draws:
+/// any other name answers as nothing there, whichever site has it. Elsewhere
+/// any name does, which is how the network's administrator starts a new menu.
+async fn require_menu(
+    state: &AppState,
+    session: &Session,
+    menu_name: &str,
+) -> Result<User, Response> {
+    let user = require_permission(state, session, permission_here()).await?;
+    if site().is_none() {
+        return Ok(user);
+    }
+    match crate::services::tile_edit::menus(state).await {
+        Ok(menus) if menus.iter().any(|menu| menu == menu_name) => Ok(user),
+        Ok(_) => Err(render_not_found()),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list the site's menus");
+            Err(render_server_error("Failed to load menus."))
+        }
+    }
 }
 
 // =============================================================================
@@ -471,16 +512,18 @@ async fn list_menus(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_permission(&state, &session, permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
 
-    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
-         FROM menu_link WHERE stage_id = $2{} GROUP BY menu_name ORDER BY menu_name",
-        crate::tenant_scope::sql_filter("tenant_id")
-    )))
+    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(
+        crate::services::site_menu::without_seeded_links(&crate::tenant_scope::scoped_sql(
+            "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
+             FROM menu_link WHERE stage_id = $2 /*TENANT*//*SEEDED*/ \
+             GROUP BY menu_name ORDER BY menu_name",
+        )),
+    ))
     .bind(CORE_PLUGIN)
     .bind(LIVE_STAGE_ID)
     .fetch_all(state.db())
@@ -571,9 +614,9 @@ async fn show_menu(
     Path(menu_name): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_menu(&state, &session, &menu_name).await {
         Ok(user) => user,
-        Err(redirect) => return redirect,
+        Err(response) => return response,
     };
 
     let links = match menu_links(&state, &menu_name).await {
@@ -777,9 +820,9 @@ async fn add_link_form(
     session: Session,
     Path(menu_name): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_menu(&state, &session, &menu_name).await {
         Ok(user) => user,
-        Err(redirect) => return redirect,
+        Err(response) => return response,
     };
     render_form(
         &state,
@@ -875,9 +918,9 @@ async fn add_link_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_menu(&state, &session, &menu_name).await {
         Ok(user) => user,
-        Err(redirect) => return redirect,
+        Err(response) => return response,
     };
 
     let values = LinkValues::posted(&posted);
@@ -952,9 +995,9 @@ async fn edit_link_form(
     session: Session,
     Path((menu_name, link_id)): Path<(String, Uuid)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_menu(&state, &session, &menu_name).await {
         Ok(user) => user,
-        Err(redirect) => return redirect,
+        Err(response) => return response,
     };
     let link = match editable_link(&state, link_id).await {
         Ok(link) => link,
@@ -982,9 +1025,9 @@ async fn edit_link_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_menu(&state, &session, &menu_name).await {
         Ok(user) => user,
-        Err(redirect) => return redirect,
+        Err(response) => return response,
     };
     let existing = match editable_link(&state, link_id).await {
         Ok(link) => link,
@@ -1074,9 +1117,9 @@ async fn delete_link_form(
     session: Session,
     Path((menu_name, link_id)): Path<(String, Uuid)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_menu(&state, &session, &menu_name).await {
         Ok(user) => user,
-        Err(redirect) => return redirect,
+        Err(response) => return response,
     };
     let link = match editable_link(&state, link_id).await {
         Ok(link) => link,
@@ -1132,9 +1175,9 @@ async fn delete_link(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_menu(&state, &session, &menu_name).await {
         Ok(user) => user,
-        Err(redirect) => return redirect,
+        Err(response) => return response,
     };
     // A plugin-owned link is refused before the form is checked: it has no
     // confirmation page to have built one.
