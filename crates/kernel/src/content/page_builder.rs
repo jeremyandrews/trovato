@@ -46,7 +46,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::page_builder_components::{
-    ComponentDefinition, ComponentRegistry, FieldDefinition, FieldKind, MAX_ZONE_DEPTH,
+    ComponentDefinition, ComponentRegistry, FieldDefinition, FieldError, FieldKind, MAX_ZONE_DEPTH,
     ReferenceTarget, is_safe_url, root_values,
 };
 
@@ -450,47 +450,148 @@ pub fn reference_limit_errors(page: &PuckPage, registry: &ComponentRegistry) -> 
 
 /// What a page's gather reference arguments refuse on save: an argument the
 /// gather does not declare (`declared` gives a gather's argument names,
-/// `None` for one that does not exist, whose arguments go unchecked), and a
-/// `from` argument naming a field `item_fields` (the page's content type's
-/// fields) does not hold. One message each, naming the argument.
+/// `None` for one that does not exist or that the writer may not run, whose
+/// arguments go unchecked alike), and a `from` argument naming a field
+/// `item_fields` (the page's content type's fields) does not hold. One
+/// error for each, at the component and field holding the reference, in the
+/// shape [`ComponentRegistry::validate_page`] gives its own.
 pub fn gather_argument_errors(
-    page: &PuckPage,
+    page: &serde_json::Value,
     registry: &ComponentRegistry,
     declared: &dyn Fn(&str) -> Option<std::collections::BTreeSet<String>>,
     item_fields: &[&str],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for key in collect_references(page, registry) {
-        if key.target != ReferenceTarget::Gather || key.args.is_empty() {
-            continue;
-        }
-        let names = declared(&key.id);
-        for (name, argument) in &key.args {
-            if let Some(names) = &names
-                && !names.contains(name)
-            {
-                let takes = if names.is_empty() {
-                    "none".to_string()
-                } else {
-                    names.iter().cloned().collect::<Vec<_>>().join(", ")
+) -> Vec<FieldError> {
+    struct Walk<'a> {
+        declared: &'a dyn Fn(&str) -> Option<std::collections::BTreeSet<String>>,
+        item_fields: &'a [&'a str],
+        out: Vec<FieldError>,
+    }
+    impl Walk<'_> {
+        fn props(
+            &mut self,
+            location: &str,
+            component: &str,
+            fields: &[FieldDefinition],
+            props: &serde_json::Value,
+            prefix: &str,
+        ) {
+            for field in fields {
+                let Some(value) = props.get(&field.name) else {
+                    continue;
                 };
-                out.push(format!(
-                    "the gather '{}' takes no argument '{name}' (it takes: {takes})",
-                    key.id
-                ));
+                let path = if prefix.is_empty() {
+                    field.name.clone()
+                } else {
+                    format!("{prefix}.{}", field.name)
+                };
+                match &field.kind {
+                    FieldKind::Reference { .. } => {
+                        if let Some(key) = reference_key(&field.kind, value, None)
+                            && key.target == ReferenceTarget::Gather
+                            && !key.args.is_empty()
+                        {
+                            self.arguments(location, component, &path, &key);
+                        }
+                    }
+                    FieldKind::List { fields, .. } => {
+                        for (i, entry) in value.as_array().into_iter().flatten().enumerate() {
+                            self.props(location, component, fields, entry, &format!("{path}[{i}]"));
+                        }
+                    }
+                    _ => {}
+                }
             }
-            if let Some(field) = argument.from_field()
-                && !item_fields.contains(&field)
+        }
+
+        fn arguments(&mut self, location: &str, component: &str, path: &str, key: &ReferenceKey) {
+            let names = (self.declared)(&key.id);
+            for (name, argument) in &key.args {
+                let mut refuse = |message: String| {
+                    self.out.push(FieldError {
+                        location: location.to_string(),
+                        component: component.to_string(),
+                        field: format!("{path}.args.{name}"),
+                        message,
+                    });
+                };
+                if let Some(names) = &names
+                    && !names.contains(name)
+                {
+                    let takes = if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.iter().cloned().collect::<Vec<_>>().join(", ")
+                    };
+                    refuse(format!(
+                        "the gather '{}' takes no argument '{name}' (it takes: {takes})",
+                        key.id
+                    ));
+                }
+                if let Some(field) = argument.from_field()
+                    && !self.item_fields.contains(&field)
+                {
+                    refuse(format!(
+                        "the argument '{name}' reads the field '{field}', which this content \
+                         type does not have"
+                    ));
+                }
+            }
+        }
+
+        fn component(
+            &mut self,
+            registry: &ComponentRegistry,
+            location: &str,
+            component: &serde_json::Value,
+            depth: usize,
+        ) {
+            if depth > MAX_RECURSION_DEPTH {
+                return;
+            }
+            let type_name = component.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if let Some(def) = registry.get(type_name) {
+                let props = component.get("props").unwrap_or(&serde_json::Value::Null);
+                self.props(location, type_name, &def.fields, props, "");
+            }
+            for (zone, children) in component
+                .get("zones")
+                .and_then(|z| z.as_object())
+                .into_iter()
+                .flatten()
             {
-                out.push(format!(
-                    "the argument '{name}' reads the field '{field}', which this content type \
-                     does not have"
-                ));
+                for (j, child) in children.as_array().into_iter().flatten().enumerate() {
+                    self.component(
+                        registry,
+                        &format!("{location}.zones.{zone}[{j}]"),
+                        child,
+                        depth + 1,
+                    );
+                }
             }
         }
     }
-    out
+
+    let mut walk = Walk {
+        declared,
+        item_fields,
+        out: Vec::new(),
+    };
+    if let Some(root) = page.get("root") {
+        let values = serde_json::Value::Object(root_values(root));
+        walk.props("root", "", registry.root_field_definitions(), &values, "");
+    }
+    for (i, component) in page
+        .get("content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        walk.component(registry, &format!("content[{i}]"), component, 0);
+    }
+    walk.out
 }
+
 /// The references a component holds directly (not in its zones), for the
 /// over limit note.
 fn component_reference_keys(

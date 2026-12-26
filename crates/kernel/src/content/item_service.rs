@@ -650,10 +650,12 @@ impl From<moderation::Refusal> for WriteDenied {
     }
 }
 
-/// The arguments a gather declares, by its query id: `None` when no gather
-/// has that id ([`ItemService::set_gather_arguments`]).
+/// The arguments a gather declares, by its query id, for a writer: `None`
+/// when no gather has that id or the writer may not run it, alike, so a
+/// save tells nothing of a gather the writer may not see
+/// ([`ItemService::set_gather_arguments`]).
 pub type GatherArguments =
-    Arc<dyn Fn(&str) -> Option<std::collections::BTreeSet<String>> + Send + Sync>;
+    Arc<dyn Fn(&str, &UserContext) -> Option<std::collections::BTreeSet<String>> + Send + Sync>;
 
 /// A write refused because a page builder field holds a page the component
 /// registry does not accept: an unknown component, a value outside its
@@ -1225,30 +1227,19 @@ impl ItemService {
             for error in errors {
                 refused.push((name.clone(), error));
             }
-            // A valid page's gather arguments, against the gathers and this
-            // type's fields.
-            if valid
-                && let Some(declared) = self.inner.gather_arguments.get()
-                && let Ok(page) =
-                    serde_json::from_value::<super::page_builder::PuckPage>(value.clone())
-            {
+            // A valid page's gather arguments, against the gathers the
+            // writer may run and this type's fields.
+            if valid && let Some(declared) = self.inner.gather_arguments.get() {
                 let item_fields: Vec<&str> =
                     definitions.iter().map(|d| d.field_name.as_str()).collect();
-                for message in super::page_builder::gather_argument_errors(
-                    &page,
+                let declared = |id: &str| declared(id, user);
+                for error in super::page_builder::gather_argument_errors(
+                    value,
                     &registry,
-                    declared.as_ref(),
+                    &declared,
                     &item_fields,
                 ) {
-                    refused.push((
-                        name.clone(),
-                        super::page_builder_components::FieldError {
-                            location: String::new(),
-                            component: String::new(),
-                            field: String::new(),
-                            message,
-                        },
-                    ));
+                    refused.push((name.clone(), error));
                 }
             }
         }

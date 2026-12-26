@@ -305,6 +305,17 @@ fn refusal(result: anyhow::Result<Uuid>) -> String {
     invalid.to_string()
 }
 
+/// The errors of a refused page builder save.
+fn refusal_errors(
+    result: anyhow::Result<Uuid>,
+) -> Vec<trovato_kernel::content::page_builder_components::FieldError> {
+    let error = result.expect_err("the save is refused");
+    let invalid = error
+        .downcast_ref::<PageBuilderInvalid>()
+        .unwrap_or_else(|| panic!("not a page builder refusal: {error:#}"));
+    invalid.0.iter().map(|(_, e)| e.clone()).collect()
+}
+
 // =============================================================================
 // Item references through a lens
 // =============================================================================
@@ -655,17 +666,32 @@ fn an_undeclared_argument_or_missing_from_field_is_refused_at_save() {
     run_test(async {
         let site = Site::new().await;
         let gather = topic_gather(&site).await;
-        let message = refusal(
+        let first = card_grid(&[], json!({}));
+        let refused = refusal_errors(
             site.page(
-                layout(vec![card_grid(
-                    &[],
-                    json!({ "listing": { "id": gather, "args": { "colour": "red" } } }),
-                )]),
+                layout(vec![
+                    first.clone(),
+                    card_grid(
+                        &[],
+                        json!({ "listing": { "id": gather, "args": { "colour": "red" } } }),
+                    ),
+                ]),
                 json!({}),
             )
             .await,
         );
-        assert!(message.contains("colour"), "{message}");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let error = &refused[0];
+        assert!(error.message.contains("colour"), "{error:?}");
+        assert_eq!(
+            (
+                error.location.as_str(),
+                error.component.as_str(),
+                error.field.as_str()
+            ),
+            ("content[1]", "CardGrid", "listing.args.colour"),
+            "the refusal names the component and the argument"
+        );
 
         let message = refusal(
             site.page(
@@ -679,6 +705,47 @@ fn an_undeclared_argument_or_missing_from_field_is_refused_at_save() {
             .await,
         );
         assert!(message.contains("field_nope"), "{message}");
+
+        // A gather the writer may not run is checked as one that does not
+        // exist: the save tells nothing of it, not even its arguments.
+        let mut secret = app().state.gather().get_query(&gather).unwrap();
+        secret.definition.access =
+            serde_json::from_value(json!({ "permission": format!("{} secret", site.marker) }))
+                .unwrap();
+        app().state.gather().register_query(secret).await.unwrap();
+        let writer = UserContext::authenticated(
+            Uuid::nil(),
+            vec![
+                "use page builder".to_string(),
+                "access content".to_string(),
+                "publish content".to_string(),
+            ],
+        );
+        let layout = layout(vec![card_grid(
+            &[],
+            json!({ "listing": { "id": gather, "args": { "colour": "red" } } }),
+        )]);
+        let saved = app()
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: site.page_type.clone(),
+                    title: format!("{} secret page", site.marker),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({ "field_layout": layout })),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &writer,
+            )
+            .await;
+        // Removed with the site's page type.
+        saved.unwrap_or_else(|e| panic!("the save is accepted, as for no such gather: {e:#}"));
     });
 }
 
