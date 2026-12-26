@@ -1,0 +1,197 @@
+-- BG15x: an item's web address is a value of its revision.
+--
+-- Incompatible with the previous release, which edits an item's Live address
+-- from a stage and releases every claim of an item it does not recognise
+-- (the alias claims below among them): stop every server of it before this
+-- runs (UPGRADING.md).
+--
+-- * `item_revision.alias` is the address the revision gave its item in the
+--   item's own language. NULL is "not recorded", which every revision saved
+--   before this part is: no stored revision is rewritten. The empty string
+--   is "no address".
+-- * `url_alias` is the lookup index of those values. `item_id` is the item a
+--   row's `source` (`/item/{id}`) names on the row's site, NULL for the
+--   address of a config page (a gather route, a form) or of an item that is
+--   gone; `revision_id` is the revision whose value the row indexes, NULL for
+--   an item's extra addresses (rows beside the canonical one) and for
+--   translations' addresses.
+-- * Every address of an item is claimed in `item_unique`, with the item type
+--   `*` and the field `alias:<language>`, whatever writes the row (the
+--   triggers below): no two items hold one address in any mix of Live and
+--   open stages. A config page's address is refused when an item claims it.
+--   A claim goes when no row of its item holds the address any more.
+--
+-- Where a stage row and a Live row of two items already hold one address,
+-- Live gets the claim; the stage row stays, a warning names it, and the
+-- publish review reports it as it reports such a conflict. The index on
+-- `(item_id, language, stage_id)` is built concurrently by the next file.
+
+ALTER TABLE item_revision ADD COLUMN IF NOT EXISTS alias VARCHAR(255);
+
+ALTER TABLE url_alias
+    ADD COLUMN IF NOT EXISTS item_id UUID REFERENCES item(id) ON DELETE CASCADE,
+    ADD COLUMN IF NOT EXISTS revision_id UUID;
+
+-- The backfill names items only; it is no change to an item's search text.
+ALTER TABLE url_alias DISABLE TRIGGER url_alias_search_index_queue;
+
+UPDATE url_alias a SET item_id = i.id
+FROM item i
+WHERE a.source ~ '^/item/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  AND i.id = substring(a.source FROM 7)::uuid
+  AND i.tenant_id = a.tenant_id;
+
+-- The current values: on the item's own stage, its newest row in its
+-- language is its current revision's; on another stage, the newest such row
+-- is the stage's pending revision's, when the stage has one.
+UPDATE url_alias a SET revision_id = c.revision_id
+FROM (
+    SELECT DISTINCT ON (u.item_id, u.stage_id) u.id,
+           CASE WHEN u.stage_id = i.stage_id THEN i.current_revision_id
+                ELSE p.revision_id END AS revision_id
+    FROM url_alias u
+    JOIN item i ON i.id = u.item_id
+    LEFT JOIN stage_item_revision p ON p.item_id = u.item_id AND p.stage_id = u.stage_id
+    WHERE u.language = i.language
+    ORDER BY u.item_id, u.stage_id, u.created DESC, u.id DESC
+) c
+WHERE a.id = c.id AND c.revision_id IS NOT NULL;
+
+ALTER TABLE url_alias ENABLE TRIGGER url_alias_search_index_queue;
+
+-- The claims, Live's first, then each stage's oldest first.
+INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id)
+SELECT a.tenant_id, '*', 'alias:' || a.language, 'v:' || a.alias, a.item_id,
+       NULLIF(a.stage_id, '0193a5a0-0000-7000-8000-000000000001'::uuid)
+FROM url_alias a
+WHERE a.item_id IS NOT NULL
+ORDER BY (a.stage_id = '0193a5a0-0000-7000-8000-000000000001'::uuid) DESC, a.created, a.id
+ON CONFLICT DO NOTHING;
+
+DO $$
+DECLARE
+    lost RECORD;
+BEGIN
+    FOR lost IN
+        SELECT a.id, a.alias, a.language, a.stage_id, a.item_id, u.item_id AS holder
+        FROM url_alias a
+        JOIN item_unique u ON u.tenant_id = a.tenant_id AND u.item_type = '*'
+             AND u.field = 'alias:' || a.language AND u.value_key = 'v:' || a.alias
+        WHERE a.item_id IS NOT NULL AND u.item_id <> a.item_id
+        ORDER BY a.id
+    LOOP
+        RAISE WARNING 'url_alias %: % (%) on stage % of item % is claimed by item %; the row stays and the publish review reports it',
+            lost.id, lost.alias, lost.language, lost.stage_id, lost.item_id, lost.holder;
+    END LOOP;
+END;
+$$;
+
+-- `item_id` follows `source`, whatever writes the row.
+CREATE OR REPLACE FUNCTION url_alias_item() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.item_id := NULL;
+    IF NEW.source ~ '^/item/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' THEN
+        SELECT i.id INTO NEW.item_id FROM item i
+        WHERE i.id = substring(NEW.source FROM 7)::uuid AND i.tenant_id = NEW.tenant_id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS url_alias_item ON url_alias;
+CREATE TRIGGER url_alias_item
+    BEFORE INSERT OR UPDATE OF source, tenant_id ON url_alias
+    FOR EACH ROW EXECUTE FUNCTION url_alias_item();
+
+-- An item's row claims its address; the claim of an address no row of the
+-- item holds any more goes. A refusal is a unique violation named
+-- `url_alias_claimed`, which the kernel reads as the field's `unique` error.
+CREATE OR REPLACE FUNCTION url_alias_claim() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    live CONSTANT UUID := '0193a5a0-0000-7000-8000-000000000001';
+    holder UUID;
+BEGIN
+    IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        IF NEW.item_id IS NOT NULL THEN
+            FOR attempt IN 1..3 LOOP
+                INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id)
+                VALUES (NEW.tenant_id, '*', 'alias:' || NEW.language, 'v:' || NEW.alias,
+                        NEW.item_id, NULLIF(NEW.stage_id, live))
+                ON CONFLICT DO NOTHING;
+                SELECT u.item_id INTO holder FROM item_unique u
+                WHERE u.tenant_id = NEW.tenant_id AND u.item_type = '*'
+                  AND u.field = 'alias:' || NEW.language AND u.value_key = 'v:' || NEW.alias;
+                EXIT WHEN holder IS NOT NULL;
+            END LOOP;
+            IF holder IS DISTINCT FROM NEW.item_id THEN
+                RAISE EXCEPTION 'the address % (%) is another item''s', NEW.alias, NEW.language
+                    USING ERRCODE = 'unique_violation', CONSTRAINT = 'url_alias_claimed';
+            END IF;
+            -- An address the item holds on Live is Live's claim.
+            IF NEW.stage_id = live THEN
+                UPDATE item_unique u SET stage_id = NULL
+                WHERE u.tenant_id = NEW.tenant_id AND u.item_type = '*'
+                  AND u.field = 'alias:' || NEW.language AND u.value_key = 'v:' || NEW.alias
+                  AND u.stage_id IS NOT NULL;
+            END IF;
+        ELSIF (TG_OP = 'INSERT' OR OLD.alias IS DISTINCT FROM NEW.alias
+               OR OLD.language IS DISTINCT FROM NEW.language
+               OR OLD.item_id IS NOT NULL)
+              AND EXISTS (SELECT 1 FROM item_unique u
+                          WHERE u.tenant_id = NEW.tenant_id AND u.item_type = '*'
+                            AND u.field = 'alias:' || NEW.language
+                            AND u.value_key = 'v:' || NEW.alias) THEN
+            RAISE EXCEPTION 'the address % (%) is an item''s', NEW.alias, NEW.language
+                USING ERRCODE = 'unique_violation', CONSTRAINT = 'url_alias_claimed';
+        END IF;
+    END IF;
+    IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.item_id IS NOT NULL THEN
+        DELETE FROM item_unique u
+        WHERE u.tenant_id = OLD.tenant_id AND u.item_type = '*'
+          AND u.field = 'alias:' || OLD.language AND u.value_key = 'v:' || OLD.alias
+          AND u.item_id = OLD.item_id
+          AND NOT EXISTS (SELECT 1 FROM url_alias a
+                          WHERE a.item_id = OLD.item_id AND a.language = OLD.language
+                            AND a.alias = OLD.alias AND a.tenant_id = OLD.tenant_id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS url_alias_claim ON url_alias;
+CREATE TRIGGER url_alias_claim
+    AFTER INSERT OR DELETE OR UPDATE OF source, alias, language, stage_id, tenant_id, item_id
+    ON url_alias
+    FOR EACH ROW EXECUTE FUNCTION url_alias_claim();
+
+-- The address item `p_item` has on `p_stage` (its own stage when NULL) in
+-- its language: the value a revision saved there records when the save does
+-- not change it. On another stage than the item's own, the stage's row, or
+-- nothing when the stage removed the address (a deletion record of the
+-- item's row), or the item's own; the empty string when it has none.
+CREATE OR REPLACE FUNCTION item_alias_value(p_item UUID, p_stage UUID) RETURNS VARCHAR
+LANGUAGE sql STABLE AS $$
+    WITH i AS (
+        SELECT id, language, stage_id, COALESCE(p_stage, stage_id) AS stage
+        FROM item WHERE id = p_item
+    ),
+    own AS (
+        SELECT a.id, a.alias FROM url_alias a, i
+        WHERE a.item_id = i.id AND a.language = i.language AND a.stage_id = i.stage_id
+        ORDER BY a.created DESC, a.id DESC LIMIT 1
+    )
+    SELECT COALESCE(
+        (SELECT a.alias FROM url_alias a, i
+         WHERE i.stage <> i.stage_id AND a.item_id = i.id AND a.language = i.language
+           AND a.stage_id = i.stage
+         ORDER BY a.created DESC, a.id DESC LIMIT 1),
+        (SELECT CASE WHEN i.stage <> i.stage_id AND EXISTS (
+                         SELECT 1 FROM stage_deletion d
+                         WHERE d.stage_id = i.stage AND d.entity_type = 'url_alias'
+                           AND d.entity_id = own.id::text)
+                     THEN '' ELSE own.alias END
+         FROM own, i),
+        '')
+$$;
