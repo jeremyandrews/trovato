@@ -1358,6 +1358,11 @@ map in `static/css/spreads/map.css`. The start's and the routes' are in
 load them. A page without a map gains no
 source, script or stylesheet.
 
+The canvas is its own stacking context (`isolation: isolate` on `.map__canvas`),
+so the numbers Leaflet gives its layers and controls, up to 1000, stay inside
+the map, and a theme's menu or the sticky bar opened over it is drawn above it
+whatever its own number (`tests/admin-a11y/specs/bg30w.spec.mjs`).
+
 **Plugin pages.** A themed page a plugin answers with
 (`routes::plugin_api`, `themed_response`) gets every kernel behaviour its
 markup names in a `data-behaviour` attribute (`behaviour::named_in`), not

@@ -20,6 +20,10 @@ sql = "select id, label, description, hierarchy, weight, owner_type, owner_id fr
 count = 1
 sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where id = any($?)"
 
+["references_depth_3_20.anonymous.cold".statements."select:item:4dcb0d01"]
+count = 1
+sql = 'select count(*) from "item" where "item"."status" = ? and (((item.kind = ? and item.status = ?) or (item.kind = ? and exists (select ? from item_reference r join item src on src.id = r.source_id where r.target_id = item.id and r.tenant_id = item.tenant_id and src.tenant_id = item.tenant_id and r.stage_id = ? and src.stage_id = ? and not exists (select ? from group_type gt where gt.machine_name = src.type) and not exists (select ? from group_relationship gc where gc.target_type = ? and gc.target_id = src.id and gc.kind = ?) and (src.kind = ? and src.status = ?))))) and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ?'
+
 ["references_depth_3_20.anonymous.cold".statements."select:item:f1255439"]
 count = 4
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, tenant_id from item where id = any($?)"
@@ -32,13 +36,9 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["references_depth_3_20.anonymous.cold".statements."select:select:7a3754e4"]
+["references_depth_3_20.anonymous.cold".statements."select:select:0b891350"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".*, "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."title" asc, "item"."id" asc limit ? offset ?) t'
-
-["references_depth_3_20.anonymous.cold".statements."select:select:b6f70747"]
-count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t._access_id), ?, to_jsonb(t._access_type), ?, to_jsonb(t._access_status), ?, to_jsonb(t._access_author_id), ?, to_jsonb(t._access_stage_id), ?, to_jsonb(t._access_kind)) from (select "item".*, "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."title" asc, "item"."id" asc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".*, "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and (((item.kind = ? and item.status = ?) or (item.kind = ? and exists (select ? from item_reference r join item src on src.id = r.source_id where r.target_id = item.id and r.tenant_id = item.tenant_id and src.tenant_id = item.tenant_id and r.stage_id = ? and src.stage_id = ? and not exists (select ? from group_type gt where gt.machine_name = src.type) and not exists (select ? from group_relationship gc where gc.target_type = ? and gc.target_id = src.id and gc.kind = ?) and (src.kind = ? and src.status = ?))))) and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."title" asc, "item"."id" asc limit ? offset ?) t'
 
 ["references_depth_3_20.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1

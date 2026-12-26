@@ -229,16 +229,39 @@ pub(crate) enum PagePath {
     /// the rows `check_access` would. The site rule goes into that predicate;
     /// `None` for an administrator, who sees every row.
     Sql(Option<SiteRule>),
-    /// The access scan: a plugin votes, a stage the read names has a rule
+    /// The access scan: a plugin votes and its vote could change what this
+    /// viewer is shown ([`votes_count`]), a stage the read names has a rule
     /// the predicate does not hold, or the gather lists media items to a
     /// viewer who does not see them all.
     Scan,
 }
 
+/// Whether a `tap_item_access` vote could change what `viewer` is shown in an
+/// item gather. `published_only` says whether the scan reads published
+/// content alone for them, as the scan itself decides it
+/// (`GatherQueryBuilder::scan_reads_published_only`).
+///
+/// It could not for an anonymous viewer who holds `access content` and whose
+/// scan reads published content alone: a group rule decides a governed item
+/// before the plugins are asked, the published fast path allows every other
+/// published one before they are, and no draft is a candidate. For everyone
+/// else it could: without `access content` a viewer sees the published items
+/// a plugin grants, and where a draft is a candidate a vote shows or hides it.
+pub(crate) fn votes_count(viewer: &UserContext, published_only: bool) -> bool {
+    viewer.authenticated
+        || !published_only
+        || !crate::access::decide::has_permission(
+            &ViewerFacts::of(viewer),
+            crate::access::decide::ACCESS_CONTENT,
+        )
+}
+
 impl PagePath {
     /// The path for `viewer` reading `stages`, where `plugins_vote` says
-    /// whether an active plugin implements `tap_item_access` and `known`
-    /// holds the stages that exist (not needed to read Live alone), and
+    /// whether an active plugin implements `tap_item_access`,
+    /// `published_only` whether the scan reads published content alone for
+    /// this viewer (then a plugin's vote may not count: [`votes_count`]),
+    /// `known` holds the stages that exist (not needed to read Live alone), and
     /// `lists_media` whether the gather lists media items. The media rule's
     /// "used by an item the viewer may view" is exact in SQL only for a
     /// source on Live in no group ([`crate::access::sql::used_by_viewable_sql`]);
@@ -251,13 +274,14 @@ impl PagePath {
     /// types it votes on.
     pub(crate) fn choose(
         plugins_vote: bool,
+        published_only: bool,
         stage_aware: bool,
         lists_media: bool,
         viewer: &UserContext,
         stages: &[Uuid],
         known: &[Stage],
     ) -> Self {
-        if plugins_vote {
+        if plugins_vote && votes_count(viewer, published_only) {
             return Self::Scan;
         }
         if viewer.is_admin() {
@@ -621,7 +645,7 @@ mod tests {
 
     /// The path of a read of `stages` as `viewer`, where `known` exist.
     fn path(viewer: &UserContext, stages: &[Uuid], known: &[Stage]) -> PagePath {
-        PagePath::choose(false, true, false, viewer, stages, known)
+        PagePath::choose(false, false, true, false, viewer, stages, known)
     }
 
     fn stage(visibility: StageVisibility) -> Stage {
@@ -642,12 +666,74 @@ mod tests {
         UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()])
     }
 
+    /// The path on a site whose plugins vote.
+    fn voted(
+        viewer: &UserContext,
+        published_only: bool,
+        stages: &[Uuid],
+        known: &[Stage],
+    ) -> PagePath {
+        PagePath::choose(true, published_only, true, false, viewer, stages, known)
+    }
+
+    /// The anonymous visitor who holds `access content`.
+    fn visitor() -> UserContext {
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = vec!["access content".to_string()];
+        visitor
+    }
+
+    /// Signed in, an administrator, or anonymous without `access content`.
     #[test]
-    fn a_plugin_that_votes_sends_every_viewer_to_the_scan() {
+    fn a_plugin_that_votes_sends_every_other_viewer_to_the_scan() {
         let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
         for viewer in [UserContext::anonymous(), reader(), admin] {
+            for published_only in [false, true] {
+                assert_eq!(
+                    voted(&viewer, published_only, &[LIVE_STAGE_ID], &[]),
+                    PagePath::Scan
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_vote_does_not_send_a_visitors_published_listing_to_the_scan() {
+        let PagePath::Sql(Some(rule)) = voted(&visitor(), true, &[LIVE_STAGE_ID], &[]) else {
+            panic!("a site rule");
+        };
+        assert!(rule.is_published_only());
+        assert_eq!(
+            voted(&visitor(), false, &[LIVE_STAGE_ID], &[]),
+            PagePath::Scan,
+            "a draft may be a candidate, and a vote decides it"
+        );
+    }
+
+    /// Past the votes, the visitor meets the checks every viewer meets.
+    #[test]
+    fn a_visitor_past_the_votes_still_meets_the_other_checks() {
+        let internal = stage(StageVisibility::Internal);
+        let accessible = stage(StageVisibility::Accessible);
+        let (hidden, open) = ([internal.id], [accessible.id, LIVE_STAGE_ID]);
+        let known = [internal, accessible];
+        assert_eq!(voted(&visitor(), true, &hidden, &known), PagePath::Scan);
+        assert_eq!(voted(&visitor(), true, &open, &[]), PagePath::Scan);
+        assert!(matches!(
+            voted(&visitor(), true, &open, &known),
+            PagePath::Sql(Some(_))
+        ));
+        for (stage_aware, lists_media) in [(false, false), (true, true)] {
             assert_eq!(
-                PagePath::choose(true, true, false, &viewer, &[LIVE_STAGE_ID], &[]),
+                PagePath::choose(
+                    true,
+                    true,
+                    stage_aware,
+                    lists_media,
+                    &visitor(),
+                    &[LIVE_STAGE_ID],
+                    &[]
+                ),
                 PagePath::Scan
             );
         }
@@ -698,7 +784,7 @@ mod tests {
         let missing = [Uuid::now_v7(), LIVE_STAGE_ID];
         assert_eq!(path(&reader(), &missing, &[]), PagePath::Scan);
         assert_eq!(
-            PagePath::choose(false, false, false, &reader(), &[LIVE_STAGE_ID], &[]),
+            PagePath::choose(false, false, false, false, &reader(), &[LIVE_STAGE_ID], &[]),
             PagePath::Scan,
             "a read of every stage names none"
         );
@@ -710,7 +796,7 @@ mod tests {
     #[test]
     fn a_media_listing_is_scanned_unless_the_viewer_sees_all_media() {
         let media = |viewer: &UserContext| {
-            PagePath::choose(false, true, true, viewer, &[LIVE_STAGE_ID], &[])
+            PagePath::choose(false, false, true, true, viewer, &[LIVE_STAGE_ID], &[])
         };
         assert_eq!(media(&reader()), PagePath::Scan);
         assert_eq!(media(&UserContext::anonymous()), PagePath::Scan);

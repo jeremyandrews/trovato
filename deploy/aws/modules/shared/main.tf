@@ -100,7 +100,7 @@ resource "aws_efs_file_system" "pagefind" {
 
 resource "aws_security_group" "efs" {
   name        = "${var.name}-efs"
-  description = "NFS from the cluster's nodes only"
+  description = "NFS from the cluster nodes only"
   vpc_id      = var.vpc_id
 }
 
@@ -155,7 +155,7 @@ resource "aws_vpc_security_group_ingress_rule" "alb_v6" {
 # cache, from a pod: it arrives from the NAT gateway.
 resource "aws_vpc_security_group_ingress_rule" "alb_drill" {
   security_group_id = aws_security_group.alb.id
-  description       = "HTTPS from the cluster's own drills"
+  description       = "HTTPS from the drills in the cluster"
   cidr_ipv4         = "${var.nat_public_ip}/32"
   ip_protocol       = "tcp"
   from_port         = 443

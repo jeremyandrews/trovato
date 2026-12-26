@@ -240,6 +240,15 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         .as_ref()
         .map(|s| s.item_type.as_str())
         .filter(|from| *from != r.item_type);
+    if stored
+        .as_ref()
+        .is_some_and(|s| s.kind == crate::content::kind::COMMENT_CODE)
+    {
+        anyhow::bail!(
+            "item {} is a comment, which an import does not change",
+            r.id
+        );
+    }
     // `check_fields` also puts the values in their canonical shape (a
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.
@@ -307,7 +316,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
             status,
             &fields,
             revision_author,
-            &refs.ids,
+            &refs,
         )
         .await;
     }
@@ -480,8 +489,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     .await
     .context("failed to update the item")?;
 
-    file_refs::sync_item_file_references(&mut run.tx, r.id, &refs).await?;
-    // Every file a `File` value attaches gets a media item that owns it
+    // Every file the item uses gets a media item that owns it
     // (BG15 part 2a), before the row's side effects index that usage.
     adopt_files(
         &mut run.tx,
@@ -491,6 +499,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
             fields: &fields,
         },
         &refs.ids,
+        &refs.uris,
         Some(run.state.files().storage().as_ref()),
         media.as_ref(),
     )
@@ -525,10 +534,10 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
 /// revision made in the stage (title, status and fields, dated `changed`,
 /// with the record's revision id when it gives one), and the stage's pointer
 /// set to it, its base the item's current revision on the stage's first
-/// change. The item row and its file references are Live's and stay as they
+/// change. The item row is Live's and stay as they
 /// are. Unchanged when the stage's pending revision already says the same.
 /// The revision's unique values are claimed for the stage, after the files
-/// its `File` values attach (`file_ids`) get a media item each.
+/// it uses (`refs`) get a media item each.
 #[allow(clippy::too_many_arguments)] // One record's write; a struct would only rename them.
 async fn import_pending_revision(
     run: &mut Run<'_>,
@@ -538,7 +547,7 @@ async fn import_pending_revision(
     status: i16,
     fields: &Value,
     revision_author: Uuid,
-    file_ids: &[Uuid],
+    refs: &file_refs::FileReferences,
 ) -> Result<Outcome> {
     let pending: Option<(String, i16, Value, Option<String>)> = sqlx::query_as(
         "SELECT rv.title, rv.status, rv.fields, rv.moderation_state FROM stage_item_revision p \
@@ -620,7 +629,8 @@ async fn import_pending_revision(
             item_type: &stored.item_type,
             fields,
         },
-        file_ids,
+        &refs.ids,
+        &refs.uris,
         Some(run.state.files().storage().as_ref()),
         None,
     )

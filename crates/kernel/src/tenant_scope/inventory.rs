@@ -365,16 +365,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "file_reference",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists {
-            per_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "form_state_cache",
         kind: TableKind::Operator,
         export: ExportKey::None,
@@ -654,6 +644,16 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::None,
         violation: None,
         lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "menu",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            per_site: true,
+            ..Lists::NONE
+        },
     },
     TableEntry {
         name: "menu_link",
@@ -1254,7 +1254,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "erased_account",
     "external_identity",
     "file_managed",
-    "file_reference",
     "gather_query",
     "group_relationship",
     "group_membership_role",
@@ -1280,6 +1279,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "lens_config",
     "locale_string",
     "mail_outbox",
+    "menu",
     "menu_link",
     "message_outbox",
     "not_found_log",
@@ -1714,8 +1714,9 @@ mod tests {
         // part 15) is a both table, and so is `site_static_file` (BG85h);
         // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
         // beside `image_style`, and so are the three OAuth tables beside
-        // `oauth_client` (B419g); `write_probe` is an operator
-        // table.
+        // `oauth_client` (B419g); `menu` (BG100) is one
+        // beside `menu_link`; `write_probe` is an operator
+        // table. `file_reference` went with BG15 part 6b.
         assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 19);

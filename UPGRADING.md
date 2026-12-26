@@ -7,6 +7,95 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Alternative text is the media item's, and two old places are dropped: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back.
+
+**What changed:**
+
+- An image's alternative text is a field of its media item, and is edited on the
+  media item's form. The form on the file's page is gone. The media library, the
+  file's page and the accessibility report link to the media item instead.
+- The column `file_managed.alt_text` is dropped. Before it goes, a media item
+  with no alternative text of its own takes its file's. Text a media item has is
+  never replaced.
+- The table `file_reference` is dropped: which items use a file is said by the
+  index of references to its media item. Before it goes, every permanent file
+  that still has no media item gets one, with the rows of the items that use it.
+  Those are images placed in a text by their address, and files attached while
+  `trovato_media` was not enabled.
+- Saving an item gives a media item to every file it uses, in its text too, and
+  adds the media type the file needs if the site has none. So the person who
+  uploaded a file placed in a text can open it whatever uses it, as was already
+  so for an attached file.
+- A file a public page uses is served after one read of the database, where it
+  took two. This takes effect for the files you have when you run the second
+  command below.
+- The accessibility report lists the images of the media library that nobody has
+  described. An image marked decorative, and an upload with no media item yet,
+  are no longer listed.
+- Deleting a media item that a page uses leaves the page without its file until
+  the page is saved again, which gives the file a new media item.
+
+**What to do:**
+
+1. Take a backup of the database.
+2. Stop every server, run `trovato migrate` with the new version and start it.
+   The old version refuses to become ready once the new one has migrated. The
+   change is one transaction: if it fails, nothing has changed.
+3. With the site running again, run:
+
+   ```sh
+   trovato aggregates rebuild media_public_uses
+   ```
+
+   Until it has run, files are served as they were before, at the old cost.
+
+**How to find out whether something of yours reads the old places:** search your
+plugins and scripts for `file_reference` and `alt_text`. A plugin that lists
+`file_reference` under `db_tables` or in raw SQL has to read `item_reference`
+instead. A configuration set may keep `alt_text` in a `file.*.yml`: it gives an
+image its first alternative text, and never replaces what its media item says.
+
+## Menus are records, with a permission of their own
+
+**Who this affects:** every site. Pages look the same as before.
+
+**What changed:**
+
+- Each menu in use has a row in the new `menu` table, made by the upgrade. No
+  link is changed.
+- On a single site and on a network's own site, **Structure > Menus**, the menu
+  tools and the item form's menu settings take `administer menus`, no longer
+  `administer site`. The upgrade gives it to every role there that holds
+  `administer site`. A hosted site keeps `administer site menus`.
+- A config import refuses a menu link whose path the menu form would refuse:
+  one that is neither a path beginning with `/` nor a whole `http`, `https` or
+  `mailto` address.
+
+**What to do:** if you load roles from a config set you keep in files, add
+`administer menus` to each role in it that has `administer site`. Loading the
+old file takes the new permission away again.
+
+**How to find out whether that is you:** `grep -l "administer site$" role.*.yml`
+in the config directory. This lists the links an export of today could not load
+again:
+
+```sql
+SELECT id, menu_name, path FROM menu_link
+WHERE path !~* '^(/([^/]|$)|https?://[^/?#]|mailto:[^@?]+@[^?])'
+   OR path ~ '[[:space:][:cntrl:]\\]'
+   OR path ~* '(^|[/?#])(\.|%2e)(\.|%2e)([/?#]|$)';
+```
+
+Give each one an address the form takes, or delete it.
+
+A menu with the machine name `add` keeps working, but its list of links can no
+longer be opened, because that address now adds a menu. If a plugin of your own
+made a table named `menu`, rename it before the upgrade: the kernel makes one of
+that name.
+
 ## Every hosted site has its own main menu
 
 **Who this affects:** a network that hosts sites (`TENANT_RESOLUTION_METHOD=host`).

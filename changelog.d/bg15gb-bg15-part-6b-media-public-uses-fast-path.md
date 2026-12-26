@@ -1,0 +1,1 @@
+**Behavior change:** an image's alternative text is edited on its media item, the form on the file's page is gone, and the table `file_reference` and the column `file_managed.alt_text` are dropped; the upgrade needs planned downtime (`UPGRADING.md`).

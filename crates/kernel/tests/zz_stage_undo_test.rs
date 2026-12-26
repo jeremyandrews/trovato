@@ -1295,6 +1295,48 @@ fn an_alias_and_a_menu_link_added_since_to_a_made_item_are_a_conflict() {
     });
 }
 
+/// A link stored before menu links had a rule for their address (BG100) comes
+/// back as it was, though nothing could write it anew.
+#[test]
+fn an_old_menu_link_no_form_would_take_comes_back() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let first = format!("/bg100-old-{}", Uuid::now_v7().simple());
+        let link = insert_link(&app.db, LIVE_STAGE_ID, &first, "BG100 old link").await;
+        // An address of its own: another run of this test may be on the database.
+        let old = format!("tel:{link}");
+        let mut tx = app.db.begin().await.unwrap();
+        sqlx::query("SELECT set_config('trovato.restoring_menu_link', 'on', TRUE)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE menu_link SET path = $2 WHERE id = $1")
+            .bind(link)
+            .bind(&old)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let path = || async {
+            sqlx::query_scalar::<_, String>("SELECT path FROM menu_link WHERE id = $1")
+                .bind(link)
+                .fetch_optional(&app.db)
+                .await
+                .unwrap()
+        };
+
+        let stage = create_stage(&app.db, &owned, "bg100tel").await;
+        let at = chrono::Utc::now().timestamp();
+        record_deletion(&app.db, stage.id, "menu_link", link, at).await;
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        assert_eq!(path().await, None);
+        owned.publish(undo_clean(app, &cookies, published).await);
+        assert_eq!(path().await.as_deref(), Some(old.as_str()));
+    });
+}
+
 /// An item the publish made with its own alias and menu link goes with both
 /// when undone, and the undo of that undo brings all three back as they were.
 #[test]

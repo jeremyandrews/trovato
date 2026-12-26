@@ -28,5 +28,15 @@ status-website:
   introMessage: Checked every five minutes, from outside.
   publish: true
 
+# GitHub starts a schedule only once someone has committed a change to its cron
+# line: the template's own never ran here. None is on the hour, when GitHub
+# delays or drops runs. The same times are in the workflows (README, The status
+# page, step 3).
 workflowSchedule:
-  uptime: "*/5 * * * *"
+  uptime: "3-58/5 * * * *"
+  graphs: "17 0 * * *"
+  summary: "27 0 * * *"
+  updateTemplate: "37 0 * * *"
+  staticSite: "17 1 * * *"
+  updates: "17 3 * * *"
+  responseTime: "17 23 * * *"

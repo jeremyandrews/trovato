@@ -761,12 +761,14 @@ async fn execute_batch(
         }
         PublishStep::DeleteItem { .. } => {
             // The same items the delete takes, on whichever site.
-            crate::aggregate::tag_index::release_everywhere(tx, &ids).await?;
+            let freed = crate::aggregate::release_everywhere(tx, &ids).await?;
             let deleted = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
                 .bind(&ids)
                 .execute(&mut **tx)
                 .await
                 .context("failed to delete staged items")?;
+            crate::content::comment_kind::release_hosts(tx, &ids).await?;
+            freed.recount(tx).await?;
             debug!(rows = %deleted.rows_affected(), "deleted items");
             clear_records(tx, source, "item", &ids).await?;
             counts.items_deleted += ids.len() as i64;
@@ -855,7 +857,9 @@ async fn execute_batch(
 /// was, read first): the stage's unique claims become Live's, and a value
 /// the published revision dropped is released unless another stage's
 /// revision of the item still holds it. A publish never fails on uniqueness:
-/// the stage claimed its values when it saved them.
+/// the stage claimed its values when it saved them. A status only a comment has
+/// (2 or 3), which older revisions of other items may hold, is unpublished, as
+/// it was read ([`crate::content::kind::status_of_item`]).
 async fn publish_revisions(
     tx: &mut Transaction<'_, Postgres>,
     source: Uuid,
@@ -883,7 +887,8 @@ async fn publish_revisions(
     .into_iter()
     .collect();
     let rows = sqlx::query(
-        "UPDATE item i SET current_revision_id = r.id, title = r.title, status = r.status, \
+        "UPDATE item i SET current_revision_id = r.id, title = r.title, \
+         status = CASE WHEN i.kind <> 1 AND r.status IN (2, 3) THEN 0 ELSE r.status END, \
          fields = r.fields, changed = $1 \
          FROM unnest($2::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
          JOIN item_revision r ON r.id = s.revision_id AND r.item_id = s.item_id \
@@ -904,8 +909,9 @@ async fn publish_revisions(
             items.len()
         );
     }
-    // Each item's file references follow its published fields, as on any
-    // save; a type's field definitions are read once for the batch.
+    // A file a published version holds has a media item, as after any save (the
+    // save in the stage gave it one; an item deleted since may have been it); a
+    // type's field definitions are read once for the batch.
     let mut definitions = HashMap::new();
     for row in &rows {
         let id: Uuid = row.get("id");
@@ -917,7 +923,19 @@ async fn publish_revisions(
         }
         let refs =
             crate::content::file_refs::extract_file_references(&fields, &definitions[&item_type]);
-        crate::content::file_refs::sync_item_file_references(tx, id, &refs).await?;
+        crate::content::media::adopt_files(
+            tx,
+            crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &fields,
+            },
+            &refs.ids,
+            &refs.uris,
+            None,
+            None,
+        )
+        .await?;
     }
     // From now on these revisions are Live history, published now.
     sqlx::query(

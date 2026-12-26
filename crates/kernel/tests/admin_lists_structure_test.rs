@@ -237,6 +237,7 @@ fn the_gather_listing_filters_and_sorts() {
 // =============================================================================
 
 async fn menu_link(app: &'static TestApp, menu: &str, title: &str, path: &str) {
+    common::defer_menu_cleanup(&app.db, menu);
     let create = serde_json::from_value(serde_json::json!({
         "menu_name": menu, "path": path, "title": title
     }))

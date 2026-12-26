@@ -1098,6 +1098,12 @@ fn a_stored_value_no_longer_offered_is_kept() {
             ),
         ] {
             let tile = put(a.tenant, name, kind, config, visibility).await;
+            // The database gives the menu a tile shows a record (BG100).
+            sqlx::query("DELETE FROM menu WHERE tenant_id = $1 AND name = 'gone_menu'")
+                .bind(a.tenant)
+                .execute(&app().db)
+                .await
+                .unwrap();
             let edit = format!("{PATH}/{}/edit", tile.id);
             let html = owner.page(&edit).await;
             let (_, label) = options_of(&html, field)

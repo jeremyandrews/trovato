@@ -276,8 +276,8 @@
       "as": "admin",
       "url": "/admin/content/files/01a225b0-9a0d-771c-97e5-736514238ef5",
       "full": true,
-      "expect": "text=Not set.",
-      "note": "The \"Not set.\" hint shows only while the file has no alternative text at all (NULL; saving the box empty stores an empty string and drops the hint). For the capture alt_text was set to NULL in file_managed, as after the reader's upload, and \"RustConf logo\" saved back through the form after."
+      "expect": "text=No alt text",
+      "note": "The page says \"No alt text\" only while the file's media item has neither alternative text nor the Decorative box, as after the reader's upload. \"RustConf logo\" is saved on the media item's form after the capture."
     },
     {
       "out": "part-03/site-settings.png",

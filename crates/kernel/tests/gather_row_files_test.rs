@@ -89,6 +89,39 @@ async fn ensure_item_type(app: &TestApp) {
         .ok();
 }
 
+/// Give image `file` its media item, saying `alt`.
+async fn describe(app: &TestApp, file: Uuid, alt: &str) {
+    let media_type: String = sqlx::query_scalar("SELECT media_type_ensure('image')")
+        .fetch_one(&app.db)
+        .await
+        .expect("the image media type");
+    let media = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, item_group_id) \
+         VALUES ($1, $2, 'Photo', $3, 1, 1, 1, $4, $1)",
+    )
+    .bind(media)
+    .bind(&media_type)
+    .bind(Uuid::nil())
+    .bind(serde_json::json!({ "file": file, "alt": alt }))
+    .execute(&app.db)
+    .await
+    .expect("the photo's media item");
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(media)
+            .execute(&pool)
+            .await;
+    });
+    sqlx::query("UPDATE file_managed SET media_id = $2, status = 1 WHERE id = $1")
+        .bind(file)
+        .bind(media)
+        .execute(&app.db)
+        .await
+        .expect("the media item owns its file");
+}
+
 /// A photo uploaded as `filename` with `alt` as its alt text.
 async fn photo(app: &TestApp, filename: &str, alt: &str) -> Uuid {
     let files = app.state.files();
@@ -96,10 +129,7 @@ async fn photo(app: &TestApp, filename: &str, alt: &str) -> Uuid {
         .upload(Uuid::nil(), filename, "image/png", &png_bytes())
         .await
         .expect("upload");
-    files
-        .set_alt_text(upload.id, Some(alt))
-        .await
-        .expect("set alt text");
+    describe(app, upload.id, alt).await;
     upload.id
 }
 

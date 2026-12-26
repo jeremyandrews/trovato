@@ -47,6 +47,11 @@ pub struct DirectConfigStorage {
     /// a tag write calls: loaded on the import's first tag or plugin status.
     /// Without it the status row is written as it is.
     lifecycle: Option<Arc<Lifecycle>>,
+    /// The alternative text of the `file` entities saved, by file: it goes to
+    /// the file's media item, which the item that uses the file gives it. Of one
+    /// import, which forgets its own when it ends (`forget_files`). Shared by
+    /// every clone.
+    file_alts: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, String>>>,
     /// Where the themes are, for what each one offers. Without them only the
     /// stock theme's settings are checked against its options.
     themes_dirs: Vec<std::path::PathBuf>,
@@ -207,6 +212,7 @@ impl DirectConfigStorage {
             field_kinds: Arc::new(std::sync::OnceLock::new()),
             host_mode: false,
             lifecycle: None,
+            file_alts: Arc::default(),
             themes_dirs: Vec::new(),
         }
     }
@@ -386,6 +392,12 @@ impl DirectConfigStorage {
             Some(files) => files.storage().read(&info.uri).await.ok(),
             None => None,
         };
+        let alt_text = crate::content::media::alt_of(&self.pool, info.id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(file = %info.id, error = %format!("{e:#}"), "a file's alternative text could not be read");
+                None
+            });
         ConfigEntity::File(ConfigFile {
             id: info.id,
             path: format!(
@@ -394,7 +406,7 @@ impl DirectConfigStorage {
             ),
             filename: info.filename,
             filemime: info.filemime,
-            alt_text: info.alt_text,
+            alt_text,
             data,
         })
     }
@@ -427,12 +439,34 @@ impl DirectConfigStorage {
                 mime_type: &file.filemime,
                 data,
                 status: FileStatus::Permanent,
-                alt_text: file.alt_text.as_deref(),
                 // Under `--site`, the site's, its bytes under its prefix.
                 tenant_id: crate::tenant_scope::site_host_tenant(),
                 metadata: MetadataChoice::SiteDefault,
             })
             .await?;
+        // The words are the media item's. One the file has already takes them
+        // now, when it has none of its own; else the item that uses the file
+        // brings one, later in the import.
+        let Some(alt) = &file.alt_text else {
+            self.file_alts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&file.id);
+            return Ok(());
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start a file's import")?;
+        crate::content::media::give_alt(&mut tx, file.id, alt).await?;
+        tx.commit()
+            .await
+            .context("failed to commit a file's import")?;
+        self.file_alts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(file.id, alt.clone());
         Ok(())
     }
 
@@ -581,8 +615,12 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        let mut entities: Vec<ConfigEntity> =
-            types.into_iter().map(ConfigEntity::ItemType).collect();
+        // The comment type is the kernel's own, seeded on every site.
+        let mut entities: Vec<ConfigEntity> = types
+            .into_iter()
+            .filter(|t| t.kind != crate::content::kind::COMMENT_KIND)
+            .map(ConfigEntity::ItemType)
+            .collect();
 
         // Apply limit/offset if specified
         if let Some(f) = filter {
@@ -1537,6 +1575,18 @@ impl DirectConfigStorage {
         let stored = row
             .as_ref()
             .map(|row| (row.item_type.clone(), row.fields.clone()));
+        // A comment is placed on its host, which a config item cannot name.
+        let of_comments: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)",
+        )
+        .bind(&item.item_type)
+        .bind(crate::content::kind::COMMENT_KIND)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to read the imported item's kind")?;
+        if of_comments {
+            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
+        }
         // The upsert keeps the stored item's type, so an import under another
         // type must not carry a different kind's fields into it: an input of
         // the form type naming a content item's id would otherwise publish
@@ -1647,19 +1697,14 @@ impl DirectConfigStorage {
             .context("failed to record the item's moderation state")?;
         }
 
-        let refs = crate::content::file_refs::sync_item_file_references_for(
-            &mut tx,
-            item.id,
-            &item.item_type,
-            &fields,
-        )
-        .await?;
+        let refs =
+            crate::content::file_refs::references_of(&mut tx, &item.item_type, &fields).await?;
         // The upsert keeps a stored item's type; a value another item of it
         // holds refuses the import of this one.
         let item_type = stored
             .as_ref()
             .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
-        // Every file a `File` value attaches gets a media item that owns it
+        // Every file the item uses gets a media item that owns it
         // (BG15 part 2a), before the row's side effects index that usage.
         crate::content::media::adopt_files(
             &mut tx,
@@ -1669,10 +1714,39 @@ impl DirectConfigStorage {
                 fields: &fields,
             },
             &refs.ids,
+            &refs.uris,
             self.files.as_ref().map(|files| files.storage().as_ref()),
             media.as_ref(),
         )
         .await?;
+        // The media items take the words the set's files came with.
+        // A media item says its own, in the set or none.
+        let words = if media.is_none() && !(refs.ids.is_empty() && refs.uris.is_empty()) {
+            self.file_alts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            std::collections::HashMap::new()
+        };
+        if !words.is_empty() {
+            let described: Vec<Uuid> = words.keys().copied().collect();
+            // Attached, or in a text by its address.
+            let used: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT f.id FROM file_managed f JOIN item i ON i.id = $1 AND i.tenant_id = f.tenant_id \
+                 WHERE f.id = ANY($2) AND (f.id = ANY($3) OR f.uri = ANY($4)) ORDER BY f.id",
+            )
+            .bind(item.id)
+            .bind(&described)
+            .bind(&refs.ids)
+            .bind(&refs.uris)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to read the described files the item uses")?;
+            for file in used {
+                crate::content::media::give_alt(&mut tx, file, &words[&file]).await?;
+            }
+        }
         crate::content::item_write::apply_row_effects(
             &mut tx,
             stored
@@ -1721,7 +1795,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 ORDER BY created",
+                 FROM item WHERE type = $1 AND kind <> 1 ORDER BY created",
             )
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1731,7 +1805,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item ORDER BY created",
+                 FROM item WHERE kind <> 1 ORDER BY created",
             )
             .fetch_all(&self.pool)
             .await
@@ -2281,6 +2355,9 @@ impl ConfigStorage for DirectConfigStorage {
             entity_types::TEXT_FORMAT => Ok(crate::content::text_format::find(&self.pool, id)
                 .await?
                 .map(ConfigEntity::TextFormat)),
+            entity_types::MENU => Ok(crate::models::Menu::record(&self.pool, id)
+                .await?
+                .map(ConfigEntity::Menu)),
             entity_types::MENU_LINK => self.load_menu_link(id).await,
             entity_types::FILE => self.load_file(id).await,
             entity_types::LENS => {
@@ -2311,7 +2388,8 @@ impl ConfigStorage for DirectConfigStorage {
         // and the titles a localized label is read from.
         let navigation = matches!(
             entity,
-            ConfigEntity::MenuLink(_)
+            ConfigEntity::Menu(_)
+                | ConfigEntity::MenuLink(_)
                 | ConfigEntity::UrlAlias(_)
                 | ConfigEntity::Item(_)
                 | ConfigEntity::ItemTranslation(_)
@@ -2330,6 +2408,7 @@ impl ConfigStorage for DirectConfigStorage {
             ConfigEntity::Role(r) => self.save_role(r).await,
             ConfigEntity::Stage(s) => self.save_stage(s).await,
             ConfigEntity::Tile(t) => self.save_tile(t).await,
+            ConfigEntity::Menu(m) => m.save(&self.pool).await,
             ConfigEntity::MenuLink(m) => self.save_menu_link(m).await,
             ConfigEntity::TextFormat(f) => {
                 let saved = crate::content::text_format::save(&self.pool, f).await;
@@ -2353,7 +2432,8 @@ impl ConfigStorage for DirectConfigStorage {
     async fn delete(&self, entity_type: &str, id: &str) -> Result<bool> {
         let navigation = matches!(
             entity_type,
-            entity_types::MENU_LINK
+            entity_types::MENU
+                | entity_types::MENU_LINK
                 | entity_types::URL_ALIAS
                 | entity_types::ITEM
                 | entity_types::ITEM_TRANSLATION
@@ -2379,6 +2459,7 @@ impl ConfigStorage for DirectConfigStorage {
                 }
                 deleted
             }
+            entity_types::MENU => crate::models::Menu::delete_record(&self.pool, id).await,
             entity_types::MENU_LINK => self.delete_menu_link(id).await,
             entity_types::FILE => self.delete_file(id).await,
             entity_types::LENS => match crate::display::store::split_id(id) {
@@ -2421,6 +2502,11 @@ impl ConfigStorage for DirectConfigStorage {
                 .into_iter()
                 .map(ConfigEntity::TextFormat)
                 .collect()),
+            entity_types::MENU => Ok(crate::models::Menu::records(&self.pool)
+                .await?
+                .into_iter()
+                .map(ConfigEntity::Menu)
+                .collect()),
             entity_types::MENU_LINK => self.list_menu_links(filter).await,
             entity_types::FILE => self.list_files(filter).await,
             entity_types::LENS => Ok(crate::display::store::list(&self.pool)
@@ -2453,6 +2539,13 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn host_mode(&self) -> bool {
         self.host_mode
+    }
+
+    fn forget_files(&self, files: &[Uuid]) {
+        self.file_alts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id, _| !files.contains(id));
     }
 
     async fn prepare_taps(&self) -> Result<()> {
