@@ -142,3 +142,20 @@ error = "oklch(0.665 0.16 25)"
 diff-add = "oklch(0.23 0.04 145)"
 diff-del = "oklch(0.35 0.06 25)"
 
+# The widths its stylesheet lays the page out in, for the sizes of images.
+[page_layout]
+content_max = 1216
+
+[[page_layout.sidebars]]
+region = "sidebar"
+width = 272
+from = 768
+column = "end"
+when = ["right"]
+
+[[page_layout.sidebars]]
+region = "sidebar_second"
+width = 272
+from = 768
+column = "end"
+when = ["right"]

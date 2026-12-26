@@ -1,0 +1,34 @@
+# B478l: a gather with nothing in it, for the tile that hides its title.
+query_id: stories_none
+label: No stories
+description: Lists nothing.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: title
+    operator: equals
+    value: No story is called this
+  includes: {}
+  item_type: story
+  relationships: []
+  sorts: []
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: Nothing to list yet.
+  footer: null
+  format: list
+  header: null
+  items_per_page: 5
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: list
+  row:
+    lens: compact
+plugin: core

@@ -270,8 +270,12 @@ fn with(tile: &Tile, key: &str, value: Value) -> Value {
     all
 }
 
+/// The tiles made on `tenant` since it was created, besides the one that draws
+/// the main menu every site starts with.
 async fn count(tenant: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM tile WHERE tenant_id = $1")
+    sqlx::query_scalar(
+        "SELECT count(*) FROM tile WHERE tenant_id = $1 AND id <> md5($1::text || ':main_menu')::uuid",
+    )
         .bind(tenant)
         .fetch_one(&app().db)
         .await
@@ -818,7 +822,7 @@ fn a_tile_of_elsewhere_answers_as_one_that_does_not_exist() {
             .iter()
             .map(|tile| tile["machine_name"].as_str().unwrap())
             .collect();
-        assert_eq!(listed, ["own"]);
+        assert_eq!(listed, ["main_menu", "own"]);
         assert_eq!(stored(&b.tile(&name).await), stored(&of_b));
         assert_eq!(
             stored(&row(DEFAULT_TENANT_ID, &name).await.unwrap()),

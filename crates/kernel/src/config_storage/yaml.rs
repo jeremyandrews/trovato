@@ -923,6 +923,17 @@ async fn import_set(
         .into());
     }
 
+    // The main menu a site was made with gives way to one the set brings.
+    // Read off the whole set, unchanged files included.
+    let mut main_menu = crate::services::site_menu::Replacement::default();
+    for pe in parsed.values().flatten() {
+        match &pe.entity {
+            ConfigEntity::MenuLink(link) => main_menu.link(link),
+            ConfigEntity::Tile(tile) => main_menu.tile(tile),
+            _ => {}
+        }
+    }
+
     if site.is_some() || skip_unchanged {
         drop_unchanged(storage, pool, &mut parsed, &mut result).await?;
     }
@@ -936,6 +947,13 @@ async fn import_set(
         info!(total = result.total(), "Config import dry run complete");
         return Ok(result);
     }
+
+    main_menu
+        .apply(
+            pool,
+            site.unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
+        )
+        .await?;
 
     // Phase 3: save in dependency order. Everything here has already been
     // validated, so a failure means the storage layer rejected a valid entity.
@@ -1710,6 +1728,11 @@ async fn site_rows(
                 let ConfigEntity::Variable { key, .. } = entity else {
                     return true;
                 };
+                // The site's own record of the tiles it was given, which every
+                // site has: nothing an operator could act on.
+                if key == crate::theme::default_tiles::PLACED_KEY {
+                    return false;
+                }
                 let reason = super::site::variable_not_per_site(
                     key,
                     &runs,
@@ -3867,6 +3890,8 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 crate::models::tile::gather_tile_items(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             }
+            crate::models::tile::tile_title_heading(&tile.config)
+                .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             if tile.tile_type == "language_switcher" {
                 crate::models::tile::switcher_languages(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;

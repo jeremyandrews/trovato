@@ -411,8 +411,12 @@ async fn create_site_inner(
     // the first (hosted tenancy part 8).
     crate::services::site_roles::seed_site_in(&mut tx, tenant.id, owner_user_id).await?;
 
+    // The main menu a visitor finds there, for its owner to edit (BG79).
+    crate::services::site_menu::seed_in(&mut tx, tenant.id).await?;
+
     tx.commit().await?;
 
+    crate::menu::invalidate_config_menus();
     crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
 
     Ok(CreatedSite {

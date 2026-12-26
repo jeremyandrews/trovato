@@ -1,5 +1,5 @@
 {#- The front page's recent posts, as cards under their own h2. The tile's box
-    prints its label as an h3 above this, which the sheet does not show. -#}
+    prints its label as an h2 above this, which the sheet does not show. -#}
 {% set it = active_language | default(value="en") == "it" %}
 {% if rows | length > 0 %}
 <section class="front-listing" aria-labelledby="front-listing-heading">

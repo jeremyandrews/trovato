@@ -705,6 +705,37 @@ A change shows on the next page and reaches no other site. Limits by path and
 role, and a gather tile's layout (`spread`, `row`, `offset`), have no field;
 one that an import set is kept when the tile is saved.
 
+## A site's own main menu
+
+Every site has a main menu of its own. A new site's holds **Home** and, when
+the site runs `trovato_blog`, a link to its posts at `/blog`. A
+visitor sees those links and no others: what plugins register is never a hosted
+site's main navigation. The menu is made once, with the site: a site given
+`trovato_blog` later starts with Home alone, and its owner adds the link.
+
+The site's owner edits it at `/admin/structure/menus` on the site's own host
+(**Structure > Menus > main**): add a link, change it, reorder it by weight,
+nest it under another, hide it or delete it. The item form's **Menu settings**
+put the page being written in the menu. Both take `administer site menus`,
+which every site's `owner` role holds; give it to another role of the site with
+`trovato site role add <site> <role> --permission "administer site menus"`. It
+opens that site's menus only, and nothing on the main site.
+
+- **Where it is drawn.** A tile called `main_menu` draws the menu in the
+  Navigation region. The owner moves, hides or deletes that tile under
+  **Structure > Tiles** like any other. The header does not draw the menu as
+  well, and does not take it back when the tile goes.
+- **What is seeded is a default.** A link the owner changes or deletes is never
+  put back. `trovato config import --site` with links of the `main` menu takes
+  the seeded links away and leaves the ones it brings, and a second import
+  changes nothing. A tile it brings that shows the `main` menu replaces the
+  seeded one; without one the imported menu is drawn in the header, unless the
+  owner has moved or hidden the seeded tile.
+- **A site that already had a main menu** when the network was upgraded keeps
+  it, in the header, as before.
+- **The main site** gets the same menu the first time a server of the network
+  starts, unless it has one.
+
 ## A site's own item types and text formats
 
 Every site inherits the network's item types and text formats. A site may

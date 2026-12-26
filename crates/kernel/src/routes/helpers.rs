@@ -333,7 +333,7 @@ pub async fn inject_site_context_for(
     context: &mut tera::Context,
     path: &str,
 ) {
-    inject_site_context_with_sections(state, session, viewer, context, path, None).await;
+    inject_site_context_with_sections(state, session, viewer, context, path, None, None).await;
 }
 
 /// [`inject_site_context_for`] for a route that draws a body of its own (a
@@ -342,7 +342,9 @@ pub async fn inject_site_context_for(
 /// headings. The route then draws its page from
 /// [`crate::content::headings::PageSections::into_parts`] and, when headings
 /// were asked for, passes the finished page through
-/// [`crate::content::headings::settle`].
+/// [`crate::content::headings::settle`]. `tiles` are the live site's active
+/// tiles when the route already loaded them, with those it drew
+/// ([`crate::services::tile::PageTiles`]); `None` loads them here.
 pub async fn inject_site_context_with_sections(
     state: &AppState,
     session: &Session,
@@ -350,6 +352,7 @@ pub async fn inject_site_context_with_sections(
     context: &mut tera::Context,
     path: &str,
     sections: Option<&crate::content::headings::PageSections>,
+    tiles: Option<crate::services::tile::PageTiles>,
 ) {
     // Load site name and slogan in a single query: on a site's own host,
     // the site's own name and slogan.
@@ -464,8 +467,17 @@ pub async fn inject_site_context_with_sections(
         .and_then(|v| v.as_str())
         .unwrap_or(path)
         .to_string();
-    let site_menus =
+    //
+    // A hosted site's main menu is drawn by the tile it was given
+    // (`services::site_menu`), so the header is told of none and the visitor
+    // sees it once; `menus_by_name` still has it, for the tile and for the
+    // sticky bar's panel.
+    let mut site_menus =
         crate::menu::navigation::site_menus(state, viewer, &active_language, &requested_path).await;
+    if crate::services::site_menu::drawn_by_tile(state, &all_config) {
+        site_menus.main_menu_owned = false;
+        site_menus.main_menu.clear();
+    }
     context.insert("main_menu_owned", &site_menus.main_menu_owned);
     context.insert("main_menu", &site_menus.main_menu);
     context.insert("footer_menu", &site_menus.footer_menu);
@@ -528,16 +540,7 @@ pub async fn inject_site_context_with_sections(
         context.insert("stage_preview", &banner);
     }
 
-    // The viewer's real role machine names: `administrator` is a role like
-    // any other.
-    let mut user_roles = viewer.roles().to_vec();
-    if user_roles.is_empty() {
-        user_roles.push(crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string());
-        if viewer.authenticated {
-            user_roles
-                .push(crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME.to_string());
-        }
-    }
+    let user_roles = crate::services::tile::viewer_roles(viewer);
     // Whether to show the "Admin" link, so it asks the question `/admin` itself
     // asks — `require_permission(.., "access administration pages")` — rather
     // than whether the viewer is a site administrator. A role that cannot enter
@@ -648,7 +651,17 @@ pub async fn inject_site_context_with_sections(
     // Load tiles for all regions filtered by request path and user roles, each
     // rendered for this viewer, in this language, from the menus built above,
     // with the page's root values.
-    let tile_assets = crate::services::tile::TileAssets::default();
+    let crate::services::tile::PageTiles {
+        active,
+        drawn,
+        assets: tile_assets,
+    } = match tiles {
+        Some(tiles) => tiles,
+        None => crate::services::tile::PageTiles {
+            active: state.tiles().active().await.unwrap_or_default(),
+            ..Default::default()
+        },
+    };
     let tile_render = crate::services::tile::TileRenderContext {
         state,
         session,
@@ -684,9 +697,8 @@ pub async fn inject_site_context_with_sections(
         .collect();
     let rendered = state
         .tiles()
-        .render_regions(&drawn_regions, LIVE_STAGE_ID, path, &tile_render)
-        .await
-        .unwrap_or_default();
+        .render_regions(&drawn_regions, &active, &drawn, path, &tile_render)
+        .await;
     // The four variables themes read before regions were declared. They go
     // in the release after this one (UPGRADING.md); `regions` replaces them.
     for legacy in ["header", "navigation", "sidebar", "footer"] {
@@ -2407,6 +2419,9 @@ pub async fn resolve_gather_reference(
             term: None,
             argument: None,
             exposed_form: String::new(),
+            filtered: false,
+            page_sizes: false,
+            region: crate::display::cell_width::ContentRegion::viewport(),
             default_title: false,
             instance: Some(format!("ref-{limit}")),
             eager_first_image: false,

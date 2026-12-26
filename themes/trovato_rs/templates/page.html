@@ -45,9 +45,13 @@
 {% set account_entries = [] %}
 {% endif %}
 {#- A site with no main menu of its own gets the plugins' links, as in stock. -#}
-{% if not main_menu_owned | default(value=false) and main_menu | default(value=[]) | length == 0 and menus_tree is defined %}
-{% set main_tree = menus_tree %}
+{% set header_tree = main_tree %}
+{% if not main_menu_owned | default(value=false) and main_menu | default(value=[]) | length == 0 %}
+{% set header_tree = menus_tree | default(value=[]) %}
 {% endif %}
+{#- A hosted site's main menu is drawn by a tile, so the header has none and
+    only the sticky bar's panel lists it too. -#}
+{% if header_tree %}{% set main_tree = header_tree %}{% endif %}
 <div class="tr-header container">
     <div class="site-branding">
         {% include "elements/wordmark.html" %}
@@ -79,13 +83,13 @@
         <input type="search" id="tr-search-q" name="q" placeholder="{% if it %}Cerca{% else %}Search{% endif %}">
         <button type="submit" class="tr-button">{% if it %}Cerca{% else %}Search{% endif %}</button>
     </form>
-    {% if main_tree %}
+    {% if header_tree %}
     {#- One disclosure: opened from the keyboard and with scripts off on a
         phone, unfolded into a row by the sheet from 48rem. -#}
     <details class="tr-nav">
         <summary class="tr-nav__toggle">Menu</summary>
         <nav aria-label="{% if it %}Principale{% else %}{{ t(s='Main', ctx='navigation') }}{% endif %}">
-            <ul class="tr-nav__list">{{ site_words::links(links=main_tree, it=it) }}</ul>
+            <ul class="tr-nav__list">{{ site_words::links(links=header_tree, it=it) }}</ul>
         </nav>
     </details>
     {% endif %}
