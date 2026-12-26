@@ -1261,6 +1261,7 @@ fn a_term_gather_lists_an_owned_vocabulary_to_whom_the_category_api_shows_it() {
                 current_item_id: None,
                 current_item_fields: None,
                 page_at: None,
+                page_size_cap: None,
             };
             let result = app
                 .state

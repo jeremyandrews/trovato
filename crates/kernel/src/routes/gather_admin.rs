@@ -734,6 +734,20 @@ fn read_query(
         }
     };
     unformatted_as_plain_list(&values.display_json, &mut display);
+    // The builder has no control for `cell_width` and carries the stored one:
+    // saved as it is read (the full content width for one that cannot be),
+    // rather than refused where nothing on the page could mend it.
+    if let Some(stored) = stored
+        && let Some(width) = &stored.display.layout.cell_width
+        && display.layout.cell_width.as_ref() == Some(width)
+    {
+        let mut edited = stored.clone();
+        edited.definition = definition.clone();
+        edited.display = display.clone();
+        let spread = crate::display::spread::effective(&edited).spread;
+        let read = crate::display::spread::stored_cell_width(spread, Some(width), &stored.query_id);
+        display.layout.cell_width = Some(read.into());
+    }
     errors.extend(
         GatherService::validate_definition(&definition)
             .into_iter()

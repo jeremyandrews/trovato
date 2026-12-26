@@ -48,7 +48,7 @@ template = "spreads/ribbon.html"
 stylesheets = ["css/ribbon.css"]
 module = "js/ribbon.js"   # at most one, a same origin ES module
 classes = ["spread-ribbon--separator-dot", "spread-ribbon--show_count"]
-cell_width = "100vw"      # or "100vw / <an integer setting>", for image sizes
+cell_width = "1/1"        # the cell's part of the content region, for image sizes
 
 [[settings]]
 name = "separator"

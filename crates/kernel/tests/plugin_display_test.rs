@@ -78,7 +78,7 @@ accepts = ["title"]
 label = "Bad kind"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 
 [[settings]]
 name = "rule"
@@ -92,7 +92,7 @@ default = "color: red"
 label = "Free text"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 
 [[settings]]
 name = "extra_class"
@@ -106,7 +106,7 @@ default = ""
 label = "My grid"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 "##,
     ),
     (
@@ -115,7 +115,7 @@ cell_width = "100vw"
 label = "Handler"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 "##,
     ),
     (
@@ -124,7 +124,7 @@ cell_width = "100vw"
 label = "Inline script"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 "##,
     ),
     (
@@ -132,7 +132,7 @@ cell_width = "100vw"
         r##"label = "Kept"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 "##,
     ),
     (
@@ -141,7 +141,7 @@ cell_width = "100vw"
 label = "No template"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 "##,
     ),
     (
@@ -150,7 +150,7 @@ cell_width = "100vw"
 label = "Remote module"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 module = "js/remote.js"
 "##,
     ),
@@ -161,7 +161,7 @@ module = "js/remote.js"
 label = "Local import"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 module = "js/local.js"
 "##,
     ),
@@ -171,7 +171,7 @@ module = "js/local.js"
 label = "Cycle"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 "##,
     ),
     (
@@ -190,7 +190,7 @@ cell_width = "100vw"
 label = "Orphan"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 "##,
     ),
     (
@@ -215,7 +215,7 @@ cell_width = "100vw"
 label = "Unknown key"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 colour = "red"
 "##,
     ),
@@ -225,7 +225,7 @@ colour = "red"
 label = "Unsafe"
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+cell_width = "1/1"
 "##,
     ),
     (

@@ -22,7 +22,7 @@ classes = [
   "spread-ribbon--gap-md",
   "spread-ribbon--gap-lg",
 ]
-cell_width = "100vw"
+cell_width = "1/1"
 
 # A separator token: a choice from a closed list, each a declared class.
 [[settings]]

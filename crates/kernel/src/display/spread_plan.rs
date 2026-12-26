@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::behaviour::Behaviour;
+use super::cell_width::{CellSizes, ContentRegion, Fraction};
 use super::spread::Spread;
 use crate::gather::types::{GroupOrder, GroupTransform, GroupingLevel, PagerKind, WrapperConfig};
 use crate::settings_schema::{ValidationContext, resolve_heading_level, resolve_responsive};
@@ -60,7 +61,7 @@ pub struct RowImage {
 }
 
 /// One row, planned and drawn before the spread is planned.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct PlannedRow {
     /// The item's id, when the row is an item.
     pub id: Option<Uuid>,
@@ -120,7 +121,7 @@ pub struct Column {
 }
 
 /// What the pager reads.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct PagerInput {
     /// The pager; `None` is no pager.
     pub kind: Option<PagerKind>,
@@ -154,6 +155,8 @@ pub struct SpreadInput<'a> {
     pub spread: &'a Spread,
     /// Its stored settings.
     pub settings: &'a Value,
+    /// The gather's own `cell_width`, when it stores one.
+    pub cell_width: Option<&'a Value>,
     /// The theme's breakpoints and tokens.
     pub tokens: &'a ThemeTokens,
     /// The gather's id.
@@ -181,8 +184,12 @@ pub struct SpreadInput<'a> {
     pub header_html: Option<String>,
     /// The footer, through the site's text format.
     pub footer_html: Option<String>,
-    /// The empty text; `None` is the translated "No results found.".
-    pub empty_text: Option<String>,
+    /// The text of an empty result, through the site's text format: the one
+    /// for no content, or for no matches when `filtered`. `None` is the
+    /// template's translated default for either.
+    pub empty_html: Option<String>,
+    /// Whether a visitor's filter is what the rows were cut by.
+    pub filtered: bool,
     /// The pager.
     pub pager: PagerInput,
     /// The heading level of the place the spread is drawn (1 under a
@@ -303,14 +310,19 @@ pub struct SpreadTree {
     pub summary: Option<Summary>,
     /// Whether the result is empty.
     pub empty: bool,
-    /// The empty text; `None` is the template's translated default.
-    pub empty_text: Option<String>,
+    /// The empty text for this case, through the site's text format; `None`
+    /// is the template's translated default.
+    pub empty_html: Option<String>,
+    /// Whether a visitor's filter is what the rows were cut by, so an empty
+    /// result is "no matches" and not "no content".
+    pub filtered: bool,
     /// Whether the whole spread is hidden (empty, and set to hide).
     pub hidden: bool,
     /// The pager.
     pub pager: PagerNode,
-    /// One cell's width per breakpoint, for image `sizes`.
-    pub cell_widths: Vec<(String, String)>,
+    /// One cell's part of the content region from each viewport width up, in
+    /// pixels, for image `sizes`.
+    pub cell_widths: Vec<(u32, Fraction)>,
     /// The kernel behaviours the wrapper and the spread need.
     pub behaviours: BTreeSet<Behaviour>,
     /// What an interactive spread's template reads beyond its settings
@@ -634,25 +646,26 @@ pub fn row_heading_level(levels: &[GroupingLevel], context: u8) -> u8 {
     })
 }
 
-/// The `sizes` of an image in one cell of `spread` with the stored
-/// `settings`: its `cell_width` at each breakpoint the settings resolve to
-/// (`docs/design/display.md`, section 5). What the rows' images are read
-/// with, decided before they are drawn.
-pub fn image_sizes(
-    spread: &super::spread::Spread,
+/// The width of one cell of `spread` with the stored `settings`, drawn in
+/// `region`: the gather's own `cell_width` when it stores one, else the
+/// spread's, at each breakpoint (`docs/design/display.md`, section 5). What
+/// the rows' images are read with, decided before they are drawn.
+pub fn cell_sizes(
+    spread: &Spread,
     settings: &Value,
-    tokens: &crate::theme::tokens::ThemeTokens,
+    cell_width: Option<&Value>,
+    tokens: &ThemeTokens,
     gather: &str,
-) -> String {
+    region: ContentRegion,
+) -> CellSizes {
     let ctx = ValidationContext::new(tokens);
     let owner = format!("gather_display:{gather}");
     let settings = spread.schema().read(settings, &ctx, &owner);
-    let cells: Vec<(String, String)> = spread
-        .cell_widths(&cell_settings(spread.name(), &settings), tokens)
-        .into_iter()
-        .map(|(bp, w)| (bp.as_str().to_string(), w))
-        .collect();
-    crate::services::image_set::sizes(&cells, tokens)
+    let width = super::spread::stored_cell_width(spread, cell_width, gather);
+    CellSizes::new(
+        region,
+        width.resolve(&cell_settings(spread.name(), &settings), tokens),
+    )
 }
 
 /// Plan one gather page's spread.
@@ -856,11 +869,8 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
             Value::from(title_text.unwrap_or(input.gather_label)),
         );
     }
-    let cell_widths = spread
-        .cell_widths(&cell_settings(spread.name(), &settings), input.tokens)
-        .into_iter()
-        .map(|(bp, w)| (bp.as_str().to_string(), w))
-        .collect();
+    let cell_widths = super::spread::stored_cell_width(spread, input.cell_width, input.gather)
+        .resolve(&cell_settings(spread.name(), &settings), input.tokens);
     SpreadTree {
         spread: spread.name().to_string(),
         gather: input.gather.to_string(),
@@ -885,7 +895,8 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         footer_html: input.footer_html.filter(|h| !h.trim().is_empty()),
         summary,
         empty,
-        empty_text: input.empty_text.filter(|t| !t.trim().is_empty()),
+        empty_html: input.empty_html.filter(|t| !t.trim().is_empty()),
+        filtered: input.filtered,
         hidden,
         pager,
         cell_widths,
@@ -896,6 +907,56 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
             format!("spread:{}", spread.name()),
         ],
     }
+}
+
+/// A key over every input [`plan_spread`] reads and the context its rows
+/// were drawn in, for a fragment cache, as [`super::plan::cache_key`] is for
+/// one item. Two pages of a gather that differ in how many rows a visitor
+/// asked for (`pager.per_page`, and `all` with the total), in whether a
+/// filter emptied them, or in the width of a cell have different keys, even
+/// where their rows are the same. `query` is the gather as it is stored,
+/// which the wrapper template reads whole: its description and its last save
+/// are in the key with the rest of it. `language` is the page's, whose words the
+/// wrapper's own texts (the empty ones, the pager's) are in. The exposed form
+/// is no part of the fragment: it is drawn for each request. Computed only
+/// when asked for.
+pub fn cache_key(
+    input: &SpreadInput<'_>,
+    query: &crate::gather::GatherQuery,
+    context: &super::plan::Context,
+    language: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let material = serde_json::json!({
+        "spread": input.spread.name(),
+        "settings": input.settings,
+        "cell_width": super::spread::stored_cell_width(input.spread, input.cell_width, input.gather),
+        "tokens": input.tokens,
+        "gather": input.gather,
+        "query": query,
+        "instance": input.instance,
+        "rows": input.rows,
+        "fields_rows": input.fields_rows,
+        "columns": input.columns,
+        "grouping": input.grouping,
+        "preset_groups": input.preset_groups,
+        "wrapper": input.wrapper,
+        "title": input.title,
+        "header": input.header_html,
+        "footer": input.footer_html,
+        "empty": input.empty_html,
+        "filtered": input.filtered,
+        "pager": input.pager,
+        "heading_level": input.heading_level,
+        "extra_classes": input.extra_classes,
+        "gather_label": input.gather_label,
+        "context": context,
+        "language": language,
+        "theme_settings": context.theme_settings.as_deref(),
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(material.to_string().as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 /// The kernel behaviour an interactive spread is enhanced by: the same
@@ -1056,6 +1117,7 @@ mod tests {
         SpreadInput {
             spread,
             settings,
+            cell_width: None,
             tokens,
             gather: "g.one",
             instance: None,
@@ -1068,7 +1130,8 @@ mod tests {
             title: Some("Posts".into()),
             header_html: Some("<p>Head</p>".into()),
             footer_html: None,
-            empty_text: None,
+            empty_html: None,
+            filtered: false,
             pager: PagerInput {
                 kind: Some(PagerKind::Full),
                 page: 2,
@@ -1235,9 +1298,9 @@ mod tests {
         assert_eq!(
             tree.cell_widths,
             [
-                ("base".to_string(), "100vw".to_string()),
-                ("md".to_string(), "50.00vw".to_string()),
-                ("lg".to_string(), "33.33vw".to_string())
+                (0, Fraction::FULL),
+                (768, Fraction::one_of(2)),
+                (1024, Fraction::one_of(3))
             ]
         );
 
@@ -1264,7 +1327,7 @@ mod tests {
         // Its one slide is the row's whole width, whatever `per_view` says.
         assert_eq!(
             tree.cell_widths,
-            [("base".to_string(), "100vw".to_string())],
+            [(0, Fraction::FULL)],
             "a fade's cells are one per view"
         );
     }
@@ -1465,6 +1528,104 @@ mod tests {
         assert_eq!(tree.sections.len(), 2);
         assert_eq!(tree.sections[0].rows.len(), 2);
         assert!(tree.sections[1].headings.is_empty());
+    }
+
+    #[test]
+    fn the_page_size_the_filter_and_the_cell_are_in_the_fragment_key() {
+        use crate::display::plan::Context;
+        use crate::gather::GatherQuery;
+        let query = GatherQuery::default();
+        let grid = find(GRID).unwrap();
+        let tokens = ThemeTokens::default();
+        let wrapper = WrapperConfig::default();
+        let settings = serde_json::json!({});
+        let own = serde_json::json!("1/2");
+        let legacy = serde_json::json!("100vw / columns");
+        let base = || {
+            input(
+                grid,
+                &settings,
+                &tokens,
+                &wrapper,
+                &[],
+                vec![row(0, vec![])],
+            )
+        };
+        let key = |input: &SpreadInput<'_>| cache_key(input, &query, &Context::default(), "en");
+        let plain = key(&base());
+        assert_eq!(plain, key(&base()));
+
+        let mut larger = base();
+        larger.pager.per_page = 50;
+        assert_ne!(plain, key(&larger), "the same rows on a larger page");
+        let mut filtered = base();
+        filtered.filtered = true;
+        assert_ne!(plain, key(&filtered));
+        let mut narrow = base();
+        narrow.cell_width = Some(&own);
+        assert_ne!(plain, key(&narrow));
+        // The free text the grammar replaced means what the grid's own does.
+        let mut same = base();
+        same.cell_width = Some(&legacy);
+        assert_eq!(plain, key(&same));
+
+        // The wrapper prints the gather's description, which is no input of
+        // the plan.
+        let described = GatherQuery {
+            description: Some("Every talk of the year".into()),
+            ..GatherQuery::default()
+        };
+        assert_ne!(
+            plain,
+            cache_key(&base(), &described, &Context::default(), "en")
+        );
+
+        // The region the cell is in reaches the key through the context.
+        let sizes = |region| Some(cell_sizes(grid, &settings, None, &tokens, "g.one", region));
+        let context = |region| Context {
+            image_sizes: sizes(region),
+            ..Context::default()
+        };
+        assert_ne!(
+            cache_key(&base(), &query, &context(ContentRegion::viewport()), "en"),
+            cache_key(
+                &base(),
+                &query,
+                &context(ContentRegion::page(Some(1200), &[(769, 340)])),
+                "en",
+            ),
+        );
+        let card = Context {
+            card_link: true,
+            ..Context::default()
+        };
+        assert_ne!(plain, cache_key(&base(), &query, &card, "en"));
+        assert_ne!(
+            plain,
+            cache_key(&base(), &query, &Context::default(), "it"),
+            "the wrapper's own words are in the page's language"
+        );
+    }
+
+    #[test]
+    fn a_filtered_empty_spread_is_told_from_one_with_no_content() {
+        let list = find(crate::display::spread::LIST).unwrap();
+        let tokens = ThemeTokens::default();
+        let wrapper = WrapperConfig::default();
+        let settings = serde_json::json!({});
+        let mut nothing = input(list, &settings, &tokens, &wrapper, &[], Vec::new());
+        nothing.empty_html = Some(" ".into());
+        let tree = plan_spread(nothing);
+        assert!(tree.empty && !tree.filtered && tree.empty_html.is_none());
+        let mut none_match = input(list, &settings, &tokens, &wrapper, &[], Vec::new());
+        none_match.filtered = true;
+        none_match.empty_html = Some("<p>Try fewer filters.</p>".into());
+        let tree = plan_spread(none_match);
+        assert!(tree.empty && tree.filtered);
+        assert_eq!(
+            tree.empty_html.as_deref(),
+            Some("<p>Try fewer filters.</p>")
+        );
     }
 
     #[test]

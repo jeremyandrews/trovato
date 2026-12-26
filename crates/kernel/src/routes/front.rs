@@ -116,6 +116,7 @@ pub(crate) async fn render_front_page(
         &mut context,
         "/",
         Some(&sections),
+        None,
     )
     .await;
     let (content, headings) = sections.into_parts();

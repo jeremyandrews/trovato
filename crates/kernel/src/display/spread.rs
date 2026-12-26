@@ -6,8 +6,8 @@
 //! drawn (`lens`, `fields` or `both`), its settings schema in the shared
 //! kinds ([`crate::settings_schema`]), its template under `spreads/`, its
 //! stylesheets, at most one same origin ES module, the classes it may add,
-//! and `cell_width`, an expression over its settings giving one cell's width
-//! per breakpoint (for image `sizes`, read by image sets, B478h).
+//! and `cell_width`, one cell's part of the content region, in the closed
+//! grammar of [`super::cell_width`] (for image `sizes`).
 //!
 //! The kernel's declarations are compiled in from `crates/kernel/spreads/`,
 //! the way the standard page builder components are, and read with
@@ -34,7 +34,9 @@ use crate::gather::types::{
 use crate::settings_schema::constraint::Constraint;
 use crate::settings_schema::kind::RawField;
 use crate::settings_schema::{RawSettingsSchema, SettingsSchema, ValidationContext};
-use crate::theme::tokens::{Breakpoint, ThemeTokens};
+use crate::theme::tokens::ThemeTokens;
+
+use super::cell_width::CellWidth;
 
 /// The `list` spread.
 pub const LIST: &str = "list";
@@ -112,7 +114,7 @@ struct RawSpread {
     module: Option<String>,
     #[serde(default)]
     classes: Vec<String>,
-    cell_width: String,
+    cell_width: Value,
     #[serde(default = "yes")]
     offered: bool,
     #[serde(default)]
@@ -123,31 +125,6 @@ struct RawSpread {
 
 fn yes() -> bool {
     true
-}
-
-/// One cell's width as `cell_width` declares it: the viewport width,
-/// divided by an integer setting (plain or `responsive`) when one is named.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CellWidth {
-    /// The setting the width is divided by, if any.
-    pub divided_by: Option<String>,
-}
-
-impl CellWidth {
-    /// Read `100vw` or `100vw / <setting>`.
-    fn parse(text: &str) -> Result<Self, String> {
-        let mut parts = text.split('/').map(str::trim);
-        if parts.next() != Some("100vw") {
-            return Err(format!(
-                "cell_width '{text}' must be 100vw, or 100vw / <an integer setting>"
-            ));
-        }
-        let divided_by = parts.next().map(str::to_string);
-        if parts.next().is_some() {
-            return Err(format!("cell_width '{text}' divides more than once"));
-        }
-        Ok(Self { divided_by })
-    }
 }
 
 /// One spread: its name, what it draws and its settings.
@@ -269,37 +246,6 @@ impl Spread {
     pub fn module_url(&self) -> Option<String> {
         self.module.as_deref().map(|m| self.asset_url(m))
     }
-
-    /// One cell's width at each breakpoint `settings` sets, for image
-    /// `sizes`: `100vw`, or `100vw` divided by the named setting's value
-    /// there (`33.33vw` for 3 columns).
-    pub fn cell_widths(
-        &self,
-        settings: &Map<String, Value>,
-        tokens: &ThemeTokens,
-    ) -> Vec<(Breakpoint, String)> {
-        let Some(name) = &self.cell_width.divided_by else {
-            return vec![(Breakpoint::Base, "100vw".to_string())];
-        };
-        let value = settings.get(name).cloned().unwrap_or(Value::Null);
-        let per_breakpoint = if value.is_object() {
-            crate::settings_schema::resolve_responsive(&value, tokens)
-        } else {
-            vec![(Breakpoint::Base, value)]
-        };
-        per_breakpoint
-            .into_iter()
-            .map(|(bp, v)| {
-                let n = v.as_u64().unwrap_or(1).max(1);
-                let width = if n == 1 {
-                    "100vw".to_string()
-                } else {
-                    format!("{:.2}vw", 100.0 / n as f64)
-                };
-                (bp, width)
-            })
-            .collect()
-    }
 }
 
 /// Where spread declarations come from: the kernel's compiled in set, or
@@ -393,26 +339,7 @@ fn parse(source: &SpreadSource, file: &str, text: &str) -> Result<Spread, String
         &raw.classes,
     )
     .map_err(|e| e.to_string())?;
-    let cell_width = CellWidth::parse(&raw.cell_width)?;
-    if let Some(setting) = &cell_width.divided_by {
-        let integer = schema.setting(setting).is_some_and(|s| {
-            use crate::settings_schema::FieldKind;
-            match &s.kind {
-                FieldKind::Integer { .. } => true,
-                FieldKind::Number { integer, .. } => *integer,
-                FieldKind::Responsive { of } => matches!(
-                    of.as_ref(),
-                    FieldKind::Integer { .. } | FieldKind::Number { integer: true, .. }
-                ),
-                _ => false,
-            }
-        });
-        if !integer {
-            return Err(format!(
-                "cell_width divides by '{setting}', which is not an integer setting"
-            ));
-        }
-    }
+    let cell_width = CellWidth::parse(&raw.cell_width, &schema)?;
     let template = match raw.template {
         Some(t) if t.starts_with("spreads/") && t.ends_with(".html") => t,
         Some(t) => return Err(format!("template '{t}' is not under spreads/")),
@@ -786,6 +713,24 @@ fn row_plan(row: &RowChoice) -> Option<RowPlan> {
     })
 }
 
+/// The cell width a gather's rows are read with: its own `stored` one,
+/// else the spread's. A stored value the grammar cannot read, and that is
+/// not the free text the grammar replaced either, is the full content
+/// width, with one warning naming the gather.
+pub fn stored_cell_width(spread: &Spread, stored: Option<&Value>, gather: &str) -> CellWidth {
+    let Some(stored) = stored else {
+        return spread.cell_width().clone();
+    };
+    CellWidth::parse_stored(stored, spread.schema()).unwrap_or_else(|problem| {
+        crate::settings_schema::log_once(
+            &format!("gather_display:{gather}"),
+            "cell_width",
+            &format!("{problem}; the full content width is used"),
+        );
+        CellWidth::FULL
+    })
+}
+
 /// The spread a stored `format` is read as when the display names none.
 pub fn spread_for_format(format: &DisplayFormat) -> &'static str {
     match format {
@@ -822,6 +767,8 @@ pub fn validate_display(
             errors.extend(check_row(row, None, query));
         }
         errors.extend(check_wrapper(display));
+        errors.extend(check_choices(display, query));
+        errors.extend(check_cell_width(display, effective(query).spread));
         return errors;
     };
     let Some(spread) = find(&choice.name).filter(|s| s.offered()) else {
@@ -859,8 +806,50 @@ pub fn validate_display(
         errors.extend(check_row(row, Some(spread), query));
     }
     errors.extend(check_wrapper(display));
+    errors.extend(check_choices(display, query));
+    errors.extend(check_cell_width(display, spread));
     display.format = format_for(&choice.name);
     errors
+}
+
+/// The problems of what a display offers and says around its rows: the page
+/// sizes a visitor may choose, and the translations of its empty texts.
+fn check_choices(display: &mut QueryDisplay, query: &GatherQuery) -> Vec<String> {
+    let exposed: Vec<&str> = query
+        .definition
+        .filters
+        .iter()
+        .filter(|f| f.exposed)
+        .map(|f| f.field.as_str())
+        .collect();
+    let mut errors = crate::gather::page_size::check(display, &exposed);
+    for (language, texts) in &display.layout.translations {
+        if crate::models::language::validate_language_id(language).is_err() {
+            errors.push(format!("translations: '{language}' is no language code"));
+        }
+        for key in texts.keys() {
+            if !matches!(key.as_str(), "empty_text" | "no_matches_text") {
+                errors.push(format!(
+                    "translations.{language}: '{key}' is not empty_text or no_matches_text"
+                ));
+            }
+        }
+    }
+    errors
+}
+
+/// A stored `cell_width`'s problem, if any; one that has none is rewritten
+/// in the grammar, so the free text it replaced leaves the store on the
+/// gather's next save.
+fn check_cell_width(display: &mut QueryDisplay, spread: &Spread) -> Option<String> {
+    let stored = display.layout.cell_width.as_ref()?;
+    match CellWidth::parse_stored(stored, spread.schema()) {
+        Ok(width) => {
+            display.layout.cell_width = Some(width.into());
+            None
+        }
+        Err(problem) => Some(problem),
+    }
 }
 
 /// A stored `row`'s problems.
@@ -870,6 +859,9 @@ fn check_row(row: &RowChoice, spread: Option<&Spread>, query: &GatherQuery) -> V
         (Some(_), Some(_)) => errors.push("row names both a lens and fields".to_string()),
         (None, None) => errors.push("row names neither a lens nor fields".to_string()),
         _ => {}
+    }
+    if row.card_link && row.lens.is_none() {
+        errors.push("row card_link needs a lens: only a card can be one link".to_string());
     }
     for lens in row.lens.iter().chain(row.first.as_ref().map(|f| &f.lens)) {
         if !super::lens::is_lens_name(lens) {
@@ -998,7 +990,7 @@ mod tests {
 
     #[test]
     fn two_plugins_declaring_one_name_both_lose_it() {
-        let text = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"100vw\"\n";
+        let text = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"1/1\"\n";
         let plugin = |name: &str| SpreadSource {
             origin: format!("plugin {name}"),
             plugin: Some(name.into()),
@@ -1023,7 +1015,7 @@ mod tests {
 
     #[test]
     fn a_plugin_spread_serves_its_assets_from_its_own_static_directory() {
-        let text = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"100vw\"\nstylesheets = [\"css/strip.css\"]\nmodule = \"js/strip.js\"\n";
+        let text = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"1/1\"\nstylesheets = [\"css/strip.css\"]\nmodule = \"js/strip.js\"\n";
         let (spreads, errors) = load(&[SpreadSource {
             origin: "plugin a".into(),
             plugin: Some("a".into()),
@@ -1046,7 +1038,7 @@ mod tests {
 
     #[test]
     fn unknown_keys_and_bad_paths_are_refused() {
-        let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"100vw\"\n";
+        let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"1/1\"\n";
         let one = |extra: &str| {
             load(&[SpreadSource {
                 origin: "t".into(),
@@ -1062,17 +1054,14 @@ mod tests {
         let (_, errors) = load(&[SpreadSource {
             origin: "t".into(),
             plugin: None,
-            files: vec![(
-                "x.spread.toml".into(),
-                base.replace("100vw", "100vw / nothing"),
-            )],
+            files: vec![("x.spread.toml".into(), base.replace("1/1", "1/nothing"))],
         }]);
         assert!(errors[0].contains("not an integer setting"), "{errors:?}");
     }
 
     #[test]
     fn a_spread_is_drawn_through_the_template_it_declares() {
-        let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"100vw\"\n";
+        let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"1/1\"\n";
         let (spreads, errors) = load(&[SpreadSource {
             origin: "t".into(),
             plugin: None,
@@ -1125,18 +1114,52 @@ mod tests {
     fn the_grid_cell_width_divides_by_its_columns() {
         let grid = find(GRID).unwrap();
         let settings = grid.schema().defaults();
-        let widths = grid.cell_widths(&settings, &ThemeTokens::default());
-        let as_text: Vec<(String, String)> = widths
+        let widths = grid
+            .cell_width()
+            .resolve(&settings, &ThemeTokens::default());
+        let as_text: Vec<(u32, String)> = widths
             .into_iter()
-            .map(|(b, w)| (b.as_str().to_string(), w))
+            .map(|(px, f)| (px, f.to_string()))
             .collect();
         assert_eq!(
             as_text,
             [
-                ("base".to_string(), "100vw".to_string()),
-                ("md".to_string(), "50.00vw".to_string()),
-                ("lg".to_string(), "33.33vw".to_string()),
+                (0, "1/1".to_string()),
+                (768, "1/2".to_string()),
+                (1024, "1/3".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_stored_cell_width_is_read_leniently_and_saved_in_the_grammar() {
+        let grid = find(GRID).unwrap();
+        let read = |v: Value| stored_cell_width(grid, Some(&v), "news");
+        assert_eq!(&stored_cell_width(grid, None, "news"), grid.cell_width());
+        assert_eq!(read(serde_json::json!("100vw")), CellWidth::FULL);
+        assert_eq!(
+            read(serde_json::json!("100vw / columns")),
+            CellWidth::PerSetting("columns".into())
+        );
+        // Neither the grammar nor what it replaced: the full content width.
+        assert_eq!(read(serde_json::json!("calc(50% - 1em)")), CellWidth::FULL);
+
+        let mut query = GatherQuery::default();
+        query.definition.base_table = "item".to_string();
+        let save = |width: Value| {
+            let mut display = QueryDisplay::default();
+            display.layout.spread = Some(SpreadChoice {
+                name: GRID.to_string(),
+                settings: serde_json::json!({}),
+            });
+            display.layout.cell_width = Some(width);
+            let errors = validate_display(&mut display, &query, &ThemeTokens::default());
+            (errors, display.layout.cell_width)
+        };
+        let (errors, stored) = save(serde_json::json!("100vw / columns"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(stored, Some(serde_json::json!("1/columns")));
+        let (errors, _) = save(serde_json::json!("33%"));
+        assert!(errors[0].contains("cell_width '33%'"), "{errors:?}");
     }
 }

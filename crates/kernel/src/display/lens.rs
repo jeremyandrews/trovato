@@ -232,6 +232,22 @@ impl Layout {
         }
     }
 
+    /// The part of the lens's width `region` is drawn in, and the viewport
+    /// width in pixels from which it is; `None` where it is all of it. What
+    /// `.lens-layout` in `static/css/base.css` lays out, which stacks every
+    /// region up to 768 pixels. A plugin layout's regions count as all of
+    /// it: its stylesheet, not the kernel, decides how they sit.
+    pub(crate) fn column(&self, region: &str) -> Option<(u32, super::cell_width::Fraction)> {
+        use super::cell_width::Fraction;
+        const BESIDE_FROM: u32 = 769;
+        let part = match (self, region) {
+            (Layout::MediaLeft, "media") | (Layout::TwoColumn, "aside") => Fraction::new(1, 3),
+            (Layout::MediaLeft, _) | (Layout::TwoColumn, "body") => Fraction::new(2, 3),
+            _ => return None,
+        };
+        Some((BESIDE_FROM, part))
+    }
+
     /// The region a field with none named goes in: `body`, or a plugin
     /// layout's first region when it has no `body`.
     pub fn default_region(&self) -> &'static str {

@@ -625,7 +625,7 @@ static LOGGED: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<
 
 /// Log a lenient read's replacement once per owner, setting and message.
 /// Past [`LOGGED_CAP`] distinct warnings no new one is logged.
-fn log_once(owner: &str, setting: &str, message: &str) {
+pub(crate) fn log_once(owner: &str, setting: &str, message: &str) {
     let cut = |s: &str| s.chars().take(LOGGED_NAME_CHARS).collect::<String>();
     let (owner, setting) = (cut(owner), cut(setting));
     let key = format!("{owner}\u{0}{setting}\u{0}{message}");
