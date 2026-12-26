@@ -214,7 +214,7 @@ for (const width of WIDTHS) {
       await expectRoute(map, 'About 45 min by car');
       await pin(map, 'Volterra').click();
       await expect(map.locator('.leaflet-popup')).toBeVisible();
-      await page.keyboard.press('Escape');
+      await map.locator('.leaflet-popup-close-button').click();
       await expect(map.locator('.leaflet-popup')).toHaveCount(0);
       await pin(map, 'Monteriggioni').hover();
       await expectRoute(map, 'About 1 h 10 min by car, 28 km');

@@ -243,7 +243,10 @@ mod tests {
             drive_of(json!({ "route": route, "minutes": 70, "km": { "value": 61.6 } })).unwrap();
         assert_eq!((full.total, full.hours, full.minutes), (70, 1, 10));
         assert_eq!(full.distance, Some(62));
-        assert_eq!(full.line.as_deref(), Some(route.as_str()));
+        assert_eq!(
+            full.line.as_deref(),
+            Some(r#"{"type":"LineString","coordinates":[[11,43],[11.1,43.1]]}"#)
+        );
         // Rounded, and never "0 min".
         assert_eq!(drive_of(json!({ "minutes": 0.2 })).unwrap().total, 1);
         assert_eq!(drive_of(json!({ "minutes": 59.6 })).unwrap().hours, 1);

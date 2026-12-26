@@ -330,10 +330,10 @@ const START: &str = " data-origin-latitude=\"43.4703\" data-origin-longitude=\"1
 
 /// The stored route to the `n`th place, as its element's attributes, and its
 /// time in words. The first place has none; the second's is written latitude
-/// first with a point out of range, so it is no route and is not drawn.
+/// first, which puts its points out of range, so it is not drawn.
 fn drive(n: usize) -> (String, &'static str) {
     let (line, minutes, distance, time) = match n {
-        1 => ("[[43.4703,11.0436],[143.548,11.041]]", 12, "", ""),
+        1 => ("[[35.68,139.76],[35.7,139.8]]", 12, "", ""),
         2 => (
             "[[11.0436,43.4703],[11.12,43.44],[11.17,43.40],[11.2235,43.3896]]",
             70,

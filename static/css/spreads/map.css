@@ -76,6 +76,8 @@
     color: var(--surface, #fff);
 }
 
+.map-list__time { margin: 0.5rem 0 0; }
+
 .map-list__actions {
     display: flex;
     flex-wrap: wrap;

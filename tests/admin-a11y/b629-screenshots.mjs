@@ -36,13 +36,15 @@ const pin = (page, name) => page.locator('.map__marker').filter({ hasText: name 
 for (const [name, { width, town, by, ...options }] of Object.entries({
   'route-on-hover-1440': { width: 1440, town: 'Siena', by: 'hover' },
   'route-after-tap-390': { width: 390, town: 'Volterra', by: 'tap', hasTouch: true },
-  'route-dark-1440': { width: 1440, town: 'Siena', by: 'hover', colorScheme: 'dark' },
+  'route-dark-1440': { width: 1440, town: 'Siena', by: 'hover', dark: true },
   'full-page-1440': { width: 1440, town: 'Monteriggioni', by: 'hover', fullPage: true },
 })) {
-  const { fullPage = false, ...context } = options;
+  const { fullPage = false, dark = false, ...context } = options;
   const visit = await browser.newContext({ viewport: { width, height: width < 768 ? 844 : 900 }, ...context });
   const page = await visit.newPage();
   await page.goto(`${BASE}/gather/b629_places`, { waitUntil: 'networkidle' });
+  // The reader's own choice: the site's default is light whatever the device.
+  if (dark) await page.getByRole('radio', { name: 'Dark' }).check();
   await pin(page, town).waitFor();
   await page.locator('.map__canvas').scrollIntoViewIfNeeded();
   await settle(page);
