@@ -615,7 +615,8 @@ plans to publish nothing if there is any conflict.
 `deletions` (each entry with a `key` and an `outcome` of `publishes`,
 `removed` or `held_back`; each deletion with `takes_with_aliases` and
 `takes_with_menu_links`), `conflicts` (`code` of `cross_stage`,
-`live_modified` or `missing_target`, `entity_key`, `label`, `other_stage`,
+`live_modified`, `missing_target` or `needed_by_skipped`, `entity_key`,
+`label`, `other_stage`,
 `live_changed_at`, `live_changed_by`, `choice`, `skip_keeps`,
 `overwrite_loses`), `held_back` (`key`, `reason`, `detail`), `counts` and
 `fingerprint`.

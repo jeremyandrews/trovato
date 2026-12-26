@@ -100,6 +100,13 @@ sentence and offers two choices:
 - *Overwrite*, followed by what you would lose, such as the Live edit someone
   made after you staged yours.
 
+Skipping a URL alias or menu link that was edited on Live also keeps the page
+it leads to. If the same stage deletes that page, the deletion is held back,
+even when you chose Overwrite for the page, because deleting it would take the
+alias or menu link with it. The review names the alias or menu link the page
+is kept for; choose Overwrite for both to delete them together. When a kept
+menu link goes through one of the page's aliases, that alias stays too.
+
 One choice covers everything in conflict about one change: an edit of a Live
 item that Live and another stage both changed is one decision, and its
 sentence says both.
@@ -194,7 +201,11 @@ conflict. That covers an item edited on Live, an alias or menu link edited in
 place, and an alias or menu link added to an item the undo would remove.
 *Skip*, the default, keeps what Live has now; *Overwrite* puts back what was
 there before the publish and says what is lost. A later edit is never thrown
-away unless you choose Overwrite.
+away unless you choose Overwrite for it. An alias or menu link you skip keeps
+its page as well, so a page the publish made stays on Live until you choose
+Overwrite for both:
+
+![Overwrite chosen for the page, Skip for its edited alias](screenshots/b400f/02-undo-review-page-kept.png)
 
 ![The undo, with a later Live edit to decide](screenshots/B432/03-undo-confirm-conflict.png)
 

@@ -279,6 +279,26 @@ code that only follows it.
   that path, and the staged menu links to it, on the stage, even when the
   same publish deletes the item it points at. Skip applies to every conflict
   reported, the held references included.
+- **Skip of a Live alias or menu link holds its item** (B400f). A stage may
+  delete an item and, separately, an alias or menu link that leads to it. When
+  the row was edited on Live since, it is a conflict of its own (section 14),
+  and an editor may Skip it while the item's deletion goes ahead. Deleting the
+  item removes every alias and menu link that leads to it, so the skipped row
+  went with it, whatever the review page promised: `cascade_of_deletions` left
+  out the staged rows a resolution skips and never looked at the Live ones.
+  Keeping the row alone would leave it leading to nothing, so the item's
+  deletion is held back instead, whatever its own resolution, and reported as
+  `NeededBySkipped` with the rows it is kept for. The item is then planned as
+  skipped: its pending revision, its staged aliases and menu links and the
+  links under those stay on the stage, and everything that leads to it on Live
+  stays there. "Leads to" is what the item's deletion would have removed: an
+  alias to it, a menu link to it, or a menu link to one of its aliases. In the
+  last case the stage's own deletion of that alias is held too, since the kept
+  link goes through it. The rule reads the recorded deletion of the item, so it
+  is the same whether that deletion was by revision or by time, and whether the
+  item was itself overwritten, skipped or not in conflict. A deletion the stage
+  recorded of another alias or menu link of the item is a request of its own
+  and runs, unless that row is skipped.
 - **Overwrite** publishes the entity: the last publish wins. Since B429 a
   `PerEntity` resolution that does not name a conflicted entity skips it
   (section 10); before, it overwrote it.
@@ -310,7 +330,10 @@ over random snapshots and resolutions; run at 10,000 cases each):
 1. steps run in phase order and each step's reference is on Live or put
    there by an earlier step;
 2. Cancel with any conflict yields no steps, and only Cancel cancels;
-3. a skipped entity and its dependents appear in no step;
+3. a skipped entity and its dependents appear in no step, a skipped Live
+   alias or menu link included, whatever deletes it; what a skipped Live row
+   leads to stays on Live, and an item deletion is held for that reason only
+   when a skipped row needs it (B400f);
 4. every entity touched by another stage or changed on Live after staging
    is reported (checked against an independent oracle);
 5. every step names an entity of the stage: a staged row, a deletion it
@@ -345,14 +368,15 @@ resolution, and describes it (`stage/review.rs`, all of it serde):
   deletion listing the Live aliases and menu links it takes with it (from the
   plan's dependent delete steps);
 - conflicts, each with a stable `code` (`cross_stage`, `live_modified`,
-  `missing_target`), the `entity_key` an Overwrite names (`type:id`, as
+  `missing_target`, `needed_by_skipped`), the `entity_key` an Overwrite names (`type:id`, as
   `ConflictResolution` reads it), a label, the other stage by name only when
   the viewer holds `use stages` (otherwise "another stage"), when Live
   changed and who changed it when its current revision records the author,
   and two sentences: what Skip keeps and what Overwrite loses ("Overwrite
   replaces the Live edit Anna made on 1 December.");
 - held back: every entry that will not publish, and why (`skipped`,
-  `missing_target`, `depends_on_skipped`, or `cancelled`);
+  `missing_target`, `needed_by_skipped`, `depends_on_skipped`, or
+  `cancelled`);
 - counts, and a `fingerprint`.
 
 Every entry carries a `key` (`item:{id}`, `url_alias:{id}`,
@@ -764,7 +788,8 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   delete itself, as it was. `Deletion::UrlAlias` and `Deletion::MenuLink`
   may carry `base` too (`stage_deletion.base_version`), with the current
   versions in `LiveState::rows`: a row whose version differs is a
-  `live_modified` conflict of its own, and Skip keeps it. Without a base a
+  `live_modified` conflict of its own, and Skip keeps it, with the item it
+  leads to when the stage deletes that item (section 9, B400f). Without a base a
   deletion is decided as before, and serializes as before. The properties
   `every_live_modified_item_has_a_cause`, `every_live_modified_row_has_a_cause`
   and `a_changed_row_goes_only_by_an_overwrite`, with the existing conflict

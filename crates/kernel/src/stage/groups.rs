@@ -709,6 +709,10 @@ impl StageReview {
                     "It points at {}, which will not be on Live.",
                     c.target.as_deref().unwrap_or("something")
                 ),
+                ConflictCode::NeededBySkipped => {
+                    let rows = c.target.as_deref().unwrap_or("a skipped entry");
+                    format!("Skip keeps {rows} on Live, leading to it, so it stays on Live too.")
+                }
             };
             let loses = c
                 .overwrite_loses

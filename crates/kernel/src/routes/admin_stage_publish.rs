@@ -951,7 +951,8 @@ async fn undo_page(
     );
     context.insert("summary", &summary);
     // Held back for a reason other than the decision asked above: a skipped
-    // conflict and what waits on it go back once the conflict is overwritten.
+    // conflict and what waits on it, or is needed by it, go back once the
+    // conflict is overwritten.
     let cannot_go_back = held_back
         .iter()
         .filter(|h| {
@@ -959,6 +960,7 @@ async fn undo_page(
                 h.reason,
                 crate::stage::review::HeldReason::Skipped
                     | crate::stage::review::HeldReason::DependsOnSkipped
+                    | crate::stage::review::HeldReason::NeededBySkipped
             )
         })
         .count();

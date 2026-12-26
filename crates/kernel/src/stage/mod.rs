@@ -125,6 +125,15 @@ pub enum ConflictType {
         /// The path it points at.
         target: String,
     },
+    /// A deletion the publish holds back, whatever its own resolution: a
+    /// Live URL alias or menu link the resolution skips leads to what it
+    /// would delete, so deleting it would take that row away or leave it
+    /// leading nowhere (B400f). It stays on Live, and the deletion on its
+    /// stage.
+    NeededBySkipped {
+        /// The skipped rows, as `entity_type:entity_id`.
+        rows: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for ConflictType {
@@ -147,6 +156,13 @@ impl std::fmt::Display for ConflictType {
                 write!(
                     f,
                     "points at {target}, which will not be on live; held on the stage"
+                )
+            }
+            ConflictType::NeededBySkipped { rows } => {
+                write!(
+                    f,
+                    "not deleted: skipped on live and leading to it: {}",
+                    rows.join(", ")
                 )
             }
         }

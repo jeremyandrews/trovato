@@ -20,6 +20,14 @@
 //!   Live plus the steps before it.
 //! - `Cancel` with any conflict yields no steps.
 //! - A skipped entity, and every entity that depends on it, appears in no step.
+//!   That holds for a Live alias or menu link too (B400f): when the resolution
+//!   skips one, the deletion of the item it leads to is held back and
+//!   reported ([`ConflictType::NeededBySkipped`]) and the item is planned as
+//!   skipped, because deleting the item would take the row with it. The
+//!   stage's own deletion of an alias a skipped menu link goes through to
+//!   that item is held the same way. A deletion the stage recorded of another
+//!   alias or link of a skipped item is a request of its own, not a
+//!   dependent: it runs unless that row is skipped.
 //! - Every staged or deleted entity also touched by another stage, or changed
 //!   on Live after it was staged, is reported as a conflict.
 //! - Every step names an entity of the stage: a staged entity, a pending
@@ -478,14 +486,28 @@ pub const MENU_LINK: &str = "menu_link";
 
 /// Decide a publish: the conflicts, and either a cancel or the ordered writes.
 ///
-/// The resolution applies to every conflict reported, the held references
-/// included: the references held under the snapshot's own conflicts are
-/// found first, and the dependents are then planned again with whatever the
-/// resolution skips among all of them. Held references never name an item,
-/// so the items phase is the same in both passes.
+/// What the snapshot's own conflicts skip is found first, and with it the
+/// deletions a skipped Live row needs held ([`needed_by_skipped`]), which are
+/// planned as skipped whatever the resolution says of them. The resolution
+/// applies to every conflict reported, the held references included: the
+/// references held under those are found next, and the dependents are then
+/// planned again with whatever the resolution skips among all of them. Held
+/// references never name an item, so the items phase is the same in both
+/// passes.
 pub fn plan_publish(snapshot: &PublishSnapshot, resolution: &ConflictResolution) -> PublishPlan {
     let mut conflicts = detect_conflicts(snapshot);
-    let first_skipped = skipped_entities(&conflicts, resolution);
+    let needed = needed_by_skipped(snapshot, &skipped_entities(&conflicts, resolution));
+    let needed_keys: BTreeSet<(String, String)> = needed
+        .iter()
+        .map(|c| (c.entity_type.clone(), c.entity_id.clone()))
+        .collect();
+    conflicts.extend(needed);
+    let unwritten = |conflicts: &[ConflictInfo]| {
+        let mut skipped = skipped_entities(conflicts, resolution);
+        skipped.extend(needed_keys.iter().cloned());
+        skipped
+    };
+    let first_skipped = unwritten(&conflicts);
     let items = plan_items(snapshot, &first_skipped);
     let first = plan_dependents(snapshot, &first_skipped, &items);
     conflicts.extend(first.held.iter().cloned());
@@ -494,7 +516,7 @@ pub fn plan_publish(snapshot: &PublishSnapshot, resolution: &ConflictResolution)
         return PublishPlan::Cancelled { conflicts };
     }
     // A second pass only when the resolution skips a held reference.
-    let skipped = skipped_entities(&conflicts, resolution);
+    let skipped = unwritten(&conflicts);
     let dependents = if skipped == first_skipped {
         first
     } else {
@@ -943,7 +965,113 @@ fn alias_skipped(skipped: &BTreeSet<(String, String)>, alias: &str) -> bool {
     skipped.contains(&(URL_ALIAS.to_string(), alias.to_string()))
 }
 
+/// The deletions the publish holds back because a skipped Live row needs
+/// what they delete (B400f), each as the conflict that reports it.
+///
+/// An item the stage deletes is needed when its delete would take a Live
+/// alias or menu link in `skipped` with it ([`cascade_of_deletions`]): an
+/// alias to it, a menu link to it, or a menu link to one of its aliases. A
+/// Live alias of such an item that the stage deletes itself is needed when a
+/// skipped menu link goes through it. `skipped` holds what the resolution
+/// skips of the snapshot's own conflicts; under Cancel it is empty, and so is
+/// this.
+fn needed_by_skipped(
+    snapshot: &PublishSnapshot,
+    skipped: &BTreeSet<(String, String)>,
+) -> Vec<ConflictInfo> {
+    let live_items: HashMap<Uuid, &LiveItem> =
+        snapshot.live.items.iter().map(|l| (l.id, l)).collect();
+    let skips = |entity: &str, id: Uuid| skipped.contains(&(entity.to_string(), id.to_string()));
+    let skipped_aliases: BTreeSet<Uuid> = snapshot
+        .live
+        .aliases
+        .iter()
+        .map(|a| a.id)
+        .filter(|id| skips(URL_ALIAS, *id))
+        .collect();
+    let skipped_links: Vec<&LiveMenuLink> = snapshot
+        .live
+        .menu_links
+        .iter()
+        .filter(|l| skips(MENU_LINK, l.id))
+        .collect();
+    if skipped_aliases.is_empty() && skipped_links.is_empty() {
+        return Vec::new();
+    }
+    let deleted_aliases: BTreeSet<Uuid> = snapshot
+        .deletions
+        .iter()
+        .filter_map(|d| match d {
+            Deletion::UrlAlias { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+
+    let mut items = Vec::new();
+    let mut aliases: BTreeMap<Uuid, ConflictInfo> = BTreeMap::new();
+    let deleted: BTreeSet<Uuid> = item_deletions(snapshot)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for item in deleted {
+        let (takes_aliases, takes_links) =
+            cascade_of_deletions(snapshot, skipped, &BTreeSet::from([item]));
+        let mut rows: Vec<String> = takes_aliases
+            .intersection(&skipped_aliases)
+            .map(|id| format!("{URL_ALIAS}:{id}"))
+            .collect();
+        rows.extend(
+            skipped_links
+                .iter()
+                .filter(|l| takes_links.contains(&l.id))
+                .map(|l| format!("{MENU_LINK}:{}", l.id)),
+        );
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort();
+        rows.dedup();
+        items.push(labelled(
+            item,
+            live_items.get(&item).map_or("", |l| l.title.as_str()),
+            ConflictType::NeededBySkipped { rows },
+        ));
+        // The aliases of the item the kept links go through.
+        for alias in &snapshot.live.aliases {
+            if item_of_path(&alias.source) != Some(item) || !deleted_aliases.contains(&alias.id) {
+                continue;
+            }
+            let mut rows: Vec<String> = skipped_links
+                .iter()
+                .filter(|l| l.path == alias.alias && same_site(alias.tenant, l.tenant))
+                .map(|l| format!("{MENU_LINK}:{}", l.id))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            rows.sort();
+            rows.dedup();
+            aliases.insert(
+                alias.id,
+                ConflictInfo::new(
+                    URL_ALIAS,
+                    alias.id.to_string(),
+                    ConflictType::NeededBySkipped { rows },
+                )
+                .with_label(format!("URL alias: {}", alias.alias)),
+            );
+        }
+    }
+    items.extend(aliases.into_values());
+    items
+}
+
 // ── References ──────────────────────────────────────────────────────────────
+
+/// Whether two rows are on one site, or either does not say which it is on.
+fn same_site(a: Option<Uuid>, b: Option<Uuid>) -> bool {
+    a.is_none() || b.is_none() || a == b
+}
 
 /// The item a path points at: `/item/{id}` with `id` hyphenated or simple,
 /// all lower case or all upper case ([`item_paths`]). The item route accepts
@@ -1056,7 +1184,9 @@ fn menu_link_skipped(skipped: &BTreeSet<(String, String)>, id: Uuid) -> bool {
 /// source is a deleted item's path, and the menu links (Live and staged) to
 /// such a path or to one of those aliases. `Item::delete_in` removes the same.
 /// A staged alias or menu link the resolution skips is left alone: Skip
-/// leaves it where it is, and it stays on its stage.
+/// leaves it where it is, and it stays on its stage. A Live one it skips is
+/// never in the plan's cascade: the deletion of what it leads to is held
+/// ([`needed_by_skipped`]).
 fn cascade_of_deletions(
     snapshot: &PublishSnapshot,
     skipped: &BTreeSet<(String, String)>,
@@ -1082,7 +1212,6 @@ fn cascade_of_deletions(
         .iter()
         .map(|(_, tenant, alias)| (*tenant, alias.as_str()))
         .collect();
-    let same_site = |a: Option<Uuid>, b: Option<Uuid>| a.is_none() || b.is_none() || a == b;
     let links: BTreeSet<Uuid> = snapshot
         .live
         .menu_links
@@ -1269,7 +1398,8 @@ fn plan_dependents(
         match deletion {
             Deletion::Item { .. } => {}
             // A based deletion whose row changed on Live and is skipped
-            // leaves the row as it is (B432).
+            // leaves the row as it is (B432), and so does one of an alias a
+            // skipped menu link goes through (B400f).
             Deletion::UrlAlias { id, .. } => {
                 if !skipped.contains(&(URL_ALIAS.to_string(), id.to_string())) {
                     delete_aliases.insert(*id);
