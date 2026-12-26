@@ -22,6 +22,7 @@ mod common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use common::own_site::{OwnSite, host_app, own_site};
 use common::{TestApp, run_test, shared_app};
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -389,19 +390,39 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementCounter {
     }
 }
 
-/// The `sqlx::query` statements an anonymous GET of `path` issues, after one
-/// GET to warm the caches the page reads.
-async fn page_statements(app: &TestApp, path: &str) -> usize {
+/// An anonymous GET of `path` on `site`; the status and the body.
+async fn get_on(site: &OwnSite, path: &str) -> (StatusCode, String) {
+    let mut request = site.get(path);
+    request.headers_mut().insert(
+        "x-forwarded-for",
+        common::test_ip_for("b157c_file_count").parse().unwrap(),
+    );
+    let response = host_app().request(request).await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The `sqlx::query` statements an anonymous GET of `path` on `site` issues,
+/// with every cache of [`host_app`] emptied first.
+///
+/// The page is one of a site of this test's own (`common::own_site`), so no
+/// other test's tile is drawn on it, and it is counted cold, so no other
+/// process's cache generation bump changes what it reads: a warm count pays
+/// for a refill whenever a bump empties a cache between the warm-up and the
+/// count.
+async fn page_statements(site: &OwnSite, path: &str) -> usize {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
-    let (status, _) = get_anonymous(app, path, "b157c_file_count").await;
+    let (status, _) = get_on(site, path).await;
     assert_eq!(status, StatusCode::OK);
     common::scoped_subscribers_see_every_callsite();
+    host_app().state.clear_local_caches().await;
     let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let subscriber = tracing_subscriber::registry().with(StatementCounter(count.clone()));
-    let (status, _) = get_anonymous(app, path, "b157c_file_count")
-        .with_subscriber(subscriber)
-        .await;
+    let (status, _) = get_on(site, path).with_subscriber(subscriber).await;
     assert_eq!(status, StatusCode::OK);
     let count = count.load(std::sync::atomic::Ordering::Relaxed);
     assert!(
@@ -421,81 +442,93 @@ const FILE_LOOKUP_STATEMENTS: usize = 2;
 #[test]
 fn an_item_pages_files_are_one_lookup_however_many() {
     run_test(async {
-        let app = shared_app().await;
-        let type_name = format!("b157c_count_{}", suffix());
-        let image = FieldDefinition::new("field_cover_image", FieldType::File).label("Cover image");
-        let mut documents =
-            FieldDefinition::new("field_documents", FieldType::File).label("Documents");
-        documents.cardinality = -1;
-        cleanup_type(app, &type_name);
-        put_type(app, &type_name, &[image, documents]).await;
-        let plain_type = format!("b157c_plain_{}", suffix());
-        cleanup_type(app, &plain_type);
-        put_type(
-            app,
-            &plain_type,
-            &[
-                FieldDefinition::new("field_subtitle", FieldType::Text { max_length: None })
-                    .label("Subtitle"),
-            ],
-        )
-        .await;
+        let site = own_site("b575-file-count").await;
+        let app = host_app();
+        let [one, four, none, plain] = site
+            .within(async {
+                let type_name = format!("b157c_count_{}", suffix());
+                let image =
+                    FieldDefinition::new("field_cover_image", FieldType::File).label("Cover image");
+                let mut documents =
+                    FieldDefinition::new("field_documents", FieldType::File).label("Documents");
+                documents.cardinality = -1;
+                cleanup_type(app, &type_name);
+                put_type(app, &type_name, &[image, documents]).await;
+                let plain_type = format!("b157c_plain_{}", suffix());
+                cleanup_type(app, &plain_type);
+                put_type(
+                    app,
+                    &plain_type,
+                    &[
+                        FieldDefinition::new(
+                            "field_subtitle",
+                            FieldType::Text { max_length: None },
+                        )
+                        .label("Subtitle"),
+                    ],
+                )
+                .await;
 
-        let tag = suffix();
-        let (png_id, _) = upload(app, &format!("one-{tag}.png"), "image/png", &small_png()).await;
-        let mut pdf_ids = Vec::new();
-        for n in 0..3 {
-            let (id, _) = upload(
-                app,
-                &format!("doc-{n}-{tag}.pdf"),
-                "application/pdf",
-                &small_pdf(),
-            )
+                let tag = suffix();
+                let (png_id, _) =
+                    upload(app, &format!("one-{tag}.png"), "image/png", &small_png()).await;
+                let mut pdf_ids = Vec::new();
+                for n in 0..3 {
+                    let (id, _) = upload(
+                        app,
+                        &format!("doc-{n}-{tag}.pdf"),
+                        "application/pdf",
+                        &small_pdf(),
+                    )
+                    .await;
+                    pdf_ids.push(id.to_string());
+                }
+                let (png2_id, _) =
+                    upload(app, &format!("two-{tag}.png"), "image/png", &small_png()).await;
+
+                let one = create_item(
+                    app,
+                    &type_name,
+                    &format!("One file {tag}"),
+                    1,
+                    serde_json::json!({ "field_cover_image": png_id.to_string() }),
+                )
+                .await;
+                let four = create_item(
+                    app,
+                    &type_name,
+                    &format!("Four files {tag}"),
+                    1,
+                    serde_json::json!({
+                        "field_cover_image": png2_id.to_string(),
+                        "field_documents": pdf_ids,
+                    }),
+                )
+                .await;
+                let none = create_item(
+                    app,
+                    &type_name,
+                    &format!("No files {tag}"),
+                    1,
+                    serde_json::json!({}),
+                )
+                .await;
+                let plain = create_item(
+                    app,
+                    &plain_type,
+                    &format!("No File field {tag}"),
+                    1,
+                    serde_json::json!({ "field_subtitle": "Plain" }),
+                )
+                .await;
+                [one, four, none, plain]
+            })
             .await;
-            pdf_ids.push(id.to_string());
-        }
-        let (png2_id, _) = upload(app, &format!("two-{tag}.png"), "image/png", &small_png()).await;
 
-        let one = create_item(
-            app,
-            &type_name,
-            &format!("One file {tag}"),
-            1,
-            serde_json::json!({ "field_cover_image": png_id.to_string() }),
-        )
-        .await;
-        let four = create_item(
-            app,
-            &type_name,
-            &format!("Four files {tag}"),
-            1,
-            serde_json::json!({
-                "field_cover_image": png2_id.to_string(),
-                "field_documents": pdf_ids,
-            }),
-        )
-        .await;
-        let none = create_item(
-            app,
-            &type_name,
-            &format!("No files {tag}"),
-            1,
-            serde_json::json!({}),
-        )
-        .await;
-        let plain = create_item(
-            app,
-            &plain_type,
-            &format!("No File field {tag}"),
-            1,
-            serde_json::json!({ "field_subtitle": "Plain" }),
-        )
-        .await;
-
-        let one_count = page_statements(app, &format!("/item/{one}")).await;
-        let four_count = page_statements(app, &format!("/item/{four}")).await;
-        let none_count = page_statements(app, &format!("/item/{none}")).await;
-        let plain_count = page_statements(app, &format!("/item/{plain}")).await;
+        let one_count = page_statements(&site, &format!("/item/{one}")).await;
+        let four_count = page_statements(&site, &format!("/item/{four}")).await;
+        let none_count = page_statements(&site, &format!("/item/{none}")).await;
+        let plain_count = page_statements(&site, &format!("/item/{plain}")).await;
         assert_eq!(
             none_count, plain_count,
             "empty File fields cost nothing: {none_count} statements, {plain_count} for a \
