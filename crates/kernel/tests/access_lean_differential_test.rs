@@ -455,10 +455,12 @@ fn plugins() -> impl Strategy<Value = Vec<PluginVerdict>> {
 }
 
 /// An operation and a media permission that decides it on a media item, for
-/// the share of media items `facts()` gives a fitting permission: each of the
-/// media rule's allowing steps, `MediaCreate` included, is then expected
-/// some hundreds of times in 20,000 cases. `edit own media` and `delete own
-/// media` decide only for the item's author.
+/// the share of media items `facts()` gives a fitting permission: each media
+/// step that allows by a permission, `MediaCreate` included, is then expected
+/// about a hundred times or more in 20,000 cases. `MediaUsedBy`, which no
+/// permission decides and which any fitting view permission comes before, is
+/// left to the unfitted draws. `edit own media` and `delete own media` decide
+/// only for the item's author.
 const MEDIA_FITS: [(&str, &str); 10] = [
     ("view", "administer media"),
     ("view", "access media overview"),
@@ -947,8 +949,9 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     // Every step is reached once the run is big enough to expect it. Over
     // fifty runs of 20,000 (B575bl) the rarest, MediaUsedBy, decided 64
     // cases on average and never fewer than 51; RoleOwnUnpublished, CommentAny
-    // and CommentCreate averaged 77, 79 and 93. So a step decides no case
-    // only when the generator or the rule stopped reaching it. Without the
+    // and CommentCreate averaged 77, 79 and 93. A step expected 64 times
+    // misses a run by chance fewer than once in 10^27 (e^-64), so a miss is a
+    // generator or a rule that stopped reaching the step. Without the
     // fitting permissions of `facts()` CommentCreate averaged 12 and
     // MediaCreate 20, and before the media and comment permissions were drawn
     // apart from the pool MediaCreate averaged 4.2, so a run missed it about
