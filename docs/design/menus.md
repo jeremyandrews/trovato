@@ -84,7 +84,7 @@ network shares is the network's to change.
 
 | System | Menus or menu places it ships | Source |
 |---|---|---|
-| Drupal | Main navigation, Footer, User account menu, Administration, Tools | [Concept: Menu](https://www.drupal.org/docs/user_guide/en/menu-concept.html), [menu_list_system_menus](https://api.drupal.org/api/drupal/core%21includes%21menu.inc/function/menu_list_system_menus/9) |
+|Drupal|Main navigation, Footer, User account menu, Administration, Tools|[Concept: Menu](https://www.drupal.org/docs/user_guide/en/menu-concept.html), [menu_list_system_menus](https://api.drupal.org/api/drupal/core%21includes%21menu.inc/function/menu_list_system_menus/9)|
 | WordPress | set by the theme. Twenty Twenty: two header menus, mobile, footer, social icons. Twenty Twenty-One: primary, and a footer menu that draws social links as icons | [Twenty Twenty](https://wordpress.org/documentation/article/twenty-twenty/), [Twenty Twenty-One](https://wordpress.org/documentation/article/twenty-twenty-one/), [Navigation menus](https://developer.wordpress.org/themes/classic-themes/functionality/navigation-menus/) |
 | Ghost | primary (header) and secondary (footer in most themes) | [Updating navigation](https://ghost.org/help/updating-navigation/), [navigation helper](https://docs.ghost.org/themes/helpers/data/navigation) |
 | Squarespace | main navigation; secondary and footer navigation in some version 7.0 templates. Pages left out of all of them are listed as "Not linked" | [Secondary and footer navigation in version 7.0](https://support.squarespace.com/hc/en-us/articles/217997547-Secondary-and-footer-navigation-in-version-7-0), [The Not linked section](https://support.squarespace.com/hc/en-us/articles/360025899552-The-Not-linked-section) |
@@ -93,10 +93,10 @@ network shares is the network's to change.
 Read from the table:
 
 - **Main** and **footer** are in all five.
-- **Account** is in Drupal and Shopify, as a menu of its own.
+- **Account** is in the first and the last of them, as a menu of its own.
 - A **secondary** menu near the header is in WordPress and Squarespace.
 - **Social** links drawn as icons are a menu in WordPress.
-- Drupal's Administration and Tools menus are the admin area's own
+- The Administration and Tools menus are the admin area's own
   navigation, which Trovato builds from its pages, not from a menu.
 
 No other menu is in most of them, so none is added to the six this work set out
