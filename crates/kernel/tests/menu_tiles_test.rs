@@ -451,14 +451,9 @@ fn a_new_site_shows_each_standard_menu_from_its_first_link() {
         let (bar, _) = nav_of(&page, "/");
         assert!(page.contains("class=\"main-nav"), "{page}");
         assert!(!page.contains("tile__title\">Main menu"), "{page}");
+        assert!(bar.contains("aria-label=\"Main menu\""), "{bar}");
         assert!(
-            bar.contains("aria-labelledby=\"tile-main_menu-title\""),
-            "{bar}"
-        );
-        assert!(
-            page.contains(
-                "<h2 class=\"visually-hidden\" id=\"tile-main_menu-title\">Main menu</h2>"
-            ),
+            page.contains("<h2 class=\"visually-hidden\">Main menu</h2>"),
             "{page}"
         );
         assert_eq!(count(&page, "/user/login"), 1, "{page}");
@@ -481,10 +476,7 @@ fn a_new_site_shows_each_standard_menu_from_its_first_link() {
         for (menu, path) in LINKS {
             let (nav, _) = nav_of(&page, path);
             let tag = &nav[..nav.find('>').unwrap()];
-            assert!(
-                tag.contains("aria-label=\"") || tag.contains("aria-labelledby=\""),
-                "{menu} has no name: {tag}"
-            );
+            assert!(tag.contains("aria-label=\""), "{menu} has no name: {tag}");
         }
     });
 }
