@@ -5,3 +5,10 @@
 # templates/email/: mail is never served under the kernel's CSP, and a mail
 # client needs the style inline to render at all (BL-68).
 templates/email/
+#
+# static/js/vendor/editorjs/embed-2.8.0.umd.js: Editor.js's embed tool, kept
+# byte for byte as upstream ships it and pinned by its sha384 integrity hash
+# (B364). It builds an iframe with style="width:100%" that a browser drops
+# under this policy, as it did when the file came from the CDN; the frame
+# keeps its width and height attributes. Every other vendored file is scanned.
+static/js/vendor/editorjs/embed-2.8.0.umd.js

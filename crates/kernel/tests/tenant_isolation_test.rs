@@ -9132,8 +9132,27 @@ const ROUTES_PLUGIN: &str = "bg4m_routes";
 const FORMS_PLUGIN: &str = "bg4m_forms";
 /// A public route `ROUTES_PLUGIN` serves, which reads no table.
 const PLUGIN_ROUTE: &str = "/tpa/headers/none";
-/// What `FORMS_PLUGIN` adds to the sign in form.
+/// What `FORMS_PLUGIN` adds to the site search form.
 const FORM_PROBE: &str = "b83b-probe";
+/// A page no site serves: its page-not-found page carries the site search
+/// form, the form `FORMS_PLUGIN` is seen altering. It used to be the sign in
+/// form, which takes no plugin's alteration since B364.
+const NOT_FOUND_PAGE: &str = "/bg4m-no-such-page";
+
+/// The page-not-found page `NOT_FOUND_PAGE` on `host`, as a browser asks for it.
+async fn not_found_on(app: &TestApp, host: &str) -> (StatusCode, String) {
+    let response = app
+        .request(
+            Request::get(NOT_FOUND_PAGE)
+                .header(header::HOST, host)
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let status = response.status();
+    (status, text_of(response).await)
+}
 
 static PLUGINS_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
@@ -9337,7 +9356,7 @@ fn without_request_id(body: &str) -> String {
 }
 
 /// What a site serves of the two fixture plugins: whether the plugin's route
-/// answers, and whether its form alteration shows on the sign in form. On a
+/// answers, and whether its form alteration shows on the site search form. On a
 /// site that does not run them the route must answer exactly what a path
 /// nothing serves answers.
 async fn plugins_on(app: &TestApp, host: &str) -> (bool, bool) {
@@ -9353,9 +9372,13 @@ async fn plugins_on(app: &TestApp, host: &str) -> (bool, bool) {
         );
         false
     };
-    let (status, login) = get_on(app, host, "/user/login").await;
-    assert_eq!(status, StatusCode::OK, "the sign in form on {host}");
-    (route, login.contains(FORM_PROBE))
+    let (status, page) = not_found_on(app, host).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the page-not-found page on {host}"
+    );
+    (route, page.contains(FORM_PROBE))
 }
 
 /// The plugin's own handlers, contributions and gathers, as the current
@@ -9950,10 +9973,14 @@ fn a_single_site_runs_every_plugin_whatever_its_policy() {
                 StatusCode::OK,
                 "the route on a single site, {policy}"
             );
-            let (status, login) = get_on(single_site, "localhost", "/user/login").await;
-            assert_eq!(status, StatusCode::OK, "the sign in form, {policy}");
+            let (status, page) = not_found_on(single_site, "localhost").await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "the page-not-found page, {policy}"
+            );
             assert!(
-                login.contains(FORM_PROBE),
+                page.contains(FORM_PROBE),
                 "the form alteration on a single site, {policy}"
             );
         }

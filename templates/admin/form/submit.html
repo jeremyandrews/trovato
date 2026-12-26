@@ -12,5 +12,5 @@
 <div class="form-actions">
     <button type="submit" id="{{ name }}" name="{{ name }}" class="form-submit button {% if element.attributes and element.attributes.class %}{{ element.attributes.class }}{% else %}button--primary{% endif %}"{% if element.disabled %} disabled{% endif %}{{ attrs | safe }}>{{ t(s=element.value | default(value="Submit")) }}</button> {# SAFE: attrs is admin/macros/builder.html output, every value escaped #}
     {%- if element.suffix %}
-    {{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
+    {{ element.suffix | safe }}{% endif %} {# SAFE: prefix/suffix are the kernel's, or a plugin's cleaned by form::alter_guard #}
 </div>

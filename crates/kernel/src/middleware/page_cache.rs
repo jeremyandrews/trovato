@@ -214,6 +214,15 @@ pub(crate) async fn store_after_render(
     if pending.head || !input.page_cacheable() {
         return;
     }
+    // A plugin's raw document is served under a second policy, `sandbox`,
+    // which a hit would not carry (B364): it is never stored.
+    if response
+        .extensions()
+        .get::<crate::middleware::security_headers::SandboxedDocument>()
+        .is_some()
+    {
+        return;
+    }
     let ttl = state.runtime().page_cache.ttl_secs;
     let Some(content_type) = response
         .headers()
