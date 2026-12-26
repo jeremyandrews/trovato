@@ -11,12 +11,13 @@
 //!
 //! The kernel's declarations are compiled in from `crates/kernel/spreads/`,
 //! the way the standard page builder components are, and read with
-//! `deny_unknown_fields`. [`load`] takes any number of sources, so plugin
-//! spreads (B478i) are a second source; a plugin's `spreads/` directory is
-//! reserved for them ([`PLUGIN_SPREADS_DIR`]) and not read yet. A kernel
-//! declaration that does not parse, or a name declared twice, stops the
-//! server at start ([`check_kernel`]); from a plugin it will disable the
-//! declaration instead, naming the file.
+//! `deny_unknown_fields`. [`load`] takes any number of sources: the kernel's
+//! and each enabled plugin's `spreads/` directory ([`PLUGIN_SPREADS_DIR`]),
+//! read at startup by [`super::plugin_defs`] and installed with
+//! [`install`]. A kernel declaration that does not parse, or a kernel name
+//! declared twice by the kernel, stops the server at start
+//! ([`check_kernel`]); a plugin declaration that does not load is disabled
+//! with a logged error naming the file, and the site keeps working.
 //!
 //! A gather's display names its spread (`display.spread`); a display
 //! without one is read from its `format` ([`effective`]).
@@ -57,8 +58,7 @@ pub const MAP: &str = "map";
 /// before spreads.
 pub const LEGACY_TEMPLATE: &str = "legacy_template";
 
-/// The directory a plugin will declare spreads in (B478i). Reserved: no
-/// plugin's `spreads/` is read by this release.
+/// The directory a plugin declares spreads in, `<plugin>/spreads/`.
 pub const PLUGIN_SPREADS_DIR: &str = "spreads";
 
 /// Which rows a spread accepts.
@@ -143,6 +143,7 @@ pub struct Spread {
     offered: bool,
     schema: SettingsSchema,
     source: String,
+    plugin: Option<String>,
 }
 
 impl Spread {
@@ -220,14 +221,41 @@ impl Spread {
     pub fn source(&self) -> &str {
         &self.source
     }
+
+    /// The plugin that declares it; `None` for a kernel spread.
+    pub fn plugin(&self) -> Option<&str> {
+        self.plugin.as_deref()
+    }
+
+    /// The address of a static file of its declarer: `/static/<path>` for
+    /// the kernel, `/static/plugins/<plugin>/<path>` for a plugin, the one
+    /// place a plugin's files are served from.
+    fn asset_url(&self, path: &str) -> String {
+        match &self.plugin {
+            Some(plugin) => format!("/static/plugins/{plugin}/{path}"),
+            None => format!("/static/{path}"),
+        }
+    }
+
+    /// The addresses of its stylesheets, same origin.
+    pub fn stylesheet_urls(&self) -> Vec<String> {
+        self.stylesheets.iter().map(|s| self.asset_url(s)).collect()
+    }
+
+    /// The address of its ES module, same origin, if it ships one.
+    pub fn module_url(&self) -> Option<String> {
+        self.module.as_deref().map(|m| self.asset_url(m))
+    }
 }
 
 /// Where spread declarations come from: the kernel's compiled in set, or
-/// (from B478i) a plugin's `spreads/` directory.
+/// a plugin's `spreads/` directory.
 #[derive(Debug, Clone)]
 pub struct SpreadSource {
-    /// Who declares them (`kernel`, a plugin's name), for error messages.
+    /// Who declares them (`kernel`, `plugin <name>`), for error messages.
     pub origin: String,
+    /// The plugin that declares them; `None` for the kernel's.
+    pub plugin: Option<String>,
     /// `(file name, contents)` of each `<name>.spread.toml`.
     pub files: Vec<(String, String)>,
 }
@@ -257,6 +285,7 @@ pub const KERNEL_SPREAD_FILES: &[(&str, &str)] = kernel_spreads![
 pub fn kernel_source() -> SpreadSource {
     SpreadSource {
         origin: "kernel".to_string(),
+        plugin: None,
         files: KERNEL_SPREAD_FILES
             .iter()
             .map(|(name, text)| (format!("{name}.spread.toml"), (*text).to_string()))
@@ -265,7 +294,7 @@ pub fn kernel_source() -> SpreadSource {
 }
 
 /// Whether `path` is a relative path of plain segments ending in `ext`.
-fn is_asset_path(path: &str, ext: &str) -> bool {
+pub(crate) fn is_asset_path(path: &str, ext: &str) -> bool {
     path.ends_with(ext)
         && !path.starts_with('/')
         && path.split('/').all(|part| {
@@ -279,7 +308,8 @@ fn is_asset_path(path: &str, ext: &str) -> bool {
 }
 
 /// Read one declaration.
-fn parse(origin: &str, file: &str, text: &str) -> Result<Spread, String> {
+fn parse(source: &SpreadSource, file: &str, text: &str) -> Result<Spread, String> {
+    let origin = source.origin.as_str();
     let name = file
         .strip_suffix(".spread.toml")
         .ok_or_else(|| "a spread file is named <name>.spread.toml".to_string())?;
@@ -301,10 +331,13 @@ fn parse(origin: &str, file: &str, text: &str) -> Result<Spread, String> {
     if let Some(bad) = raw.module.as_ref().filter(|m| !is_asset_path(m, ".js")) {
         return Err(format!("module '{bad}' is not a relative .js path"));
     }
-    let schema = SettingsSchema::from_raw(RawSettingsSchema {
-        settings: raw.settings,
-        constraints: raw.constraints,
-    })
+    let schema = SettingsSchema::from_raw_with_classes(
+        RawSettingsSchema {
+            settings: raw.settings,
+            constraints: raw.constraints,
+        },
+        &raw.classes,
+    )
     .map_err(|e| e.to_string())?;
     let cell_width = CellWidth::parse(&raw.cell_width, &schema)?;
     let template = match raw.template {
@@ -326,20 +359,23 @@ fn parse(origin: &str, file: &str, text: &str) -> Result<Spread, String> {
         offered: raw.offered,
         schema,
         source: format!("{origin}: {file}"),
+        plugin: source.plugin.clone(),
     })
 }
 
 /// Load every declaration of `sources`. A file that does not parse or
-/// validate is left out, and two declarations of one name are both left
-/// out; each refusal is returned, naming the file (and both files for a
-/// duplicate).
+/// validate is left out; each refusal is returned, naming the file. A name
+/// declared more than once keeps the kernel's declaration when the kernel
+/// declares it (a plugin may not redefine a kernel spread) and otherwise
+/// keeps none (two plugins declaring one name both lose it); each refusal
+/// names every file that declared it.
 pub fn load(sources: &[SpreadSource]) -> (Vec<Spread>, Vec<String>) {
     let mut errors = Vec::new();
     let mut by_name: BTreeMap<String, Vec<Spread>> = BTreeMap::new();
     let mut order = Vec::new();
     for source in sources {
         for (file, text) in &source.files {
-            match parse(&source.origin, file, text) {
+            match parse(source, file, text) {
                 Ok(spread) => {
                     if !by_name.contains_key(&spread.name) {
                         order.push(spread.name.clone());
@@ -357,27 +393,90 @@ pub fn load(sources: &[SpreadSource]) -> (Vec<Spread>, Vec<String>) {
         };
         if found.len() == 1 {
             spreads.extend(found.pop());
-        } else {
-            let all: Vec<&str> = found.iter().map(|s| s.source.as_str()).collect();
+            continue;
+        }
+        let all: Vec<&str> = found.iter().map(|s| s.source.as_str()).collect();
+        let all = all.join(", ");
+        let kernel: Vec<usize> = (0..found.len())
+            .filter(|i| found[*i].plugin.is_none())
+            .collect();
+        if let [only] = kernel.as_slice() {
             errors.push(format!(
-                "spread '{name}' is declared more than once ({}); every declaration is disabled",
-                all.join(", ")
+                "spread '{name}' is declared more than once ({all}); it is a kernel spread, so the kernel's declaration is kept and every plugin's is disabled"
+            ));
+            spreads.push(found.swap_remove(*only));
+        } else {
+            errors.push(format!(
+                "spread '{name}' is declared more than once ({all}); every declaration is disabled"
             ));
         }
     }
     (spreads, errors)
 }
 
-static LOADED: LazyLock<(Vec<Spread>, Vec<String>)> = LazyLock::new(|| load(&[kernel_source()]));
+/// The loaded spreads, with an index by name.
+struct Registry {
+    spreads: Vec<Spread>,
+    by_name: HashMap<String, usize>,
+}
 
-static BY_NAME: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
-    LOADED
-        .0
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.name.clone(), i))
-        .collect()
+impl Registry {
+    fn new(spreads: Vec<Spread>) -> Self {
+        let by_name = spreads
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.name.clone(), i))
+            .collect();
+        Self { spreads, by_name }
+    }
+}
+
+/// The kernel's own spreads and the refusals among them.
+static KERNEL: LazyLock<(Registry, Vec<String>)> = LazyLock::new(|| {
+    let (spreads, errors) = load(&[kernel_source()]);
+    (Registry::new(spreads), errors)
 });
+
+/// The registry renders read: the kernel's until [`install`] puts the
+/// kernel's and the enabled plugins' in its place at startup.
+static CURRENT: LazyLock<parking_lot::RwLock<&'static Registry>> =
+    LazyLock::new(|| parking_lot::RwLock::new(&KERNEL.0));
+
+fn current() -> &'static Registry {
+    *CURRENT.read()
+}
+
+/// Load the kernel's spreads and every source in `plugins` and make them
+/// the registry every render reads; the refusals are returned for the
+/// caller to log. Called once per server start (`AppState::new`). The
+/// registry it replaces stays alive, since a render may still hold it, so
+/// each start leaks one small registry: a start step, never a request step.
+///
+/// `check` is asked about each plugin spread that loaded (its template, its
+/// lint, its files); one it refuses is disabled with its reason.
+pub fn install(
+    plugins: &[SpreadSource],
+    check: &dyn Fn(&Spread) -> Result<(), String>,
+) -> Vec<String> {
+    let mut sources = vec![kernel_source()];
+    sources.extend(plugins.iter().cloned());
+    let (mut spreads, mut errors) = load(&sources);
+    spreads.retain(|spread| {
+        if spread.plugin.is_none() {
+            return true;
+        }
+        match check(spread) {
+            Ok(()) => true,
+            Err(e) => {
+                errors.push(format!("{}: {e}; disabled", spread.source));
+                false
+            }
+        }
+    });
+    let registry: &'static Registry = Box::leak(Box::new(Registry::new(spreads)));
+    *CURRENT.write() = registry;
+    errors
+}
 
 /// Refuse to start when a kernel spread declaration was refused: a broken
 /// or duplicated kernel spread is a build error, not a site's state.
@@ -386,21 +485,28 @@ static BY_NAME: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
 ///
 /// Every refusal, joined.
 pub fn check_kernel() -> anyhow::Result<()> {
-    if LOADED.1.is_empty() {
+    if KERNEL.1.is_empty() {
         Ok(())
     } else {
-        anyhow::bail!("kernel spreads refused: {}", LOADED.1.join("; "))
+        anyhow::bail!("kernel spreads refused: {}", KERNEL.1.join("; "))
     }
 }
 
-/// Every spread, in the order the builder offers them.
+/// Every spread, in the order the builder offers them: the kernel's, then
+/// the plugins'.
 pub fn all() -> &'static [Spread] {
-    &LOADED.0
+    &current().spreads
 }
 
 /// The spread named `name`.
 pub fn find(name: &str) -> Option<&'static Spread> {
-    BY_NAME.get(name).map(|i| &LOADED.0[*i])
+    let registry = current();
+    registry.by_name.get(name).map(|i| &registry.spreads[*i])
+}
+
+/// Whether `name` is a kernel spread.
+pub fn is_kernel(name: &str) -> bool {
+    KERNEL.0.by_name.contains_key(name)
 }
 
 /// The `list` spread, which a display naming a spread that does not exist
@@ -519,7 +625,15 @@ pub fn effective(query: &GatherQuery) -> Effective {
         Some(SpreadChoice { name, settings }) => match find(name) {
             Some(spread) => (spread, settings.clone(), None, None),
             None => {
-                tracing::warn!(gather = %query.query_id, spread = %name, "gather names a spread that does not exist; drawn as a list");
+                // A spread a disabled plugin declared, or one refused at
+                // startup: the kernel default, said once per server.
+                super::plugin_defs::warn_once(
+                    &format!("spread:{}:{name}", query.query_id),
+                    &format!(
+                        "gather '{}' names the spread '{name}', which is missing or disabled; drawn as a list",
+                        query.query_id
+                    ),
+                );
                 (list(), Value::Null, None, None)
             }
         },
@@ -852,16 +966,20 @@ mod tests {
     }
 
     #[test]
-    fn a_name_declared_twice_is_refused_naming_both_files() {
+    fn a_plugin_naming_a_kernel_spread_is_refused_naming_both_files() {
         let text = KERNEL_SPREAD_FILES[0].1.to_string();
         let (spreads, errors) = load(&[
             kernel_source(),
             SpreadSource {
                 origin: "plugin_x".into(),
+                plugin: Some("plugin_x".into()),
                 files: vec![("list.spread.toml".into(), text)],
             },
         ]);
-        assert!(!spreads.iter().any(|s| s.name() == LIST));
+        // The kernel's `list` stays, and only it: the plugin's is disabled.
+        let lists: Vec<&Spread> = spreads.iter().filter(|s| s.name() == LIST).collect();
+        assert_eq!(lists.len(), 1);
+        assert!(lists[0].plugin().is_none());
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("kernel: list.spread.toml"), "{errors:?}");
         assert!(
@@ -871,11 +989,60 @@ mod tests {
     }
 
     #[test]
+    fn two_plugins_declaring_one_name_both_lose_it() {
+        let text = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"1/1\"\n";
+        let plugin = |name: &str| SpreadSource {
+            origin: format!("plugin {name}"),
+            plugin: Some(name.into()),
+            files: vec![("strip.spread.toml".into(), text.into())],
+        };
+        let (spreads, errors) = load(&[kernel_source(), plugin("a"), plugin("b")]);
+        assert!(!spreads.iter().any(|s| s.name() == "strip"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("plugin a: strip.spread.toml"),
+            "{errors:?}"
+        );
+        assert!(
+            errors[0].contains("plugin b: strip.spread.toml"),
+            "{errors:?}"
+        );
+        assert!(
+            errors[0].contains("every declaration is disabled"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_plugin_spread_serves_its_assets_from_its_own_static_directory() {
+        let text = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"1/1\"\nstylesheets = [\"css/strip.css\"]\nmodule = \"js/strip.js\"\n";
+        let (spreads, errors) = load(&[SpreadSource {
+            origin: "plugin a".into(),
+            plugin: Some("a".into()),
+            files: vec![("strip.spread.toml".into(), text.into())],
+        }]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            spreads[0].stylesheet_urls(),
+            ["/static/plugins/a/css/strip.css"]
+        );
+        assert_eq!(
+            spreads[0].module_url().as_deref(),
+            Some("/static/plugins/a/js/strip.js")
+        );
+        assert_eq!(
+            find(GRID).unwrap().stylesheet_urls(),
+            ["/static/css/spreads/grid.css"]
+        );
+    }
+
+    #[test]
     fn unknown_keys_and_bad_paths_are_refused() {
         let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"1/1\"\n";
         let one = |extra: &str| {
             load(&[SpreadSource {
                 origin: "t".into(),
+                plugin: None,
                 files: vec![("x.spread.toml".into(), format!("{base}{extra}"))],
             }])
         };
@@ -886,6 +1053,7 @@ mod tests {
         assert!(!one("template = \"gather/x.html\"\n").1.is_empty());
         let (_, errors) = load(&[SpreadSource {
             origin: "t".into(),
+            plugin: None,
             files: vec![("x.spread.toml".into(), base.replace("1/1", "1/nothing"))],
         }]);
         assert!(errors[0].contains("not an integer setting"), "{errors:?}");
@@ -896,6 +1064,7 @@ mod tests {
         let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"1/1\"\n";
         let (spreads, errors) = load(&[SpreadSource {
             origin: "t".into(),
+            plugin: None,
             files: vec![(
                 "mosaic.spread.toml".into(),
                 format!("{base}template = \"spreads/tiles.html\"\n"),

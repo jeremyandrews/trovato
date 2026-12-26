@@ -1289,7 +1289,7 @@ and what a plugin's page may write; every value escaped by whoever writes it:
   the place's "open in maps" menu, the markup of "Open in maps" above
   (`templates/looks/_maps_menu.html`, which both looks include).
 - `data-zoom` is the zoom a map of one place opens at (1 to 19, 15 by
-  default, a street). A map of several places opens showing them all.
+  default, a street), unless the place has a route to show whole. A map of several places opens showing them all.
 - `map--small`, `map--medium` and `map--large` set the height. No `style`
   attribute is needed or allowed.
 - The words are the `data-label-*` attributes, written from the locale
@@ -1301,9 +1301,9 @@ and what a plugin's page may write; every value escaped by whoever writes it:
   reads only that, so a plugin cannot name another server (and the policy
   would refuse its images if it tried).
 - Later parts extend it by addition: a list of results beside a map and
-  "Show on map" (B628, "A list with its map" below) and routes are new
-  attributes and children, and a module that knows none of them draws what is
-  described here.
+  "Show on map" (B628, "A list with its map" below) and a start and routes
+  (B629, "Driving routes" below) are new attributes and children, and a
+  module that knows none of them draws what is described here.
 
 **The behaviour.** `map` joins the closed set
 (`crates/kernel/src/display/behaviour.rs`, `static/js/behaviours/map.js`)
@@ -1311,7 +1311,8 @@ and brings `open_in_maps` with it for its popups. The module waits until the
 map comes within 300 px of the window, then loads Leaflet, draws the map and
 hides the list:
 
-- It opens on all its places (`fitBounds`), or on one place at `data-zoom`.
+- It opens on all its places (`fitBounds`), or on one place at `data-zoom`;
+  with routes, on those and the start too ("Driving routes" below).
 - Zoom buttons, double click, pinch and the keyboard move it (Tab to the
   map, then the arrow keys, `+` and `-`). The mouse wheel scrolls the page
   and does not zoom (`scrollWheelZoom: false`).
@@ -1352,7 +1353,9 @@ both apply, keeping report only mode and the report address. An error page
 that replaced a map page's body, and a `304`, get the plain policy. Leaflet's
 own script is loaded by the module from the site; the map's rules, with and
 without script, are in `static/css/base.css`, and those of a list with its
-map in `static/css/spreads/map.css`. A page without a map gains no
+map in `static/css/spreads/map.css`. The start's and the routes' are in
+`static/css/map.css`, attached with Leaflet's, so a page without a map does not
+load them. A page without a map gains no
 source, script or stylesheet.
 
 **Plugin pages.** A themed page a plugin answers with
@@ -1375,13 +1378,14 @@ or a Float latitude beside a Float longitude, with `latitude_field`,
 | Setting | Default | Meaning |
 |---|---|---|
 | `height` | `medium` | `small`, `medium` or `large`. |
-| `zoom` | 15 | The zoom a map of one place opens at, 1 to 19. |
+| `zoom` | 15 | The zoom a map of one place opens at, 1 to 19; not used when the place has a route. |
 | `menu` | on | Whether each place's popup and the list carry the map apps menu. |
 | `numbered` | off | The markers show 1, 2, 3 in the field's order, and the list is an `ol`. |
 
 `apple`, `google`, `openstreetmap` and the directions start
 (`origin_latitude`, `origin_longitude`, `origin_label`) build the menu's
-links exactly as in "Open in maps".
+links exactly as in "Open in maps", and mark the start on the map. The
+settings of "Driving routes" below add the drive from there.
 
 **Checks.** `crates/kernel/tests/map_test.rs`: the policy with and without a
 map on a rendered item page, a page cache hit, a plugin's page with and
@@ -1423,7 +1427,8 @@ chosen).
 
 `apple`, `google`, `openstreetmap` and the directions start
 (`origin_latitude`, `origin_longitude`, `origin_label`) are as in "Open in
-maps".
+maps", and mark the start on the map; "Driving routes" below adds the drive
+from there.
 
 - **Groups.** A grouped gather draws a list and a map for each group, the map
   named for its group and numbered from 1. In one list without groups the
@@ -1502,8 +1507,10 @@ is escaped by whoever writes it:
 **Selection.** One place of each map is selected at a time, the first when
 the page opens. Its card and its pin have `aria-current="true"`; a line under
 the map, a polite live region, names it ("Selected: 3. Torre Grossa"). "Show
-on map" centres the pin and scrolls the map into view only when it is not.
-Choosing a pin scrolls its card into view and leaves focus on the pin; a pin
+on map" centres the pin (a place with a route shows the route instead) and
+scrolls the map into view only when it is not. Choosing a pin scrolls its card
+into view, except where the list is under the map and the place has a route,
+which that would scroll away, and leaves focus on the pin; a pin
 here opens no popup, since its card has the menu. The selected card has a
 thick edge and a squared, filled number, and the selected pin is larger and
 ringed, so neither is told apart by colour alone.
@@ -1538,6 +1545,134 @@ the test: both directions of selection, two places 20 metres apart, the
 selected pin on its place at each zoom, load more, show more, the map beside
 its own list only, a list with no place, Leaflet refused, the plugin's page
 and no script. `docs/screenshots/b628/` holds the pages with real tiles.
+
+### Driving routes (B629)
+
+A map may have a start, and a place a stored driving route from it. Pointing at
+the place, focusing it or tapping it draws the route as one line and says its
+time. It works on every map above: the `map` look, the `map` spread and the
+markup a plugin's page writes. The site stores the route; neither the server
+nor the browser asks a routing service for one, and showing one fetches
+nothing.
+
+**The settings.** The start is the directions start of the look and the spread
+(`origin_latitude`, `origin_longitude`, `origin_label`): the map marks it with
+a square pin named for screen readers ("Start: The house"), and the
+directions menus start there. Both have three more settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `route_field` | none | A text field holding the route, a GeoJSON `LineString` from the start to the place. GeoJSON writes each point longitude first. |
+| `route_minutes_field` | none | A number field holding the driving time in minutes. |
+| `route_distance_field` | none | A number field holding the distance in kilometres, said after the time. |
+
+- **What is checked** (`display/route.rs`): the type is `LineString`, there are
+  2 to 2,000 points and every point is in range. Latitude and longitude swapped
+  is refused when it puts a point out of range. A route that fails is left out
+  and logged once with the item's id and the reason; the place, its pin and
+  its time still show. The page carries each point to six decimals and no
+  heights. Stored text over 256 KB is refused unread, and a distance that is
+  not above zero and at most 20,000 km is not said.
+- **What needs what.** The minutes are the drive: a route without them is not
+  drawn, and minutes without a route are said as text and draw nothing. Zero,
+  a negative number and more than a week are no time.
+- **Who sees it.** A route, time or distance in a field the viewer may not see
+  never reaches the page, as with the place itself.
+- **Several places.** An item has one route, so a `map` look drawing several
+  places of one field draws none; in the spread the route goes with the row's
+  pin.
+- **Cost.** All of it is read from the row or item already loaded: no
+  statement and no plugin call (`performance_test`,
+  `a_list_with_driving_routes_costs_the_same_at_5_and_20_rows`). A route of
+  2,000 points adds about 40 KB to the page before compression; a few hundred
+  points draw a road well.
+
+**The markup contract, extended.** The start is on the map's element and the
+route on the place's, a `.map__place` or a `data-map-card`. A complete map of
+one place with its route, every value escaped by whoever writes it:
+
+```html
+<div class="map map--medium" data-behaviour="map" role="region"
+     aria-label="Map: a day out"
+     data-origin-latitude="43.4703" data-origin-longitude="11.0436"
+     data-origin-label="The house">
+  <ul class="map__places">
+    <li class="map__place" data-lat="43.4022" data-lon="10.8609"
+        data-route="{&quot;type&quot;:&quot;LineString&quot;,&quot;coordinates&quot;:[[11.0436,43.4703],[10.99,43.42],[10.92,43.41],[10.8609,43.4022]]}"
+        data-route-minutes="45" data-route-distance="31">
+      <span class="map__name">Volterra</span>
+      <span class="map__time">About 45 min by car, 31 km</span>
+      <details class="look-maps" data-behaviour="open_in_maps">
+        <summary class="look-maps__button"><span class="look-maps__label">Volterra</span></summary>
+        <div class="look-maps__menu"><ul class="look-maps__links">
+          <li><a class="look-maps__link" rel="noopener"
+            href="https://www.google.com/maps/dir/?api=1&amp;origin=43.4703,11.0436&amp;destination=43.4022,10.8609&amp;travelmode=driving">Google
+            Maps</a></li>
+        </ul></div>
+      </details>
+    </li>
+  </ul>
+</div>
+```
+
+The route's data, before escaping, is what a site stores in the text field too:
+
+```json
+{"type":"LineString","coordinates":[[11.0436,43.4703],[10.99,43.42],[10.92,43.41],[10.8609,43.4022]]}
+```
+
+- `data-origin-latitude` and `data-origin-longitude` are both needed for a
+  start; `data-origin-label` is optional. The kernel builds no links for a
+  plugin: it writes the same start into its directions.
+- `data-route` and `data-route-minutes` are both needed for a route;
+  `data-route-distance`, in kilometres, is optional. The module makes the
+  checks above again and draws no route that fails one.
+- The time in words is the page's to write, so it is there without script. The
+  popup of a plain map's place repeats it from `.map__time`, and the module
+  says the same words over the map, from the minutes and the page's
+  translated table: "About 45 min by car", "About 1 h 10 min by car, 62 km".
+
+`test_plugin_api`'s pages `/tpa/map?routes` and `/tpa/map?cards&routes` write
+this for a map of places and for cards tied to a map.
+
+**Showing it** (`showRoutes` in `map.js`):
+
+- **Pointing or focusing.** A pin, the card of a list's place and the popup of
+  a plain map's place all stand for the place. The route shown is that of the
+  one pointed at or focused, whichever came last; leaving hides it, and so
+  does Escape.
+- **Tapping.** A tap on a pin or a card (not on a link or button in it) shows
+  the route; a second tap there, or a tap elsewhere on the map, hides it. On a
+  plain map it goes with the popup the tap opens. On a list's map the tap
+  selects the place too; a tap on a card does not scroll the page to the map.
+- **Selecting.** On a list's map, a pin clicked or "Show on map" keeps the
+  place's route as the one shown while nothing is pointed at; on a plain map
+  a pin clicked does while its popup is open. Pointing at
+  another place still shows that one's. The first place, selected when the
+  page opens, shows none until the visitor asks.
+- **Tap or mouse** is read at `pointerdown`: WebKit reports the click that
+  follows a tap as a mouse's.
+- **The map** opens showing its places, the start and every route when a place
+  has one, and as before when none has. It moves for a route only when part
+  of it would lie outside. When it moves under a resting pointer, what then
+  lies under the pointer counts only once the pointer leaves that spot.
+- **The line** is dark blue over a wider white one, readable on any tile, in
+  the pane below the pins. It draws itself in over half a second; with reduced
+  motion asked for it is there at once.
+- **The label** is a polite live region in the map's corner. While the place's
+  own popup is open, which says the time, only screen readers get the label.
+  Such a popup is kept low enough that its pin, where the route ends, stays in
+  sight below it; its links scroll inside when the map is short.
+
+**Checks.** `display::route` (each reason a route is refused, the time, the
+log), `map_spread_test.rs` (the card's data and time, a bad route, fields the
+viewer may not see), `map_test.rs` (the look in English and Italian, a hidden
+route), `static/js/test/map-route.test.js`, and
+`tests/admin-a11y/specs/b629.spec.mjs` in Chromium and WebKit at 390 and 1440
+pixels with the tile server answered by the test: hover, focus, tap, second
+tap, a click followed by pointing at another place, the map's move, reduced
+motion and no script, with axe on each page. `docs/screenshots/b629/` holds the
+pages with real tiles and real roads.
 
 ### Where it is (B478l)
 
@@ -2033,6 +2168,95 @@ would change stored page content, a broken spread only a layout.
 - add setting kinds before 1.0;
 - redefine a kernel spread, look, lens or layout name. A theme may restyle and
   override their templates.
+
+### Where it is (B478i)
+
+Section 8 shipped as written, with these paths and departures:
+
+- **One loader per concept, shared with the kernel.** `display/plugin_defs.rs`
+  reads each enabled plugin's `spreads/*.spread.toml`, `looks/*.look.toml`,
+  `lenses/<item_type>.<lens>.toml` and `lens_layouts/<name>.toml` once, from
+  `AppState::new` after the item types are synced and before the theme engine
+  loads templates. Spreads and looks go through the kernel's own readers into
+  the kernel's own registries (`spread::install`, `looks::install`), which a
+  start replaces whole; renders read them without a lock held across the
+  render. `plugin_defs::refusals` holds what was refused, as logged.
+- **Templates** resolve from the plugin's `templates/` on the search path as
+  before: `templates/spreads/`, `templates/looks/` and
+  `templates/lens/layouts/`, the kernel's names. A plugin display template
+  is named for a definition the same plugin declares (`<dir>/<name>.html`,
+  `<dir>/<name>--<suffix>.html`, or under `<dir>/<name>/`), and no plugin
+  ships a lens template (`lens/<lens>...`): its presets are data, drawn by
+  the kernel's lens templates. So no plugin template draws in place of the
+  kernel's or another plugin's (a `spreads/grid--front.html` would draw the
+  kernel's grid for the gather `front`), and no plugin markup reaches an item
+  page except through a cleaned look or layout. A definition whose template
+  another enabled plugin also ships is refused.
+- **Duplicates.** A plugin naming a kernel spread, look or layout is refused
+  and the kernel's is kept; two plugins declaring one name both lose it,
+  each refusal naming every file.
+- **Refusals** disable only the definition, with an error naming the plugin,
+  the file and the reason: a parse or validation failure, a setting kind
+  that holds free text (`text`, `rich_text`, `url`, `image`, `link`, `list`,
+  `reference`, `email`, `secret`: a plugin's settings choose, they never say),
+  a missing template, stylesheet or module, a template the lint refuses
+  (with its line), a template that pulls itself in again or extends or
+  imports one that is not loaded (the theme engine disables such a template
+  alone and the start goes on), a module that imports anything, a preset for a
+  type the plugin does not declare or that does not validate against the
+  type's fields. A gather naming a missing or disabled spread draws as
+  `list` and a lens naming a missing look or layout draws with the type's
+  default look or `stack`, each logged once per server (`plugin_defs::warn_once`).
+- **The plugin lint** is `lint::check_plugin`: every kernel rule, `safe` only
+  on `row.html`, `field.html` and `group.html` reached through a loop over the
+  display tree, `include`, `import` and `extends` only of the plugin's own
+  display templates named literally, and no inline `<script>`, `<style>`,
+  `style` attribute, `on*` attribute, `javascript:` address, or `base`,
+  `meta`, `link`, `iframe`, `object`, `embed`, `form`, `template`, `svg` or
+  `math` element, the markup read with every tag removed so a tag cannot
+  split a word past it (`<scr{{ "" }}ipt>`). The theme engine applies it,
+  and the naming rule above, to every file under a plugin's display
+  directories; the loader applies it to each definition's template and what
+  it includes.
+- **The second wall.** Every spread's template output, kernel and plugin,
+  passes `Policy::Spread`: `Policy::Display` with ids as the spread wrote
+  them (a spread names its rows for its behaviour and pager). The rows and
+  cells it places are put in the context as slot markers and put back after
+  cleaning (`display/walls.rs`), so the plan's markup is not rewritten, and a
+  slot printed inside an attribute's value or name loses the attribute. A plugin look's
+  output passes `Policy::Display`; a plugin layout's passes `Policy::Spread`
+  with its fields and groups as slots. Kernel looks are not cleaned again, so
+  `full` stays byte identical.
+- **Classes.** A spread with no class rule of its own draws, from its
+  settings, only the classes it declares: a `select` option's `class`, a true
+  `boolean` as `spread-<name>--<setting>`, a token as
+  `spread-<name>--<setting>-<token>` (`spread_plan::declared_classes`).
+- **Assets.** A spread's stylesheets and module, a look's and a layout's
+  stylesheets (a `stylesheets` key, by addition) are served from
+  `/static/plugins/<name>/` and attached once per page, only where drawn,
+  through the trees (`DisplayTree::stylesheets`, `Listing::stylesheets`).
+  The Content Security Policy is unchanged.
+- **Layouts.** `lens::Layout` gains `Plugin(name)`, stored as its name; one no
+  enabled plugin declares reads as `stack`. A field with no region goes in
+  `body`, or the layout's first region when it has none. Layouts take no
+  constraints or settings in 1.0.
+- **Presets** are read by `store::resolve` after a stored configuration and
+  before the generated default, never written to `lens_config`.
+- **The example** is `plugins/trovato_display_example` (its `README.md` is
+  the author's guide); `plugins/test_display_refusals` holds one definition
+  per refusal; `crates/kernel/tests/plugin_display_test.rs` runs both.
+- **Cost.** `performance_test`,
+  `a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows`: the
+  example's `ribbon` through `card`, and a `list` whose rows each draw the
+  next item through `compact` to depth 3, each pinned in absolute counts
+  with zero plugin calls and the same statements at 5 and 20 rows; the
+  carousel's pinned counts assert zero plugin calls too. A grid of image
+  cards was already measured (B478h). The page builder gather cycle is not
+  measured: page builder references are not yet in the shared traversal
+  budget (B478e, "Not yet"), so there is no cycle path to pin.
+- **Not yet:** plugin setting kinds (after 1.0), a layout's own constraints,
+  and cache lookups on nested references grow with the rows (two per row at
+  depth 3; statements do not).
 
 ---
 

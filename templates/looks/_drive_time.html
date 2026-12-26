@@ -1,0 +1,3 @@
+{#- A place's driving time in words, on the page with or without script; static/js/behaviours/map.js says the same words over the map. Context: `drive` ({hours, minutes, distance}). -#}
+{%- if drive.hours and drive.minutes %}{% set time = t(s="{hours} h {minutes} min", hours=drive.hours, minutes=drive.minutes) %}{% elif drive.hours %}{% set time = t(s="{hours} h", hours=drive.hours) %}{% else %}{% set time = t(s="{minutes} min", minutes=drive.minutes) %}{% endif -%}
+{%- if drive.distance %}{{ t(s="About {time} by car, {distance} km", time=time, distance=drive.distance) }}{% else %}{{ t(s="About {time} by car", time=time) }}{% endif -%}
