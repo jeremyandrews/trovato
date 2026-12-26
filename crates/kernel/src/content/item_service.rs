@@ -3044,10 +3044,27 @@ impl ItemService {
         let Some(mut existing) = self.load(id).await? else {
             return Ok(None);
         };
+        // The loaded copy may be the cache's, and older than the revision the
+        // caller read: the save, and what presave taps are given, is built
+        // from this copy, so it must be the expected revision itself.
+        let is_expected =
+            |item: &Item| expected.is_none_or(|e| item.current_revision_id == Some(e));
+        if !is_expected(&existing) {
+            self.inner.cache.invalidate(&id);
+            match self.load(id).await? {
+                Some(item) => existing = item,
+                None => return Ok(None),
+            }
+        }
 
         // Check access
         if !self.check_access(&existing, "edit", user).await? {
             anyhow::bail!("access denied");
+        }
+        // Refused here before any presave tap runs, which may call a paid
+        // service; one that comes later is refused under the row's lock.
+        if !is_expected(&existing) {
+            return Err(crate::models::item::RevisionChanged.into());
         }
 
         // A stage change is a move, decided by the workflow (the edit access

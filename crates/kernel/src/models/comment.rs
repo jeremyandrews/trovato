@@ -1008,15 +1008,6 @@ impl Comment {
         Ok(held.is_some())
     }
 
-    /// The site comment `id` is on, whichever it is.
-    pub(crate) async fn site_of(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Uuid>> {
-        sqlx::query_scalar("SELECT tenant_id FROM comment WHERE id = $1")
-            .bind(id)
-            .fetch_optional(conn)
-            .await
-            .context("failed to read a comment's site")
-    }
-
     /// Every row of `from`'s, on every site, given to `to`: an account's comments
     /// when the account goes and its writing stays.
     pub(crate) async fn give_all(
@@ -1050,12 +1041,13 @@ mod tests {
         // `comment_thread` or `comments`, and not the prose "update comment"
         // in a log message, which is lower case.
         let names = regex::Regex::new(
-            r#"\b(FROM|JOIN|INTO|UPDATE|TABLE|ONLY|USING|REFERENCES|TRUNCATE)\s+(public\.)?"?comment"?([^\w.:-]|$)"#,
+            r#"\b(FROM|JOIN|INTO|UPDATE|TABLE|ONLY|USING|REFERENCES|TRUNCATE)[\s\\]+(public\.)?"?comment"?([^\w.:-]|$)"#,
         )
         .unwrap();
         for sql in [
             "SELECT 1 FROM comment c",
             "UPDATE\n  comment SET x",
+            "FROM \\\n  comment c",
             "LEFT JOIN \"comment\"",
         ] {
             assert!(names.is_match(sql), "{sql}");

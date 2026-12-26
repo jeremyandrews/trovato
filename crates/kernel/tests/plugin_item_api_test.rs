@@ -1859,3 +1859,79 @@ async fn of_saves_expecting_one_revision_one_is_written() {
     assert_eq!(revisions, 2, "the one it was made with and the one written");
     forget(&pool, id, "race").await;
 }
+
+/// A guarded save is built from the revision it names, never from an older
+/// copy the cache still holds: what the presave taps are given, and with it
+/// the fields they send back, are that revision's. One whose revision is
+/// already gone asks no presave tap at all.
+#[tokio::test]
+async fn a_guarded_save_is_built_from_the_revision_it_names() {
+    use trovato_kernel::models::item::RevisionChanged;
+    use trovato_kernel::models::{CreateItem, Item, UpdateItem};
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    ensure_tiw_log(&pool).await;
+    let w = witnessed(&pool);
+    let [first, edited, late] = ["first", "edited", "late"].map(|t| unique(&format!("guard {t}")));
+    let input = CreateItem {
+        item_type: "page".to_string(),
+        title: first.clone(),
+        author_id: Uuid::nil(),
+        status: Some(0),
+        promote: None,
+        sticky: None,
+        fields: Some(json!({})),
+        stage_id: None,
+        language: None,
+        log: None,
+    };
+    let made = w.items.create(input, &admin()).await.expect("create");
+    let change = |title: Option<&str>, status: Option<i16>| UpdateItem {
+        author_id: None,
+        created: None,
+        stage_id: None,
+        title: title.map(str::to_string),
+        status,
+        promote: None,
+        sticky: None,
+        fields: None,
+        log: None,
+    };
+
+    // Another server's edit, which this one's cache has not heard of.
+    w.items.load(made.id).await.unwrap().expect("cached");
+    Item::update(&pool, made.id, Uuid::nil(), change(Some(&edited), None))
+        .await
+        .unwrap()
+        .expect("the edit");
+    let stale = w.items.load(made.id).await.unwrap().expect("cached");
+    assert_eq!(stale.title, first, "the cache holds the older copy");
+    let now = Item::find_by_id(&pool, made.id)
+        .await
+        .unwrap()
+        .and_then(|i| i.current_revision_id)
+        .expect("a revision");
+
+    let by = admin();
+    let saved = w
+        .items
+        .update_expecting(made.id, change(None, Some(1)), now, &by)
+        .await;
+    let taps = taps_titled(&pool, &edited).await;
+
+    let refused = w
+        .items
+        .update_expecting(made.id, change(Some(&late), None), now, &by)
+        .await;
+    let late_taps = taps_titled(&pool, &late).await;
+    for title in [&first, &edited, &late] {
+        forget(&pool, made.id, title).await;
+    }
+    assert_eq!(saved.expect("saved").expect("the item").title, edited);
+    assert_eq!(taps, vec!["presave", "update", "update_index"]);
+    assert!(refused.expect_err("refused").is::<RevisionChanged>());
+    assert!(
+        late_taps.is_empty(),
+        "no tap for a refused save: {late_taps:?}"
+    );
+}
