@@ -122,6 +122,11 @@
         display: none;
     }
 
+    /* A folded bar alone in the band leaves no empty strip. */
+    .site-navigation:has(.main-nav--closed):not(:has(.tile:not(.menu-tile--main_nav), .main-nav__toggle:not([hidden]))) {
+        display: none;
+    }
+
     .main-nav__list {
         display: block;
     }

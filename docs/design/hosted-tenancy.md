@@ -3541,6 +3541,14 @@ change that: only `administer site` opened the menu screens. Now:
 - **Deleting a site.** `menu_link`, `tile` and `site_config` rows cascade from
   `tenant`, as the other per site tables do, since every site has some now.
 
+**What BG100 changed of this.** A menu is a record ([menus.md](menus.md)). The
+seeded tile shows the menu as a navigation bar (`display: main_nav`). Whether a
+tile or the template draws `main`, `footer` and the account links is one
+decision, `services::standard_menus::settle`, which took over the rule in
+"Drawn once"; under a theme that draws its own menus the main menu of a hosted
+site is still its tile's. Site creation also gives a site the tiles of the
+other five standard menus.
+
 ## What BG85h built: a site's own static files
 
 trovato.rs's content links to `/static/art/*.svg`, screenshots and raw markdown,

@@ -4798,10 +4798,8 @@ the `sticky_bar` region like any other region; the kernel draws no region
 by a fixed name in Rust, the stock `page.html` does.
 
 **The Menu button** opens the site's `main` menu, the one the header's
-navigation draws (`menus_by_name.main`, else the plugin menu tree). When
-menus become configuration (BG100, not yet on `main`) it should open the
-`menu` tile the owner placed in `navigation` instead; the bar names no menu
-of its own.
+navigation draws, in the header or in its tile (`menus_by_name.main`, else the
+plugin menu tree). The bar names no menu of its own.
 
 **How a site theme adopts it.**
 
@@ -4960,9 +4958,11 @@ a menu of that name.
   `theme_tiles_placed`, in one transaction under a per site lock; a recorded
   name is never placed again, so a tile the owner moved, edited or removed
   stays that way across theme switches. A theme's own tiles only; a child
-  does not inherit its base's. A site that only inherits the network's
+  does not inherit its base's, but for the standard menus' ([menus.md](menus.md)),
+  which every theme has. A site that only inherits the network's
   default theme writes no `theme_default`, so it is given none until its
-  theme is chosen.
+  theme is chosen; it has the standard menus' tiles from when it was made, or
+  from the upgrade.
 - **Stock styles** in `base.css`, from the palette's properties only, so
   every theme gets them: plain lists, the current page marked by weight and
   a rule (never colour alone), third level contents indented, the pager as

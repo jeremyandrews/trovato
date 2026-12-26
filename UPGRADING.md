@@ -7,6 +7,36 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## The main menu is a bar, and six menus have tiles
+
+**Who this affects:** every site. The one change to a page you will see without
+doing anything is on hosted sites with the seeded main menu: the boxed list
+titled "Main menu" under the header is now a horizontal bar, folded behind the
+Menu button on a phone. An owner who gave that tile a display of their own keeps
+it.
+
+**What changed:**
+
+- Every site gets three more tiles: `social_menu`, `legal_menu` and
+  `utility_menu`. Each draws nothing until its menu has a link. A site that
+  already has links in a menu of one of those names, or a tile that shows it,
+  gets no tile for it.
+- The menu named `user` is called `account`, on each site that has no `account`
+  menu already. Its links, and what a page shows, are the same.
+- The main, footer and account links an existing site draws in its header and
+  foot stay there. They move into tiles when the site's owner chooses another
+  theme, or adds a tile that shows one of them its standard way.
+- A theme with a `page.html` of its own, from outside this repository, keeps
+  every context variable and draws its menus as before.
+- The rules of the lightbox and of a map's pins left `static/css/base.css` for
+  `lightbox.css` and `map.css`, linked on a page that has one.
+
+**What to do:** nothing is required. A template or a script of your own that
+names the menu `user` in SQL reads `account` now; a template still finds it as
+`menus_by_name.user`. While servers of the previous release run beside the
+migrated database, they show an empty box where a new tile's menu has no link
+and leave out the site's own account links; both end when they stop.
+
 ## Menus are records, with a permission of their own
 
 **Who this affects:** every site. Pages look the same as before.

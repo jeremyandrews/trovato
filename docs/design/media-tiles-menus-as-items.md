@@ -1711,7 +1711,9 @@ store), BG11u (stages for non content kinds).
     the refusal to delete a menu in use, and the item form's menus from
     `settings.menus`. This part uses that table and never makes another. When
     the links leave `menu_link`, so must the trigger that makes a missing
-    menu's record, and `services::menu_edit`, which counts links there.
+    menu's record, and `services::menu_edit`, which counts links there. The six
+    standard menus and the tiles that draw them (`services::standard_menus`)
+    read the loaded menus by name, so they need no change when links move.
     Scope: kind 7, `item.menu_name` and
     its partial index; the default link type; `Link` values with
     `target_item`, mapped into `item_reference` by `apply_row_effects` (moved

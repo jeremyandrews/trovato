@@ -12848,9 +12848,22 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         }
         let a_files: std::collections::BTreeSet<&str> =
             rows_a.iter().map(|r| r.file.as_str()).collect();
-        // Beside them, the record of the main menu the site was made with.
+        // Beside them, what the site was made with: the records of the standard
+        // menus and the tiles that draw them.
+        let made_with: std::collections::BTreeSet<String> = sqlx::query_scalar(
+            "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
+             UNION ALL SELECT 'tile.' || id || '.yml' FROM tile \
+             WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid",
+        )
+        .bind(tenant_a)
+        .fetch_all(&app.db)
+        .await
+        .expect("what A was made with")
+        .into_iter()
+        .collect();
+        assert!(made_with.contains("menu.social.yml"), "{made_with:?}");
         for file in &files {
-            if !a_files.contains(file.as_str()) && file != "menu.main.yml" {
+            if !a_files.contains(file.as_str()) && !made_with.contains(file) {
                 failures.push(format!("{file} is not A's own and was exported"));
             }
         }
@@ -12859,7 +12872,7 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         let again = import_into(app, tenant_a, out.path(), false)
             .await
             .expect("re-import into A");
-        if again.total() != 0 || again.unchanged != rows_a.len() + 1 {
+        if again.total() != 0 || again.unchanged != files.len() {
             failures.push(format!("re-import changed something: {again:?}"));
         }
         if site_checksums(app, tenant_a).await != a_before {
