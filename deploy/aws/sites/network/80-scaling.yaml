@@ -10,7 +10,7 @@ spec:
     kind: Deployment
     name: trovato
   minReplicas: 3
-  maxReplicas: 6
+  maxReplicas: 4
   metrics:
     - type: Resource
       resource:
