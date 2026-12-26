@@ -1,0 +1,3 @@
+name = "Inside"
+description = "A child theme with no template of its own."
+base = "manuale"

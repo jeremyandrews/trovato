@@ -1,0 +1,227 @@
+{% extends "base.html" %}
+{% import "macros/menu.html" as menu %}
+
+{% block head %}
+{# All page-layout styles live in static/css/theme.css #}
+{% endblock %}
+
+{% block top_bar %}
+{% if regions is defined and regions.top_bar is defined %}
+<div class="region-band region-band--top_bar">
+{% set region_name = "top_bar" %}{% set region_class = "container" %}
+{% include "elements/region.html" %}
+</div>
+{% endif %}
+{% endblock %}
+
+{% block hero %}
+{% if regions is defined and regions.hero is defined %}
+<div class="region-band region-band--hero">
+{% set region_name = "hero" %}{% set region_class = "container" %}
+{% include "elements/region.html" %}
+</div>
+{% endif %}
+{% endblock %}
+
+{% block header %}
+{# ═══ Header Slot ═══ #}
+<div class="site-header">
+    <div class="container">
+        <div class="site-branding">
+            {% include "elements/wordmark.html" %}
+            {% if site_slogan %}
+            <span class="site-branding__slogan">{{ site_slogan }}</span>
+            {% endif %}
+        </div>
+        {# Below 768px the nav folds behind this button; static/js/site-nav.js
+           reveals the button and toggles the nav. With JavaScript off the
+           button stays hidden and the nav stays open. #}
+        <button type="button" class="site-nav__toggle" aria-expanded="false" aria-controls="site-nav" hidden>{{ t(s="Menu") }}</button>
+        {# Labelled because the page has four navs — site, two breadcrumbs, footer —
+           and a screen reader lists them by label. #}
+        <nav class="site-nav" id="site-nav" aria-label="{{ t(s='Main', ctx='navigation') }}">
+            {# main_menu_owned: the site has a main menu of its own, even when
+               this viewer may follow none of its links. The plugin menu below is
+               what a site without one gets, not a fallback for an empty one.
+
+               Every link's `active` flag is the kernel's: the page asked for
+               (requested_path, the address before an alias was resolved) is the
+               link's page or one under it, and `/` only on `/`. aria-current,
+               not just the active class: the class is styling, and assistive
+               technology cannot see it. #}
+            {% if menus_by_name is defined %}
+            {% set main_tree = menus_by_name | get(key="main", default=[]) %}
+            {% set user_tree = menus_by_name | get(key="user", default=[]) %}
+            {% else %}
+            {% set main_tree = [] %}
+            {% set user_tree = [] %}
+            {% endif %}
+            {% if menus_by_parent is defined %}
+            {% set account_entries = menus_by_parent | get(key="/user", default=[]) %}
+            {% else %}
+            {% set account_entries = [] %}
+            {% endif %}
+            <ul class="site-nav__menu">
+            {% if main_menu_owned | default(value=false) or main_menu | default(value=[]) | length > 0 %}
+            {{ menu::items(links=main_tree, prefix="site-nav") }}
+            {% elif menus_tree is defined %}
+            {{ menu::items(links=menus_tree, prefix="site-nav") }}
+            {% endif %}
+            </ul>
+            {# The account area: the kernel's own links, then the plugin entries
+               registered under /user and the site's own `user` menu. #}
+            <ul class="site-nav__account">
+            {% if user_authenticated %}
+            {% if user_name is defined %}<li class="site-nav__item"><span class="site-nav__link">{{ t(s="Logged in as {name}", name=user_name) }}</span></li>{% endif %}
+            {% if user_can_access_admin %}<li class="site-nav__item"><a href="/admin" class="site-nav__link">{{ t(s="Admin") }}</a></li>{% endif %}
+            <li class="site-nav__item"><a href="{{ language_prefix | default(value="") }}/user/profile" class="site-nav__link">{{ t(s="Profile") }}</a></li>
+            {% else %}
+            <li class="site-nav__item"><a href="{{ language_prefix | default(value="") }}/user/login" class="site-nav__link">{% include "elements/login-label.html" %}</a></li>
+            {% endif %}
+            {{ menu::items(links=account_entries, prefix="site-nav") }}
+            {{ menu::items(links=user_tree, prefix="site-nav") }}
+            {% if user_authenticated %}
+            <li class="site-nav__item">
+            <button type="submit" form="site_logout_form" class="site-nav__link site-nav__logout">{{ t(s="Logout") }}</button>
+            </li>
+            {% endif %}
+            </ul>
+        </nav>
+    </div>
+    {% set region_name = "header" %}{% set region_class = "container" %}
+    {% include "elements/region.html" %}
+    {% include "elements/header-image.html" %}
+</div>
+
+{# ═══ Navigation Slot ═══ #}
+{% if regions is defined and regions.navigation is defined %}
+<div class="site-navigation">
+    {% set region_name = "navigation" %}{% set region_class = "container" %}
+    {% include "elements/region.html" %}
+</div>
+{% endif %}
+
+{# ═══ Sticky bar ═══
+   The theme setting `sticky_bar` (theme::settings::ThemeSettings, the
+   customise screen's Layout box): once the header has scrolled out of view,
+   static/js/sticky-bar.js shows this slim bar fixed at the top. Menu at its
+   start opens the main menu in a panel under it; the `sticky_bar` region
+   (a section menu, a page title) sits between; Back to top at its end
+   scrolls up and puts focus on the page's first heading. Without script it
+   stays hidden: the header and its menu are where they always were. #}
+{#- base.html has already asked the theme for its classes. -#}
+{% if body_classes is defined %}{% set sticky_classes = body_classes %}{% else %}{% set sticky_classes = theme_body_classes() %}{% endif %}
+{% if "theme-sticky-bar" in sticky_classes %}
+<div class="sticky-bar" id="sticky-bar" data-sticky-bar hidden>
+    <div class="sticky-bar__inner container">
+        <button type="button" class="sticky-bar__button sticky-bar__menu" aria-expanded="false" aria-controls="sticky-bar-menu">{{ t(s="Menu") }}</button>
+        {#- The panel follows its button in the document, so the first Tab
+            after opening it reaches its first link; it is drawn under the
+            bar (`position: absolute`). -#}
+        <nav class="sticky-bar__panel" id="sticky-bar-menu" aria-label="{{ t(s='Menu') }}" hidden>
+            <ul class="sticky-bar__menu-list container">
+            {% if main_menu_owned | default(value=false) or main_menu | default(value=[]) | length > 0 %}
+            {{ menu::items(links=main_tree, prefix="sticky-bar") }}
+            {% elif menus_tree is defined and menus_tree | length > 0 %}
+            {{ menu::items(links=menus_tree, prefix="sticky-bar") }}
+            {% else %}
+            {#- A hosted site's main menu, which a tile draws in the page. -#}
+            {{ menu::items(links=main_tree, prefix="sticky-bar") }}
+            {% endif %}
+            </ul>
+        </nav>
+        <div class="sticky-bar__region">
+            {% set region_name = "sticky_bar" %}{% set region_class = "" %}
+            {% include "elements/region.html" %}
+        </div>
+        <button type="button" class="sticky-bar__button sticky-bar__top">{{ t(s="Back to top") }}</button>
+    </div>
+</div>
+{#- Without script the bar stays hidden, so a section menu placed in it is
+    drawn here instead, in the page under the header: a plain list of links
+    to the page's headings. Only a bar holding a section menu adds this. -#}
+{% if regions is defined and regions.sticky_bar is defined and "data-section-menu" in regions.sticky_bar %}
+<noscript><div class="sticky-bar-noscript container">
+    {% set region_name = "sticky_bar" %}{% set region_class = "" %}
+    {% include "elements/region.html" %}
+</div></noscript>
+{% endif %}
+<script type="module" src="/static/js/sticky-bar.js?v={{ asset_version() }}"></script>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+{# ═══ Content, with its sidebars ═══
+   One layout for every page: the main column, then the first and second
+   sidebar when they have tiles, which stack after the content on a narrow
+   screen. With neither sidebar the main column fills the width. #}
+<div class="page-layout">
+    {%- include "elements/sidebar-before.html" ignore missing %}
+    <div class="page-layout__main">
+        {% if breadcrumbs is defined and breadcrumbs %}
+        {% set crumb_label = "Breadcrumb" %}
+        {% for r in region_list | default(value=[]) %}{% if r.name == "breadcrumb" %}{% set_global crumb_label = r.label %}{% endif %}{% endfor %}
+        <nav class="breadcrumb" aria-label="{{ t(s=crumb_label) }}">
+            {% for crumb in breadcrumbs %}
+            {% if loop.last %}
+            <span aria-current="page">{{ crumb.title }}</span>
+            {% else %}
+            {% if crumb.path %}<a href="{{ crumb.path }}">{{ crumb.title }}</a>{% else %}<span>{{ crumb.title }}</span>{% endif %}
+            <span class="breadcrumb__separator">&rsaquo;</span>
+            {% endif %}
+            {% endfor %}
+            {% if regions is defined and regions.breadcrumb is defined %}<div class="region region--breadcrumb">{{ regions.breadcrumb | safe }}{# SAFE: kernel tile render pipeline output #}</div>{% endif %}
+        </nav>
+        {% elif regions is defined and regions.breadcrumb is defined %}
+        {% set region_name = "breadcrumb" %}{% set region_class = "breadcrumb" %}
+        {% include "elements/region.html" %}
+        {% endif %}
+        {% set region_name = "content_top" %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {# A page whose content does not carry its own heading asks the theme for
+           one by putting it in `page_heading`; see routes::plugin_api. #}
+        {% if page_heading is defined and page_heading %}<h1 class="page-title">{{ page_heading }}</h1>{% endif %}
+        {% block page_body %}
+        {{ content | safe }} {# SAFE: kernel render pipeline output — HTML sanitized via SAFE_TAGS and Tera autoescape #}
+        {% endblock page_body %}
+        {% set region_name = "content_bottom" %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {# A region the theme declares beyond the standard set (`extra_regions`,
+           from the kernel), drawn here unless the theme's own layout places it. #}
+        {% block extra_regions %}
+        {% for r in extra_regions | default(value=[]) %}
+        {% set region_name = r.name %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {% endfor %}
+        {% endblock extra_regions %}
+    </div>
+    {% include "elements/sidebars.html" %}
+</div>
+{% endblock %}
+
+{% block footer %}
+{# ═══ Footer Slot ═══ #}
+<div class="site-footer">
+    {% if footer_menu is defined and footer_menu %}
+    <nav class="footer-nav" aria-label="{{ t(s='Footer') }}">
+        {% for link in footer_menu %}
+        {% if not link.hidden %}
+        <a href="{{ link.path }}">{{ link.title }}</a>
+        {% endif %}
+        {% endfor %}
+    </nav>
+    {% endif %}
+    {% set region_name = "footer_top" %}{% set region_class = "" %}
+    {% include "elements/region.html" %}
+    {% set region_name = "footer" %}{% set region_class = "" %}
+    {% include "elements/region.html" %}
+    {{ t(s="© {site}. Powered by Trovato.", site=site_name | default(value="Trovato")) }}
+    {% set region_name = "footer_bottom" %}{% set region_class = "" %}
+    {% include "elements/region.html" %}
+</div>
+{#- The header's Logout button posts this form (its `form` attribute), which
+    FormService built: last on the page, so a page's own form comes first. #}
+{%- if logout_form is defined %}
+{{ logout_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::helpers::inject_site_context_for); it holds only its token and build id #}
+{%- endif %}
+{% endblock %}
