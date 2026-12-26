@@ -176,7 +176,7 @@ impl Site {
     async fn grant_owner(&self, permission: &str) {
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) SELECT id, $2 FROM roles \
-             WHERE tenant_id = $1 AND local_name = 'owner'",
+             WHERE tenant_id = $1 AND local_name = 'owner' ON CONFLICT DO NOTHING",
         )
         .bind(self.tenant)
         .bind(permission)
@@ -215,7 +215,7 @@ async fn network_person(permissions: &[&str]) -> (String, Uuid) {
 
 /// The names of the menus `tenant` has a record of, in order.
 async fn records(db: &PgPool, tenant: Uuid) -> Vec<String> {
-    sqlx::query_scalar("SELECT name FROM menu WHERE tenant_id = $1 ORDER BY name")
+    sqlx::query_scalar("SELECT name FROM menu WHERE tenant_id = $1 ORDER BY name COLLATE \"C\"")
         .bind(tenant)
         .fetch_all(db)
         .await
@@ -610,18 +610,22 @@ fn a_menu_in_use_is_not_deleted() {
             .await
             .expect("make a menu");
         let stage = common::create_test_stage(app(), "bg100del").await;
+        let address = format!("{MENUS}/hours/delete");
+        // Opened while the menu was empty and sent after it was not.
+        let opened = hidden(&owner.page(&address).await, MENU_DELETE_FORM);
         let staged = put_link(a.tenant, "hours", "/staged", stage).await;
+        // The page says why, with nothing to press.
         let delete = || async {
-            let answer = owner
-                .submit(&format!("{MENUS}/hours/delete"), MENU_DELETE_FORM, &[])
-                .await;
-            let tool = a.tool("menu_delete", json!({ "name": "hours" })).await;
-            (answer, tool)
+            let page = owner.page(&address).await;
+            assert!(form_in(&page, MENU_DELETE_FORM).is_none(), "{page}");
+            (page, a.tool("menu_delete", json!({ "name": "hours" })).await)
         };
 
+        let late = owner.post(&address, &opened).await;
+        assert_ne!(late.status, StatusCode::SEE_OTHER);
+        assert!(late.body.contains("1 link"), "{}", late.body);
         let (page, tool) = delete().await;
-        assert_ne!(page.status, StatusCode::SEE_OTHER);
-        assert!(page.body.contains("1 link"), "{}", page.body);
+        assert!(page.contains("1 link"), "{page}");
         let refused = format!("{:?}", tool.expect_err("it has a link"));
         assert!(refused.contains("1 link"), "{refused}");
 
@@ -649,8 +653,7 @@ fn a_menu_in_use_is_not_deleted() {
         .await
         .unwrap();
         let (page, tool) = delete().await;
-        assert_ne!(page.status, StatusCode::SEE_OTHER);
-        assert!(page.body.contains("The hours tile"), "{}", page.body);
+        assert!(page.contains("The hours tile"), "{page}");
         let refused = format!("{:?}", tool.expect_err("a tile names it"));
         assert!(refused.contains("The hours tile"), "{refused}");
         assert!(record(a.tenant, "hours").await.is_some());
@@ -976,19 +979,21 @@ fn a_link_that_leaves_the_site_is_drawn_as_written() {
             .expect("a link");
         }
         let page = Browser::anonymous(&a.host).page("/").await;
+        // Past the site's name in the header, which links to `/` as well.
+        let page = page.split("tile-menu__list").nth(1).expect("the menu's tile");
         for path in [
             "https://example.com/",
             "https://example.com/blog",
             "mailto:hello@example.com",
         ] {
-            let tag = anchor(&page, path).unwrap_or_else(|| panic!("no link to {path}: {page}"));
+            let tag = anchor(page, path).unwrap_or_else(|| panic!("no link to {path}: {page}"));
             assert!(
                 !tag.contains("aria-current") && !tag.contains("active"),
                 "{tag}"
             );
         }
         assert!(
-            anchor(&page, "/").is_some_and(|tag| tag.contains("aria-current=\"page\"")),
+            anchor(page, "/").is_some_and(|tag| tag.contains("aria-current=\"page\"")),
             "the page's own link is still marked"
         );
     });
@@ -1183,8 +1188,9 @@ fn a_type_offers_the_menus_it_names_on_the_item_form() {
                     ("title_label", "Title"),
                     ("has_page", "1"),
                     ("published_default", "1"),
+                    ("_menus_shown", "1"),
                 ];
-                values.extend(menus.iter().map(|menu| ("menus", *menu)));
+                values.extend(menus.iter().map(|menu| ("menus[]", *menu)));
                 saved(&owner.submit(edit, TYPE_FORM, &values).await);
             }
         };

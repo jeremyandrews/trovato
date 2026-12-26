@@ -92,6 +92,7 @@ const COVERAGE: &[(&str, Coverage)] = &[
     ("file", Screen("/admin/content/files", None)),
     ("plugin_status", Screen("/admin/plugins", None)),
     ("tile", Screen("/admin/structure/tiles", None)),
+    ("menu", Screen("/admin/structure/menus", None)),
     ("menu_link", Screen("/admin/structure/menus", None)),
     ("text_format", Screen("/admin/config/formats", None)),
     // Its screen is B478j's; until then the config set is how it is edited.

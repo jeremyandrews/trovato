@@ -179,6 +179,7 @@ pub const PER_SITE_TABLES: &[&str] = &[
     "category_tag",
     "category_tag_hierarchy",
     "url_alias",
+    "menu",
     "menu_link",
     "tile",
     "file_managed",

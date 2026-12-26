@@ -214,6 +214,7 @@ so 29 are open.
 | `locale_string` | both | none | `tenant_id` | V18 | plugin `trovato_locale` |
 | `mail_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `mail_suppression` | operator | none | - | - | deliverability, by address |
+| `menu` | site | `tenant_id` | `tenant_id` | - | keyed by site and name |
 | `menu_link` | site | `tenant_id` | `tenant_id` | - | part 3 |
 | `message_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `not_found_log` | site | `tenant_id` | `tenant_id` | - | B585 |

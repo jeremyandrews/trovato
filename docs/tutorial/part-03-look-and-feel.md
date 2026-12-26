@@ -523,12 +523,11 @@ change applies to it too.
 ### Menus
 
 Open **Structure > Menus** (`/admin/structure/menus`). Two menus have links:
-`main` with 5 and `footer` with 5. The page says that main and footer are the
-two this theme renders; a menu under any other name is stored but shown nowhere
-until a template asks for it. Under them, "Plugin-registered navigation" lists
+Main navigation with 5 and Footer with 5. **Add menu** makes another; visitors see
+it once it has links and a tile of the type **Menu** shows it. Under them, "Plugin-registered navigation" lists
 the entries plugins add through `tap_menu`, read-only.
 
-Click **Edit links in main**.
+Click **Edit links in Main navigation**.
 
 ![The main menu's five links](images/part-03/menu-main.png)
 

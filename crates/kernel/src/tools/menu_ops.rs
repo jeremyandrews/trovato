@@ -1,0 +1,476 @@
+//! The menu tools (BG100): list, read, add, change and delete a menu, and
+//! add, change and delete a link in one.
+//!
+//! Each acts on the menus of where it is called. On the network host and on a
+//! single site those are the network's, for a holder of `administer menus`; on
+//! a site's own host they are that site's own, for a holder of `administer
+//! site menus`. None has an input that names a site, and a menu or a link of
+//! anywhere else is none at all.
+//!
+//! What they check and write is [`crate::services::menu_edit`]. The menu
+//! screens (`routes::admin_menu`) save through these tools.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::builtin::internal;
+use super::definition::{Description, Effect, Tool, ToolContext};
+use super::error::ToolError;
+use super::registry::{Registry, RegistryError};
+use crate::models::stage::LIVE_STAGE_ID;
+use crate::models::{Menu, MenuLink};
+use crate::services::menu_edit::{self, CORE_PLUGIN, LinkFields, MenuError, MenuFields};
+use crate::services::site_menu::{ADMINISTER_MENUS, ADMINISTER_SITE_MENUS};
+use crate::services::tile_edit::Problem;
+
+/// The name of the list.
+pub const MENU_LIST: &str = "menu_list";
+/// The name of the read of one menu and its links.
+pub const MENU_GET: &str = "menu_get";
+/// The name of the add.
+pub const MENU_CREATE: &str = "menu_create";
+/// The name of the change.
+pub const MENU_UPDATE: &str = "menu_update";
+/// The name of the delete.
+pub const MENU_DELETE: &str = "menu_delete";
+/// The name of the add of a link.
+pub const MENU_LINK_CREATE: &str = "menu_link_create";
+/// The name of the change of a link.
+pub const MENU_LINK_UPDATE: &str = "menu_link_update";
+/// The name of the delete of a link.
+pub const MENU_LINK_DELETE: &str = "menu_link_delete";
+
+/// Register the menu tools.
+pub(super) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
+    registry.register(menu_list())?;
+    registry.register(menu_get())?;
+    registry.register(menu_create())?;
+    registry.register(menu_update())?;
+    registry.register(menu_delete())?;
+    registry.register(menu_link_create())?;
+    registry.register(menu_link_update())?;
+    registry.register(menu_link_delete())?;
+    Ok(())
+}
+
+/// The refusal of a change with something wrong with it. More than one
+/// problem is one `pointer (code): message` segment each, as the item field
+/// check answers.
+fn refused(problems: &[Problem]) -> ToolError {
+    let message = |problem: &Problem| problem.message.text(None, "en");
+    match problems {
+        [] => ToolError::invalid("", "nothing to save"),
+        [only] => ToolError::invalid(format!("/{}", only.field), message(only)),
+        [first, ..] => ToolError::invalid(
+            format!("/{}", first.field),
+            problems
+                .iter()
+                .map(|problem| format!("/{} (invalid): {}", problem.field, message(problem)))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+    }
+}
+
+/// `error` as a tool answers it; `missing` is what was not found.
+fn menu_error(error: MenuError, missing: &str) -> ToolError {
+    match error {
+        MenuError::Invalid(problems) => refused(&problems),
+        MenuError::NotFound => ToolError::not_found(missing),
+        MenuError::Refused(why) => ToolError::conflict(why.text(None, "en"), None),
+        MenuError::Failed(e) => internal(e),
+    }
+}
+
+const NO_MENU: &str = "no such menu";
+const NO_LINK: &str = "no such menu link";
+
+/// One menu.
+#[derive(Debug, Serialize, JsonSchema)]
+struct MenuOutput {
+    /// Its machine name, which its links and tiles name; it never changes.
+    name: String,
+    /// The name people see.
+    label: String,
+    /// What it is for.
+    description: String,
+}
+
+impl From<Menu> for MenuOutput {
+    fn from(menu: Menu) -> Self {
+        Self {
+            name: menu.name,
+            label: menu.label,
+            description: menu.description,
+        }
+    }
+}
+
+/// One link.
+#[derive(Debug, Serialize, JsonSchema)]
+struct LinkOutput {
+    /// The link's id.
+    id: Uuid,
+    /// The menu it is in.
+    menu_name: String,
+    /// The text it shows.
+    title: String,
+    /// Where it leads.
+    path: String,
+    /// The link it nests under; absent at the top level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<Uuid>,
+    /// Its place among the links beside it: a lower weight comes first.
+    weight: i32,
+    /// Whether it is kept and not shown.
+    hidden: bool,
+    /// Whether it can be changed: false for a link a plugin owns.
+    editable: bool,
+}
+
+impl From<MenuLink> for LinkOutput {
+    fn from(link: MenuLink) -> Self {
+        Self {
+            editable: link.plugin == CORE_PLUGIN,
+            id: link.id,
+            menu_name: link.menu_name,
+            title: link.title,
+            path: link.path,
+            parent_id: link.parent_id,
+            weight: link.weight,
+            hidden: link.hidden,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListInput {}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ListOutput {
+    /// The menus: the ones every site has, then the others by label.
+    menus: Vec<MenuOutput>,
+}
+
+fn menu_list() -> Tool {
+    Tool::new(
+        MENU_LIST,
+        "List the menus",
+        "Every menu of this site, with links or without, with its label and what it is for. A \
+         tile of the type menu shows one; menu_get reads its links.",
+        Effect::Read,
+        ADMINISTER_MENUS,
+        |ctx: ToolContext, _input: ListInput| async move {
+            let menus = Menu::list(ctx.state.db()).await.map_err(internal)?;
+            Ok(ListOutput {
+                menus: menus.into_iter().map(MenuOutput::from).collect(),
+            })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_MENUS)
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct NameInput {
+    /// The menu's machine name.
+    name: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct GetOutput {
+    #[serde(flatten)]
+    menu: MenuOutput,
+    /// Its links on the live site, by weight and then title.
+    links: Vec<LinkOutput>,
+}
+
+fn menu_get() -> Tool {
+    Tool::new(
+        MENU_GET,
+        "Read a menu",
+        "One menu of this site and its links on the live site: each link's text, where it leads, \
+         the link it nests under, its weight and whether it is hidden.",
+        Effect::Read,
+        ADMINISTER_MENUS,
+        |ctx: ToolContext, input: NameInput| async move {
+            let pool = ctx.state.db();
+            let menu = Menu::find(pool, &input.name)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ToolError::not_found(NO_MENU))?;
+            let links = MenuLink::find_by_menu_and_stage(pool, &menu.name, LIVE_STAGE_ID)
+                .await
+                .map_err(internal)?;
+            Ok(GetOutput {
+                menu: menu.into(),
+                links: links.into_iter().map(LinkOutput::from).collect(),
+            })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_MENUS)
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct MenuInput {
+    /// The menu's machine name: lowercase letters, digits and underscores. It
+    /// never changes.
+    name: String,
+    #[serde(flatten)]
+    fields: MenuFields,
+}
+
+fn menu_create() -> Tool {
+    Tool::new(
+        MENU_CREATE,
+        "Add a menu",
+        "Add an empty menu to this site. The machine name and the label are required. Visitors \
+         see it once it has links (menu_link_create) and a tile of the type menu shows it \
+         (tile_create).",
+        Effect::Write,
+        ADMINISTER_MENUS,
+        |ctx: ToolContext, input: MenuInput| async move {
+            menu_edit::create_menu(&ctx.state, &ctx.user, &input.name, &input.fields)
+                .await
+                .map(MenuOutput::from)
+                .map_err(|e| menu_error(e, NO_MENU))
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_MENUS)
+    .with_describe(|ctx: ToolContext, input: MenuInput| async move {
+        // A change that could only be refused never waits for a reviewer.
+        let problems = menu_edit::create_menu_problems(ctx.state.db(), &input.name, &input.fields)
+            .await
+            .map_err(internal)?;
+        if !problems.is_empty() {
+            return Err(refused(&problems));
+        }
+        Ok(Description {
+            summary: format!(
+                "Add the menu \"{}\".",
+                input.fields.label.as_deref().unwrap_or_default().trim()
+            ),
+            details: serde_json::to_value(&input).map_err(ToolError::internal)?,
+        })
+    })
+}
+
+/// The menu `name` of here.
+async fn find_menu(ctx: &ToolContext, name: &str) -> Result<Menu, ToolError> {
+    Menu::find(ctx.state.db(), name)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ToolError::not_found(NO_MENU))
+}
+
+fn menu_update() -> Tool {
+    Tool::new(
+        MENU_UPDATE,
+        "Change a menu",
+        "Change the label or the description of a menu of this site. A field left out stays as \
+         it is. The machine name never changes.",
+        Effect::Write,
+        ADMINISTER_MENUS,
+        |ctx: ToolContext, input: MenuInput| async move {
+            menu_edit::update_menu(&ctx.state, &ctx.user, &input.name, &input.fields)
+                .await
+                .map(MenuOutput::from)
+                .map_err(|e| menu_error(e, NO_MENU))
+        },
+    )
+    .idempotent(true)
+    .on_a_site(ADMINISTER_SITE_MENUS)
+    .with_describe(|ctx: ToolContext, input: MenuInput| async move {
+        let menu = find_menu(&ctx, &input.name).await?;
+        let problems = menu_edit::update_menu_problems(&input.fields);
+        if !problems.is_empty() {
+            return Err(refused(&problems));
+        }
+        Ok(Description {
+            summary: format!("Change the menu \"{}\".", menu.label),
+            details: serde_json::to_value(&input).map_err(ToolError::internal)?,
+        })
+    })
+}
+
+fn menu_delete() -> Tool {
+    Tool::new(
+        MENU_DELETE,
+        "Delete a menu",
+        "Delete a menu of this site. Refused while it has a link, on the live site or on a \
+         stage, and while a tile shows it; the refusal says which. The menus every site has \
+         cannot be deleted.",
+        Effect::Destructive,
+        ADMINISTER_MENUS,
+        |ctx: ToolContext, input: NameInput| async move {
+            menu_edit::delete_menu(&ctx.state, &ctx.user, &input.name)
+                .await
+                .map_err(|e| menu_error(e, NO_MENU))?;
+            Ok(NameOutput { name: input.name })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_MENUS)
+    .with_describe(|ctx: ToolContext, input: NameInput| async move {
+        let (menu, refusal) = menu_edit::delete_menu_refusal(ctx.state.db(), &input.name)
+            .await
+            .map_err(|e| menu_error(e, NO_MENU))?;
+        if let Some(why) = refusal {
+            return Err(menu_error(MenuError::Refused(why), NO_MENU));
+        }
+        Ok(Description {
+            summary: format!("Delete the menu \"{}\".", menu.label),
+            details: serde_json::json!({ "name": menu.name }),
+        })
+    })
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct NameOutput {
+    /// The machine name of the menu that is gone.
+    name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct LinkCreateInput {
+    /// The machine name of the menu the link goes in.
+    menu_name: String,
+    #[serde(flatten)]
+    fields: LinkFields,
+}
+
+fn menu_link_create() -> Tool {
+    Tool::new(
+        MENU_LINK_CREATE,
+        "Add a menu link",
+        "Add a link to a menu of this site, on the live site. The title and the path are \
+         required. The path is a path of this site beginning with one slash, or a whole address \
+         beginning with https://, http:// or mailto:.",
+        Effect::Write,
+        ADMINISTER_MENUS,
+        |ctx: ToolContext, input: LinkCreateInput| async move {
+            menu_edit::create_link(&ctx.state, &ctx.user, &input.menu_name, &input.fields)
+                .await
+                .map(LinkOutput::from)
+                .map_err(|e| menu_error(e, NO_MENU))
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_MENUS)
+    .with_describe(|ctx: ToolContext, input: LinkCreateInput| async move {
+        let pool = ctx.state.db();
+        if !menu_edit::takes_links(pool, &input.menu_name)
+            .await
+            .map_err(internal)?
+        {
+            return Err(ToolError::not_found(NO_MENU));
+        }
+        let problems = menu_edit::link_problems(pool, &input.menu_name, None, &input.fields)
+            .await
+            .map_err(internal)?;
+        if !problems.is_empty() {
+            return Err(refused(&problems));
+        }
+        Ok(Description {
+            summary: format!(
+                "Add the link \"{}\" to {} in the menu {}.",
+                input.fields.title.as_deref().unwrap_or_default().trim(),
+                input.fields.path.as_deref().unwrap_or_default().trim(),
+                input.menu_name,
+            ),
+            details: serde_json::to_value(&input).map_err(ToolError::internal)?,
+        })
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct LinkUpdateInput {
+    /// The link's id.
+    id: Uuid,
+    #[serde(flatten)]
+    fields: LinkFields,
+}
+
+fn menu_link_update() -> Tool {
+    Tool::new(
+        MENU_LINK_UPDATE,
+        "Change a menu link",
+        "Change a link in a menu of this site: its text, where it leads, the link it nests \
+         under, its weight or whether it is hidden. A field left out stays as it is. The link \
+         stays in its menu. A link a plugin owns cannot be changed.",
+        Effect::Write,
+        ADMINISTER_MENUS,
+        |ctx: ToolContext, input: LinkUpdateInput| async move {
+            menu_edit::update_link(&ctx.state, &ctx.user, input.id, &input.fields)
+                .await
+                .map(LinkOutput::from)
+                .map_err(|e| menu_error(e, NO_LINK))
+        },
+    )
+    .idempotent(true)
+    .on_a_site(ADMINISTER_SITE_MENUS)
+    .with_describe(|ctx: ToolContext, input: LinkUpdateInput| async move {
+        let pool = ctx.state.db();
+        let link = menu_edit::editable_link(pool, input.id)
+            .await
+            .map_err(|e| menu_error(e, NO_LINK))?;
+        let problems = menu_edit::link_problems(pool, &link.menu_name, Some(&link), &input.fields)
+            .await
+            .map_err(internal)?;
+        if !problems.is_empty() {
+            return Err(refused(&problems));
+        }
+        Ok(Description {
+            summary: format!(
+                "Change the link \"{}\" in the menu {}.",
+                link.title, link.menu_name
+            ),
+            details: serde_json::to_value(&input).map_err(ToolError::internal)?,
+        })
+    })
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct LinkIdInput {
+    /// The link's id.
+    id: Uuid,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct LinkDeleteOutput {
+    /// The id of the link that is gone.
+    id: Uuid,
+}
+
+fn menu_link_delete() -> Tool {
+    Tool::new(
+        MENU_LINK_DELETE,
+        "Delete a menu link",
+        "Delete a link from a menu of this site. The links under it move up to its own parent. \
+         A link a plugin owns cannot be deleted. To hide a link and keep it, change it to \
+         hidden true instead.",
+        Effect::Destructive,
+        ADMINISTER_MENUS,
+        |ctx: ToolContext, input: LinkIdInput| async move {
+            menu_edit::delete_link(&ctx.state, &ctx.user, input.id)
+                .await
+                .map_err(|e| menu_error(e, NO_LINK))?;
+            Ok(LinkDeleteOutput { id: input.id })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_MENUS)
+    .with_describe(|ctx: ToolContext, input: LinkIdInput| async move {
+        let link = menu_edit::editable_link(ctx.state.db(), input.id)
+            .await
+            .map_err(|e| menu_error(e, NO_LINK))?;
+        Ok(Description {
+            summary: format!(
+                "Delete the link \"{}\" from the menu {}.",
+                link.title, link.menu_name
+            ),
+            details: serde_json::json!({
+                "id": link.id,
+                "menu_name": link.menu_name,
+                "path": link.path,
+            }),
+        })
+    })
+}

@@ -656,6 +656,16 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "menu",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            per_site: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "menu_link",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1280,6 +1290,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "lens_config",
     "locale_string",
     "mail_outbox",
+    "menu",
     "menu_link",
     "message_outbox",
     "not_found_log",

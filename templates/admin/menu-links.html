@@ -5,15 +5,16 @@
     (routes::admin_list); the tree's order is the render order, so it has
     no sort. -#}
 
-{% block page_title %}{{ t(s="Menu: {name}", name=menu_name) }}{% endblock page_title %}
+{% block page_title %}{{ t(s="Menu: {name}", name=menu.label) }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="The links in this menu, in the order they render: depth first, by weight then title.") }}</p>{% endblock page_intro %}
 {% block page_actions %}
-{{ list::add_link(url="/admin/structure/menus/" ~ menu_name ~ "/add", label=t(s="Add link")) }}
+{{ list::add_link(url="/admin/structure/menus/" ~ menu.name ~ "/add", label=t(s="Add link")) }}
+<a href="/admin/structure/menus/{{ menu.name }}/edit" class="button button--secondary">{{ t(s="Edit menu") }}</a>
 <a href="/admin/structure/menus" class="button button--secondary">{{ t(s="All menus") }}</a>
 {% endblock page_actions %}
 
 {% block content %}
-{% set action = "/admin/structure/menus/" ~ menu_name %}
+{% set action = "/admin/structure/menus/" ~ menu.name %}
 {% if rows or list.filtered %}
 <div class="admin-card">
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
@@ -26,7 +27,7 @@
 {{ list::count(list=list) }}
 <div class="table-scroll" role="region" aria-labelledby="menu-links-caption" tabindex="0">
     <table class="table table--stack">
-        <caption id="menu-links-caption">{{ t(s="Links in the {name} menu", name=menu_name) }}</caption>
+        <caption id="menu-links-caption">{{ t(s="Links in the {name} menu", name=menu.label) }}</caption>
         <thead>
             <tr>
                 <th scope="col">{{ t(s="Title") }}</th>
@@ -57,8 +58,8 @@
                 </td>
                 <td class="operations">
                     {% if row.editable %}
-                    {{ list::row_action(href="/admin/structure/menus/" ~ menu_name ~ "/" ~ row.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ row.id, row_id="row-" ~ row.id) }}
-                    {{ list::delete_link(href="/admin/structure/menus/" ~ menu_name ~ "/" ~ row.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ row.id, row_id="row-" ~ row.id) }}
+                    {{ list::row_action(href="/admin/structure/menus/" ~ menu.name ~ "/" ~ row.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ row.id, row_id="row-" ~ row.id) }}
+                    {{ list::delete_link(href="/admin/structure/menus/" ~ menu.name ~ "/" ~ row.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ row.id, row_id="row-" ~ row.id) }}
                     {% else %}
                     <span class="operations__note">{{ t(s="Not editable here") }}</span>
                     {% endif %}
@@ -73,6 +74,6 @@
 {% elif list.filtered %}
 {{ list::empty(message=t(s="No link in this menu matches this filter."), add_url=action, add_label=t(s="Clear filter")) }}
 {% else %}
-{{ list::empty(message=t(s="This menu has no links."), add_url="/admin/structure/menus/" ~ menu_name ~ "/add", add_label=t(s="Add the first one")) }}
+{{ list::empty(message=t(s="This menu has no links."), add_url="/admin/structure/menus/" ~ menu.name ~ "/add", add_label=t(s="Add the first one")) }}
 {% endif %}
 {% endblock content %}

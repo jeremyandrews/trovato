@@ -512,7 +512,7 @@ fn the_link_form_is_a_pipeline_form_and_marks_the_field_it_refuses() {
                 ("_token", &token),
                 ("_form_build_id", &build),
                 ("title", "Off site"),
-                ("path", "https://example.com/"),
+                ("path", "ftp://example.com/"),
                 ("weight", "0"),
             ],
         )
@@ -523,7 +523,7 @@ fn the_link_form_is_a_pipeline_form_and_marks_the_field_it_refuses() {
         assert!(
             form.contains(r#"id="path-error""#)
                 && form.contains(r#"aria-invalid="true""#)
-                && form.contains("Path must be local, not a full URL."),
+                && form.contains("Path must be a local absolute path"),
             "the refusal must be on the path field, got: {form}"
         );
 
@@ -695,7 +695,7 @@ fn malformed_input_is_rejected_with_a_reason() {
         let add = format!("/admin/structure/menus/{menu}/add");
 
         let cases: [(&str, &str, &str); 5] = [
-            ("https://example.com/", "Off site", "must be local"),
+            ("ftp://example.com/", "Another scheme", "absolute path"),
             ("//example.com/", "Protocol relative", "protocol-relative"),
             ("relative", "Relative", "absolute path"),
             // The assertion avoids the quotes on purpose: the message reads

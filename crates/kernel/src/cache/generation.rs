@@ -240,7 +240,7 @@ impl CacheKind {
             "gather_query" => CacheKind::Gather,
             "redirect" => CacheKind::Redirects,
             "locale_string" => CacheKind::Locale,
-            "menu_link" | "url_alias" => CacheKind::Menus,
+            "menu" | "menu_link" | "url_alias" => CacheKind::Menus,
             "text_format" => CacheKind::TextFormats,
             "site_config" => CacheKind::SiteConfig,
             "language" => CacheKind::Languages,

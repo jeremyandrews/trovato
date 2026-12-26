@@ -16,6 +16,7 @@
 //! - `stage` - Stage definitions (editorial workflow stages)
 //! - `tile` - Tile definitions (UI region components)
 //! - `text_format` - Text formats and the tags they allow
+//! - `menu` - Menus, by machine name; the links in them are `menu_link`
 //! - `menu_link` - Menu link definitions
 //! - `lens` - Lens configurations, `lens.<item_type>.<lens>`
 //! - `file` - Managed files, with their bytes
@@ -133,7 +134,7 @@ pub const SECRET_VARIABLE_COLUMN: &str = "value";
 
 use crate::gather::types::GatherQuery;
 use crate::models::tile::Tile;
-use crate::models::{Category, ItemType, Language, MenuLink, Role, Stage, Tag, UrlAlias};
+use crate::models::{Category, ItemType, Language, Menu, MenuLink, Role, Stage, Tag, UrlAlias};
 
 /// A content item as represented in config YAML for import/export.
 ///
@@ -378,6 +379,8 @@ pub enum ConfigEntity {
     Tile(Tile),
 
     /// Menu link definition.
+    #[serde(rename = "menu")]
+    Menu(Menu),
     #[serde(rename = "menu_link")]
     MenuLink(MenuLink),
 
@@ -423,6 +426,7 @@ impl ConfigEntity {
             Self::Role(_) => "role",
             Self::Stage(_) => "stage",
             Self::Tile(_) => "tile",
+            Self::Menu(_) => "menu",
             Self::MenuLink(_) => "menu_link",
             Self::TextFormat(_) => "text_format",
             Self::File(_) => "file",
@@ -451,6 +455,7 @@ impl ConfigEntity {
             Self::Role(r) => r.id.to_string(),
             Self::Stage(s) => s.id.to_string(),
             Self::Tile(t) => t.id.to_string(),
+            Self::Menu(m) => m.name.clone(),
             Self::MenuLink(m) => m.id.to_string(),
             Self::TextFormat(f) => f.format.clone(),
             Self::File(f) => f.id.to_string(),
@@ -768,6 +773,7 @@ pub mod entity_types {
     pub const VOTE_KIND: &str = "vote_kind";
 
     /// Menu link definitions.
+    pub const MENU: &str = "menu";
     pub const MENU_LINK: &str = "menu_link";
 
     /// One language's translation of a content item.
