@@ -323,7 +323,7 @@ pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<
         component: &PuckComponent,
         registry: &ComponentRegistry,
         depth: usize,
-        out: &mut Vec<ReferenceKey>,
+        out: &mut Collected,
     ) {
         if depth > MAX_RECURSION_DEPTH {
             return;
@@ -332,13 +332,17 @@ pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<
             let lens = component_lens(&def.fields, &component.props);
             collect_in(&def.fields, &component.props, lens, out);
         }
-        for children in component.zones.values() {
-            for child in children {
+        // Zones in the order they are drawn (by name), so the references
+        // past a limit are the same ones on every render.
+        let mut zone_names: Vec<&String> = component.zones.keys().collect();
+        zone_names.sort();
+        for name in zone_names {
+            for child in &component.zones[name] {
                 walk(child, registry, depth + 1, out);
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = Collected::default();
     if let Some(root) = &page.root {
         collect_in(
             registry.root_field_definitions(),
@@ -350,7 +354,15 @@ pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<
     for component in &page.content {
         walk(component, registry, 0, &mut out);
     }
-    out
+    out.keys
+}
+
+/// References collected in page order, each once: the set makes the check
+/// for a repeat constant time however many references a page holds.
+#[derive(Default)]
+struct Collected {
+    keys: Vec<ReferenceKey>,
+    seen: std::collections::HashSet<ReferenceKey>,
 }
 
 /// The references `props` holds under `fields`, added to `out` once each.
@@ -358,7 +370,7 @@ fn collect_in(
     fields: &[FieldDefinition],
     props: &serde_json::Value,
     lens: Option<&str>,
-    out: &mut Vec<ReferenceKey>,
+    out: &mut Collected,
 ) {
     for field in fields {
         let Some(value) = props.get(&field.name) else {
@@ -367,9 +379,9 @@ fn collect_in(
         match &field.kind {
             FieldKind::Reference { .. } => {
                 if let Some(key) = reference_key(&field.kind, value, lens)
-                    && !out.contains(&key)
+                    && out.seen.insert(key.clone())
                 {
-                    out.push(key);
+                    out.keys.push(key);
                 }
             }
             FieldKind::List { fields, .. } => {
@@ -485,14 +497,14 @@ fn component_reference_keys(
     def: &ComponentDefinition,
     props: &serde_json::Value,
 ) -> Vec<ReferenceKey> {
-    let mut out = Vec::new();
+    let mut out = Collected::default();
     collect_in(
         &def.fields,
         props,
         component_lens(&def.fields, props),
         &mut out,
     );
-    out
+    out.keys
 }
 
 /// Validate accessibility constraints on a component's props.
@@ -878,34 +890,35 @@ impl Renderer<'_> {
 
         // A reference past the page's limits is not resolved. Anyone else
         // sees the component without it, as before; a viewer who may compose
-        // layouts sees, in its place, which limit it passed.
-        if self.may_edit {
-            let over: Vec<ReferenceKey> = component_reference_keys(def, &component.props)
+        // layouts sees the component too, with a note for each such
+        // reference naming the limit it passed, before it.
+        let notes: String = if self.may_edit {
+            component_reference_keys(def, &component.props)
                 .into_iter()
                 .filter(|key| self.references.over_limit.contains(key))
-                .collect();
-            let note = |message: String| {
-                format!(r#"<div class="pb-render-error" role="note">{message}</div>"#)
-            };
-            if over.iter().any(|k| k.target == ReferenceTarget::Gather) {
-                return Ok(note(crate::i18n::html(
-                    "The {label} component is not shown: a page may hold at most {limit} gather listings.",
-                    &[
-                        ("label", &def.label),
-                        ("limit", &MAX_GATHER_REFERENCES.to_string()),
-                    ],
-                )));
-            }
-            if !over.is_empty() {
-                return Ok(note(crate::i18n::html(
-                    "The {label} component is not shown: a page may refer to at most {limit} items.",
-                    &[
-                        ("label", &def.label),
-                        ("limit", &MAX_ITEM_REFERENCES.to_string()),
-                    ],
-                )));
-            }
-        }
+                .map(|key| {
+                    let message = match key.target {
+                        ReferenceTarget::Gather => crate::i18n::html(
+                            "A listing in the {label} component is not shown: a page may hold at most {limit} gather listings.",
+                            &[
+                                ("label", &def.label),
+                                ("limit", &MAX_GATHER_REFERENCES.to_string()),
+                            ],
+                        ),
+                        ReferenceTarget::Item => crate::i18n::html(
+                            "An item in the {label} component is not shown: a page may refer to at most {limit} items.",
+                            &[
+                                ("label", &def.label),
+                                ("limit", &MAX_ITEM_REFERENCES.to_string()),
+                            ],
+                        ),
+                    };
+                    format!(r#"<div class="pb-render-error" role="note">{message}</div>"#)
+                })
+                .collect()
+        } else {
+            String::new()
+        };
 
         // Accessibility validation
         match validate_accessibility(&component.component_type, &component.props, Some(def)) {
@@ -1031,11 +1044,14 @@ impl Renderer<'_> {
             }
         }
 
-        // Sanitize per-component
-        Ok(crate::content::FilterPipeline::sanitize(
-            crate::content::Policy::PageBuilder,
-            &html,
-        ))
+        // Sanitize per-component; the limit notes are the kernel's own.
+        let html =
+            crate::content::FilterPipeline::sanitize(crate::content::Policy::PageBuilder, &html);
+        Ok(if notes.is_empty() {
+            html
+        } else {
+            notes + &html
+        })
     }
 
     /// What a component that could not be drawn renders to: nothing for a
@@ -2272,6 +2288,40 @@ type = "text"
             serde_json::from_value(json!({ "content": [ { "type": "Hero", "props": {} } ] }))
                 .unwrap();
         assert!(collect_references(&page, &registry).is_empty());
+    }
+
+    /// References in zones are collected in the order the zones are drawn,
+    /// on every parse of the page, so the references a limit leaves out are
+    /// the same ones, and the last drawn, on every render.
+    #[test]
+    fn references_in_zones_are_collected_in_drawn_order() {
+        let registry = ComponentRegistry::load(&[]).unwrap();
+        let zones: serde_json::Map<String, serde_json::Value> = (0..4)
+            .map(|z| {
+                let grids: Vec<serde_json::Value> = (0..6)
+                    .map(|n| {
+                        json!({ "type": "CardGrid",
+                                "props": { "listing": format!("g_{z}_{n}") } })
+                    })
+                    .collect();
+                (format!("zone-{z}"), json!(grids))
+            })
+            .collect();
+        let value = json!({ "content": [
+            { "type": "Columns", "props": { "layout": "1/4+1/4+1/4+1/4" }, "zones": zones }
+        ] });
+        let expected: Vec<String> = (0..4)
+            .flat_map(|z| (0..6).map(move |n| format!("g_{z}_{n}")))
+            .collect();
+        for _ in 0..20 {
+            let page: PuckPage = serde_json::from_value(value.clone()).unwrap();
+            let keys = collect_references(&page, &registry);
+            let ids: Vec<&str> = keys.iter().map(|k| k.id.as_str()).collect();
+            assert_eq!(ids, expected);
+            let (_, over) = within_limits(keys);
+            let over: Vec<&str> = over.iter().map(|k| k.id.as_str()).collect();
+            assert_eq!(over, ["g_3_2", "g_3_3", "g_3_4", "g_3_5"]);
+        }
     }
 
     const PICKS: &str = r#"
