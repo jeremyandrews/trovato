@@ -37,6 +37,7 @@
 
 pub mod behaviour;
 pub mod brief;
+pub mod cell_width;
 pub mod columns;
 pub mod draw;
 pub mod format;

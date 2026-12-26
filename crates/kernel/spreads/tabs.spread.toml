@@ -8,7 +8,7 @@ rows = "items"
 row_mode = "lens"
 stylesheets = ["css/spreads/tabs.css", "css/spreads/accordion.css"]
 classes = ["spread-tabs--vertical"]
-cell_width = "100vw"
+cell_width = "1/1"
 
 [[settings]]
 name = "label"

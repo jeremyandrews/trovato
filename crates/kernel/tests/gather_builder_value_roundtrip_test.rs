@@ -635,7 +635,9 @@ fn linked_titles(tile: &str, marker: &str) -> Vec<String> {
         .filter_map(|a| {
             let text = &a[a.find('>')? + 1..];
             let title = &text[..text.find("</a>")?];
-            title.contains(marker).then(|| title.trim().to_string())
+            // The "More" link names the tile, whose label may carry the marker.
+            (title.contains(marker) && !title.starts_with("More<"))
+                .then(|| title.trim().to_string())
         })
         .collect()
 }

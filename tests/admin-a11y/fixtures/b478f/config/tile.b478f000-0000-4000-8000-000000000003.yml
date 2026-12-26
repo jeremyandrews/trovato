@@ -1,0 +1,18 @@
+# B478l: on the page of the `stories_sized` gather only.
+id: b478f000-0000-4000-8000-000000000003
+machine_name: stories_silent
+label: Never shown
+region: sidebar
+tile_type: gather_query
+config:
+  query_id: stories_none
+  hide_title_when_empty: true
+visibility:
+  paths:
+  - /gather/stories_sized
+weight: 3
+status: 1
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1767225600
+changed: 1767225600

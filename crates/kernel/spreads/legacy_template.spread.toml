@@ -5,7 +5,7 @@ label = "Named template (older gathers)"
 description = "Draws the named gather template with the context it always had."
 rows = "both"
 row_mode = "fields"
-cell_width = "100vw"
+cell_width = "1/1"
 offered = false
 
 [[settings]]
