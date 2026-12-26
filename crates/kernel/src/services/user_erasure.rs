@@ -534,11 +534,12 @@ pub(crate) async fn erase(
         ).bind(&ids).execute(&mut **tx).await?;
         sqlx::query("DELETE FROM url_alias a USING item i WHERE i.id=ANY($1) AND a.tenant_id=i.tenant_id AND a.source='/item/' || i.id")
             .bind(&ids).execute(&mut **tx).await?;
-        crate::aggregate::tag_index::release_everywhere(tx, &ids).await?;
+        let freed = crate::aggregate::release_everywhere(tx, &ids).await?;
         sqlx::query("DELETE FROM item WHERE id=ANY($1)")
             .bind(&ids)
             .execute(&mut **tx)
             .await?;
+        freed.recount(tx).await?;
     }
     let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
         .bind(id)

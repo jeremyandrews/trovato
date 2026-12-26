@@ -34,6 +34,14 @@
 //! counts first ([`crate::aggregate::tag_index`]); the foreign keys'
 //! cascades are the fallback.
 //!
+//! ## Public uses of media
+//!
+//! The references of a published Live item in no group are the public uses of
+//! the media items they show, marked and counted ([`media_uses`]) by the
+//! statement that writes them, or by one more when only the item's status or
+//! stage may have changed. They move before the tags' counts, in every write,
+//! so two writes take the counts' rows in one order.
+//!
 //! ## Unique claims
 //!
 //! An item holds the keys of its row's values (Live, or the stage a new
@@ -65,7 +73,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::aggregate::tag_index;
+use crate::aggregate::{media_uses, tag_index};
 use crate::content::field_values::{FieldValueError, InvalidFieldValues};
 use crate::content::references;
 use crate::content::unique::{self, UniqueField};
@@ -190,6 +198,11 @@ pub async fn apply_row_effects_listed(
     // the row whose writer did not say it stayed.
     let relisted =
         stage == WriteStage::Row && listing.is_none_or(|(before, after)| before != after);
+    // Whether every reader may view it may have moved with its status or stage.
+    let reopened = stage == WriteStage::Row
+        && listing.is_none_or(|(before, after)| {
+            (before.status, before.stage_id) != (after.status, after.stage_id)
+        });
     if let Some(old) = old
         && old.item_type == new.item_type
         && (std::ptr::eq(old.fields, new.fields) || old.fields == new.fields)
@@ -208,10 +221,14 @@ pub async fn apply_row_effects_listed(
                 references::write(conn, new.id, Some(stage), &wanted, &files).await?;
             }
         } else if relisted {
-            // Same tags; the status, stage or date may have moved.
+            // Same references and tags; the status, stage or date may have
+            // moved.
             let definitions =
                 crate::content::file_refs::load_item_field_definitions(conn, new.id, new.item_type)
                     .await?;
+            if reopened && !references::Held::of(new.fields, &definitions).is_empty() {
+                media_uses::sync(conn, &[new.id]).await?;
+            }
             if tag_index::has_tag_fields(&definitions) {
                 let tags = tag_index::tags_in(new.fields, &definitions);
                 tag_index::sync(conn, &[(new.id, tags)]).await?;
@@ -231,7 +248,7 @@ pub async fn apply_row_effects_listed(
     if !fields.is_empty() || retyped {
         claim_effects(conn, old, new, stage, &fields, retyped).await?;
     }
-    reference_effects(conn, old, new, stage, &definitions, retyped).await?;
+    reference_effects(conn, old, new, stage, &definitions, retyped, reopened).await?;
     tag_effects(conn, old, new, stage, &definitions, retyped, relisted).await
 }
 
@@ -314,7 +331,9 @@ async fn claim_effects(
 /// The references of one write ([`apply_row_effects`]): the holder's rows
 /// rewritten when its references change. A type with no field that names
 /// items, whose text embeds no file before or after, writes nothing; a type change rewrites the rows whatever the new
-/// type holds, so the old type's go.
+/// type holds, so the old type's go. The rows a write leaves as they were are
+/// marked again when the item was `reopened`: its status or stage may have
+/// changed, and with it who sees what the item uses ([`media_uses`]).
 async fn reference_effects(
     conn: &mut PgConnection,
     old: Option<ItemRow<'_>>,
@@ -322,6 +341,7 @@ async fn reference_effects(
     stage: WriteStage,
     definitions: &[trovato_sdk::types::FieldDefinition],
     retyped: bool,
+    reopened: bool,
 ) -> Result<()> {
     let wanted = references::Held::of(new.fields, definitions);
     let held = old.map(|o| references::Held::of(o.fields, definitions));
@@ -341,6 +361,9 @@ async fn reference_effects(
         None => wanted.is_empty(),
     };
     if unchanged {
+        if reopened && !wanted.is_empty() {
+            media_uses::sync(conn, &[new.id]).await?;
+        }
         return Ok(());
     }
     references::write(conn, new.id, stage.pending(), &wanted, &files).await?;

@@ -10,8 +10,7 @@
 //! moves the counts.
 //!
 //! The store is generic: a name, a key, a scope and a signed amount. A later
-//! kind adds its names (comments, submissions, media uses) as rows, never as a
-//! column. Every key names a per site thing (a tag is one site's); a key
+//! kind adds its names (comments, submissions) as rows, never as a column. Every key names a per site thing (a tag is one site's); a key
 //! whose subject every site shares is written `<tenant_id>:<name>`.
 //!
 //! The first name is [`TAGGED`]: for each tag (key, the tag's id), the
@@ -22,8 +21,15 @@
 //! is shown only to holders of `administer categories` and the bypass, and
 //! never on a public page.
 //!
+//! [`MEDIA_PUBLIC_USES`] counts, for each media item, its uses by items every
+//! reader may view ([`media_uses`]); its scope is [`SCOPE_ALL`]. The rule that
+//! serves files reads it.
+//!
+//! An item about to be deleted leaves every count first ([`release`]).
+//!
 //! [`rebuild`] recounts online: `trovato aggregates rebuild [name]`.
 
+pub mod media_uses;
 pub mod tag_index;
 
 use std::collections::BTreeMap;
@@ -37,13 +43,20 @@ use uuid::Uuid;
 /// tag's id.
 pub const TAGGED: &str = "tagged";
 
+/// The name of a media item's public uses, keyed by the media item's id
+/// ([`media_uses`]).
+pub const MEDIA_PUBLIC_USES: &str = "media_public_uses";
+
+/// The scope of a count that is the same whoever reads it.
+pub const SCOPE_ALL: &str = "all";
+
 /// The scope of a count of published Live content items: what a visitor may
 /// at most see.
 pub const PUBLISHED: &str = "published";
 
 /// The names [`rebuild`] knows how to count from their source, each with its
 /// scopes.
-pub const NAMES: &[(&str, &[&str])] = &[(TAGGED, &[PUBLISHED])];
+pub const NAMES: &[(&str, &[&str])] = &[(TAGGED, &[PUBLISHED]), (MEDIA_PUBLIC_USES, &[SCOPE_ALL])];
 
 /// One change to one count: `amount` added to the row `(name, key, scope)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -166,6 +179,84 @@ pub async fn values(
     Ok(rows.into_iter().collect())
 }
 
+/// The items whose groups a delete takes with it ([`release`]): they leave the
+/// rules of those groups once it is done.
+#[derive(Debug, Default)]
+#[must_use = "the freed items are counted again after the delete"]
+pub(crate) struct Freed(Vec<Uuid>);
+
+impl Freed {
+    /// Count the freed items' uses of media again, after the delete.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub(crate) async fn recount(self, conn: &mut PgConnection) -> Result<()> {
+        media_uses::sync(conn, &self.0).await
+    }
+}
+
+/// Take items `ids` on the request's site, which the caller's transaction is
+/// about to delete with the same site filter, out of every count: their uses
+/// of media, and their tag index rows.
+///
+/// The items' rows are locked first, so a write to one of them that is still
+/// open (a tagging whose index row is not committed yet) finishes before its
+/// rows are read here: its row then goes with the item and its count with it,
+/// rather than by the foreign key's cascade with no count moved. The content
+/// of a group among them that uses media is locked before it, as adding
+/// content to a group locks it, and is answered for the caller to count again
+/// ([`Freed::recount`]).
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn release(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Freed> {
+    release_where(conn, ids, &crate::tenant_scope::sql_filter("tenant_id")).await
+}
+
+/// [`release`] for a delete that takes items `ids` on whichever site they
+/// are, such as an account's erasure, which removes its items on every site.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn release_everywhere(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Freed> {
+    release_where(conn, ids, "").await
+}
+
+/// [`release`] with `filter` (a site filter's SQL, or nothing) on the lock.
+async fn release_where(conn: &mut PgConnection, ids: &[Uuid], filter: &str) -> Result<Freed> {
+    if ids.is_empty() {
+        return Ok(Freed::default());
+    }
+    let freed: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT i.id FROM item i WHERE i.id IN (SELECT gc.target_id FROM group_relationship gc \
+             WHERE gc.group_id = ANY($1) AND gc.kind = 'content' AND gc.target_type = 'item') \
+         AND EXISTS (SELECT 1 FROM item_reference r WHERE r.source_id = i.id) \
+         ORDER BY i.id FOR NO KEY UPDATE",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to lock the content of the groups to delete")?;
+    let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM item WHERE id = ANY($1){filter} ORDER BY id FOR UPDATE"
+    )))
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to lock the items to release")?;
+    if locked.is_empty() {
+        return Ok(Freed::default());
+    }
+    // The counts of media before those of tags, as a write of an item moves
+    // them (`apply_row_effects`).
+    media_uses::release(conn, &locked).await?;
+    tag_index::release(conn, &locked).await?;
+    Ok(Freed(freed))
+}
+
 /// Count `(name, key, scope)` from its source, inside the caller's
 /// transaction.
 async fn count_source(conn: &mut PgConnection, name: &str, key: &str, scope: &str) -> Result<i64> {
@@ -179,6 +270,18 @@ async fn count_source(conn: &mut PgConnection, name: &str, key: &str, scope: &st
                 .fetch_one(conn)
                 .await
                 .context("failed to count a tag's items")
+        }
+        (MEDIA_PUBLIC_USES, SCOPE_ALL) => {
+            let Ok(media) = key.parse::<Uuid>() else {
+                return Ok(0);
+            };
+            sqlx::query_scalar(
+                "SELECT count(*) FROM item_reference WHERE target_id = $1 AND public_use",
+            )
+            .bind(media)
+            .fetch_one(conn)
+            .await
+            .context("failed to count a media item's public uses")
         }
         _ => bail!("no source counts the aggregate '{name}' in scope '{scope}'"),
     }
@@ -271,7 +374,8 @@ where
 /// What [`rebuild`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RebuildReport {
-    /// Items whose tag index rows were checked (a rebuild of [`TAGGED`]).
+    /// Items whose rows were checked: their tag index rows (a rebuild of
+    /// [`TAGGED`]), or their uses of media ([`MEDIA_PUBLIC_USES`]).
     pub items: u64,
     /// Keys recounted, by name.
     pub keys: BTreeMap<String, u64>,
@@ -286,7 +390,9 @@ const REBUILD_BATCH: i64 = 1_000;
 /// `tenant` (every site when `None`). For [`TAGGED`], the tag index is
 /// rebuilt from the items' fields first ([`tag_index::rebuild`]), then every
 /// tag is walked by keyset and recounted ([`rebuild_key_with`]), each in its
-/// own short transaction; a row whose tag no longer exists is deleted.
+/// own short transaction; a row whose tag no longer exists is deleted. For
+/// [`MEDIA_PUBLIC_USES`], every use is marked again, then every media item with
+/// a public use or a count is recounted, in the same way.
 ///
 /// # Errors
 ///
@@ -306,6 +412,33 @@ pub async fn rebuild(
     };
     let mut report = RebuildReport::default();
     for name in names {
+        if name == MEDIA_PUBLIC_USES {
+            report.items += media_uses::mark_all(pool, tenant).await?;
+            let (mut after, mut keys) = (Uuid::nil(), 0u64);
+            loop {
+                let page = media_uses::counted(pool, tenant, after).await?;
+                let Some(last) = page.last().copied() else {
+                    break;
+                };
+                for media in page {
+                    rebuild_key_with(pool, name, &media.to_string(), |_| async {}).await?;
+                    keys += 1;
+                }
+                after = last;
+            }
+            report.keys.insert(name.to_string(), keys);
+            if tenant.is_none() {
+                let gone = sqlx::query(
+                    "DELETE FROM item_aggregate a WHERE a.name = $1 AND NOT EXISTS \
+                     (SELECT 1 FROM item i WHERE i.id::text = a.key)",
+                )
+                .bind(name)
+                .execute(pool)
+                .await
+                .context("failed to delete the counts of deleted media items")?;
+                report.orphans += gone.rows_affected();
+            }
+        }
         if name == TAGGED {
             report.items += tag_index::rebuild(pool, tenant).await?;
             let mut after: Option<Uuid> = None;

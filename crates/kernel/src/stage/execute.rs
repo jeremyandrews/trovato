@@ -761,12 +761,13 @@ async fn execute_batch(
         }
         PublishStep::DeleteItem { .. } => {
             // The same items the delete takes, on whichever site.
-            crate::aggregate::tag_index::release_everywhere(tx, &ids).await?;
+            let freed = crate::aggregate::release_everywhere(tx, &ids).await?;
             let deleted = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
                 .bind(&ids)
                 .execute(&mut **tx)
                 .await
                 .context("failed to delete staged items")?;
+            freed.recount(tx).await?;
             debug!(rows = %deleted.rows_affected(), "deleted items");
             clear_records(tx, source, "item", &ids).await?;
             counts.items_deleted += ids.len() as i64;

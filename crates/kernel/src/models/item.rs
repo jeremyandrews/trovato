@@ -1071,8 +1071,8 @@ impl Item {
         crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
 
-        // Its tag index rows and their counts go first, in this transaction.
-        crate::aggregate::tag_index::release(tx, &[id]).await?;
+        // It leaves the counts first, in this transaction.
+        let freed = crate::aggregate::release(tx, &[id]).await?;
         let result = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM item WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
@@ -1081,6 +1081,7 @@ impl Item {
         .execute(&mut **tx)
         .await
         .context("failed to delete item")?;
+        freed.recount(tx).await?;
 
         Ok(result.rows_affected() > 0)
     }

@@ -382,6 +382,7 @@ impl GroupService {
         .fetch_optional(&mut *tx)
         .await
         .context("lock group type")?;
+        let new = stored.is_none();
         if let Some((machine_name, label, stored)) = stored {
             let old = parse_type(machine_name, label, stored)?;
             let dropped: Vec<String> = old
@@ -432,6 +433,11 @@ impl GroupService {
             .execute(&mut *tx)
             .await
             .context("save group type")?;
+        if new {
+            // An item of this type is a group from here on: what one shows is
+            // no longer public by its use.
+            crate::aggregate::media_uses::close_type(&mut tx, &group_type.machine_name).await?;
+        }
         tx.commit().await?;
         let items = crate::search::index_queue::group_type_items(
             &self.pool,
@@ -506,6 +512,7 @@ impl GroupService {
         .context("delete group type")?
         .rows_affected()
             > 0;
+        crate::aggregate::media_uses::lock_and_sync(&mut tx, &items).await?;
         tx.commit().await?;
         self.types_changed(name, owner, &items).await;
         Ok(deleted)
@@ -818,6 +825,8 @@ impl GroupService {
         .execute(&mut *tx)
         .await
         .context("add group content")?;
+        // Its members' alone from here on, and so is what it shows.
+        crate::aggregate::media_uses::sync(&mut tx, &[item_id]).await?;
         bump_stats(&mut tx, group_id, 0, 1).await?;
         tx.commit().await?;
 
@@ -842,6 +851,7 @@ impl GroupService {
         .rows_affected()
             > 0;
         if removed {
+            crate::aggregate::media_uses::lock_and_sync(&mut tx, &[item_id]).await?;
             bump_stats(&mut tx, group_id, 0, -1).await?;
         }
         tx.commit().await?;

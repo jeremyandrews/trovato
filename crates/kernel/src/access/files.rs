@@ -16,6 +16,14 @@
 //! than its file, opens the file only while the media item is published, on
 //! Live and in no group ([`shown_by_use`]).
 //!
+//! Most files a site serves are on a page everyone may view. Those are not
+//! decided here: the read of the file itself says that its media item has a
+//! public use, by the count kept for it ([`crate::aggregate::media_uses`]),
+//! and a viewer who may read published content is served it. The count never
+//! says more than the rule here would: it leaves out a file that waits on a
+//! stage, a media item that is not on Live, a use that names the media item
+//! itself, and every use a group rule or a plugin could have a say in.
+//!
 //! Its uploader is also served a file no content item uses.
 //!
 //! A file with no owner keeps the rule of before media items: a content item
@@ -205,7 +213,7 @@ const UUID_TEXT_MAX: usize = 64;
 /// Whether a string anywhere in the JSON `value` is the uuid `id`, in any form
 /// one is read in (`file_refs::uuid_values`): any case, with or without
 /// hyphens, in braces, as a URN, with space around it.
-fn names_uuid(value: &str, id: &str) -> String {
+pub(crate) fn names_uuid(value: &str, id: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM jsonb_path_query({value}, '$.** ? (@.type() == \"string\")') v \
          WHERE CASE WHEN length(btrim(v #>> '{{}}', E' \\t\\n\\r')) <= {UUID_TEXT_MAX} \
