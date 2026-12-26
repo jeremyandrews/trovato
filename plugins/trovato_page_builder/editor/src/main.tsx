@@ -18,13 +18,13 @@ import React, { useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 
 import { keepCanvasStyles, parseCanvasStylesheets } from "./canvas";
-import { parseStored, puckToStored, storedToPuck, type PuckData } from "./data";
+import { parseChoices, parseStored, puckToStored, storedToPuck, type PuckData } from "./data";
 import type { EditorContext } from "./fields";
 import { tr } from "./i18n";
 import { PreviewBatcher } from "./preview";
 import { buildConfig } from "./puck-config";
 import { patchPuckMarkup } from "./puck-a11y";
-import type { ComponentDefinition, RegistryResponse, RootFieldDefinition } from "./registry";
+import type { Choice, ComponentDefinition, RegistryResponse, RootFieldDefinition } from "./registry";
 import "./editor.css";
 
 /** The canvas frame: kept styled by the public page's sheets. */
@@ -87,19 +87,29 @@ async function mount(host: HTMLElement): Promise<void> {
 
   let registry: ComponentDefinition[];
   let rootFields: RootFieldDefinition[];
+  let lenses: Choice[];
+  let itemTypes: Choice[];
   try {
     const response = await fetch(registryUrl, { credentials: "same-origin" });
     if (!response.ok) throw new Error(String(response.status));
     const body = (await response.json()) as RegistryResponse;
     registry = body.data;
     rootFields = body.root_fields ?? [];
+    lenses = body.lenses ?? [];
+    itemTypes = body.item_types ?? [];
   } catch (e) {
     host.textContent = tr("The page builder could not load its components ({error}).", { error: String(e) });
     return;
   }
 
   const previewUrl = host.dataset.previewUrl ?? "/api/v1/page-builder/preview";
-  const ctx: EditorContext = { previewUrl, batcher: new PreviewBatcher({ url: previewUrl }) };
+  const ctx: EditorContext = {
+    previewUrl,
+    batcher: new PreviewBatcher({ url: previewUrl }),
+    lenses,
+    itemTypes,
+    itemFields: parseChoices(host.dataset.itemFields),
+  };
   const config = buildConfig(registry, ctx, rootFields);
   const rootNames = rootFields.map((f) => f.name);
   const initial = storedToPuck(parseStored(input.value));

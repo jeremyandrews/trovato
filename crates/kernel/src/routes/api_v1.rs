@@ -615,7 +615,50 @@ async fn list_page_builder_components(
     if let Some(refusal) = layout_refusal(&viewer) {
         return refusal.into_response();
     }
-    Json(state.page_builder_components().api_response()).into_response()
+    let mut answer = state.page_builder_components().api_response();
+    if let Some(obj) = answer.as_object_mut() {
+        obj.insert("lenses".into(), reference_lens_choices());
+        let mut types: Vec<serde_json::Value> = state
+            .content_types()
+            .list()
+            .into_iter()
+            .map(|t| serde_json::json!({ "value": t.machine_name, "label": t.label }))
+            .collect();
+        types.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
+        obj.insert("item_types".into(), serde_json::Value::Array(types));
+    }
+    Json(answer).into_response()
+}
+
+/// The lenses an editor may draw a referenced item through, each with its
+/// label in the viewer's language: the kernel's lenses a card or a list
+/// cell is drawn with, then every lens a site builder saved, by name.
+fn reference_lens_choices() -> serde_json::Value {
+    use crate::display::lens;
+    let kernel = [
+        (lens::CARD, "Card"),
+        (lens::SUMMARY, "Summary"),
+        (lens::COMPACT, "Compact"),
+        (lens::HERO, "Hero"),
+        (lens::EMBED, "Embed"),
+    ];
+    let mut out: Vec<serde_json::Value> = kernel
+        .iter()
+        .map(|(value, label)| {
+            serde_json::json!({ "value": value, "label": crate::i18n::text(label, &[]) })
+        })
+        .collect();
+    for name in lens::lens_names() {
+        if lens::KERNEL_LENSES.contains(&name.as_str()) {
+            continue;
+        }
+        let mut label = name.replace('_', " ");
+        if let Some(first) = label.get(..1) {
+            label = first.to_uppercase() + &label[1..];
+        }
+        out.push(serde_json::json!({ "value": name, "label": label }));
+    }
+    serde_json::Value::Array(out)
 }
 
 /// The refusal for a viewer who may not compose layouts, decided from the

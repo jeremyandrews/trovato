@@ -38,7 +38,7 @@ pub fn may_edit_layout(user: &crate::tap::UserContext) -> bool {
     user.can(USE_PAGE_BUILDER)
 }
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use anyhow::Result;
@@ -159,6 +159,10 @@ pub struct RenderedPage {
 }
 
 /// A reference a page's components hold, to be resolved before rendering.
+///
+/// Two references are one only when everything that decides what they show
+/// is the same: an item through two lenses, or a gather at two row limits or
+/// with two sets of arguments, are resolved apart.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReferenceKey {
     /// What it refers to.
@@ -167,37 +171,152 @@ pub struct ReferenceKey {
     pub id: String,
     /// For a gather, how many rows the template receives.
     pub limit: u32,
+    /// For an item, the lens its `rendered` is drawn through: the
+    /// component's `lens` field when it has a value, else the reference
+    /// field's declared `lens`, else `summary`. `None` for a gather.
+    pub lens: Option<String>,
+    /// For a gather, the arguments the reference gives it, by the gather's
+    /// argument name; empty for an item and for a gather given none.
+    pub args: BTreeMap<String, GatherArgument>,
 }
 
-impl ReferenceKey {
-    fn lookup_key(target: ReferenceTarget, id: &str) -> String {
-        match target {
-            ReferenceTarget::Item => format!("item:{id}"),
-            ReferenceTarget::Gather => format!("gather:{id}"),
+/// The lens an item reference is drawn through when nothing names one.
+pub const DEFAULT_REFERENCE_LENS: &str = "summary";
+
+/// The most item references one page resolves: one batch loads, checks and
+/// draws them all, so the limit bounds the batch, not a query count.
+pub const MAX_ITEM_REFERENCES: usize = 200;
+
+/// The most gather references one page resolves: each runs its own query.
+pub const MAX_GATHER_REFERENCES: usize = 20;
+
+/// One argument a gather reference gives its gather: a fixed value, or a
+/// field of the item the page belongs to, read after that item's field
+/// access filter (`{ "from": "item.<field>" }`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GatherArgument {
+    /// The value, as a URL argument would give it.
+    Fixed(String),
+    /// A field of the page's item.
+    From {
+        /// `item.<field>`.
+        from: String,
+    },
+}
+
+impl GatherArgument {
+    /// The page item's field this argument reads, for a `from` argument.
+    pub fn from_field(&self) -> Option<&str> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::From { from } => {
+                from.strip_prefix(crate::settings_schema::validate::FROM_ITEM_PREFIX)
+            }
         }
     }
+}
+
+/// A reference field's stored value read as its id and, for a gather, its
+/// arguments: a string id, or `{ "id": …, "args": { … } }`. Arguments that
+/// do not read as [`GatherArgument`]s are left out, as the save refuses them.
+pub fn reference_parts(
+    target: ReferenceTarget,
+    value: &serde_json::Value,
+) -> Option<(&str, BTreeMap<String, GatherArgument>)> {
+    match (target, value) {
+        (_, serde_json::Value::String(id)) => {
+            Some((id.as_str(), BTreeMap::new())).filter(|(id, _)| !id.is_empty())
+        }
+        (ReferenceTarget::Gather, serde_json::Value::Object(map)) => {
+            let id = map.get("id")?.as_str().filter(|s| !s.is_empty())?;
+            let args = map
+                .get("args")
+                .and_then(serde_json::Value::as_object)
+                .map(|args| {
+                    args.iter()
+                        .filter_map(|(name, v)| {
+                            Some((name.clone(), serde_json::from_value(v.clone()).ok()?))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((id, args))
+        }
+        _ => None,
+    }
+}
+
+/// The value of the first `lens` field `fields` declare that `props` sets:
+/// the lens the component's item references are drawn through.
+fn component_lens<'a>(fields: &[FieldDefinition], props: &'a serde_json::Value) -> Option<&'a str> {
+    fields
+        .iter()
+        .filter(|f| matches!(f.kind, FieldKind::Lens))
+        .find_map(|f| props.get(&f.name)?.as_str())
+        .filter(|lens| crate::display::lens::is_lens_name(lens))
+}
+
+/// The key a reference field's `value` resolves under, `lens` being the
+/// component's own lens choice ([`component_lens`]).
+fn reference_key(
+    kind: &FieldKind,
+    value: &serde_json::Value,
+    lens: Option<&str>,
+) -> Option<ReferenceKey> {
+    let FieldKind::Reference {
+        target,
+        limit,
+        lens: declared,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let (id, args) = reference_parts(*target, value)?;
+    Some(ReferenceKey {
+        target: *target,
+        id: id.to_string(),
+        limit: *limit,
+        lens: (*target == ReferenceTarget::Item).then(|| {
+            lens.or(declared.as_deref())
+                .unwrap_or(DEFAULT_REFERENCE_LENS)
+                .to_string()
+        }),
+        args,
+    })
 }
 
 /// Resolved references, by [`ReferenceKey`]: what a template receives for
 /// each. A reference the viewer may not see, or that no longer exists, is
 /// simply absent, and the template renders without it.
 #[derive(Debug, Clone, Default)]
-pub struct ResolvedReferences(HashMap<String, serde_json::Value>);
+pub struct ResolvedReferences {
+    resolved: HashMap<ReferenceKey, serde_json::Value>,
+    /// The references past [`MAX_ITEM_REFERENCES`] or [`MAX_GATHER_REFERENCES`], left
+    /// unresolved: a viewer who may compose layouts sees a note in place of
+    /// each component holding one.
+    over_limit: std::collections::HashSet<ReferenceKey>,
+}
 
 impl ResolvedReferences {
     /// Record what `key` resolved to.
     pub fn insert(&mut self, key: &ReferenceKey, value: serde_json::Value) {
-        self.0
-            .insert(ReferenceKey::lookup_key(key.target, &key.id), value);
+        self.resolved.insert(key.clone(), value);
     }
 
-    fn get(&self, target: ReferenceTarget, id: &str) -> Option<&serde_json::Value> {
-        self.0.get(&ReferenceKey::lookup_key(target, id))
+    /// Record that `key` was left unresolved, past the page's limit.
+    pub fn insert_over_limit(&mut self, key: &ReferenceKey) {
+        self.over_limit.insert(key.clone());
+    }
+
+    fn get(&self, key: &ReferenceKey) -> Option<&serde_json::Value> {
+        self.resolved.get(key)
     }
 }
 
-/// Every reference the page's components hold, each once, so a caller with
-/// the request's services can resolve them (see
+/// Every reference the page's components hold, each once, in page order, so
+/// a caller with the request's services can resolve them (see
 /// `routes::helpers::render_page_builder_field`).
 pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<ReferenceKey> {
     fn walk(
@@ -210,42 +329,12 @@ pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<
             return;
         }
         if let Some(def) = registry.get(&component.component_type) {
-            collect_in(&def.fields, &component.props, out);
+            let lens = component_lens(&def.fields, &component.props);
+            collect_in(&def.fields, &component.props, lens, out);
         }
         for children in component.zones.values() {
             for child in children {
                 walk(child, registry, depth + 1, out);
-            }
-        }
-    }
-    fn collect_in(
-        fields: &[FieldDefinition],
-        props: &serde_json::Value,
-        out: &mut Vec<ReferenceKey>,
-    ) {
-        for field in fields {
-            let Some(value) = props.get(&field.name) else {
-                continue;
-            };
-            match &field.kind {
-                FieldKind::Reference { target, limit, .. } => {
-                    if let Some(id) = value.as_str().filter(|s| !s.is_empty()) {
-                        let key = ReferenceKey {
-                            target: *target,
-                            id: id.to_string(),
-                            limit: *limit,
-                        };
-                        if !out.contains(&key) {
-                            out.push(key);
-                        }
-                    }
-                }
-                FieldKind::List { fields, .. } => {
-                    for item in value.as_array().into_iter().flatten() {
-                        collect_in(fields, item, out);
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -254,12 +343,155 @@ pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<
         collect_in(
             registry.root_field_definitions(),
             &serde_json::Value::Object(root.values()),
+            None,
             &mut out,
         );
     }
     for component in &page.content {
         walk(component, registry, 0, &mut out);
     }
+    out
+}
+
+/// The references `props` holds under `fields`, added to `out` once each.
+fn collect_in(
+    fields: &[FieldDefinition],
+    props: &serde_json::Value,
+    lens: Option<&str>,
+    out: &mut Vec<ReferenceKey>,
+) {
+    for field in fields {
+        let Some(value) = props.get(&field.name) else {
+            continue;
+        };
+        match &field.kind {
+            FieldKind::Reference { .. } => {
+                if let Some(key) = reference_key(&field.kind, value, lens)
+                    && !out.contains(&key)
+                {
+                    out.push(key);
+                }
+            }
+            FieldKind::List { fields, .. } => {
+                for item in value.as_array().into_iter().flatten() {
+                    collect_in(fields, item, lens, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `keys` cut to what one page resolves: the first
+/// [`MAX_ITEM_REFERENCES`] item references and the first
+/// [`MAX_GATHER_REFERENCES`] gather references, in page order, and the
+/// references past either limit.
+pub fn within_limits(keys: Vec<ReferenceKey>) -> (Vec<ReferenceKey>, Vec<ReferenceKey>) {
+    let (mut items, mut gathers) = (0usize, 0usize);
+    let mut kept = Vec::with_capacity(keys.len());
+    let mut over = Vec::new();
+    for key in keys {
+        match key.target {
+            ReferenceTarget::Item => {
+                items += 1;
+                if items <= MAX_ITEM_REFERENCES {
+                    kept.push(key);
+                } else {
+                    over.push(key);
+                }
+            }
+            ReferenceTarget::Gather => {
+                gathers += 1;
+                if gathers <= MAX_GATHER_REFERENCES {
+                    kept.push(key);
+                } else {
+                    over.push(key);
+                }
+            }
+        }
+    }
+    (kept, over)
+}
+
+/// What a page builder value's limits refuse: a message naming each limit
+/// the page's references pass, for the save to refuse ([`ComponentRegistry::validate_page`]).
+pub fn reference_limit_errors(page: &PuckPage, registry: &ComponentRegistry) -> Vec<String> {
+    let keys = collect_references(page, registry);
+    let items = keys
+        .iter()
+        .filter(|k| k.target == ReferenceTarget::Item)
+        .count();
+    let gathers = keys.len() - items;
+    let mut out = Vec::new();
+    if items > MAX_ITEM_REFERENCES {
+        out.push(format!(
+            "a page may refer to at most {MAX_ITEM_REFERENCES} items (this one refers to {items})"
+        ));
+    }
+    if gathers > MAX_GATHER_REFERENCES {
+        out.push(format!(
+            "a page may hold at most {MAX_GATHER_REFERENCES} gather listings (this one holds {gathers})"
+        ));
+    }
+    out
+}
+
+/// What a page's gather reference arguments refuse on save: an argument the
+/// gather does not declare (`declared` gives a gather's argument names,
+/// `None` for one that does not exist, whose arguments go unchecked), and a
+/// `from` argument naming a field `item_fields` (the page's content type's
+/// fields) does not hold. One message each, naming the argument.
+pub fn gather_argument_errors(
+    page: &PuckPage,
+    registry: &ComponentRegistry,
+    declared: &dyn Fn(&str) -> Option<std::collections::BTreeSet<String>>,
+    item_fields: &[&str],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in collect_references(page, registry) {
+        if key.target != ReferenceTarget::Gather || key.args.is_empty() {
+            continue;
+        }
+        let names = declared(&key.id);
+        for (name, argument) in &key.args {
+            if let Some(names) = &names
+                && !names.contains(name)
+            {
+                let takes = if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.iter().cloned().collect::<Vec<_>>().join(", ")
+                };
+                out.push(format!(
+                    "the gather '{}' takes no argument '{name}' (it takes: {takes})",
+                    key.id
+                ));
+            }
+            if let Some(field) = argument.from_field()
+                && !item_fields.contains(&field)
+            {
+                out.push(format!(
+                    "the argument '{name}' reads the field '{field}', which this content type \
+                     does not have"
+                ));
+            }
+        }
+    }
+    out
+}
+/// The references a component holds directly (not in its zones), for the
+/// over limit note.
+fn component_reference_keys(
+    def: &ComponentDefinition,
+    props: &serde_json::Value,
+) -> Vec<ReferenceKey> {
+    let mut out = Vec::new();
+    collect_in(
+        &def.fields,
+        props,
+        component_lens(&def.fields, props),
+        &mut out,
+    );
     out
 }
 
@@ -513,7 +745,7 @@ pub fn page_root_values(
         }
     }
     let effective = serde_json::Value::Object(effective);
-    let mut out = match normalize_props(fields, &effective, references) {
+    let mut out = match normalize_props(fields, &effective, references, None) {
         serde_json::Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
@@ -644,6 +876,37 @@ impl Renderer<'_> {
             return Ok(self.placeholder(def));
         }
 
+        // A reference past the page's limits is not resolved. Anyone else
+        // sees the component without it, as before; a viewer who may compose
+        // layouts sees, in its place, which limit it passed.
+        if self.may_edit {
+            let over: Vec<ReferenceKey> = component_reference_keys(def, &component.props)
+                .into_iter()
+                .filter(|key| self.references.over_limit.contains(key))
+                .collect();
+            let note = |message: String| {
+                format!(r#"<div class="pb-render-error" role="note">{message}</div>"#)
+            };
+            if over.iter().any(|k| k.target == ReferenceTarget::Gather) {
+                return Ok(note(crate::i18n::html(
+                    "The {label} component is not shown: a page may hold at most {limit} gather listings.",
+                    &[
+                        ("label", &def.label),
+                        ("limit", &MAX_GATHER_REFERENCES.to_string()),
+                    ],
+                )));
+            }
+            if !over.is_empty() {
+                return Ok(note(crate::i18n::html(
+                    "The {label} component is not shown: a page may refer to at most {limit} items.",
+                    &[
+                        ("label", &def.label),
+                        ("limit", &MAX_ITEM_REFERENCES.to_string()),
+                    ],
+                )));
+            }
+        }
+
         // Accessibility validation
         match validate_accessibility(&component.component_type, &component.props, Some(def)) {
             Err(fatal) => {
@@ -688,8 +951,13 @@ impl Renderer<'_> {
         let uid = self.drawn.get() + 1;
         self.drawn.set(uid);
         context.insert("component_uid", &uid);
-        if let Some(obj) =
-            normalize_props(&def.fields, &component.props, self.references).as_object()
+        if let Some(obj) = normalize_props(
+            &def.fields,
+            &component.props,
+            self.references,
+            component_lens(&def.fields, &component.props),
+        )
+        .as_object()
         {
             for (key, value) in obj {
                 context.insert(key, value);
@@ -809,6 +1077,7 @@ fn normalize_props(
     fields: &[FieldDefinition],
     props: &serde_json::Value,
     references: &ResolvedReferences,
+    lens: Option<&str>,
 ) -> serde_json::Value {
     use serde_json::Value;
     let mut out = serde_json::Map::new();
@@ -885,24 +1154,31 @@ fn normalize_props(
                     items
                         .iter()
                         .filter(|i| i.is_object())
-                        .map(|i| normalize_props(fields, i, references))
+                        .map(|i| normalize_props(fields, i, references, lens))
                         .collect(),
                 )
             }),
             // An item of another type than the field names is left out,
             // as one the viewer may not see is.
-            FieldKind::Reference {
-                target, item_type, ..
-            } => value
-                .as_str()
-                .and_then(|id| references.get(*target, id))
-                .filter(|resolved| match item_type {
-                    Some(wanted) => {
-                        resolved.get("type").and_then(Value::as_str) == Some(wanted.as_str())
-                    }
-                    None => true,
-                })
-                .cloned(),
+            FieldKind::Reference { item_type, .. } => {
+                let key = reference_key(&field.kind, value, lens);
+                let resolved = key
+                    .as_ref()
+                    .and_then(|key| references.get(key))
+                    .filter(|resolved| match item_type {
+                        Some(wanted) => {
+                            resolved.get("type").and_then(Value::as_str) == Some(wanted.as_str())
+                        }
+                        None => true,
+                    })
+                    .cloned();
+                // Named, but gone or not for this viewer: a template can
+                // leave out the whole entry rather than draw its fallback.
+                if resolved.is_none() && key.is_some() {
+                    out.insert(format!("{}_unavailable", field.name), Value::Bool(true));
+                }
+                resolved
+            }
             // The display kinds, which a component file cannot declare
             // (`Surface::PageBuilder`): a value in its domain, or nothing.
             FieldKind::Integer { .. }
@@ -2097,22 +2373,32 @@ limit = 3
 
         let item_id = "6f1c2a52-8a4e-4f53-9a43-0d5c1c3f6a10";
         let mut references = ResolvedReferences::default();
-        references.insert(
-            &ReferenceKey {
-                target: ReferenceTarget::Item,
-                id: item_id.into(),
-                limit: 10,
-            },
-            json!({ "type": "page", "title": "Resolved" }),
-        );
-        references.insert(
-            &ReferenceKey {
-                target: ReferenceTarget::Gather,
-                id: "recent_posts".into(),
-                limit: 10,
-            },
-            json!({ "rows": [] }),
-        );
+        // Resolved whatever row limit or lens the field declares, as the
+        // fixture recorded before the key held them (B540).
+        for lens in crate::display::lens::KERNEL_LENSES {
+            references.insert(
+                &ReferenceKey {
+                    target: ReferenceTarget::Item,
+                    id: item_id.into(),
+                    limit: 10,
+                    lens: Some((*lens).to_string()),
+                    args: BTreeMap::new(),
+                },
+                json!({ "type": "page", "title": "Resolved" }),
+            );
+        }
+        for limit in 1..=crate::settings_schema::kind::MAX_GATHER_LIMIT {
+            references.insert(
+                &ReferenceKey {
+                    target: ReferenceTarget::Gather,
+                    id: "recent_posts".into(),
+                    limit,
+                    lens: None,
+                    args: BTreeMap::new(),
+                },
+                json!({ "rows": [] }),
+            );
+        }
 
         let long = "x".repeat(300);
         let mut probes = vec![
@@ -2183,7 +2469,7 @@ limit = 3
                         .map(ToString::to_string)
                         .collect();
                     runs.push(json!({
-                        "normalised": normalize_props(&def.fields, &props, &references),
+                        "normalised": normalize_props(&def.fields, &props, &references, component_lens(&def.fields, &props)),
                         "classes": variant_classes(def, &props),
                         "errors": errors,
                     }));

@@ -106,7 +106,7 @@ async fn seed_tutorial_data(app: &'static common::TestApp) {
                                 exposed_label: None,
                                 widget: Default::default(),
                             }],
-                            sorts: vec![QuerySort { table_alias: None,
+                            sorts: vec![QuerySort { as_listed: false, table_alias: None,
                                 field: "fields.field_start_date".to_string(),
                                 direction: SortDirection::Asc,
                                 nulls: None,

@@ -38,7 +38,7 @@ A `QueryDefinition` has these parts. Every one but `base_table` is optional.
 | `fields` | The columns to project. A `fields.` prefix reads a key of the item's JSONB `fields`, and a `table_alias` reads a joined table. A `label` names the key a `fields.` value takes in the row. An item gather's keys may be named like an item column, but not start with `_access_`: that prefix is the kernel's, and such a gather is refused when it is saved and when it is run. |
 | `filters`, `filter_groups` | The conditions. See [Filter groups and aggregates](#filter-groups-and-aggregates). |
 | `group_by`, `aggregates`, `having`, `distinct` | Summaries of the base rows. |
-| `sorts` | Order, with optional `nulls` placement. |
+| `sorts` | Order, with optional `nulls` placement. A sort with `"as_listed": true` (on `field: "id"` only) orders the rows by their place in the gather's `id` `in` filter values, fixed or contextual: see [In the order listed](#in-the-order-listed). |
 | `relationships` | Joins and `exists` subqueries. See [Filtering on related tables](#filtering-on-related-tables). |
 | `includes` | Named sub-queries nested into each result row. |
 | `stage_aware` | Whether the base table has a `stage_id` column. True by default; false for tables such as `users` or `role`. |
@@ -105,6 +105,8 @@ fixed order:
    tied rows keep one order on every page. A grouped or distinct gather keeps
    its own order, since the base `id` is not in scope for it.
    With no explicit sort, a semantic search orders by similarity.
+   An "as listed" sort orders by each row's place in the `id` filter's
+   values, which is a total order, so no tie breaker follows it.
 
 `build_count` builds the matching `COUNT(*)`, and `build_window` builds any
 offset and limit, which the access pass below uses.
@@ -121,6 +123,23 @@ type declares as a number is read as `numeric`, so a range comparison is
 numeric. A field declared as a list, such as a category reference, is read as
 JSON and tested by containment. A field the type does not declare is read as
 text, or as a number when it is compared with one.
+
+### In the order listed
+
+A hand picked list keeps the order its editor chose: a sort
+`{ "field": "id", "direction": "asc", "as_listed": true }` orders the rows by
+their position in the values of the gather's first top level `id` filter with
+the operator `in`, read after contextual values are resolved, so a list from
+`current_item_field` (the ids an item's reference field holds) keeps the
+field's order. The builder emits `array_position(ARRAY[...]::uuid[], item.id)`,
+the expression the semantic relevance order uses; the ids are typed `Uuid`,
+whose spelling is hex digits and hyphens only. `desc` reverses the list. The
+position is unique per row, so pages never overlap or skip. A gather with the sort
+and no such filter, or the sort on any field but `id`, is refused when it is
+saved. A stored sort without the key reads and writes exactly as before: the
+key is written only when it is true. In the gather builder it is the sort
+direction "In the order listed", offered on an `id` sort while the gather
+filters on id with "in".
 
 ### Tag filters
 

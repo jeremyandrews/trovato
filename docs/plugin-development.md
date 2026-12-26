@@ -3319,12 +3319,42 @@ shows it above the editor, and the JSON API returns it in a 422.
 | `select` | string | `options = [{ value, label, class }]` | the value is one of the options | the value; its `class`, if any, goes into `variant_classes` |
 | `boolean` | `true` / `false` | none | is a boolean | the boolean |
 | `list` | array of objects | `fields` (the entry's own fields, any type but `list`), `min_items`, `max_items`, `default_item` | count, and every entry's fields by their own rules | an array of entries, each normalized the same way |
-| `reference` | string id | `target = "item"` or `"gather"`; `item_type` (item); `limit` (gather, default 10, at most 50) | an item UUID, or a gather query id | item: `{ id, title, type, url }`; gather: `{ id, label, url, total, rows }` |
+| `reference` | string id; a gather reference may be `{ "id": …, "args": { … } }` | `target = "item"` or `"gather"`; `item_type` (item); `lens` (item, default `summary`); `limit` (gather, default 10, at most 50) | an item UUID, or a gather query id; each argument one the gather declares, a fixed string or `{ "from": "item.<field>" }` naming a field of the page's type; at most 200 item references and 20 gather references a page | item: `{ id, title, type, url, rendered }`; gather: `{ id, label, url, total, rows, html }`; and `<name>_unavailable` when the reference names something that is gone or not for this viewer |
+| `lens` | string | none | a lens name | the lens name: the lens this component's item references are drawn through |
 
 A reference is resolved when the page is viewed, as the viewer: an item the
 viewer may not see, an item of another type than `item_type`, a gather the
 viewer may not run, or one that no longer exists is simply absent, and the
 template renders without it.
+
+**Items through a lens.** An item reference's `rendered` is the item drawn
+through a lens by the display plan, as a listing draws its rows, with the
+item's field access applied exactly as on its own page: a field the viewer
+may not see is not in it. The lens is the component's own `lens` field when
+it has one and the page sets it (so the editor picks), else the reference
+field's `lens`, else `summary`. Every item reference of a page is loaded in
+one statement, checked for the viewer in one batch, its address read in one
+query and drawn in one batch per lens in use, so a page of 200 references
+costs what a page of one does. `rendered` is markup the plan produced and the
+component is sanitised again after it is drawn: print it with
+`{{ ref.rendered | safe }}` and a `{# SAFE: … #}` comment. A template that
+reads only `id`, `title`, `type` and `url` renders as before.
+
+**Gather arguments.** A gather reference may give its gather arguments: the
+names its filters read as a URL argument (`{ "url_arg": "topic" }`). A fixed
+value reaches the gather as `?topic=…` would; `{ "from": "item.field_topic" }`
+reads the page item's own field, after its field access filter. A `from`
+field that is empty on the page, or that the viewer may not see, makes the
+listing show its empty text, never every row. An argument the gather does
+not declare, or a `from` field the page's type lacks, is refused on save. The
+editor offers one input per argument the gather declares, each "a fixed
+value" or "from this page's field".
+
+**Limits.** A page resolves at most 200 item references and 20 gather
+references; a save past either is refused with the limit named. A page
+stored before the limits that holds more listings draws its first 20; a
+viewer who may compose layouts sees a note naming the limit in place of each
+component holding another.
 
 #### Markdown
 

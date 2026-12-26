@@ -781,7 +781,23 @@ impl FormBuilder {
                     .disabled()
                     .description("You do not have permission to edit this layout.")
             }
-            FieldType::PageBuilder => FormElement::widget("page_builder").default_value(text),
+            // The type's own fields, for a gather reference argument read
+            // "from this page's field": label and machine name, nothing more.
+            FieldType::PageBuilder => {
+                let fields: Vec<serde_json::Value> = self
+                    .content_type
+                    .fields
+                    .iter()
+                    .filter(|f| !matches!(f.field_type, FieldType::PageBuilder))
+                    .map(|f| serde_json::json!({ "value": f.field_name, "label": f.label }))
+                    .collect();
+                FormElement::widget("page_builder")
+                    .attribute(
+                        "data-item-fields",
+                        serde_json::Value::Array(fields).to_string(),
+                    )
+                    .default_value(text)
+            }
             FieldType::Compound {
                 allowed_types,
                 min_items,

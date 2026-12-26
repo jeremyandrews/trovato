@@ -190,7 +190,15 @@ pub(crate) async fn render(
             .scope(
                 request.id,
                 tracing::Instrument::instrument(
-                    crate::routes::helpers::render_page_builder_field(state, viewer, value),
+                    crate::routes::helpers::render_page_builder_field(
+                        state,
+                        viewer,
+                        value,
+                        crate::routes::helpers::PageItem {
+                            id: request.id,
+                            fields: Some(request.fields),
+                        },
+                    ),
                     span,
                 ),
             )

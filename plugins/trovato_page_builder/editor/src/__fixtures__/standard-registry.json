@@ -1112,7 +1112,7 @@
     {
       "category": "data",
       "classes": [],
-      "description": "A grid of cards, each with an image, a heading, text and a link.",
+      "description": "A grid of cards, each with an image, a heading, text and a link, or an item drawn as a card; or a gather's listing.",
       "fields": [
         {
           "default": 3,
@@ -1155,12 +1155,32 @@
           "type": "heading_level"
         },
         {
+          "default": "card",
+          "help": "How a card that names an item draws it.",
+          "hidden": false,
+          "label": "Show picked items as",
+          "name": "lens",
+          "required": false,
+          "type": "lens"
+        },
+        {
           "default": [],
           "default_item": {
             "body": "Card description.",
             "title": "Card Title"
           },
           "fields": [
+            {
+              "help": "Pick an item to show it as a card; the fields below are then not used.",
+              "hidden": false,
+              "label": "Item",
+              "lens": "card",
+              "limit": 10,
+              "name": "item",
+              "required": false,
+              "target": "item",
+              "type": "reference"
+            },
             {
               "hidden": false,
               "multiline": false,
@@ -1212,6 +1232,16 @@
           "type": "list"
         },
         {
+          "help": "A gather whose rows are listed after the cards.",
+          "hidden": false,
+          "label": "Gather listing",
+          "limit": 12,
+          "name": "listing",
+          "required": false,
+          "target": "gather",
+          "type": "reference"
+        },
+        {
           "hidden": false,
           "label": "Language Override",
           "multiline": false,
@@ -1242,6 +1272,13 @@
           "type": "integer"
         },
         "lang": {
+          "type": "string"
+        },
+        "lens": {
+          "default": "card",
+          "type": "string"
+        },
+        "listing": {
           "type": "string"
         },
         "variant": {

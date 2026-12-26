@@ -142,12 +142,14 @@ fn term_gather(category_id: &str) -> QueryDefinition {
         }],
         sorts: vec![
             QuerySort {
+                as_listed: false,
                 field: "weight".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
                 table_alias: None,
             },
             QuerySort {
+                as_listed: false,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,

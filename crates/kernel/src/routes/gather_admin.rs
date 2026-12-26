@@ -200,6 +200,7 @@ const BUILDER_STRINGS: &[(&str, &str)] = &[
     ("remove_filter", "Remove filter"),
     ("sort_field_name", "Sort field name"),
     ("sort_direction", "Sort direction"),
+    ("sort_as_listed", "In the order listed"),
     ("remove_sort", "Remove sort"),
     ("join_type", "Join type"),
     ("target_table", "Target table"),

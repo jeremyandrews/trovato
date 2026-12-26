@@ -1,8 +1,10 @@
-# Card grid: two to four columns of cards.
+# Card grid: two to four columns of cards. A card is written by hand, or
+# names an item, drawn through the lens the grid's `lens` field picks; the
+# grid may also list a gather's rows.
 type = "CardGrid"
 label = "Card Grid"
 category = "data"
-description = "A grid of cards, each with an image, a heading, text and a link."
+description = "A grid of cards, each with an image, a heading, text and a link, or an item drawn as a card; or a gather's listing."
 
 [[fields]]
 name = "columns"
@@ -30,10 +32,25 @@ label = "Card Heading Level (2-6)"
 default = 3
 
 [[fields]]
+name = "lens"
+type = "lens"
+label = "Show picked items as"
+help = "How a card that names an item draws it."
+default = "card"
+
+[[fields]]
 name = "cards"
 type = "list"
 default = []
 default_item = { title = "Card Title", body = "Card description." }
+
+  [[fields.fields]]
+  name = "item"
+  type = "reference"
+  target = "item"
+  label = "Item"
+  help = "Pick an item to show it as a card; the fields below are then not used."
+  lens = "card"
 
   [[fields.fields]]
   name = "title"
@@ -63,6 +80,14 @@ default_item = { title = "Card Title", body = "Card description." }
   name = "link_text"
   type = "text"
   label = "Link Text"
+
+[[fields]]
+name = "listing"
+type = "reference"
+target = "gather"
+label = "Gather listing"
+help = "A gather whose rows are listed after the cards."
+limit = 12
 
 [[fields]]
 name = "lang"
