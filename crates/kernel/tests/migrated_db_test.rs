@@ -18,17 +18,28 @@ const ROLE: &str = "TROVATO_MIGRATED_DB_TEST_ROLE";
 /// What a child prints before the name of its database.
 const MARK: &str = "scratch database: ";
 
-/// How many copies a child hands over to be dropped as it exits: more than the
-/// four the exit drops at once, so that a thread there takes a second one.
-const EXIT_COPIES: i64 = 6;
+/// How many databases a child hands over to be dropped as it exits. With its
+/// template they are more than the four the exit drops at once, so that a
+/// thread there takes a second one.
+const EXIT_DATABASES: i64 = 4;
 
-/// Take a database, and [`EXIT_COPIES`] copied file by file that are dropped
-/// only as the process exits (the kind `config_import_test` takes), say the
-/// first one's name, and end as `role` says.
+/// Take a migrated database, and [`EXIT_DATABASES`] that are dropped only as
+/// the process exits, say the first one's name, and end as `role` says.
+///
+/// One of those is copied file by file, the kind `config_import_test` takes,
+/// and the rest are empty: the exit drops any database alike, but a migrated
+/// one is some 900 files, and Postgres syncs each of them to disk. How long
+/// that takes is up to the disk, so this test makes no more of them than it
+/// checks. The file copy comes first because it waits for a checkpoint, which
+/// syncs every database made just before it.
 async fn as_child(role: &str) {
+    common::migrated_db::migrated_scratch_file_copy("childexit")
+        .await
+        .drop_at_exit();
     let db = common::migrated_db::migrated_scratch_db("child").await;
-    for _ in 0..EXIT_COPIES {
-        common::migrated_db::migrated_scratch_file_copy("childexit")
+    let empty = format!("{}_childempty", run_tag(db.name()));
+    for _ in 1..EXIT_DATABASES {
+        trovato_test_utils::ScratchDb::create(&empty)
             .await
             .drop_at_exit();
     }
@@ -38,9 +49,13 @@ async fn as_child(role: &str) {
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
 }
 
-/// A child running this file's one test, and the tag of its run once it has
-/// its database.
-fn start(role: &str) -> (Child, String) {
+/// The tag of the run that made the database `name`.
+fn run_tag(name: &str) -> &str {
+    name.split('_').nth(1).unwrap()
+}
+
+/// A child running this file's one test, which ends as `role` says.
+fn start(role: &str) -> Child {
     let path = module_path!();
     // Without the crate's own name: the test's name in this target is bare,
     // and has this file's name before it in CI's bundle of targets.
@@ -48,24 +63,27 @@ fn start(role: &str) -> (Child, String) {
         Some((_, module)) => format!("{module}::no_run_leaves_a_database_behind"),
         None => "no_run_leaves_a_database_behind".to_string(),
     };
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &test, "--nocapture"])
         .env(ROLE, role)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("run this binary again");
+        .expect("run this binary again")
+}
+
+/// The tag of `child`'s run, once it has all its databases.
+fn ready(child: &mut Child, which: &str) -> String {
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let name = out
         .by_ref()
         .lines()
         .map_while(Result::ok)
         .find_map(|line| line.strip_prefix(MARK).map(str::to_string))
-        .unwrap_or_else(|| panic!("the {role} child ended without a database"));
+        .unwrap_or_else(|| panic!("the {which} child ended without a database"));
     // Keep reading, so that the child never writes to a closed pipe.
     std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-    let tag = name.split('_').nth(1).unwrap().to_string();
-    (child, tag)
+    run_tag(&name).to_string()
 }
 
 /// How many databases the run `tag` has on the server.
@@ -97,17 +115,20 @@ async fn no_run_leaves_a_database_behind() {
         .await
         .unwrap();
 
-    let (mut living, living_tag) = start("wait");
-    let (mut killed, killed_tag) = start("wait");
+    // Side by side: neither has anything of the other's to clear.
+    let mut living = start("wait");
+    let mut killed = start("wait");
+    let living_tag = ready(&mut living, "living");
+    let killed_tag = ready(&mut killed, "killed");
     assert_eq!(
         count(&mut admin, &living_tag).await,
-        2 + EXIT_COPIES,
-        "template and copies"
+        2 + EXIT_DATABASES,
+        "template and databases"
     );
     assert_eq!(
         count(&mut admin, &killed_tag).await,
-        2 + EXIT_COPIES,
-        "template and copies"
+        2 + EXIT_DATABASES,
+        "template and databases"
     );
     killed.kill().unwrap();
     killed.wait().unwrap();
@@ -130,13 +151,14 @@ async fn no_run_leaves_a_database_behind() {
 
     // The next run, at once: it clears what the killed one left, leaves the
     // living one alone, and clears its own although it fails.
-    let (mut failing, failing_tag) = start("fail");
+    let mut failing = start("fail");
+    let failing_tag = ready(&mut failing, "failing");
     assert!(!failing.wait().unwrap().success(), "this child fails");
     assert_eq!(count(&mut admin, &killed_tag).await, 0, "the killed run");
     assert_eq!(count(&mut admin, &failing_tag).await, 0, "the failed run");
     assert_eq!(
         count(&mut admin, &living_tag).await,
-        2 + EXIT_COPIES,
+        2 + EXIT_DATABASES,
         "the living run"
     );
     let former_left: bool =
