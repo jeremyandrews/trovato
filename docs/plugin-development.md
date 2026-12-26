@@ -3334,27 +3334,32 @@ may not see is not in it. The lens is the component's own `lens` field when
 it has one and the page sets it (so the editor picks), else the reference
 field's `lens`, else `summary`. Every item reference of a page is loaded in
 one statement, checked for the viewer in one batch, its address read in one
-query and drawn in one batch per lens in use, so a page of 200 references
-costs what a page of one does. `rendered` is markup the plan produced and the
+query and drawn in one batch whatever lenses they use, so the page's statements
+do not grow with its references. The page links the stylesheets and modules
+the lenses need. `rendered` is markup the plan produced and the
 component is sanitised again after it is drawn: print it with
 `{{ ref.rendered | safe }}` and a `{# SAFE: … #}` comment. A template that
 reads only `id`, `title`, `type` and `url` renders as before.
 
 **Gather arguments.** A gather reference may give its gather arguments: the
-names its filters read as a URL argument (`{ "url_arg": "topic" }`). A fixed
+names its filters and its relationships' conditions read as a URL argument
+(`{ "url_arg": "topic" }`). A fixed
 value reaches the gather as `?topic=…` would; `{ "from": "item.field_topic" }`
 reads the page item's own field, after its field access filter. A `from`
 field that is empty on the page, or that the viewer may not see, makes the
 listing show its empty text, never every row. An argument the gather does
-not declare, or a `from` field the page's type lacks, is refused on save. The
+not declare, or a `from` field the page's type lacks, is refused on save, at
+the component and field holding it; a gather the writer may not run is
+checked as one that does not exist. The
 editor offers one input per argument the gather declares, each "a fixed
 value" or "from this page's field".
 
 **Limits.** A page resolves at most 200 item references and 20 gather
 references; a save past either is refused with the limit named. A page
 stored before the limits that holds more listings draws its first 20; a
-viewer who may compose layouts sees a note naming the limit in place of each
-component holding another.
+viewer who may compose layouts sees each component drawn, with a note naming
+the limit before it for each reference it holds past the limit. References in
+zones count in the order the zones are drawn.
 
 #### Markdown
 

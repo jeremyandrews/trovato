@@ -131,7 +131,9 @@ A hand picked list keeps the order its editor chose: a sort
 their position in the values of the gather's first top level `id` filter with
 the operator `in`, read after contextual values are resolved, so a list from
 `current_item_field` (the ids an item's reference field holds) keeps the
-field's order. The builder emits `array_position(ARRAY[...]::uuid[], item.id)`,
+field's order. A `url` filter, which a read turns into an `id` filter, is
+moved after the gather's own filters first, so it never takes that place. The
+builder emits `array_position(ARRAY[...]::uuid[], item.id)`,
 the expression the semantic relevance order uses; the ids are typed `Uuid`,
 whose spelling is hex digits and hyphens only. `desc` reverses the list. The
 position is unique per row, so pages never overlap or skip. A gather with the sort
