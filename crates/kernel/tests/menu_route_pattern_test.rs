@@ -43,11 +43,6 @@ const PLUGINS: [&str; 2] = ["trovato_blog", "trovato_media"];
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 static SINGLE_SITE: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// Taken shared by every test here: `menu_tree_test` writes `main` links on
-/// the default site under the same lock, and a `main` menu there would draw
-/// instead of the plugin entries this file reads.
-static MENU_MAIN: common::SiteLock = common::SiteLock::new("menu:main");
-
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -91,15 +86,28 @@ fn plugins_dir() -> tempfile::TempDir {
     dir
 }
 
-/// The app, booted from a plugins directory that is removed again once the
-/// boot has loaded the plugins: a static is never dropped, so a directory kept
-/// beside the app would outlive the process. Nothing these tests request
-/// reads the directory after the boot (only the plugin admin pages do).
+/// The app, on a scratch database of its own where both plugins stay enabled:
+/// a new site's main menu holds `/blog` only while `trovato_blog` is, which on
+/// the shared database is true for the moment of a boot. It boots from a
+/// plugins directory that is removed again once the boot has loaded the
+/// plugins: a static is never dropped, so a directory kept beside the app
+/// would outlive the process. Nothing these tests request reads the directory
+/// after the boot (only the plugin admin pages do).
 async fn build_app(mode: TenantResolution) -> TestApp {
+    let db = common::migrated_db::migrated_scratch_db("bg78").await;
+    let url = db.url();
+    for name in PLUGINS {
+        trovato_kernel::plugin::status::install_plugin(db.pool(), name, "1.0.0")
+            .await
+            .expect("enable the plugin");
+    }
+    db.keep_until_exit().await;
     let dir = plugins_dir();
     let path = dir.path().to_path_buf();
-    let app = common::boot_with_plugins_enabled(&PLUGINS, move |config| {
+    let app = TestApp::with_config(move |config| {
+        config.database_url = url;
         config.plugins_dirs = vec![path];
+        config.disabled_plugins = Vec::new();
         config.database_max_connections = 8;
         if mode == TenantResolution::Host {
             config.runtime.tenant_resolution = mode;
@@ -298,7 +306,6 @@ fn assert_nav_has_pages_and_no_patterns(host: &str, html: &str, links: &[&str], 
 fn a_single_sites_front_page_draws_no_route_pattern() {
     run_test(async {
         let app = single_site();
-        MENU_MAIN.hold_shared().await;
         let (status, html) = get(app, "localhost", "/", "").await;
         assert_eq!(status, StatusCode::OK, "front page of a single site");
         assert_nav_has_pages_and_no_patterns("localhost", &html, &hrefs(main_nav(&html)), true);
@@ -311,7 +318,6 @@ fn a_single_sites_front_page_draws_no_route_pattern() {
 fn the_network_front_page_draws_no_route_pattern() {
     run_test(async {
         let app = app();
-        MENU_MAIN.hold_shared().await;
         let (_, name) = admin(app).await;
         let cookies = login_on(app, NETWORK_HOST, &name).await;
         let (status, html) = get(app, NETWORK_HOST, "/", &cookies).await;
@@ -324,7 +330,6 @@ fn the_network_front_page_draws_no_route_pattern() {
 fn a_hosted_sites_front_page_draws_no_route_pattern_and_its_posts_still_open() {
     run_test(async {
         let app = app();
-        MENU_MAIN.hold_shared().await;
         let (owner, name) = admin(app).await;
         let (host, tenant) = hosted_site(app, owner).await;
         let cookies = login_on(app, &host, &name).await;
