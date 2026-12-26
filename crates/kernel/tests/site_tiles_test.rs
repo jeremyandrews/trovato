@@ -270,8 +270,12 @@ fn with(tile: &Tile, key: &str, value: Value) -> Value {
     all
 }
 
+/// The tiles made on `tenant` since it was created, besides the one that draws
+/// the main menu every site starts with.
 async fn count(tenant: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM tile WHERE tenant_id = $1")
+    sqlx::query_scalar(
+        "SELECT count(*) FROM tile WHERE tenant_id = $1 AND id <> md5($1::text || ':main_menu')::uuid",
+    )
         .bind(tenant)
         .fetch_one(&app().db)
         .await

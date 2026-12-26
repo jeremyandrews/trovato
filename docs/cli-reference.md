@@ -260,8 +260,8 @@ trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--na
 Creates a site (BG4 part a, hosted tenancy): a tenant row, its primary domain
 under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
 set), an optional custom domain, the site's own `owner`, `author` and
-`moderator` roles, its main menu (Home, and Blog when the site already runs
-`trovato_blog`), and `--owner`: a new account of that name (with
+`moderator` roles, its main menu (Home, and the posts at `/blog` when the site already
+runs `trovato_blog`), and `--owner`: a new account of that name (with
 `--owner-mail` as its address) on the new site, a member holding `owner`
 there. The account belongs to the site, not the network, and has no password:
 set one with `trovato user reset-password --site <machine_name> <user>`, after

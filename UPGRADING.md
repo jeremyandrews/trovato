@@ -17,15 +17,15 @@ A single site is not changed.
 - The entries plugins register are no longer shown as a hosted site's main
   navigation, on any site or on the main site. A site shows the links of its
   own `main` menu.
-- The upgrade gave every site without a `main` menu one: Home, and Blog where
-  the site runs `trovato_blog`, in a tile in the Navigation region. A site that
+- The upgrade gave every site without a `main` menu one: Home, and the posts at `/blog`
+  where the site runs `trovato_blog`, in a tile in the Navigation region. A site that
   has a `main` menu is not touched, even one whose links are all hidden. The
   main site is given the same when the first new server starts.
 - Every site's `owner` role holds `administer site menus`, which opens
   **Structure > Menus** on the site's own host.
 
 **How to find out whether that is you:** this lists the sites without a `main`
-menu, which show the plugins' entries today and will show Home and Blog:
+menu, which show the plugins' entries today and will show the new one:
 
 ```sql
 SELECT machine_name FROM tenant t

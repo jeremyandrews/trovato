@@ -708,7 +708,7 @@ one that an import set is kept when the tile is saved.
 ## A site's own main menu
 
 Every site has a main menu of its own. A new site's holds **Home** and, when
-the site runs `trovato_blog`, **Blog**, which leads to the posts at `/blog`. A
+the site runs `trovato_blog`, a link to its posts at `/blog`. A
 visitor sees those links and no others: what plugins register is never a hosted
 site's main navigation. The menu is made once, with the site: a site given
 `trovato_blog` later starts with Home alone, and its owner adds the link.
@@ -729,7 +729,8 @@ opens that site's menus only, and nothing on the main site.
   put back. `trovato config import --site` with links of the `main` menu takes
   the seeded links away and leaves the ones it brings, and a second import
   changes nothing. A tile it brings that shows the `main` menu replaces the
-  seeded one too.
+  seeded one; without one the imported menu is drawn in the header, unless the
+  owner has moved or hidden the seeded tile.
 - **A site that already had a main menu** when the network was upgraded keeps
   it, in the header, as before.
 - **The main site** gets the same menu the first time a server of the network

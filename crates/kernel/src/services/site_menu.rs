@@ -10,7 +10,8 @@
 //!
 //! The menu is the site's from then on. Nothing puts a link or the tile back,
 //! and a config import that brings the site's own `main` links takes the
-//! seeded ones' place ([`Replacement`]).
+//! seeded ones' place ([`Replacement`]), drawn in the header as such a menu
+//! always was unless the import brings a tile for it.
 //!
 //! A single site is given nothing: without a `main` menu its header draws the
 //! plugins' entries, as it always has.
@@ -59,6 +60,16 @@ pub(crate) async fn seed_in(
     site: Uuid,
 ) -> Result<bool> {
     lock_names(tx, site).await?;
+    // On a schema from before the migration that made the function, that
+    // migration gives this site its menu with every other.
+    let known: bool =
+        sqlx::query_scalar("SELECT to_regprocedure('seed_site_main_menu(uuid)') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await
+            .context("failed to look for the main menu's seed")?;
+    if !known {
+        return Ok(false);
+    }
     sqlx::query_scalar("SELECT seed_site_main_menu($1)")
         .bind(site)
         .fetch_one(&mut **tx)
@@ -190,12 +201,17 @@ impl Replacement {
     /// and the seeded tile when it brings one that draws the menu. A row the
     /// set itself names stays, to be written over, and so does every link the
     /// owner added.
+    ///
+    /// Links that come with no tile are drawn as an imported main menu always
+    /// was, in the site's header: the seeded tile goes with the seeded links,
+    /// unless the owner has moved or hidden it, which was a choice.
     pub async fn apply(&self, pool: &PgPool, site: Uuid) -> Result<()> {
         if self.links.is_empty() && self.tiles.is_empty() {
             return Ok(());
         }
         let kept: Vec<Uuid> = self.kept.iter().copied().collect();
         let mut tx = pool.begin().await?;
+        lock_names(&mut tx, site).await?;
         let mut gone = 0;
         // A set of the whole network names other sites' rows too, and writes
         // them where they are: those are no menu of this site's.
@@ -244,10 +260,37 @@ impl Replacement {
             .await
             .context("failed to remove the seeded menu tile")?
             .rows_affected();
+        } else if brings_links {
+            let untouched = sqlx::query(
+                "DELETE FROM tile WHERE tenant_id = $1 \
+                 AND id = md5($1::text || ':main_menu')::uuid AND id <> ALL($2) \
+                 AND region = 'navigation' AND status = 1",
+            )
+            .bind(site)
+            .bind(&kept)
+            .execute(&mut *tx)
+            .await
+            .context("failed to remove the seeded menu tile")?
+            .rows_affected();
+            if untouched > 0 {
+                // The header draws the menu again (`drawn_by_tile`).
+                sqlx::query(
+                    "UPDATE site_config SET value = value - $3::text, updated = NOW() \
+                     WHERE tenant_id = $1 AND key = $2",
+                )
+                .bind(site)
+                .bind(PLACED_KEY)
+                .bind(TILE_NAME)
+                .execute(&mut *tx)
+                .await
+                .context("failed to give the header its menu back")?;
+                gone += untouched;
+            }
         }
         tx.commit().await?;
         if gone > 0 {
             crate::menu::invalidate_config_menus();
+            crate::models::site_config::bump_for_key(PLACED_KEY);
         }
         Ok(())
     }

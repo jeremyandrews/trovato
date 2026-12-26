@@ -1046,6 +1046,37 @@ fn an_imported_main_menu_replaces_the_seeded_links() {
         assert_eq!((again.total(), again.unchanged), (0, 3));
         assert_eq!(a.main().await, wanted);
         assert_eq!(b.main().await, [home(), posts()]);
+
+        // With no tile of its own the menu is in the header, as an imported
+        // one always was, and the seeded tile is gone.
+        let page = Browser::anonymous(app(), &a.host).page("/").await;
+        assert!(!page.contains("tile-menu__link"), "{page}");
+        assert!(main_tiles(&app().db, a.tenant).await.is_empty());
+        assert_eq!(main_tiles(&app().db, b.tenant).await.len(), 1);
+    });
+}
+
+/// A seeded tile the owner has moved was put there on purpose: an imported
+/// menu is drawn where they put it, once.
+#[test]
+fn an_imported_main_menu_is_drawn_where_the_owner_put_the_tile() {
+    run_test(async {
+        let a = seed_site("bg79moved").await;
+        sqlx::query("UPDATE tile SET region = 'sidebar' WHERE tenant_id = $1")
+            .bind(a.tenant)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_link(dir.path(), "/writing", "Writing", 1);
+        import_into(&a.machine, dir.path()).await;
+        assert_eq!(
+            main_tiles(&app().db, a.tenant).await,
+            [("main_menu".to_string(), "sidebar".to_string())]
+        );
+        let page = Browser::anonymous(app(), &a.host).page("/").await;
+        assert_eq!(main_nav(&page), ["/writing"], "{page}");
+        assert_eq!(page.matches("tile-menu__list").count(), 1, "{page}");
     });
 }
 

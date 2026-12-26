@@ -2284,6 +2284,30 @@ main.error-fallback {
     text-decoration: none;
 }
 
+/* The tile that draws a hosted site's main menu: targets at least 24px high,
+   and the current page marked by weight as well as by `aria-current`. */
+.tile--main_menu .tile-menu__list,
+.tile--main_menu .tile-menu__children {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.tile--main_menu .tile-menu__children {
+    padding-inline-start: 1rem;
+}
+
+.tile--main_menu .tile-menu__link {
+    display: block;
+    min-block-size: 1.5rem;
+    padding-block: 0.25rem;
+    font-weight: 400;
+}
+
+.tile--main_menu .tile-menu__link--active {
+    font-weight: 700;
+}
+
 /* The docs tiles: a `menu` tile shown as a docs tree, a pager or a page's
    contents (templates/elements/tile--docs_tree.html and its two siblings).
    Plain lists in the palette's own colours; the current page is marked by
