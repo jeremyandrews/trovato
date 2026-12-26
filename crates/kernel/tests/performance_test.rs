@@ -356,7 +356,13 @@ fn page_with_media_references() {
         }
         assert!(visits[2].body.contains("Perf media alt 10"));
         assert!(visits[3].body.contains("Perf media alt 10"));
-        for (with_one, with_ten) in [(&visits[0], &visits[2]), (&visits[1], &visits[3])] {
+        assert!(visits[4].body.contains("Perf referenced summary 10"));
+        for (with_one, with_ten) in [
+            (&visits[0], &visits[2]),
+            (&visits[1], &visits[3]),
+            (&visits[0], &visits[4]),
+            (&visits[1], &visits[5]),
+        ] {
             assert_eq!(
                 with_one.counts.queries, with_ten.counts.queries,
                 "{} and {} must cost the same statements",
@@ -370,7 +376,8 @@ fn page_with_media_references() {
 }
 
 /// A page builder page whose Card Grid names items, drawn through the card
-/// lens (B540), costs the same with one reference as with ten: the items load
+/// lens (B540), costs the same with one reference as with ten, and as with
+/// ten through three lenses that each draw the image: the items load
 /// in one statement, their access is decided and their addresses read once
 /// for the page, and they are planned and drawn in one batch, so nothing
 /// grows with the references.
@@ -509,8 +516,39 @@ fn page_with_item_references() {
         )
         .await;
 
+        // The same ten through three lenses that each draw the image: still
+        // one batch, so one file lookup.
+        let grids: Vec<serde_json::Value> = [
+            ("card", &posts[..4]),
+            ("hero", &posts[4..7]),
+            ("embed", &posts[7..]),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, (lens, ids))| {
+            serde_json::json!({ "type": "CardGrid", "props": {
+                "id": format!("CardGrid-{n}"),
+                "lens": lens,
+                "cards": ids.iter().map(|id| serde_json::json!({ "item": id.to_string() }))
+                    .collect::<Vec<_>>(),
+            } })
+        })
+        .collect();
+        let mixed = create(
+            page_type,
+            "Perf page with ten references through three lenses".to_string(),
+            serde_json::json!({ "field_layout": {
+                "root": { "title": "Perf references" },
+                "content": grids,
+            } }),
+        )
+        .await;
         let mut visits = Vec::new();
-        for (page, id) in [("item_refs_1", one), ("item_refs_10", ten)] {
+        for (page, id) in [
+            ("item_refs_1", one),
+            ("item_refs_10", ten),
+            ("item_refs_mixed", mixed),
+        ] {
             for caches in BOTH {
                 visits.push(
                     alone
@@ -520,7 +558,7 @@ fn page_with_item_references() {
             }
         }
 
-        for id in [one, ten].into_iter().chain(posts.iter().copied()) {
+        for id in [one, ten, mixed].into_iter().chain(posts.iter().copied()) {
             app.state.items().delete(id, &admin).await.unwrap();
         }
         for name in [page_type, post_type] {
@@ -547,7 +585,13 @@ fn page_with_item_references() {
         }
         assert!(visits[2].body.contains("Perf referenced summary 10"));
         assert!(visits[3].body.contains("Perf referenced summary 10"));
-        for (with_one, with_ten) in [(&visits[0], &visits[2]), (&visits[1], &visits[3])] {
+        assert!(visits[4].body.contains("Perf referenced summary 10"));
+        for (with_one, with_ten) in [
+            (&visits[0], &visits[2]),
+            (&visits[1], &visits[3]),
+            (&visits[0], &visits[4]),
+            (&visits[1], &visits[5]),
+        ] {
             assert_eq!(
                 with_one.counts.queries, with_ten.counts.queries,
                 "{} and {} must cost the same statements",

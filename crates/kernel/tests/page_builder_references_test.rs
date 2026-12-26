@@ -362,6 +362,82 @@ fn an_item_reference_draws_the_card_lens_with_field_access() {
     });
 }
 
+/// Item references through different lenses on one page are drawn in one
+/// batch, each through its own lens, and the page carries the modules the
+/// lenses' looks need.
+#[test]
+fn item_references_through_different_lenses_draw_each_lens_and_its_modules() {
+    run_test(async {
+        let site = Site::new().await;
+        let (one, two) = (
+            image_file("b540-lens-a.png").await,
+            image_file("b540-lens-b.png").await,
+        );
+        // The post type's `embed` lens draws its images as a carousel.
+        let definitions = app()
+            .state
+            .content_types()
+            .get(&site.post_type)
+            .expect("the post type")
+            .fields;
+        let mut carousel = trovato_kernel::display::lens::LensConfig::default();
+        carousel
+            .fields
+            .push(trovato_kernel::display::lens::LensField::new(
+                "field_image",
+                Some("image_carousel"),
+                serde_json::Map::new(),
+                trovato_kernel::display::lens::LabelPosition::Hidden,
+            ));
+        trovato_kernel::display::store::save(
+            &app().db,
+            &site.post_type,
+            "embed",
+            &carousel,
+            &definitions,
+        )
+        .await
+        .expect("the lens saves")
+        .expect("the lens is valid");
+        {
+            let (db, item_type) = (app().db.clone(), site.post_type.clone());
+            defer_cleanup(move || async move {
+                let _ = trovato_kernel::display::store::delete(&db, &item_type, "embed").await;
+            });
+        }
+        let card = site
+            .post("as card", json!({ "field_image": one.to_string() }))
+            .await;
+        let slides = site
+            .post("as carousel", json!({ "field_image": two.to_string() }))
+            .await;
+        let page = site
+            .page(
+                layout(vec![
+                    card_grid(&[card], json!({ "lens": "card" })),
+                    card_grid(&[slides], json!({ "lens": "embed" })),
+                ]),
+                json!({}),
+            )
+            .await
+            .expect("the page saves");
+
+        let html = view(page, "").await;
+        assert!(
+            html.contains("lens--card"),
+            "the card lens is drawn: {html}"
+        );
+        assert!(
+            html.contains("class=\"look-carousel\""),
+            "the embed lens draws its carousel: {html}"
+        );
+        assert!(
+            html.contains("behaviours&#x2F;carousel.js?v="),
+            "the page carries the carousel's module: {html}"
+        );
+    });
+}
+
 #[test]
 fn an_item_the_viewer_may_not_view_is_left_out() {
     run_test(async {

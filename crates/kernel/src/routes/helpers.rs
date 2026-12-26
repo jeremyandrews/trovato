@@ -2128,7 +2128,7 @@ pub async fn render_page_builder_field(
 pub struct PageReferences {
     /// What each reference resolved to.
     pub resolved: crate::content::page_builder::ResolvedReferences,
-    /// Each resolved gather reference's stylesheets and modules.
+    /// Each resolved reference's stylesheets and modules.
     spreads: Vec<(
         crate::content::page_builder::ReferenceKey,
         Vec<String>,
@@ -2152,7 +2152,7 @@ pub async fn resolve_page_references(
     let mut out = PageReferences::default();
     for key in keys {
         let resolution = match key.target {
-            ReferenceTarget::Item => items.remove(&key).map(|value| (value, None)),
+            ReferenceTarget::Item => items.remove(&key),
             ReferenceTarget::Gather => resolve_gather_key(state, viewer, &key, item).await,
         };
         record(&mut out, key, resolution);
@@ -2196,7 +2196,7 @@ pub async fn resolve_page_references_cached(
         .collect();
     let mut items = resolve_item_references(state, viewer, &unknown).await;
     for key in unknown {
-        let resolution = items.remove(&key).map(|value| (value, None));
+        let resolution = items.remove(&key);
         cache.0.insert(key, resolution);
     }
     let mut out = PageReferences::default();
@@ -2267,16 +2267,19 @@ async fn resolve_gather_key(
 /// the items loaded in one statement, their access decided for the batch
 /// (`ItemService::filter_viewable`, the decision `check_access` makes, each
 /// item cut by its field access filter as on its own page), their addresses
-/// read in one query, their authors in one lookup, then drawn through each
-/// lens in use by the display plan in one batch per lens
-/// ([`crate::display::listing::render`]), never a statement or a plugin call
-/// per reference. An item that is gone, or that `viewer` may not view, has
-/// no entry.
+/// read in one query, their authors in one lookup, then drawn by the display
+/// plan in one batch, each through its reference's lens
+/// ([`crate::display::listing::render`]), never a statement per reference
+/// or per lens. Each entry carries the stylesheets and modules its lens
+/// needs. An item that is gone, or that `viewer` may not view, has no entry.
 async fn resolve_item_references(
     state: &AppState,
     viewer: &UserContext,
     keys: &[crate::content::page_builder::ReferenceKey],
-) -> std::collections::HashMap<crate::content::page_builder::ReferenceKey, serde_json::Value> {
+) -> std::collections::HashMap<
+    crate::content::page_builder::ReferenceKey,
+    (serde_json::Value, Option<(Vec<String>, Vec<String>)>),
+> {
     use crate::content::page_builder::DEFAULT_REFERENCE_LENS;
     use std::collections::{BTreeSet, HashMap};
 
@@ -2318,56 +2321,76 @@ async fn resolve_item_references(
             .unwrap_or_else(|| format!("/item/{id}"))
     };
 
-    // Each lens in use draws the items its references name, in one batch.
-    let lenses: BTreeSet<&str> = wanted
+    // Every (lens, item) pair in use is one row of one batch, each row
+    // through its own lens ([`crate::display::listing::Options::row_lenses`]):
+    // the lookups the lenses need are made once however many lenses the
+    // page uses.
+    let pairs: Vec<(&str, Uuid)> = wanted
         .iter()
-        .map(|(k, _)| k.lens.as_deref().unwrap_or(DEFAULT_REFERENCE_LENS))
+        .map(|(k, id)| (k.lens.as_deref().unwrap_or(DEFAULT_REFERENCE_LENS), *id))
+        .filter(|(_, id)| visible.iter().any(|item| item.id == *id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let mut drawn: HashMap<(&str, Uuid), String> = HashMap::new();
-    for lens in lenses {
-        let of_lens: BTreeSet<Uuid> = wanted
-            .iter()
-            .filter(|(k, _)| k.lens.as_deref().unwrap_or(DEFAULT_REFERENCE_LENS) == lens)
-            .map(|(_, id)| *id)
-            .collect();
-        let rows: Vec<crate::display::listing::Row> = visible
-            .iter()
-            .filter(|item| of_lens.contains(&item.id))
-            .map(|item| crate::display::listing::Row {
-                id: Some(item.id),
-                meta: crate::display::plan::ItemMeta {
-                    url: Some(url_of(item.id)),
-                    created: Some(item.created),
-                    changed: Some(item.changed),
-                    author: authors
-                        .get(&item.author_id)
-                        .map(|a| crate::display::plan::Author {
-                            name: a.name.clone(),
-                            url: a.url.clone(),
-                        }),
-                    type_label: None,
-                    excerpt: None,
-                },
-                item_type: item.item_type.clone(),
-                title: item.title.clone(),
-                fields: item.fields.clone(),
-                files: std::collections::HashMap::new(),
-                comments: None,
-                comment_mode: item.comment_mode.clone(),
-            })
-            .collect();
-        let listing = crate::display::listing::render(
-            state,
-            viewer,
-            rows,
-            crate::display::listing::Options::new(lens, &language, &[LIVE_STAGE_ID]),
-        )
-        .await;
-        for row in listing.rows {
-            if let Some(id) = row.id {
-                drawn.insert((lens, id), row.html);
-            }
-        }
+    let row_lenses: Vec<&str> = pairs.iter().map(|(lens, _)| *lens).collect();
+    let rows: Vec<crate::display::listing::Row> = pairs
+        .iter()
+        .filter_map(|(_, id)| visible.iter().find(|item| item.id == *id))
+        .map(|item| crate::display::listing::Row {
+            id: Some(item.id),
+            meta: crate::display::plan::ItemMeta {
+                url: Some(url_of(item.id)),
+                created: Some(item.created),
+                changed: Some(item.changed),
+                author: authors
+                    .get(&item.author_id)
+                    .map(|a| crate::display::plan::Author {
+                        name: a.name.clone(),
+                        url: a.url.clone(),
+                    }),
+                type_label: None,
+                excerpt: None,
+            },
+            item_type: item.item_type.clone(),
+            title: item.title.clone(),
+            fields: item.fields.clone(),
+            files: HashMap::new(),
+            comments: None,
+            comment_mode: item.comment_mode.clone(),
+        })
+        .collect();
+    let listing = crate::display::listing::render(
+        state,
+        viewer,
+        rows,
+        crate::display::listing::Options {
+            row_lenses: &row_lenses,
+            ..crate::display::listing::Options::new(
+                DEFAULT_REFERENCE_LENS,
+                &language,
+                &[LIVE_STAGE_ID],
+            )
+        },
+    )
+    .await;
+    // Each drawn row with its pair, matched in order (a row the listing
+    // skips leaves its pair undrawn), and the stylesheets and modules its
+    // lens needs, which the page links as it links a spread's.
+    let mut drawn: HashMap<(&str, Uuid), (String, Vec<String>, Vec<String>)> = HashMap::new();
+    let mut remaining = pairs.iter();
+    for row in listing.rows {
+        let Some(id) = row.id else { continue };
+        let Some((lens, _)) = remaining.by_ref().find(|(_, pair_id)| *pair_id == id) else {
+            break;
+        };
+        drawn.insert(
+            (lens, id),
+            (
+                row.html,
+                row.tree.stylesheets.iter().cloned().collect(),
+                crate::display::behaviour::scripts(&row.tree.behaviours),
+            ),
+        );
     }
 
     for (key, id) in wanted {
@@ -2375,15 +2398,19 @@ async fn resolve_item_references(
             continue;
         };
         let lens = key.lens.as_deref().unwrap_or(DEFAULT_REFERENCE_LENS);
+        let (rendered, sheets, scripts) = drawn.get(&(lens, id)).cloned().unwrap_or_default();
         out.insert(
             key.clone(),
-            serde_json::json!({
-                "id": item.id,
-                "title": item.title,
-                "type": item.item_type,
-                "url": url_of(item.id),
-                "rendered": drawn.get(&(lens, id)).cloned().unwrap_or_default(),
-            }),
+            (
+                serde_json::json!({
+                    "id": item.id,
+                    "title": item.title,
+                    "type": item.item_type,
+                    "url": url_of(item.id),
+                    "rendered": rendered,
+                }),
+                Some((sheets, scripts)),
+            ),
         );
     }
     out
