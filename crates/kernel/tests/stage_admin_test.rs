@@ -783,13 +783,15 @@ fn a_stage_holding_content_is_refused_with_a_count() {
         // holding a link was refused by the foreign key with a message naming a
         // constraint instead of a count.
         let link_id = Uuid::now_v7();
+        let menu = format!("m{}", Uuid::now_v7().simple());
+        common::defer_menu_cleanup(&app.db, &menu);
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             "INSERT INTO menu_link (id, menu_name, path, title, weight, hidden, plugin, stage_id, created, changed) \
              VALUES ($1, $2, $3, 'Occupying link', 0, false, 'core', $4, $5, $5)",
         )
         .bind(link_id)
-        .bind(format!("m{}", Uuid::now_v7().simple()))
+        .bind(&menu)
         .bind(format!("/occupied-{}", Uuid::now_v7().simple()))
         .bind(id)
         .bind(now)

@@ -174,9 +174,18 @@ async fn create_link(
         .expect("the created link must be a row")
 }
 
-/// A menu name unique to one test.
-fn fresh_menu() -> String {
-    format!("m{}", Uuid::now_v7().simple())
+/// A menu name unique to one test, whose links and record go when the test ends.
+fn fresh_menu(app: &TestApp) -> String {
+    let menu = format!("m{}", Uuid::now_v7().simple());
+    common::defer_menu_cleanup(&app.db, &menu);
+    let (db, name) = (app.db.clone(), menu.clone());
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM menu_link WHERE menu_name = $1")
+            .bind(name)
+            .execute(&db)
+            .await;
+    });
+    menu
 }
 
 // =============================================================================
@@ -190,7 +199,7 @@ fn a_non_admin_is_refused_every_menu_screen() {
     run_test(async {
         let app = shared_app().await;
         let cookies = plain_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
 
         for path in [
             "/admin/structure/menus".to_string(),
@@ -232,7 +241,7 @@ fn a_write_without_a_valid_csrf_token_is_rejected() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
         let path = format!("/csrf-{}", Uuid::now_v7().simple());
 
         let response = post_form(
@@ -275,7 +284,7 @@ fn a_link_is_created_with_its_parent_weight_and_visibility() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
 
         let root = create_link(
             app,
@@ -333,7 +342,7 @@ fn editing_a_link_changes_its_parent_in_both_directions() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
 
         let root = create_link(
             app,
@@ -423,7 +432,7 @@ fn changing_a_weight_reorders_siblings_in_the_listing() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
 
         let first = create_link(
             app,
@@ -494,7 +503,7 @@ fn the_link_form_is_a_pipeline_form_and_marks_the_field_it_refuses() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
         let add = format!("/admin/structure/menus/{menu}/add");
 
         let (cookies, form) = get_page(app, &cookies, &add).await;
@@ -559,7 +568,7 @@ fn a_link_cannot_be_made_its_own_descendant() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
 
         let root = create_link(
             app,
@@ -642,7 +651,7 @@ fn the_parent_select_omits_the_links_own_subtree() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
 
         let root = create_link(
             app,
@@ -691,7 +700,7 @@ fn malformed_input_is_rejected_with_a_reason() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
         let add = format!("/admin/structure/menus/{menu}/add");
 
         let cases: [(&str, &str, &str); 5] = [
@@ -748,7 +757,7 @@ fn a_link_without_a_title_is_rejected() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
         let add = format!("/admin/structure/menus/{menu}/add");
 
         let (cookies, form) = get_page(app, &cookies, &add).await;
@@ -779,8 +788,8 @@ fn a_parent_from_another_menu_is_refused() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let here = fresh_menu();
-        let elsewhere = fresh_menu();
+        let here = fresh_menu(app);
+        let elsewhere = fresh_menu(app);
 
         let foreign = create_link(
             app,
@@ -833,7 +842,7 @@ fn deleting_a_link_promotes_its_children_to_its_own_parent() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
 
         let root = create_link(
             app,
@@ -929,7 +938,7 @@ fn a_plugin_owned_link_is_listed_read_only_and_refuses_edits() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
-        let menu = fresh_menu();
+        let menu = fresh_menu(app);
 
         // A core link as well as the plugin-owned one. Two reasons: only a core
         // link has a delete confirmation whose form can be posted at the
@@ -1052,9 +1061,13 @@ fn the_index_lists_plugin_registered_navigation_as_read_only() {
             html.contains("not editable here"),
             "the section must say it is read-only, got: {html}"
         );
-        // The two menus the theme renders are always offered.
-        assert!(html.contains("/admin/structure/menus/main"));
-        assert!(html.contains("/admin/structure/menus/footer"));
+        // The two menus the theme renders are always offered. Asked for by name:
+        // the list has pages, and other tests have menus of their own.
+        for menu in ["main", "footer"] {
+            let (_, html) =
+                get_page(app, &cookies, &format!("/admin/structure/menus?q={menu}")).await;
+            assert!(html.contains(&format!("/admin/structure/menus/{menu}")));
+        }
     });
 }
 
@@ -1157,7 +1170,7 @@ fn the_link_form_opens_only_for_a_name_a_menu_can_have() {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
         for (menu, status) in [
-            (fresh_menu(), StatusCode::OK),
+            (fresh_menu(app), StatusCode::OK),
             ("Partner-Links".to_string(), StatusCode::NOT_FOUND),
         ] {
             let path = format!("/admin/structure/menus/{menu}/add");

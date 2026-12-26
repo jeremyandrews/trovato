@@ -20,6 +20,7 @@ fn menu_name() -> String {
 }
 
 fn forget_menu(app: &TestApp, menu: &str) {
+    common::defer_menu_cleanup(&app.db, menu);
     let pool = app.db.clone();
     let menu = menu.to_string();
     common::defer_cleanup(move || async move {
