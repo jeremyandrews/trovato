@@ -702,6 +702,15 @@ pub async fn seed(
         for menu in &site.menu {
             let link_id =
                 |path: &str| id(&format!("menu:{}:{}:{path}", site.machine_name, menu.name));
+            // The site's own main menu takes the place of the one it was made
+            // with.
+            if menu.name == "main" {
+                crate::services::site_menu::Replacement::of_main_links(
+                    menu.link.iter().map(|link| link_id(&link.path)),
+                )
+                .apply(pool, tenant)
+                .await?;
+            }
             for (weight, link) in menu.link.iter().enumerate() {
                 sqlx::query(
                     "INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, \

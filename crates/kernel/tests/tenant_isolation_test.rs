@@ -13250,8 +13250,18 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         )
         .await
         .expect("re-import into A");
+        // The two files, and the links and the tile of the main menu the site
+        // was made with.
+        let menu: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM tile WHERE tenant_id = $1)",
+        )
+        .bind(tenant_a)
+        .fetch_one(&app.db)
+        .await
+        .expect("count the site's main menu");
         assert!(
-            again.total() == 0 && again.unchanged == 2,
+            again.total() == 0 && again.unchanged == 2 + usize::try_from(menu).unwrap(),
             "re-import changed something: {again:?}"
         );
     });

@@ -154,6 +154,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // and by the site owner seeding. The tiles of the network and of a single
     // site stay `administer site`'s.
     "administer site tiles",
+    // A site's own menus on the site's own host (BG79, `services::site_menu`),
+    // granted as the tiles' permission is. The menus of the network and of a
+    // single site stay `administer site`'s.
+    "administer site menus",
     // Content moderation (B158, `content::moderation`): one permission per
     // Content moderation (B158, B301, `content::moderation`): the latest
     // moderated content list. Granted by no migration; an administrator

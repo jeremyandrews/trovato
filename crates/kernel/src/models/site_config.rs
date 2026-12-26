@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::theme::default_tiles::PLACED_KEY;
+
 /// Site configuration record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct SiteConfig {
@@ -604,7 +606,9 @@ impl SiteConfig {
     /// read in the one statement a single site's read costs (hosted tenancy
     /// part 11). Everywhere else, [`Self::all`]. No other key of the site's
     /// is read, so a site row can never change a network setting such as
-    /// the AI switch.
+    /// the AI switch, but for the tiles the site was given
+    /// (`theme::default_tiles::PLACED_KEY`), which say whether one of them
+    /// draws its main menu.
     pub async fn all_shown_here(
         pool: &PgPool,
     ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
@@ -617,16 +621,17 @@ impl SiteConfig {
         )
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .bind(site)
-        .bind(SITE_SHOWN_KEYS)
+        .bind([SITE_SHOWN_KEYS, &[PLACED_KEY]].concat())
         .fetch_all(pool)
         .await
         .context("failed to get the site configs shown here")?;
         let (own, network): (Vec<_>, Vec<_>) =
             rows.into_iter().partition(|(tenant, _, _)| *tenant == site);
-        // A venue is a place: a site never shows the network's.
+        // A venue is a place, and the tiles given are a site's own record: a
+        // site never shows the network's.
         Ok(network
             .into_iter()
-            .filter(|(_, key, _)| key != "venue")
+            .filter(|(_, key, _)| key != "venue" && key != PLACED_KEY)
             .chain(own)
             .map(|(_, key, value)| (key, value))
             .collect())
