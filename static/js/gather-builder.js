@@ -37,6 +37,8 @@
     var JOIN_TYPES = I18N.join_types;
 
     var SORT_DIRECTIONS = I18N.sort_directions;
+    // The direction select's value for "In the order listed" (`as_listed`).
+    var LISTED = 'listed';
 
     // The engine's limits (`GatherService::validate_relationships`): joins,
     // semi joins, and how deep a semi join may nest inside another.
@@ -498,6 +500,7 @@
         definition.sorts.forEach(function (s, i) {
             sortsContainer.appendChild(createSortRow(s, i));
         });
+        refreshListedOptions();
 
         // Relationships
         relationshipsContainer.innerHTML = '';
@@ -1019,9 +1022,17 @@
             var opt = document.createElement('option');
             opt.value = d.value;
             opt.textContent = d.label;
-            if (data.direction === d.value) opt.selected = true;
+            if (data.direction === d.value && !data.as_listed) opt.selected = true;
             dirSelect.appendChild(opt);
         });
+        // "In the order listed" (B540): offered on an `id` sort while the
+        // gather filters on id with "in", the list the order is read from.
+        var listedOpt = document.createElement('option');
+        listedOpt.value = LISTED;
+        listedOpt.textContent = I18N.strings.sort_as_listed;
+        if (data.as_listed) listedOpt.selected = true;
+        dirSelect.appendChild(listedOpt);
+        row.listedOpt = listedOpt;
 
         // The base table, or the joined relationship, the field belongs to.
         var tableSelect = document.createElement('select');
@@ -1075,9 +1086,41 @@
         rows.forEach(function (row) {
             var sort = Object.assign({}, row.loaded);
             sort.field     = row.querySelector('[data-role="field-name"]').value.trim();
-            sort.direction = row.querySelector('[data-role="sort-direction"]').value;
+            var direction  = row.querySelector('[data-role="sort-direction"]').value;
+            if (direction === LISTED) {
+                sort.direction = 'asc';
+                sort.as_listed = true;
+            } else {
+                sort.direction = direction;
+                delete sort.as_listed;
+            }
             writeAliasKey(sort, row.loaded, 'table_alias', row.tableSelect.desired);
             definition.sorts.push(sort);
+        });
+        refreshListedOptions();
+    }
+
+    /** Whether the gather filters on `id` with "in": what "In the order listed" reads. */
+    function hasListedIds() {
+        return (definition.filters || []).some(function (f) {
+            return f.field === 'id' && f.operator === 'in' && !f.table_alias;
+        });
+    }
+
+    /**
+     * Show "In the order listed" on each sort row it applies to (an `id`
+     * sort, with an id "in" filter), and hide it elsewhere. A row already
+     * set to it keeps it visible, so the save can say what is missing.
+     */
+    function refreshListedOptions() {
+        if (!sortsContainer) return;
+        var applies = hasListedIds();
+        sortsContainer.querySelectorAll('.gather-block-row--sort').forEach(function (row) {
+            if (!row.listedOpt) return;
+            var field = row.querySelector('[data-role="field-name"]').value.trim();
+            var show = (applies && field === 'id') || row.listedOpt.selected;
+            row.listedOpt.hidden = !show;
+            row.listedOpt.disabled = !show;
         });
     }
 
@@ -1878,6 +1921,7 @@
 
     function syncToHiddenInputs() {
         definitionInput.value = JSON.stringify(definition);
+        refreshListedOptions();
         displayInput.value = JSON.stringify(display);
     }
 
