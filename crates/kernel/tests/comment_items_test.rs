@@ -1940,3 +1940,357 @@ fn a_rebuild_counts_every_host_again() {
         assert_eq!(orphans, 0);
     });
 }
+
+// =============================================================================
+// Found in review
+// =============================================================================
+
+/// A stage of the test's own, removed with what is on it when the test ends.
+async fn stage_of_its_own(app: &TestApp) -> Uuid {
+    let stage = common::create_test_stage(app, "bg11p8").await;
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM url_alias WHERE stage_id = $1",
+            "DELETE FROM item WHERE stage_id = $1",
+            "DELETE FROM stage_config WHERE tag_id = $1",
+            "DELETE FROM category_tag WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(stage).execute(&pool).await;
+        }
+    });
+    stage
+}
+
+fn no_change() -> UpdateItem {
+    UpdateItem {
+        title: None,
+        status: None,
+        promote: None,
+        sticky: None,
+        fields: None,
+        log: None,
+        stage_id: None,
+        author_id: None,
+        created: None,
+    }
+}
+
+/// An erasure, the moderation of the same account's comments, that account's
+/// own last comment and other people's answers all take the locks in one order:
+/// none is a deadlock, and the counts are exact after.
+#[test]
+fn an_erasure_racing_moderation_never_deadlocks() {
+    run_test(async {
+        DEFAULT_STATUS.hold_shared().await;
+        let app = shared_app().await;
+        let h = host(app).await;
+        for round in 0..15u64 {
+            let poster = account(app).await;
+            let user = holder(poster, &["access content", "post comments"]);
+            let mut mine = Vec::new();
+            for _ in 0..4 {
+                let made = app
+                    .state
+                    .items()
+                    .create_comment(said(h, None, "mine"), &user)
+                    .await
+                    .expect("post");
+                mine.push(made.comment.id);
+            }
+            let mut writes = tokio::task::JoinSet::new();
+            let db = app.db.clone();
+            writes.spawn(async move {
+                Box::pin(trovato_kernel::models::User::delete(&db, poster))
+                    .await
+                    .map(|_| ())
+            });
+            for (n, id) in mine.into_iter().enumerate() {
+                let (state, user) = (app.state.clone(), user.clone());
+                writes.spawn(async move {
+                    // Spread over the erasure, whatever its speed.
+                    tokio::time::sleep(std::time::Duration::from_millis(round)).await;
+                    let spam = CommentChange {
+                        status: Some(3),
+                        ..Default::default()
+                    };
+                    let items = state.items();
+                    match n {
+                        0 | 1 => items.update_comment(id, spam, &admin()).await.map(|_| ()),
+                        2 => items
+                            .create_comment(said(h, Some(id), "answer"), &admin())
+                            .await
+                            .map(|_| ()),
+                        _ => items
+                            .create_comment(said(h, None, "last"), &user)
+                            .await
+                            .map(|_| ()),
+                    }
+                });
+            }
+            while let Some(write) = writes.join_next().await {
+                // What was written to may be gone; nothing else is an error.
+                if let Err(e) = write.unwrap() {
+                    let refused = e.downcast_ref::<CommentRefused>();
+                    assert!(
+                        matches!(
+                            refused,
+                            Some(CommentRefused::ParentNotFound | CommentRefused::Denied)
+                        ),
+                        "round {round}: {e:#}"
+                    );
+                }
+            }
+        }
+        let kept = counts(app, h).await;
+        aggregate::rebuild_key_with(&app.db, aggregate::COMMENTS, &h.to_string(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(counts(app, h).await, kept, "the counts were exact");
+    });
+}
+
+/// A host moved off Live keeps its comments, which can still be moderated and
+/// deleted, and a delete that waits for the queue still finishes.
+#[test]
+fn a_host_moved_off_live_keeps_its_comments_in_hand() {
+    run_test(async {
+        DEFAULT_STATUS.hold_shared().await;
+        let app = shared_app().await;
+        let items = app.state.items();
+        let stage = stage_of_its_own(app).await;
+        let h = host(app).await;
+        let first = post(app, h, None, "first").await.comment.id;
+        let second = post(app, h, None, "second").await.comment.id;
+        let root = post(app, h, None, "root").await;
+        seed_replies(&app.db, h, &root, comment_kind::DELETE_AT_ONCE as u64 + 5).await;
+        aggregate::rebuild_key_with(&app.db, aggregate::COMMENTS, &h.to_string(), |_| async {})
+            .await
+            .unwrap();
+        assert!(
+            items
+                .delete_comment(root.comment.id, &admin())
+                .await
+                .unwrap()
+        );
+        let moved = UpdateItem {
+            stage_id: Some(stage),
+            ..no_change()
+        };
+        let moved = items.update(h, moved, &admin()).await.unwrap().unwrap();
+        assert_eq!(moved.stage_id, stage);
+
+        set_status(app, first, 3).await;
+        assert!(items.delete_comment(second, &admin()).await.unwrap());
+        for _ in 0..200 {
+            app.state.cron().drain_comment_deletes().await.unwrap();
+            if counts(app, h).await == (0, 1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE host_id = $1")
+            .bind(h)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!((left, counts(app, h).await), (1, (0, 1)));
+    });
+}
+
+/// A reply whose comment is gone, waiting for the queue, is gone too: nobody
+/// reads it by its id and nobody edits it.
+#[test]
+fn a_reply_under_a_deleted_comment_is_gone_with_it() {
+    run_test(async {
+        DEFAULT_STATUS.hold_shared().await;
+        let app = shared_app().await;
+        let items = app.state.items();
+        let h = host(app).await;
+        let root = post(app, h, None, "root").await.comment.id;
+        let middle = post(app, h, Some(root), "middle").await.comment.id;
+        let reply = post(app, h, Some(middle), "reply").await.comment.id;
+        let reader = holder(Uuid::now_v7(), &["access content"]);
+        let item = items.load(reply).await.unwrap().unwrap();
+        assert!(items.check_access(&item, "view", &reader).await.unwrap());
+        // As a delete over the limit leaves them.
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(root)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        for id in [middle, reply] {
+            let item = items.load(id).await.unwrap().unwrap();
+            assert!(!items.check_access(&item, "view", &reader).await.unwrap());
+            let edit = CommentChange {
+                body: Some("edited".to_string()),
+                ..Default::default()
+            };
+            assert!(
+                items
+                    .update_comment(id, edit, &admin())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!items.delete_comment(id, &admin()).await.unwrap());
+            assert_eq!(
+                refusal(
+                    items
+                        .create_comment(said(h, Some(id), "late"), &admin())
+                        .await
+                ),
+                CommentRefused::ParentNotFound
+            );
+        }
+    });
+}
+
+/// A revision from before statuses 2 and 3 were a comment's alone, when the
+/// API stored any number, is reverted to and published as what it was shown
+/// as: unpublished.
+#[test]
+fn an_old_revision_with_a_comments_status_is_unpublished() {
+    run_test(async {
+        let app = shared_app().await;
+        let items = app.state.items();
+        let stage = stage_of_its_own(app).await;
+        let h = host(app).await;
+        let old = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, tenant_id) \
+             SELECT $1, id, author_id, title, 2, fields, created, tenant_id FROM item WHERE id = $2",
+        )
+        .bind(old)
+        .bind(h)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let reverted = items.revert_to_revision(h, old, &admin()).await.unwrap();
+        assert_eq!(reverted.status, 0);
+
+        let publish = UpdateItem {
+            status: Some(1),
+            ..no_change()
+        };
+        items.update(h, publish, &admin()).await.unwrap().unwrap();
+        let staged = UpdateItem {
+            title: Some("staged".to_string()),
+            ..no_change()
+        };
+        items
+            .update_in_stage(h, staged, stage, &admin())
+            .await
+            .unwrap()
+            .unwrap();
+        // A revision is never changed: the stage is given one like it.
+        let old = sqlx::query(
+            "WITH old AS (INSERT INTO item_revision (id, item_id, author_id, title, status, \
+                              fields, created, tenant_id, stage_id) \
+                 SELECT gen_random_uuid(), r.item_id, r.author_id, r.title, 3, r.fields, \
+                        r.created, r.tenant_id, r.stage_id \
+                 FROM item_revision r JOIN stage_item_revision p ON p.revision_id = r.id \
+                 WHERE p.item_id = $1 AND p.stage_id = $2 RETURNING id) \
+             UPDATE stage_item_revision p SET revision_id = old.id FROM old \
+             WHERE p.item_id = $1 AND p.stage_id = $2",
+        )
+        .bind(h)
+        .bind(stage)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(old.rows_affected(), 1);
+        let published = app.stage().publish(stage).await.expect("publish");
+        assert!(published.success, "{published:?}");
+        items.invalidate(h);
+        let live = items.load(h).await.unwrap().unwrap();
+        assert_eq!((live.title.as_str(), live.status), ("staged", 0));
+    });
+}
+
+/// What an item can do and a comment cannot: be translated, by its author or
+/// by anyone, and be written by a visitor who is not signed in, whatever they
+/// were granted.
+#[test]
+fn a_comment_is_not_translated_nor_posted_by_a_visitor() {
+    run_test(async {
+        DEFAULT_STATUS.hold_shared().await;
+        let app = shared_app().await;
+        let items = app.state.items();
+        let h = host(app).await;
+        let comment = post(app, h, None, "said").await.comment.id;
+        let fields = json!({ "body": { "value": "detto", "format": "filtered_html" } });
+        let refused = items
+            .translate(comment, "it", "", &fields, &admin())
+            .await
+            .expect_err("refused");
+        assert!(format!("{refused:#}").contains("access denied"));
+        assert!(
+            items
+                .save_translation(comment, "it", "", &fields, &admin())
+                .await
+                .is_err()
+        );
+
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = vec!["access content".to_string(), "post comments".to_string()];
+        assert_eq!(
+            refusal(items.create_comment(said(h, None, "x"), &visitor).await),
+            CommentRefused::Denied
+        );
+    });
+}
+
+/// A generic write the comment kind refuses is the client's error, not the
+/// server's; and the dashboard's "your content" lists no comment.
+#[test]
+fn the_generic_routes_refuse_a_comment_and_do_not_list_it() {
+    run_test(async {
+        DEFAULT_STATUS.hold_shared().await;
+        let app = shared_app().await;
+        let (name, cookies) = common::owned_login(app, "bg11p8", true).await;
+        let me = common::user_id_of(app, &name).await;
+        let h = host(app).await;
+        let marker = format!("bg11p8mine{}", suffix());
+        let mine = NewComment {
+            subject: Some(marker.clone()),
+            ..said(h, None, "mine")
+        };
+        let writer = UserContext::administrator(me, vec!["administer site".to_string()]);
+        let comment = app
+            .state
+            .items()
+            .create_comment(mine, &writer)
+            .await
+            .expect("post")
+            .comment
+            .id;
+        let (status, page) = get(app, &cookies, "/admin").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!page.contains(&marker), "the dashboard lists a comment");
+
+        for (uri, body) in [
+            (format!("/item/{comment}/edit"), json!({ "status": 7 })),
+            ("/item/add/comment".to_string(), json!({ "title": "x" })),
+        ] {
+            let page = app
+                .request_with_cookies(Request::get("/").body(Body::empty()).unwrap(), &cookies)
+                .await;
+            let fresh = common::extract_cookies(&page);
+            let cookies = if fresh.is_empty() { &cookies } else { &fresh };
+            let page = to_bytes(page.into_body(), 16 * 1024 * 1024).await.unwrap();
+            let page = String::from_utf8_lossy(&page).into_owned();
+            let token = page
+                .split_once("name=\"csrf-token\" content=\"")
+                .and_then(|(_, rest)| rest.split('"').next())
+                .expect("a CSRF token");
+            let request = Request::post(&uri)
+                .header("content-type", "application/json")
+                .header("X-CSRF-Token", token)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let answer = app.request_with_cookies(request, cookies).await;
+            assert_eq!(answer.status(), StatusCode::CONFLICT, "{uri}");
+        }
+    });
+}

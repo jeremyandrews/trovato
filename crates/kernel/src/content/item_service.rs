@@ -2413,6 +2413,9 @@ impl ItemService {
         // there has no type to decide against, and whether `item_id` names an
         // item stays the caller's to check, as documented above.
         let gated = match self.load(item_id).await? {
+            Some(item) if item.kind == crate::content::kind::COMMENT_CODE => {
+                return Err(TranslationRefused::Denied.into());
+            }
             Some(item) => {
                 let stored = self
                     .load_translation(item_id, language)
@@ -2570,8 +2573,13 @@ impl ItemService {
     /// translation screens apply. The background principal is decided the same
     /// way, from its role's grants. A media item's translation is an edit of
     /// it and nothing else: `translate content` is a content grant, which the
-    /// media rule never lets reach a media item (BG15 part 4).
+    /// media rule never lets reach a media item (BG15 part 4). A comment is not
+    /// translated: it is in the words of whoever wrote it, and a translation
+    /// would be text no comment tap heard of.
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
+        if item.kind == crate::content::kind::COMMENT_CODE {
+            return false;
+        }
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
             return true;
         }
@@ -6556,7 +6564,10 @@ impl ItemService {
                     created: None,
                     stage_id: None,
                     title: Some(revision.title),
-                    status: Some(revision.status),
+                    status: Some(crate::content::kind::status_of_item(
+                        item.kind,
+                        revision.status,
+                    )),
                     promote: None,
                     sticky: None,
                     fields: Some(revision.fields),

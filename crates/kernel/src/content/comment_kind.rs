@@ -23,7 +23,15 @@
 //! which it updates anyway. Only then does it read keys, so two replies never
 //! get one key, and a reply to a comment being deleted either finds its parent
 //! gone or is in the range the delete takes. Every such write takes the two
-//! locks in this order.
+//! locks in this order, after the row of the account that writes
+//! ([`hold_writer`]) and before any comment's own row. The erasure of an
+//! account does the same for every item it commented on
+//! ([`hold_hosts_of_author`]).
+//!
+//! What a write reads under the lock is bounded by the replies of the one
+//! comment it is about: a new comment reads a few index entries; a change of
+//! status and a delete read every key under the comment, to count those a
+//! visitor sees.
 //!
 //! ## Counts
 //!
@@ -345,7 +353,10 @@ fn ancestors(key: &str) -> impl Iterator<Item = &str> {
 struct Visible {
     /// The visible comments the current one is under, the nearest last.
     above: Vec<String>,
+    /// How many of the comments given were visible.
     count: i64,
+    /// How many were given.
+    all: i64,
 }
 
 impl Visible {
@@ -353,11 +364,12 @@ impl Visible {
     fn under(root: &str) -> Self {
         Self {
             above: vec![root.to_string()],
-            count: 0,
+            ..Self::default()
         }
     }
 
     fn add(&mut self, key: String, status: i16) {
+        self.all += 1;
         let parent = key.rsplit_once('.').map(|(parent, _)| parent);
         while self
             .above
@@ -378,20 +390,70 @@ impl Visible {
 // Under the lock
 // ---------------------------------------------------------------------------
 
+/// Hold the row of the account that writes, before anything else: the rows a
+/// comment write adds refer to it, and an erasure of the account holds it
+/// while it waits for the counts this write is about to lock. `false` when
+/// there is no such account.
+async fn hold_writer(conn: &mut PgConnection, user: &UserContext) -> Result<bool> {
+    let held: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(user.id)
+        .fetch_optional(conn)
+        .await
+        .context("failed to hold a comment's writer")?;
+    Ok(held.is_some())
+}
+
+/// A host whose row is held.
+#[derive(sqlx::FromRow)]
+struct Held {
+    stage_id: Uuid,
+    tenant_id: Uuid,
+}
+
 /// Hold the host's row, so that it is not deleted before the caller commits.
-/// `false` when the site a write now goes to has no such item on Live.
-async fn hold_host(conn: &mut PgConnection, host: Uuid) -> Result<bool> {
-    let held: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2 AND stage_id = $3 AND kind <> 1 \
-         FOR KEY SHARE",
-    )
+/// `None` when the site has no such item. It may be on any stage: one moved
+/// off Live keeps its comments.
+async fn hold_host(conn: &mut PgConnection, host: Uuid) -> Result<Option<Held>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT stage_id, tenant_id FROM item WHERE id = $1 AND kind <> 1{} FOR KEY SHARE",
+        crate::tenant_scope::sql_filter("tenant_id")
+    )))
     .bind(host)
-    .bind(crate::tenant_scope::write_tenant())
-    .bind(LIVE_STAGE_ID)
     .fetch_optional(conn)
     .await
-    .context("failed to hold the comment's host")?;
-    Ok(held.is_some())
+    .context("failed to hold the comment's host")
+}
+
+/// Hold every item account `author` has comments on, and then lock their
+/// counts, in id order, for an erasure that is about to lock and delete those
+/// comments. On every site, as an erasure is. The caller holds the account's
+/// row, so it writes no further comment.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn hold_hosts_of_author(
+    conn: &mut PgConnection,
+    author: Uuid,
+) -> Result<Vec<Uuid>> {
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(author)
+        .execute(&mut *conn)
+        .await
+        .context("failed to hold the account being erased")?;
+    let hosts: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM item WHERE id IN \
+         (SELECT host_id FROM item WHERE author_id = $1 AND kind = 1) \
+         ORDER BY id FOR KEY SHARE",
+    )
+    .bind(author)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to hold the items an account commented on")?;
+    for host in &hosts {
+        lock_counts(conn, *host).await?;
+    }
+    Ok(hosts)
 }
 
 /// Lock the host's count for a write that does not know yet what it adds.
@@ -499,6 +561,12 @@ pub(crate) async fn count_source(conn: &mut PgConnection, host: Uuid, scope: &st
             .await
             .context("failed to count a host's comments");
     }
+    Ok(count_thread(conn, host).await?.count)
+}
+
+/// Both counts of the host, from one read of its keys in order.
+async fn count_thread(conn: &mut PgConnection, host: Uuid) -> Result<Visible> {
+    use tokio_stream::StreamExt as _;
     let mut rows = sqlx::query_as::<_, (String, i16)>(
         "SELECT thread, status FROM item WHERE host_id = $1 AND kind = 1 \
          AND thread IS NOT NULL ORDER BY thread",
@@ -510,7 +578,7 @@ pub(crate) async fn count_source(conn: &mut PgConnection, host: Uuid, scope: &st
         let (key, status) = row.context("failed to read a host's comments")?;
         visible.add(key, status);
     }
-    Ok(visible.count)
+    Ok(visible)
 }
 
 /// Remove the counts of items `ids`, which the caller's transaction has just
@@ -534,33 +602,25 @@ pub(crate) async fn release_hosts(conn: &mut PgConnection, ids: &[Uuid]) -> Resu
     Ok(())
 }
 
-/// The other items that comments among `ids` are on.
-///
-/// # Errors
-///
-/// The statement's failure.
-pub(crate) async fn hosts_of(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT host_id FROM item WHERE id = ANY($1) AND host_id IS NOT NULL \
-         AND host_id <> ALL($1) ORDER BY host_id",
-    )
-    .bind(ids)
-    .fetch_all(conn)
-    .await
-    .context("failed to read the items comments are on")
-}
-
 /// Count the comments of `hosts` again inside the caller's transaction, which
-/// removed some of them past [`ItemService::delete_comment`].
+/// removed some of them past [`ItemService::delete_comment`] and holds their
+/// counts ([`hold_hosts_of_author`]). A host that went too has none.
 ///
 /// # Errors
 ///
 /// A statement's failure.
 pub(crate) async fn recount(conn: &mut PgConnection, hosts: &[Uuid]) -> Result<()> {
-    for host in hosts {
-        lock_counts(conn, *host).await?;
-        for scope in [ALL, PUBLIC] {
-            let counted = count_source(conn, *host, scope).await?;
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE id = ANY($1) ORDER BY id")
+        .bind(hosts)
+        .fetch_all(&mut *conn)
+        .await
+        .context("failed to read the items left to count")?;
+    for host in left {
+        let counted = count_thread(conn, host).await?;
+        for (scope, value) in [(ALL, counted.all), (PUBLIC, counted.count)] {
             sqlx::query(
                 "INSERT INTO item_aggregate (name, key, scope, value) VALUES ($1, $2, $3, $4) \
                  ON CONFLICT (name, key, scope) DO UPDATE SET value = EXCLUDED.value",
@@ -568,7 +628,7 @@ pub(crate) async fn recount(conn: &mut PgConnection, hosts: &[Uuid]) -> Result<(
             .bind(COMMENTS)
             .bind(host.to_string())
             .bind(scope)
-            .bind(counted)
+            .bind(value)
             .execute(&mut *conn)
             .await
             .context("failed to write a comment count")?;
@@ -853,7 +913,11 @@ impl ItemService {
         }
         self.authorize_new_file_references(None, &refs, user)
             .await?;
-        if !crate::access::comment::may_post_comment(&crate::access::ViewerFacts::of(user)) {
+        // Signed in, as the comment routes ask: a visitor's comments would all be
+        // one author's, who would soon have earned the trust to skip review.
+        if !user.authenticated
+            || !crate::access::comment::may_post_comment(&crate::access::ViewerFacts::of(user))
+        {
             return Err(CommentRefused::Denied.into());
         }
         let status = self.status_of_new_comment(user).await?;
@@ -872,8 +936,18 @@ impl ItemService {
 
         let id = Uuid::now_v7();
         let mut tx = pool.begin().await.context("failed to start a comment")?;
-        if !hold_host(&mut tx, host.id).await? {
-            return Err(CommentRefused::HostNotFound.into());
+        if !hold_writer(&mut tx, user).await? {
+            return Err(CommentRefused::Denied.into());
+        }
+        match hold_host(&mut tx, host.id).await? {
+            Some(held) if held.tenant_id != crate::tenant_scope::write_tenant() => {
+                return Err(CommentRefused::HostNotFound.into());
+            }
+            Some(held) if held.stage_id != LIVE_STAGE_ID => {
+                return Err(CommentRefused::LiveOnly.into());
+            }
+            Some(_) => {}
+            None => return Err(CommentRefused::HostNotFound.into()),
         }
         // The count this comment adds to is the lock its key is chosen under.
         let asked = std::time::Instant::now();
@@ -1137,6 +1211,17 @@ impl ItemService {
         self.load(id).await
     }
 
+    /// Whether every comment above comment `id` is there. One under a deleted
+    /// comment is deleted too, as far as anyone is concerned: its row waits for
+    /// the queue.
+    async fn still_there(&self, id: Uuid) -> Result<bool> {
+        let mut conn = self.inner.pool.acquire().await?;
+        match place_of(&mut conn, id).await? {
+            Some((host, key, _)) => Ok(above(&mut conn, host, &key).await?.0),
+            None => Ok(false),
+        }
+    }
+
     /// The comment item `id` for a write by `user`: `None` when there is
     /// none, refused when the comment rule denies `operation`.
     async fn comment_to_write(
@@ -1149,6 +1234,9 @@ impl ItemService {
         let Some(item) = self.load(id).await?.filter(|i| i.kind == COMMENT_CODE) else {
             return Ok(None);
         };
+        if !self.still_there(id).await? {
+            return Ok(None);
+        }
         if !self.check_access(&item, operation, user).await? {
             return Err(CommentRefused::Denied.into());
         }
@@ -1202,12 +1290,15 @@ impl ItemService {
             .begin()
             .await
             .context("failed to start a comment's update")?;
+        // Before any other lock. An account that is gone is refused by the
+        // foreign key of the revision the update writes.
+        hold_writer(&mut tx, user).await?;
         if let Some(status) = input.status {
             // Before the comment's own row, in the order every write takes.
             let Some((host, ..)) = place_of(&mut tx, item.id).await? else {
                 return Ok(None);
             };
-            if !hold_host(&mut tx, host).await? {
+            if hold_host(&mut tx, host).await?.is_none() {
                 return Ok(None);
             }
             lock_counts(&mut tx, host).await?;
@@ -1286,7 +1377,7 @@ impl ItemService {
             .begin()
             .await
             .context("failed to start a comment's delete")?;
-        if !hold_host(&mut tx, host).await? {
+        if hold_host(&mut tx, host).await?.is_none() {
             return Ok(false);
         }
         lock_counts(&mut tx, host).await?;
@@ -1389,7 +1480,7 @@ impl ItemService {
             .await
             .context("failed to start a batch of a comment's delete")?;
         // A deleted host took its comments with it.
-        if !hold_host(&mut tx, job.host).await? {
+        if hold_host(&mut tx, job.host).await?.is_none() {
             return Ok(0);
         }
         lock_counts(&mut tx, job.host).await?;
@@ -1467,7 +1558,8 @@ impl ItemService {
             };
             // A comment on a comment is none: a host is never decided here.
             if let Some(host) = host.filter(|h| h.kind != COMMENT_CODE) {
-                facts.item.host_viewable = Box::pin(self.check_access(&host, "view", user)).await?;
+                facts.item.host_viewable = Box::pin(self.check_access(&host, "view", user)).await?
+                    && self.still_there(item.id).await?;
             }
             return Ok(());
         }

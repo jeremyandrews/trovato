@@ -648,7 +648,12 @@ CREATE TABLE item_aggregate (
   median of 65 to 116 ms for it (95th 200 to 346 ms, greatest 486 ms), which is
   its place in a queue of 20. The hold is the insert of the item, its revision
   and its index rows, and the commit. Comments on different hosts do not wait
-  for each other.
+  for each other. A change of status and a delete hold the lock longer, because
+  they read every key under the one comment to count those a visitor sees:
+  hiding a comment took about 60 ms with 20,000 replies and 430 ms with
+  200,000, and deleting one with 9,998 replies, just under the queue's limit,
+  1.1 s. An erasure holds the lock of every item the account commented on until
+  it commits, and counts each of them again once.
 - `item.comment_count` and its trigger are dropped by the comment move; it
   counted spam and pending and nothing read it. `group_stats` and
   `item_counter` (view statistics) are left alone: they are not counts of
@@ -1534,8 +1539,9 @@ every kind is an item.
    is no `status <> 1` index. The thread index is partial on `host_id IS NOT
    NULL`, so the foreign key's cascade uses it. And an
    account's erasure deletes its comment items and counts their hosts
-   again; tombstones for those with replies come with the move (part 9), before
-   anything a visitor writes is stored here.
+   again; the replies to them are then seen by nobody, and tombstones that keep
+   them come with the move (part 9), before anything a visitor writes is stored
+   here. The shape of a comment item in an account's export is part 9's too.
    Scope: `host_id` and `thread` columns and their partial indexes; the
    `comment` type seeded (title "Subject", `body`, `parent`, `tombstone`, the
    at least one rule, `max_length` 255); `ItemService` create, update and

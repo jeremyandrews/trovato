@@ -46,6 +46,18 @@ pub const COMMENT_KIND: &str = "comment";
 /// `20261231003300_item_kinds.sql` registers.
 pub const COMMENT_CODE: i16 = 1;
 
+/// The status an item of kind `kind` gets from a stored revision's `status`.
+/// Statuses 2 and 3 are a comment's alone, and the database refuses them
+/// elsewhere; revisions from before that rule may hold them, and every reader
+/// took them for unpublished.
+pub fn status_of_item(kind: i16, status: i16) -> i16 {
+    if kind != COMMENT_CODE && matches!(status, 2 | 3) {
+        0
+    } else {
+        status
+    }
+}
+
 /// The constraint name the kind triggers raise a refused change under, so a
 /// caller can tell it from any other check violation.
 pub const KIND_CHANGE_CONSTRAINT: &str = "item_type_keep_kind";

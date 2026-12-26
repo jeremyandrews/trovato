@@ -7,7 +7,8 @@
 //! no `tap_item_access` answer reaches it; its host's do, through the host:
 //!
 //! - **view**: the viewer may view the item it is on
-//!   ([`super::ItemFacts::host_viewable`]), and it is published, or the viewer
+//!   ([`super::ItemFacts::host_viewable`, false too for a reply whose comment
+//!   above is deleted]), and it is published, or the viewer
 //!   is its signed in author, or holds `administer comments`. No plugin is
 //!   asked, as the comment routes ask none.
 //! - **any other operation**: a plugin's Deny from `tap_comment_access`
