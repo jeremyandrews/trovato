@@ -29,13 +29,13 @@ variable "smtp_user_name" {
 }
 
 variable "page_emails" {
-  description = "Addresses that page: each admin's Pushover email alias set to emergency priority (README, step 9)."
+  description = "Addresses that page: each admin's own address that forwards to their Pushover alias with emergency priority, never the alias itself, which drops SNS mail (README, Alerts)."
   type        = list(string)
   default     = []
 }
 
 variable "day_emails" {
-  description = "Addresses for what is urgent by day only: each admin's Pushover alias at normal priority."
+  description = "Addresses for what is urgent by day only: each admin's own address that forwards to their Pushover alias with normal priority."
   type        = list(string)
   default     = []
 }

@@ -22,7 +22,7 @@ resource "aws_db_subnet_group" "this" {
 
 resource "aws_security_group" "db" {
   name        = "${var.name}-db"
-  description = "Postgres from the cluster's nodes only"
+  description = "Postgres from the cluster nodes only"
   vpc_id      = var.vpc_id
 }
 
