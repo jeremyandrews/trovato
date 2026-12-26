@@ -237,7 +237,8 @@ pub struct Holders {
 /// The machine names, of `names`, that a tile of another site or the network
 /// holds and none of this site's does: a new tile may not take one. A theme
 /// places a tile of the same name on every site using it, so the site's own
-/// tile of that name can always be imported again.
+/// tile of that name can always be imported again. The tile every site is made
+/// with holds its name from nobody (`services::site_menu`).
 pub async fn tile_names_held_elsewhere(
     pool: &PgPool,
     site: Uuid,
@@ -245,6 +246,7 @@ pub async fn tile_names_held_elsewhere(
 ) -> Result<HashSet<String>> {
     let held: Vec<String> = sqlx::query_scalar(
         "SELECT machine_name FROM tile WHERE machine_name = ANY($1) AND tenant_id <> $2 \
+         AND id <> md5(tenant_id::text || ':main_menu')::uuid \
          AND NOT EXISTS (SELECT 1 FROM tile own \
                          WHERE own.machine_name = tile.machine_name AND own.tenant_id = $2)",
     )
