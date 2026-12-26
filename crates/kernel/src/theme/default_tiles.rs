@@ -88,29 +88,94 @@ pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> 
         return Ok(());
     }
     let mut tx = pool.begin().await?;
+    let menus = place_in(&mut tx, tenant, tiles).await?;
+    tx.commit().await?;
+    if menus {
+        // A page drawn before may have had a menu in its template.
+        crate::models::site_config::bump_for_key(PLACED_KEY);
+    }
+    Ok(())
+}
+
+/// [`place`] in the caller's transaction. Answers whether it gave the site
+/// anything.
+///
+/// A standard menu (`services::standard_menus`) is not placed where a tile of
+/// the site's own shows it already, and is not taken for placed where a tile
+/// of its tile's name shows something else: the page template then goes on
+/// drawing it. Its tile's id says whose it is, as the seeded main menu's does
+/// (`services::site_menu`).
+pub(crate) async fn place_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    tiles: &[DefaultTile],
+) -> anyhow::Result<bool> {
     // Two saves at once must not both read the list before either writes it.
-    lock_names(&mut tx, tenant).await?;
+    lock_names(tx, tenant).await?;
     let mut placed: Vec<String> =
-        crate::models::SiteConfig::get_own_for_tenant(&mut *tx, PLACED_KEY, tenant)
+        crate::models::SiteConfig::get_own_for_tenant(&mut **tx, PLACED_KEY, tenant)
             .await?
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-    if tiles.iter().all(|tile| placed.contains(&tile.machine_name)) {
-        return Ok(());
+    let missing: Vec<&DefaultTile> = tiles
+        .iter()
+        .filter(|tile| !placed.contains(&tile.machine_name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(false);
     }
+    let standard =
+        |tile: &DefaultTile| crate::services::standard_menus::of_tile(&tile.machine_name);
+    let theirs: Vec<(String, serde_json::Value)> = if missing.iter().any(|t| standard(t).is_some())
+    {
+        sqlx::query_as(
+            "SELECT machine_name, config FROM tile \
+             WHERE tenant_id = $1 AND stage_id = $2 AND tile_type = 'menu'",
+        )
+        .bind(tenant)
+        .bind(crate::models::stage::LIVE_STAGE_ID)
+        .fetch_all(&mut **tx)
+        .await?
+    } else {
+        Vec::new()
+    };
     let now = chrono::Utc::now().timestamp();
-    for tile in tiles {
-        if placed.contains(&tile.machine_name) {
-            continue;
+    for tile in missing {
+        let mut id = Uuid::now_v7();
+        if let Some(menu) = standard(tile) {
+            let shown = theirs.iter().any(|(_, config)| {
+                menu.shown_by("menu", config)
+                    || (!menu.in_template
+                        && crate::services::standard_menus::menu_of(config) == menu.menu)
+            });
+            if shown {
+                placed.push(tile.machine_name.clone());
+                continue;
+            }
+            let (named, seeded): (bool, Uuid) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM tile WHERE tenant_id = $1 AND stage_id = $2 \
+                                AND machine_name = $3), \
+                        md5($1::text || ':' || $3)::uuid",
+            )
+            .bind(tenant)
+            .bind(crate::models::stage::LIVE_STAGE_ID)
+            .bind(&tile.machine_name)
+            .fetch_one(&mut **tx)
+            .await?;
+            if named {
+                continue;
+            }
+            id = seeded;
         }
         sqlx::query(
             "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
              weight, status, plugin, stage_id, created, changed, tenant_id) \
              SELECT $1, $2, $3, $4, $5, $6, '{}', $7, 1, 'core', $8, $9, $9, $10 \
              WHERE NOT EXISTS (SELECT 1 FROM tile WHERE tenant_id = $10 AND stage_id = $8 \
-                               AND machine_name = $2)",
+                               AND machine_name = $2) \
+             ON CONFLICT (id) DO NOTHING",
         )
-        .bind(Uuid::now_v7())
+        .bind(id)
         .bind(&tile.machine_name)
         .bind(&tile.label)
         .bind(&tile.region)
@@ -120,14 +185,13 @@ pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> 
         .bind(crate::models::stage::LIVE_STAGE_ID)
         .bind(now)
         .bind(tenant)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         placed.push(tile.machine_name.clone());
     }
-    crate::models::SiteConfig::set_in(&mut *tx, PLACED_KEY, serde_json::json!(placed), tenant)
+    crate::models::SiteConfig::set_in(&mut **tx, PLACED_KEY, serde_json::json!(placed), tenant)
         .await?;
-    tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Add `names`, an imported [`PLACED_KEY`], to what the default tenant's site

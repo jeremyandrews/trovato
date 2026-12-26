@@ -4,8 +4,9 @@
 //! page where the site runs `trovato_blog`. A `menu` tile in the `navigation`
 //! region draws it, and the site remembers that tile's name
 //! ([`crate::theme::default_tiles::PLACED_KEY`]), so a page knows its header
-//! draws no main menu ([`drawn_by_tile`]), wherever the owner has since put
-//! the tile. What the seed is, is the database function `seed_site_main_menu`,
+//! draws no main menu ([`super::standard_menus::settle`]), wherever the owner
+//! has since put the tile. What the seed is, is the database function
+//! `seed_site_main_menu`,
 //! which the migration that gave the existing sites theirs also called.
 //!
 //! The menu is the site's from then on. Nothing puts a link or the tile back,
@@ -16,7 +17,7 @@
 //! A single site is given nothing: without a `main` menu its header draws the
 //! plugins' entries, as it always has.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -28,7 +29,7 @@ use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::models::tile::Tile;
 use crate::models::{MenuLink, SiteConfig};
-use crate::state::AppState;
+use crate::services::standard_menus;
 use crate::theme::default_tiles::{PLACED_KEY, lock_names};
 
 /// The permission that edits a hosted site's own menus, on its own host.
@@ -111,22 +112,30 @@ pub async fn seed_main_site(pool: &PgPool, mode: TenantResolution) -> Result<()>
     Ok(())
 }
 
-/// Whether a tile, not the header, draws the main menu of the site this page
-/// is on: the site was given one, as `config`
-/// ([`SiteConfig::all_shown_here`]) says. Its owner may have moved, hidden or
-/// deleted it since; the header does not take the menu back.
-pub fn drawn_by_tile(state: &AppState, config: &HashMap<String, Value>) -> bool {
-    state.runtime().tenant_resolution == TenantResolution::Host
-        && config
-            .get(PLACED_KEY)
-            .and_then(Value::as_array)
-            .is_some_and(|names| names.iter().any(|name| name == TILE_NAME))
-}
-
 /// Whether a tile of this type and config draws the `main` menu itself.
 fn draws_main_menu(tile_type: &str, config: &Value) -> bool {
-    let text = |key: &str| config.get(key).and_then(Value::as_str).unwrap_or_default();
-    tile_type == "menu" && matches!(text("menu_name"), "" | "main") && text("display").is_empty()
+    tile_type == "menu"
+        && standard_menus::menu_of(config) == "main"
+        && matches!(standard_menus::display_of(config), "" | "main_nav")
+}
+
+/// The standard menus but `main` whose seeded tile this one, brought to a
+/// site, takes the place of: the one whose tile's name it has, and one it
+/// shows, unless the page template can draw that menu and this tile does not
+/// show it as the template's stand in.
+fn replaces(tile: &Tile) -> impl Iterator<Item = &'static str> + '_ {
+    standard_menus::ALL
+        .iter()
+        .filter(|menu| menu.menu != "main")
+        .filter(move |menu| {
+            tile.machine_name == menu.tile
+                || (tile.status == 1
+                    && (menu.shown_by(&tile.tile_type, &tile.config)
+                        || (!menu.in_template
+                            && tile.tile_type == "menu"
+                            && standard_menus::menu_of(&tile.config) == menu.menu)))
+        })
+        .map(|menu| menu.tile)
 }
 
 /// For a read of `menu_link` made in no site's scope: `sql` with a condition
@@ -137,21 +146,22 @@ fn draws_main_menu(tile_type: &str, config: &Value) -> bool {
 /// could not be loaded anywhere. In a scope, which already reads one site's
 /// rows, the marker is dropped.
 pub(crate) fn without_seeded_links(sql: &str) -> String {
-    without_seeded(sql, " || ':' || path")
+    without_seeded(sql, "':main_menu:' || path")
 }
 
-/// [`without_seeded_links`] for a read of `tile`.
+/// [`without_seeded_links`] for a read of `tile`: every standard menu's tile
+/// has an id made of its site and its name (`theme::default_tiles`).
 pub(crate) fn without_seeded_tiles(sql: &str) -> String {
-    without_seeded(sql, "")
+    without_seeded(sql, "':' || machine_name")
 }
 
-fn without_seeded(sql: &str, path: &str) -> String {
+fn without_seeded(sql: &str, key: &str) -> String {
     let condition = if crate::tenant_scope::tenant().is_some() {
         String::new()
     } else {
         format!(
             " AND (tenant_id = '{DEFAULT_TENANT_ID}'::uuid \
-             OR id <> md5(tenant_id::text || ':main_menu'{path})::uuid)"
+             OR id <> md5(tenant_id::text || {key})::uuid)"
         )
     };
     sql.replace("/*SEEDED*/", &condition)
@@ -167,16 +177,23 @@ pub struct Replacement {
     links: Vec<Uuid>,
     /// The tiles it brings that draw the menu.
     tiles: Vec<Uuid>,
+    /// The tiles it brings that take the place of another standard menu's
+    /// seeded one, with that one's name.
+    standard: Vec<(Uuid, &'static str)>,
+    /// The site keeps the seeded tile though the links are replaced.
+    keeps_tile: bool,
 }
 
 impl Replacement {
-    /// A set of these new links for the `main` menu and nothing else.
+    /// A set of these new links for the `main` menu and nothing else, drawn by
+    /// the tile the site has.
     pub(crate) fn of_main_links(links: impl Iterator<Item = Uuid>) -> Self {
         let links: Vec<Uuid> = links.collect();
         Self {
             kept: links.iter().copied().collect(),
             links,
-            tiles: Vec::new(),
+            keeps_tile: true,
+            ..Self::default()
         }
     }
 
@@ -192,6 +209,10 @@ impl Replacement {
     /// Note a tile of the set. One that is switched off draws nothing.
     pub fn tile(&mut self, tile: &Tile) {
         self.kept.insert(tile.id);
+        if tile.stage_id == LIVE_STAGE_ID {
+            self.standard
+                .extend(replaces(tile).map(|name| (tile.id, name)));
+        }
         if tile.status == 1
             && tile.stage_id == LIVE_STAGE_ID
             && draws_main_menu(&tile.tile_type, &tile.config)
@@ -202,7 +223,7 @@ impl Replacement {
 
     /// Take away the rows `site` was seeded with that the set replaces: every
     /// seeded link still leading where it did when the set brings `main` links,
-    /// and the seeded tile when it brings one that draws the menu. A row the
+    /// and the seeded tile of a standard menu when it brings one for it. A row the
     /// set itself names stays, to be written over, and so does every link the
     /// owner added.
     ///
@@ -210,7 +231,7 @@ impl Replacement {
     /// was, in the site's header: the seeded tile goes with the seeded links,
     /// unless the owner has moved or hidden it, which was a choice.
     pub async fn apply(&self, pool: &PgPool, site: Uuid) -> Result<()> {
-        if self.links.is_empty() && self.tiles.is_empty() {
+        if self.links.is_empty() && self.tiles.is_empty() && self.standard.is_empty() {
             return Ok(());
         }
         let kept: Vec<Uuid> = self.kept.iter().copied().collect();
@@ -264,7 +285,7 @@ impl Replacement {
             .await
             .context("failed to remove the seeded menu tile")?
             .rows_affected();
-        } else if brings_links {
+        } else if brings_links && !self.keeps_tile {
             let untouched = sqlx::query(
                 "DELETE FROM tile WHERE tenant_id = $1 \
                  AND id = md5($1::text || ':main_menu')::uuid AND id <> ALL($2) \
@@ -277,7 +298,7 @@ impl Replacement {
             .context("failed to remove the seeded menu tile")?
             .rows_affected();
             if untouched > 0 {
-                // The header draws the menu again (`drawn_by_tile`).
+                // The header draws the menu again (`standard_menus::settle`).
                 sqlx::query(
                     "UPDATE site_config SET value = value - $3::text, updated = NOW() \
                      WHERE tenant_id = $1 AND key = $2",
@@ -290,6 +311,24 @@ impl Replacement {
                 .context("failed to give the header its menu back")?;
                 gone += untouched;
             }
+        }
+        if !self.standard.is_empty() {
+            let (ids, names): (Vec<Uuid>, Vec<&str>) = self.standard.iter().copied().unzip();
+            gone += sqlx::query(
+                "DELETE FROM tile USING unnest($2::uuid[], $3::text[]) AS brought (id, name) \
+                 WHERE tile.tenant_id = $1 AND tile.id <> ALL($4) \
+                   AND tile.id = md5($1::text || ':' || brought.name)::uuid \
+                   AND NOT EXISTS (SELECT 1 FROM tile t \
+                                   WHERE t.id = brought.id AND t.tenant_id <> $1)",
+            )
+            .bind(site)
+            .bind(&ids)
+            .bind(&names)
+            .bind(&kept)
+            .execute(&mut *tx)
+            .await
+            .context("failed to remove the seeded menu tiles")?
+            .rows_affected();
         }
         tx.commit().await?;
         if gone > 0 {
@@ -314,6 +353,11 @@ mod tests {
             ("menu", json!({ "menu_name": "main" }), true),
             ("menu", json!({}), true),
             ("menu", json!({ "menu_name": "main", "display": "" }), true),
+            (
+                "menu",
+                json!({ "menu_name": "main", "display": "main_nav" }),
+                true,
+            ),
             ("menu", json!({ "menu_name": "footer" }), false),
             (
                 "menu",

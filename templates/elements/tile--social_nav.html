@@ -1,0 +1,19 @@
+{#
+  A `menu` tile shown as links to the site's profiles elsewhere: the mark of a
+  site the kernel knows (services::social_icons), the link's words for any
+  other. `rel="me"` says each profile is the same person's or group's as this
+  site. Override it for one tile with
+  `elements/tile--social_nav--{machine_name}.html`.
+
+  Given: `tile` (the tile row), `title_level` (its title's heading level, or
+  null), `menu_name`, and `links` in one row, each `{ title, path, active,
+  icon }`, `icon` the path of a 24 by 24 mark or null.
+#}
+{% import "macros/standard_menu.html" as standard %}
+{{ standard::open(tile=tile, title_level=title_level, class="menu-row social-nav") }}
+<ul>
+{%- for link in links %}
+<li><a href="{{ link.path }}" rel="me"{% if link.active %} aria-current="page"{% endif %}{% if link.icon %} title="{{ link.title }}"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path d="{{ link.icon }}"/></svg><span class="visually-hidden">{{ link.title }}</span>{% else %}>{{ link.title }}{% endif %}</a></li>
+{%- endfor %}
+</ul>
+</nav>
