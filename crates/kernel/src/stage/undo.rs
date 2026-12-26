@@ -360,12 +360,23 @@ impl Table {
 
     fn insert(self) -> &'static str {
         match self {
-            Table::Item => "INSERT INTO item SELECT * FROM jsonb_populate_record(NULL::item, $1)",
+            // A row kept before statuses 2 and 3 were a comment's alone may hold
+            // one: unpublished, as `content::kind::status_of_item` says.
+            Table::Item => {
+                "INSERT INTO item SELECT * FROM jsonb_populate_record(NULL::item, \
+                 CASE WHEN $1::jsonb ->> 'status' IN ('2', '3') \
+                           AND COALESCE($1::jsonb ->> 'kind', '0') <> '1' \
+                      THEN jsonb_set($1::jsonb, '{status}', '0') ELSE $1::jsonb END)"
+            }
             Table::UrlAlias => {
                 "INSERT INTO url_alias SELECT * FROM jsonb_populate_record(NULL::url_alias, $1)"
             }
             Table::MenuLink => {
-                "INSERT INTO menu_link SELECT * FROM jsonb_populate_record(NULL::menu_link, $1)"
+                // What was on Live goes back as it was, even an address no new
+                // link may have (the `menu_link_menu` trigger).
+                "INSERT INTO menu_link SELECT r.* FROM \
+                 set_config('trovato.restoring_menu_link', 'on', TRUE), \
+                 jsonb_populate_record(NULL::menu_link, $1) r"
             }
         }
     }

@@ -100,10 +100,18 @@ pub(crate) async fn build(
     }
     extra.push(url_alias_element(state, item).await);
     extra.extend(publishing_element(state, user, type_name, item).await);
-    extra.extend(menu_element(state, user, item).await);
+    let type_row = match crate::models::ItemType::find_by_type(state.db(), type_name).await {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(error = %e, type_name, "reading the type's settings failed");
+            None
+        }
+    };
+    let settings = type_row.as_ref().map(|row| &row.settings);
+    extra.extend(menu_element(state, user, settings, item).await);
     extra.extend(comment_override_element(state, user, type_name, item).await);
     extra.extend(retention_element(user, item));
-    let mode = preview_mode(state, type_name).await;
+    let mode = PreviewMode::of(settings);
     if mode != PreviewMode::Disabled {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
         extra.push(preview_button(&text.html("Preview", &[])));
@@ -1247,9 +1255,6 @@ fn parse_authored_on(value: &str) -> Option<i64> {
         .map(|t| t.and_utc().timestamp())
 }
 
-/// The menus the item form offers a link in: the two the theme renders.
-const ITEM_MENUS: [(&str, &str); 2] = [("main", "<Main navigation>"), ("footer", "<Footer>")];
-
 /// Posted beside the menu settings when the form rendered them: an unchecked
 /// "Provide a menu link" posts nothing, so without it "remove the link" and
 /// "never offered" are the same request.
@@ -1260,39 +1265,60 @@ pub(crate) const MENU_RENDERED: &str = "_menu_rendered";
 /// a link the form did not show (added while it was open) is left alone.
 const MENU_LINK_SHOWN: &str = "_menu_link";
 
-/// The links of the menus the form offers, on Live and, for an item on
-/// another stage, on that stage too, in menu then weight order. An error when
-/// any of them cannot be read: the form then offers no menu settings rather
-/// than settings that do not show the item's link.
-async fn offered_menu_links(
-    state: &AppState,
-    stage: Uuid,
-) -> anyhow::Result<Vec<crate::models::MenuLink>> {
-    let live = crate::models::stage::LIVE_STAGE_ID;
-    let stages = if stage == live {
-        vec![live]
-    } else {
-        vec![live, stage]
-    };
-    let mut links = Vec::new();
-    for (menu, _) in ITEM_MENUS {
-        for stage in &stages {
-            links.extend(
-                crate::models::MenuLink::find_by_menu_and_stage(state.db(), menu, *stage).await?,
-            );
-        }
-    }
-    Ok(links)
+/// What the menu settings of a form are made of.
+struct MenuChoices {
+    /// Every link here on Live and, for an item on another stage, on that
+    /// stage too, by menu and then weight.
+    links: Vec<crate::models::MenuLink>,
+    /// The menus offered: those the item's type names, in the site's order,
+    /// then each other menu that holds a link to the item.
+    menus: Vec<crate::models::Menu>,
+    /// The kernel link that points at the item, in the first of `menus` that
+    /// has one.
+    current: Option<crate::models::MenuLink>,
 }
 
-/// The kernel menu link that points at `item`, if it has one.
-fn item_link<'a>(
-    links: &'a [crate::models::MenuLink],
+/// The menus a form for `item` (none for a new one) offers, `settings` being
+/// its type's. An error when any part cannot be read: the form then offers no
+/// menu settings rather than settings that do not show the item's link.
+async fn menu_choices(
+    state: &AppState,
+    settings: Option<&serde_json::Value>,
     item: Option<&Item>,
-) -> Option<&'a crate::models::MenuLink> {
-    let item = item?;
-    let path = format!("/item/{}", item.id);
-    links.iter().find(|l| l.plugin == "core" && l.path == path)
+    stage: Uuid,
+) -> anyhow::Result<MenuChoices> {
+    let live = crate::models::stage::LIVE_STAGE_ID;
+    let mut links = crate::models::MenuLink::find_by_stage(state.db(), live).await?;
+    if stage != live {
+        links.extend(crate::models::MenuLink::find_by_stage(state.db(), stage).await?);
+        links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
+    }
+    let own = |link: &crate::models::MenuLink| {
+        link.plugin == "core" && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
+    };
+    let named = crate::services::menu_edit::menus_of_type(settings);
+    let (mut menus, others): (Vec<_>, Vec<_>) = crate::models::Menu::list(state.db())
+        .await?
+        .into_iter()
+        .partition(|menu| named.contains(&menu.name));
+    menus.extend(others.into_iter().filter(|menu| {
+        links
+            .iter()
+            .any(|link| link.menu_name == menu.name && own(link))
+    }));
+    let current = menus
+        .iter()
+        .find_map(|menu| {
+            links
+                .iter()
+                .find(|link| link.menu_name == menu.name && own(link))
+        })
+        .cloned();
+    Ok(MenuChoices {
+        links,
+        menus,
+        current,
+    })
 }
 
 /// The "Menu settings" section of the item form, as Drupal's node form has
@@ -1302,6 +1328,7 @@ fn item_link<'a>(
 pub(crate) async fn menu_element(
     state: &AppState,
     user: &UserContext,
+    settings: Option<&serde_json::Value>,
     item: Option<&Item>,
 ) -> Vec<(String, FormElement)> {
     if !user.can(crate::services::site_menu::permission_here()) {
@@ -1317,34 +1344,42 @@ pub(crate) async fn menu_element(
                 view.default_stage()
             }),
     };
-    let links = match offered_menu_links(state, stage).await {
-        Ok(links) => links,
+    let MenuChoices {
+        links,
+        menus,
+        current,
+    } = match menu_choices(state, settings, item, stage).await {
+        Ok(choices) => choices,
         Err(e) => {
             tracing::warn!(error = %e, "menu links for the item form failed");
             return Vec::new();
         }
     };
-    let current = item_link(&links, item);
+    let current = current.as_ref();
+    let Some(first) = menus.first() else {
+        return Vec::new();
+    };
 
     // Each menu's links as the menu admin lists them, in tree order and
     // indented by depth, without the item's own link and the links under it.
     let mut parents: Vec<(String, String)> = Vec::new();
-    for (menu, label) in ITEM_MENUS {
-        parents.push((format!("{menu}:"), label.to_string()));
+    for menu in &menus {
+        let name = &menu.name;
+        parents.push((format!("{name}:"), format!("<{}>", menu.label)));
         let in_menu: Vec<crate::models::MenuLink> = links
             .iter()
-            .filter(|l| l.menu_name == menu)
+            .filter(|l| l.menu_name == *name)
             .cloned()
             .collect();
         for option in super::admin_menu::parent_options(&in_menu, current.map(|c| c.id)) {
             parents.push((
-                format!("{menu}:{}", option.id),
+                format!("{name}:{}", option.id),
                 format!("— {}", option.label),
             ));
         }
     }
     let parent_value = current.map_or_else(
-        || "main:".to_string(),
+        || format!("{}:", first.name),
         |c| {
             format!(
                 "{}:{}",
@@ -1459,10 +1494,21 @@ async fn save_menu_link(
     item: &Item,
     posted: &PostedForm,
 ) -> Result<(), MenuProblem> {
-    let links = offered_menu_links(state, item.stage_id)
+    let row = crate::models::ItemType::find_by_type(state.db(), &item.item_type)
         .await
         .map_err(MenuProblem::Failed)?;
-    let current = item_link(&links, Some(item)).cloned();
+    let MenuChoices {
+        links,
+        menus,
+        current,
+    } = menu_choices(
+        state,
+        row.as_ref().map(|row| &row.settings),
+        Some(item),
+        item.stage_id,
+    )
+    .await
+    .map_err(MenuProblem::Failed)?;
     let shown = posted
         .get(MENU_LINK_SHOWN)
         .and_then(|v| Uuid::parse_str(v.trim()).ok());
@@ -1497,10 +1543,10 @@ async fn save_menu_link(
     let (menu, parent) = posted
         .get("menu_parent")
         .and_then(|v| v.split_once(':'))
-        .unwrap_or(("main", ""));
-    let menu = ITEM_MENUS
+        .ok_or(MenuProblem::ParentGone)?;
+    let menu = menus
         .iter()
-        .map(|(m, _)| *m)
+        .map(|menu| menu.name.as_str())
         .find(|m| *m == menu)
         .ok_or(MenuProblem::ParentGone)?;
     // A parent must be a link of the chosen menu, and neither the item's own

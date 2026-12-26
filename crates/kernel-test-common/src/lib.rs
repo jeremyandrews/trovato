@@ -165,6 +165,25 @@ where
     DEFERRED_CLEANUPS.with(|pending| pending.borrow_mut().push(Box::new(move || Box::pin(f()))));
 }
 
+/// Remove the record of the network's menu `name` when the current test ends.
+///
+/// A link gives its menu a record, and the record stays when the link goes.
+/// Call it before the first link is made, so that it runs after the links' own
+/// cleanup; a menu that still has links keeps its record.
+pub fn defer_menu_cleanup(db: &PgPool, name: &str) {
+    let (db, name) = (db.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query(
+            "DELETE FROM menu m WHERE m.name = $1 AND m.tenant_id = $2 AND NOT EXISTS \
+             (SELECT 1 FROM menu_link l WHERE l.tenant_id = m.tenant_id AND l.menu_name = m.name)",
+        )
+        .bind(name)
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .execute(&db)
+        .await;
+    });
+}
+
 /// Hold `guard` until the running test's cleanups have run, then release it.
 ///
 /// For the file-level locks (`static FRONT_PAGE: Mutex<()>` and the like) that
@@ -2120,7 +2139,9 @@ pub fn without_jit(config: &mut Config) {
 }
 
 /// An app where a plugin votes on item access, so a gather's page is read by
-/// the access scan: with none it is one count and one page query (B507). The
+/// the access scan: with none it is one count and one page query (B507), as it
+/// is here for an anonymous visitor who holds `access content` and to whom
+/// nothing opens a draft (B636a). A test of the scan reads as someone else. The
 /// fixture, the only plugin loaded, votes on types of its own. One app for the
 /// binary.
 pub async fn scanning_app() -> &'static TestApp {

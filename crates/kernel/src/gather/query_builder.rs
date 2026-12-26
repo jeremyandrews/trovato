@@ -467,8 +467,10 @@ impl GatherQueryBuilder {
     /// under its older name (`view article content`) counts as much as
     /// `view any article` (B401). For authenticated viewers their item
     /// access is enforced entirely by the post-fetch pass (bounded by the
-    /// over-fetch scan cap). A plugin's Grant on an unpublished item to the
-    /// anonymous visitor is not seen here: no in-tree plugin gives one.
+    /// over-fetch scan cap). A plugin's Grant on an unpublished item to such
+    /// an anonymous visitor is not seen here: a listing leaves it out.
+    /// [`Self::scan_reads_published_only`] is the test, and the choice of the
+    /// page path ([`super::access::PagePath::choose`]) reads the same one.
     fn add_access_predicate(&self, query: &mut SelectStatement) {
         if self.is_item_table() {
             // The whole rule: a governed row by its groups alone, any other
@@ -514,25 +516,7 @@ impl GatherQueryBuilder {
             if let Some(predicate) = &self.group_predicate {
                 query.and_where(content_only(predicate.expr()));
             }
-            let Some(viewer) = &self.viewer else {
-                return;
-            };
-            if viewer.is_admin() {
-                return;
-            }
-            // Only push down for an anonymous viewer with no unpublished-granting
-            // permission — the case that is provably sound without replicating the
-            // role-permission logic in SQL.
-            // A group role can grant an anonymous viewer unpublished items
-            // too (B298a); the group predicate says whether one does.
-            let unpublished_grant_possible = crate::access::sql::roles_may_grant(
-                &crate::access::ViewerFacts::of(viewer),
-                "view",
-            ) || self
-                .group_predicate
-                .as_ref()
-                .is_some_and(crate::group::GroupPredicate::may_allow_unpublished);
-            if !viewer.authenticated && !unpublished_grant_possible {
+            if self.scan_reads_published_only() {
                 query.and_where(content_only(
                     Expr::col((
                         Alias::new(&self.definition.base_table),
@@ -564,6 +548,33 @@ impl GatherQueryBuilder {
                 );
             }
         }
+    }
+
+    /// Whether the access scan of this item gather reads published content
+    /// alone: the viewer is anonymous, and neither their role permissions nor
+    /// a group role can open an unpublished item to them.
+    ///
+    /// The one test of it. [`Self::add_access_predicate`] narrows the scan by
+    /// it, and [`super::access::PagePath::choose`] lets a site's voting
+    /// plugins be skipped only when it holds: no draft is then a candidate,
+    /// so no plugin's vote on one can show or hide a row.
+    ///
+    /// Only for an anonymous viewer with no unpublished granting permission:
+    /// the case that is provably sound without replicating the role
+    /// permission logic in SQL. A group role can grant an anonymous viewer
+    /// unpublished items too (B298a); the group predicate says whether one
+    /// does. A gather with no viewer set is not narrowed.
+    pub(crate) fn scan_reads_published_only(&self) -> bool {
+        let Some(viewer) = &self.viewer else {
+            return false;
+        };
+        !viewer.is_admin()
+            && !viewer.authenticated
+            && !crate::access::sql::roles_may_grant(&crate::access::ViewerFacts::of(viewer), "view")
+            && !self
+                .group_predicate
+                .as_ref()
+                .is_some_and(crate::group::GroupPredicate::may_allow_unpublished)
     }
 
     /// Add stage_id filter to the query if the definition is stage-aware.

@@ -581,8 +581,12 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        let mut entities: Vec<ConfigEntity> =
-            types.into_iter().map(ConfigEntity::ItemType).collect();
+        // The comment type is the kernel's own, seeded on every site.
+        let mut entities: Vec<ConfigEntity> = types
+            .into_iter()
+            .filter(|t| t.kind != crate::content::kind::COMMENT_KIND)
+            .map(ConfigEntity::ItemType)
+            .collect();
 
         // Apply limit/offset if specified
         if let Some(f) = filter {
@@ -1537,6 +1541,18 @@ impl DirectConfigStorage {
         let stored = row
             .as_ref()
             .map(|row| (row.item_type.clone(), row.fields.clone()));
+        // A comment is placed on its host, which a config item cannot name.
+        let of_comments: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)",
+        )
+        .bind(&item.item_type)
+        .bind(crate::content::kind::COMMENT_KIND)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to read the imported item's kind")?;
+        if of_comments {
+            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
+        }
         // The upsert keeps the stored item's type, so an import under another
         // type must not carry a different kind's fields into it: an input of
         // the form type naming a content item's id would otherwise publish
@@ -1721,7 +1737,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 ORDER BY created",
+                 FROM item WHERE type = $1 AND kind <> 1 ORDER BY created",
             )
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1731,7 +1747,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item ORDER BY created",
+                 FROM item WHERE kind <> 1 ORDER BY created",
             )
             .fetch_all(&self.pool)
             .await
@@ -2281,6 +2297,9 @@ impl ConfigStorage for DirectConfigStorage {
             entity_types::TEXT_FORMAT => Ok(crate::content::text_format::find(&self.pool, id)
                 .await?
                 .map(ConfigEntity::TextFormat)),
+            entity_types::MENU => Ok(crate::models::Menu::record(&self.pool, id)
+                .await?
+                .map(ConfigEntity::Menu)),
             entity_types::MENU_LINK => self.load_menu_link(id).await,
             entity_types::FILE => self.load_file(id).await,
             entity_types::LENS => {
@@ -2311,7 +2330,8 @@ impl ConfigStorage for DirectConfigStorage {
         // and the titles a localized label is read from.
         let navigation = matches!(
             entity,
-            ConfigEntity::MenuLink(_)
+            ConfigEntity::Menu(_)
+                | ConfigEntity::MenuLink(_)
                 | ConfigEntity::UrlAlias(_)
                 | ConfigEntity::Item(_)
                 | ConfigEntity::ItemTranslation(_)
@@ -2330,6 +2350,7 @@ impl ConfigStorage for DirectConfigStorage {
             ConfigEntity::Role(r) => self.save_role(r).await,
             ConfigEntity::Stage(s) => self.save_stage(s).await,
             ConfigEntity::Tile(t) => self.save_tile(t).await,
+            ConfigEntity::Menu(m) => m.save(&self.pool).await,
             ConfigEntity::MenuLink(m) => self.save_menu_link(m).await,
             ConfigEntity::TextFormat(f) => {
                 let saved = crate::content::text_format::save(&self.pool, f).await;
@@ -2353,7 +2374,8 @@ impl ConfigStorage for DirectConfigStorage {
     async fn delete(&self, entity_type: &str, id: &str) -> Result<bool> {
         let navigation = matches!(
             entity_type,
-            entity_types::MENU_LINK
+            entity_types::MENU
+                | entity_types::MENU_LINK
                 | entity_types::URL_ALIAS
                 | entity_types::ITEM
                 | entity_types::ITEM_TRANSLATION
@@ -2379,6 +2401,7 @@ impl ConfigStorage for DirectConfigStorage {
                 }
                 deleted
             }
+            entity_types::MENU => crate::models::Menu::delete_record(&self.pool, id).await,
             entity_types::MENU_LINK => self.delete_menu_link(id).await,
             entity_types::FILE => self.delete_file(id).await,
             entity_types::LENS => match crate::display::store::split_id(id) {
@@ -2420,6 +2443,11 @@ impl ConfigStorage for DirectConfigStorage {
                 .await?
                 .into_iter()
                 .map(ConfigEntity::TextFormat)
+                .collect()),
+            entity_types::MENU => Ok(crate::models::Menu::records(&self.pool)
+                .await?
+                .into_iter()
+                .map(ConfigEntity::Menu)
                 .collect()),
             entity_types::MENU_LINK => self.list_menu_links(filter).await,
             entity_types::FILE => self.list_files(filter).await,

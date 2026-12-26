@@ -20,7 +20,8 @@ viewer may view, update or delete an item. It is a pure function of
 `AccessFacts`, a sequence of steps where the first that decides is the
 answer: the administrator bypass, the item's kind (BG11 part 6: an item of any
 kind but content is decided by its kind's rule alone: a media item by the
-media rule of BG15 part 4, every other kind denied until its rule lands), the stage, group rules, the published fast path, the plugins'
+media rule of BG15 part 4, a comment by the comment rule of BG11 part 8, every
+other kind denied until its rule lands), the stage, group rules, the published fast path, the plugins'
 `tap_item_access` answers, and the site role permissions. An item's kind is its
 code (`item.kind`), an `Int` in the model; content is 0.
 
@@ -44,7 +45,8 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    reaches only a published item; `GrantUnpublished` reaches any (B411).
 2. **Internal stages** (`anonymous_never_on_internal_stage`). The anonymous
    visitor is denied every operation on an item on an Internal stage: by the
-   stage step on content, by the Kind step on any other kind.
+   stage step on content, by the media rule's or the comment rule's own stage
+   step on a media item or a comment, by the Kind step on any other kind.
 3. **Unpublished items** (`unpublished_view`). Viewing an unpublished item is
    never decided by the published fast path, and is allowed exactly when one
    of six steps decides it with its condition holding: the bypass (the
@@ -118,20 +120,22 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    corollaries hold unchanged.
 
 8. **The Kind step** (`non_content_denied`, BG11 part 6). Every item of a kind
-   but content and media is denied, at the Kind step, to every viewer but the
+   but content, media and comment is denied, at the Kind step, to every viewer but the
    administrator: whatever they hold, no role grant for content (`view any
    content`, `edit any content`, `{op} any {type}`), no plugin, no group and no
    stage reaches it, and the background principal is no exception. So a form
    submission is never visible to a viewer without a grant on its form, the
-   administrator aside (no kind but media has a grant yet). Its corollary
+   administrator aside (no kind but media and comment has a grant yet). Its corollary
    (`allowed_only_admin_or_content`): whatever is allowed is the
-   administrator's, a content item's or a media item's; and on a content item
+   administrator's, a content item's, a media item's or a comment's; and on a content item
    the Kind step decides nothing (`content_passes_the_kind_step`), so theorems
    1 to 7 are about content as they were. Where one of them speaks of every
-   kind, it states the media rule's case too: default deny lists the media
-   grants, the Internal stage theorem holds for media by the media rule's own
-   stage step, `unpublished_view` adds the media rule as a seventh way in, and
-   `private_groups` is about items the media rule does not decide.
+   kind, it states the media rule's and the comment rule's cases too: default
+   deny lists the media and the comment grants, the Internal stage theorem holds
+   for a media item and a comment by their rules' own stage steps,
+   `unpublished_view` adds the media rule and the comment rule as a seventh and
+   an eighth way in, and `private_groups` is about items neither rule decides
+   (a comment in a private group is hidden with the item it is on, theorem 10).
 9. **The media rule** (BG15 part 4). A media item is decided by the media rule
    alone (`media_decided_by_its_rule`); it is visible only to the
    administrator, a holder of `administer media`, `edit any media` or `access
@@ -139,6 +143,24 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    using it (`media_visible_only_if`); and no content grant, plugin answer or
    group standing reaches it (`no_content_grant_reaches_media`). More grants
    never take a media item away either (`more_grants_never_deny`).
+10. **The comment rule** (BG11 part 8). A comment is decided by the comment rule
+    alone (`comment_decided_by_its_rule`). It is visible only to the
+    administrator, or to a viewer who may view the item it is on
+    (`host_viewable`) when it is published, or they are its signed in author, or
+    they hold `administer comments` (`comment_visible_only_if`), and on a stage
+    the viewer may read those facts are enough (`comment_visible_when`). So a
+    comment is hidden with its item, from its author and from a holder of
+    `administer comments` too (`comment_hidden_with_its_host`), and an
+    unpublished one from everybody else (`unpublished_comment_hidden`). No
+    content grant or group standing changes the answer
+    (`no_content_grant_reaches_a_comment`): of what the viewer holds it reads the
+    six comment permissions alone, and without one of them, a plugin's Grant or
+    authorship only the view of a published comment is open
+    (`comment_denied_without_a_comment_grant`). A plugin's Deny denies every
+    operation but the view (`comment_plugin_deny_wins`), and a view asks no
+    plugin (`comment_view_ignores_plugins`). More grants never take a comment
+    away either (`more_grants_never_deny`). Whether the viewer may view the item
+    is a fact the kernel gathers, not a thing the model proves.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.
@@ -482,24 +504,31 @@ modeled: only the step from scope to permissions.
   role granted it (`GroupAllow`), or a plugin granted it (`PluginGrant`), or
   the media rule granted the signed in author a view of their own media item
   (`MediaOwn` on a view) or a view of a media item that an item the viewer may
-  view uses (`MediaUsedBy`), or the step that allowed read a site permission
+  view uses (`MediaUsedBy`), or the comment rule granted, on an item the viewer
+  may view, a view of a published comment (`CommentPublished`) or of their own
+  to its signed in author (`CommentOwn` on a view), or a plugin granted another
+  operation on a comment that no plugin denies (`CommentPluginGrant`), or the
+  step that allowed read a site permission
   (`stepReads`: `access content` for the published fast path, a `ROLE_GRANTS`
   permission for the role steps, `view own unpublished content` for its step,
   and the media rule's `administer media`, `create media` and, for the
   operation at hand only, its any and own permissions: `access media overview`
   or `edit any media` for a view, `edit any media` or `edit own media` for an
   update, `delete any media` or `delete own media` for a delete, which
-  `stepReads_media_by_operation` pins) that one of the principal's
+  `stepReads_media_by_operation` pins; and the comment rule's `administer
+  comments`, `post comments` and, for the operation at hand only, `edit any
+  comment` or `edit own comments` for an update, `delete any comment` or `delete
+  own comments` for a delete, which `stepReads_comment_by_operation` pins) that one of the principal's
   roles grants, that its token's scope allows, and that `may` allows. The
   anonymous visitor has no bypass, so its site permission is always one the
   site configured for the anonymous role, and it is nobody's author
   (`anonymous_access_only_by_configured`).
-  Group role grants, plugin grants and the media rule's use by a viewable
-  item are configured outside the site role table and are not narrowed by a token's scope inside the access rule; the
+  Group role grants, plugin grants, the media rule's use by a viewable
+  item and the comment rule's published comment on a viewable item are configured outside the site role table and are not narrowed by a token's scope inside the access rule; the
   tool invoker refuses writes to a token without `content:write`
   (`tools::invoke`), which is not modeled here.
 
-  The four named paths that read no site permission cannot be dropped from the
+  The named paths that read no site permission cannot be dropped from the
   theorem: the access rule allows through them with no permission held, so the
   shorter statement (an in scope role permission or the bypass, nothing else)
   is false of the Rust and of the model alike. For example, a signed in user
