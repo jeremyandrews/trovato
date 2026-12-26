@@ -24,9 +24,9 @@
 //! get one key, and a reply to a comment being deleted either finds its parent
 //! gone or is in the range the delete takes. Every such write takes the two
 //! locks in this order, after the row of the account that writes
-//! ([`hold_writer`]) and before any comment's own row. The erasure of an
+//! (`hold_writer`) and before any comment's own row. The erasure of an
 //! account does the same for every item it commented on
-//! ([`hold_hosts_of_author`]).
+//! (`hold_hosts_of_author`).
 //!
 //! What a write reads under the lock is bounded by the replies of the one
 //! comment it is about: a new comment reads a few index entries; a change of
@@ -553,7 +553,6 @@ async fn visible_below(conn: &mut PgConnection, host: Uuid, key: &str) -> Result
 ///
 /// A statement's failure.
 pub(crate) async fn count_source(conn: &mut PgConnection, host: Uuid, scope: &str) -> Result<i64> {
-    use tokio_stream::StreamExt as _;
     if scope == ALL {
         return sqlx::query_scalar("SELECT count(*) FROM item WHERE host_id = $1 AND kind = 1")
             .bind(host)
