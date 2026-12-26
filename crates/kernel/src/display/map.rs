@@ -12,8 +12,10 @@
 
 use serde_json::{Map, Value, json};
 
-use super::maps::{Point, degrees, links, located, origin_label};
+use super::maps::{Point, degrees, links, located, origin_label, start};
 use super::plan::DisplayInput;
+use super::prepare::sibling;
+use super::route::{self, Drive};
 
 /// OpenStreetMap's own tile server, the default.
 pub const DEFAULT_TILE_URL: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
@@ -251,9 +253,11 @@ fn link(raw: &str) -> Result<String, String> {
 const HEIGHTS: [&str; 3] = ["small", "medium", "large"];
 
 /// The `map` look's one value: `{places: [{label, lat, lon, number,
-/// origin_label, links}], height, zoom, menu, numbered}`, or nothing when
-/// no value holds a place in range. The places are read as `open_in_maps`
-/// reads them (`display::maps`), and each place's links are that look's.
+/// origin_label, links, drive}], origin, height, zoom, menu, numbered}`, or
+/// nothing when no value holds a place in range. The places are read as
+/// `open_in_maps` reads them (`display::maps`), and each place's links are
+/// that look's. A map of one place carries the item's stored route
+/// (`display::route`); of several, none, since the item has one route.
 pub fn prepare(
     input: &DisplayInput<'_>,
     settings: &Map<String, Value>,
@@ -281,6 +285,14 @@ pub fn prepare(
         .get("zoom")
         .and_then(Value::as_f64)
         .map_or(15, |z| z.clamp(1.0, 19.0) as u8);
+    let item = input.item.id.map(|id| id.to_string()).unwrap_or_default();
+    let mut drive = (places.len() == 1)
+        .then(|| {
+            route::drive(&item, settings, &|key| {
+                sibling(input, settings, key).cloned()
+            })
+        })
+        .flatten();
     let places: Vec<Value> = places
         .into_iter()
         .enumerate()
@@ -293,11 +305,13 @@ pub fn prepare(
                 menu,
                 settings,
                 &origin_label,
+                drive.take(),
             )
         })
         .collect();
     vec![json!({
         "places": places,
+        "origin": start(settings),
         "height": height,
         "zoom": zoom,
         "menu": menu,
@@ -305,7 +319,9 @@ pub fn prepare(
     })]
 }
 
-/// One place of the map: its name, coordinates, number and menu links.
+/// One place of the map: its name, coordinates, number, menu links and the
+/// drive to it.
+#[allow(clippy::too_many_arguments)] // each is one value of the one JSON object below
 fn place(
     point: Point,
     label: &str,
@@ -314,6 +330,7 @@ fn place(
     menu: bool,
     settings: &Map<String, Value>,
     origin_label: &Option<String>,
+    drive: Option<Drive>,
 ) -> Value {
     let number = numbered.then(|| (index + 1).to_string());
     json!({
@@ -326,6 +343,7 @@ fn place(
         "number": number,
         "origin_label": origin_label,
         "links": if menu { links(point, settings) } else { Vec::new() },
+        "drive": drive,
     })
 }
 
