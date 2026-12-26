@@ -104,5 +104,73 @@ with: `main`, `footer`, `social`, `legal`, `utility` and `account`. `legal` is
 in none of the five as a menu; a site needs one place for its privacy notice
 and terms, and people otherwise crowd them into the footer menu.
 
-`main` and `footer` are standard menus now. The other four arrive with the
-tiles that draw them.
+## The standard menus
+
+`services::standard_menus` holds them: each menu, the tile that draws it, where
+that tile goes and how it shows the menu (**Show as** on the tile form, `display`
+in its config).
+
+| Menu | Tile | Region | Show as | What it draws |
+|---|---|---|---|---|
+| `main` | `main_menu` | Navigation | Navigation bar (`main_nav`) | a row; links under a link open under it by pointer or keyboard, and Escape closes them. On a narrow screen it folds behind the page's one Menu button |
+| `footer` | `footer_menu` | Footer | Row of links (`footer_nav`) | a row, underlined |
+| `social` | `social_menu` | Footer | Social icons (`social_nav`) | the mark of each site the kernel knows, by the link's domain, and the link's words for any other; every link has `rel="me"` |
+| `legal` | `legal_menu` | Footer bottom | Small print (`legal_nav`) | a row in smaller type |
+| `utility` | `utility_menu` | Top bar | Top bar links (`utility_nav`) | a row |
+| `account` | `account_menu` | Top bar | Account links (`account_nav`) | the kernel's own links (Admin, Profile, Log in), the plugins' entries under `/user`, the site's links, then Logout, a button that posts its form |
+
+A menu with no link draws nothing, but for `account`, which always has the
+kernel's. Every bar is a `nav` named by its tile's label, with no visible title;
+targets are at least 24 px high, the current page is marked by weight and a line
+as well as `aria-current`, and colours are those of the region it stands in. Any menu can be shown in any of these ways, from any tile. The
+templates are `templates/elements/tile--<display>.html` and the styles
+`static/css/menus.css`, linked only on a page with one.
+
+The account menu was called `user`. The upgrade renames it where a site has no
+`account` menu, and an import of a set with no menu records maps the old name.
+A site that already had a menu named `account` keeps it where it was: its setting
+`account_menu_apart` keeps those links out of the account links, until a tile
+puts them there. Where a site has a `user` menu too, its links come first.
+
+The social marks are from Simple Icons 13.21.0, whose licence is CC0 1.0
+(`services::social_icons` holds the paths and the domains).
+
+## Who draws a menu
+
+The page template drew `main`, `footer` and the account links before there were
+tiles for them. `services::standard_menus::settle` decides for each page, from
+the settings and tiles the page has loaded anyway:
+
+| Site | `main`, `footer`, `account` | `social`, `legal`, `utility` |
+|---|---|---|
+| a new hosted site | tiles | tiles |
+| a hosted site from before | `main` is a tile when the site was seeded one; the rest stay in the template until a theme is chosen or a tile that shows the menu its standard way is added | tiles, placed by the upgrade |
+| a single site, or a network's own site, from before | the template, until the same | tiles, placed by the upgrade |
+| any site whose theme draws its own menus | the template, always; the tiles stand aside (a hosted site's seeded main menu stays a tile) | tiles |
+
+A tile the owner made takes a menu over only on a page that shows it: where its
+visibility rules or its region hide it, the template draws the menu.
+
+So each menu is drawn once. A theme draws its own menus when a page template of
+its own (`page.html` or `page--*.html`, but not the admin ones) neither reads
+`account_in_tiles` nor extends another page template
+(`ThemeEngine::theme_draws_its_own_menus`): a template from before the tiles
+says nothing about them, and goes on as it was.
+
+The placements are defined once, in the kernel, and every theme gets them: the
+stock theme declares them as its tiles, and a theme inherits its base's standard
+ones, unlike its other tiles, unless it declares a tile of the same name itself.
+Choosing a theme places those the site has never had
+([themes.md](themes.md), `theme::default_tiles`); a tile the owner moved, changed
+or removed is never put back, and none is placed for a menu a tile of the site
+already shows, nor for `social`, `legal` or `utility` where the site has links in
+that menu and no tile was ever given for it: publishing them is the owner's choice. Saving the settings of the theme a site already uses does not
+move its header into tiles.
+
+A single site with no `main` menu keeps the plugins' entries: a
+`main_nav` tile shows those until the site has a link of its own.
+
+**The guard.** `theme::menus_tests` fails when a theme under `themes/` does not
+place each of the six once, in a region its page draws, or draws one itself. The
+Theme accessibility job checks the drawn page (`specs/menus.spec.mjs`), and its
+demo sites have links in all six, so axe, reflow and the budgets read them too.

@@ -264,20 +264,27 @@ fn hrefs(html: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Every link of the page's navigation: the whole `site-nav`, account area
-/// and all, and every menu tile.
+/// Every link of the page's navigation: the whole `site-nav` of a header that
+/// has one, account area and all, and every menu tile.
 fn all_nav_links(html: &str) -> Vec<&str> {
-    let start = html.find("<nav class=\"site-nav\"").expect("site-nav");
-    let end = html[start..].find("</nav>").expect("end of site-nav") + start;
-    let mut links = hrefs(&html[start..end]);
-    links.extend(tile_links(html));
+    let mut links = tile_links(html);
+    if let Some(start) = html.find("<nav class=\"site-nav\"") {
+        let end = html[start..].find("</nav>").expect("end of site-nav") + start;
+        links.extend(hrefs(&html[start..end]));
+    }
     links
 }
 
-/// The links every menu tile on the page draws.
+/// The links every menu tile on the page draws, as a list or as one of the
+/// standard menus.
 fn tile_links(html: &str) -> Vec<&str> {
-    html.split("<nav class=\"tile-menu\"")
+    html.split("<nav class=\"")
         .skip(1)
+        .filter(|rest| {
+            ["tile-menu\"", "main-nav\"", "menu-row "]
+                .iter()
+                .any(|class| rest.starts_with(class))
+        })
         .flat_map(|rest| hrefs(&rest[..rest.find("</nav>").expect("the end of the tile")]))
         .collect()
 }
@@ -336,7 +343,10 @@ fn a_hosted_sites_front_page_draws_no_route_pattern_and_its_posts_still_open() {
 
         let (status, html) = get(app, &host, "/", &cookies).await;
         assert_eq!(status, StatusCode::OK, "front page on {host}");
-        assert!(hrefs(main_nav(&html)).is_empty(), "the tile draws the menu");
+        assert!(
+            !html.contains("class=\"site-nav__menu\""),
+            "the tile draws the menu, so the header draws none"
+        );
         assert_nav_has_pages_and_no_patterns(&host, &html, &tile_links(&html), true);
 
         // A real post on the site, aliased to `/blog/<slug>`: leaving the

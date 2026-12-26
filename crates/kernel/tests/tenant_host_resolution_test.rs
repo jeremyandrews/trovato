@@ -15,7 +15,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test};
-use trovato_kernel::middleware::TenantResolution;
+use trovato_kernel::middleware::{TenantDirectory, TenantResolution};
 use trovato_kernel::models::SiteConfig;
 
 const NETWORK_HOST: &str = "network.tenant-host-test.invalid";
@@ -527,5 +527,66 @@ fn the_directory_refreshes_without_a_bump() {
             .await
             .unwrap();
         wait(false).await;
+    });
+}
+
+/// Reloads run one at a time. Of two at once the one that read first could
+/// publish last, and a domain added between them was not routed.
+#[test]
+fn an_older_reload_does_not_take_a_new_domain_out_again() {
+    run_test(async {
+        let app = host_app();
+        let (_, tenant) = seed_site(app, "reloads").await;
+        let directory = std::sync::Arc::new(TenantDirectory::default());
+
+        // The older reload reads the domains on this pool's fresh connection
+        // and is held where it takes that connection up again.
+        let (held, release) = (
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        );
+        let hold = (held.clone(), release.clone());
+        let options = (*app.db.connect_options()).clone();
+        let slow = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .before_acquire(move |_, _| {
+                let (held, release) = hold.clone();
+                Box::pin(async move {
+                    held.notify_one();
+                    release.notified().await;
+                    // Every later statement goes straight through.
+                    release.notify_one();
+                    Ok(true)
+                })
+            })
+            .connect_lazy_with(options);
+        let older = tokio::spawn({
+            let (directory, slow) = (directory.clone(), slow.clone());
+            async move { directory.reload_from_db(&slow).await }
+        });
+        held.notified().await;
+
+        // Goes with its site, which `seed_site` removes.
+        let host = format!("late-{}.{BASE_DOMAIN}", uuid::Uuid::now_v7().simple());
+        sqlx::query("INSERT INTO tenant_domain (tenant_id, hostname) VALUES ($1, $2)")
+            .bind(tenant)
+            .bind(&host)
+            .execute(&app.db)
+            .await
+            .expect("add a domain");
+        let mut newer = tokio::spawn({
+            let directory = directory.clone();
+            async move { directory.reload_from_db(&app.db).await }
+        });
+        // One that does not wait its turn is done by now; one that does is
+        // still waiting, and either way the older goes on.
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut newer).await;
+        release.notify_one();
+        older.await.expect("join").expect("the older reload");
+        if early.is_err() {
+            newer.await.expect("join").expect("the newer reload");
+        }
+        slow.close().await;
+        assert_eq!(directory.lookup(&host).map(|site| site.id), Some(tenant));
     });
 }

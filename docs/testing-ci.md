@@ -1439,6 +1439,11 @@ cargo nextest list --workspace --run-ignored all --message-format oneline
 cargo test --all --doc -- --list
 ```
 
+`REDIS_URL` must not name one of Redis databases 6 to 15 (it is database 0 when
+it names none). They are kept for tests that need one to themselves, and most of
+those empty it, which would end the suite's sessions part way through a test. The
+shared fixture (`TestApp`) refuses to build an app for a suite pointed at one.
+
 That is what CI itself runs. For local work, including by an agent, see "How
 to test fast" in `CONTRIBUTING.md`: `scripts/test-changed.sh` while iterating
 and `scripts/test-all.sh` for the final run. The measurements behind them are

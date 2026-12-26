@@ -27,6 +27,28 @@ A region with no visible tile draws nothing. One sidebar, two or none: the
 content takes the rest of the width, and on a narrow screen the sidebars
 follow the content.
 
+### Menus
+
+Six menus have a tile from the start. Each shows once its menu has a link, and
+you may move, change or remove any of them:
+
+| Menu | Where | What for |
+|---|---|---|
+| Main | Navigation | the bar people find their way by. On a phone it opens with the Menu button |
+| Footer | Footer | the same pages again, or others |
+| Social links | Footer | your profiles elsewhere, drawn as icons |
+| Legal | Footer bottom | privacy, terms, the imprint, in small print |
+| Utility | Top bar | a few links beside the main ones |
+| Account | Top bar | Log in, Profile, Logout and what you add |
+
+Add links under **Structure, Menus**. For a menu of your own, choose **Add menu**
+there, give it links, then under **Structure, Tiles** add a tile of the type
+**Menu**, pick the menu, a region, and under **Show as** the way it is drawn.
+
+On a site from before these tiles, the main, footer and account links may still
+be drawn by the page itself, in the header and the foot. They become tiles when
+you choose another theme, or add a tile for that menu shown its standard way.
+
 Changing the theme never moves a tile. If a tile sits in a region the new
 theme does not have, the tiles page marks it **Not shown by this theme**, the
 tile stays as it is, and it shows again when you return to a theme that has
@@ -73,4 +95,39 @@ Where a region is drawn:
 - Keep one banner and one contentinfo: `header` and the footer rows are boxes
   inside the page's own `header` and `footer`.
 
-The design is in [design/themes.md](design/themes.md#regions).
+### The standard menus in a theme
+
+A theme gets the six standard menus' tiles from the stock theme, so a theme
+that keeps the stock `page.html` has nothing to do but look at them. To move
+one, declare a tile of the same `machine_name` in `theme.toml`:
+
+```toml
+[[tiles]]
+machine_name = "social_menu"
+label = "Social links"
+region = "header"
+tile_type = "menu"
+config = { menu_name = "social", display = "social_nav" }
+weight = 0
+```
+
+- **With a `page.html` of your own**, leave the main, footer and account menus
+  to their tiles: draw the header's links only when there is something in them,
+  and the account links only when `account_in_tiles` is not true. Copy the
+  header of `templates/page.html`. A template that never reads
+  `account_in_tiles` is taken to draw those three itself, and their tiles stand
+  aside.
+- Draw the regions the tiles are in (`top_bar`, `navigation`, `footer`,
+  `footer_bottom`), and `logout_form` last on the page: Logout posts it.
+- Style them through `.main-nav`, `.menu-row` and the one of each:
+  `.footer-nav`, `.social-nav`, `.legal-nav`, `.utility-nav`, `.account-nav`.
+  Text takes the colour of the region it is in, so give your top bar and footer
+  a text colour that reads on their fill. `static/css/menus.css` has the
+  defaults.
+- Override one's markup as `elements/tile--<display>.html`.
+- A theme in this repository is held to all six by `theme::menus_tests` and the
+  Theme accessibility job.
+
+The design is in [design/themes.md](design/themes.md#regions) and
+[design/menus.md](design/menus.md).
+

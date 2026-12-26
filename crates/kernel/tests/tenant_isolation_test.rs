@@ -12043,8 +12043,82 @@ fn every_scale_measurement_has_a_redis_database_of_its_own() {
     }
 }
 
+/// Set in the process [`a_suite_on_a_redis_database_the_measurements_empty_is_refused`]
+/// starts, which builds the app of this file and nothing else.
+const BUILD_APP_ONLY_ENV: &str = "TROVATO_TEST_BUILD_APP_ONLY";
+
+/// A suite whose `REDIS_URL` names a database the measurements empty is
+/// refused as its app is built, with the reason. It used to run,
+/// and the measurement beside it deleted every session in it: the site owner
+/// of `a_site_owner_on_site_a_reaches_neither_site_b_nor_the_network` was
+/// refused `/user/profile` part way through its rows, as a visitor is
+/// (B575bk).
+#[test]
+fn a_suite_on_a_redis_database_the_measurements_empty_is_refused() {
+    if std::env::var_os(BUILD_APP_ONLY_ENV).is_some() {
+        host_app();
+        return;
+    }
+    let exact =
+        name_in_this_binary("a_suite_on_a_redis_database_the_measurements_empty_is_refused");
+    for measurement in [
+        "a_thousand_sites_cost_no_statement_per_request",
+        NEIGHBOUR_TEST,
+        BENCHMARK_TEST,
+    ] {
+        let db = scale_redis_db_for(measurement);
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args([exact.as_str(), "--exact", "--nocapture"])
+                .env(BUILD_APP_ONLY_ENV, "1")
+                .env("REDIS_URL", redis_url_on(db))
+                .output()
+                .expect("start a suite on the measurement's database");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success()
+                && said.contains(&format!("REDIS_URL names Redis database {db},")),
+            "a suite on Redis database {db}, which {measurement} empties, was not refused: {said}"
+        );
+    }
+}
+
+/// Every database kept for one test is refused, and no other is: a server may
+/// have more than 16.
+#[test]
+fn a_suite_is_refused_on_exactly_the_reserved_redis_databases() {
+    let refused: Vec<u32> = (0..=20)
+        .filter(|db| {
+            let url = format!("redis://127.0.0.1:6379/{db}");
+            std::panic::catch_unwind(|| common::refuse_a_reserved_redis_database(&url)).is_err()
+        })
+        .collect();
+    assert_eq!(refused, (6..=15).collect::<Vec<u32>>());
+    // A URL that names no database is database 0.
+    common::refuse_a_reserved_redis_database("redis://127.0.0.1:6379");
+}
+
+/// The name libtest knows the test `name` of this file by: in a CI shard
+/// bundle the target is a module of the bundle, and its tests are named under
+/// it.
+fn name_in_this_binary(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, target)) => format!("{target}::{name}"),
+        None => name.to_string(),
+    }
+}
+
 /// `REDIS_URL` with the database number replaced by [`scale_redis_db`].
 fn scale_redis_url() -> String {
+    redis_url_on(scale_redis_db())
+}
+
+/// `REDIS_URL` with the database number replaced by `db`.
+fn redis_url_on(db: u32) -> String {
     let base = trovato_test_utils::env::redis_url();
     let (base, query) = base
         .split_once('?')
@@ -12054,7 +12128,6 @@ fn scale_redis_url() -> String {
         Some(p) => &base[..after_scheme + p],
         None => base,
     };
-    let db = scale_redis_db();
     match query {
         Some(q) => format!("{host_part}/{db}?{q}"),
         None => format!("{host_part}/{db}"),
@@ -12128,12 +12201,7 @@ async fn scale_measurement(name: &str, network: usize, full: bool, check: fn(&Sc
         ),
     )
     .await;
-    // The name libtest knows the test by: in a CI shard bundle the target is
-    // a module of the bundle, and its tests are named under it.
-    let exact = match module_path!().split_once("::") {
-        Some((_, target)) => format!("{target}::{name}"),
-        None => name.to_string(),
-    };
+    let exact = name_in_this_binary(name);
     let exe = std::env::current_exe().expect("the test binary's path");
     let alone = name.to_string();
     let command = exact.clone();
@@ -12868,9 +12936,22 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         }
         let a_files: std::collections::BTreeSet<&str> =
             rows_a.iter().map(|r| r.file.as_str()).collect();
-        // Beside them, the record of the main menu the site was made with.
+        // Beside them, what the site was made with: the records of the standard
+        // menus and the tiles that draw them.
+        let made_with: std::collections::BTreeSet<String> = sqlx::query_scalar(
+            "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
+             UNION ALL SELECT 'tile.' || id || '.yml' FROM tile \
+             WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid",
+        )
+        .bind(tenant_a)
+        .fetch_all(&app.db)
+        .await
+        .expect("what A was made with")
+        .into_iter()
+        .collect();
+        assert!(made_with.contains("menu.social.yml"), "{made_with:?}");
         for file in &files {
-            if !a_files.contains(file.as_str()) && file != "menu.main.yml" {
+            if !a_files.contains(file.as_str()) && !made_with.contains(file) {
                 failures.push(format!("{file} is not A's own and was exported"));
             }
         }
@@ -12879,7 +12960,7 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         let again = import_into(app, tenant_a, out.path(), false)
             .await
             .expect("re-import into A");
-        if again.total() != 0 || again.unchanged != rows_a.len() + 1 {
+        if again.total() != 0 || again.unchanged != files.len() {
             failures.push(format!("re-import changed something: {again:?}"));
         }
         if site_checksums(app, tenant_a).await != a_before {
