@@ -1,12 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Alternative text on managed files.
+//! An image's alternative text on the two admin pages that show its file: the
+//! media library and the file's own page.
 //!
-//! Media had no alt field, so `templates/form/file-upload.html`,
-//! `templates/admin/media-library.html` and `templates/admin/file-details.html`
-//! all rendered `alt="{{ file.filename }}"`. A filename is not alternative text:
-//! at best it is noise read aloud, at worst it is "IMG_4821.jpg" standing in for
-//! the content of an image (WCAG F30). The block editor already did this right,
-//! including the decorative case; the media entity now can too.
+//! Neither may use the filename in its place. A filename is not alternative
+//! text: at best it is noise read aloud, at worst it is "IMG_4821.jpg" standing
+//! in for the content of an image (WCAG F30). The words are the media item's
+//! (BG15 part 6b), and it is edited there; `media_alt_on_item_test` covers that.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
@@ -15,6 +14,10 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use common::{TestApp, extract_cookies, run_test, shared_app};
+use serde_json::json;
+use trovato_kernel::models::CreateItem;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// A 1x1 PNG, so uploads pass the magic-byte check.
@@ -34,6 +37,62 @@ async fn upload_image(app: &TestApp, owner: Uuid, filename: &str) -> Uuid {
         .await
         .expect("upload image")
         .id
+}
+
+/// Publish a conference whose logo is `file`, which gives the file its media
+/// item; returns that media item. Both go when the test ends.
+async fn use_image(app: &TestApp, owner: Uuid, file: Uuid) -> Uuid {
+    app.ensure_conference_type().await;
+    let item = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: "conference".to_string(),
+                title: "Alt text".to_string(),
+                author_id: owner,
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(json!({
+                    "field_start_date": "2026-05-01",
+                    "field_end_date": "2026-05-02",
+                    "field_logo": file,
+                })),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &UserContext::administrator(owner, vec![]),
+        )
+        .await
+        .expect("create the item")
+        .id;
+    let media: Uuid = sqlx::query_scalar("SELECT media_id FROM file_managed WHERE id = $1")
+        .bind(file)
+        .fetch_one(&app.db)
+        .await
+        .expect("the file has a media item");
+    let pool = app.db.clone();
+    let files = app.state.files().clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+            .bind([item, media])
+            .execute(&pool)
+            .await;
+        let _ = files.delete(file).await;
+    });
+    media
+}
+
+/// Set `fields` of the media item, as an edit of it would.
+async fn describe(app: &TestApp, media: Uuid, fields: serde_json::Value) {
+    sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+        .bind(media)
+        .bind(fields)
+        .execute(&app.db)
+        .await
+        .expect("describe the image");
 }
 
 /// An admin's session cookies and their id.
@@ -104,140 +163,59 @@ fn a_new_upload_has_no_alt_text_rather_than_a_filename() {
         let (_, owner) = admin_session(app).await;
 
         let file_id = upload_image(app, owner, "IMG_4821.png").await;
-        let file = app
-            .state
-            .files()
-            .get(file_id)
-            .await
-            .expect("load file")
-            .expect("file exists");
-
-        assert_eq!(
-            file.alt_text, None,
-            "an upload must not be given the filename as alt text"
-        );
-    });
-}
-
-/// Alt text round-trips, and the two ways of having none stay distinct.
-#[test]
-fn alt_text_round_trips_and_decorative_is_distinct_from_unset() {
-    run_test(async {
-        let app = shared_app().await;
-        let (_, owner) = admin_session(app).await;
-        let file_id = upload_image(app, owner, "photo.png").await;
-
-        // Set it.
-        assert!(
-            app.state
-                .files()
-                .set_alt_text(file_id, Some("A cat asleep on a warm laptop"))
+        let media = use_image(app, owner, file_id).await;
+        let (title, fields): (String, serde_json::Value) =
+            sqlx::query_as("SELECT title, fields FROM item WHERE id = $1")
+                .bind(media)
+                .fetch_one(&app.db)
                 .await
-                .expect("set alt text")
-        );
-        let file = app.state.files().get(file_id).await.unwrap().unwrap();
-        assert_eq!(
-            file.alt_text.as_deref(),
-            Some("A cat asleep on a warm laptop")
-        );
+                .unwrap();
 
-        // Explicitly decorative: the empty string, not NULL.
-        app.state
-            .files()
-            .set_alt_text(file_id, Some("   "))
-            .await
-            .expect("mark decorative");
-        let file = app.state.files().get(file_id).await.unwrap().unwrap();
+        assert_eq!(title, "IMG_4821.png");
         assert_eq!(
-            file.alt_text.as_deref(),
-            Some(""),
-            "whitespace-only means decorative, which is an answer"
+            fields.get("alt"),
+            None,
+            "a media item must not be given the filename as alt text"
         );
-
-        // Back to "nobody has said".
-        app.state
-            .files()
-            .set_alt_text(file_id, None)
-            .await
-            .expect("clear alt text");
-        let file = app.state.files().get(file_id).await.unwrap().unwrap();
-        assert_eq!(file.alt_text, None);
+        assert_eq!(fields.get("decorative"), None, "nor called decorative");
     });
 }
 
-/// Setting alt text on a file that does not exist reports that, rather than
-/// silently succeeding.
+/// The file's page renders its media item's alternative text in the preview,
+/// links to where it is edited, and tells the two ways of having none apart:
+/// the filename is never the alt value.
 #[test]
-fn setting_alt_text_on_a_missing_file_reports_it() {
-    run_test(async {
-        let app = shared_app().await;
-
-        let updated = app
-            .state
-            .files()
-            .set_alt_text(Uuid::now_v7(), Some("nothing"))
-            .await
-            .expect("query runs");
-
-        assert!(!updated, "no row means no update");
-    });
-}
-
-/// The admin form saves alt text, and the details page renders it in the preview
-/// — the assertion the defect fails: the filename must not be the alt value.
-#[test]
-fn the_admin_form_saves_alt_text_and_the_preview_uses_it() {
+fn the_files_page_shows_its_media_items_alt_text() {
     run_test(async {
         let app = shared_app().await;
         let (cookies, owner) = admin_session(app).await;
         let filename = format!("beach-{}.png", Uuid::now_v7().simple());
         let file_id = upload_image(app, owner, &filename).await;
+        let media = use_image(app, owner, file_id).await;
+        let edit = format!(r#"href="/item/{media}/edit""#);
 
         let (cookies, page) = details_page(app, &cookies, file_id).await;
+        assert!(page.contains("<dd>No alt text</dd>"), "{page}");
+        assert!(page.contains(&edit), "{page}");
+        assert!(page.contains("alt=\"\""), "{page}");
+
         let alt = "Waves breaking on a pebble beach at dusk";
-        let body = format!(
-            "{}&alt_text={}",
-            common::form_fields(&page, ALT_TEXT_FORM_ID),
-            urlencode(alt)
-        );
-        let response = app
-            .request_with_cookies(
-                Request::post(format!("/admin/content/files/{file_id}/alt-text"))
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(body))
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::SEE_OTHER,
-            "the form must save and redirect"
-        );
-
-        let page = app
-            .request_with_cookies(
-                Request::get(format!("/admin/content/files/{file_id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(page.status(), StatusCode::OK);
-        let page = text_of(page).await;
-
+        describe(app, media, json!({ "alt": alt })).await;
+        let (cookies, page) = details_page(app, &cookies, file_id).await;
         assert!(
             page.contains(&format!("alt=\"{alt}\"")),
             "the preview must use the recorded alt text, page was:\n{page}"
         );
+        assert!(page.contains(&format!("<dd>{alt}</dd>")), "{page}");
         assert!(
             !page.contains(&format!("alt=\"{filename}\"")),
             "the filename must never be the alt text"
         );
-        assert!(
-            page.contains(&format!("value=\"{alt}\"")),
-            "the form must show the current value for editing"
-        );
+
+        describe(app, media, json!({ "alt": null, "decorative": true })).await;
+        let (_, page) = details_page(app, &cookies, file_id).await;
+        assert!(page.contains("<dd>Decorative</dd>"), "{page}");
+        assert!(page.contains("alt=\"\""), "{page}");
     });
 }
 
@@ -272,8 +250,8 @@ fn a_file_without_alt_text_renders_an_empty_alt() {
             "the filename must not be used as alt text"
         );
         assert!(
-            page.contains("Not set."),
-            "the form must say the alt text has never been set"
+            page.contains("None: no content uses this file yet"),
+            "the page must say the file has no media item yet"
         );
     });
 }
@@ -287,12 +265,7 @@ fn the_media_library_flags_images_missing_alt_text() {
         let (cookies, owner) = admin_session(app).await;
         let file_id =
             upload_image(app, owner, &format!("lib-{}.png", Uuid::now_v7().simple())).await;
-        // The library lists permanent media only.
-        app.state
-            .files()
-            .mark_permanent(file_id)
-            .await
-            .expect("mark permanent");
+        let media = use_image(app, owner, file_id).await;
 
         let page = app
             .request_with_cookies(
@@ -308,11 +281,7 @@ fn the_media_library_flags_images_missing_alt_text() {
             "the library must flag an image with no alt text, page was:\n{page}"
         );
 
-        app.state
-            .files()
-            .set_alt_text(file_id, Some(""))
-            .await
-            .expect("mark decorative");
+        describe(app, media, json!({ "decorative": true })).await;
 
         let page = app
             .request_with_cookies(
@@ -328,46 +297,10 @@ fn the_media_library_flags_images_missing_alt_text() {
     });
 }
 
-/// The alt-text endpoint is an admin write, so it refuses a request without a
-/// valid CSRF token.
-#[test]
-fn the_alt_text_endpoint_requires_a_csrf_token() {
-    run_test(async {
-        let app = shared_app().await;
-        let (cookies, owner) = admin_session(app).await;
-        let file_id = upload_image(app, owner, "csrf.png").await;
-
-        let response = app
-            .request_with_cookies(
-                Request::post(format!("/admin/content/files/{file_id}/alt-text"))
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from("_token=not-a-real-token&alt_text=nope"))
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-
-        assert_ne!(
-            response.status(),
-            StatusCode::SEE_OTHER,
-            "a bad token must not save"
-        );
-
-        let file = app.state.files().get(file_id).await.unwrap().unwrap();
-        assert_eq!(
-            file.alt_text, None,
-            "nothing may be written without a token"
-        );
-    });
-}
-
 // =============================================================================
-// B83c: the file details form and the file delete confirmation on the form
-// pipeline (`/admin/content/files/{id}`, `/admin/content/files/{id}/delete`)
+// B83c: the file delete confirmation on the form pipeline
+// (`/admin/content/files/{id}/delete`)
 // =============================================================================
-
-/// The alternative text form's id.
-const ALT_TEXT_FORM_ID: &str = "file_alt_text_form";
 
 /// POST `body` to `uri` as a form: the status and the page.
 async fn post_form(app: &TestApp, cookies: &str, uri: &str, body: String) -> (StatusCode, String) {
@@ -382,54 +315,6 @@ async fn post_form(app: &TestApp, cookies: &str, uri: &str, body: String) -> (St
         .await;
     let status = response.status();
     (status, text_of(response).await)
-}
-
-/// The details page draws the alternative text form through the pipeline; a
-/// submission without its build id is refused as expired, and one too long
-/// is shown again with the error on the field and nothing saved.
-#[test]
-fn the_alt_text_form_is_a_pipeline_form() {
-    run_test(async {
-        let app = shared_app().await;
-        let (cookies, owner) = admin_session(app).await;
-        let file_id = upload_image(app, owner, "pipeline.png").await;
-
-        let (cookies, page) = details_page(app, &cookies, file_id).await;
-        let form = common::form_in(&page, ALT_TEXT_FORM_ID).expect("the pipeline form");
-        assert!(form.contains(r#"name="alt_text""#));
-        assert!(form.contains(r#"maxlength="1024""#));
-        let uri = format!("/admin/content/files/{file_id}/alt-text");
-
-        let token = common::input_value_in(form, "_token").expect("a token");
-        let (status, text) = post_form(
-            app,
-            &cookies,
-            &uri,
-            format!("_token={}&alt_text=nope", urlencode(&token)),
-        )
-        .await;
-        assert_ne!(status, StatusCode::SEE_OTHER);
-        assert!(text.contains("The form has expired"), "{text}");
-
-        let (cookies, page) = details_page(app, &cookies, file_id).await;
-        let long = "a".repeat(1025);
-        let (status, text) = post_form(
-            app,
-            &cookies,
-            &uri,
-            format!(
-                "{}&alt_text={long}",
-                common::form_fields(&page, ALT_TEXT_FORM_ID)
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let form = common::form_in(&text, ALT_TEXT_FORM_ID).expect("the form, again");
-        assert!(form.contains(r#"aria-invalid="true""#), "{form}");
-        assert!(form.contains("Alternative text must be at most 1024 characters."));
-        let file = app.state.files().get(file_id).await.unwrap().unwrap();
-        assert_eq!(file.alt_text, None, "an invalid submission saves nothing");
-    });
 }
 
 /// The details page links to a confirmation page whose pipeline form deletes

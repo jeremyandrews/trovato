@@ -741,11 +741,17 @@ impl TestApp {
         // Without this, connections lazily opened on test runtimes become
         // invalid when those runtimes shut down, causing "Tokio context
         // is being shutdown" errors in later tests that reuse them.
+        //
+        // Until the pool is fully open, not until this task holds all of it: the
+        // field index builds an app starts hold connections while they ask for
+        // one more, and the two then waited for each other until the acquire
+        // timed out, five seconds a site.
         {
             let mut conns = Vec::new();
-            for _ in 0..config.database_max_connections {
-                if let Ok(c) = db.acquire().await {
-                    conns.push(c);
+            while db.size() < config.database_max_connections {
+                match db.acquire().await {
+                    Ok(c) => conns.push(c),
+                    Err(_) => break,
                 }
             }
             drop(conns);

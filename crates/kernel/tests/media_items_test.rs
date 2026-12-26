@@ -847,6 +847,7 @@ fn adoption_does_not_wait_on_a_file_references_key_share_lock() {
                 fields: &fields,
             },
             &[file],
+            &[],
             None,
             None,
         )

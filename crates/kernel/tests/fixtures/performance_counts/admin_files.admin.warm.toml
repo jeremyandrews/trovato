@@ -16,9 +16,9 @@ sql = "select prefs from admin_preference where user_id = $?"
 count = 1
 sql = "select ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, sc.machine_name, sc.visibility, sc.is_default from category_tag ct join stage_config sc on ct.id = sc.tag_id where ct.category_id = ? order by ct.weight asc, ct.label asc"
 
-["admin_files.admin.warm".statements."select:file_managed:3df879d4"]
+["admin_files.admin.warm".statements."select:file_managed:b9d53728"]
 count = 1
-sql = "select id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text from file_managed where ?=? order by created desc, id desc limit $? offset $?"
+sql = "select id, owner_id, filename, uri, filemime, filesize, status, created, changed from file_managed where ?=? order by created desc, id desc limit $? offset $?"
 
 ["admin_files.admin.warm".statements."select:file_managed:c138cfdb"]
 count = 1

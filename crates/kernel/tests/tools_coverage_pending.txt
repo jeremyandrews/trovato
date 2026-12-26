@@ -39,7 +39,6 @@ POST /admin/content/comments/{id}/delete admin::delete_comment_admin
 POST /admin/content/comments/{id}/edit admin::edit_comment_submit
 POST /admin/content/comments/{id}/spam admin::mark_comment_spam
 POST /admin/content/comments/{id}/unpublish admin::unpublish_comment
-POST /admin/content/files/{id}/alt-text admin::set_file_alt_text
 POST /admin/content/files/{id}/delete admin::delete_file
 POST /admin/content/{id}/translate/{lang} admin_translation::translation_save
 POST /admin/content/{id}/translate/{lang}/delete admin_translation::translation_delete

@@ -664,9 +664,6 @@ impl Item {
             .await
             .context("failed to update item with revision id")?;
 
-        if let Some(refs) = refs {
-            crate::content::file_refs::sync_item_file_references(tx, item_id, refs).await?;
-        }
         if let Some(group) = group {
             group.write(tx, item_id).await?;
         }
@@ -891,9 +888,6 @@ impl Item {
             crate::content::references::move_rows(tx, &[id], current.stage_id, stage_id).await?;
         }
 
-        if let Some(refs) = refs {
-            crate::content::file_refs::sync_item_file_references(tx, id, refs).await?;
-        }
         // What decides whether the row is listed under its tags, before and
         // after: a write that moves none of it and no field rewrites nothing.
         let listing = (
@@ -1079,8 +1073,8 @@ impl Item {
         crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
 
-        // Its tag index rows and their counts go first, in this transaction.
-        crate::aggregate::tag_index::release(tx, &[id]).await?;
+        // It leaves the counts first, in this transaction.
+        let freed = crate::aggregate::release(tx, &[id]).await?;
         let result = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM item WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
@@ -1093,6 +1087,7 @@ impl Item {
             // Its comments went with it, and their counts go too.
             crate::content::comment_kind::release_hosts(tx, &[id]).await?;
         }
+        freed.recount(tx).await?;
 
         Ok(result.rows_affected() > 0)
     }

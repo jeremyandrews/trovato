@@ -3,7 +3,7 @@
 //! imported item references.
 //!
 //! `config import` wrote items with its own `INSERT … ON CONFLICT` and nothing
-//! else, so an imported item's File field held a uuid that no `file_reference`
+//! else, so an imported item's File field held a uuid that no reference
 //! row recorded and the file stayed `Temporary`: the six hour cleanup deleted
 //! it the same afternoon (Ritrovo `G-CONFIG-IMPORT-NEVER-PROMOTES-A-FILE`).
 //!
@@ -98,7 +98,7 @@ async fn imported_item_references_and_promotes_its_file() {
         .expect("the set imports");
 
     let refs: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT file_id FROM file_reference WHERE item_id = $1 ORDER BY file_id",
+        "SELECT f.id FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id WHERE r.source_id = $1 ORDER BY f.id",
     )
     .bind(item_id)
     .fetch_all(pool)
