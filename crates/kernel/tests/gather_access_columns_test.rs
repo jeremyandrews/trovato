@@ -356,6 +356,17 @@ fn anonymous() -> UserContext {
     viewer
 }
 
+/// An anonymous visitor whose role grants a type none of these items has: the
+/// access scan reads their listings, where [`anonymous`]'s are counted by SQL
+/// (B636a).
+fn wider_anonymous() -> UserContext {
+    let mut viewer = anonymous();
+    viewer
+        .permissions
+        .push("view any something_else".to_string());
+    viewer
+}
+
 fn as_viewer(viewer: &UserContext) -> QueryContext {
     QueryContext {
         current_user_id: viewer.authenticated.then_some(viewer.id),
@@ -440,13 +451,15 @@ async fn hidden_cases(site: &Site) -> Vec<Hidden> {
         ("type", signed_in(reader, &[access, &any_joined])),
         ("status", signed_in(reader, &[access])),
         ("status", anonymous()),
+        // This one's scan reads drafts too, so the item check decides them.
+        ("status", wider_anonymous()),
     ] {
         for by in WAYS {
             let fields = json!([{"field_name": "title"}, taking(column, by)]);
-            let who = if viewer.authenticated {
-                "signed in"
-            } else {
-                "anonymous"
+            let who = match (viewer.authenticated, viewer.permissions.len()) {
+                (true, _) => "signed in",
+                (false, 1) => "anonymous",
+                (false, _) => "anonymous with a type grant",
             };
             cases.push(Hidden {
                 name: format!("{column} by {by:?}, {who}"),
@@ -647,7 +660,7 @@ fn a_rows_url_is_its_own_items() {
         let author = site.user("author").await;
         let title = format!("url{}", site.sfx);
         let (item, _) = site.pair(&title, (1, author, LIVE_STAGE_ID), author).await;
-        let context = as_viewer(&anonymous());
+        let context = as_viewer(&wider_anonymous());
         for by in WAYS {
             let fields = json!([{"field_name": "title"}, taking("id", by)]);
             let result = read(app, &site.gather(&title, true, fields), 10, 1, &context)
@@ -672,7 +685,7 @@ fn a_rows_byline_is_its_own_items_author() {
         let (author, other) = (site.user("author").await, site.user("other").await);
         let title = format!("byline{}", site.sfx);
         site.pair(&title, (1, author, LIVE_STAGE_ID), other).await;
-        let context = as_viewer(&anonymous());
+        let context = as_viewer(&wider_anonymous());
         for by in WAYS {
             let fields = json!([{"field_name": "title"}, taking("author_id", by)]);
             let result = read(app, &site.gather(&title, true, fields), 10, 1, &context)
