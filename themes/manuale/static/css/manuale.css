@@ -213,10 +213,9 @@ a {
     border: 0.0625rem solid var(--control-border);
 }
 
-/* `compact` stays in view from 64rem, where it is one row of a fixed height
-   whose navigation scrolls rather than wraps, and the page's anchors land
-   below it. The bar of the main menu's tile is a second such row. A header
-   an owner gave more is as tall as what it holds, so it scrolls away. */
+/* `compact` stays in view from 64rem: a row of a fixed height whose
+   navigation scrolls, the main menu's bar a second one, and anchors land
+   below. With other tiles it scrolls away. */
 @media (min-width: 64rem) {
     :root:has(.theme-header--compact):not(:has(.region--navigation .tile:not(.menu-tile--main_nav), .region--header .tile:not(.tile--language_switcher))) {
         --ma-top: calc(var(--ma-header) + var(--ma-bar) + 1rem);
@@ -237,18 +236,13 @@ a {
             white-space: nowrap;
         }
 
-        & .main-nav ul {
+        & .main-nav :is(ul, li) {
             position: static;
             display: flex;
             flex-wrap: nowrap;
             gap: 1.25rem;
             padding: 0;
             border: 0;
-        }
-
-        & .main-nav li {
-            display: flex;
-            gap: 1.25rem;
         }
 
         & .main-nav li > a::after {

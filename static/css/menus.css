@@ -1,6 +1,5 @@
-/* The standard menus a tile draws (services::standard_menus), linked only on
-   a page with one. Colours are those of the place a menu stands in, in every
-   theme and scheme; the current page is marked by weight and a line too. */
+/* The standard menus a tile draws (services::standard_menus), in the colours
+   of the place they stand in. */
 .menu-tile ul {
     list-style: none;
     margin: 0;
@@ -72,8 +71,6 @@
         display: none;
     }
 
-    /* A link's own links open under it, by pointer or by keyboard; Escape
-       closes them (static/js/site-nav.js). */
     .main-nav__list > .main-nav__item--parent > a::after {
         content: "";
         width: 0.4em;
@@ -157,7 +154,6 @@
     margin-block-end: 1rem;
 }
 
-/* In the footer the row is aligned as the text beside it. */
 .site-footer .menu-row ul {
     display: block;
 }
