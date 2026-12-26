@@ -4866,6 +4866,7 @@ impl ItemService {
                 published: row.status == 1,
                 kind: row.kind,
                 used_by_viewable: false,
+                host_viewable: false,
             },
             stage,
             groups: GroupAccessFacts::none(),
