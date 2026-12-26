@@ -114,6 +114,11 @@ struct QueryResponse {
     plugin: String,
     created: i64,
     changed: i64,
+    /// The arguments the gather declares, as [`QuerySummary::arguments`]:
+    /// what the page builder editor offers for a gather it did not find in
+    /// the listed window.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arguments: Vec<String>,
 }
 
 /// A gather's page of results: the API's one list shape, and, for an access
@@ -558,6 +563,7 @@ async fn get_query(
     }
 
     Ok(Json(QueryResponse {
+        arguments: query.definition.declared_arguments().into_iter().collect(),
         query_id: query.query_id,
         label: query.label,
         description: query.description,

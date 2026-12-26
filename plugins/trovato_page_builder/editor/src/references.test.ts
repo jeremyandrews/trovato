@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { parseChoices } from "./data";
-import { gatherArgs, gatherId, gatherValue, puckField } from "./fields";
+import { gatherArgs, gatherChoice, gatherId, gatherValue, puckField, startItemSearch, withChoice } from "./fields";
+import type { Found } from "./fields";
 import type { FieldDefinition } from "./registry";
 
 describe("a gather reference's value", () => {
@@ -55,5 +56,58 @@ describe("a lens field", () => {
         { label: "Summary", value: "summary" },
       ],
     });
+  });
+});
+
+describe("an item search", () => {
+  /** A finder whose answers the test releases, one per search, in any order. */
+  function deferredFinder() {
+    const pending: Array<{ type: string; query: string; answer: (found: Found[]) => void }> = [];
+    const find = (type: string, query: string) =>
+      new Promise<Found[]>((answer) => pending.push({ type, query, answer }));
+    return { find, pending };
+  }
+
+  it("keeps the newest search's answer when an earlier one arrives late", async () => {
+    vi.useFakeTimers();
+    const { find, pending } = deferredFinder();
+    let shown: Found[] = [];
+    const set = (found: Found[]) => {
+      shown = found;
+    };
+    // A search of posts, then the content type changes to pages.
+    const cancelPosts = startItemSearch("post", "ru", set, find, 0);
+    vi.runAllTimers();
+    cancelPosts();
+    startItemSearch("page", "ru", set, find, 0);
+    vi.runAllTimers();
+    expect(pending.map((p) => p.type)).toEqual(["post", "page"]);
+    pending[1].answer([{ id: "p1", title: "A page" }]);
+    await Promise.resolve();
+    pending[0].answer([{ id: "x1", title: "A post" }]);
+    await Promise.resolve();
+    expect(shown).toEqual([{ id: "p1", title: "A page" }]);
+    vi.useRealTimers();
+  });
+
+  it("clears the results when the query is too short to search", () => {
+    let shown: Found[] = [{ id: "x1", title: "A post" }];
+    const find = vi.fn();
+    startItemSearch("post", "r", (found) => (shown = found), find, 0);
+    expect(shown).toEqual([]);
+    expect(find).not.toHaveBeenCalled();
+  });
+});
+
+describe("the gather choices", () => {
+  it("add a gather read on its own once, with its arguments", () => {
+    const listed = [gatherChoice({ query_id: "recent", label: "Recent" })];
+    const found = gatherChoice({ query_id: "by_tag", label: "By tag", arguments: ["tag"] });
+    expect(withChoice(listed, found)).toEqual([
+      { id: "recent", title: "Recent", arguments: [] },
+      { id: "by_tag", title: "By tag", arguments: ["tag"] },
+    ]);
+    expect(withChoice(withChoice(listed, found), found)).toHaveLength(2);
+    expect(withChoice(listed, null)).toBe(listed);
   });
 });

@@ -997,3 +997,24 @@ fn an_editor_sees_a_note_where_an_item_reference_past_the_limit_would_be() {
         assert_eq!(editor.matches(note).count(), 1, "{editor}");
     });
 }
+
+/// A gather read on its own lists its arguments, as the listing does: the
+/// editor reads a gather the listed window did not hold this way.
+#[test]
+fn a_gather_read_alone_lists_its_arguments() {
+    run_test(async {
+        let site = Site::new().await;
+        let gather = topic_gather(&site).await;
+        let response = app()
+            .request(
+                Request::get(format!("/api/v1/query/{gather}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["arguments"], json!(["topic"]), "{body}");
+    });
+}

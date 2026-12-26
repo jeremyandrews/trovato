@@ -2610,8 +2610,9 @@ pub async fn resolve_gather_reference(
 /// field access filter, as the gather's own "this item's field" value does:
 /// a field that is empty there, or hidden from `viewer`, makes the listing
 /// show its empty text, never every row. An argument the gather does not
-/// declare is not passed (the save refuses one). The values are bound
-/// parameters of the gather's query like any URL argument's.
+/// declare is not passed (the save refuses one). The values travel as any
+/// URL argument's do: typed filter values the query builder writes as
+/// escaped SeaQuery literals, never text spliced into SQL.
 pub async fn resolve_gather_reference_with(
     state: &AppState,
     viewer: &UserContext,

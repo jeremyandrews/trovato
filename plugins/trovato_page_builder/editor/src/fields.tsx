@@ -338,10 +338,69 @@ function ImageField(props: {
   );
 }
 
-type Found = { id: string; title: string };
+export type Found = { id: string; title: string };
 
 /** A gather the editor may list, with the arguments it declares. */
-type GatherChoice = { id: string; title: string; arguments: string[] };
+export type GatherChoice = { id: string; title: string; arguments: string[] };
+
+/** A gather as `/api/v1/queries` and `/api/v1/query/{id}` describe it. */
+type GatherDescription = { query_id: string; label: string; arguments?: string[] };
+
+/** The editor's choice for a gather the API described. */
+export function gatherChoice(q: GatherDescription): GatherChoice {
+  return { id: q.query_id, title: q.label, arguments: q.arguments ?? [] };
+}
+
+/**
+ * `choices` with `found` added once: the gather a stored reference names
+ * that the listed window did not hold, read on its own.
+ */
+export function withChoice(choices: GatherChoice[], found: GatherChoice | null): GatherChoice[] {
+  return found && !choices.some((c) => c.id === found.id) ? [...choices, found] : choices;
+}
+
+/**
+ * Search items of `type` whose title holds `query`, after `delayMs`, and
+ * give `setChoices` the answer. Returns the cancel the search's effect
+ * runs when the type or the query changes: an answer that arrives after it
+ * is dropped, so a slow answer to an earlier search never replaces a newer
+ * one. A query too short to search clears the results at once.
+ */
+export function startItemSearch(
+  type: string,
+  query: string,
+  setChoices: (found: Found[]) => void,
+  find: (type: string, query: string) => Promise<Found[]> = findItems,
+  delayMs = 200,
+): () => void {
+  if (!type || query.length < 2) {
+    setChoices([]);
+    return () => {};
+  }
+  let current = true;
+  const timer = setTimeout(() => {
+    find(type, query).then(
+      (found) => {
+        if (current) setChoices(found);
+      },
+      () => {
+        if (current) setChoices([]);
+      },
+    );
+  }, delayMs);
+  return () => {
+    current = false;
+    clearTimeout(timer);
+  };
+}
+
+/** The first items of `type` whose title holds `query`. */
+function findItems(type: string, query: string): Promise<Found[]> {
+  const params = new URLSearchParams({ type, q: query, per_page: "10" });
+  return fetch(`/api/v1/items/autocomplete?${params}`, { credentials: "same-origin" })
+    .then((r) => (r.ok ? r.json() : { data: [] }))
+    .then((page: { data: Found[] }) => page.data);
+}
 
 /** The id a stored gather reference names: its string, or its `id`. */
 export function gatherId(value: GatherReferenceValue | undefined | null): string {
@@ -376,18 +435,43 @@ function GatherReferenceField(props: {
   itemFields: Choice[];
 }) {
   const { label, value, onChange, readOnly, itemFields } = props;
-  const [choices, setChoices] = useState<GatherChoice[]>([]);
+  const [listed, setListed] = useState<GatherChoice[] | null>(null);
+  const [found, setFound] = useState<GatherChoice | null>(null);
   const id = gatherId(value);
   const args = gatherArgs(value);
+  const choices = withChoice(listed ?? [], found);
 
   useEffect(() => {
+    let current = true;
     fetch("/api/v1/queries?per_page=500", { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : { data: [] }))
-      .then((page: { data: Array<{ query_id: string; label: string; arguments?: string[] }> }) =>
-        setChoices(page.data.map((q) => ({ id: q.query_id, title: q.label, arguments: q.arguments ?? [] }))),
-      )
-      .catch(() => setChoices([]));
+      .then((page: { data: GatherDescription[] }) => {
+        if (current) setListed(page.data.map(gatherChoice));
+      })
+      .catch(() => {
+        if (current) setListed([]);
+      });
+    return () => {
+      current = false;
+    };
   }, []);
+
+  // A gather the reference names that the listed window does not hold is
+  // read on its own, so its arguments can still be given.
+  const missing = listed !== null && id !== "" && !listed.some((c) => c.id === id) && found?.id !== id;
+  useEffect(() => {
+    if (!missing) return;
+    let current = true;
+    fetch(`/api/v1/query/${encodeURIComponent(id)}`, { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((q: GatherDescription | null) => {
+        if (current && q?.query_id === id) setFound(gatherChoice(q));
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [missing, id]);
 
   const chosen = choices.find((c) => c.id === id);
   const setArg = (name: string, arg: GatherArgument) => onChange(gatherValue(id, { ...args, [name]: arg }));
@@ -508,17 +592,7 @@ function ItemReferenceField(props: {
   const [pickedType, setPickedType] = useState(itemType ?? itemTypes[0]?.value ?? "");
   const searchType = itemType ?? pickedType;
 
-  useEffect(() => {
-    if (!searchType || query.length < 2) return;
-    const timer = setTimeout(() => {
-      const params = new URLSearchParams({ type: searchType, q: query, per_page: "10" });
-      fetch(`/api/v1/items/autocomplete?${params}`, { credentials: "same-origin" })
-        .then((r) => (r.ok ? r.json() : { data: [] }))
-        .then((page: { data: Found[] }) => setChoices(page.data))
-        .catch(() => setChoices([]));
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [query, searchType]);
+  useEffect(() => startItemSearch(searchType, query, setChoices), [query, searchType]);
 
   return (
     <FieldLabel label={label} el="div">
