@@ -1500,8 +1500,8 @@ store), BG11u (stages for non content kinds).
    `file_managed.alt_text`. `trovato_media` needed no rewrite: BG15f had already
    taken its content type and its `tap_item_access` out, and its menu entry and
    eight permissions are the ones planned here.
-   Migrations: `20261231081404_media_public_uses.sql` and its index (additive),
-   and `20261231092523_incompatible_drop_file_reference.sql`.
+   Migrations: `20261231111112_media_public_uses.sql` and its index (additive),
+   and `20261231115523_incompatible_drop_file_reference.sql`.
    As built:
    - `item_reference` has a marker, `public_use`, on each row the count holds.
      The marker and the count change in one statement, so a write that is

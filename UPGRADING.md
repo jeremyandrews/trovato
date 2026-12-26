@@ -94,7 +94,6 @@ A theme with a page template of its own needs no change unless its header reads
 `menus_by_name.main` without looking at `main_menu_owned` or `main_menu`: it
 would then draw the menu beside the tile.
 
-
 ## Tile titles are second level headings, and `cell_width` has a grammar
 
 **Who this affects:** a site with tiles whose own HTML starts its headings at
