@@ -1987,7 +1987,7 @@ with roles and assignments optionally scoped to a site:
   site's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer site members`, `administer site settings` for
   the site's own settings (BG146), `administer site tiles` for its own tiles
-  (BG151), and `administer site group
+  (BG151), `administer site menus` for its own menus (BG79), and `administer site group
   types` for the site's own group types (BG65); not `administer group
   types`, which stays network only because a network group type reaches every
   site), `author` (create
@@ -3508,6 +3508,37 @@ site role may hold, opened the screens. Now:
 - **One name, one tile.** `tile` has no unique index, and existing installs may
   hold duplicates, so an add looks for the name and inserts under the lock
   default tiles are placed under (`theme::default_tiles::lock_names`).
+
+## What BG79 built: every site has its own main menu
+
+A hosted site without a `main` menu drew the network's plugin root entries as
+its navigation, whatever the operator had enabled, and its owner could not
+change that: only `administer site` opened the menu screens. Now:
+
+- **A menu is its links.** There is no menu row: a site has a `main` menu when
+  it has a `menu_link` row of that name. `seed_site_main_menu(site)`, a
+  database function, gives a site without one Home, the posts' page where the
+  site runs `trovato_blog`, and a `menu` tile in the `navigation` region.
+  Site creation calls it in its transaction, the migration `site_main_menu`
+  called it for every site there was, and `services::site_menu` calls it once
+  for the main site, recorded as `main_menu_seeded`. The migration cannot do
+  the last: a main site and a single site both have the default tenant.
+- **Drawn once.** The site remembers the tile in `theme_tiles_placed`, read
+  with the page's settings in the same statement. A page of a site that was
+  given it tells the header of no main menu, so every theme's template draws
+  none, and `menus_by_name` still has it for the tile and the sticky bar. A
+  site with a menu of its own from before was given no tile, and its header
+  draws it.
+- **No plugin entries.** In `host` mode `menus` and `menus_tree` are empty. A
+  single site, which has no such menu unless somebody makes one, keeps them.
+- **One permission**, `administer site menus`, seeded and granted as
+  `administer site tiles` was. On a site's own host a menu the site does not
+  have answers as nothing there, and so does a link of anywhere else.
+- **The seed yields.** Its links have ids made from the site and the path, so
+  an import that brings `main` links takes away exactly those
+  (`services::site_menu::Replacement`).
+- **Deleting a site.** `menu_link`, `tile` and `site_config` rows cascade from
+  `tenant`, as the other per site tables do, since every site has some now.
 
 ## What BG85h built: a site's own static files
 

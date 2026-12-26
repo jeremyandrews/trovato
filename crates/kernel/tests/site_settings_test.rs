@@ -847,9 +847,16 @@ fn a_sites_form_reaches_no_network_setting_and_no_other_site() {
         saved(&owner.post(PATH, body).await);
         assert_eq!(
             rows_of(app, a.tenant).await,
-            BTreeMap::from([("site_name".to_string(), json!("Only this one"))])
+            BTreeMap::from([
+                ("site_name".to_string(), json!("Only this one")),
+                ("theme_tiles_placed".to_string(), json!(["main_menu"])),
+            ])
         );
-        assert_eq!(rows_of(app, b.tenant).await, BTreeMap::new());
+        // What every site is made with: the tile that draws its main menu.
+        assert_eq!(
+            rows_of(app, b.tenant).await,
+            BTreeMap::from([("theme_tiles_placed".to_string(), json!(["main_menu"]))])
+        );
         assert_eq!(rows_of(app, DEFAULT_TENANT_ID).await, before);
         // The tool has no such input at all.
         for extra in ["tenant_id", "site", "user_registration", "items_per_page"] {

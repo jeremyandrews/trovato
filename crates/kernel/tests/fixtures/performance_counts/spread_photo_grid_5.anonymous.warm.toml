@@ -32,9 +32,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_photo_grid_5.anonymous.warm".statements."select:tile:d8c5d665"]
+["spread_photo_grid_5.anonymous.warm".statements."select:tile:ce02dcc8"]
 count = 1
-sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
+sql = "select * from tile where stage_id = $? and status = ? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ?)::uuid) order by weight asc, label asc"
 
 ["spread_photo_grid_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1

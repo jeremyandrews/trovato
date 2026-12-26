@@ -957,6 +957,11 @@ impl DirectConfigStorage {
                 .import_switch(serde_json::from_value(value.clone())?)
                 .await;
         }
+        // The tiles a site was ever given: a set written before one was given
+        // does not take it back, or the next page would think it never was.
+        if key == crate::theme::default_tiles::PLACED_KEY {
+            return crate::theme::default_tiles::remember(&self.pool, value).await;
+        }
         sqlx::query(
             r#"
             INSERT INTO site_config (tenant_id, key, value, updated)
@@ -2205,11 +2210,14 @@ impl DirectConfigStorage {
     }
 
     async fn list_tiles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows: Vec<crate::models::tile::Tile> =
-            sqlx::query_as("SELECT * FROM tile ORDER BY region, weight")
-                .fetch_all(&self.pool)
-                .await
-                .context("failed to list tiles")?;
+        let rows: Vec<crate::models::tile::Tile> = sqlx::query_as(sqlx::AssertSqlSafe(
+            crate::services::site_menu::without_seeded_tiles(
+                "SELECT * FROM tile WHERE true /*SEEDED*/ ORDER BY region, weight",
+            ),
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list tiles")?;
         Ok(rows.into_iter().map(ConfigEntity::Tile).collect())
     }
 
@@ -2278,11 +2286,14 @@ impl DirectConfigStorage {
     }
 
     async fn list_menu_links(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows: Vec<crate::models::MenuLink> =
-            sqlx::query_as("SELECT * FROM menu_link ORDER BY menu_name, weight")
-                .fetch_all(&self.pool)
-                .await
-                .context("failed to list menu links")?;
+        let rows: Vec<crate::models::MenuLink> = sqlx::query_as(sqlx::AssertSqlSafe(
+            crate::services::site_menu::without_seeded_links(
+                "SELECT * FROM menu_link WHERE true /*SEEDED*/ ORDER BY menu_name, weight",
+            ),
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list menu links")?;
         Ok(rows.into_iter().map(ConfigEntity::MenuLink).collect())
     }
 }

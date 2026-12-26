@@ -394,7 +394,7 @@ administrator property to open these screens.
 | `/system/ajax` | POST | `administer site` (until B71 Part 4; see below) |
 | `/admin/structure/types` and all its field, search and field access routes | GET, POST | `administer site` |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
-| `/admin/structure/menus` and all its link routes | GET, POST | `administer site` |
+| `/admin/structure/menus` and all its link routes, and the item form's menu settings | GET, POST | `administer site`; on a site's own host `administer site menus`, over that site's own menus only |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
 | `/admin/structure/tiles` and all its routes | GET, POST | `administer site`; on a site's own host `administer site tiles`, over that site's own tiles only |
 | `/admin/structure/aliases` and all its routes | GET, POST | `administer site` |

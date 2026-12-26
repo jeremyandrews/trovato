@@ -58,6 +58,43 @@ plugins and scripts for `file_reference` and `alt_text`. A plugin that lists
 instead. A configuration set may keep `alt_text` in a `file.*.yml`: it gives an
 image its first alternative text, and never replaces what its media item says.
 
+## Every hosted site has its own main menu
+
+**Who this affects:** a network that hosts sites (`TENANT_RESOLUTION_METHOD=host`).
+A single site is not changed.
+
+**What changed:**
+
+- The entries plugins register are no longer shown as a hosted site's main
+  navigation, on any site or on the main site. A site shows the links of its
+  own `main` menu.
+- The upgrade gave every site without a `main` menu one: Home, and the posts at `/blog`
+  where the site runs `trovato_blog`, in a tile in the Navigation region. A site that
+  has a `main` menu is not touched, even one whose links are all hidden. The
+  main site is given the same when the first new server starts.
+- Every site's `owner` role holds `administer site menus`, which opens
+  **Structure > Menus** on the site's own host.
+
+**How to find out whether that is you:** this lists the sites without a `main`
+menu, which show the plugins' entries today and will show the new one:
+
+```sql
+SELECT machine_name FROM tenant t
+WHERE NOT EXISTS (SELECT 1 FROM menu_link m
+                  WHERE m.tenant_id = t.id AND m.menu_name = 'main');
+```
+
+**What to do:** nothing is required. To keep a link a plugin supplied, add it
+to the site's menu. While servers of the previous release still run beside the
+migrated database, a site just given its menu shows it twice, in the header and
+in the tile; that ends when they stop. A site created by one of them during
+those minutes has no menu, and its owner adds the first link.
+
+A theme with a page template of its own needs no change unless its header reads
+`menus_by_name.main` without looking at `main_menu_owned` or `main_menu`: it
+would then draw the menu beside the tile.
+
+
 ## Tile titles are second level headings, and `cell_width` has a grammar
 
 **Who this affects:** a site with tiles whose own HTML starts its headings at

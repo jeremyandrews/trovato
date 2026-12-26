@@ -53,6 +53,7 @@ pub mod reserved_path;
 pub mod role;
 pub mod session_registry;
 pub mod site_items;
+pub mod site_menu;
 pub mod site_roles;
 pub mod site_settings;
 pub mod system_account;

@@ -130,6 +130,30 @@ pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> 
     Ok(())
 }
 
+/// Add `names`, an imported [`PLACED_KEY`], to what the default tenant's site
+/// was given.
+pub(crate) async fn remember(pool: &sqlx::PgPool, names: &serde_json::Value) -> anyhow::Result<()> {
+    let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
+    let imported: Vec<String> = serde_json::from_value(names.clone())
+        .map_err(|e| anyhow::anyhow!("{PLACED_KEY} must be a list of tile names: {e}"))?;
+    let mut tx = pool.begin().await?;
+    lock_names(&mut tx, tenant).await?;
+    let mut placed: Vec<String> =
+        crate::models::SiteConfig::get_own_for_tenant(&mut *tx, PLACED_KEY, tenant)
+            .await?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+    for name in imported {
+        if !placed.contains(&name) {
+            placed.push(name);
+        }
+    }
+    crate::models::SiteConfig::set_in(&mut *tx, PLACED_KEY, serde_json::json!(placed), tenant)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
