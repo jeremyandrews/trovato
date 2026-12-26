@@ -32,9 +32,9 @@ cannot be undone by putting the old version back.
 - A file a public page uses is served after one read of the database, where it
   took two. This takes effect for the files you have when you run the second
   command below.
-- The accessibility report lists the images that content uses and nobody has
-  described. An image marked decorative, and an upload nothing uses, are no
-  longer listed.
+- The accessibility report lists the images of the media library that nobody has
+  described. An image marked decorative, and an upload with no media item yet,
+  are no longer listed.
 - Deleting a media item that a page uses leaves the page without its file until
   the page is saved again, which gives the file a new media item.
 

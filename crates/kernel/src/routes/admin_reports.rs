@@ -930,8 +930,9 @@ async fn accessibility_report(State(state): State<AppState>, session: Session) -
     };
     let viewer = super::helpers::user_context_for(&state, &user).await;
 
-    // An image nobody has described. One marked decorative has its answer, and
-    // one no item uses is not shown anywhere yet.
+    // An image nobody has described, whether or not an item uses it yet. One
+    // marked decorative has its answer; a file only an earlier revision of its
+    // media item shows is not asked about.
     let undescribed = format!(
         "FROM file_managed f JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
          WHERE f.filemime LIKE 'image/%' AND {} IS NULL AND {}{}",

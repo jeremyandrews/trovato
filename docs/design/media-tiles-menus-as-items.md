@@ -1529,8 +1529,9 @@ store), BG11u (stages for non content kinds).
      replaces words its media item has.
    - Deleting a media item that is in use leaves its file with no owner until
      the item that uses it is saved again. BG15j refuses that delete.
-   - The accessibility report lists the images content uses that nobody has
-     described. A decorative one is no longer listed.
+   - The accessibility report lists the image media items nobody has described,
+     used or not. A decorative one, and an upload with no media item, are no
+     longer listed.
    The plan of both parts:
    Scope: file and derivative serving through `media_id`, the media view rule
    and `item_reference` (the `media_public_uses` fast path, then the exact
