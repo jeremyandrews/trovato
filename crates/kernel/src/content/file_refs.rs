@@ -298,19 +298,34 @@ pub(crate) async fn load_type_checks(
 /// the item now references out of `Temporary`, on the caller's connection, so
 /// it commits or rolls back with the item write it belongs to.
 ///
-/// Three statements whatever the number of files: delete the item's rows,
-/// insert one per managed file matching a URI or an id, promote the referenced
-/// temporary files.
+/// Three statements whatever the number of files: delete the rows of files the
+/// item no longer names, insert one per managed file matching a URI or an id,
+/// promote the referenced temporary files.
+///
+/// The insert locks each file the item takes that no media item owns, as
+/// [`crate::content::media::adopt_files`] does before it gives a file one. So
+/// of a write that takes a file in its text and one that gives the same file
+/// its media item, the second to come waits for the first: either the file's
+/// owner is read by the write's own references, or the write's row here is read
+/// by the adoption. A file the item already had is not locked: its row here is
+/// one the adoption reads, and it then waits for the item's own row, which this
+/// write holds.
 pub(crate) async fn sync_item_file_references(
     conn: &mut PgConnection,
     item_id: Uuid,
     refs: &FileReferences,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM file_reference WHERE item_id = $1")
-        .bind(item_id)
-        .execute(&mut *conn)
-        .await
-        .context("failed to clear file references")?;
+    sqlx::query(
+        "DELETE FROM file_reference fr WHERE fr.item_id = $1 AND NOT EXISTS ( \
+             SELECT 1 FROM file_managed f WHERE f.id = fr.file_id \
+             AND (f.uri = ANY($2) OR f.id = ANY($3)) AND f.tenant_id = fr.tenant_id)",
+    )
+    .bind(item_id)
+    .bind(&refs.uris)
+    .bind(&refs.ids)
+    .execute(&mut *conn)
+    .await
+    .context("failed to clear file references")?;
     if refs.uris.is_empty() && refs.ids.is_empty() {
         return Ok(());
     }
@@ -319,9 +334,18 @@ pub(crate) async fn sync_item_file_references(
     // A file of another site than the item's is skipped, as a file that does
     // not exist is.
     sqlx::query(
-        "INSERT INTO file_reference (file_id, item_id, tenant_id) \
-         SELECT f.id, i.id, i.tenant_id FROM file_managed f JOIN item i ON i.id = $1 \
-         WHERE (f.uri = ANY($2) OR f.id = ANY($3)) AND f.tenant_id = i.tenant_id \
+        "WITH named AS MATERIALIZED ( \
+             SELECT f.id, i.tenant_id, f.media_id FROM file_managed f JOIN item i ON i.id = $1 \
+             WHERE (f.uri = ANY($2) OR f.id = ANY($3)) AND f.tenant_id = i.tenant_id \
+             AND NOT EXISTS (SELECT 1 FROM file_reference fr \
+                             WHERE fr.file_id = f.id AND fr.item_id = $1)), \
+         locked AS MATERIALIZED ( \
+             SELECT f.id FROM file_managed f \
+             WHERE f.id IN (SELECT id FROM named WHERE media_id IS NULL) \
+             ORDER BY f.id FOR NO KEY UPDATE) \
+         INSERT INTO file_reference (file_id, item_id, tenant_id) \
+         SELECT n.id, $1, n.tenant_id FROM named n \
+         WHERE (SELECT count(*) FROM locked) >= 0 \
          ON CONFLICT DO NOTHING",
     )
     .bind(item_id)

@@ -1,11 +1,12 @@
 //! The cache tag vocabulary, and the per-request collector that records what
 //! a response was built from.
 //!
-//! Four kinds of tag: [`SITE`] (added by the `edge_cache` middleware to
+//! Five kinds of tag: [`SITE`] (added by the `edge_cache` middleware to
 //! every response it marks public: menus, tiles, aliases, settings, theme
 //! and language all render on every page, so nothing else needs to ask for
 //! it), [`ITEMS`] (a response that ran a gather query), [`item_tag`] (one
-//! per item loaded while serving a response), and a display configuration's
+//! per item loaded while serving a response), [`file_tag`] (a file and every
+//! derivative of it), and a display configuration's
 //! (`lens:<item_type>.<lens>`, [`record_tag`]). [`record_item`] and
 //! [`record_items`] add to whichever collector [`scope`] opened for the
 //! current task; outside one (cron, the queue worker, a command line
@@ -28,6 +29,14 @@ pub const ITEMS: &str = "items";
 /// The tag for one item.
 pub fn item_tag(id: Uuid) -> String {
     format!("item:{id}")
+}
+
+/// The tag for the file stored at `uri`, carried by its own public answer and by
+/// each of its derivatives': the path of its address, percent encoded, so it
+/// holds no space or comma to be read as two tags.
+pub fn file_tag(uri: &str) -> String {
+    let path = uri.strip_prefix("local://").unwrap_or(uri);
+    format!("/files/{}", crate::services::image_style::encode_path(path))
 }
 
 tokio::task_local! {

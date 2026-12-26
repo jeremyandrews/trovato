@@ -124,7 +124,7 @@ CDN itself is not modeled.
 
 ## The tag vocabulary
 
-Three kinds of tag, carried in the configured tag header:
+Four kinds of tag, carried in the configured tag header:
 
 - `site`: every response this layer marks public carries it. Menus, tiles,
   aliases, site settings, the theme and the language all render on every
@@ -134,6 +134,10 @@ Three kinds of tag, carried in the configured tag header:
   when it reports no results).
 - `item:<uuid>`: one per item loaded while serving the response (an item
   page, a tile that shows a specific item).
+- `/files/<path>`: carried by an uploaded file's own answer and by each image
+  derivative made from it, when the answer is public. It is the only tag on
+  those answers, and they carry it whatever `EDGE_CACHE_S_MAXAGE`
+  is, because a CDN may keep a public file either way.
 
 The separator between tags follows the configured header's own convention,
 not one fixed choice: `Surrogate-Key` (the default) is whitespace separated,
@@ -156,6 +160,8 @@ reason: a page large enough to hit this cap may have already lost its own
 | Write | Tags purged |
 |---|---|
 | Item create, update, delete, revision delete, translation write | `item:<uuid>`, `items`; an update, a delete and a translation write also `site`, because a menu label mirrors its target's title (so while the page cache is on, such an edit evicts every stored page) |
+| Media item unpublished or deleted, or its author's account deleted | also `/files/<path>` of each file the media item holds, which covers the file and all its derivatives |
+| File deleted in the admin | `/files/<path>` of the file |
 | Comment create, update, delete | `item:<the commented item's uuid>`, `items` |
 | Tile create, update, delete | `site` |
 | Menu link write, URL alias write, config import of either | `site` |

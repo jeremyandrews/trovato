@@ -158,9 +158,16 @@ uploader, on Live and in the item's site. With no media type installed
 (`trovato_media` not enabled) a file stays a plain file. A media item's own
 source file is its own, never another media item's, and of a MIME type its
 source accepts. The usage of a media item is the item reference index: a
-`File` value names the media item owning its file. Media items are Live
+`File` value names the media item owning its file. When a file named before it
+had an owner gets one, `adopt_files` writes the references of every item that
+names it (from `file_reference`) in the same transaction, one write for each
+1,000 of them, so none of them loses the file. A write that takes such a file
+at the same moment waits for the other: both lock the file's row. Media items are Live
 only for now: a media item's save in a stage is refused, and every writer
-puts a new one on Live.
+puts a new one on Live. `file_managed.media_stage_id` is there for a
+replacement made in a stage; nothing sets it yet. Who may open a file follows
+from its media item: see
+[Serving](Design-Infrastructure.md#serving).
 
 The files of a site older than this were given their media items by the files
 move (BG15f, `UPGRADING.md`), so every permanent file has one. A site's items of

@@ -269,6 +269,24 @@ pub(crate) fn requested_range(headers: &HeaderMap) -> Option<crate::file::ByteRa
         .and_then(parse_range_header)
 }
 
+/// The cache tag header of a file's answer, or of one of its derivatives',
+/// when `cache_control` lets a shared cache keep it: the tag a write that
+/// takes the file down purges ([`crate::edge_cache::tags::file_tag`]), under
+/// the name the site's CDN reads.
+pub(crate) fn file_tag_header(
+    state: &AppState,
+    uri: &str,
+    cache_control: &str,
+) -> Option<(axum::http::HeaderName, String)> {
+    if !cache_control.starts_with("public") {
+        return None;
+    }
+    let name = state.runtime().edge_cache.tag_header.as_bytes();
+    axum::http::HeaderName::from_bytes(name)
+        .ok()
+        .map(|name| (name, crate::edge_cache::tags::file_tag(uri)))
+}
+
 /// Build the response for a [`FileStream`] already resolved against a
 /// request's range: `200` with the whole body when no `Range` header was
 /// understood, `206` with `Content-Range` when one was. Shared by the plain
@@ -463,22 +481,21 @@ async fn serve_uploaded_file(
                     "attachment"
                 };
 
-            stream_response(
-                stream,
-                range.is_some(),
-                vec![
-                    (axum::http::header::CONTENT_TYPE, content_type),
-                    (axum::http::header::CACHE_CONTROL, cache_control),
-                    (
-                        axum::http::header::CONTENT_DISPOSITION,
-                        disposition.to_string(),
-                    ),
-                    (
-                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                        "nosniff".to_string(),
-                    ),
-                ],
-            )
+            let tag = file_tag_header(&state, &uri, &cache_control);
+            let mut headers = vec![
+                (axum::http::header::CONTENT_TYPE, content_type),
+                (axum::http::header::CACHE_CONTROL, cache_control),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    disposition.to_string(),
+                ),
+                (
+                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                    "nosniff".to_string(),
+                ),
+            ];
+            headers.extend(tag);
+            stream_response(stream, range.is_some(), headers)
         }
         Err(e) => {
             if let Some(total) = is_range_not_satisfiable(&e) {
