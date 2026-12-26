@@ -377,7 +377,7 @@ button.form-submit,
     block-size: auto;
 }
 
-.front h2 {
+.front h2:not(.tile__title) {
     font-size: 1.75rem;
 }
 

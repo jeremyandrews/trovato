@@ -138,3 +138,7 @@ warn = "oklch(0.666 0.12 75)"
 error = "oklch(0.68 0.16 25)"
 diff-add = "oklch(0.24 0.04 145)"
 diff-del = "oklch(0.36 0.06 25)"
+
+# The widths its stylesheet lays the page out in, for the sizes of images.
+[page_layout]
+content_max = 736

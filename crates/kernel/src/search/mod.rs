@@ -394,7 +394,7 @@ impl SearchVisibility {
     /// themselves. The site rule's author placeholder is whatever the
     /// caller asked [`crate::content::ItemService`] to build it with. The
     /// content part of the site rule: the items that vouch are content (a
-    /// file served through its media item is later work).
+    /// media item is vouched for by them, `crate::access::files`).
     pub(crate) fn item_rule_sql(&self) -> String {
         if self.admin_bypass {
             return "TRUE".to_string();

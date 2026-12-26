@@ -79,6 +79,9 @@ pub struct ThemeInfo {
     /// The tiles it places on a site that first uses it (`[[tiles]]`): its
     /// own, not its base's.
     pub tiles: Vec<super::default_tiles::DefaultTile>,
+    /// How wide its page is and where its sidebars stand beside the content
+    /// (`[page_layout]`): its own, not its base's.
+    pub page_layout: super::page_layout::PageLayout,
     /// The theme directories its templates and static files are looked up
     /// in, the furthest base first and this theme last; empty for stock.
     #[serde(skip)]
@@ -110,6 +113,7 @@ impl ThemeInfo {
             schema: super::settings::ThemeSchema::default(),
             regions: super::regions::standard(),
             tiles: Vec::new(),
+            page_layout: super::page_layout::PageLayout::stock(),
             chain: Vec::new(),
         }
     }
@@ -213,6 +217,9 @@ struct Manifest {
     /// `[[tiles]]`: tiles placed on a site the first time it uses the theme.
     #[serde(default)]
     tiles: Vec<super::default_tiles::DefaultTile>,
+    /// `[page_layout]`: the widths its stylesheet lays the page out in.
+    #[serde(default)]
+    page_layout: super::page_layout::PageLayout,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens` (B478b).
     #[serde(flatten)]
     tokens: super::tokens::ManifestTokens,
@@ -333,6 +340,7 @@ pub fn discover_with_refusals(
                 schema: super::settings::ThemeSchema::default(),
                 regions: super::regions::standard(),
                 tiles: Vec::new(),
+                page_layout: manifest.page_layout.clone(),
                 chain: Vec::new(),
             };
             found.retain(|(t, _)| t.machine_name != machine_name);
@@ -435,6 +443,7 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
             let schema = manifest.settings()?.apply(&base_schema, base_is_stock)?;
             let regions = super::regions::combine(&base_regions, &manifest.regions)?;
             super::default_tiles::check(&manifest.tiles, &regions)?;
+            manifest.page_layout.check(&regions)?;
             let mut chain = base_chain;
             chain.extend(info.dir.clone());
             Ok(ThemeInfo {
