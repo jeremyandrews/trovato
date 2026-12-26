@@ -1,0 +1,6 @@
+name: partner_links
+label: Partner links
+description: The people we work with
+max_depth: 9
+link_types: []
+settings: {}
