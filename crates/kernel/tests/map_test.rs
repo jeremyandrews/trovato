@@ -628,10 +628,15 @@ msgstr "{hours} ore e {minutes} min"
 fn the_look_carries_a_route_and_says_its_time_in_two_languages() {
     use trovato_kernel::content::field_limits::FieldLimits;
     run_test(async {
+        // Building it loads the lens registry: in turn (see `LENSES`).
+        let lenses = LENSES.lock().await;
         let shared = common::shared_app().await;
+        drop(lenses);
         common::ensure_plugin_tables(shared, "trovato_locale");
         shared.ensure_plugin_enabled("trovato_locale").await;
-        let app = app(|_| {}).await;
+        // An app of its own: one built before the locale plugin was turned on
+        // has no translations.
+        let app = own_app(|_| {}).await;
         let kind = format!("b629_{}", &Uuid::now_v7().simple().to_string()[20..]);
         app.cleanup_content_type_on_exit(&kind);
         let fields = vec![
@@ -652,6 +657,7 @@ fn the_look_carries_a_route_and_says_its_time_in_two_languages() {
             .unwrap();
         let (pool, name) = (app.db.clone(), kind.clone());
         common::defer_cleanup(move || async move {
+            let _lenses = LENSES.lock().await;
             let _ = trovato_kernel::display::store::delete(&pool, &name, "full").await;
         });
         let lens: trovato_kernel::display::lens::LensConfig =
@@ -663,10 +669,17 @@ fn the_look_carries_a_route_and_says_its_time_in_two_languages() {
                 } },
             ] }))
             .expect("the lens");
+        let lenses = LENSES.lock().await;
         trovato_kernel::display::store::save(&app.db, &kind, "full", &lens, &fields)
             .await
             .unwrap()
             .expect("a valid lens");
+        // As in `types`: every watcher's load has read the lens.
+        assert!(
+            trovato_kernel::cache::generation::settled(std::time::Duration::from_secs(120)).await,
+            "the cache generation watchers did not act on the lens change"
+        );
+        drop(lenses);
         let place = item(
             &app,
             &kind,
