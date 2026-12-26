@@ -1148,3 +1148,23 @@ fn a_new_link_appears_in_the_rendered_navigation_without_a_restart() {
             .unwrap();
     });
 }
+
+/// Off a hosted site a menu can still be started from its first link, and a
+/// name no menu could have is not found before anything is typed.
+#[test]
+fn the_link_form_opens_only_for_a_name_a_menu_can_have() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_session(app).await;
+        for (menu, status) in [
+            (fresh_menu(), StatusCode::OK),
+            ("Partner-Links".to_string(), StatusCode::NOT_FOUND),
+        ] {
+            let path = format!("/admin/structure/menus/{menu}/add");
+            let response = app
+                .request_with_cookies(Request::get(path).body(Body::empty()).unwrap(), &cookies)
+                .await;
+            assert_eq!(response.status(), status, "{menu}");
+        }
+    });
+}

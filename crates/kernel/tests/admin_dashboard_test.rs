@@ -277,7 +277,7 @@ fn who_can_do_this_names_the_permission_and_the_roles_holding_it() {
         );
 
         // A role holding the menus page's permission, with one member.
-        let (member, _) = common::user_holding(app, "dbrole", &["administer site"]).await;
+        let (member, _) = common::user_holding(app, "dbrole", &["administer menus"]).await;
         forget(app, member);
         let roles = trovato_kernel::models::Role::get_user_roles(&app.db, member)
             .await
@@ -295,7 +295,7 @@ fn who_can_do_this_names_the_permission_and_the_roles_holding_it() {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("Who can open Menus</h1>"), "{html}");
-        assert!(html.contains("Menus needs the permission “administer site”."));
+        assert!(html.contains("Menus needs the permission “administer menus”."));
         assert!(html.contains(&format!(
             r#"<a href="/admin/people/roles/{}/edit">{}</a>"#,
             role.id, role.name

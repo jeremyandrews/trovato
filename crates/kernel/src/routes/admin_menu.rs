@@ -382,8 +382,8 @@ fn unread(e: &anyhow::Error) -> Response {
 /// called `name` for them to put links in, and that menu.
 ///
 /// On a site's own host a menu is one the site has: any other name answers as
-/// nothing there, whichever site has it. Elsewhere any name does, which is how
-/// the network's administrator could always start a new menu.
+/// nothing there, whichever site has it. Elsewhere a name no menu has will do
+/// when a menu could have it (`menu_edit::takes_links`).
 async fn require_menu(
     state: &AppState,
     session: &Session,
@@ -392,8 +392,11 @@ async fn require_menu(
     let user = require_permission(state, session, permission_here()).await?;
     match Menu::find(state.db(), name).await {
         Ok(Some(menu)) => Ok((user, menu)),
-        Ok(None) if site().is_none() => Ok((user, Menu::named(name, name))),
-        Ok(None) => Err(render_not_found()),
+        Ok(None) => match menu_edit::takes_links(state.db(), name).await {
+            Ok(true) => Ok((user, Menu::named(name, name))),
+            Ok(false) => Err(render_not_found()),
+            Err(e) => Err(unread(&e)),
+        },
         Err(e) => Err(unread(&e)),
     }
 }
@@ -423,6 +426,9 @@ fn in_order(mut errors: Vec<ValidationError>, fields: &[&str]) -> Vec<Validation
 
 /// A write the form's own check let through and the tool did not run: the
 /// errors to show the form again with, or the page to answer with.
+// The refusal is the page's own response; boxing it would only be unboxed by
+// the handler that returns it.
+#[allow(clippy::result_large_err)]
 fn unsaved(error: &ToolError, what: &'static str) -> Result<Vec<ValidationError>, Response> {
     match error {
         ToolError::NotFound { .. } => Err(render_not_found()),

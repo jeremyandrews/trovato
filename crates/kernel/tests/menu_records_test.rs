@@ -618,7 +618,10 @@ fn a_menu_in_use_is_not_deleted() {
         let delete = || async {
             let page = owner.page(&address).await;
             assert!(form_in(&page, MENU_DELETE_FORM).is_none(), "{page}");
-            (page, a.tool("menu_delete", json!({ "name": "hours" })).await)
+            (
+                page,
+                a.tool("menu_delete", json!({ "name": "hours" })).await,
+            )
         };
 
         let late = owner.post(&address, &opened).await;
@@ -626,6 +629,13 @@ fn a_menu_in_use_is_not_deleted() {
         assert!(late.body.contains("1 link"), "{}", late.body);
         let (page, tool) = delete().await;
         assert!(page.contains("1 link"), "{page}");
+        // Which stage it is on, since the menu's own page shows Live alone.
+        let label: String = sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
+            .bind(stage)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        assert!(page.contains(&label), "{page}");
         let refused = format!("{:?}", tool.expect_err("it has a link"));
         assert!(refused.contains("1 link"), "{refused}");
 
@@ -710,6 +720,17 @@ fn a_link_gives_its_menu_a_record() {
             "By model",
             "a label made of the name"
         );
+        // A tile that shows a menu gives it a record too.
+        sqlx::query(
+            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, created, \
+             changed, tenant_id) VALUES (gen_random_uuid(), 'raw', 'Raw', 'sidebar', 'menu', \
+             '{\"menu_name\": \"shown\"}', 0, 0, $1)",
+        )
+        .bind(a.tenant)
+        .execute(db)
+        .await
+        .unwrap();
+        assert_eq!(record(a.tenant, "shown").await.unwrap().0, "Shown");
         // The owner finds the menu a plugin's name was given to.
         assert!(a.owner().await.page(MENUS).await.contains("By hand"));
     });
@@ -946,6 +967,8 @@ fn every_write_takes_the_same_addresses() {
             "javascript:alert(1)",
             " JavaScript:alert(1)",
             "data:text/html,x",
+            "java\tscript:alert(1)",
+            "java\nscript:alert(1)",
         ] {
             let raw = sqlx::query(
                 "INSERT INTO menu_link (id, menu_name, path, title, created, changed, tenant_id) \
@@ -980,7 +1003,10 @@ fn a_link_that_leaves_the_site_is_drawn_as_written() {
         }
         let page = Browser::anonymous(&a.host).page("/").await;
         // Past the site's name in the header, which links to `/` as well.
-        let page = page.split("tile-menu__list").nth(1).expect("the menu's tile");
+        let page = page
+            .split("tile-menu__list")
+            .nth(1)
+            .expect("the menu's tile");
         for path in [
             "https://example.com/",
             "https://example.com/blog",
@@ -1383,5 +1409,25 @@ fn an_export_without_menu_records_still_imports() {
             "Partner links"
         );
         assert_eq!(links(a.tenant, "partner_links").await.len(), 1);
+    });
+}
+
+/// A menu file the table could not hold is refused before anything of the set
+/// is written.
+#[test]
+fn a_menu_file_that_does_not_fit_stores_nothing() {
+    run_test(async {
+        let a = seed_site("bg100fit").await;
+        let dir = tempfile::tempdir().unwrap();
+        write_link(dir.path(), "fits", "/fits");
+        std::fs::write(
+            dir.path().join("menu.long.yml"),
+            format!("name: {}\nlabel: Long\n", "l".repeat(65)),
+        )
+        .unwrap();
+        import_into(&a.machine, dir.path())
+            .await
+            .expect_err("too long a name");
+        assert_eq!(records(&app().db, a.tenant).await, ["main"]);
     });
 }

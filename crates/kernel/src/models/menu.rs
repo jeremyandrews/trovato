@@ -229,22 +229,25 @@ impl Menu {
         Ok(done.rows_affected() > 0)
     }
 
-    /// What uses the menu `name` of here, on any stage: how many links it has
-    /// and the labels of the tiles that name it. A `menu` tile that names no
-    /// menu shows `main`.
+    /// What uses the menu `name` of here, on any stage. A `menu` tile that
+    /// names no menu shows `main`.
     ///
     /// # Errors
     ///
     /// When it cannot be read.
-    pub async fn uses<'e, E>(db: E, name: &str) -> Result<(i64, Vec<String>)>
+    pub async fn uses<'e, E>(db: E, name: &str) -> Result<MenuUses>
     where
         E: sqlx::PgExecutor<'e>,
     {
         sqlx::query_as(
-            "SELECT (SELECT count(*) FROM menu_link WHERE tenant_id = $1 AND menu_name = $2), \
+            "SELECT (SELECT count(*) FROM menu_link WHERE tenant_id = $1 AND menu_name = $2) \
+                 AS links, \
+             ARRAY(SELECT DISTINCT s.label::text FROM menu_link l \
+                   JOIN category_tag s ON s.id = l.stage_id \
+                   WHERE l.tenant_id = $1 AND l.menu_name = $2 ORDER BY 1) AS stages, \
              ARRAY(SELECT label::text FROM tile WHERE tenant_id = $1 AND tile_type = 'menu' \
                    AND COALESCE(NULLIF(config->>'menu_name', ''), 'main') = $2 \
-                   ORDER BY label, id)",
+                   ORDER BY label, id) AS tiles",
         )
         .bind(write_tenant())
         .bind(name)
@@ -252,4 +255,15 @@ impl Menu {
         .await
         .context("failed to read what uses a menu")
     }
+}
+
+/// What uses a menu ([`Menu::uses`]).
+#[derive(Debug, sqlx::FromRow)]
+pub struct MenuUses {
+    /// How many links it has.
+    pub links: i64,
+    /// The labels of the stages those links are on.
+    pub stages: Vec<String>,
+    /// The labels of the tiles that show it.
+    pub tiles: Vec<String>,
 }

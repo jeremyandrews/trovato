@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::i18n::UiMessage;
 use crate::menu::link_path;
-use crate::models::menu::is_standard;
+use crate::models::menu::{MenuUses, is_standard};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateMenuLink, Menu, MenuLink, UpdateMenuLink};
 use crate::routes::helpers::{MACHINE_NAME_ERROR, is_valid_machine_name};
@@ -35,8 +35,8 @@ pub const CORE_PLUGIN: &str = "core";
 
 /// The longest machine name, label, title and description a menu or a link
 /// may have.
-const NAME_MAX: usize = 64;
-const LABEL_MAX: usize = 255;
+pub(crate) const NAME_MAX: usize = 64;
+pub(crate) const LABEL_MAX: usize = 255;
 const DESCRIPTION_MAX: usize = 1000;
 
 /// The key of a content type's settings that names the menus its item form
@@ -291,30 +291,36 @@ where
                 .arg("menu", &menu.label),
         ));
     }
-    let (links, tiles) = Menu::uses(db, &menu.name).await?;
+    let MenuUses {
+        links,
+        stages,
+        tiles,
+    } = Menu::uses(db, &menu.name).await?;
     if links == 0 && tiles.is_empty() {
         return Ok(None);
     }
     let tile_names = tiles.join(", ");
     let message = if tiles.is_empty() {
-        UiMessage::new("{menu} still has {count} link, on the site or on a stage. Delete it first.")
+        UiMessage::new("{menu} still has {count} link, on this stage: {stages}. Delete it first.")
             .plural(
-                "{menu} still has {count} links, on the site or on a stage. Delete them first.",
+                "{menu} still has {count} links, on these stages: {stages}. Delete them first.",
                 links,
             )
+            .arg("stages", stages.join(", "))
     } else if links == 0 {
         UiMessage::new("{menu} is still shown by a tile: {tiles}. Delete the tile first.")
             .arg("tiles", tile_names)
     } else {
         UiMessage::new(
-            "{menu} still has {count} link, on the site or on a stage, and is shown by a tile: \
-             {tiles}. Delete them first.",
+            "{menu} still has {count} link, on this stage: {stages}. It is also shown by a \
+             tile: {tiles}. Delete them first.",
         )
         .plural(
-            "{menu} still has {count} links, on the site or on a stage, and is shown by a tile: \
-             {tiles}. Delete them first.",
+            "{menu} still has {count} links, on these stages: {stages}. It is also shown by a \
+             tile: {tiles}. Delete them first.",
             links,
         )
+        .arg("stages", stages.join(", "))
         .arg("tiles", tile_names)
     };
     Ok(Some(message.arg("menu", &menu.label)))

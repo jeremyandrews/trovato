@@ -33,8 +33,17 @@ again:
 
 ```sql
 SELECT id, menu_name, path FROM menu_link
-WHERE path !~ '^/([^/]|$)' AND path !~* '^(https?://|mailto:)';
+WHERE path !~* '^(/([^/]|$)|https?://[^/?#]|mailto:[^@?]+@[^?])'
+   OR path ~ '[[:space:][:cntrl:]\\]'
+   OR path ~* '(^|[/?#])(\.|%2e)(\.|%2e)([/?#]|$)';
 ```
+
+Give each one an address the form takes, or delete it.
+
+A menu with the machine name `add` keeps working, but its list of links can no
+longer be opened, because that address now adds a menu. If a plugin of your own
+made a table named `menu`, rename it before the upgrade: the kernel makes one of
+that name.
 
 ## Every hosted site has its own main menu
 

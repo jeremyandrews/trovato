@@ -20,21 +20,26 @@ The `menu` table holds one row per menu of a site.
 The links stay in `menu_link` and name their menu in `menu_name`. There is no
 foreign key; three rules keep the two together:
 
-- **A link always has a menu.** A trigger on `menu_link` makes the record when
-  a link is written to a menu without one, whatever wrote it: a new site's
+- **A link always has a menu, and so does a tile that shows one.** A trigger on
+  `menu_link`, and one on `tile`, makes the record when a menu without one is
+  named, whatever wrote it: a new site's
   seed, a config import, a plugin's own statement, or the previous release
   running beside this one during an upgrade. The label is then the name made
   readable: `partner_links` becomes "Partner links".
 - **A menu in use is not deleted.** While it has a link on any stage, or a tile
   on any stage names it, the delete is refused and the refusal says which. A
-  link being written holds the record until it is committed, so neither can
-  slip past the other.
+  link or a tile being written holds the record until it is committed, so
+  neither can slip past a delete.
 - **The standard menus are always there**: offered with no record, and never
   deleted.
 
 A config export writes each menu as `menu.<name>.yml`, and an import reads the
 menus before the tiles and the links. A set from before menus were records
 still loads: its links make their menus.
+
+An export of a whole network (without `--site`) holds the main site's menus. Its
+links and tiles name no site, so a hosted site's menus are exported with
+`--site`, like everything else that is that site's own.
 
 ## Where a link may lead
 

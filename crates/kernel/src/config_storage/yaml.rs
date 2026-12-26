@@ -3929,8 +3929,15 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
         }
         entity_types::MENU => {
             let menu: Menu = serde_yml::from_str(content).context("invalid menu YAML")?;
-            if menu.name.is_empty() || menu.label.trim().is_empty() || menu.max_depth < 1 {
-                anyhow::bail!("a menu needs a name, a label and a max_depth of at least 1");
+            // What the table takes, asked before anything is written.
+            use crate::services::menu_edit::{LABEL_MAX, NAME_MAX};
+            let fits =
+                |text: &str, max: usize| !text.trim().is_empty() && text.chars().count() <= max;
+            if !fits(&menu.name, NAME_MAX) || !fits(&menu.label, LABEL_MAX) || menu.max_depth < 1 {
+                anyhow::bail!(
+                    "a menu needs a name of at most {NAME_MAX} characters, a label of at most \
+                     {LABEL_MAX} and a max_depth of at least 1"
+                );
             }
             Ok(ParsedFile::plain(ConfigEntity::Menu(menu)))
         }
