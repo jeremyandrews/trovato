@@ -1350,8 +1350,10 @@ fn a_malformed_item_deletion_fails_the_publish_and_stays_recorded() {
     });
 }
 
-/// A staged alias the editor skips stays on its stage even when the same
-/// publish deletes the item it points at.
+/// A staged alias the editor skips does not stop the publish that deletes the
+/// item it points at. Since an item's addresses are its own (BG15x:
+/// `url_alias.item_id` references the item, `ON DELETE CASCADE`), the alias
+/// goes with its item; the other stage's alias at the same path stays.
 #[test]
 fn a_skipped_alias_to_a_deleted_item_stays_on_its_stage() {
     run_test(async {
@@ -1393,7 +1395,15 @@ fn a_skipped_alias_to_a_deleted_item_stays_on_its_stage() {
                 .fetch_one(&app.db)
                 .await
                 .expect("count staged aliases");
-        assert_eq!(on_stage, 1, "the skipped alias should stay on its stage");
+        assert_eq!(on_stage, 0, "the skipped alias went with its item");
+        let elsewhere: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM url_alias WHERE alias = $1 AND stage_id = $2")
+                .bind(&path)
+                .bind(stage_b)
+                .fetch_one(&app.db)
+                .await
+                .expect("count the other stage's aliases");
+        assert_eq!(elsewhere, 1, "the other stage's alias stays");
 
         cleanup_after_publish(
             app,
