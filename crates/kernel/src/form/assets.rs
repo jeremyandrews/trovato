@@ -6,10 +6,13 @@
 //! nothing attached to. A library is defined once here and the form renderer
 //! attaches it wherever a form contains the widget, on any page.
 //!
-//! Every third party script is pinned to a version and carries a `sha384`
-//! integrity hash, rendered with `crossorigin="anonymous"`: the browser
-//! refuses the file if the CDN ever serves different bytes. Kernel scripts are
-//! files under `/static/js/`, so `script-src` needs no inline allowance.
+//! Every script is a file under `/static/js/`, so `script-src` names no other
+//! origin and needs no inline allowance. A third party script is vendored
+//! under `/static/js/vendor/` (its version and licence are in the
+//! `LICENCES.md` beside it) and still carries its upstream `sha384` integrity
+//! hash, so a changed file is refused by the browser and by a test here. It
+//! once loaded from `cdn.jsdelivr.net`, which serves any file of any npm
+//! package, so the policy allowed any script there (B364).
 
 use serde::Serialize;
 
@@ -18,9 +21,9 @@ use super::{ElementType, Form};
 /// One script of a library.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Script {
-    /// The script URL: `/static/js/…` or a pinned `https://cdn.jsdelivr.net/…`.
+    /// The script URL, always under `/static/js/`.
     pub src: &'static str,
-    /// The Subresource Integrity hash, required for a third party script.
+    /// The Subresource Integrity hash, required for a vendored script.
     pub integrity: Option<&'static str>,
 }
 
@@ -61,7 +64,7 @@ const fn local(src: &'static str) -> Script {
     }
 }
 
-const fn pinned(src: &'static str, integrity: &'static str) -> Script {
+const fn vendored(src: &'static str, integrity: &'static str) -> Script {
     Script {
         src,
         integrity: Some(integrity),
@@ -79,36 +82,36 @@ pub const LIBRARIES: &[Library] = &[
         name: "block_editor",
         css: &["/static/css/block-editor.css"],
         js: &[
-            pinned(
-                "https://cdn.jsdelivr.net/npm/@editorjs/editorjs@2.31.5/dist/editorjs.umd.js",
+            vendored(
+                "/static/js/vendor/editorjs/editorjs-2.31.5.umd.js",
                 "sha384-E5/pEEMYAvyHFTy440KAFTq7BNCQE989b8o0GU2oN7U8ZtTCBxLY7yqUOLrhEMtm",
             ),
-            pinned(
-                "https://cdn.jsdelivr.net/npm/@editorjs/header@2.8.8/dist/header.umd.js",
+            vendored(
+                "/static/js/vendor/editorjs/header-2.8.8.umd.js",
                 "sha384-Oqp44fezQQlSFZnzotJupLkUgQK/KUQ3B+zKVhSGETp1RMpT+sg5kkAOgtuFkMRj",
             ),
-            pinned(
-                "https://cdn.jsdelivr.net/npm/@editorjs/list@1.9.0/dist/list.umd.js",
+            vendored(
+                "/static/js/vendor/editorjs/list-1.9.0.umd.js",
                 "sha384-pt2axkhrlqv09EbFmJffXfINJyTZxEnHXulBal/0IZoIT/DIjN9Q8pxYzvJmol8z",
             ),
-            pinned(
-                "https://cdn.jsdelivr.net/npm/@editorjs/quote@2.7.6/dist/quote.umd.js",
+            vendored(
+                "/static/js/vendor/editorjs/quote-2.7.6.umd.js",
                 "sha384-z43sl0T5c0VaZ0qANtyMgguU+QmuuzTmE4lWCjGDs2IgVrbQn6ycdbCwemISQxug",
             ),
-            pinned(
-                "https://cdn.jsdelivr.net/npm/@editorjs/code@2.9.4/dist/code.umd.js",
+            vendored(
+                "/static/js/vendor/editorjs/code-2.9.4.umd.js",
                 "sha384-pmKzfNHAxgIHBx/Nzm5HVAQyKQwkM/Mpcm2NSVPojR03VCm4g2kYBgzY9FsE4cXa",
             ),
-            pinned(
-                "https://cdn.jsdelivr.net/npm/@editorjs/image@2.10.3/dist/image.umd.js",
+            vendored(
+                "/static/js/vendor/editorjs/image-2.10.3.umd.js",
                 "sha384-x+8X+am+peBvhMXyUZDpid1xuh/eJzrRGmPT7082F3Q4BL+GFvqjtx+b/MavaMhc",
             ),
-            pinned(
-                "https://cdn.jsdelivr.net/npm/@editorjs/delimiter@1.4.2/dist/delimiter.umd.js",
+            vendored(
+                "/static/js/vendor/editorjs/delimiter-1.4.2.umd.js",
                 "sha384-JxFg+sowMd+b7DsI8bCOvXPDtHPiIjXxSMk9WXaGWpDtSwzzMIb+tGwkaAh9qMgB",
             ),
-            pinned(
-                "https://cdn.jsdelivr.net/npm/@editorjs/embed@2.8.0/dist/embed.umd.js",
+            vendored(
+                "/static/js/vendor/editorjs/embed-2.8.0.umd.js",
                 "sha384-/1ZI1HlHcevdvuxte+CPpgCdkHnvAqD4P9oyVCu1bxTotpiAJDerFB+SObio3CH1",
             ),
             local("/static/js/block-editor.js"),
@@ -212,20 +215,61 @@ mod tests {
     use crate::form::FormElement;
 
     #[test]
-    fn every_third_party_script_is_pinned_with_integrity() {
+    fn every_script_is_served_by_the_site_and_vendored_ones_match_their_hash() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for lib in LIBRARIES {
             for script in lib.js {
-                if script.src.starts_with("https://") {
-                    assert!(
-                        script.integrity.is_some_and(|h| h.starts_with("sha384-")),
-                        "{} has no integrity hash",
-                        script.src
-                    );
-                    assert!(script.src.contains('@'), "{} is not pinned", script.src);
-                } else {
-                    assert!(script.src.starts_with("/static/js/"), "{}", script.src);
+                assert!(script.src.starts_with("/static/js/"), "{}", script.src);
+                let Some(integrity) = script.integrity else {
+                    continue;
+                };
+                assert!(
+                    script.src.starts_with("/static/js/vendor/"),
+                    "{} carries a hash but is not vendored",
+                    script.src
+                );
+                let path = root.join(script.src.trim_start_matches('/'));
+                let bytes =
+                    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let hash =
+                    base64::engine::general_purpose::STANDARD.encode(sha2::Sha384::digest(&bytes));
+                assert_eq!(integrity, format!("sha384-{hash}"), "{}", script.src);
+            }
+        }
+    }
+
+    /// Every script under `static/js/vendor/` is one a library loads with its
+    /// integrity hash, so none is served unpinned or edited unnoticed.
+    #[test]
+    fn every_vendored_script_is_pinned_by_a_library() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<String>, root: &std::path::Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out, root);
+                } else if path.extension().is_some_and(|e| e == "js") {
+                    let relative = path.strip_prefix(root).unwrap().to_string_lossy();
+                    out.push(format!("/{relative}"));
                 }
             }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let mut files = Vec::new();
+        walk(&root.join("static/js/vendor"), &mut files, &root);
+        assert!(!files.is_empty());
+        for file in files {
+            assert!(
+                LIBRARIES
+                    .iter()
+                    .flat_map(|lib| lib.js)
+                    .any(|script| script.src == file && script.integrity.is_some()),
+                "{file} is vendored but no library loads it with a hash"
+            );
         }
     }
 

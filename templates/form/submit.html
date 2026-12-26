@@ -9,5 +9,5 @@
     >
         {{ t(s=element.value | default(value="Submit")) }}
     </button>
-    {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
+    {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: prefix/suffix are the kernel's, or a plugin's cleaned by form::alter_guard #}
 </div>

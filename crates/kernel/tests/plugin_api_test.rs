@@ -1798,3 +1798,172 @@ fn a_plugin_upload_route_enforces_the_uploaders_limit() {
         disable_plugin(app).await;
     });
 }
+
+/// A plugin's raw answer (B364): a document is served under a second policy,
+/// `sandbox`, beside the site's; a script is refused with 500; every raw
+/// answer is `nosniff`; and a themed page keeps the site's policy alone, so
+/// its forms post.
+#[test]
+fn a_raw_plugin_document_is_sandboxed_and_a_raw_script_refused() {
+    common::run_test(async {
+        PLUGIN_API.hold().await;
+        let app = app();
+        let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+        let policies = |response: &axum::response::Response| -> Vec<String> {
+            response
+                .headers()
+                .get_all("content-security-policy")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+
+        for path in ["/tpa/form", "/tpa/svg"] {
+            let response = app.request(get(path)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let policies = policies(&response);
+            assert!(
+                policies.iter().any(|p| p == "sandbox"),
+                "{path}: {policies:?}"
+            );
+            assert!(
+                policies.iter().any(|p| p.contains("default-src 'self'")),
+                "{path} keeps the site's policy too: {policies:?}"
+            );
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        }
+
+        let response = app.request(get("/tpa/script")).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let content_type = response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(!content_type.contains("javascript"), "{content_type}");
+        let body = text_body(response).await;
+        assert!(!body.contains("from a plugin"), "{body}");
+
+        for path in ["/tpa/themed", "/tpa/headers/none"] {
+            let response = app.request(get(path)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let policies = policies(&response);
+            assert_eq!(policies.len(), 1, "{path}: {policies:?}");
+            assert!(policies[0].contains("form-action 'self'"), "{path}");
+        }
+    });
+}
+
+/// A plugin's raw document is served under a second policy, `sandbox`
+/// (B364). The page cache keeps no such policy, so it never stores the
+/// document: with the page cache on, the second anonymous request for a raw
+/// HTML answer that sets no cookie, under a language prefix (so its language
+/// is the URL's and it could be shared), renders it again, sandboxed.
+#[test]
+fn a_raw_plugin_document_is_never_served_from_the_page_cache() {
+    common::run_test(async {
+        PLUGIN_API.hold().await;
+        // The shared app has the page cache off: one with it on, built while
+        // the fixture is enabled, so its routes are listed.
+        let _ = app();
+        sqlx::query("UPDATE plugin_status SET status = 1 WHERE name = $1")
+            .bind(PLUGIN)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let cached = TestApp::with_config(|config| {
+            config.database_max_connections = 4;
+            config.runtime.page_cache.ttl_secs = 300;
+            if std::env::var_os("PLUGINS_DIR").is_none() {
+                config.plugins_dirs = vec![common::project_root().join("plugins")];
+            }
+        })
+        .await;
+        let pool = cached.db.clone();
+        common::defer_cleanup(move || async move {
+            pool.close().await;
+        });
+        let path = format!("/it/tpa/raw-html?raw={}", Uuid::now_v7().simple());
+        for turn in ["first", "second"] {
+            let response = cached
+                .request(
+                    Request::get(path.as_str())
+                        .header(header::HOST, "b364-raw.test")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{turn}");
+            assert_ne!(
+                response
+                    .headers()
+                    .get("x-trovato-page-cache")
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .as_deref(),
+                Some("hit"),
+                "{turn}"
+            );
+            let policies: Vec<String> = response
+                .headers()
+                .get_all("content-security-policy")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect();
+            assert!(
+                policies.iter().any(|p| p == "sandbox"),
+                "{turn}: {policies:?}"
+            );
+        }
+        disable_plugin(app()).await;
+    });
+}
+
+/// B364: `test_plugin_api` ships `page--admin--people.html`. The loader
+/// refuses it, so `/admin/people` renders the kernel's page, both the screen
+/// itself and the access denied page an anonymous visitor gets there, which
+/// is drawn with the path's page suggestions.
+#[test]
+fn a_plugin_page_template_never_draws_an_admin_page() {
+    common::run_test(async {
+        PLUGIN_API.hold().await;
+        let app = app();
+        const MARKER: &str = "b364-plugin-page";
+        assert!(
+            app.state
+                .theme()
+                .tera()
+                .get_template("page--admin--people.html")
+                .is_err(),
+            "the plugin's page template was loaded"
+        );
+
+        let denied = app
+            .request(
+                Request::get("/admin/people")
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        let body = text_body(denied).await;
+        assert!(!body.contains(MARKER), "{body}");
+
+        // An account of this call alone, removed when the test ends.
+        let (_, cookies) = common::owned_login(app, "b364_people", true).await;
+        let response = app
+            .request_with_cookies(
+                Request::get("/admin/people")
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = text_body(response).await;
+        assert!(!body.contains(MARKER), "{body}");
+        assert!(
+            body.contains("/edit\"") && body.contains("/admin/people/"),
+            "the kernel's people screen: {body}"
+        );
+    });
+}

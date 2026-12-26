@@ -241,6 +241,82 @@ pub struct SkippedRoute {
 
 /// Why a route at a kernel path is skipped.
 const KERNEL_PATH: &str = "the kernel serves this path";
+/// Why a route under the kernel's account prefix is skipped.
+const ACCOUNT_PATH: &str = "the kernel reserves /user for its account routes";
+/// Why a route whose first segment is a parameter is skipped.
+const LEADING_PARAMETER: &str =
+    "the path starts with a parameter, which would match the kernel's reserved prefixes";
+/// Why a route under another kernel reserved prefix is skipped.
+const RESERVED_PATH: &str = "the path is under a kernel reserved prefix and not under a segment \
+     naming the plugin";
+
+/// The paths under a kernel reserved prefix that the in tree plugins served
+/// before B364 and whose segment does not name the plugin: `(plugin, path
+/// prefix)`. Each plugin keeps these and nothing else; every other plugin
+/// path under a reserved prefix has to sit under a segment naming its plugin
+/// ([`names_plugin`]). The inventory is in the B364 pull request.
+const RESERVED_GRANTS: &[(&str, &str)] = &[
+    ("trovato_book", "/admin/structure/books"),
+    ("trovato_groups", "/admin/structure/group-types"),
+    ("trovato_oidc_login", "/admin/config/external-login"),
+    ("test_plugin_api", "/admin/tpa"),
+];
+
+/// Whether `path` (declared or axum syntax) is `prefix` or below it.
+fn under(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether a segment of `path` names `plugin`: its name, or its name without
+/// a `trovato_` or `test_` prefix, with `_` or `-` between words
+/// (`/admin/config/content/doc-ingest` names `trovato_doc_ingest`).
+fn names_plugin(plugin: &str, path: &str) -> bool {
+    let short = plugin
+        .strip_prefix("trovato_")
+        .or_else(|| plugin.strip_prefix("test_"))
+        .unwrap_or(plugin);
+    path.split('/').any(|segment| {
+        let segment = segment.replace('-', "_");
+        !segment.is_empty() && (segment == plugin || segment == short)
+    })
+}
+
+/// Why `menu`'s route at `path` may not be served because the path is the
+/// kernel's (B364), or `None` when it may.
+///
+/// Nothing under `/user` is a plugin's: the kernel's account routes live
+/// there. Under another prefix [`crate::services::reserved_path`] reserves
+/// (`/admin`, `/api` and the rest), a plugin path is served only under a
+/// segment naming the plugin, or when [`RESERVED_GRANTS`] grants it. A path
+/// the kernel itself serves is skipped before this, by the kernel probe.
+fn reserved_reason(menu: &MenuDefinition, path: &str) -> Option<&'static str> {
+    // `/{section}/x` matches `/user/x` and `/admin/x` as well as a free path,
+    // so no plugin route starts with a parameter.
+    if matches!(
+        path.split('/').nth(1).map(segment),
+        Some(Segment::Param(_) | Segment::CatchAll(_))
+    ) {
+        return Some(LEADING_PARAMETER);
+    }
+    if under(path, "/user") {
+        return Some(ACCOUNT_PATH);
+    }
+    if !crate::services::reserved_path::is_reserved_path(path) {
+        return None;
+    }
+    let granted = RESERVED_GRANTS
+        .iter()
+        .any(|(plugin, prefix)| *plugin == menu.plugin && under(path, prefix));
+    if granted || names_plugin(&menu.plugin, path) {
+        None
+    } else {
+        Some(RESERVED_PATH)
+    }
+}
+
 /// Why a route axum refuses beside the gather, feed and vocabulary routes is
 /// skipped.
 const BESIDE_PATH: &str = "a gather, feed or owned vocabulary route conflicts with this path";
@@ -265,8 +341,9 @@ const REFUSED_PATH: &str =
 /// Entries are skipped, with a warning logged once per process, when they are
 /// unusable rather than merely absent: no `callback`, a path that is not
 /// absolute, an unsupported method, a second entry of one plugin for a method
-/// and shape it already declared, a path the kernel serves, or a path axum
-/// refuses (malformed, or conflicting with a route already registered). No
+/// and shape it already declared, a path the kernel serves under any method,
+/// a path under `/user` or under another kernel reserved prefix that is not
+/// the plugin's (`reserved_reason`, B364), or a path axum refuses (malformed, or conflicting with a route already registered). No
 /// plugin input can make this panic: every registration is tried on a copy
 /// of the router first, and one axum refuses is skipped.
 pub fn build_plugin_routes(
@@ -279,7 +356,20 @@ pub fn build_plugin_routes(
     let (served, skipped) = served_api_entries(menus);
     let mut report: Vec<SkippedRoute> = skipped
         .into_iter()
-        .map(|(menu, reason)| skipped_route(menu, reason))
+        .map(|(menu, reason)| {
+            // A path the kernel serves says so, whatever else refused it.
+            let reserved = [ACCOUNT_PATH, RESERVED_PATH, LEADING_PARAMETER].contains(&reason);
+            let reason = if reserved
+                && checks
+                    .kernel
+                    .is_some_and(|kernel| kernel.claims_path(&to_axum_path(&menu.path)))
+            {
+                KERNEL_PATH
+            } else {
+                reason
+            };
+            skipped_route(menu, reason)
+        })
         .collect();
 
     // One axum route per registered path, holding every method served there,
@@ -297,14 +387,15 @@ pub fn build_plugin_routes(
     }
 
     for entries in by_path {
-        // Each method is checked on its own: a kernel route or a gather at
-        // this path under one method leaves the others served.
+        // A path the kernel serves under any method is the kernel's, so no
+        // plugin answers it under another (B364). A gather at this path under
+        // one method leaves the others served.
         let mut kept = Vec::with_capacity(entries.len());
         let mut next_beside = beside.clone();
         for entry in entries {
             if checks
                 .kernel
-                .is_some_and(|kernel| kernel.claims(&entry.method, &entry.path))
+                .is_some_and(|kernel| kernel.claims_path(&entry.path))
             {
                 report.extend(entry.entries.iter().map(|m| skipped_route(m, KERNEL_PATH)));
                 continue;
@@ -675,6 +766,16 @@ impl KernelProbe {
         long == short || Self::answers(router, method, &long)
     }
 
+    /// Whether the kernel serves `path` (axum syntax) under any method
+    /// (B364). A plugin route there is skipped whatever its own method: a
+    /// plugin must not answer, say, `DELETE /user/login` because the kernel
+    /// serves only `GET` and `POST` there.
+    pub fn claims_path(&self, path: &str) -> bool {
+        ["GET", "POST", "PUT", "PATCH", "DELETE"]
+            .iter()
+            .any(|method| self.claims(method, path))
+    }
+
     /// Whether `router` answers `method` at the concrete path `sample`.
     fn answers(router: &Router, method: &str, sample: &str) -> bool {
         use std::future::Future;
@@ -764,6 +865,14 @@ pub fn served_api_entries(
         let declared = to_axum_path(&menu.path);
         if !well_formed(&declared) {
             skipped.push((menu, "malformed path"));
+            continue;
+        }
+        // A plugin may serve a free path under a kernel prefix only under a
+        // segment naming it, or where it was granted one (B364). Checked
+        // before grouping, so every reader of the groups (the router, the
+        // OpenAPI document, a site's enabling) sees the same routes.
+        if let Some(reason) = reserved_reason(menu, &declared) {
+            skipped.push((menu, reason));
             continue;
         }
         let shape = route_shape(&declared);
@@ -2077,7 +2186,60 @@ fn parse_api_response(raw: &str) -> Option<ApiResponse> {
     serde_json::from_value(value).ok()
 }
 
-/// Serve a plugin's body verbatim. The default, and unchanged behaviour.
+/// What a plugin's raw response is, by its content type (B364).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawKind {
+    /// A script: refused, as `script-src 'self'` would run it.
+    Script,
+    /// A document that could hold a script (HTML, SVG, XML): sandboxed.
+    Document,
+    /// Anything else (JSON, text, an image, a download).
+    Other,
+}
+
+/// The kind of a raw response served as `content_type`. Its essence (before
+/// any `;` parameter) is compared without case. Every JavaScript type a
+/// browser runs is a script; HTML, XHTML, XML and every `+xml` type are
+/// documents.
+fn raw_kind(content_type: &str) -> RawKind {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return RawKind::Other;
+    };
+    if subtype.contains("javascript")
+        || subtype.contains("ecmascript")
+        || matches!(subtype, "jscript" | "livescript")
+    {
+        return RawKind::Script;
+    }
+    let document = matches!(
+        (kind, subtype),
+        ("text", "html" | "xml" | "xsl") | ("application", "xml" | "xhtml+xml")
+    ) || subtype.ends_with("+xml");
+    if document {
+        RawKind::Document
+    } else {
+        RawKind::Other
+    }
+}
+
+/// Serve a plugin's body verbatim, with its status and content type.
+///
+/// Since B364 a raw response may not be a script: `script-src 'self'` would
+/// run a plugin's route as a script on any page that loads it, so a
+/// JavaScript content type is refused with 500 and a log line. A document
+/// type is served under `Content-Security-Policy: sandbox`
+/// ([`crate::middleware::security_headers::SandboxedDocument`]), so a
+/// plugin's raw HTML runs no script and posts no form. Every raw response
+/// carries `X-Content-Type-Options: nosniff`, so a browser never reads one as
+/// another type. A plugin page that needs a form or the site's scripts
+/// renders in the site theme (`ApiResponse::themed`), under the site's own
+/// policy.
 fn raw_response(plugin: &str, parsed: ApiResponse) -> Response {
     // A status outside the valid range is a plugin saying something
     // meaningless; serve 500 rather than silently clamping it to a code the
@@ -2085,11 +2247,34 @@ fn raw_response(plugin: &str, parsed: ApiResponse) -> Response {
     let status = status_or_500(parsed.status);
     let content_type = HeaderValue::from_str(&parsed.content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/json"));
+    // Classified from its bytes: a value with a non ASCII byte (in a
+    // parameter) is a header `to_str` refuses, and must not pass as no type.
+    let kind = raw_kind(&String::from_utf8_lossy(content_type.as_bytes()));
+    if kind == RawKind::Script {
+        tracing::warn!(
+            plugin = %plugin,
+            content_type = %parsed.content_type,
+            "refused a plugin's raw response: a script content type is never served"
+        );
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Plugin returned a script, which is not served",
+        );
+    }
 
     let mut response = (status, parsed.body).into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, content_type);
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if kind == RawKind::Document {
+        response
+            .extensions_mut()
+            .insert(crate::middleware::security_headers::SandboxedDocument);
+    }
     apply_plugin_headers(plugin, &parsed.headers, false, &mut response);
     // The plugin's own body, whatever its status: never rewritten into an
     // error page.
@@ -2844,13 +3029,13 @@ mod tests {
     #[test]
     fn a_catch_all_beside_a_parameter_conflicts_and_is_skipped() {
         let menus = vec![
-            declared("a", "GET", "/files/:id"),
-            declared("b", "GET", "/files/{*rest}"),
-            declared("c", "GET", "/files/{*path}"),
+            declared("a", "GET", "/attachments/:id"),
+            declared("b", "GET", "/attachments/{*rest}"),
+            declared("c", "GET", "/attachments/{*path}"),
         ];
         let (served, _) = served_api_entries(&menus);
         let shapes: Vec<_> = served.iter().map(|s| s.shape.as_str()).collect();
-        assert_eq!(shapes, ["/files/{}", "/files/{*}"]);
+        assert_eq!(shapes, ["/attachments/{}", "/attachments/{*}"]);
         let built = build_plugin_routes(&menus, 1024, &RouteChecks::default());
         let skipped: Vec<_> = built
             .skipped
@@ -2860,8 +3045,8 @@ mod tests {
         assert_eq!(skipped, [("b", REFUSED_PATH), ("c", REFUSED_PATH)]);
 
         let reversed = vec![
-            declared("b", "GET", "/files/{*rest}"),
-            declared("a", "GET", "/files/:id"),
+            declared("b", "GET", "/attachments/{*rest}"),
+            declared("a", "GET", "/attachments/:id"),
         ];
         let built = build_plugin_routes(&reversed, 1024, &RouteChecks::default());
         let skipped: Vec<_> = built.skipped.iter().map(|s| s.plugin.as_str()).collect();
@@ -3015,10 +3200,10 @@ mod tests {
     /// serves it: a route both declare at a kernel path is served by neither.
     #[test]
     fn a_shape_the_router_skips_is_shared_by_no_one() {
-        let probe = KernelProbe::new(&kernel_of(&["/user/login"]));
+        let probe = KernelProbe::new(&kernel_of(&["/kernel-page"]));
         let menus = vec![
-            declared("a", "GET", "/user/login"),
-            declared("b", "GET", "/user/login"),
+            declared("a", "GET", "/kernel-page"),
+            declared("b", "GET", "/kernel-page"),
             declared("a", "GET", "/probe/:id"),
             declared("b", "GET", "/probe/:slug"),
         ];
@@ -3046,8 +3231,8 @@ mod tests {
     #[test]
     fn the_api_document_lists_only_routes_the_router_serves() {
         let menus = vec![
-            declared("a", "GET", "/files/:id"),
-            declared("b", "GET", "/files/{*rest}"),
+            declared("a", "GET", "/attachments/:id"),
+            declared("b", "GET", "/attachments/{*rest}"),
         ];
         let paths = |doc: &serde_json::Value| -> Vec<String> {
             doc["paths"]
@@ -3055,7 +3240,7 @@ mod tests {
                 .map(|paths| {
                     paths
                         .keys()
-                        .filter(|p| p.starts_with("/files/"))
+                        .filter(|p| p.starts_with("/attachments/"))
                         .cloned()
                         .collect()
                 })
@@ -3064,7 +3249,7 @@ mod tests {
         let skipped = build_plugin_routes(&menus, 1024, &RouteChecks::default()).skipped;
         let document =
             crate::routes::route_metadata::RouteRegistry::openapi_document(&menus, &skipped);
-        assert_eq!(paths(&document), ["/files/{id}"]);
+        assert_eq!(paths(&document), ["/attachments/{id}"]);
         let unfiltered =
             crate::routes::route_metadata::RouteRegistry::openapi_document(&menus, &[]);
         assert_eq!(paths(&unfiltered).len(), 2, "both, before the build");
@@ -3452,5 +3637,239 @@ mod tests {
         assert!(parsed.theme);
         assert_eq!(parsed.status, 422);
         assert_eq!(parsed.title, "Try again");
+    }
+
+    fn raw(content_type: &str) -> Response {
+        raw_response(
+            "p",
+            parse_api_response(
+                &serde_json::json!({"status": 200, "body": "x", "content_type": content_type})
+                    .to_string(),
+            )
+            .expect("parses"),
+        )
+    }
+
+    #[test]
+    fn a_raw_script_is_refused() {
+        for content_type in [
+            "application/javascript",
+            "text/javascript; charset=utf-8",
+            "TEXT/JavaScript",
+            "application/x-javascript",
+            "text/ecmascript",
+            "text/jscript",
+            // A non ASCII byte in a parameter makes the header value one
+            // `to_str` refuses; the type is still read.
+            "text/javascript; x=\"é\"",
+        ] {
+            let response = raw(content_type);
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{content_type}"
+            );
+            assert_ne!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                content_type,
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raw_document_is_sandboxed_and_every_raw_response_is_nosniff() {
+        for content_type in [
+            "text/html; charset=utf-8",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "text/xml",
+            "application/xml",
+            "text/html; x=\"é\"",
+            "application/atom+xml",
+        ] {
+            let response = raw(content_type);
+            assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::middleware::security_headers::SandboxedDocument>()
+                    .is_some(),
+                "{content_type}"
+            );
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        }
+        for content_type in ["application/json", "text/plain", "image/png", "text/csv"] {
+            let response = raw(content_type);
+            assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::middleware::security_headers::SandboxedDocument>()
+                    .is_none(),
+                "{content_type}"
+            );
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        }
+    }
+
+    /// B364: a path the kernel serves is the kernel's under every method, so
+    /// a plugin route there under a method the kernel does not serve is
+    /// skipped too.
+    #[test]
+    fn a_route_at_a_kernel_path_is_skipped_under_any_method() {
+        let probe = KernelProbe::new(&kernel_of(&["/user/login", "/item/{id}"]));
+        assert!(probe.claims_path("/user/login"));
+        assert!(probe.claims_path("/item/{slug}"));
+        assert!(!probe.claims_path("/free"));
+        let menus = vec![
+            declared("a", "DELETE", "/user/login"),
+            declared("a", "PUT", "/item/:id"),
+            declared("a", "DELETE", "/free"),
+        ];
+        let built = build_plugin_routes(
+            &menus,
+            1024,
+            &RouteChecks {
+                kernel: Some(&probe),
+                beside: None,
+            },
+        );
+        let skipped: Vec<_> = built
+            .skipped
+            .iter()
+            .map(|s| (s.method.as_str(), s.path.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("DELETE", "/user/login", KERNEL_PATH),
+                ("PUT", "/item/:id", KERNEL_PATH)
+            ]
+        );
+        assert!(built.router.has_routes(), "DELETE /free is served");
+    }
+
+    /// B364: under `/user` nothing is a plugin's; under another reserved
+    /// prefix a free path is served only under a segment naming the plugin,
+    /// or where the in tree inventory granted it.
+    #[test]
+    fn a_route_under_a_reserved_prefix_is_served_only_where_it_names_its_plugin() {
+        let menus = vec![
+            declared("trovato_widgets", "GET", "/user/widgets"),
+            declared("trovato_widgets", "GET", "/user"),
+            declared("trovato_widgets", "GET", "/admin/people/export"),
+            declared("trovato_widgets", "POST", "/api/v1/widget-sync"),
+            declared("trovato_widgets", "GET", "/oauth/widgets-extra"),
+            declared("trovato_widgets", "GET", "/admin/config/widgets"),
+            declared(
+                "trovato_widgets",
+                "GET",
+                "/admin/config/trovato-widgets/:id",
+            ),
+            declared("trovato_widgets", "GET", "/widgets"),
+            // Another plugin's grant is not this one's.
+            declared("trovato_widgets", "GET", "/admin/structure/books/x"),
+            declared("trovato_book", "GET", "/admin/structure/books/:book"),
+        ];
+        let built = build_plugin_routes(&menus, 1024, &RouteChecks::default());
+        let skipped: Vec<_> = built
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("/user/widgets", ACCOUNT_PATH),
+                ("/user", ACCOUNT_PATH),
+                ("/admin/people/export", RESERVED_PATH),
+                ("/api/v1/widget-sync", RESERVED_PATH),
+                ("/oauth/widgets-extra", RESERVED_PATH),
+                ("/admin/structure/books/x", RESERVED_PATH),
+            ]
+        );
+    }
+
+    /// A route starting with a parameter or a catch all would match free
+    /// paths under `/user` and `/admin`, so it is skipped.
+    #[test]
+    fn a_route_starting_with_a_parameter_is_skipped() {
+        let menus = vec![
+            declared("trovato_widgets", "GET", "/:section/widgets"),
+            declared("trovato_widgets", "GET", "/{*rest}"),
+            declared("trovato_widgets", "GET", "/widgets/:id"),
+        ];
+        let built = build_plugin_routes(&menus, 1024, &RouteChecks::default());
+        let skipped: Vec<_> = built
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("/:section/widgets", LEADING_PARAMETER),
+                ("/{*rest}", LEADING_PARAMETER),
+            ]
+        );
+    }
+
+    /// One plugin granted a reserved route and one refused it, in either
+    /// registry order: the router serves the granted one, the groups every
+    /// other reader builds (the OpenAPI document, a site's enabling) hold it
+    /// alone, and neither counts the refused plugin as sharing it.
+    #[test]
+    fn a_refused_plugin_leaves_a_granted_shared_route_whole() {
+        let granted = declared("trovato_book", "GET", "/admin/structure/books/:book");
+        let refused = declared("trovato_widgets", "GET", "/admin/structure/books/:id");
+        for menus in [
+            vec![granted.clone(), refused.clone()],
+            vec![refused.clone(), granted.clone()],
+        ] {
+            let built = build_plugin_routes(&menus, 1024, &RouteChecks::default());
+            assert_eq!(built.skipped.len(), 1);
+            assert_eq!(built.skipped[0].plugin, "trovato_widgets");
+            assert_eq!(built.skipped[0].reason, RESERVED_PATH);
+            let (served, _) = served_api_entries(&menus);
+            assert_eq!(served.len(), 1);
+            assert_eq!(served[0].menu.plugin, "trovato_book");
+            assert_eq!(served[0].entries.len(), 1);
+            assert!(!not_routed(&served[0], &built.skipped));
+            assert!(shapes_shared_with(&menus, "trovato_book", &built.skipped).is_empty());
+            assert!(shapes_shared_with(&menus, "trovato_widgets", &built.skipped).is_empty());
+        }
+    }
+
+    /// Every in tree plugin route under a reserved prefix today is served:
+    /// the inventory in the B364 pull request.
+    #[test]
+    fn the_in_tree_plugins_keep_their_reserved_paths() {
+        let inventory = [
+            ("trovato_book", "/admin/structure/books"),
+            ("trovato_book", "/admin/structure/books/:book/remove"),
+            ("trovato_doc_ingest", "/admin/config/content/doc-ingest"),
+            (
+                "trovato_doc_ingest",
+                "/admin/config/content/doc-ingest/:id/remove",
+            ),
+            ("trovato_groups", "/admin/structure/group-types"),
+            ("trovato_groups", "/admin/structure/group-types/:type"),
+            ("trovato_oidc_login", "/admin/config/external-login"),
+            (
+                "trovato_oidc_login",
+                "/admin/config/external-login/:provider",
+            ),
+            ("trovato_semantic", "/admin/config/search/semantic"),
+            ("trovato_semantic", "/admin/config/search/semantic/backfill"),
+            ("test_plugin_api", "/admin/tpa/dashboard"),
+        ];
+        for (plugin, path) in inventory {
+            assert_eq!(
+                reserved_reason(&declared(plugin, "GET", path), path),
+                None,
+                "{plugin} {path}"
+            );
+        }
     }
 }

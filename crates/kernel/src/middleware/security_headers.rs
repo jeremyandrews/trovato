@@ -51,15 +51,34 @@ static HSTS: HeaderValue = HeaderValue::from_static("max-age=31536000; includeSu
 /// fragment that still emits `style=` keeps rendering — the browser just
 /// ignores that one attribute — so this is additive to the plugin contract,
 /// not a break (see `CHANGELOG.md`, `UPGRADING.md`).
+///
+/// `script-src` names no other origin (B364). It allowed all of
+/// `https://cdn.jsdelivr.net` for the block editor, and that CDN serves any
+/// file of any npm package or GitHub repository, so any HTML injection could
+/// load and run a script from it. The editor is vendored under
+/// `static/js/vendor/` instead (`form::assets`).
+///
+/// `form-action 'self'` keeps a form, and the redirect that answers it, on
+/// this site: a plugin or an injected attribute cannot post a form's fields
+/// to another. The one form whose answer goes elsewhere, OAuth consent,
+/// carries [`FormActionOrigin`] for its client's address. `base-uri 'none'`
+/// stops an injected `<base>` from moving every relative address, and
+/// `object-src 'none'` refuses plugins in `<object>` and `<embed>`.
 static DEFAULT_CSP: HeaderValue = HeaderValue::from_static(
     "default-src 'self'; \
-     script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; \
+     script-src 'self' 'wasm-unsafe-eval'; \
      style-src 'self'; \
      img-src 'self' data:; \
      font-src 'self'; \
      connect-src 'self'; \
+     object-src 'none'; \
+     base-uri 'none'; \
+     form-action 'self'; \
      frame-ancestors 'none'",
 );
+
+/// The directive [`FormActionOrigin`] widens.
+const FORM_ACTION: &str = "form-action 'self'";
 
 /// The header name for an enforcing policy.
 const CSP_ENFORCE: &str = "content-security-policy";
@@ -266,6 +285,53 @@ pub(crate) fn record_map_page() {
     let _ = MAP_PAGE.try_with(|m| m.store(true, std::sync::atomic::Ordering::Relaxed));
 }
 
+/// A response extension: the one origin besides this site that a form on this
+/// page may post to, or be redirected to after posting: the OAuth consent
+/// page's client address (B364). The policy's `form-action 'self'` gains it on
+/// this response alone. An extension, not a header, so nothing a plugin
+/// returns can ask for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FormActionOrigin(String);
+
+impl FormActionOrigin {
+    /// The source expression for the redirect address `uri`, already
+    /// validated by its caller as one the form may answer to: the origin of
+    /// an `http` or `https` address, or the scheme of an app's own (a native
+    /// app's `com.example.app:/callback`). `None` for anything a policy
+    /// cannot name safely.
+    pub(crate) fn for_redirect(uri: &str) -> Option<Self> {
+        let url = url::Url::parse(uri).ok()?;
+        let source = match url.scheme() {
+            "http" | "https" => {
+                let origin = url.origin();
+                if !origin.is_tuple() {
+                    return None;
+                }
+                origin.ascii_serialization()
+            }
+            // `javascript:` and `data:` would let a form run or carry a
+            // script; nothing else here may either.
+            "javascript" | "data" | "blob" | "filesystem" => return None,
+            scheme => format!("{scheme}:"),
+        };
+        source
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.:/[]".contains(&b))
+            .then_some(Self(source))
+    }
+}
+
+/// A response extension: this body is a plugin's own document (HTML, SVG or
+/// XML) served as the plugin wrote it (`routes::plugin_api`), so it carries
+/// `Content-Security-Policy: sandbox` beside the site's policy: an origin of
+/// its own, no script, no form, whatever the plugin put in it (B364).
+/// Always enforced, whatever `CSP_REPORT_ONLY` says.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SandboxedDocument;
+
+/// The second policy a [`SandboxedDocument`] carries.
+static SANDBOX: HeaderValue = HeaderValue::from_static("sandbox");
+
 /// Inject security response headers on every request.
 ///
 /// Headers set:
@@ -305,13 +371,19 @@ pub async fn inject_security_headers(
     let frame = frame_policy(&mut response);
     let map = map_policy(&mut response);
     let stored = stored_document(&mut response);
-    apply(
-        response.headers_mut(),
-        &state.runtime().security_headers,
-        is_https,
-        frame,
-        map,
-    );
+    let form_action = form_action_origin(&mut response);
+    let sandboxed = response
+        .extensions_mut()
+        .remove::<SandboxedDocument>()
+        .is_some();
+    let security = &state.runtime().security_headers;
+    apply(response.headers_mut(), security, is_https, frame, map);
+    if let Some(origin) = form_action {
+        widen_form_action(response.headers_mut(), security, &origin);
+    }
+    if sandboxed {
+        response.headers_mut().append(CSP_ENFORCE, SANDBOX.clone());
+    }
     if stored {
         let headers = response.headers_mut();
         headers.remove(CSP_REPORT_ONLY);
@@ -327,6 +399,29 @@ fn stored_document(response: &mut Response) -> bool {
     let stored = response.extensions_mut().remove::<StoredDocument>();
     let status = response.status();
     stored.is_some() && (status.is_success() || status == axum::http::StatusCode::NOT_MODIFIED)
+}
+
+/// The response's [`FormActionOrigin`], taken out, honoured only on a success:
+/// an error page that replaced the consent page posts nowhere else.
+fn form_action_origin(response: &mut Response) -> Option<FormActionOrigin> {
+    let origin = response.extensions_mut().remove::<FormActionOrigin>();
+    origin.filter(|_| response.status().is_success())
+}
+
+/// Add `origin` to the `form-action` directive of the policy `apply` wrote.
+pub(crate) fn widen_form_action(
+    headers: &mut HeaderMap,
+    security: &SecurityHeaders,
+    origin: &FormActionOrigin,
+) {
+    let widened = headers
+        .get(security.csp_header_name)
+        .and_then(|policy| policy.to_str().ok())
+        .map(|policy| policy.replace(FORM_ACTION, &format!("{FORM_ACTION} {}", origin.0)))
+        .and_then(|policy| HeaderValue::from_str(&policy).ok());
+    if let Some(policy) = widened {
+        headers.insert(security.csp_header_name, policy);
+    }
 }
 
 /// The response's [`FramePolicy`], taken out, honoured only on a success:
@@ -827,4 +922,69 @@ mod tests {
     // `client_addr::forwarded_https` (unit tested there) and exercised through
     // the real middleware, with a trusted and an untrusted socket peer, in
     // `tests/forwarded_proto_hsts_test.rs`.
+
+    #[test]
+    fn the_policy_names_no_cdn_and_closes_forms_bases_and_objects() {
+        let csp = DEFAULT_CSP.to_str().unwrap();
+        assert!(!csp.contains("jsdelivr"), "{csp}");
+        assert!(!csp.contains("https:"), "no other origin: {csp}");
+        for directive in ["form-action 'self'", "base-uri 'none'", "object-src 'none'"] {
+            assert!(
+                csp.split(';').any(|d| d.trim() == directive),
+                "{directive} missing from {csp}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_consent_page_may_post_to_its_clients_origin_alone() {
+        let security = SecurityHeaders::default();
+        let mut headers = HeaderMap::new();
+        apply(&mut headers, &security, false, None, None);
+        let origin = FormActionOrigin::for_redirect("https://app.example.com:8443/cb?x=1").unwrap();
+        widen_form_action(&mut headers, &security, &origin);
+        let csp = headers[CSP_ENFORCE].to_str().unwrap();
+        assert!(
+            csp.contains("form-action 'self' https://app.example.com:8443;"),
+            "{csp}"
+        );
+        // Everything else is the site's policy.
+        assert_eq!(
+            csp.replace(" https://app.example.com:8443", ""),
+            DEFAULT_CSP.to_str().unwrap()
+        );
+
+        // In report only mode the report only policy is the one widened.
+        let report_only = from_map(&[("CSP_REPORT_ONLY", "1")]);
+        let mut headers = HeaderMap::new();
+        apply(&mut headers, &report_only, false, None, None);
+        widen_form_action(&mut headers, &report_only, &origin);
+        assert!(
+            headers[CSP_REPORT_ONLY]
+                .to_str()
+                .unwrap()
+                .contains("form-action 'self' https://app.example.com:8443;")
+        );
+    }
+
+    #[test]
+    fn only_an_origin_or_an_apps_own_scheme_widens_form_action() {
+        let source = |uri: &str| FormActionOrigin::for_redirect(uri).map(|o| o.0);
+        assert_eq!(
+            source("http://127.0.0.1:51234/callback").as_deref(),
+            Some("http://127.0.0.1:51234")
+        );
+        assert_eq!(
+            source("com.example.app:/oauth/callback").as_deref(),
+            Some("com.example.app:")
+        );
+        for refused in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "not a url",
+            "https://bad host/",
+        ] {
+            assert_eq!(source(refused), None, "{refused}");
+        }
+    }
 }

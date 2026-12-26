@@ -717,10 +717,12 @@ impl AppState {
             .filter(|(_, dir)| dir.join("static").is_dir())
             .map(|(name, dir)| (name.clone(), dir.join("static")))
             .collect();
-        let plugin_template_dirs: Vec<PathBuf> = enabled_plugin_dirs
+        // By plugin, so the theme engine can hold each to what a plugin may
+        // ship (no page templates, B364).
+        let plugin_template_dirs: Vec<(String, PathBuf)> = enabled_plugin_dirs
             .iter()
-            .map(|(_, dir)| dir.join("templates"))
-            .filter(|dir| dir.is_dir())
+            .map(|(name, dir)| (name.clone(), dir.join("templates")))
+            .filter(|(_, dir)| dir.is_dir())
             .collect();
 
         // Provider slots (B315): every plugin the operator chose for a slot
@@ -1385,6 +1387,7 @@ impl AppState {
         // on TEMPLATES_DIR overrides a plugin's as it overrides the kernel's.
         let template_dirs: Vec<PathBuf> = plugin_template_dirs
             .iter()
+            .map(|(_, dir)| dir)
             .chain(config.templates_dirs.iter())
             .cloned()
             .collect();
@@ -1421,19 +1424,24 @@ impl AppState {
             .await
             .context("failed to version the static files")?
         };
-        let theme = ThemeEngine::new(&template_dirs, locale.clone(), metrics.clone())
-            .inspect_err(|e| {
-                tracing::error!(
-                    error = %e,
-                    "templates on the search path do not load; the server cannot start"
-                );
-            })
-            .context("failed to load templates from the search path")?
-            .with_components(page_builder_components.clone())
-            .context("failed to load page builder components")?
-            .with_asset_versions(asset_versions)
-            .with_themes(themes, &template_dirs, locale.clone())
-            .with_refused(refused_themes);
+        let theme = ThemeEngine::with_plugin_templates(
+            &plugin_template_dirs,
+            &template_dirs,
+            locale.clone(),
+            metrics.clone(),
+        )
+        .inspect_err(|e| {
+            tracing::error!(
+                error = %e,
+                "templates on the search path do not load; the server cannot start"
+            );
+        })
+        .context("failed to load templates from the search path")?
+        .with_components(page_builder_components.clone())
+        .context("failed to load page builder components")?
+        .with_asset_versions(asset_versions)
+        .with_themes(themes, &template_dirs, locale.clone())
+        .with_refused(refused_themes);
         let theme = Arc::new(theme);
 
         // Create form service

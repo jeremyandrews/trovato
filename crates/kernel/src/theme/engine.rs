@@ -757,6 +757,43 @@ fn check_templates_parse(files: &[(PathBuf, Option<String>)]) -> Result<(), Temp
     }
 }
 
+/// The template families a plugin may not ship: a page, the document around
+/// it, and the maintenance page. With one, a plugin could draw an admin or
+/// account page itself (`page--admin--people.html`), around content and forms
+/// it does not own (B364). A theme is not a plugin and may ship them.
+const PAGE_TEMPLATE_FAMILIES: &[&str] = &["page", "html", "maintenance"];
+
+/// Whether a plugin may ship the template `name` (its path under the
+/// plugin's `templates/`): not one whose name starts with one of
+/// [`PAGE_TEMPLATE_FAMILIES`] (`page.html`, `page--front.html`, `html.html`,
+/// `maintenance.html`, and anything else so named at the top of the
+/// directory). A template in a subdirectory (`elements/page-card.html`) is
+/// not a page.
+///
+/// A stopgap until templates have owners: a later change says which
+/// templates each plugin owns.
+pub(crate) fn plugin_may_ship(name: &str) -> bool {
+    !PAGE_TEMPLATE_FAMILIES
+        .iter()
+        .any(|family| name.starts_with(family))
+}
+
+/// Log, once per process for each plugin and file, that the plugin's
+/// template `name` was not loaded: the search path is loaded again for each
+/// theme, and the reason does not change.
+fn warn_refused_template_once(plugin: &str, name: &str) {
+    static WARNED: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    if WARNED.lock().insert(format!("{plugin}\0{name}")) {
+        tracing::warn!(
+            plugin = %plugin,
+            template = %name,
+            "refused a plugin template: a plugin may not ship a page, html or maintenance \
+             template; the kernel's or the theme's is used"
+        );
+    }
+}
+
 /// Whether a template may be loaded under the display template lint
 /// ([`crate::display::lint`]): a display template (`lens/`, `looks/`,
 /// `spreads/`) that prints anything but the tree's `html` or the sanitised
@@ -1016,6 +1053,9 @@ pub struct ThemeEngine {
     /// The page builder components pages may use: the standard set and the
     /// enabled plugins'. The standard set until [`Self::with_components`].
     components: Arc<crate::content::page_builder_components::ComponentRegistry>,
+    /// The enabled plugins' template directories, by plugin name: on the
+    /// search path like any other, but held to [`plugin_may_ship`] (B364).
+    plugin_templates: Vec<(String, PathBuf)>,
 }
 
 impl ThemeEngine {
@@ -1029,7 +1069,11 @@ impl ThemeEngine {
     ///
     /// If a `LocaleService` is provided, a `trans` filter is registered that
     /// translates interface strings.
-    fn build_tera(template_dirs: &[PathBuf], locale: Option<Arc<LocaleService>>) -> Result<Tera> {
+    fn build_tera(
+        template_dirs: &[PathBuf],
+        plugin_templates: &[(String, PathBuf)],
+        locale: Option<Arc<LocaleService>>,
+    ) -> Result<Tera> {
         if template_dirs.is_empty() {
             anyhow::bail!("at least one template directory is required");
         }
@@ -1048,7 +1092,17 @@ impl ThemeEngine {
         let mut order: Vec<String> = Vec::new();
 
         for dir in template_dirs {
+            let plugin = plugin_templates
+                .iter()
+                .find(|(_, root)| root == dir)
+                .map(|(name, _)| name.as_str());
             for (path, name) in Self::collect_templates(dir) {
+                if let Some(plugin) = plugin
+                    && !plugin_may_ship(&name)
+                {
+                    warn_refused_template_once(plugin, &name);
+                    continue;
+                }
                 // A later root replaces an earlier template of the same name,
                 // which is how an app overrides a kernel template. Every
                 // candidate is kept, latest last.
@@ -1109,7 +1163,21 @@ impl ThemeEngine {
         locale: Option<Arc<LocaleService>>,
         metrics: Arc<Metrics>,
     ) -> Result<Self> {
-        let mut tera = Self::build_tera(template_dirs, locale)?;
+        Self::with_plugin_templates(&[], template_dirs, locale, metrics)
+    }
+
+    /// [`Self::new`] where some of `template_dirs` are enabled plugins'
+    /// `templates/` directories, each named by its plugin in
+    /// `plugin_templates`. A plugin template that would be a page template is
+    /// skipped and logged (`plugin_may_ship`, B364); the rest load as usual.
+    /// Each theme ([`Self::with_themes`]) holds them to the same rule.
+    pub fn with_plugin_templates(
+        plugin_templates: &[(String, PathBuf)],
+        template_dirs: &[PathBuf],
+        locale: Option<Arc<LocaleService>>,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self> {
+        let mut tera = Self::build_tera(template_dirs, plugin_templates, locale)?;
         let map = SharedMap::default();
         let chains = ChainTable::default();
         let versions = SharedVersions::default();
@@ -1132,6 +1200,7 @@ impl ThemeEngine {
             metrics,
             render_consumer: RenderTreeConsumer::new(),
             components: Arc::new(Default::default()),
+            plugin_templates: plugin_templates.to_vec(),
         })
     }
 
@@ -1197,6 +1266,7 @@ impl ThemeEngine {
             metrics,
             render_consumer: RenderTreeConsumer::new(),
             components: Arc::new(Default::default()),
+            plugin_templates: Vec::new(),
         })
     }
 
@@ -1969,7 +2039,7 @@ impl ThemeEngine {
             // The theme's templates over its bases', over stock.
             let mut dirs = base_dirs.to_vec();
             dirs.extend(info.chain_templates_dirs());
-            match Self::build_tera(&dirs, locale.clone()) {
+            match Self::build_tera(&dirs, &self.plugin_templates, locale.clone()) {
                 Ok(mut tera) => {
                     Self::register_theme_name(&mut tera, &info.machine_name);
                     self.versions.write().add_own(
@@ -3461,6 +3531,102 @@ mod tests {
             std::fs::create_dir_all(parent).expect("create template subdir");
         }
         std::fs::write(path, body).expect("write template");
+    }
+
+    /// A plugin's page template is refused at load (B364): the admin people
+    /// page resolves to the kernel's page template, and the plugin's other
+    /// templates load. The same file in a non plugin root (an app overlay, as
+    /// a theme is) still loads.
+    #[test]
+    fn a_plugin_page_template_is_refused_and_its_other_templates_load() {
+        let kernel = scratch_root("b364_kernel");
+        let plugin = scratch_root("b364_plugin");
+        write_template(&kernel, "page--admin.html", "KERNEL ADMIN PAGE");
+        write_template(&kernel, "page.html", "KERNEL PAGE");
+        write_template(&plugin, "page--admin--people.html", "PLUGIN PAGE");
+        write_template(&plugin, "html.html", "PLUGIN HTML");
+        write_template(&plugin, "maintenance--x.html", "PLUGIN MAINTENANCE");
+        write_template(&plugin, "elements/b364-card.html", "PLUGIN CARD");
+
+        let engine = ThemeEngine::with_plugin_templates(
+            &[("b364_fixture".to_string(), plugin.clone())],
+            &[plugin.clone(), kernel.clone()],
+            None,
+            Default::default(),
+        )
+        .expect("the engine builds");
+        let names: Vec<&str> = engine.tera.get_template_names().collect();
+        for refused in [
+            "page--admin--people.html",
+            "html.html",
+            "maintenance--x.html",
+        ] {
+            assert!(!names.contains(&refused), "{refused} loaded: {names:?}");
+        }
+        assert!(names.contains(&"elements/b364-card.html"));
+        assert_eq!(
+            engine
+                .resolve_template(&["page--admin--people", "page--admin", "page"])
+                .as_deref(),
+            Some("page--admin.html")
+        );
+
+        // Not a plugin's root: an app overlay keeps its page templates.
+        let app = ThemeEngine::new(&[kernel.clone(), plugin.clone()], None, Default::default())
+            .expect("the engine builds");
+        assert!(
+            app.tera
+                .get_template_names()
+                .any(|n| n == "page--admin--people.html")
+        );
+
+        std::fs::remove_dir_all(&kernel).ok();
+        std::fs::remove_dir_all(&plugin).ok();
+    }
+
+    #[test]
+    fn only_page_html_and_maintenance_families_are_refused_to_plugins() {
+        for name in [
+            "page.html",
+            "page--front.html",
+            "page--admin--people.html",
+            "html.html",
+            "html--x.html",
+            "maintenance.html",
+            "maintenance-page--x.html",
+            "pager.html",
+        ] {
+            assert!(!plugin_may_ship(name), "{name}");
+        }
+        for name in [
+            "elements/page.html",
+            "pb/page-card.html",
+            "gather/pager.html",
+            "item.html",
+        ] {
+            assert!(plugin_may_ship(name), "{name}");
+        }
+    }
+
+    /// No in tree plugin ships a template the loader refuses, so the rule
+    /// takes nothing from one. The test fixtures are exempt: `test_plugin_api`
+    /// ships `page--admin--people.html` on purpose, to prove it is refused.
+    #[test]
+    fn no_in_tree_plugin_ships_a_page_template() {
+        let plugins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        for entry in std::fs::read_dir(&plugins).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("test_") {
+                continue;
+            }
+            let templates = entry.path().join("templates");
+            for (_, name) in ThemeEngine::collect_templates(&templates) {
+                assert!(
+                    plugin_may_ship(&name),
+                    "{} ships {name}",
+                    entry.path().display()
+                );
+            }
+        }
     }
 
     /// A template in a later root must be able to `extend` one from an earlier

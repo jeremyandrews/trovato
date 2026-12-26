@@ -45,6 +45,49 @@ grep -rl cell_width ./config
 
 An empty answer means there is nothing to look at.
 
+## Plugins: form alterations, raw answers, reserved paths and page templates are narrower
+
+**Who this affects:** a site running a plugin that is not in this repository
+and that alters kernel forms, serves raw HTML or JavaScript, declares routes
+under `/user`, `/admin`, `/api` or another kernel prefix, or ships page
+templates. The plugins in this repository need nothing.
+
+**What changed:**
+
+- `tap_form_alter` may still add, reorder and relabel elements, but a change to
+  a form's `action`, `method`, `enctype` or `target`, to the type or name of an
+  element the kernel built, a hidden input's value, or a removed kernel element
+  is taken back and logged. An element may not carry `formaction`, `formmethod`,
+  `formenctype`, `formtarget`, `form` or `hidden`. The account forms (ids
+  starting `user_`) take no alteration at all. The form a plugin is handed no
+  longer carries the CSRF token. A kernel element moved under a text field or
+  a button, or disabled, is put back. A prefix, suffix or markup element a
+  plugin writes is cleaned: it keeps text, links, `class`, `id`, `data-*` and
+  a `button` of type `button` or `submit`, and loses scripts, inputs and
+  inline styles.
+- The policy is `form-action 'self'`: a form whose answer redirects to another
+  site is blocked by the browser. A plugin route that answers a form post with
+  a redirect off the site needs a page with a link instead.
+- A raw plugin answer with a JavaScript content type is a 500. A raw HTML, SVG
+  or XML answer is sandboxed: no script runs and no form in it posts. A plugin
+  page that needs either answers with `ApiResponse::themed`, which renders in
+  the site theme under the site's policy, or with a kernel built form
+  (`ApiResponse::with_form`).
+- A plugin route is skipped when the kernel serves its path under any method,
+  when its path starts with a parameter (`/{section}/x`),
+  when it is under `/user`, and when it is under another kernel reserved prefix
+  without a segment naming the plugin (`/admin/config/my-plugin/...` for
+  `my_plugin`).
+- A plugin template whose name starts `page`, `html` or `maintenance` is not
+  loaded.
+
+**How to find out:** after the upgrade, search the log for `refused a plugin's
+form alteration`, `discarded a plugin's alteration of an account form`,
+`refused a plugin's raw response`, `skipping plugin route` and `refused a
+plugin template`, each of which names the plugin. `trovato plugin list` and
+the plugin admin page (`/admin/plugins`) also list every skipped route with
+its reason.
+
 ## Every file belongs to a media item: planned downtime
 
 **Who this affects:** every site. The upgrade needs planned downtime, and it

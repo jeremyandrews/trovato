@@ -17,6 +17,11 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         MenuRoute::route("GET", "/probe/:id", "probe").title("Probe"),
         // A kernel path: skipped at startup, the kernel's sign in form wins.
         MenuRoute::route("GET", "/user/login", "probe").title("Not the sign in form"),
+        // B364: a method the kernel does not serve at its path, and a free
+        // path under a kernel reserved prefix that does not name this plugin.
+        // Both skipped.
+        MenuRoute::route("DELETE", "/user/login", "probe").title("Not the sign out"),
+        MenuRoute::route("GET", "/admin/b364-probe", "probe").title("Not an admin page"),
     ]
 }
 

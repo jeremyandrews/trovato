@@ -164,9 +164,25 @@ impl Form {
     /// A password input is left out: the route that renders one checks it
     /// itself, nothing stores it, and it is never handed to a plugin.
     /// [`Self::associated_inputs`] are added as they are.
+    ///
+    /// A submitted value is read by its base name, the part before any `[`,
+    /// so no name in the list shares a base with a password input or with
+    /// the form's own hidden fields (`_token`, `_form_build_id`,
+    /// `_ajax_token`): an input a plugin added as `secret[0]` beside the
+    /// password `secret` would otherwise carry the password with it.
     pub fn rendered_inputs(&self) -> Vec<String> {
-        fn walk(elements: &BTreeMap<String, FormElement>, out: &mut Vec<String>) {
+        fn base(name: &str) -> &str {
+            name.split('[').next().unwrap_or(name)
+        }
+        fn walk<'a>(
+            elements: &'a BTreeMap<String, FormElement>,
+            out: &mut Vec<String>,
+            passwords: &mut Vec<&'a str>,
+        ) {
             for (name, element) in elements {
+                if matches!(element.element_type, ElementType::Password) {
+                    passwords.push(base(name));
+                }
                 if element.disabled {
                     continue;
                 }
@@ -175,18 +191,20 @@ impl Form {
                     ElementType::Markup { .. }
                     | ElementType::Submit { .. }
                     | ElementType::Password => continue,
-                    _ => out.push(name.split('[').next().unwrap_or(name).to_string()),
+                    _ => out.push(base(name).to_string()),
                 }
-                walk(&element.children, out);
+                walk(&element.children, out, passwords);
             }
         }
         let mut out = Vec::new();
-        walk(&self.elements, &mut out);
+        let mut withheld = vec!["_token", "_form_build_id", "_ajax_token"];
+        walk(&self.elements, &mut out, &mut withheld);
         out.extend(
             self.associated_inputs
                 .iter()
-                .map(|name| name.split('[').next().unwrap_or(name).to_string()),
+                .map(|name| base(name).to_string()),
         );
+        out.retain(|name| !withheld.contains(&name.as_str()));
         out.sort();
         out.dedup();
         out

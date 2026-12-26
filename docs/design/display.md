@@ -2028,10 +2028,8 @@ would change stored page content, a broken spread only a layout.
 - ship a module for a look or a layout (they use kernel behaviours), inline
   script, a module from another origin, or anything that needs the
   Content Security Policy loosened. Display modules are served from the site
-  itself (`'self'`), stricter than the policy's
-  `script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net`
-  (`crates/kernel/src/middleware/security_headers.rs:46`), which allows a CDN
-  for other uses;
+  itself (`'self'`), the one origin the policy's `script-src` names since
+  B364 (`crates/kernel/src/middleware/security_headers.rs`);
 - add setting kinds before 1.0;
 - redefine a kernel spread, look, lens or layout name. A theme may restyle and
   override their templates.

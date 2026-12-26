@@ -9,6 +9,7 @@
 //! - Tap integration for form alteration, validation, and submission
 
 pub mod ajax;
+mod alter_guard;
 pub mod assets;
 pub mod csrf;
 mod service;
