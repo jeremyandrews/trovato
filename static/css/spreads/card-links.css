@@ -22,8 +22,10 @@
     z-index: 2;
 }
 
-/* An overlay's regions are otherwise boxes of their own, which the stretched
-   link could not leave. */
+/* An overlay and its regions are otherwise boxes of their own, which the
+   stretched link could not leave. */
+.spread--card-links .lens-layout--overlay { isolation: auto; }
+
 .spread--card-links .lens-layout--overlay > .lens-region:not(.lens-region--media) {
     position: static;
 }
