@@ -500,8 +500,14 @@ for item writes. A create or update runs in this order:
    point `current_revision_id` at the new revision. An update locks the item
    row first and judges its field values again against it. The row's side
    effects (`apply_row_effects`: the unique claims) are written in the same
-   transaction.
-5. Write the URL alias, purge the CDN tags for the item, and fire
+   transaction, and so is the item's web address (`content::item_alias`),
+   which the revision records in `item_revision.alias`: a value of the
+   revision, written before it because revisions are immutable. An address
+   another item holds, on Live or in an open stage, refuses the save as the
+   `unique` error of `url_alias`.
+5. On an update that kept the address, rewrite it to the type's pathauto
+   pattern when one is set (a new item takes its automatic address in step
+   4), purge the CDN tags for the item, and fire
    `tap_item_insert` or `tap_item_update`. These are notifications: a
    handler's answer is not read and a failure is logged.
 6. Fire `tap_item_update_index` and refresh the item's embedding so search
@@ -512,8 +518,10 @@ A plugin whose handler is already running a write is not called again for the
 writes that handler causes, so a plugin cannot re-enter itself through a write tap.
 
 On a moderated type a save over a published item may only add a draft
-revision. Then the item row, its alias, its file references and the search
-index keep the published revision, and the update taps do not fire.
+revision. Then the item row, its file references and the search index keep
+the published revision, and the update taps do not fire. An address change
+made with such a save is written on the item's row at once, as before
+addresses were revision values.
 
 Loading goes through the same service. Items are cached per server in
 memory. A write drops its item from the cache of its own server and bumps the
@@ -750,6 +758,18 @@ row until a publish.
   `entity_id`, `deleted_at`, `deleted_by`). The item is not removed until the
   publish, and discarding the row undoes it. Aliases and menu links record
   deletions the same way.
+- **An address** changed in a stage is the stage's pending revision's value
+  (`item_revision.alias`), a `url_alias` row of the item on the stage, and a
+  deletion record of the item's Live row. The stage's lookup reads its own
+  rows before Live's and skips the Live rows it removes, so the old address
+  answers on Live and not in the stage until the publish carries out the
+  deletion and moves the row. An address removed in a stage is the deletion
+  record alone. `url_alias.item_id` names the item a row belongs to and
+  `revision_id` the revision whose value it indexes; every address of an
+  item is claimed in `item_unique` (item type `*`, field
+  `alias:<language>`) whatever writes the row, so no two items hold one
+  address on Live or in any open stage. A translation's address is changed
+  on Live only.
 
 `stage_published_revision` records each stage revision that a publish made
 current, with the time and a time ordered `publish_order`, so the history of a

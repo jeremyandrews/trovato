@@ -2,7 +2,9 @@
 
 Status: design and part plan (BG15a). Part 1, the item reference index
 (BG15b), and part 2, the media kind and the published image rule (BG15ca and
-BG15cb), are built; the rest is not yet. Each part in
+BG15cb), are built, as are the parts marked so below, part 23 (BG15x,
+an item's address as a value of its revision) among them; the rest is not
+yet. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
 generic field validation, row effects, aggregate store and Kind access step it
@@ -226,9 +228,11 @@ changed or were wrong are marked **changed**.
 - **Changed**: nothing creates a redirect when an alias changes. The
   `trovato_redirects` manifest describes "automatic alias-change tracking",
   but the plugin implements only `tap_menu` and `tap_perm`.
-- Inside a stage (true): `UrlAliasService::set_for_item` and
-  `pathauto` write on `item.stage_id`, which for a Live item edited in a
-  stage is Live, so the stage edit changes the Live alias at once. Menu links
+- Inside a stage: **changed by BG15x** (part 23). Before it, a form or API
+  edit of a Live item in a stage wrote a stage row, but the old address kept
+  answering in the stage, a publish left it beside the new one, and the alias
+  screens changed Live from a stage. The address is now a value of the
+  revision ([Aliases](#aliases)). Menu links
   made in a stage are rows with that stage's id, moved to Live at publish by
   `UPDATE menu_link SET stage_id` (`stage/execute.rs`); a Live link edited from
   a stage's item form is edited in place.
@@ -962,6 +966,9 @@ setting come after this plan, on the storage BG15w leaves.
   language) on its Live branch, so an item whose alias the stage changed
   answers at the new alias in the stage and no longer at the old one. Index:
   `(item_id, language, stage_id)`. Live lookups are unchanged.
+  **As built** (part 23), the Live branch skips a Live row the stage holds a
+  deletion record of, which a stage save writes for the item's row when it
+  changes or removes the address; see part 23 for why.
 - **Publish makes it current**: in the publish transaction the stage's
   `url_alias` rows replace the items' Live rows (delete the Live row, move the
   stage row's `stage_id` to Live), and the old Live alias gets an automatic
@@ -1871,6 +1878,37 @@ store), BG11u (stages for non content kinds).
     stage saves, the shadow, publish and discard second.
     Waits on: BG11e. Unblocks: BG15y, BG15z, per language aliases on the
     stage overlay.
+    **Built.** Migrations:
+    `20261231161034_incompatible_item_revision_alias.sql` and the index
+    `20261231165347_url_alias_item_index.sql` (concurrent). Tests:
+    `crates/kernel/tests/stage_alias_test.rs` and, for the upgrade,
+    `url_alias_revision_migration_test.rs`. As built:
+    - The address is written by `content::item_alias::write` in the save's
+      transaction, beside `apply_row_effects` and before the revision insert,
+      since the revision records it and revisions are immutable. A save that
+      keeps the address records it through `item_alias_value()` inside the
+      insert, so it adds no statement. The forms, the JSON API and the item
+      tools pass `url_alias` to the save instead of writing it afterwards.
+    - The claims are kept by triggers on `url_alias` (and on an item's
+      insert, for an alias written before its item), so every writer claims:
+      the forms, import, config import, the alias screens, `generate`, the
+      plugins' seed migrations and the stage code's moves alike. The claim
+      of an address goes when no row of its item holds it;
+      `release_unheld_with` leaves claims of item type `*` alone.
+    - The stage shadow is a deletion record of the item's Live row in the
+      stage (`stage_deletion`, `url_alias`), not a `NOT EXISTS` over the
+      stage's rows: one record says both "changed" (beside the stage's row)
+      and "removed" (alone), and the publish, discard, review and undo of
+      deletion records carry it out, drop it, list it and reverse it as they
+      do any other. The stage lookup is one statement over the stage's rows
+      and Live's, without the Live rows the stage removes; Live's lookup is
+      unchanged. An item's extra addresses are never recorded for removal,
+      so they keep answering in the stage and after the publish.
+    - A new item's automatic address is chosen in its own transaction, the
+      next free suffix taken in a savepoint; an update's pathauto rewrite
+      stays after the save until BG15y.
+    - The alias screens, in a stage, refuse a change to an item's address:
+      a translation's is changed on Live, the item's own on its form.
 
 24. **Automatic redirects and pathauto on revisions (BG15y).**
     Scope: a redirect of `origin` 1 when a Live alias changes and at publish;
