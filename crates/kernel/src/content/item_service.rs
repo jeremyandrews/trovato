@@ -3932,8 +3932,8 @@ impl ItemService {
         let found: Vec<Row> = sqlx::query_as(
             // The rows' references are read once and matched to the files, not
             // looked for again under each file.
-            "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, \
-             f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
+            "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, \
+             f.alt_text, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
              NULL::uuid AS media_author, TRUE AS stage_exists, FALSE AS used, FALSE AS held, \
              COALESCE(o.items, n.items, '{}') AS referenced_by \
              FROM file_managed f \
