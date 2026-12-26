@@ -20,6 +20,11 @@
 //   3. in the gather builder, make a gather of three named posts in the
 //      order listed.
 //
+// Tasks 2 and 3 have no count before: a page builder listing could not be
+// filtered by its page's field, nor a gather keep the order its ids were
+// listed in, before this change. Task 3 types the three ids; finding them
+// (each post's address) is not counted.
+//
 // It takes the screenshots into docs/images/admin-ux/b540/ (1440 and 390
 // pixels, light and dark, and one full page each) and runs axe on every
 // screen it shows; any violation fails the run. It prints the ids of what it
@@ -190,9 +195,13 @@ try {
       await tally.type(input('link_url'), `/item/${pick.id}`);
       await tally.click(cardsField(page).locator('[class*="ArrayFieldItem-summary"]').nth(i));
     }
+    // Saved, as the count after is: the same endpoint for both.
+    await Promise.all([
+      page.waitForURL((url) => !url.pathname.includes('/add/')),
+      tally.click(page.getByRole('button', { name: 'Save' })),
+    ]);
     counts.task1_before = tally.toString();
-    // Not saved: the comparison only.
-    page.once('dialog', (d) => d.accept());
+    made.items.push(new URL(page.url()).pathname.split('/').pop());
   }
 
   // 1. Three hand picked posts as cards with their images.
@@ -266,7 +275,19 @@ try {
     if (!html.includes('pb-cards__listing')) throw new Error('no listing');
     const listing = await page.locator('.pb-cards__listing').innerText();
     if (!/Post \d+:/.test(listing)) throw new Error(`the listing shows no post: ${listing.slice(0, 200)}`);
-    counts.task2_listing = new Set(listing.match(/Post \d+:/g) || []).size + ' posts tagged ' + TAG;
+    // Every post the listing shows is tagged TAG on its own page: a listing
+    // that ignored the argument would show the newest posts, most of them
+    // tagged otherwise.
+    const links = await page
+      .locator('.pb-cards__listing a[href]')
+      .evaluateAll((as) => [...new Set(as.filter((a) => /Post \d+:/.test(a.textContent)).map((a) => a.getAttribute('href')))]);
+    if (links.length === 0) throw new Error('the listing links no post');
+    const tagged = new RegExp(`>\\s*${TAG.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*<`);
+    for (const href of links) {
+      const body = await (await page.request.get(href)).text();
+      if (!tagged.test(body)) throw new Error(`${href} is listed but not tagged ${TAG}`);
+    }
+    counts.task2_listing = `${links.length} posts, each tagged ${TAG} on its own page`;
     await shoot(page, 'published-listing', { scroll: '.pb-cards__listing' });
     await axe(page, 'Published page, filtered listing');
   }
