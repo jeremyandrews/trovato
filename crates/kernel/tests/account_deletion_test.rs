@@ -1403,3 +1403,95 @@ fn confirming_the_deletion_of_an_account_deleted_meanwhile_asks_to_sign_in() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     });
 }
+
+/// Which files of the account someone else's item shows is read from its values
+/// as a save reads them: an attached one by its id in any form a uuid is
+/// written in, and one in a text by the whole of its address, not by the start
+/// of another file's.
+#[test]
+fn the_files_an_account_shares_are_those_an_item_names() {
+    run_test(async {
+        let app = shared_app().await;
+        let owner = seed_account(app, "delfiles", false).await;
+        let other = seed_account(app, "delfiles_other", false).await;
+        // Two files of one media item, as after a replacement; the address of
+        // one is the start of the other's.
+        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+        let path = format!("bg15gb/{first}.png");
+        for (id, uri) in [
+            (first, format!("local://{path}")),
+            (second, format!("local://{path}.webp")),
+        ] {
+            sqlx::query(
+                "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, \
+                 status, created, changed, media_id) \
+                 VALUES ($1, $2, 'a.png', $3, 'image/png', 1, 1, 1, 1, $4)",
+            )
+            .bind(id)
+            .bind(owner.id)
+            .bind(uri)
+            .bind(owner.item_id)
+            .execute(&app.db)
+            .await
+            .expect("insert file");
+        }
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM file_managed WHERE id = ANY($1)")
+                .bind(vec![first, second])
+                .execute(&db)
+                .await;
+        });
+        sqlx::query(
+            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+             source_live_published, tenant_id) \
+             SELECT $1, id, 'field_logo', stage_id, TRUE, tenant_id FROM item WHERE id = $2",
+        )
+        .bind(owner.item_id)
+        .bind(other.item_id)
+        .execute(&app.db)
+        .await
+        .expect("insert reference");
+
+        for (fields, shared) in [
+            (serde_json::json!({ "field_logo": first.to_string() }), 1),
+            (
+                serde_json::json!({ "field_logo": first.simple().to_string() }),
+                1,
+            ),
+            (
+                serde_json::json!({ "field_logo": format!("{{{first}}}") }),
+                1,
+            ),
+            (
+                serde_json::json!({ "field_editor_notes": format!("<img src=\"/files/{path}\">") }),
+                1,
+            ),
+            (
+                serde_json::json!({ "field_editor_notes": format!("See /files/{path}.webp") }),
+                1,
+            ),
+            (
+                serde_json::json!({ "field_editor_notes": format!("The file {path}") }),
+                0,
+            ),
+            (
+                serde_json::json!({ "field_editor_notes": format!("/files/{path} /files/{path}.webp") }),
+                2,
+            ),
+        ] {
+            sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+                .bind(other.item_id)
+                .bind(&fields)
+                .execute(&app.db)
+                .await
+                .expect("set the values");
+            let impact = trovato_kernel::services::user_erasure::preview(&app.db, owner.id)
+                .await
+                .expect("the preview");
+            assert_eq!(impact.shared_files, shared, "{fields}");
+        }
+        cleanup(app, &other).await;
+        cleanup(app, &owner).await;
+    });
+}

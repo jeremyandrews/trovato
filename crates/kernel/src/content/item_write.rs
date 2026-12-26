@@ -236,11 +236,17 @@ pub async fn apply_row_effects_listed(
         }
         return Ok(());
     }
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext('item_unique:' || $1))")
-        .bind(new.item_type)
-        .execute(&mut *conn)
-        .await
-        .context("failed to take the type's unique lock")?;
+    // With the unique lock, in the same statement, the one a type that becomes
+    // a group type waits for (`media_uses::close_type`).
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_advisory_xact_lock_shared(hashtext('item_unique:' || $1)), \
+                pg_advisory_xact_lock_shared({})",
+        media_uses::type_lock_key("$1")
+    )))
+    .bind(new.item_type)
+    .execute(&mut *conn)
+    .await
+    .context("failed to take the type's locks")?;
     let definitions =
         crate::content::file_refs::load_item_field_definitions(conn, new.id, new.item_type).await?;
     let retyped = old.is_some_and(|o| o.item_type != new.item_type);
@@ -362,7 +368,7 @@ async fn reference_effects(
     };
     if unchanged {
         if reopened && !wanted.is_empty() {
-            media_uses::sync(conn, &[new.id]).await?;
+            media_uses::sync_locked(conn, &[new.id]).await?;
         }
         return Ok(());
     }

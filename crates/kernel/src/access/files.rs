@@ -198,7 +198,7 @@ fn shown_by_use(media: &str, file: &str, reading: Reading) -> String {
 
 /// The longest a value naming a uuid is once its ends are trimmed: every form
 /// a uuid is written in is shorter, and a longer text is not looked into.
-const UUID_TEXT_MAX: usize = 64;
+pub(crate) const UUID_TEXT_MAX: usize = 64;
 
 /// Whether a string anywhere in the JSON `value` is the uuid `id`, in any form
 /// one is read in (`file_refs::uuid_values`): any case, with or without

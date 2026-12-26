@@ -2092,3 +2092,230 @@ fn a_file_placed_in_a_text_gets_its_media_item() {
         assert_eq!(visited(app, &file).await, StatusCode::OK);
     });
 }
+
+/// Past a handful of uses whose items a statement took down behind the count,
+/// the read of the file looks no further, however many there are, and the exact
+/// rule finds the page that is still public.
+#[test]
+fn a_count_far_too_high_reads_a_bounded_number_of_uses() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+        let media = owner_of(app, &file).await.unwrap();
+        let marker = many_uses(app, media, PAGE, 500).await;
+        sqlx::query(
+            "UPDATE item_reference SET public_use = TRUE \
+             WHERE source_id IN (SELECT id FROM item WHERE title = $1)",
+        )
+        .bind(&marker)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let visitor = visitor(app).await;
+        let (open, statements) = statements_of(served(app, &file, &visitor)).await;
+        assert!(open, "the page is public: {statements:#?}");
+        let read = statements
+            .iter()
+            .find(|s| s.contains("item_aggregate"))
+            .expect("the read of the file");
+        use sqlx::Row;
+        let plan: Value = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {read}"
+        )))
+        .bind(Vec::<String>::new())
+        .bind(vec![file.id])
+        .bind(None::<Uuid>)
+        .fetch_one(&app.db)
+        .await
+        .expect("explain the read")
+        .get(0);
+        let mut nodes = Vec::new();
+        walk(&plan[0]["Plan"], &mut nodes);
+        let uses = nodes
+            .iter()
+            .filter(|n| n["Relation Name"] == "item_reference")
+            .map(|n| {
+                n["Actual Rows"].as_f64().unwrap_or(0.0) * n["Actual Loops"].as_f64().unwrap_or(0.0)
+            })
+            .fold(0.0, f64::max);
+        assert!(
+            (1.0..=8.0).contains(&uses),
+            "{uses} uses are read: {plan:#}"
+        );
+    });
+}
+
+/// Two pages show a file whose media item is deleted. Once one of them, a
+/// draft, is saved and the file has a media item again, saving the other as it
+/// is brings its reference back too, and the file with it.
+#[test]
+fn a_page_saved_as_it_is_gets_back_a_file_another_page_gave_a_media_item() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let live = LIVE_STAGE_ID;
+        for shown in [shows as fn(&Uploaded) -> Value, embeds] {
+            let file = upload(app, uploader).await;
+            let public = create(app, PAGE, Uuid::nil(), true, live, shown(&file)).await;
+            let draft = create(app, PAGE, Uuid::nil(), false, live, shown(&file)).await;
+            // A second revision each, as a page that has been edited has.
+            save(app, public, shown(&file)).await;
+            save(app, draft, shown(&file)).await;
+            let media = owner_of(app, &file).await.unwrap();
+            app.state.items().delete(media, &admin()).await.unwrap();
+            assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+
+            save(app, draft, shown(&file)).await;
+            assert!(owner_of(app, &file).await.is_some());
+            assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND, "a draft");
+            save(app, public, shown(&file)).await;
+            assert_eq!(visited(app, &file).await, StatusCode::OK);
+            assert_eq!(public_uses(app, &file).await, 1);
+            let uses: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM item_reference WHERE target_id = $1")
+                    .bind(owner_of(app, &file).await)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(uses, 2, "both pages use it");
+        }
+    });
+}
+
+/// A content type of the test's own, taken away with it.
+async fn own_type(app: &TestApp) -> String {
+    let name = format!("bg15gb_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    ItemType::create(
+        &app.db,
+        CreateItemType {
+            type_name: name.clone(),
+            label: name.clone(),
+            description: None,
+            has_title: Some(true),
+            title_label: None,
+            plugin: "core".to_string(),
+            settings: Some(json!({ "fields": [
+                { "field_name": "field_image", "label": "Image", "field_type": "File",
+                  "cardinality": -1 }] })),
+            kind: "content".to_string(),
+        },
+    )
+    .await
+    .expect("create a type");
+    app.state.content_types().reload_from_db().await.unwrap();
+    name
+}
+
+/// A group type one site owns closes nothing on another: the items of a type of
+/// that name there are no groups.
+#[test]
+fn a_group_type_of_one_site_leaves_the_counts_of_the_others() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let live = LIVE_STAGE_ID;
+        let name = own_type(app).await;
+        let file = upload(app, uploader).await;
+        let page = create(app, &name, uploader, true, live, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 1);
+
+        let site = Uuid::now_v7();
+        let machine_name = format!("s{}", &site.simple().to_string()[20..]);
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(&machine_name)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // As that site's own form leaves it, for a type of its own of that name.
+        sqlx::query(
+            "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
+             SELECT $1, 'Club', config, 1, 1, $2 FROM group_type WHERE machine_name = $3",
+        )
+        .bind(&name)
+        .bind(site)
+        .bind(GROUP)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        publish(app, page, false).await;
+        assert_eq!(public_uses(app, &file).await, 0, "a draft");
+        publish(app, page, true).await;
+        assert_eq!(public_uses(app, &file).await, 1, "not this site's type");
+        create(app, &name, uploader, true, live, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 2, "nor for a new item");
+    });
+}
+
+/// A new group type waits for the writes of items of its own type, whose uses it
+/// then closes, and for no other: a write of references elsewhere, still open,
+/// does not hold it up.
+#[test]
+fn a_new_group_type_waits_for_its_own_items_alone() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let name = own_type(app).await;
+        let file = upload(app, uploader).await;
+        let item = create(app, &name, uploader, false, LIVE_STAGE_ID, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 0, "a draft");
+
+        // Some other item's references are being written.
+        let mut elsewhere = app.db.begin().await.unwrap();
+        sqlx::query("DELETE FROM item_reference WHERE source_id = $1")
+            .bind(Uuid::now_v7())
+            .execute(&mut *elsewhere)
+            .await
+            .unwrap();
+        // The draft is published by a transaction that has not ended.
+        let mut writer = app.db.begin().await.unwrap();
+        sqlx::query("UPDATE item SET status = 1 WHERE id = $1")
+            .bind(item)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let fields = shows(&file);
+        let row = trovato_kernel::content::item_write::ItemRow {
+            id: item,
+            item_type: &name,
+            fields: &fields,
+        };
+        trovato_kernel::content::item_write::apply_row_effects(
+            &mut writer,
+            Some(row),
+            Some(row),
+            trovato_kernel::content::item_write::WriteStage::Row,
+        )
+        .await
+        .expect("mark the item's use");
+
+        let groups = app.state.groups().clone();
+        let club = GroupType::new(&name, "Club", GroupVisibility::Private);
+        let saving = tokio::spawn(async move { groups.save_type(&club).await });
+        // It waits for the writer, and for nothing else.
+        loop {
+            let waiting: Vec<String> = sqlx::query_scalar(
+                "SELECT l.locktype FROM pg_locks l \
+                 JOIN pg_database d ON d.oid = l.database AND d.datname = current_database() \
+                 WHERE NOT l.granted AND (l.locktype = 'advisory' \
+                    OR l.relation = 'item_reference'::regclass)",
+            )
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+            assert!(!waiting.iter().any(|l| l == "relation"), "{waiting:?}");
+            if waiting.iter().any(|l| l == "advisory") {
+                break;
+            }
+            assert!(!saving.is_finished(), "the type did not wait for the write");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        writer.commit().await.unwrap();
+        saving.await.unwrap().expect("save the group type");
+        elsewhere.rollback().await.unwrap();
+        assert_eq!(public_uses(app, &file).await, 0, "the item is a group");
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+    });
+}

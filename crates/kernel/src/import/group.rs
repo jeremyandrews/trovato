@@ -268,7 +268,7 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     .await
     .context("failed to write the group type")?;
     if old.is_none() {
-        crate::aggregate::media_uses::close_type(&mut run.tx, &name).await?;
+        crate::aggregate::media_uses::close_type(&mut run.tx, &name, owner).await?;
     }
     // Items of this type already stored are groups from now on.
     sqlx::query(

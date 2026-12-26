@@ -34,23 +34,31 @@ use crate::models::stage::LIVE_STAGE_ID;
 pub(crate) fn public_source(alias: &str) -> String {
     format!(
         "({alias}.kind = 0 AND {alias}.status = 1 AND {alias}.stage_id = '{LIVE_STAGE_ID}' \
-         AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = {alias}.type) \
+         AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = {alias}.type \
+             AND (gt.tenant_id IS NULL OR gt.tenant_id = {alias}.tenant_id)) \
          AND NOT EXISTS (SELECT 1 FROM group_relationship gc WHERE gc.target_type = 'item' \
              AND gc.target_id = {alias}.id AND gc.kind = 'content'))"
     )
 }
 
+/// How many marked uses [`has_public_use`] reads the items of, at most. Past
+/// them the exact rule decides.
+const USES_CONFIRMED: i64 = 8;
+
 /// The media item `media` has a public use, said by its count: one read of
-/// `item_aggregate` by its primary key. The count is what says so; the marked
+/// `item_aggregate` by its primary key. The count is what says so; a marked
 /// row's item is then read as it is now, so a count a statement past the
-/// kernel left too high opens nothing. Constant SQL.
+/// kernel left too high opens nothing. The first one confirms it, unless such
+/// a statement took that item down: no more than [`USES_CONFIRMED`] are read,
+/// however many uses there are. Constant SQL.
 pub(crate) fn has_public_use(media: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM item_aggregate a WHERE a.name = '{MEDIA_PUBLIC_USES}' \
              AND a.key = {media}::text AND a.scope = '{SCOPE_ALL}' AND a.value > 0) \
-         AND EXISTS (SELECT 1 FROM item_reference r JOIN item s ON s.id = r.source_id \
-             WHERE r.target_id = {media} AND r.public_use \
-             AND s.status = 1 AND s.stage_id = '{LIVE_STAGE_ID}'))"
+         AND EXISTS (SELECT 1 FROM (SELECT r.source_id FROM item_reference r \
+                 WHERE r.target_id = {media} AND r.public_use LIMIT {USES_CONFIRMED}) u \
+             JOIN item s ON s.id = u.source_id \
+             WHERE s.status = 1 AND s.stage_id = '{LIVE_STAGE_ID}'))"
     )
 }
 
@@ -64,9 +72,35 @@ pub(crate) async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) 
     super::apply(conn, &deltas).await
 }
 
-/// Mark the rows of the items `sources` as each now is, and move the counts:
-/// one statement, and one more when a mark changed. The caller's transaction
-/// holds the items' row locks and has written what changed.
+/// The advisory lock, as an SQL expression, between a write that marks a use by
+/// an item of the type `item_type` (an SQL expression) and one that makes the
+/// type a group type ([`close_type`]). A marking write holds it shared, taken
+/// in a statement before the one that marks, which then reads the group types
+/// as they are. Constant SQL.
+pub(crate) fn type_lock_key(item_type: &str) -> String {
+    format!("hashtext('media_public_use:' || {item_type})")
+}
+
+/// Take the lock of [`type_lock_key`] for the types of the items `sources`,
+/// in the order of their names.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn lock_types(conn: &mut PgConnection, sources: &[Uuid]) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_advisory_xact_lock_shared({}) FROM ( \
+             SELECT DISTINCT i.type FROM item i WHERE i.id = ANY($1) ORDER BY i.type) t",
+        type_lock_key("t.type")
+    )))
+    .bind(sources)
+    .execute(conn)
+    .await
+    .context("failed to lock the items' types")?;
+    Ok(())
+}
+
+/// [`sync_locked`] once the types of `sources` are locked ([`lock_types`]).
 ///
 /// # Errors
 ///
@@ -75,6 +109,19 @@ pub(crate) async fn sync(conn: &mut PgConnection, sources: &[Uuid]) -> Result<()
     if sources.is_empty() {
         return Ok(());
     }
+    lock_types(conn, sources).await?;
+    sync_locked(conn, sources).await
+}
+
+/// Mark the rows of the items `sources` as each now is, and move the counts:
+/// one statement, and one more when a mark changed. The caller's transaction
+/// holds the items' row locks and their types' ([`lock_types`]), and has
+/// written what changed.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn sync_locked(conn: &mut PgConnection, sources: &[Uuid]) -> Result<()> {
     let moved: Vec<(Uuid, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH src AS MATERIALIZED ( \
              SELECT s.id, s.tenant_id, s.fields, {public} AS public \
@@ -123,27 +170,42 @@ pub(crate) async fn lock_and_sync(conn: &mut PgConnection, sources: &[Uuid]) -> 
 }
 
 /// Take a new group type's item type into account: an item of it is a group
-/// from now on, so no use by one is public. `item_type`'s group type row is
-/// written and not committed yet; a write of an item that did not see it is
-/// waited for, and one that comes later waits here and then sees it.
+/// from now on, so no use by one is public; those of the site `owner`, which
+/// owns the type, or of every site for a type of the network (`None`).
+/// `item_type`'s group type row is written and not committed yet. A write of an
+/// item of the type that did not see it is waited for, and one that comes later
+/// waits for this transaction and then sees it; writes of items of other types
+/// go on beside it.
 ///
 /// # Errors
 ///
 /// A statement's failure.
-pub(crate) async fn close_type(conn: &mut PgConnection, item_type: &str) -> Result<()> {
-    sqlx::query("LOCK TABLE item_reference IN EXCLUSIVE MODE")
-        .execute(&mut *conn)
-        .await
-        .context("failed to wait for the writes of references")?;
+pub(crate) async fn close_type(
+    conn: &mut PgConnection,
+    item_type: &str,
+    owner: Option<Uuid>,
+) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_advisory_xact_lock({})",
+        type_lock_key("$1::text")
+    )))
+    .bind(item_type)
+    .execute(&mut *conn)
+    .await
+    .context("failed to wait for the writes of the type's items")?;
     let users: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT r.source_id FROM item_reference r JOIN item s ON s.id = r.source_id \
-         WHERE r.public_use AND s.type = $1",
+         WHERE r.public_use AND s.type = $1 AND ($2::uuid IS NULL OR s.tenant_id = $2)",
     )
     .bind(item_type)
+    .bind(owner)
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the uses by items of a new group type")?;
-    sync(conn, &users).await
+    if users.is_empty() {
+        return Ok(());
+    }
+    sync_locked(conn, &users).await
 }
 
 /// Take the items `ids`, about to be deleted and locked by the caller, out of

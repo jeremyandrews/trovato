@@ -48,8 +48,9 @@ pub struct DirectConfigStorage {
     /// Without it the status row is written as it is.
     lifecycle: Option<Arc<Lifecycle>>,
     /// The alternative text of the `file` entities saved, by file: it goes to
-    /// the file's media item, which the item that uses the file gives it.
-    /// Shared by every clone.
+    /// the file's media item, which the item that uses the file gives it. Of one
+    /// import, which forgets its own when it ends (`forget_files`). Shared by
+    /// every clone.
     file_alts: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, String>>>,
     /// Where the themes are, for what each one offers. Without them only the
     /// stock theme's settings are checked against its options.
@@ -446,21 +447,26 @@ impl DirectConfigStorage {
         // The words are the media item's. One the file has already takes them
         // now, when it has none of its own; else the item that uses the file
         // brings one, later in the import.
-        if let Some(alt) = &file.alt_text {
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .context("failed to start a file's import")?;
-            crate::content::media::give_alt(&mut tx, file.id, alt).await?;
-            tx.commit()
-                .await
-                .context("failed to commit a file's import")?;
+        let Some(alt) = &file.alt_text else {
             self.file_alts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(file.id, alt.clone());
-        }
+                .remove(&file.id);
+            return Ok(());
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start a file's import")?;
+        crate::content::media::give_alt(&mut tx, file.id, alt).await?;
+        tx.commit()
+            .await
+            .context("failed to commit a file's import")?;
+        self.file_alts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(file.id, alt.clone());
         Ok(())
     }
 
@@ -1698,20 +1704,31 @@ impl DirectConfigStorage {
         )
         .await?;
         // The media items take the words the set's files came with.
-        let words: Vec<(Uuid, String)> = {
-            let alts = self
-                .file_alts
+        // A media item says its own, in the set or none.
+        let words = if media.is_none() && !(refs.ids.is_empty() && refs.uris.is_empty()) {
+            self.file_alts
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            refs.ids
-                .iter()
-                .filter_map(|id| Some((*id, alts.get(id)?.clone())))
-                .collect()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            std::collections::HashMap::new()
         };
-        for (file, alt) in words {
-            // A media item says its own words, in the set or none.
-            if media.is_none() {
-                crate::content::media::give_alt(&mut tx, file, &alt).await?;
+        if !words.is_empty() {
+            let described: Vec<Uuid> = words.keys().copied().collect();
+            // Attached, or in a text by its address.
+            let used: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT f.id FROM file_managed f JOIN item i ON i.id = $1 AND i.tenant_id = f.tenant_id \
+                 WHERE f.id = ANY($2) AND (f.id = ANY($3) OR f.uri = ANY($4)) ORDER BY f.id",
+            )
+            .bind(item.id)
+            .bind(&described)
+            .bind(&refs.ids)
+            .bind(&refs.uris)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to read the described files the item uses")?;
+            for file in used {
+                crate::content::media::give_alt(&mut tx, file, &words[&file]).await?;
             }
         }
         crate::content::item_write::apply_row_effects(
@@ -2494,6 +2511,13 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn host_mode(&self) -> bool {
         self.host_mode
+    }
+
+    fn forget_files(&self, files: &[Uuid]) {
+        self.file_alts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id, _| !files.contains(id));
     }
 
     async fn prepare_taps(&self) -> Result<()> {

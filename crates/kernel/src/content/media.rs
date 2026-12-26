@@ -331,6 +331,15 @@ struct ManagedFile {
     uri: String,
 }
 
+/// A file an item uses, as [`adopt_files`] finds it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct UsedFile {
+    #[sqlx(flatten)]
+    file: ManagedFile,
+    /// It has a media item, and the item no reference to that one.
+    lost: bool,
+}
+
 /// The metadata `source` writes for `file`.
 async fn file_metadata(
     storage: Option<&dyn FileStorage>,
@@ -814,7 +823,9 @@ pub async fn may_use_page(
 /// When a media item is made, the item's references are written again from
 /// what it holds now (`references::rewrite`), so the
 /// index names the new media item even when the write left the item's
-/// values as they were (a file whose media item was deleted).
+/// values as they were (a file whose media item was deleted). So are those of an
+/// item that has named the file before and lost its reference with that media
+/// item, once another item's save has given the file a new one.
 ///
 /// No statement runs when the write holds no file; otherwise one locks the
 /// unowned files (`FOR NO KEY UPDATE`, so two writes that take one file queue
@@ -843,18 +854,44 @@ pub async fn adopt_files(
     }
     // Locked, so a concurrent write of the same file waits here and then
     // finds it owned.
-    let unowned: Vec<ManagedFile> = sqlx::query_as(
-        "SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri \
+    //
+    // With them, unlocked, the files another item's save gave their media item
+    // (before this one, or while it waited) that this item named in an earlier
+    // revision and has no reference to: its reference went with the media item
+    // they had then. An item without revisions is written again whenever it has
+    // no reference to a file it names.
+    let found: Vec<UsedFile> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH unowned AS MATERIALIZED ( \
+             SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri \
+             FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
+             WHERE (f.id = ANY($2) OR f.uri = ANY($3)) AND f.media_id IS NULL \
+             ORDER BY f.id FOR NO KEY UPDATE OF f) \
+         SELECT u.*, FALSE AS lost FROM unowned u \
+         UNION ALL \
+         SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri, TRUE \
          FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
-         WHERE (f.id = ANY($2) OR f.uri = ANY($3)) AND f.media_id IS NULL \
-         ORDER BY f.id FOR NO KEY UPDATE OF f",
-    )
+         WHERE (f.id = ANY($2) OR f.uri = ANY($3)) AND f.media_id IS DISTINCT FROM i.id \
+           AND NOT EXISTS (SELECT 1 FROM unowned u WHERE u.id = f.id) \
+           AND NOT EXISTS (SELECT 1 FROM item_reference r \
+                           WHERE r.target_id = f.media_id AND r.source_id = i.id) \
+           AND (i.current_revision_id IS NULL \
+                OR EXISTS (SELECT 1 FROM item_revision v WHERE v.item_id = i.id \
+                           AND v.id <> i.current_revision_id AND {named})) \
+         ORDER BY lost, id",
+        named = crate::content::references::names_file("v", "f"),
+    )))
     .bind(item.id)
     .bind(file_ids)
     .bind(file_uris)
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the files the item uses")?;
+    let lost = found.iter().any(|f| f.lost);
+    let unowned: Vec<ManagedFile> = found
+        .into_iter()
+        .filter(|f| !f.lost)
+        .map(|f| f.file)
+        .collect();
 
     // A media item's own source field files are its own, and never another
     // media item's: read after the lock above, so a concurrent claim of the
@@ -898,6 +935,9 @@ pub async fn adopt_files(
         }
     }
     if unowned.is_empty() {
+        if lost {
+            crate::content::references::rewrite(conn, &[item.id], false).await?;
+        }
         return Ok(Vec::new());
     }
     let mine: Vec<Uuid> = unowned
@@ -920,6 +960,9 @@ pub async fn adopt_files(
 
     let others: Vec<&ManagedFile> = unowned.iter().filter(|f| !own.contains(&f.id)).collect();
     if others.is_empty() {
+        if lost {
+            crate::content::references::rewrite(conn, &[item.id], false).await?;
+        }
         return Ok(Vec::new());
     }
     let types = types_for(conn, &others).await?;

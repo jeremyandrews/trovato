@@ -1504,8 +1504,14 @@ store), BG11u (stages for non content kinds).
    and `20261231115523_incompatible_drop_file_reference.sql`.
    As built:
    - `item_reference` has a marker, `public_use`, on each row the count holds.
-     The marker and the count change in one statement, so a write that is
-     repeated, or a rebuild beside writes, never counts a use twice.
+     A write changes the marker and then moves the count by the markers it
+     changed, two statements of one transaction that holds the item's row lock,
+     so a write that is repeated, or a rebuild beside writes, never counts a use
+     twice.
+   - The read of a file looks its count up by its primary key. When the count is
+     above zero, the same statement confirms it from the items of the marked
+     rows, the first of them as a rule and never more than eight, because a
+     plugin may write `item` past the kernel.
    - A use through a `RecordReference` is not counted, so the exact path keeps
      deciding it. Whether a `Media` field's uses count is for BG15k, with the
      rule it already has to choose.
@@ -1513,9 +1519,11 @@ store), BG11u (stages for non content kinds).
      anonymous visitor by the items that use it.
    - "No `tap_item_access` plugin for the type" is always true for a counted
      use: plugins are not asked about an item its own row publishes.
-   - A count that is too low is safe, and every rule that could make one too
-     high closes it first: a type anonymous visitors lose, or that gets a group
-     rule, sets its counts to zero in the same transaction.
+   - A count that is too low is safe. A type that becomes a group type closes
+     the uses by its items in the same transaction, on the site that owns the
+     type, or on every site for a type of the network. It waits only for the
+     writes of items of that type, by an advisory lock on the type's name.
+     Whether a viewer holds `access content` is asked on every request.
    - The upgrade leaves the counts of existing files at zero.
      `trovato aggregates rebuild media_public_uses` fills them.
    - An item's save gives a media item to a file named only by its `/files/`
@@ -1528,7 +1536,12 @@ store), BG11u (stages for non content kinds).
    - Config import's `alt_text` gives an image its first words. It never
      replaces words its media item has.
    - Deleting a media item that is in use leaves its file with no owner until
-     the item that uses it is saved again. BG15j refuses that delete.
+     an item that uses it is saved again. Each other item that used it gets the
+     file back when it is saved itself, changed or not. BG15j refuses that
+     delete.
+   - An account deleted with its content released as anonymous keeps a media
+     item where its type and every release policy allow it. One they forbid goes
+     with its file, also when a released post shows it.
    - The accessibility report lists the image media items nobody has described,
      used or not. A decorative one, and an upload with no media item, are no
      longer listed.

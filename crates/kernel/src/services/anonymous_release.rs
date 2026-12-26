@@ -223,74 +223,55 @@ impl ReleaseCounts {
     }
 }
 
-/// The media items of `user`, once it is known which content items are
-/// `released`: one a released item uses stays with it, with its file, owned by
-/// `deleted`, whatever its own type says, or the post would lose its picture;
-/// it is part of the post and not counted beside it. Any other is decided by
-/// its type and the providers, as content is.
-#[allow(clippy::too_many_arguments)] // The state of one release; a struct would only rename it.
-async fn release_media(
+/// Count the media items `media` of `user` that may be released, once it is
+/// known which content items are `released`: one such an item uses is part of
+/// that post and not counted beside it.
+async fn count_media(
+    conn: &mut sqlx::PgConnection,
+    media: &[uuid::Uuid],
+    released: &[uuid::Uuid],
+    counts: &mut ReleaseCounts,
+) -> anyhow::Result<()> {
+    if media.is_empty() {
+        return Ok(());
+    }
+    let alone: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM unnest($1::uuid[]) AS m(id) WHERE NOT EXISTS
+           (SELECT 1 FROM item_reference r WHERE r.target_id = m.id AND r.source_id = ANY($2))",
+    )
+    .bind(media)
+    .bind(released)
+    .fetch_one(conn)
+    .await?;
+    counts.items += u64::try_from(alone).unwrap_or(0);
+    Ok(())
+}
+
+/// Give the files of `user` that the `released` items show, or hold as their
+/// media item, to `deleted`. A file whose media item is still the account's
+/// goes with it: something forbids releasing that one.
+async fn release_files(
     conn: &mut sqlx::PgConnection,
     user: uuid::Uuid,
     deleted: uuid::Uuid,
-    types: &TypeSettings,
-    providers: &[Arc<dyn AnonymousReleasePolicy>],
-    media: Vec<Item>,
-    mut released: Vec<uuid::Uuid>,
-    apply: bool,
-    counts: &mut ReleaseCounts,
+    released: &[uuid::Uuid],
 ) -> anyhow::Result<()> {
-    let ids: Vec<uuid::Uuid> = media.iter().map(|m| m.id).collect();
-    let used: std::collections::HashSet<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT r.target_id FROM item_reference r
-         WHERE r.target_id = ANY($1) AND r.source_id = ANY($2)",
-    )
-    .bind(&ids)
-    .bind(&released)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
-    let mut kept = Vec::new();
-    for item in &media {
-        if used.contains(&item.id) {
-            kept.push(item.id);
-            continue;
-        }
-        match decide(item, types, providers).await {
-            Decision::Allowed => {
-                counts.items += 1;
-                kept.push(item.id);
-            }
-            Decision::Forbidden { by, .. } => {
-                let (label, provider) = match by {
-                    PolicySource::ContentType(t) => (types.label(&t).to_string(), false),
-                    PolicySource::Provider(name) => (name, true),
-                };
-                counts.refuse(&label, provider, 1, 0);
-            }
-        }
-    }
-    released.extend(&kept);
-    if !apply || released.is_empty() {
+    if released.is_empty() {
         return Ok(());
     }
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE file_managed SET owner_id = $2 WHERE owner_id = $1 AND id IN
            (SELECT used.id FROM item i CROSS JOIN LATERAL (SELECT f.id {}) used
-            WHERE i.id = ANY($3))",
+            WHERE i.id = ANY($3))
+         AND NOT EXISTS (SELECT 1 FROM item m
+                         WHERE m.id = file_managed.media_id AND m.author_id = $1)",
         crate::content::references::files_of("i")
     )))
     .bind(user)
     .bind(deleted)
-    .bind(&released)
-    .execute(&mut *conn)
+    .bind(released)
+    .execute(conn)
     .await?;
-    sqlx::query("UPDATE item SET author_id = $2 WHERE id = ANY($1)")
-        .bind(&kept)
-        .bind(deleted)
-        .execute(&mut *conn)
-        .await?;
     Ok(())
 }
 
@@ -326,8 +307,9 @@ pub(crate) async fn release(
     let providers = policies.snapshot();
     let mut counts = ReleaseCounts::default();
     let mut last: Option<uuid::Uuid> = None;
-    // Media items are decided after the content that uses them.
-    let mut media: Vec<Item> = Vec::new();
+    // The ids alone: an account may have written any number of items. The media
+    // items among them are counted after the content that uses them.
+    let mut media: Vec<uuid::Uuid> = Vec::new();
     let mut released: Vec<uuid::Uuid> = Vec::new();
     loop {
         // A preview only reads; only a deletion locks the rows it rewrites.
@@ -362,10 +344,6 @@ pub(crate) async fn release(
         .into_iter()
         .collect();
         for item in &items {
-            if item.kind == crate::content::kind::MEDIA_CODE {
-                media.push(item.clone());
-                continue;
-            }
             let decision = decide(item, &types, &providers).await;
             let own = item.author_id == user;
             let comments =
@@ -373,7 +351,12 @@ pub(crate) async fn release(
             match decision {
                 Decision::Allowed => {
                     if own {
-                        counts.items += 1;
+                        if item.kind == crate::content::kind::MEDIA_CODE {
+                            media.push(item.id);
+                        } else {
+                            counts.items += 1;
+                            released.push(item.id);
+                        }
                         released_items.push(item.id);
                     }
                     if comments > 0 {
@@ -390,7 +373,6 @@ pub(crate) async fn release(
                 }
             }
         }
-        released.extend(&released_items);
         if !apply {
             continue;
         }
@@ -412,17 +394,10 @@ pub(crate) async fn release(
             .await?;
         }
     }
-    release_media(
-        conn,
-        user,
-        deleted,
-        &types,
-        &providers,
-        media,
-        released,
-        apply,
-        &mut counts,
-    )
-    .await?;
+    count_media(conn, &media, &released, &mut counts).await?;
+    if apply {
+        released.extend(&media);
+        release_files(conn, user, deleted, &released).await?;
+    }
     Ok(Some(counts))
 }

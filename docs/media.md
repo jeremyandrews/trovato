@@ -7,7 +7,17 @@ file attached to an item through a File field gets its media item when the item
 is saved. Who may see and change media items is in
 [Admin permissions](admin-permissions.md#media-items).
 
-A published image needs alt text or the decorative mark.
+## An image's alternative text
+
+The alternative text of an image is a field of its media item, and is edited
+nowhere else. A published image needs the text or the decorative mark.
+
+- `/admin/media` lists the files with the text of each one's media item. "Edit"
+  there, and on a file's own page, opens the media item's edit form.
+- The accessibility report (`/admin/reports/accessibility`) lists the images
+  whose media item has neither, each with a link to that form.
+- A config set's `file` entry may carry an `alt_text`. It becomes the media
+  item's text when that has none, and never replaces words an editor gave it.
 
 ## The `media` type of an older site
 
@@ -28,8 +38,8 @@ builder edits it and a theme overrides it. It lays out `media_top` and draws
   (through the item's text format) and the credit (plain text, in
   `<span class="media__credit">`). With neither, there is no `<figcaption>`;
 - the image is the original file, not an image style;
-- the image's `alt` is `field_alt_text`, else the file's own alt text, else
-  `alt=""`. Alt text is never shown as words, and a file that is not an image
+- the image's `alt` is `field_alt_text`, else the text of the media item that
+  owns the file, else `alt=""`. Alt text is never shown as words, and a file that is not an image
   has none;
 - there are no field labels;
 - a file that is not an image is a link with its filename and size.

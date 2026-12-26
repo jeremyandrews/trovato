@@ -436,7 +436,8 @@ impl GroupService {
         if new {
             // An item of this type is a group from here on: what one shows is
             // no longer public by its use.
-            crate::aggregate::media_uses::close_type(&mut tx, &group_type.machine_name).await?;
+            crate::aggregate::media_uses::close_type(&mut tx, &group_type.machine_name, owner)
+                .await?;
         }
         tx.commit().await?;
         let items = crate::search::index_queue::group_type_items(

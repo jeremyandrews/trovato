@@ -179,11 +179,32 @@ impl Held {
     }
 }
 
+/// The uuid the string `s` is, as the file rule reads it
+/// (`access::files::names_uuid`): braces, hyphens, a URN prefix and white space
+/// anywhere in it are left out. More forms than [`ids_in`] takes: a value the
+/// rule would answer otherwise for must not pass as unchanged.
+fn uuid_written(s: &str) -> Option<Uuid> {
+    let s = s.trim();
+    if s.chars().count() > crate::access::files::UUID_TEXT_MAX {
+        return None;
+    }
+    let bare: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '{' | '}' | '-'))
+        .collect::<String>()
+        .to_lowercase()
+        .replace("urn:uuid:", "");
+    // 32 digits: the one form left.
+    (bare.len() == 32)
+        .then(|| bare.parse::<Uuid>().ok())
+        .flatten()
+}
+
 /// Call `found` with every string of `value`, at any depth, that is a uuid.
 fn uuids_written(value: &Value, found: &mut impl FnMut(Uuid)) {
     match value {
         Value::String(s) => {
-            if let Ok(id) = s.trim().parse::<Uuid>() {
+            if let Some(id) = uuid_written(s) {
                 found(id);
             }
         }
@@ -206,7 +227,8 @@ fn uuids_written(value: &Value, found: &mut impl FnMut(Uuid)) {
 ///
 /// A row that shows its target's file to every visitor is marked, and the
 /// target's count moves with the marks in a second statement
-/// ([`crate::aggregate::media_uses`]): the caller holds the source's row lock.
+/// ([`crate::aggregate::media_uses`]): the caller holds the source's row lock,
+/// and, for the row's own references, its type's (`media_uses::lock_types`).
 ///
 /// # Errors
 ///
@@ -481,7 +503,12 @@ pub(crate) async fn rewrite(
     ids: &[Uuid],
     reference_types_only: bool,
 ) -> Result<()> {
-    for holder in holders(conn, ids, reference_types_only).await? {
+    let holders = holders(conn, ids, reference_types_only).await?;
+    if !holders.is_empty() {
+        let ids: Vec<Uuid> = holders.iter().map(|h| h.id).collect();
+        crate::aggregate::media_uses::lock_types(conn, &ids).await?;
+    }
+    for holder in holders {
         // Rows of a stage the item has no open revision on go.
         let stages: Vec<Uuid> = holder.versions.iter().filter_map(|(s, _)| *s).collect();
         let gone: Vec<(Uuid, i64)> = sqlx::query_as(
@@ -506,11 +533,19 @@ pub(crate) async fn rewrite(
 
 /// The values of the item row `item` name the file row `file`, by its id or its
 /// address, as SQL: which of the files of a media item it uses (a media item
-/// also owns the files of its earlier revisions). Constant SQL.
+/// also owns the files of its earlier revisions). As `file_refs` reads them: the
+/// id in any form a uuid is written in, and the whole of the path after
+/// `local://` or `/files/`, so a path another one begins with, or ends with, is
+/// not named by it. Constant SQL.
 pub(crate) fn names_file(item: &str, file: &str) -> String {
+    let path = format!("substr({file}.uri, length('local://') + 1)");
     format!(
-        "(strpos(lower({item}.fields::text), {file}.id::text) > 0 \
-          OR strpos({item}.fields::text, substr({file}.uri, length('local://') + 1)) > 0)"
+        "({by_id} OR CASE WHEN strpos({item}.fields::text, {path}) > 0 \
+              AND {path} ~ '^[A-Za-z0-9/_.~-]+$' \
+          THEN {item}.fields::text ~ ('(local://|/files/)' || replace({path}, '.', '\\.') \
+                                      || '([^A-Za-z0-9/_.~-]|$)') \
+          ELSE FALSE END)",
+        by_id = crate::access::files::names_uuid(&format!("{item}.fields"), &format!("{file}.id")),
     )
 }
 
@@ -640,6 +675,39 @@ mod tests {
             FieldDefinition::new("field_ref", FieldType::RecordReference("page".into())),
             FieldDefinition::new("field_plain", FieldType::Text { max_length: None }),
         ]
+    }
+
+    /// An id written beside a file's address changes what is held in every form
+    /// the file rule reads one in, so a write that adds it is never taken for
+    /// one that changes nothing.
+    #[test]
+    fn an_id_the_file_rule_reads_is_held_in_every_form() {
+        let id = Uuid::now_v7();
+        let (plain, bare) = (id.to_string(), id.simple().to_string());
+        let held = |beside: &str| {
+            let value = json!({ "field_plain": ["/files/a/b.png", beside] });
+            Held::of(&value, &definitions())
+        };
+        let without = held("");
+        for form in [
+            plain.clone(),
+            plain.to_uppercase(),
+            bare.clone(),
+            format!("{{{plain}}}"),
+            format!("urn:uuid:{plain}"),
+            format!("{} {}", &plain[..9], &plain[9..]),
+            format!("\t{}\n{}", &bare[..5], &bare[5..]),
+        ] {
+            assert_ne!(held(&form), without, "{form:?}");
+            assert_eq!(held(&form), held(&plain), "{form:?}");
+        }
+        for other in [
+            "not an id".to_string(),
+            format!("see {plain}"),
+            "7".repeat(80),
+        ] {
+            assert_eq!(held(&other), without, "{other:?}");
+        }
     }
 
     #[test]
