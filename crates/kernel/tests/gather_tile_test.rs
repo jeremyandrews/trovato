@@ -1051,7 +1051,6 @@ fn heading_levels(html: &str) -> Vec<u8> {
 #[test]
 fn a_tile_title_is_drawn_at_the_level_its_config_names() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let marker = stamp();
         conference(app, &format!("Level conf {marker}"), Uuid::nil()).await;
@@ -1100,7 +1099,6 @@ fn a_tile_title_is_drawn_at_the_level_its_config_names() {
 #[test]
 fn a_tile_hides_its_title_only_while_its_gather_is_empty() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let marker = stamp();
         let query_id = gather(app, &marker, serde_json::json!({})).await;
@@ -1136,7 +1134,6 @@ fn a_tile_hides_its_title_only_while_its_gather_is_empty() {
 #[test]
 fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let cookies = admin_session(app).await;
         let machine = format!("b478l_form_{}", stamp());
@@ -1214,7 +1211,6 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
 #[test]
 fn a_tile_with_nothing_to_show_does_not_fill_its_region() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let marker = stamp();
         conference(app, &format!("Region conf {marker}"), Uuid::nil()).await;
