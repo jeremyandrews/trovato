@@ -61,6 +61,8 @@ fn manuale_loads_with_its_options_fonts_and_docs_tiles() {
     let tiles: Vec<_> = manuale
         .tiles
         .iter()
+        // The standard menus' are every theme's (menus_tests).
+        .filter(|t| crate::services::standard_menus::of_tile(&t.machine_name).is_none())
         .map(|t| (t.region.as_str(), t.tile_type.as_str(), &t.config))
         .collect();
     let docs = |display: &str| json!({ "menu_name": "docs", "display": display });

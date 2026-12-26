@@ -448,7 +448,7 @@ fn encoded(fields: &[(String, String)]) -> String {
 }
 
 /// Every link the page draws as main navigation, in order: the header's own
-/// list (without the account area), then every `menu` tile's.
+/// list (without the account area), then every navigation bar's and `menu` tile's.
 fn main_nav(html: &str) -> Vec<String> {
     let header = html
         .find("<ul class=\"site-nav__menu\"")
@@ -465,6 +465,7 @@ fn main_nav(html: &str) -> Vec<String> {
             .collect()
     };
     let mut links = anchor(header, "site-nav__link");
+    links.extend(anchor(html, "main-nav__link"));
     links.extend(anchor(html, "tile-menu__link"));
     links
 }
@@ -614,7 +615,10 @@ fn a_menu_without_a_tile_stays_in_the_header() {
         put_link(a.tenant, "main", "/older").await;
         let page = Browser::anonymous(app(), &a.host).page("/").await;
         assert_eq!(main_nav(&page), ["/", "/blog", "/older"]);
-        assert!(!page.contains("tile-menu__link"), "{page}");
+        assert!(
+            !page.contains("main-nav__link") && !page.contains("tile-menu__link"),
+            "{page}"
+        );
     });
 }
 
@@ -676,7 +680,7 @@ fn every_theme_draws_the_menu_once() {
                     1 + panels,
                     "{name}, sticky bar {sticky}: {page}"
                 );
-                assert_eq!(page.matches("tile-menu__list").count(), 1, "{name}");
+                assert_eq!(page.matches("main-nav__list").count(), 1, "{name}");
             }
         }
     });
@@ -1050,7 +1054,10 @@ fn an_imported_main_menu_replaces_the_seeded_links() {
         // With no tile of its own the menu is in the header, as an imported
         // one always was, and the seeded tile is gone.
         let page = Browser::anonymous(app(), &a.host).page("/").await;
-        assert!(!page.contains("tile-menu__link"), "{page}");
+        assert!(
+            !page.contains("main-nav__link") && !page.contains("tile-menu__link"),
+            "{page}"
+        );
         assert!(main_tiles(&app().db, a.tenant).await.is_empty());
         assert_eq!(main_tiles(&app().db, b.tenant).await.len(), 1);
     });
@@ -1062,11 +1069,14 @@ fn an_imported_main_menu_replaces_the_seeded_links() {
 fn an_imported_main_menu_is_drawn_where_the_owner_put_the_tile() {
     run_test(async {
         let a = seed_site("bg79moved").await;
-        sqlx::query("UPDATE tile SET region = 'sidebar' WHERE tenant_id = $1")
-            .bind(a.tenant)
-            .execute(&app().db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE tile SET region = 'sidebar' \
+             WHERE tenant_id = $1 AND machine_name = 'main_menu'",
+        )
+        .bind(a.tenant)
+        .execute(&app().db)
+        .await
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         write_link(dir.path(), "/writing", "Writing", 1);
         import_into(&a.machine, dir.path()).await;
@@ -1076,7 +1086,7 @@ fn an_imported_main_menu_is_drawn_where_the_owner_put_the_tile() {
         );
         let page = Browser::anonymous(app(), &a.host).page("/").await;
         assert_eq!(main_nav(&page), ["/writing"], "{page}");
-        assert_eq!(page.matches("tile-menu__list").count(), 1, "{page}");
+        assert_eq!(page.matches("main-nav__list").count(), 1, "{page}");
     });
 }
 
@@ -1188,8 +1198,10 @@ fn a_network_export_leaves_out_the_sites_seeded_menus() {
                 })
                 .count()
         };
-        // The main site's seeded link and the one the site's owner made.
-        assert_eq!((count("menu_link."), count("tile.")), (2, 1));
+        // The main site's seeded link and the one the site's owner made; the main
+        // site's own tiles, the main menu's and those of the menus every site has
+        // a tile for.
+        assert_eq!((count("menu_link."), count("tile.")), (2, 4));
 
         // A set with that site's link alone replaces nothing of the main site's.
         let only = tempfile::tempdir().unwrap();
@@ -1582,7 +1594,10 @@ fn a_single_site_without_a_menu_draws_the_plugin_entries() {
         let app = build_app(TenantResolution::Default).await;
         let page = Browser::anonymous(&app, "localhost").page("/").await;
         assert_eq!(main_nav(&page), ["/", "/blog"], "{page}");
-        assert!(!page.contains("tile-menu__link"), "{page}");
+        assert!(
+            !page.contains("main-nav__link") && !page.contains("tile-menu__link"),
+            "{page}"
+        );
         assert!(main_menu(&app.db, DEFAULT_TENANT_ID).await.is_empty());
 
         // Sites left from a time the install hosted some, seeded as every site
@@ -1604,7 +1619,10 @@ fn a_single_site_without_a_menu_draws_the_plugin_entries() {
         trovato_kernel::menu::invalidate_config_menus();
         let page = Browser::anonymous(&app, "localhost").page("/").await;
         assert_eq!(main_nav(&page), ["/", "/blog"], "{page}");
-        assert!(!page.contains("tile-menu__link"), "{page}");
+        assert!(
+            !page.contains("main-nav__link") && !page.contains("tile-menu__link"),
+            "{page}"
+        );
     });
 }
 

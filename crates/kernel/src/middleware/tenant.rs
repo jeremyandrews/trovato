@@ -91,6 +91,9 @@ pub struct TenantDirectory {
     /// ([`crate::cache::site_share::SHARE_ENV`]), which wins over the stored
     /// setting; set once at start.
     env_share: parking_lot::RwLock<Option<u8>>,
+    /// Held for a whole reload. Of two at once the one that read first could
+    /// publish last, and a site made between them would not be routed.
+    reloading: tokio::sync::Mutex<()>,
 }
 
 /// One snapshot of `tenant_domain`, published whole so a reader never sees a
@@ -208,6 +211,7 @@ impl TenantDirectory {
     /// Rebuild the map from `tenant_domain`, swapping it in behind the lock.
     /// A reader never blocks on this beyond the brief write-lock window.
     pub async fn reload_from_db(&self, pool: &PgPool) -> anyhow::Result<()> {
+        let _one_at_a_time = self.reloading.lock().await;
         // Ordered so each site's address domain comes first among its rows:
         // the primary one, else the oldest, then by name.
         // The site's own rate limit budgets ride the same statement: a site

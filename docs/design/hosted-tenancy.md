@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 132 tables: 92 site, 21 both, 19 operator (write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 131 tables: 91 site, 21 both, 19 operator (write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -180,7 +180,6 @@ so 29 are open.
 | `erased_account` | site | `user_id` of a deleted account | `tenant_id` (to add) | V3 | the account row is gone, so its site is not known |
 | `external_identity` | site | `tenant_id` | `tenant_id` | V26 | plugin `trovato_oidc_login`; not declared in `site_tables` |
 | `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix, with `public_path` (S16) | V23 | main site files have no prefix |
-| `file_reference` | site | `tenant_id` | `tenant_id` | - | part 3 |
 | `form_state_cache` | operator | none | - | - | transient form state |
 | `gather_query` | both | `tenant_id`; NULL shared | `tenant_id` | V9 | `query_id` install wide key |
 | `geocode_cache` | operator | none | - | - | provider answer cache |
@@ -1234,9 +1233,9 @@ The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migra
 
 On a `host` mode install every file a site writes is under the site's prefix, the site's id in simple form, and still serves at the address its content names. V20, V21 and V22 are closed; V23 (files placed before S16) is S17's.
 
-- **`file_managed.public_path`** (migrations `20261231145653` and `20261231152001`, expand only): the `/files/...` address a file is served at when it differs from its storage key, `NULL` for every file before. A unique index on `(tenant_id, public_path)` where set. The Inventory entry keeps its export key (`tenant_id` and the prefix); its violation is now V23.
+- **`file_managed.public_path`** (migrations `20261231171447` and `20261231181104`, expand only): the `/files/...` address a file is served at when it differs from its storage key, `NULL` for every file before. A unique index on `(tenant_id, public_path)` where set. The Inventory entry keeps its export key (`tenant_id` and the prefix); its violation is now V23.
 - **Imports.** A site's `file` record is read from `{site}/{record.path}`, where the port copies it, stored with that URI, and given `/files/{record.path}` as its public path. A record whose file was imported before S16 at `local://{record.path}` keeps that URI until S17. A site's record may not name its `styles/` or `site-static/` tree, and two files of one site may not share an address. The network's records and a single site's keep the record's path as the key.
-- **References.** An item's `/files/...` address finds the item's site's file by storage key or by public path (`file_refs::sync_item_file_references`, the same one statement), and a write that names a file either way is held to the file access check before it is saved (`ItemService::authorize_new_file_references`).
+- **References.** An item's `/files/...` address finds the item's site's file by storage key or by public path: the save gives the file its media item (`media::adopt_files`), the reference index records the use (`references::write`), and `references::names_file` reads a revision as naming it either way, and a write that names a file either way is held to the file access check before it is saved (`ItemService::authorize_new_file_references`).
 - **Serving.** `ItemService::file_access_at` reads the file a `/files/{path}` request names in one statement: the file stored at `local://{path}`, or the request's site's file whose public path is `/files/{path}`, the second first. So the plain route and the image style route run the statements they did. A path with no row is served on the network host only in `host` mode; a site's host answers 404.
 - **Derivatives.** On a `host` mode install `placed_derivative_uri` writes `{site}/styles/<style>.<version>/<rest>` for an original under a site's prefix, and `styles/...` as before for one under none; elsewhere every derivative is under `styles/`, whatever an original's first directory looks like, and the `/files/` route refuses `{site}/styles/...` in `host` mode only. Replacing or deleting an original (the file service, an import's `delete` record, a queued erasure) removes its derivatives in both places, so the ones made before S16 go with it and a file stored at the same key later is never served one made of the old bytes. The stale version sweep walks each site with files, one tree at a time, from where its last run stopped, so a run cut short by the cron timeout keeps its progress.
 - **Config export and import.** A `file` entity carries `uri` and `public_path`. `config import --site` stores a new file at the carried URI, its site prefix replaced by the importing site's, unless a row, a queued erasure or any object already holds that URI; then it gets a new URI, as before. The URI is reserved (an advisory lock) from the check to the row, so two imports never share one object and a failed import removes only what it wrote. The file answers at the address the exported content names it by: its public path, or else its exported key's, so a restore into another site keeps every `/files/...` URL its pages hold, unless another file of the site answers there. A file already stored keeps its own. Outside a site scope the import generates paths as before.
@@ -2474,7 +2473,8 @@ Re-verified against `main` first. The recheck matched the design for
   `RedirectCache` is keyed
   `(tenant_id, source, language)`; the 10,000 entry cap is one cap for
   every site, of which each holds at most a fifth since BG66a.
-- Files: migration `20261225000102` adds `file_reference.tenant_id`
+- Files: migration `20261225000102` adds `file_reference.tenant_id`, a table
+  `item_reference` has replaced since (BG15 part 6b)
   (backfilled from the item; a stored reference from an item to a file of
   another site is deleted, and the media listing counts only items of the
   file's own site as vouching for it). Reads, listings, counts, updates and deletes of
@@ -3556,6 +3556,14 @@ change that: only `administer site` opened the menu screens. Now:
   (`services::site_menu::Replacement`).
 - **Deleting a site.** `menu_link`, `tile` and `site_config` rows cascade from
   `tenant`, as the other per site tables do, since every site has some now.
+
+**What BG100 changed of this.** A menu is a record ([menus.md](menus.md)). The
+seeded tile shows the menu as a navigation bar (`display: main_nav`). Whether a
+tile or the template draws `main`, `footer` and the account links is one
+decision, `services::standard_menus::settle`, which took over the rule in
+"Drawn once"; under a theme that draws its own menus the main menu of a hosted
+site is still its tile's. Site creation also gives a site the tiles of the
+other five standard menus.
 
 ## What BG85h built: a site's own static files
 

@@ -366,16 +366,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "file_reference",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists {
-            per_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "form_state_cache",
         kind: TableKind::Operator,
         export: ExportKey::None,
@@ -1265,7 +1255,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "erased_account",
     "external_identity",
     "file_managed",
-    "file_reference",
     "gather_query",
     "group_relationship",
     "group_membership_role",
@@ -1749,8 +1738,8 @@ mod tests {
         // beside `image_style`, and so are the three OAuth tables beside
         // `oauth_client` (B419g); `menu` (BG100) is one
         // beside `menu_link`; `write_probe` is an operator
-        // table.
-        assert_eq!(count(TableKind::Site), 92);
+        // table. `file_reference` went with BG15 part 6b.
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);

@@ -1239,6 +1239,7 @@ fn a_tile_with_nothing_to_show_does_not_fill_its_region() {
             language: "en",
             roles: &["administrator".to_string()],
             menus_by_name: &Default::default(),
+            standard_menus: &Default::default(),
             page_root: &serde_json::json!({}),
             current_path: "/gather/any",
             translations: None,

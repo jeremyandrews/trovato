@@ -405,6 +405,42 @@ const DIRECT_POOL_SIZE: u32 = 5;
 /// concurrently"), so it keeps the larger pool.
 const SHARED_POOL_SIZE: u32 = 25;
 
+/// The Redis databases kept for tests that need one to themselves, which
+/// `REDIS_URL` may therefore not name. `zz_operator_cli_test` empties 6 to 10,
+/// the scale measurements of `tenant_isolation_test` 11, 14 and 15, and the
+/// performance site 13, 14 and 15; `cache_test` deletes its own keys from 12.
+/// `scripts/test-all.sh` keeps its lanes below them.
+const RESERVED_REDIS_DATABASES: std::ops::RangeInclusive<i64> = 6..=15;
+
+/// Refuse a suite whose `REDIS_URL` names a database kept for one test.
+///
+/// It would run, and lose every session and cache generation in it whenever
+/// that test emptied it: a signed in person is then refused as a visitor is,
+/// in whichever test is making requests at that moment (B575bk).
+///
+/// # Panics
+///
+/// When `redis_url` is no Redis URL, or names such a database.
+pub fn refuse_a_reserved_redis_database(redis_url: &str) {
+    use redis::IntoConnectionInfo;
+
+    let db = redis_url
+        .into_connection_info()
+        .expect("REDIS_URL is a Redis URL")
+        .redis
+        .db;
+    let (first, last) = (
+        RESERVED_REDIS_DATABASES.start(),
+        RESERVED_REDIS_DATABASES.end(),
+    );
+    assert!(
+        !RESERVED_REDIS_DATABASES.contains(&db),
+        "REDIS_URL names Redis database {db}, and {first} to {last} are kept for tests that need \
+         one to themselves: a test emptying it would end every session of this suite. Name a \
+         database outside {first} to {last}, such as 0."
+    );
+}
+
 impl TestApp {
     /// Create a new test application with full kernel initialization.
     pub async fn new() -> Self {
@@ -465,6 +501,9 @@ impl TestApp {
 
         // Create config from environment
         let mut config = Config::from_env().expect("Failed to load config");
+        // Before `customize`: this is the database the suite shares, where a
+        // test with a Redis database of its own names that one in `customize`.
+        refuse_a_reserved_redis_database(&config.redis_url);
 
         // Tests run from `crates/kernel/`, so the defaults (`./templates`,
         // `./static`) resolve to nothing. These used to be `set_env_default`
@@ -750,11 +789,17 @@ impl TestApp {
         // Without this, connections lazily opened on test runtimes become
         // invalid when those runtimes shut down, causing "Tokio context
         // is being shutdown" errors in later tests that reuse them.
+        //
+        // Until the pool is fully open, not until this task holds all of it: the
+        // field index builds an app starts hold connections while they ask for
+        // one more, and the two then waited for each other until the acquire
+        // timed out, five seconds a site.
         {
             let mut conns = Vec::new();
-            for _ in 0..config.database_max_connections {
-                if let Ok(c) = db.acquire().await {
-                    conns.push(c);
+            while db.size() < config.database_max_connections {
+                match db.acquire().await {
+                    Ok(c) => conns.push(c),
+                    Err(_) => break,
                 }
             }
             drop(conns);

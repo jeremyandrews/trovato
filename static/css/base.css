@@ -1,19 +1,8 @@
-/* ═══════════════════════════════════════════════════════════════
-   The kernel component sheet.
-
-   Linked by templates/base.html for every theme, before the theme's own
-   sheet. It holds the components every theme shares: messages, buttons,
-   tables, comments, the pager, gather chrome and lists, form inputs, the
-   login card, the account pages and the page layout. Every colour it uses,
-   and most radii, shadows and timings, are custom properties declared in the
-   :root block below, whose values are the defaults a theme replaces in its
-   own :root (a few small radii, such as the notices' 4px, are still
-   literal). The stock theme's static/css/theme.css sets its palette there,
-   so the stock look is unchanged. No rule here takes the underline off links
-   in running text.
-
-   See docs/design/themes.md, "Stock CSS split".
-   ═══════════════════════════════════════════════════════════════ */
+/* The kernel component sheet, linked for every theme before its own: the
+   parts every theme shares, their colours and most sizes custom properties of
+   the :root below, which a theme replaces in its own. No rule here takes the
+   underline off links in running text (docs/design/themes.md, "Stock CSS
+   split"). */
 
 :root {
     --primary: #2563eb;
@@ -114,11 +103,9 @@
     --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
     --transition: 200ms cubic-bezier(0.4, 0, 0.2, 1);
 
-    /* Type and spacing: the defaults of the per site sheet
-       (/_theme/<sha256>.css, docs/design/themes.md, "Compilation (part (c))"),
-       which sets them from the site's theme settings. No rule here reads
-       them; a theme's own sheet does. The compiler's test holds these to the
-       kernel defaults it compiles. */
+    /* Type and spacing: the defaults of the per site sheet, held to the
+       kernel's by the compiler's test (docs/design/themes.md,
+       "Compilation (part (c))"). A theme's own sheet reads them. */
     --text-scale: 1;
     --measure: 62ch;
     --leading: 1.6;
@@ -397,9 +384,7 @@ a {
     z-index: 10000;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   GATHER QUERY CHROME
-   ═══════════════════════════════════════════════════════════════ */
+/* GATHER QUERY CHROME */
 .gather-query {
     margin-bottom: 2rem;
 }
@@ -419,7 +404,7 @@ a {
     line-height: 1.6;
 }
 
-/* ─── Exposed filters ───────────────────────────────────────── */
+/* Exposed filters */
 .gather-exposed-filters {
     display: flex;
     flex-wrap: wrap;
@@ -516,9 +501,7 @@ a {
     opacity: 1;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   PAGER
-   ═══════════════════════════════════════════════════════════════ */
+/* PAGER */
 .pager {
     display: flex;
     align-items: center;
@@ -595,7 +578,7 @@ a {
     background: none !important;
 }
 
-/* ─── Gather list / row fallback styles ─────────────────────── */
+/* Gather list / row fallback styles */
 .gather-list {
     list-style: none;
     padding: 0;
@@ -643,9 +626,7 @@ a {
     line-height: 1.65;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   LOGIN PAGE
-   ═══════════════════════════════════════════════════════════════ */
+/* LOGIN PAGE */
 .login-page {
     display: flex;
     justify-content: center;
@@ -788,9 +769,7 @@ a {
 .login-card__footer a {
     font-weight: 600;
 }
-/* ═══════════════════════════════════════════════════════════════
-   COMMENTS
-   ═══════════════════════════════════════════════════════════════ */
+/* COMMENTS */
 .comments {
     margin-top: 3rem;
     padding-top: 2.5rem;
@@ -1007,9 +986,7 @@ a {
     color: var(--primary-dark);
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   EMPTY STATE
-   ═══════════════════════════════════════════════════════════════ */
+/* EMPTY STATE */
 .gather-empty {
     text-align: center;
     color: var(--gray-400);
@@ -1020,9 +997,7 @@ a {
     border-radius: var(--radius-2xl);
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   FORM INPUTS (global)
-   ═══════════════════════════════════════════════════════════════ */
+/* FORM INPUTS (global) */
 form input[type="text"],
 form input[type="password"],
 form input[type="email"],
@@ -1088,15 +1063,8 @@ pre .tok-constant { color: var(--code-constant); }
 pre .tok-string { color: var(--code-string); }
 pre .tok-comment { color: var(--code-comment); }
 
-/* ═══════════════════════════════════════════════════════════════
-   COMMENT DEPTH
-   A reply indents 2rem per level from the start edge (the right, in a
-   right to left language), up to depth 6; a deeper reply also carries
-   comment--deep, stays at the depth 6 indent and says whom it answers.
-   Below 30rem the indent stops at depth 3 (deeper indents leave too short a
-   line and scroll the page sideways at 320 pixels), and from depth 4 the
-   comment says whom it answers.
-   ═══════════════════════════════════════════════════════════════ */
+/* COMMENT DEPTH: 2rem a level to depth 6, or 3 below 30rem (more would scroll
+   the page sideways at 320 px); a deeper reply says whom it answers. */
 .comment--depth-1 { margin-inline-start: 2rem; }
 .comment--depth-2 { margin-inline-start: 4rem; }
 .comment--depth-3 { margin-inline-start: 6rem; }
@@ -1111,9 +1079,7 @@ pre .tok-comment { color: var(--code-comment); }
     .comment__in-reply-to { display: block; }
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   LOGIN CARD: the passkey block (templates/user/login.html)
-   ═══════════════════════════════════════════════════════════════ */
+/* LOGIN CARD: the passkey block (templates/user/login.html) */
 .external-login-providers {
     display: grid;
     gap: 0.5rem;
@@ -1139,10 +1105,8 @@ pre .tok-comment { color: var(--code-comment); }
     font-size: 0.9em;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   ACCOUNT PAGES (templates/user/*.html)
-   One centred column; the modifier sets its width.
-   ═══════════════════════════════════════════════════════════════ */
+/* ACCOUNT PAGES (templates/user/*.html)
+   One centred column; the modifier sets its width. */
 .account-page {
     max-width: 45rem;
     margin: 3.75rem auto;
@@ -1416,15 +1380,19 @@ pre .tok-comment { color: var(--code-comment); }
     overflow-x: auto;
 }
 
-/* Regions (templates/elements/region.html, docs/design/themes.md "Regions").
-   Every standard region has a style here, built from the palette's custom
-   properties only, so a theme's light and dark palettes carry through. A
-   region with no tile emits no markup, so none of these draws an empty box. */
+/* Regions (docs/design/themes.md, "Regions"): each standard one, in the
+   palette's custom properties only. */
 .region-band--top_bar {
     background: var(--hero-fill);
     color: var(--on-hero);
     font-size: 0.8125rem;
     padding: 0.5rem 0;
+}
+
+/* Menus are drawn on the band itself, so its fill is the one its text colour
+   is made for (`--hero-fill` stays dark under an owner's palette). */
+.region-band--top_bar:where(:has(.menu-tile)) {
+    background: var(--gradient-hero);
 }
 
 .region-band--hero {
@@ -1501,12 +1469,10 @@ pre .tok-comment { color: var(--code-comment); }
     margin: 0;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   LENS LAYOUTS
+/* LENS LAYOUTS
    A lens configuration's layout (templates/lens/_regions.html). The
    default, `stack`, draws no wrapper and needs no rule. One column on
-   narrow screens (below).
-   ═══════════════════════════════════════════════════════════════ */
+   narrow screens (below). */
 .lens-layout {
     display: grid;
     gap: var(--gap-md);
@@ -1533,6 +1499,7 @@ pre .tok-comment { color: var(--code-comment); }
 }
 
 .lens-layout--overlay {
+    isolation: isolate;
     grid-template-areas: "media" "header" "body" "footer";
     grid-template-rows: 1fr auto auto auto;
 }
@@ -1560,9 +1527,7 @@ pre .tok-comment { color: var(--code-comment); }
     display: none;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   TILE TITLES
-   ═══════════════════════════════════════════════════════════════ */
+/* TILE TITLES */
 /* The same at every heading level the tile chooses. No weight in the cascade,
    so any theme's own rule decides. */
 :where(.tile__title) {
@@ -1570,9 +1535,7 @@ pre .tok-comment { color: var(--code-comment); }
     margin-block: 1em;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   NARROW SCREENS
-   ═══════════════════════════════════════════════════════════════ */
+/* NARROW SCREENS */
 @media (max-width: 768px) {
     .pager {
         flex-wrap: wrap;
@@ -1606,11 +1569,9 @@ pre .tok-comment { color: var(--code-comment); }
     }
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   LENSES AND LOOKS
+/* LENSES AND LOOKS
    The core lenses (templates/lens/<lens>.html) and the catalogue's looks
-   (templates/looks/), docs/design/display.md sections 2 and 3.
-   ═══════════════════════════════════════════════════════════════ */
+   (templates/looks/), docs/design/display.md sections 2 and 3. */
 .lens__title {
     margin: 0 0 0.25rem 0;
     font-size: 1.25rem;
@@ -1877,106 +1838,6 @@ pre .tok-comment { color: var(--code-comment); }
     object-fit: cover;
 }
 
-/* The lightbox dialog (static/js/behaviours/lightbox.js), for the gallery
-   spread and for an image look that links to a lightbox. The stage is a
-   fixed box the image is fitted into, so the thumbnail the dialog shows
-   first and the full file that replaces it are drawn at one size. */
-.lightbox {
-    width: min(96vw, 1200px);
-    max-width: min(96vw, 1200px);
-    max-height: 96vh;
-    padding: var(--gap-md, 1rem);
-    border: 0;
-    border-radius: var(--radius-lg, 0.5rem);
-    background: var(--white, #fff);
-    color: var(--gray-900, #111827);
-}
-
-.lightbox::backdrop { background: rgb(0 0 0 / 0.8); }
-
-.lightbox__figure { margin: 0; text-align: center; }
-
-.lightbox__stage {
-    position: relative;
-    height: min(72vh, 900px);
-    overflow: hidden;
-    touch-action: pan-y pinch-zoom;
-}
-
-@media (max-width: 767px) {
-    .lightbox { padding: var(--gap-sm, 0.5rem); }
-    .lightbox__stage { height: 62vh; }
-}
-
-/* A move: 240 ms, ease out; the drift is set by the module. */
-.lightbox__image {
-    position: absolute;
-    inset: 0;
-    display: block;
-    width: 100%;
-    height: 100%;
-    margin: 0;
-    object-fit: contain;
-    transition: opacity 240ms ease-out, transform 240ms ease-out;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .lightbox__image {
-        /* Above the page wide rule above: the site owner asked for a short fade. */
-        transition: opacity 120ms ease-out !important;
-        transform: none !important;
-    }
-}
-
-.lightbox__caption {
-    display: flex;
-    flex-direction: column;
-    gap: 0.125rem;
-    margin-block-start: 0.5rem;
-}
-
-.lightbox__group { font-weight: 600; }
-
-.lightbox__bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--gap-sm, 0.5rem);
-    margin-block-end: var(--gap-sm, 0.5rem);
-}
-
-.lightbox__nav { display: flex; align-items: center; gap: var(--gap-sm, 0.5rem); }
-
-.lightbox__nav[hidden],
-.lightbox__caption[hidden],
-.lightbox__group[hidden],
-.lightbox__text[hidden] { display: none; }
-
-.lightbox__counter { font-variant-numeric: tabular-nums; }
-
-.lightbox__close,
-.lightbox__button {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 0.75rem;
-    border: 1px solid var(--gray-500, #6b7280);
-    border-radius: var(--radius-full, 999px);
-    background: var(--white, #fff);
-    color: var(--gray-900, #111827);
-    font: inherit;
-    font-size: 1.25rem;
-    line-height: 1;
-    cursor: pointer;
-}
-
-.lightbox__close:focus-visible,
-.lightbox__button:focus-visible {
-    outline: 3px solid var(--primary, #1d4ed8);
-    outline-offset: 2px;
-}
-
-.lightbox__button:disabled { opacity: 0.45; cursor: default; }
-
 /* The `open_in_maps` look (static/js/behaviours/open-in-maps.js): a
    disclosure button opening a short list of links under it. Works as a
    plain `details` without script. */
@@ -2051,11 +1912,8 @@ pre .tok-comment { color: var(--code-comment); }
 
 .look-maps__link:hover { background: var(--gray-100, #f3f4f6); text-decoration: underline; }
 
-/* A map (docs/design/display.md, "Maps"; static/js/behaviours/map.js over
-   Leaflet). Without script, or with maps switched off, the list of places:
-   each name with its "open in maps" menu. Drawn, the list is hidden and
-   the canvas takes the look's height; Leaflet's own rules come from its
-   stylesheet, attached only on a page with a map. */
+/* A map without its script, or with maps switched off: the list of places.
+   What the script draws is in map.css. */
 .map {
     margin-block: 1rem;
     max-inline-size: 100%;
@@ -2084,6 +1942,7 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 .map__name { font-weight: 600; }
 
 .map__canvas {
+    isolation: isolate;
     block-size: 22rem;
     inline-size: 100%;
     border: 1px solid var(--gray-300, #d1d5db);
@@ -2116,51 +1975,6 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 }
 
 .map .leaflet-control-attribution a { color: #1e40af; }
-
-/* A marker: a round 32 px button on its place, its number on it when it
-   has one, else a dot. */
-.map__pin { background: none; border: 0; }
-
-.map__marker {
-    display: grid;
-    place-items: center;
-    inline-size: 32px;
-    block-size: 32px;
-    padding: 0;
-    border: 2px solid #fff;
-    border-radius: 50%;
-    background: var(--primary, #1d4ed8);
-    color: #fff;
-    box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
-    cursor: pointer;
-}
-
-.map__marker::before {
-    content: "";
-    inline-size: 10px;
-    block-size: 10px;
-    border-radius: 50%;
-    background: #fff;
-}
-
-.map__marker--numbered::before { content: none; }
-
-.map__marker-number {
-    font-size: 0.875rem;
-    font-weight: 700;
-    line-height: 1;
-}
-
-.map__marker:focus-visible {
-    outline: 3px solid #111827;
-    outline-offset: 2px;
-}
-
-.map__marker[aria-expanded="true"] { background: #111827; }
-
-.map__popup .look-maps { display: block; }
-.map__popup .look-maps__menu { box-shadow: none; border: 0; padding: 0; }
-.map__popup-name { margin: 0; font-weight: 600; }
 
 .map__note {
     margin-block: 0.5rem 0;
@@ -2298,7 +2112,7 @@ main.error-fallback {
    contents (templates/elements/tile--docs_tree.html and its two siblings).
    Plain lists in the palette's own colours; the current page is marked by
    weight and a rule, never by colour alone. */
-.tile--main_menu ul,
+.tile.tile--main_menu ul,
 .docs-tree__list,
 .docs-tree__children,
 .page-contents__list {
@@ -2307,12 +2121,12 @@ main.error-fallback {
     padding: 0;
 }
 
-.tile--main_menu ul ul,
+.tile.tile--main_menu ul ul,
 .docs-tree__children {
     padding-inline-start: 1rem;
 }
 
-.tile--main_menu a,
+.tile.tile--main_menu a,
 .docs-tree__link,
 .page-contents__item a {
     display: block;
@@ -2326,7 +2140,7 @@ main.error-fallback {
     cursor: pointer;
 }
 
-.tile--main_menu [aria-current],
+.tile.tile--main_menu [aria-current],
 .region .tile .docs-tree__link[aria-current="page"] {
     font-weight: 700;
     text-decoration: none;
@@ -2372,11 +2186,9 @@ main.error-fallback {
     margin-top: 0.5rem;
 }
 
-/* The stock theme's sticky bar (templates/page.html, static/js/sticky-bar.js):
-   fixed at the top once the header has scrolled away, so it moves nothing
-   on the page. 44 px tall below the narrow breakpoint, 48 px above it. While it
-   shows, the module sets the page's scroll padding to its height, so a
-   focused element stays clear of it (WCAG 2.4.11). */
+/* The sticky bar (static/js/sticky-bar.js): fixed, so it moves nothing. While
+   it shows, the page's scroll padding is its height, so a focused element
+   stays clear of it (WCAG 2.4.11). */
 .region--sticky_bar {
     display: flex;
     align-items: center;

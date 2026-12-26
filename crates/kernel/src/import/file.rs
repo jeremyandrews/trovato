@@ -10,8 +10,9 @@
 //! checked ([`FileService::validate_file`]) and to measure its own size, then
 //! writes one `file_managed` row whose `uri` is that same path. An item's File
 //! field or embedded `local://`/`/files/` reference finds it exactly as it
-//! would find an upload, because `file_refs::sync_item_file_references` looks
-//! the file up by `file_managed` id, uri or public path.
+//! would find an upload, because a save looks the file up by `file_managed`
+//! id, uri or public path (`media::adopt_files`) and gives it its media item
+//! then.
 //!
 //! On a `host` mode install a site's `path` is under the site's prefix
 //! (hosted tenancy S16): the port copies the file to `{site}/{path}`, the row's

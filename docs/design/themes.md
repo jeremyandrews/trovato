@@ -4798,10 +4798,8 @@ the `sticky_bar` region like any other region; the kernel draws no region
 by a fixed name in Rust, the stock `page.html` does.
 
 **The Menu button** opens the site's `main` menu, the one the header's
-navigation draws (`menus_by_name.main`, else the plugin menu tree). When
-menus become configuration (BG100, not yet on `main`) it should open the
-`menu` tile the owner placed in `navigation` instead; the bar names no menu
-of its own.
+navigation draws, in the header or in its tile (`menus_by_name.main`, else the
+plugin menu tree). The bar names no menu of its own.
 
 **How a site theme adopts it.**
 
@@ -4960,9 +4958,11 @@ a menu of that name.
   `theme_tiles_placed`, in one transaction under a per site lock; a recorded
   name is never placed again, so a tile the owner moved, edited or removed
   stays that way across theme switches. A theme's own tiles only; a child
-  does not inherit its base's. A site that only inherits the network's
+  does not inherit its base's, but for the standard menus' ([menus.md](menus.md)),
+  which every theme has. A site that only inherits the network's
   default theme writes no `theme_default`, so it is given none until its
-  theme is chosen.
+  theme is chosen; it has the standard menus' tiles from when it was made, or
+  from the upgrade.
 - **Stock styles** in `base.css`, from the palette's properties only, so
   every theme gets them: plain lists, the current page marked by weight and
   a rule (never colour alone), third level contents indented, the pager as
@@ -5038,9 +5038,10 @@ rather than opening it.
   front page does any of this.
 - **The header** `compact` stays in view from 64rem only while it holds one
   row: the name, the slogan (which gives way first), the navigation (which
-  scrolls) and the language switcher. Any other tile in the `header` region,
-  or one in `navigation`, makes it as tall as its content, so it scrolls
-  away. `scroll-padding-block-start` on the root clears it.
+  scrolls) and the language switcher. The main menu's bar in `navigation` is a
+  second such row, `--ma-bar` high, its links under a link beside it. Any
+  other tile in the `header` region or in `navigation` makes it as tall as its
+  content, so it scrolls away. `scroll-padding-block-start` on the root clears it.
 - **Tiles.** `[[tiles]]` places the docs tree, the contents, the pager and
   the language switcher the first time a site uses the theme. As with every
   placed tile they stay with the site: on another theme the docs tiles go on

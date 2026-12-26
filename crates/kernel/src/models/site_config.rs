@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::services::standard_menus::APART_KEY;
 use crate::theme::default_tiles::PLACED_KEY;
 
 /// Site configuration record.
@@ -608,7 +609,8 @@ impl SiteConfig {
     /// is read, so a site row can never change a network setting such as
     /// the AI switch, but for the tiles the site was given
     /// (`theme::default_tiles::PLACED_KEY`), which say whether one of them
-    /// draws its main menu.
+    /// draws its main menu, and whether its `account` menu is one of its own
+    /// (`services::standard_menus::APART_KEY`).
     pub async fn all_shown_here(
         pool: &PgPool,
     ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
@@ -621,7 +623,7 @@ impl SiteConfig {
         )
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .bind(site)
-        .bind([SITE_SHOWN_KEYS, &[PLACED_KEY]].concat())
+        .bind([SITE_SHOWN_KEYS, &[PLACED_KEY, APART_KEY]].concat())
         .fetch_all(pool)
         .await
         .context("failed to get the site configs shown here")?;
@@ -631,7 +633,7 @@ impl SiteConfig {
         // site never shows the network's.
         Ok(network
             .into_iter()
-            .filter(|(_, key, _)| key != "venue" && key != PLACED_KEY)
+            .filter(|(_, key, _)| key != "venue" && key != PLACED_KEY && key != APART_KEY)
             .chain(own)
             .map(|(_, key, value)| (key, value))
             .collect())

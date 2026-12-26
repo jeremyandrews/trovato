@@ -146,7 +146,6 @@ async fn seed_site(label: &str) -> Site {
     let uploads = f.uploads.clone();
     defer_cleanup(move || async move {
         for sql in [
-            "DELETE FROM file_reference WHERE tenant_id = $1",
             "UPDATE item SET current_revision_id = NULL WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE tenant_id = $1)",
             "DELETE FROM item WHERE tenant_id = $1",
@@ -573,20 +572,22 @@ fn a_single_site_is_unchanged() {
         let path = format!("{dir}/logo.png");
         let (db, uploads, removed) = (f.app.db.clone(), f.uploads.clone(), dir.clone());
         defer_cleanup(move || async move {
-            // Each statement binds only the ids it names.
-            sqlx::query("DELETE FROM file_reference WHERE item_id = $1 OR file_id = $2")
-                .bind(page)
-                .bind(file)
-                .execute(&db)
-                .await
-                .expect("remove the file's references");
+            // The page, and the media item a save gave the file.
+            let media: Option<Uuid> =
+                sqlx::query_scalar("SELECT media_id FROM file_managed WHERE id = $1")
+                    .bind(file)
+                    .fetch_optional(&db)
+                    .await
+                    .expect("read the file's media item")
+                    .flatten();
+            let items: Vec<Uuid> = std::iter::once(page).chain(media).collect();
             for sql in [
-                "UPDATE item SET current_revision_id = NULL WHERE id = $1",
-                "DELETE FROM item_revision WHERE item_id = $1",
-                "DELETE FROM item WHERE id = $1",
+                "UPDATE item SET current_revision_id = NULL WHERE id = ANY($1)",
+                "DELETE FROM item_revision WHERE item_id = ANY($1)",
+                "DELETE FROM item WHERE id = ANY($1)",
             ] {
                 sqlx::query(sql)
-                    .bind(page)
+                    .bind(&items)
                     .execute(&db)
                     .await
                     .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -698,12 +699,14 @@ fn a_file_named_by_its_public_path_is_decided_before_it_is_attached() {
                 "{src}: {refusal:#}"
             );
         }
-        let held: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM file_reference WHERE file_id = $1")
-                .bind(file)
-                .fetch_one(&f.app.db)
-                .await
-                .unwrap();
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_reference r JOIN file_managed f \
+                 ON f.media_id = r.target_id WHERE f.id = $1",
+        )
+        .bind(file)
+        .fetch_one(&f.app.db)
+        .await
+        .unwrap();
         assert_eq!(held, 0, "nothing was attached");
 
         let item = tenant_scope::scope(
@@ -715,12 +718,14 @@ fn a_file_named_by_its_public_path_is_decided_before_it_is_attached() {
         )
         .await
         .expect("the uploader attaches the file by its public path");
-        let held: Vec<Uuid> =
-            sqlx::query_scalar("SELECT item_id FROM file_reference WHERE file_id = $1")
-                .bind(file)
-                .fetch_all(&f.app.db)
-                .await
-                .unwrap();
+        let held: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT r.source_id FROM item_reference r JOIN file_managed f \
+                 ON f.media_id = r.target_id WHERE f.id = $1",
+        )
+        .bind(file)
+        .fetch_all(&f.app.db)
+        .await
+        .unwrap();
         assert_eq!(held, vec![item.id]);
     });
 }
@@ -943,19 +948,22 @@ fn a_single_site_reads_no_prefix_into_its_paths() {
         let path = format!("{dir}/logo.png");
         let (db, uploads, removed) = (f.app.db.clone(), f.uploads.clone(), dir.clone());
         defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM file_reference WHERE item_id = $1 OR file_id = $2")
-                .bind(page)
-                .bind(file)
-                .execute(&db)
-                .await
-                .expect("remove the file's references");
+            // The page, and the media item a save gave the file.
+            let media: Option<Uuid> =
+                sqlx::query_scalar("SELECT media_id FROM file_managed WHERE id = $1")
+                    .bind(file)
+                    .fetch_optional(&db)
+                    .await
+                    .expect("read the file's media item")
+                    .flatten();
+            let items: Vec<Uuid> = std::iter::once(page).chain(media).collect();
             for sql in [
-                "UPDATE item SET current_revision_id = NULL WHERE id = $1",
-                "DELETE FROM item_revision WHERE item_id = $1",
-                "DELETE FROM item WHERE id = $1",
+                "UPDATE item SET current_revision_id = NULL WHERE id = ANY($1)",
+                "DELETE FROM item_revision WHERE item_id = ANY($1)",
+                "DELETE FROM item WHERE id = ANY($1)",
             ] {
                 sqlx::query(sql)
-                    .bind(page)
+                    .bind(&items)
                     .execute(&db)
                     .await
                     .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -1034,7 +1042,6 @@ fn a_kept_uri_never_takes_another_object() {
                             mime_type: "image/png",
                             data: &data,
                             status: FileStatus::Permanent,
-                            alt_text: None,
                             tenant_id: Some(a.id),
                             metadata: MetadataChoice::SiteDefault,
                         },
@@ -1077,7 +1084,6 @@ fn a_kept_uri_never_takes_another_object() {
                         mime_type: "image/png",
                         data: &bytes,
                         status: FileStatus::Permanent,
-                        alt_text: None,
                         tenant_id: Some(a.id),
                         metadata: MetadataChoice::SiteDefault,
                     },

@@ -189,7 +189,7 @@ Visit `/conferences/rustconf-2027`.
 
 `[UI]` Open **Content > Files** (`/admin/content/files`) and click **View** followed by your file's name on its row. Then open **Reports > Accessibility** (`/admin/reports/accessibility`).
 
-**Verify:** The files list shows your file with its type, size, owner and Status Permanent. The file page shows an empty **Alternative text** box whose hint starts "Not set." The report says:
+**Verify:** The files list shows your file with its type, size, owner and Status Permanent. The file page names the file's media item and says "No alt text". The report says:
 
 ```text
 1 image has no text alternative. A screen reader says nothing useful for it, and nothing shows if it fails to load.
@@ -197,7 +197,7 @@ Visit `/conferences/rustconf-2027`.
 
 ### 6.3 Add alternative text
 
-`[UI]` Follow the link "Add a text alternative to" followed by your file's name back to the file's page. In **Alternative text**, type `RustConf logo` and click **Save**. Reload the conference page and the accessibility report.
+`[UI]` Follow the link "Add a text alternative to" followed by your file's name to the edit form of the file's media item. In **Alternative text**, type `RustConf logo` and click **Save**. Reload the conference page and the accessibility report.
 
 **Verify:** The `alt` on the conference page is your text. The report says "Every image has a text alternative."
 

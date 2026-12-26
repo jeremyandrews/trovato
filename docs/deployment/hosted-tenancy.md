@@ -743,7 +743,7 @@ which every site's `owner` role holds; give it to another role of the site with
 opens that site's menus only, and nothing on the main site.
 
 - **Where it is drawn.** A tile called `main_menu` draws the menu in the
-  Navigation region. The owner moves, hides or deletes that tile under
+  Navigation region, as a bar that folds behind the Menu button on a phone. The owner moves, hides or deletes that tile under
   **Structure > Tiles** like any other. The header does not draw the menu as
   well, and does not take it back when the tile goes.
 - **What is seeded is a default.** A link the owner changes or deletes is never
