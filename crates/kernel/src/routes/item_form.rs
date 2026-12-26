@@ -1260,9 +1260,6 @@ pub(crate) const MENU_RENDERED: &str = "_menu_rendered";
 /// a link the form did not show (added while it was open) is left alone.
 const MENU_LINK_SHOWN: &str = "_menu_link";
 
-/// Who may set an item's menu link from its form: whoever may edit the menus.
-const MENU_PERMISSION: &str = "administer site";
-
 /// The links of the menus the form offers, on Live and, for an item on
 /// another stage, on that stage too, in menu then weight order. An error when
 /// any of them cannot be read: the form then offers no menu settings rather
@@ -1307,7 +1304,7 @@ pub(crate) async fn menu_element(
     user: &UserContext,
     item: Option<&Item>,
 ) -> Vec<(String, FormElement)> {
-    if !user.can(MENU_PERMISSION) {
+    if !user.can(crate::services::site_menu::permission_here()) {
         return Vec::new();
     }
     let stage = match item {
@@ -1419,7 +1416,7 @@ pub(crate) async fn apply_menu(
     item: &Item,
     posted: &PostedForm,
 ) {
-    if !posted.contains(MENU_RENDERED) || !user.can(MENU_PERMISSION) {
+    if !posted.contains(MENU_RENDERED) || !user.can(crate::services::site_menu::permission_here()) {
         return;
     }
     if let Err(problem) = save_menu_link(state, item, posted).await {
