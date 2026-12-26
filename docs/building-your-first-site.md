@@ -86,7 +86,9 @@ A top-level menu entry from any plugin appears in the navigation bar, sorted by 
 The navigation also shows account links:
 - **Logged in as {name}**, **Profile** and **Logout** for signed-in users, and **Admin** for those who may use the admin area
 - **Login** for anonymous visitors
-- any plugin entries registered under `/user`, and the site's `user` menu
+- any plugin entries registered under `/user`, and the site's `account` menu
+
+Four more menus are ready and show from their first link: **Social links**, **Legal** and **Utility** in tiles of their own, and **Footer**. [Regions and tiles](regions.md#menus) says where each goes and how to make a menu of your own.
 
 ## 7. Documentation sites
 
@@ -94,12 +96,8 @@ A project's manual is a menu of pages read in order. Trovato turns any menu
 into a manual with three tiles, so a reader of one of its pages sees where
 they are, what comes next, and what is on the page.
 
-1. Make a menu for the manual, called `docs` or anything else. A menu
-   exists once it has a link, and **Admin > Structure > Menus** lists only
-   menus that have one, so add the first link at
-   `/admin/structure/menus/docs/add`, with your menu's name in place of
-   `docs`; from then on the menu is listed there with an **Add link**
-   action. Add a link to each page in reading order. A link under another
+1. Make a menu for the manual: open **Admin > Structure > Menus**, choose
+   **Add menu**, and call it `docs` or anything else. Add a link to each page in reading order. A link under another
    link makes a second level. A hidden link is left out.
 2. Under **Admin > Structure > Tiles**, add three tiles of the type **Menu**,
    each naming that menu, with **Show as** set to:

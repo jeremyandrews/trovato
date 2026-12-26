@@ -54,7 +54,7 @@ use super::{
 use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
 use crate::models::tile::Tile;
-use crate::models::{Category, ItemType, Language, MenuLink, Role, Stage, Tag, UrlAlias};
+use crate::models::{Category, ItemType, Language, Menu, MenuLink, Role, Stage, Tag, UrlAlias};
 use trovato_sdk::types::FieldDefinition;
 
 /// Entity type ordering used for both validation and dependency-ordered import.
@@ -99,6 +99,9 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // After ITEM: a translation names the item it translates, so a config set
     // that ships both imports in one pass.
     entity_types::ITEM_TRANSLATION,
+    // Before TILE and MENU_LINK: a link with no menu here is given one, whose
+    // label would then be a guess at the file's.
+    entity_types::MENU,
     entity_types::TILE,
     entity_types::MENU_LINK,
 ];
@@ -373,6 +376,7 @@ fn serialize_entity(entity: &ConfigEntity, warnings: &mut Vec<String>) -> Option
         }
         ConfigEntity::Stage(s) => serde_yml::to_string(s),
         ConfigEntity::Tile(t) => serde_yml::to_string(t),
+        ConfigEntity::Menu(m) => serde_yml::to_string(m),
         ConfigEntity::MenuLink(m) => serde_yml::to_string(m),
         ConfigEntity::TextFormat(f) => serde_yml::to_string(f),
         ConfigEntity::Lens(l) => serde_yml::to_string(l),
@@ -851,6 +855,19 @@ pub async fn import_config_with_env(
     import_set(storage, pool, dir, dry_run, env, false).await
 }
 
+/// Tells the storage which files an import brought once it ends, however it
+/// does ([`ConfigStorage::forget_files`]).
+struct BroughtFiles<'a> {
+    storage: &'a dyn ConfigStorage,
+    files: Vec<Uuid>,
+}
+
+impl Drop for BroughtFiles<'_> {
+    fn drop(&mut self) {
+        self.storage.forget_files(&self.files);
+    }
+}
+
 /// The import itself; `skip_unchanged` leaves out what is stored already
 /// ([`import_changed_config`]).
 async fn import_set(
@@ -892,6 +909,7 @@ async fn import_set(
     )
     .await?;
     let site = crate::tenant_scope::site_host_tenant();
+    name_menus_as_now(pool, site, &mut parsed).await?;
     if let Some(site) = site {
         remap_ids(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
         narrow_to_site(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
@@ -983,6 +1001,15 @@ async fn import_set(
         .chain(table_names.iter().map(String::as_str))
         .collect();
     let mut migrated = false;
+    let _brought = BroughtFiles {
+        storage,
+        files: parsed
+            .get(entity_types::FILE)
+            .into_iter()
+            .flatten()
+            .filter_map(|pe| pe.entity.id().parse().ok())
+            .collect(),
+    };
     for entity_type in order {
         // Once the plugins are enabled or disabled as the set says, bring the
         // enabled ones' tables up to date, as the server would at boot, so
@@ -1242,6 +1269,81 @@ async fn remap_ids(
         }
     }
     refuse_other_sites_items(storage, pool, site, parsed, failures).await?;
+    Ok(())
+}
+
+/// Read a set from before the standard menus had tiles as one written now
+/// (`services::standard_menus`), which is told by its holding no menu record:
+/// the `user` menu is the `account` menu, in its links, in the tiles that name
+/// it and in what a content type offers, unless the set or the site (for a set
+/// of a whole network, any site of it) has a `user` menu to keep; and the tile the main menu
+/// was drawn by, still where it was made, is the navigation bar.
+async fn name_menus_as_now(
+    pool: &PgPool,
+    site: Option<Uuid>,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+) -> Result<()> {
+    use crate::services::standard_menus::{OLD_ACCOUNT, display_of, menu_of};
+    if parsed
+        .get(entity_types::MENU)
+        .is_some_and(|menus| !menus.is_empty())
+    {
+        return Ok(());
+    }
+    let named = |name: &str| {
+        parsed.values().flatten().any(|pe| match &pe.entity {
+            ConfigEntity::MenuLink(link) => link.menu_name == name,
+            ConfigEntity::Tile(tile) => tile.tile_type == "menu" && menu_of(&tile.config) == name,
+            _ => false,
+        })
+    };
+    let rename = named(OLD_ACCOUNT)
+        && !named("account")
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM menu \
+             WHERE ($1::uuid IS NULL OR tenant_id = $1) AND name = $2)",
+        )
+        .bind(site)
+        .bind(OLD_ACCOUNT)
+        .fetch_one(pool)
+        .await
+        .context("failed to look for the menu named user")?;
+    for pe in parsed.values_mut().flatten() {
+        match &mut pe.entity {
+            ConfigEntity::MenuLink(link) if rename && link.menu_name == OLD_ACCOUNT => {
+                link.menu_name = "account".to_string();
+            }
+            ConfigEntity::ItemType(kind) if rename => {
+                if let Some(menus) = kind
+                    .settings
+                    .get_mut("menus")
+                    .and_then(|m| m.as_array_mut())
+                    && menus.iter().any(|menu| menu == OLD_ACCOUNT)
+                {
+                    menus.retain(|menu| menu != OLD_ACCOUNT && menu != "account");
+                    menus.push("account".into());
+                }
+            }
+            ConfigEntity::Tile(tile) if tile.tile_type == "menu" => {
+                let menu = menu_of(&tile.config).to_string();
+                let Some(config) = tile.config.as_object() else {
+                    continue;
+                };
+                let mut config = config.clone();
+                if rename && menu == OLD_ACCOUNT {
+                    config.insert("menu_name".to_string(), "account".into());
+                } else if menu == "main"
+                    && tile.machine_name == "main_menu"
+                    && tile.region == "navigation"
+                    && display_of(&tile.config).is_empty()
+                {
+                    config.insert("display".to_string(), "main_nav".into());
+                }
+                tile.config = config.into();
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -1729,8 +1831,10 @@ async fn site_rows(
                     return true;
                 };
                 // The site's own record of the tiles it was given, which every
-                // site has: nothing an operator could act on.
-                if key == crate::theme::default_tiles::PLACED_KEY {
+                // site has, and of what the upgrade found: nothing an operator could act on.
+                if key == crate::theme::default_tiles::PLACED_KEY
+                    || key == crate::services::standard_menus::APART_KEY
+                {
                     return false;
                 }
                 let reason = super::site::variable_not_per_site(
@@ -3923,8 +4027,27 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 serde_yml::from_str(content).context("invalid vote_kind YAML")?;
             Ok(ParsedFile::plain(ConfigEntity::VoteKind(kind)))
         }
+        entity_types::MENU => {
+            let menu: Menu = serde_yml::from_str(content).context("invalid menu YAML")?;
+            // What the table takes, asked before anything is written.
+            use crate::services::menu_edit::{LABEL_MAX, NAME_MAX};
+            let fits =
+                |text: &str, max: usize| !text.trim().is_empty() && text.chars().count() <= max;
+            if !fits(&menu.name, NAME_MAX) || !fits(&menu.label, LABEL_MAX) || menu.max_depth < 1 {
+                anyhow::bail!(
+                    "a menu needs a name of at most {NAME_MAX} characters, a label of at most \
+                     {LABEL_MAX} and a max_depth of at least 1"
+                );
+            }
+            Ok(ParsedFile::plain(ConfigEntity::Menu(menu)))
+        }
         entity_types::MENU_LINK => {
-            let link: MenuLink = serde_yml::from_str(content).context("invalid menu_link YAML")?;
+            let mut link: MenuLink =
+                serde_yml::from_str(content).context("invalid menu_link YAML")?;
+            // The rule the menu screens and tools have, so no file stores an
+            // address they would refuse.
+            link.path = crate::menu::link_path::validate(&link.path)
+                .map_err(|why| anyhow::anyhow!("menu link '{}': {why}", link.title))?;
             Ok(ParsedFile::plain(ConfigEntity::MenuLink(link)))
         }
         entity_types::TEXT_FORMAT => {
@@ -4447,6 +4570,7 @@ mod tests {
             entity_types::ROLE,
             entity_types::STAGE,
             entity_types::TILE,
+            entity_types::MENU,
             entity_types::MENU_LINK,
             entity_types::TEXT_FORMAT,
             entity_types::LENS,

@@ -270,11 +270,11 @@ fn with(tile: &Tile, key: &str, value: Value) -> Value {
     all
 }
 
-/// The tiles made on `tenant` since it was created, besides the one that draws
-/// the main menu every site starts with.
+/// The tiles made on `tenant` since it was created, besides those that draw the
+/// standard menus, which every site starts with.
 async fn count(tenant: Uuid) -> i64 {
     sqlx::query_scalar(
-        "SELECT count(*) FROM tile WHERE tenant_id = $1 AND id <> md5($1::text || ':main_menu')::uuid",
+        "SELECT count(*) FROM tile WHERE tenant_id = $1 AND id <> md5($1::text || ':' || machine_name)::uuid",
     )
         .bind(tenant)
         .fetch_one(&app().db)
@@ -821,6 +821,7 @@ fn a_tile_of_elsewhere_answers_as_one_that_does_not_exist() {
             .unwrap()
             .iter()
             .map(|tile| tile["machine_name"].as_str().unwrap())
+            .filter(|name| !name.ends_with("_menu") || *name == "main_menu")
             .collect();
         assert_eq!(listed, ["main_menu", "own"]);
         assert_eq!(stored(&b.tile(&name).await), stored(&of_b));
@@ -1098,6 +1099,12 @@ fn a_stored_value_no_longer_offered_is_kept() {
             ),
         ] {
             let tile = put(a.tenant, name, kind, config, visibility).await;
+            // The database gives the menu a tile shows a record (BG100).
+            sqlx::query("DELETE FROM menu WHERE tenant_id = $1 AND name = 'gone_menu'")
+                .bind(a.tenant)
+                .execute(&app().db)
+                .await
+                .unwrap();
             let edit = format!("{PATH}/{}/edit", tile.id);
             let html = owner.page(&edit).await;
             let (_, label) = options_of(&html, field)

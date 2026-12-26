@@ -327,6 +327,7 @@ async fn run(database: &str) {
 
     let mut expected = before;
     for (held, given) in [
+        ("administer site", &["administer menus"][..]),
         ("edit any content", &["create media", "edit own media"][..]),
         (
             "access files",

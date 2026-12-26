@@ -230,6 +230,10 @@ img {
     border-block-end: var(--rv-rule);
 }
 
+.theme-header--masthead .main-nav__list {
+    justify-content: center;
+}
+
 .theme-header--masthead .site-nav__toggle {
     align-self: center;
 }

@@ -486,10 +486,6 @@ fn a_manual_relationship_cannot_join_on_a_jsonb_field_value() {
             .upload(Uuid::nil(), "join.png", "image/png", &png_bytes())
             .await
             .expect("upload");
-        files
-            .set_alt_text(photo.id, Some("Joined alt text"))
-            .await
-            .expect("set alt text");
 
         create_item(
             app,
@@ -525,9 +521,9 @@ fn a_manual_relationship_cannot_join_on_a_jsonb_field_value() {
                     label: Some("photo_uri".to_string()),
                 },
                 trovato_kernel::gather::QueryField {
-                    field_name: "alt_text".to_string(),
+                    field_name: "filename".to_string(),
                     table_alias: Some("photo".to_string()),
-                    label: Some("photo_alt".to_string()),
+                    label: Some("photo_name".to_string()),
                 },
             ],
             stage_aware: true,

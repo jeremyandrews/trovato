@@ -4,7 +4,7 @@
 //! A File field stores the bare `file_managed.id` uuid (the upload widget puts
 //! `file.id` in its hidden input). The reference index that `/files/{path}`
 //! consults used to be built only from `local://` URIs and `/files/` URLs found
-//! in strings, so a file attached through a File field had no `file_reference`
+//! in strings, so a file attached through a File field had no reference
 //! row: it was treated as an orphan and served only to its uploader and admins,
 //! and it was promoted out of `Temporary` only by the two admin form routes, so
 //! the six hour temporary file cleanup deleted it under any other write path.

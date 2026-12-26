@@ -2693,18 +2693,7 @@
         border-radius: var(--radius);
     }
 
-    .alt-text-form__row {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: var(--space-2);
-    }
-
-    .alt-text-form__row .form-text {
-        flex: 1 1 20rem;
-    }
-
-    /* Media library: the whole card is the link. */
+    /* Media library: the file is one link, its media item's form the other. */
     .media-card__link {
         display: block;
         color: inherit;
@@ -2714,6 +2703,14 @@
     .media-card__link:hover .media-card__name,
     .media-card__link:focus-visible .media-card__name {
         text-decoration: underline;
+    }
+
+    .media-card__edit {
+        display: block;
+        padding: var(--space-2) var(--space-3);
+        border-block-start: 1px solid var(--border);
+        font-size: var(--step--1);
+        overflow-wrap: anywhere;
     }
 
     .media-card__preview--icon {

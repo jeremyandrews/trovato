@@ -1,0 +1,188 @@
+/* The standard menus a tile draws (services::standard_menus), in the colours
+   of the place they stand in. */
+.menu-tile ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.menu-tile li {
+    margin: 0;
+    padding: 0;
+}
+
+.main-nav__list,
+.menu-row ul {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 1.25rem;
+}
+
+.menu-tile li > :is(a, button, span) {
+    display: inline-flex;
+    align-items: center;
+    min-width: 1.5rem;
+    min-height: 1.75rem;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-decoration: none;
+    text-underline-offset: 0.3em;
+}
+
+.menu-tile button {
+    cursor: pointer;
+}
+
+.menu-tile li > :is(a, button):hover,
+.menu-tile .footer-nav a {
+    text-decoration: underline;
+}
+
+.menu-tile li > [aria-current="page"] {
+    font-weight: 700;
+    text-decoration: underline 2px;
+}
+
+.menu-tile :is(a, button):focus-visible {
+    outline: 3px solid currentColor;
+    outline-offset: 2px;
+}
+
+/* The navigation bar. */
+.main-nav {
+    padding-block: 0.5rem;
+}
+
+.menu-tile .main-nav a {
+    min-height: 2.25rem;
+}
+
+.main-nav__item {
+    position: relative;
+}
+
+@media (min-width: 769px) {
+    .main-nav__toggle {
+        display: none;
+    }
+
+    .main-nav__list > .main-nav__item--parent > a::after {
+        content: "";
+        width: 0.4em;
+        height: 0.4em;
+        margin-inline-start: 0.5em;
+        border: solid currentColor;
+        border-width: 0 2px 2px 0;
+        transform: translateY(-0.15em) rotate(45deg);
+    }
+
+    .main-nav__list > li > .main-nav__children {
+        display: none;
+        position: absolute;
+        inset-block-start: 100%;
+        inset-inline-start: 0;
+        z-index: 50;
+        min-width: 12rem;
+        padding: 0.5rem 1rem;
+        background: var(--surface);
+        color: var(--gray-800);
+        border: 1px solid var(--gray-300);
+    }
+
+    .main-nav__list > li:not(.main-nav__item--shut):is(:hover, :focus-within) > .main-nav__children {
+        display: block;
+    }
+}
+
+.main-nav__children .main-nav__children {
+    padding-inline-start: 1rem;
+}
+
+@media (max-width: 768px) {
+    .main-nav__toggle:not([hidden]) {
+        display: block;
+        min-height: 2.75rem;
+        margin: 0.5rem 0 0.5rem auto;
+        padding: 0.5rem 1rem;
+        border: 1px solid;
+        background: none;
+        color: inherit;
+        font: inherit;
+    }
+
+    .main-nav--closed {
+        display: none;
+    }
+
+    /* A folded bar alone in the band leaves no empty strip. */
+    .site-navigation:has(.main-nav--closed):not(:has(.tile:not(.menu-tile--main_nav), .main-nav__toggle:not([hidden]))) {
+        display: none;
+    }
+
+    .main-nav__list {
+        display: block;
+    }
+
+    .menu-tile .main-nav a {
+        display: flex;
+        min-height: 2.75rem;
+    }
+
+    .main-nav .main-nav__children {
+        padding-inline-start: 1rem;
+    }
+}
+
+/* The rows of links. */
+.region--top_bar:has(> .menu-tile) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 1.5rem;
+}
+
+.region--top_bar > .menu-tile--account_nav {
+    margin-inline-start: auto;
+}
+
+.site-footer .menu-tile {
+    margin-block-end: 1rem;
+}
+
+.site-footer .menu-row ul {
+    display: block;
+}
+
+.site-footer .menu-row li {
+    display: inline-block;
+    margin-inline-end: 1.25rem;
+    vertical-align: middle;
+}
+
+.site-footer .menu-row li:last-child {
+    margin-inline-end: 0;
+}
+
+.footer-nav.menu-row {
+    display: block;
+    margin: 0;
+}
+
+.legal-nav {
+    font-size: 0.8125rem;
+}
+
+.menu-tile .social-nav a {
+    justify-content: center;
+    min-width: 2.25rem;
+    min-height: 2.25rem;
+}
+
+.social-nav svg {
+    fill: currentColor;
+}

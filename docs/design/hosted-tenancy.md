@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 131 tables: 91 site, 21 both, 19 operator (write_probe; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 131 tables: 91 site, 21 both, 19 operator (write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -180,7 +180,6 @@ so 29 are open.
 | `erased_account` | site | `user_id` of a deleted account | `tenant_id` (to add) | V3 | the account row is gone, so its site is not known |
 | `external_identity` | site | `tenant_id` | `tenant_id` | V26 | plugin `trovato_oidc_login`; not declared in `site_tables` |
 | `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix | V20 | main site files have no prefix |
-| `file_reference` | site | `tenant_id` | `tenant_id` | - | part 3 |
 | `form_state_cache` | operator | none | - | - | transient form state |
 | `gather_query` | both | `tenant_id`; NULL shared | `tenant_id` | V9 | `query_id` install wide key |
 | `geocode_cache` | operator | none | - | - | provider answer cache |
@@ -214,6 +213,7 @@ so 29 are open.
 | `locale_string` | both | none | `tenant_id` | V18 | plugin `trovato_locale` |
 | `mail_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `mail_suppression` | operator | none | - | - | deliverability, by address |
+| `menu` | site | `tenant_id` | `tenant_id` | - | keyed by site and name |
 | `menu_link` | site | `tenant_id` | `tenant_id` | - | part 3 |
 | `message_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `not_found_log` | site | `tenant_id` | `tenant_id` | - | B585 |
@@ -2457,7 +2457,8 @@ Re-verified against `main` first. The recheck matched the design for
   `RedirectCache` is keyed
   `(tenant_id, source, language)`; the 10,000 entry cap is one cap for
   every site, of which each holds at most a fifth since BG66a.
-- Files: migration `20261225000102` adds `file_reference.tenant_id`
+- Files: migration `20261225000102` adds `file_reference.tenant_id`, a table
+  `item_reference` has replaced since (BG15 part 6b)
   (backfilled from the item; a stored reference from an item to a file of
   another site is deleted, and the media listing counts only items of the
   file's own site as vouching for it). Reads, listings, counts, updates and deletes of
@@ -3539,6 +3540,14 @@ change that: only `administer site` opened the menu screens. Now:
   (`services::site_menu::Replacement`).
 - **Deleting a site.** `menu_link`, `tile` and `site_config` rows cascade from
   `tenant`, as the other per site tables do, since every site has some now.
+
+**What BG100 changed of this.** A menu is a record ([menus.md](menus.md)). The
+seeded tile shows the menu as a navigation bar (`display: main_nav`). Whether a
+tile or the template draws `main`, `footer` and the account links is one
+decision, `services::standard_menus::settle`, which took over the rule in
+"Drawn once"; under a theme that draws its own menus the main menu of a hosted
+site is still its tile's. Site creation also gives a site the tiles of the
+other five standard menus.
 
 ## What BG85h built: a site's own static files
 

@@ -39,7 +39,6 @@ POST /admin/content/comments/{id}/delete admin::delete_comment_admin
 POST /admin/content/comments/{id}/edit admin::edit_comment_submit
 POST /admin/content/comments/{id}/spam admin::mark_comment_spam
 POST /admin/content/comments/{id}/unpublish admin::unpublish_comment
-POST /admin/content/files/{id}/alt-text admin::set_file_alt_text
 POST /admin/content/files/{id}/delete admin::delete_file
 POST /admin/content/{id}/translate/{lang} admin_translation::translation_save
 POST /admin/content/{id}/translate/{lang}/delete admin_translation::translation_delete
@@ -89,9 +88,6 @@ POST /admin/structure/categories/add admin_taxonomy::add_category_submit
 POST /admin/structure/categories/{id}/delete admin_taxonomy::delete_category
 POST /admin/structure/categories/{id}/edit admin_taxonomy::edit_category_submit
 POST /admin/structure/categories/{id}/tags/add admin_taxonomy::add_tag_submit
-POST /admin/structure/menus/{menu}/add admin_menu::add_link_submit
-POST /admin/structure/menus/{menu}/{id}/delete admin_menu::delete_link
-POST /admin/structure/menus/{menu}/{id}/edit admin_menu::edit_link_submit
 POST /admin/structure/stages/add admin_stage::add_stage_submit
 POST /admin/structure/stages/{id}/delete admin_stage::delete_stage
 POST /admin/structure/stages/{id}/edit admin_stage::edit_stage_submit

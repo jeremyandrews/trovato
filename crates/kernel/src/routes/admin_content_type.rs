@@ -185,7 +185,14 @@ struct ContentTypeFormData {
     /// defaults to on.
     has_page: Option<String>,
     allow_anonymous_release: Option<String>,
+    /// The menus the item form offers, `None` when the form that was sent did
+    /// not ask ([`MENUS_SHOWN`]): what is stored then stays.
+    menus: Option<Vec<String>>,
 }
+
+/// Posted beside the menu checkboxes: none ticked posts nothing, so without
+/// it "no menu" and "never asked" are the same request.
+const MENUS_SHOWN: &str = "_menus_shown";
 
 /// The per-type defaults the content type form edits, by settings key. Each
 /// is a checkbox, stored as a boolean in the type's `settings`.
@@ -223,6 +230,13 @@ impl ContentTypeFormData {
             comment_per_page: get("comment_per_page"),
             has_page: get("has_page"),
             allow_anonymous_release: get("allow_anonymous_release"),
+            menus: posted.contains(MENUS_SHOWN).then(|| {
+                posted
+                    .checkbox_values(crate::services::menu_edit::TYPE_SETTING)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            }),
         }
     }
 
@@ -278,6 +292,12 @@ impl ContentTypeFormData {
         );
         for (key, value) in self.comment_settings().to_settings() {
             settings.insert(key.to_string(), value);
+        }
+        if let Some(menus) = &self.menus {
+            settings.insert(
+                crate::services::menu_edit::TYPE_SETTING.to_string(),
+                serde_json::json!(menus),
+            );
         }
         serde_json::Value::Object(settings)
     }
@@ -342,6 +362,9 @@ impl ContentTypeFormData {
             serde_json::Value::from(self.preview_mode().as_str());
         for (key, value) in self.comment_settings().to_settings() {
             values[key] = value;
+        }
+        if let Some(menus) = &self.menus {
+            values[crate::services::menu_edit::TYPE_SETTING] = serde_json::json!(menus);
         }
         values
     }
@@ -420,6 +443,7 @@ fn content_type_form(
     boolean_fields: &[(String, String)],
     cancel: String,
     workflows: &[crate::content::moderation::ModerationWorkflow],
+    menus: Vec<(String, String)>,
 ) -> crate::form::Form {
     let mut machine_name = FormElement::textfield()
         .title("Machine name")
@@ -683,6 +707,31 @@ fn content_type_form(
                 ),
         )
         .element(
+            "menu_settings",
+            FormElement::fieldset()
+                .title("Menus")
+                .weight(8)
+                .child(
+                    crate::services::menu_edit::TYPE_SETTING,
+                    FormElement::checkboxes(menus)
+                        .title("Menus an item can be added to")
+                        .description(
+                            "The menus the item form offers under Menu settings. None ticked \
+                             leaves the menu settings out of the form. A menu that already has \
+                             a link to an item is always offered for that item.",
+                        )
+                        .default_value(serde_json::json!(
+                            crate::services::menu_edit::menus_of_type(Some(values))
+                        ))
+                        .data_options()
+                        .weight(0),
+                )
+                .child(
+                    MENUS_SHOWN,
+                    FormElement::hidden().default_value("1").weight(1),
+                ),
+        )
+        .element(
             "op",
             FormElement::submit("Save content type")
                 .suffix(cancel)
@@ -739,6 +788,23 @@ async fn render_content_type_form(
         .list_moderation_workflows()
         .await
         .unwrap_or_else(|_| vec![crate::content::moderation::builtin_editorial()]);
+    let mut menus: Vec<(String, String)> = match crate::models::Menu::list(state.db()).await {
+        Ok(menus) => menus
+            .into_iter()
+            .map(|menu| (menu.name, menu.label))
+            .collect(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list the menus");
+            return render_server_error("Failed to load menus.");
+        }
+    };
+    // A menu the type names that is not here keeps its place, marked, so
+    // saving the type does not drop it.
+    for name in crate::services::menu_edit::menus_of_type(Some(values)) {
+        if !menus.iter().any(|(menu, _)| *menu == name) {
+            menus.push((name.clone(), format!("{name} (no such menu here)")));
+        }
+    }
     let form_html = match admin_form::render(
         state,
         session,
@@ -750,6 +816,7 @@ async fn render_content_type_form(
             &boolean_fields,
             cancel,
             &workflows,
+            menus,
         ),
         errors,
     )
@@ -974,6 +1041,9 @@ async fn edit_content_type_form(
             .as_ref()
             .map(|it| crate::content::moderation::workflow_of(&it.settings))
             .unwrap_or_else(|| crate::content::moderation::EDITORIAL.to_string()),
+    );
+    values[crate::services::menu_edit::TYPE_SETTING] = serde_json::json!(
+        crate::services::menu_edit::menus_of_type(db_type.as_ref().map(|it| &it.settings))
     );
 
     render_content_type_form(&state, &session, &user, Some(&type_name), &values, &[]).await
