@@ -9,10 +9,10 @@
 {%- set attrs = b::attrs(element=element) -%}
 {%- if errors is defined %}{% set errs = errors %}{% else %}{% set errs = [] %}{% endif -%}
 {%- if element.default_value is defined %}{% set dv = element.default_value %}{% else %}{% set dv = "" %}{% endif -%}
-{%- if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
+{%- if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: prefix/suffix are the kernel's, or a plugin's cleaned by form::alter_guard #}
 {%- if element.multiple %}{% set field_name = name ~ "[]" %}{% if dv is iterable %}{% set vals = dv %}{% else %}{% set vals = [] %}{% endif %}{% else %}{% set field_name = name %}{% set vals = [] %}{% endif -%}
 {%- if element.required or element.multiple %}{% set empty = "" %}{% elif element.placeholder %}{% set empty = t(s=element.placeholder) %}{% else %}{% set empty = t(s="- Select -") %}{% endif -%}
 {#- Option labels are English words from Rust to translate, unless the element says they are site data (`data_options`). -#}
 {%- if element.data_options is defined and element.data_options %}{% set translate = false %}{% else %}{% set translate = true %}{% endif -%}
 {{ f::select(name=field_name, id=name, label=label, options=element.options, value=dv, values=vals, multiple=element.multiple | default(value=false), empty=empty, translate_options=translate, hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs, groups=element.option_groups | default(value=[])) }}
-{%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
+{%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: prefix/suffix are the kernel's, or a plugin's cleaned by form::alter_guard #}

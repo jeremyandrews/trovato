@@ -10,6 +10,6 @@
 {%- if dv is iterable %}{% set vals = dv %}{% else %}{% set vals = [] %}{% endif -%}
 {#- Option labels are English words from Rust to translate, unless the element says they are site data (`data_options`). -#}
 {%- if element.data_options is defined and element.data_options %}{% set translate = false %}{% else %}{% set translate = true %}{% endif -%}
-{%- if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML: prefix/suffix are kernel-controlled strings #}
+{%- if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: prefix/suffix are the kernel's, or a plugin's cleaned by form::alter_guard #}
 {{ f::choices(name=name, legend=label, options=element.options, values=vals, type="checkbox", translate_options=translate, hint=hint, required=element.required, disabled=element.disabled, errors=errs) }}
-{%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML: prefix/suffix are kernel-controlled strings #}
+{%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: prefix/suffix are the kernel's, or a plugin's cleaned by form::alter_guard #}

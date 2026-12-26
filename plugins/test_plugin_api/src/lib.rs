@@ -131,6 +131,13 @@ pub fn tap_menu() -> Vec<MenuRoute> {
             "X-Kept",
         ]),
         MenuRoute::route("GET", "/tpa/download", "download"),
+        // B364: a raw answer the kernel refuses (a script), and one it serves
+        // sandboxed (an SVG).
+        MenuRoute::route("GET", "/tpa/script", "script"),
+        MenuRoute::route("GET", "/tpa/svg", "svg"),
+        // Raw HTML with no token in it, so an anonymous answer sets no
+        // cookie and could be shared (B364).
+        MenuRoute::route("GET", "/tpa/raw-html", "raw_html"),
         // Lazy CSRF tokens (B549): a page that writes the token twice and
         // also leaks it into a header.
         MenuRoute::route("GET", "/tpa/stand-in", "stand_in"),
@@ -166,6 +173,18 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
         "echo_headers" => ApiResponse::json(&request.headers)
             .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
         "download" => download(&request),
+        "script" => ApiResponse::with_status(200, "document.title = 'from a plugin';")
+            .content_type("text/javascript; charset=utf-8"),
+        "svg" => ApiResponse::with_status(
+            200,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        )
+        .content_type("image/svg+xml"),
+        "raw_html" => ApiResponse::with_status(
+            200,
+            "<!DOCTYPE html><html><body><p>raw</p><script>alert(1)</script></body></html>",
+        )
+        .content_type("text/html; charset=utf-8"),
         "stand_in" => stand_in(&request),
         "redirect" => redirect(&request),
         "checkout" => ApiResponse::redirect("/tpa/themed")
@@ -848,8 +867,9 @@ mod tests {
     fn the_menu_declares_its_page_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "route").collect();
-        // 18, and the map page (B627).
-        assert_eq!(api.len(), 20);
+        // 18, the map page (B627), the section page (B626), and the script, SVG and
+        // raw HTML answers (B364).
+        assert_eq!(api.len(), 23);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
         assert!(api.iter().any(|m| m.callback == "show_map"));
         assert_eq!(
