@@ -2772,6 +2772,19 @@ impl GatherService {
             return Ok(definition);
         }
 
+        // A URL filter becomes an `id` "in" filter below. An "as listed"
+        // sort orders by the first such filter, which must stay the one the
+        // gather names its ids in: the URL filters go after the others (the
+        // filters are ANDed, so their order changes no row).
+        if definition.sorts.iter().any(|s| s.as_listed) {
+            let (urls, others): (Vec<QueryFilter>, Vec<QueryFilter>) =
+                std::mem::take(&mut definition.filters)
+                    .into_iter()
+                    .partition(|f| is_url_filter(f));
+            definition.filters = others;
+            definition.filters.extend(urls);
+        }
+
         let mut paths: Vec<String> = Vec::new();
         for filter in definition
             .all_filters()

@@ -346,11 +346,13 @@ impl QueryDefinition {
     }
 
     /// The arguments this gather declares: every name a filter (top level
-    /// or grouped) reads as [`ContextualValue::UrlArg`]. What a page builder
-    /// gather reference may give it (B540).
+    /// or grouped) or a relationship's condition reads as
+    /// [`ContextualValue::UrlArg`], the places a read resolves them. What a
+    /// page builder gather reference may give it (B540).
     pub fn declared_arguments(&self) -> std::collections::BTreeSet<String> {
         self.all_filters()
             .into_iter()
+            .chain(self.relationships.iter().flat_map(|r| r.conditions.iter()))
             .filter_map(|filter| match &filter.value {
                 FilterValue::Contextual(ContextualValue::UrlArg(name)) => Some(name.clone()),
                 _ => None,
@@ -2083,6 +2085,29 @@ mod tests {
         assert!(json.is_null());
         let parsed: FilterValue = serde_json::from_value(json).unwrap();
         assert!(parsed.is_null());
+    }
+
+    /// A gather's arguments are every `url_arg` a read resolves: in its
+    /// filters and in its relationships' conditions.
+    #[test]
+    fn declared_arguments_include_relationship_conditions() {
+        let query = gather(serde_json::json!({
+            "base_table": "item",
+            "filters": [
+                { "field": "status", "operator": "equals", "value": { "url_arg": "status" } }
+            ],
+            "relationships": [{
+                "name": "author",
+                "target_table": "users",
+                "local_field": "author_id",
+                "foreign_field": "id",
+                "conditions": [
+                    { "field": "name", "operator": "equals", "value": { "url_arg": "author" } }
+                ]
+            }]
+        }));
+        let names: Vec<String> = query.definition.declared_arguments().into_iter().collect();
+        assert_eq!(names, ["author", "status"]);
     }
 
     #[test]

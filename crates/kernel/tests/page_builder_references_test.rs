@@ -717,39 +717,50 @@ fn an_as_listed_sort_returns_the_ids_in_the_listed_order() {
         let a = site.post("a", json!({})).await;
         let b = site.post("b", json!({})).await;
         let c = site.post("c", json!({})).await;
-        let gather = site
-            .gather(
-                "listed",
-                json!([{ "field": "id", "operator": "in", "exposed": false,
-                          "value": [c.to_string(), a.to_string(), b.to_string()] }]),
-                json!([{ "field": "id", "direction": "asc", "nulls": null, "as_listed": true }]),
-            )
-            .await;
-        let result = app()
-            .state
-            .gather()
-            .execute(
-                &gather,
-                1,
-                std::collections::HashMap::new(),
-                LIVE_STAGE_ID,
-                &QueryContext {
-                    viewer: Some(admin()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("the gather runs");
-        let ids: Vec<String> = result
-            .items
-            .iter()
-            .map(|row| row["id"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(
-            ids,
-            vec![c.to_string(), a.to_string(), b.to_string()],
-            "the order listed, not the order created"
-        );
+        let listed = json!({ "field": "id", "operator": "in", "exposed": false,
+                             "value": [c.to_string(), a.to_string(), b.to_string()] });
+        // A `url` filter before the id list, naming the same items in the
+        // order created, narrows the rows and leaves the listed order alone.
+        let paths = [a, b, c].map(|id| format!("/item/{id}"));
+        let by_url = json!({ "field": "url", "operator": "in", "exposed": false,
+                             "value": paths });
+        for (name, filters) in [
+            ("listed", json!([listed])),
+            ("listed_url", json!([by_url, listed])),
+        ] {
+            let gather = site
+                .gather(
+                    name,
+                    filters,
+                    json!([{ "field": "id", "direction": "asc", "nulls": null, "as_listed": true }]),
+                )
+                .await;
+            let result = app()
+                .state
+                .gather()
+                .execute(
+                    &gather,
+                    1,
+                    std::collections::HashMap::new(),
+                    LIVE_STAGE_ID,
+                    &QueryContext {
+                        viewer: Some(admin()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the gather runs");
+            let ids: Vec<String> = result
+                .items
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                ids,
+                vec![c.to_string(), a.to_string(), b.to_string()],
+                "{name}: the order listed, not the order created"
+            );
+        }
     });
 }
 
