@@ -3,9 +3,10 @@
 //! A count taken on the network depends on what every other target running on
 //! the database does at the time, in two ways (B575bf):
 //!
-//! - Every page of the network draws every active tile placed on it, and a
-//!   test in another target can place one between two measured renders: a
-//!   foreign `gather_query` tile adds its three statements to every render.
+//! - A page of the network draws the active tiles placed on it whose
+//!   visibility rules let it, and a test in another target can place one
+//!   between two measured renders: an unrelated `gather_query` tile adds its
+//!   three statements to every render.
 //!   Tiles, gathers and items belong to the site they were made on, so a page
 //!   of a site only this test knows reads only this test's tiles.
 //! - Any process's cache generation bump clears that kind in every app that
@@ -42,8 +43,11 @@ const NETWORK_HOST: &str = "network.own-site.invalid";
 /// generations from. Nothing bumps a generation there: every write in the
 /// process bumps those of the shared Redis, which [`host_app`] makes the
 /// process's choice before it is built. `token_scopes_test`'s quiet server
-/// reads this one for the same reason.
-const QUIET_REDIS_DB: u32 = 9;
+/// reads this one for the same reason. Kept for these readers alone
+/// (`scripts/test-all.sh` lists who has each database): no lane uses it, and
+/// `zz_operator_cli_test`, which empties the databases it claims and runs
+/// `trovato cache clear` against them, claims only 6 to 9.
+pub const QUIET_REDIS_DB: u32 = 10;
 
 static APP: OnceLock<TestApp> = OnceLock::new();
 
@@ -96,6 +100,9 @@ const SITE_ROWS: &[&str] = &[
     "DELETE FROM tool_proposal WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     "DELETE FROM security_audit_log WHERE actor_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     "DELETE FROM tile WHERE tenant_id = $1",
+    // The redirect a gather's `canonical_url` adds on the site; deleting the
+    // gather leaves it. No table when the redirects plugin is not installed.
+    "DELETE FROM redirect WHERE tenant_id = $1",
     "DELETE FROM menu_link WHERE tenant_id = $1",
     "DELETE FROM url_alias WHERE tenant_id = $1",
     "DELETE FROM comment WHERE tenant_id = $1",

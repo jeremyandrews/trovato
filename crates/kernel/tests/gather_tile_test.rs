@@ -595,16 +595,26 @@ async fn events_for(
     request: Request<Body>,
     cookies: &str,
 ) -> Vec<(String, tracing::Level, String)> {
+    events_and_body(app, request, cookies).await.0
+}
+
+/// The events a request emits, and its markup.
+async fn events_and_body(
+    app: &TestApp,
+    request: Request<Body>,
+    cookies: &str,
+) -> (Vec<(String, tracing::Level, String)>, String) {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
 
     common::scoped_subscribers_see_every_callsite();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(Events(seen.clone()));
-    send(app, request, cookies)
+    let body = send(app, request, cookies)
         .with_subscriber(subscriber)
         .await;
-    seen.lock().unwrap().clone()
+    let events = seen.lock().unwrap().clone();
+    (events, body)
 }
 
 /// Panics if it counted none: a page with a gather tile reads the database,
@@ -630,12 +640,14 @@ fn statement_count(events: &[(String, tracing::Level, String)]) -> usize {
 /// that kind here, and a warm count then pays for its refill (a Users bump
 /// made one row cost 12 statements and six 11). Emptied first, every cache
 /// the page reads once is read cold either way, and a query that grows with
-/// the rows is still in every render.
-async fn cheaper_render(site: &OwnSite, page: &str) -> (usize, Vec<String>) {
+/// the rows is still in every render. `check` is given the markup of each
+/// counted render, so the page counted is the page the test asserts on.
+async fn cheaper_render(site: &OwnSite, page: &str, check: impl Fn(&str)) -> (usize, Vec<String>) {
     let mut best: Option<(usize, Vec<String>)> = None;
     for _ in 0..2 {
         host_app().state.clear_local_caches().await;
-        let events = events_for(host_app(), site.get(page), "").await;
+        let (events, html) = events_and_body(host_app(), site.get(page), "").await;
+        check(&html);
         let count = statement_count(&events);
         if best.as_ref().is_none_or(|(n, _)| count < *n) {
             let sql = events
@@ -649,17 +661,13 @@ async fn cheaper_render(site: &OwnSite, page: &str) -> (usize, Vec<String>) {
     best.expect("two renders")
 }
 
-/// The markup of `page` on `site`.
-async fn page_html(site: &OwnSite, page: &str) -> String {
-    send(host_app(), site.get(page), "").await
-}
-
 /// The page is counted on a site of this test's own (`common::own_site`):
-/// every page of the network draws every tile placed on it, and a target
-/// running beside this one on the same database places its own there. One
-/// such `gather_query` tile, placed between the two counts, added its gather's
-/// three statements to every render of the second: 11 for one row, 14 for six.
-/// A site's page reads only that site's tiles.
+/// a network page draws the active tiles any target running beside this one
+/// on the same database places there, unless their visibility rules leave it
+/// out. An unrelated `gather_query` tile placed between the two counts adds
+/// its gather's three statements to every render of the second, 11 for one
+/// row and 14 for six, the numbers of the failure this test once had. A
+/// site's page reads only that site's tiles.
 #[test]
 fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
     run_test(async {
@@ -682,13 +690,14 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
             })
             .await;
 
-        // Count with only the one-row tile placed. The writes above bump cache
-        // generations; let those clears land first.
-        common::settle_cache_generations().await;
-        let html = page_html(&site, &page).await;
-        let one_html = tile_html(&html, &one_tile).unwrap_or_else(|| panic!("{html}"));
-        assert_eq!(linked_titles(one_html, &one).len(), 1, "{one_html}");
-        let (one_count, one_sql) = cheaper_render(&site, &page).await;
+        // Count with only the one-row tile placed. No generation bump reaches
+        // `host_app` and each counted render starts from empty caches, so the
+        // writes above leave nothing to wait for.
+        let (one_count, one_sql) = cheaper_render(&site, &page, |html| {
+            let one_html = tile_html(html, &one_tile).unwrap_or_else(|| panic!("{html}"));
+            assert_eq!(linked_titles(one_html, &one).len(), 1, "{one_html}");
+        })
+        .await;
         Tile::delete(&app.db, one_tile_id).await.unwrap();
 
         let six = stamp();
@@ -707,12 +716,12 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
         })
         .await;
 
-        common::settle_cache_generations().await;
-        let html = page_html(&site, &page).await;
-        assert!(tile_html(&html, &one_tile).is_none(), "{html}");
-        let six_html = tile_html(&html, &six_tile).unwrap_or_else(|| panic!("{html}"));
-        assert_eq!(linked_titles(six_html, &six).len(), 6, "{six_html}");
-        let (six_count, six_sql) = cheaper_render(&site, &page).await;
+        let (six_count, six_sql) = cheaper_render(&site, &page, |html| {
+            assert!(tile_html(html, &one_tile).is_none(), "{html}");
+            let six_html = tile_html(html, &six_tile).unwrap_or_else(|| panic!("{html}"));
+            assert_eq!(linked_titles(six_html, &six).len(), 6, "{six_html}");
+        })
+        .await;
 
         assert_eq!(
             one_count,
@@ -722,6 +731,47 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
             one_sql.join("\n"),
             six_sql.join("\n")
         );
+    });
+}
+
+/// A gather's `canonical_url` adds a redirect on the site it is made on, and
+/// deleting the gather leaves the redirect; the removal of an own site takes
+/// it, so the counted test leaves no rows behind on a database whose redirects
+/// table carries the sites' rows.
+#[test]
+fn an_own_sites_gather_redirect_goes_with_the_site() {
+    common::ensure_plugin_tables(host_app(), "trovato_redirects");
+    let tenant = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let made = tenant.clone();
+    run_test(async move {
+        let site = own_site("b575-redirect").await;
+        let app = host_app();
+        let query_id = site
+            .within(gather(
+                app,
+                &format!("nosuchtitle{}", stamp()),
+                serde_json::json!({}),
+            ))
+            .await;
+        let redirects: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM redirect WHERE tenant_id = $1 AND source = $2",
+        )
+        .bind(site.tenant)
+        .bind(format!("/gather/{query_id}"))
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(redirects, 1, "setup: the gather's canonical URL redirects");
+        *made.lock().unwrap() = Some(site.tenant);
+    });
+    let tenant = tenant.lock().unwrap().expect("the site was made");
+    run_test(async move {
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM redirect WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&host_app().db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the removed site's redirects are gone");
     });
 }
 

@@ -315,10 +315,11 @@ fn an_expired_token_fails_on_the_next_call() {
 /// permissions bump in the process, and the other tests here bump one every
 /// time they make a user or a role, so a stale entry set up on it lasted only
 /// until the next poll (B575b). This server reads its cache generations from
-/// a Redis database of its own (index 9), where nothing bumps them: every
-/// write in the process bumps the generations of the process's first state,
-/// the shared app's, which is built first for that reason. Its watcher polls
-/// as usual and finds nothing to clear, so no wait or timing is involved.
+/// a Redis database of its own (`common::own_site::QUIET_REDIS_DB`), where
+/// nothing bumps them: every write in the process bumps the generations of the
+/// process's first state, the shared app's, which is built first for that
+/// reason. Its watcher polls as usual and finds nothing to clear, so no wait or
+/// timing is involved.
 fn quiet_server() -> &'static TestApp {
     static QUIET: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
     QUIET.get_or_init(|| {
@@ -328,7 +329,7 @@ fn quiet_server() -> &'static TestApp {
                 let _ = shared_app().await;
                 let mut url = url::Url::parse(&trovato_test_utils::env::redis_url())
                     .expect("REDIS_URL is a URL");
-                url.set_path("/9");
+                url.set_path(&format!("/{}", common::own_site::QUIET_REDIS_DB));
                 TestApp::with_config(move |config| config.redis_url = url.to_string()).await
             })
         })
