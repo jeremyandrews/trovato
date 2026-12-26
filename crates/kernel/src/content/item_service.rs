@@ -2950,13 +2950,49 @@ impl ItemService {
         stage: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
+        self.update_checked(id, input, moderation_state, stage, None, user)
+            .await
+    }
+
+    /// [`Self::update`], only while the item is at revision `expected`: its
+    /// current revision, with no draft ahead of it. For a save decided on what
+    /// the item said some time ago, such as a classifier's verdict: the
+    /// comparison is made under the lock of the item's row, so nothing is
+    /// written between it and the save.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::models::item::RevisionChanged`], with nothing written, when
+    /// another save came first; else as [`Self::update`].
+    pub async fn update_expecting(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        expected: Uuid,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_checked(id, input, None, None, Some(expected), user)
+            .await
+    }
+
+    /// Every update: [`Self::update_moderated_in`] and
+    /// [`Self::update_expecting`].
+    async fn update_checked(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        stage: Option<Uuid>,
+        expected: Option<Uuid>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
         // A comment is saved by its own rule, with its own taps.
         if self
             .load(id)
             .await?
             .is_some_and(|item| item.kind == crate::content::kind::COMMENT_CODE)
         {
-            return Box::pin(self.update_comment_item(id, input, stage, user)).await;
+            return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
         }
         Self::gate_status(input.status)?;
         let mut attempt = 1;
@@ -2967,6 +3003,7 @@ impl ItemService {
                 input.clone(),
                 moderation_state,
                 stage,
+                expected,
                 user,
                 &mut presaved,
             ))
@@ -2991,12 +3028,14 @@ impl ItemService {
     ///
     /// Besides a refusal, [`MovedSinceRead`], with nothing written, when the
     /// item was moved after this attempt read it.
+    #[allow(clippy::too_many_arguments)] // One attempt's every input; a struct would only rename them.
     async fn update_once(
         &self,
         id: Uuid,
         mut input: UpdateItem,
         moderation_state: Option<&str>,
         stage: Option<Uuid>,
+        expected: Option<Uuid>,
         user: &UserContext,
         presaved: &mut Option<(String, Vec<TapResult>)>,
     ) -> Result<Option<Item>> {
@@ -3352,6 +3391,7 @@ impl ItemService {
                 &state,
                 decided_on.as_ref(),
                 locked.as_ref(),
+                expected,
             )
             .await?;
             info!(item_id = %id, revision_id = %revision_id, "a forward revision was saved ahead of the published revision");
@@ -3373,6 +3413,7 @@ impl ItemService {
             decided_on.as_ref(),
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
+            expected,
         )
         .await?;
 

@@ -2294,3 +2294,72 @@ fn the_generic_routes_refuse_a_comment_and_do_not_list_it() {
         }
     });
 }
+
+// =============================================================================
+// A verdict reached some time ago (BG11 part 9)
+// =============================================================================
+
+/// A status decided on one revision of a comment is stored while the comment
+/// is still that revision, counts and all, and not once it was edited or
+/// moderated: the save a classifier makes.
+#[test]
+fn a_status_expecting_a_revision_is_stored_over_that_revision_alone() {
+    run_test(async {
+        DEFAULT_STATUS.hold_shared().await;
+        let app = shared_app().await;
+        let items = app.state.items();
+        let h = host(app).await;
+        let hide = || UpdateItem {
+            title: None,
+            status: Some(3),
+            promote: None,
+            sticky: None,
+            fields: None,
+            log: None,
+            stage_id: None,
+            author_id: None,
+            created: None,
+        };
+        let revision = |id: Uuid| async move {
+            items
+                .load(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .current_revision_id
+                .expect("a revision")
+        };
+
+        let edited = post(app, h, None, "as it was judged").await.comment.id;
+        let judged = revision(edited).await;
+        items
+            .update_comment(
+                edited,
+                CommentChange {
+                    body: Some("as it is now".to_string()),
+                    ..Default::default()
+                },
+                &admin(),
+            )
+            .await
+            .unwrap();
+        let refused = items
+            .update_expecting(edited, hide(), judged, &admin())
+            .await
+            .expect_err("edited since");
+        assert!(
+            refused.is::<trovato_kernel::models::item::RevisionChanged>(),
+            "{refused:#}"
+        );
+        assert_eq!(counts(app, h).await, (1, 1), "nothing moved");
+
+        let now = revision(edited).await;
+        let saved = items
+            .update_expecting(edited, hide(), now, &admin())
+            .await
+            .unwrap()
+            .expect("the comment");
+        assert_eq!(saved.status, 3);
+        assert_eq!(counts(app, h).await, (0, 1));
+    });
+}

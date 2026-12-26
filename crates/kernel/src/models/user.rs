@@ -829,10 +829,10 @@ impl User {
             .context("failed to read the account's tenant")?;
         let deleted = Self::service_account_id(tx, tenant, ServiceKind::Deleted).await?;
         // Authored content: reattributed, because it is part of the site's record.
+        super::Comment::give_all(tx, user_id, deleted).await?;
         for (table, column) in [
             ("item", "author_id"),
             ("item_revision", "author_id"),
-            ("comment", "author_id"),
             ("file_managed", "owner_id"),
         ] {
             // Table and column are from this fixed list, never from input.

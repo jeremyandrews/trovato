@@ -815,11 +815,296 @@ impl Comment {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The statements of the rest of the kernel
+// ---------------------------------------------------------------------------
+//
+// Everything below is a statement on the `comment` table that another part of
+// the kernel needs: an erasure, an export, the static search index. They live
+// here so that this file is the one place that knows how a comment is stored;
+// `the_table_is_named_nowhere_else` holds the rest of the kernel to it. A
+// fragment (`*_SQL`) is a condition a larger statement of the caller's holds.
+
+/// The subject and body of a comment an anonymous visitor sees, for the item
+/// it is on.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct VisibleText {
+    /// The item.
+    pub item_id: Uuid,
+    /// The comment's subject.
+    pub subject: Option<String>,
+    /// The comment's body.
+    pub body: String,
+}
+
+/// Whether account `$1` wrote any comment, on any site.
+pub(crate) const WROTE_ANY_SQL: &str = "EXISTS (SELECT 1 FROM comment WHERE author_id = $1)";
+
+/// Whether account `$1` wrote a comment on the item row named `i`.
+pub(crate) const WROTE_ON_ITEM_SQL: &str =
+    "EXISTS (SELECT 1 FROM comment c WHERE c.item_id = i.id AND c.author_id = $1)";
+
+/// Whether the row of `vote` is on a comment of site `$2`.
+pub(crate) const VOTE_IS_ON_SITE_SQL: &str = "EXISTS (SELECT 1 FROM comment c \
+     WHERE vote.target_type='comment' AND c.id=vote.target_id AND c.tenant_id=$2)";
+
+/// The comments of account `$1`, on site `$2` or on every site when it is
+/// NULL, as the account's data export holds them: one JSON object a row.
+pub(crate) const EXPORT_SQL: &str = "SELECT to_jsonb(entry) FROM (SELECT id,item_id,parent_id,subject,body,body_format,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM comment WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry";
+
+/// How many comments hold a link matching `$1`, for a domain move.
+pub(crate) const LINK_COUNT_SQL: &str = "SELECT COUNT(*) FROM comment WHERE body ~* $1";
+
+/// The text around the first link matching `$1` in each of `$2` comments.
+pub(crate) const LINK_EXAMPLES_SQL: &str = "SELECT substring(body FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM comment WHERE body ~* $1 ORDER BY id LIMIT $2";
+
+/// Rewrite every link matching `$1` in a comment to `$2`.
+pub(crate) const LINK_UPDATE_SQL: &str =
+    "UPDATE comment SET body = regexp_replace(body, $1, $2, 'gi') WHERE body ~* $1";
+
+/// What deleting an account does to comments, as columns of one row: how many
+/// it wrote, how many others wrote on its items, and how many of its own must
+/// stay as placeholders for the replies to them. `$1` is the account.
+pub(crate) const ERASURE_IMPACT_SQL: &str =
+    "(SELECT count(*) FROM comment WHERE author_id=$1) AS comments,
+           (SELECT count(*) FROM comment c JOIN item i ON i.id=c.item_id
+            WHERE i.author_id=$1 AND c.author_id<>$1) AS other_comments,
+           (SELECT count(*) FROM comment c JOIN item i ON i.id=c.item_id
+            WHERE c.author_id=$1 AND i.author_id<>$1 AND EXISTS
+               (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)) AS tombstones";
+
+impl Comment {
+    /// Every comment an anonymous visitor sees on the given items, in one
+    /// query, whatever the request's site: the items are the caller's.
+    ///
+    /// The rule the item page's thread follows ([`Self::list_for_item`]):
+    /// published, and under a published parent all the way up, so a published
+    /// reply to a comment a moderator hid is hidden with it. Ordered as the
+    /// thread is, which keeps the static search index stable between builds.
+    pub(crate) async fn visible_on(pool: &PgPool, items: &[Uuid]) -> Result<Vec<VisibleText>> {
+        sqlx::query_as(
+            r#"
+    WITH RECURSIVE visible AS (
+        SELECT id, item_id, subject, body, ARRAY[created] AS sort_path
+        FROM comment
+        WHERE item_id = ANY($1) AND parent_id IS NULL AND status = $2
+        UNION ALL
+        SELECT c.id, c.item_id, c.subject, c.body, v.sort_path || c.created
+        FROM comment c
+        JOIN visible v ON c.parent_id = v.id
+        WHERE c.status = $2
+    )
+    SELECT item_id, subject, body FROM visible ORDER BY item_id, sort_path
+"#,
+        )
+        .bind(items)
+        .bind(CommentStatus::Published.as_i16())
+        .fetch_all(pool)
+        .await
+        .context("failed to query the visible comments of some items")
+    }
+
+    /// How many comments of the request's site hold `status`.
+    pub(crate) async fn count_by_status(
+        pool: &PgPool,
+        status: CommentStatus,
+    ) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE status = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(status.as_i16())
+        .fetch_one(pool)
+        .await
+    }
+
+    /// How many comments `author` has on each of `items`; an item with none
+    /// has no entry.
+    pub(crate) async fn counts_by_author_on(
+        conn: &mut sqlx::PgConnection,
+        author: Uuid,
+        items: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, i64>> {
+        Ok(sqlx::query_as::<_, (Uuid, i64)>(
+            "SELECT item_id, count(*) FROM comment
+             WHERE author_id = $1 AND item_id = ANY($2) GROUP BY item_id",
+        )
+        .bind(author)
+        .bind(items)
+        .fetch_all(conn)
+        .await
+        .context("failed to count an author's comments on some items")?
+        .into_iter()
+        .collect())
+    }
+
+    /// Give the comments `from` wrote on `items` to `to`.
+    pub(crate) async fn give_on(
+        conn: &mut sqlx::PgConnection,
+        from: Uuid,
+        to: Uuid,
+        items: &[Uuid],
+    ) -> Result<()> {
+        sqlx::query("UPDATE comment SET author_id = $2 WHERE author_id = $1 AND item_id = ANY($3)")
+            .bind(from)
+            .bind(to)
+            .bind(items)
+            .execute(conn)
+            .await
+            .context("failed to give an author's comments to another")?;
+        Ok(())
+    }
+
+    /// Erase what `author` wrote, on every site: a comment with replies stays
+    /// as an empty placeholder of `deleted`'s, and the rest go.
+    pub(crate) async fn erase_author(
+        conn: &mut sqlx::PgConnection,
+        author: Uuid,
+        deleted: Uuid,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE comment c SET subject=NULL,body='',author_id=$2,tombstone=true
+                 WHERE c.author_id=$1 AND EXISTS (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)",
+        )
+        .bind(author)
+        .bind(deleted)
+        .execute(&mut *conn)
+        .await
+        .context("failed to leave placeholders for an erased account's comments")?;
+        sqlx::query("DELETE FROM comment WHERE author_id=$1")
+            .bind(author)
+            .execute(conn)
+            .await
+            .context("failed to delete an erased account's comments")?;
+        Ok(())
+    }
+
+    /// The items whose pages show a vote of `user`: each item voted on, and
+    /// the item of each comment voted on (`None` when the comment is gone).
+    pub(crate) async fn items_voted_by(
+        conn: &mut sqlx::PgConnection,
+        user: Uuid,
+    ) -> Result<Vec<Option<Uuid>>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT CASE v.target_type WHEN 'item' THEN v.target_id ELSE c.item_id END \
+             FROM vote v LEFT JOIN comment c ON v.target_type = 'comment' AND c.id = v.target_id \
+             WHERE v.user_id = $1",
+        )
+        .bind(user)
+        .fetch_all(conn)
+        .await
+        .context("failed to read the items an account voted on")
+    }
+
+    /// Hold comment `id`'s row (`FOR KEY SHARE`), so that it is not deleted
+    /// before the caller commits. `false` when there is none.
+    pub(crate) async fn hold(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool> {
+        let held: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM comment WHERE id = $1 FOR KEY SHARE")
+                .bind(id)
+                .fetch_optional(conn)
+                .await
+                .context("failed to hold a comment")?;
+        Ok(held.is_some())
+    }
+
+    /// The site comment `id` is on, whichever it is.
+    pub(crate) async fn site_of(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Uuid>> {
+        sqlx::query_scalar("SELECT tenant_id FROM comment WHERE id = $1")
+            .bind(id)
+            .fetch_optional(conn)
+            .await
+            .context("failed to read a comment's site")
+    }
+
+    /// Every row of `from`'s, on every site, given to `to`: an account's comments
+    /// when the account goes and its writing stays.
+    pub(crate) async fn give_all(
+        conn: &mut sqlx::PgConnection,
+        from: Uuid,
+        to: Uuid,
+    ) -> Result<()> {
+        sqlx::query("UPDATE comment SET author_id = $1 WHERE author_id = $2")
+            .bind(to)
+            .bind(from)
+            .execute(conn)
+            .await
+            .context("failed to reattribute comment.author_id")?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The door this file is: a statement on the table anywhere else in the
+    /// kernel would have to be found again when what is stored changes. The
+    /// import and the generator write rows of their own, by design.
+    #[test]
+    fn the_table_is_named_nowhere_else() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // A keyword a table name follows, then the bare name: not `comment.id`,
+        // `comment_thread` or `comments`, and not the prose "update comment"
+        // in a log message, which is lower case.
+        let names = regex::Regex::new(
+            r#"\b(FROM|JOIN|INTO|UPDATE|TABLE|ONLY|USING|REFERENCES|TRUNCATE)\s+(public\.)?"?comment"?([^\w.:-]|$)"#,
+        )
+        .unwrap();
+        for sql in [
+            "SELECT 1 FROM comment c",
+            "UPDATE\n  comment SET x",
+            "LEFT JOIN \"comment\"",
+        ] {
+            assert!(names.is_match(sql), "{sql}");
+        }
+        for not in [
+            "FROM comment_move",
+            "FROM comments",
+            "UPDATE item SET comment = 1",
+        ] {
+            assert!(!names.is_match(not), "{not}");
+        }
+        // Statements that are test data of the SQL rewriter, not run.
+        let allowed = [
+            "models/comment.rs",
+            "import/",
+            "generate.rs",
+            "generate/",
+            "host/db.rs",
+            "host/sql_scope_tests.rs",
+        ];
+        let mut dirs = vec![src.clone()];
+        let mut found = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let name = path
+                    .strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if !name.ends_with(".rs") || allowed.iter().any(|a| name.starts_with(a)) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for hit in names.find_iter(&text) {
+                    let line = text[..hit.start()].matches('\n').count() + 1;
+                    found.push(format!("{name}:{line}: {}", hit.as_str()));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a statement on the comment table belongs in models/comment.rs: {found:#?}"
+        );
+    }
 
     /// The stored values are a wire format: existing rows must keep meaning what
     /// they meant, so 0 and 1 are pinned rather than left to declaration order.

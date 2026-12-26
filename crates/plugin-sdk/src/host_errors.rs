@@ -535,6 +535,13 @@ pub const ERR_ITEM_SEARCH_IDS_TOO_MANY: i32 = -67;
 /// Added by B435.
 pub const ERR_ITEM_VISIBLE_IDS_TOO_MANY: i32 = -68;
 
+/// A `save-item` named the revision it was decided on in
+/// `expected_revision_id`, and the item has been saved since. Nothing was
+/// written. Read the item again, and decide again on what it says now.
+///
+/// Added by BG11p9 in 0.108.0.
+pub const ERR_ITEM_CHANGED: i32 = -69;
+
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)
 // =============================================================================
