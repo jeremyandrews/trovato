@@ -272,6 +272,7 @@ pub(crate) async fn render(
         heading_level: 1,
         now: chrono::Utc::now().timestamp(),
         image_sizes: None,
+        card_link: false,
         eager_first_image: false,
     };
     let input = DisplayInput {

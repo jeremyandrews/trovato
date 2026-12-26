@@ -7,6 +7,44 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Tile titles are second level headings, and `cell_width` has a grammar
+
+**Who this affects:** a site with tiles whose own HTML starts its headings at
+`h4`, a theme that styles `.tile h3`, and a gather whose display carries a
+`cell_width` written by hand or by a configuration import. Nothing has to be
+done before the upgrade, and the old version reads the same database.
+
+**What changed:**
+
+- A tile's title is an `h2` where it was an `h3`. The bundled themes draw it at
+  the same size as before. Each tile has a **Title heading** setting (`h2`,
+  `h3`, `h4` or no title), and what a gather lists in the tile starts one level
+  under it. A custom HTML tile whose body starts at `h4` now skips a level under
+  an `h2` title: give that tile the `h3` title it had, or raise its headings.
+  A theme of your own that styles `.tile h3` should style `.tile__title`.
+- `cell_width`, which tells a browser how wide the images in a grid are, is now
+  a part of the content region: `1/3`, `1/columns`, or one per breakpoint. The
+  old `100vw` and `100vw / columns` keep their meaning, and are rewritten the
+  next time the gather is saved. Anything else is read as the whole content
+  width, which may fetch an image larger than its cell but never a smaller one,
+  and the log has one warning naming the gather. A width you write yourself is
+  believed: one that names less than the cell takes gives blurred images. The old release
+  ignored a gather's own `cell_width` altogether, so one you wrote takes effect
+  now for the first time, and a rollback loses nothing.
+- A gather with an exposed filter says "Nothing matches your filters." when a
+  visitor's filter finds nothing. It used to show its empty text there. Write
+  the new "no matches" text in the gather builder to say something else.
+
+**How to tell whether you have a `cell_width` of your own:** export the
+configuration and search it.
+
+```sh
+trovato config export ./config
+grep -rl cell_width ./config
+```
+
+An empty answer means there is nothing to look at.
+
 ## Plugins: form alterations, raw answers, reserved paths and page templates are narrower
 
 **Who this affects:** a site running a plugin that is not in this repository
@@ -84,12 +122,19 @@ cannot be undone by putting the old version back.
   public, and neither is its file: a media item shows through the items that
   use it, and has no public page of its own. An image placed only in a tile, by
   its address, is one. The upgrade warns with the number of such items.
-- Until the release that serves files through their media items, a page that
-  shows an item of the old `media` type through a reference field loses the
-  picture for visitors when the page is next saved, and a page made after the
-  upgrade does not show it to them. Until then, put the image in a File field
-  of the page, or do not edit such pages. Pages with File fields and with
-  images in their text are not affected.
+- A file is served to whoever may see its media item: to anyone who may view an
+  item that uses it, to the media item's author, and to every role with
+  `administer media`, `edit any media` or `access media overview`. Those roles
+  open the files of every media item of the site, the pictures in drafts and in
+  private groups included. A file no media item owns, such as an upload nothing
+  uses yet, stays with its uploader and the roles with `access files`. A role with `access files` had that already; each site's `owner`
+  role gains it. A page that shows an item of the old `media` type through a
+  reference field keeps its picture for visitors, as long as the media item is
+  published and in no group.
+- Behind a CDN, the answers for public files and images carry a cache tag, and
+  unpublishing or deleting a media item, or deleting its author's account,
+  purges its files. A copy a CDN stored before the upgrade has no tag: it stays
+  until it expires, or until you purge everything.
 - If a site had a content type of its own named `image`, `document`, `video` or
   `audio`, it is untouched, and the media type is named `media_image` and so
   on. The upgrade warns about it.

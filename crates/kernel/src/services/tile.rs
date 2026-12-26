@@ -10,8 +10,9 @@ use sqlx::PgPool;
 use crate::menu::MenuTreeLink;
 use crate::middleware::language::NO_LANGUAGE;
 use crate::models::tile::{
-    CreateTile, Tile, UpdateTile, gather_tile_items, gather_tile_layout, gather_tile_route_args,
-    switcher_languages,
+    CreateTile, TITLE_HEADING_DEFAULT, Tile, UpdateTile, gather_tile_hides_title,
+    gather_tile_items, gather_tile_layout, gather_tile_route_args, switcher_languages,
+    tile_title_heading,
 };
 use crate::routes::gather::{gather_page_path, query_language};
 use crate::routes::helpers::{TranslationLink, html_escape};
@@ -110,6 +111,21 @@ impl TileAssets {
     }
 }
 
+/// The active tiles of one page, as a route that needs to know which of its
+/// regions hold one hands them to the page that draws them
+/// ([`crate::routes::helpers::inject_site_context_with_sections`]).
+#[derive(Debug, Default)]
+pub struct PageTiles {
+    /// Every active tile ([`TileService::active`]).
+    pub active: Vec<Tile>,
+    /// Those drawn already ([`draw_first`]), by id: their HTML, or `None` for
+    /// one with nothing to show this viewer. The page does not draw them
+    /// again.
+    pub drawn: HashMap<uuid::Uuid, Option<String>>,
+    /// What the tiles drawn already need attached to the page.
+    pub assets: TileAssets,
+}
+
 /// Service for loading and rendering tiles.
 pub struct TileService {
     db: PgPool,
@@ -192,8 +208,15 @@ impl TileService {
         Ok(deleted)
     }
 
-    /// Render the visible tiles of every region in `regions` as HTML, keyed
-    /// by region machine name, loading all the page's tiles in one statement.
+    /// Every active tile of the live site, in the order a region draws them:
+    /// the one statement a page's tiles cost ([`Self::render_regions`]).
+    pub async fn active(&self) -> Result<Vec<Tile>> {
+        Tile::list_active(&self.db, crate::models::stage::LIVE_STAGE_ID).await
+    }
+
+    /// Render the visible ones of `tiles` ([`Self::active`]) in every region
+    /// of `regions` as HTML, keyed by region machine name; one that `drawn`
+    /// holds is taken from there ([`PageTiles`]).
     ///
     /// A region with no visible tile is absent from the map, so a template
     /// emits no markup for it. A tile in a region `regions` does not list is
@@ -202,15 +225,15 @@ impl TileService {
     pub async fn render_regions(
         &self,
         regions: &[crate::theme::regions::Region],
-        stage_id: uuid::Uuid,
+        tiles: &[Tile],
+        drawn: &HashMap<uuid::Uuid, Option<String>>,
         path: &str,
         render: &TileRenderContext<'_>,
-    ) -> Result<std::collections::HashMap<String, String>> {
-        let tiles = Tile::list_active(&self.db, stage_id).await?;
+    ) -> std::collections::HashMap<String, String> {
         let item_type = render.current_item.map(|item| item.item_type.as_str());
         let mut by_region: std::collections::HashMap<&str, Vec<&Tile>> =
             std::collections::HashMap::new();
-        for tile in &tiles {
+        for tile in tiles {
             by_region
                 .entry(tile.region.as_str())
                 .or_default()
@@ -226,7 +249,9 @@ impl TileService {
                 if !tile.is_visible(path, render.roles, render.viewer.authenticated, item_type) {
                     continue;
                 }
-                if let Some(tile_html) = render_tile_html(tile, render).await {
+                if let Some(done) = drawn.get(&tile.id) {
+                    html.push_str(done.as_deref().unwrap_or_default());
+                } else if let Some(tile_html) = render_tile_html(tile, render).await {
                     html.push_str(&tile_html);
                 }
             }
@@ -234,8 +259,76 @@ impl TileService {
                 out.insert(region.name.clone(), html);
             }
         }
-        Ok(out)
+        out
     }
+}
+
+/// The tiles drawn before the page's own content, by id, and the regions known
+/// to hold one ([`draw_first`]).
+pub type DrawnFirst = (
+    HashMap<uuid::Uuid, Option<String>>,
+    std::collections::BTreeSet<String>,
+);
+
+/// Draw, before the page's own content, the visible ones of `tiles` in
+/// `regions` on the page at `path`, which shows no single item: what a
+/// theme's sidebars take from the content's width depends on which of them
+/// hold a tile, and only drawing one tells whether it has anything to show.
+///
+/// A menu is left for the page, whose menus `render` need not hold yet; its
+/// region is filled all the same. So is a tile that reads the content (a
+/// section menu, a docs display) or whether visitor chat is on: a sidebar
+/// that holds nothing else is taken for empty, and the content for wider than
+/// it is, never for narrower.
+pub async fn draw_first(
+    tiles: &[Tile],
+    regions: &[&str],
+    path: &str,
+    render: &TileRenderContext<'_>,
+) -> DrawnFirst {
+    let (mut drawn, mut filled) = DrawnFirst::default();
+    for tile in tiles {
+        if !regions.contains(&tile.region.as_str())
+            || !tile.is_visible(path, render.roles, render.viewer.authenticated, None)
+        {
+            continue;
+        }
+        let shows = if draws_alone(tile) {
+            let html = render_tile_html(tile, render).await;
+            let shows = html.is_some();
+            drawn.insert(tile.id, html);
+            shows
+        } else {
+            tile.tile_type == "menu" && tile.config.get("display").is_none()
+        };
+        if shows {
+            filled.insert(tile.region.clone());
+        }
+    }
+    (drawn, filled)
+}
+
+/// Whether `tile` can be drawn before the page's content and menus are known.
+fn draws_alone(tile: &Tile) -> bool {
+    matches!(
+        tile.tile_type.as_str(),
+        "custom_html" | "gather_query" | "language_switcher" | "user_login" | "search_form"
+    )
+}
+
+/// The role names tile visibility rules are matched against for `viewer`:
+/// their real role machine names (`administrator` is a role like any other),
+/// or the built in ones of a viewer without any.
+pub fn viewer_roles(viewer: &UserContext) -> Vec<String> {
+    use crate::models::role::well_known;
+    let mut roles = viewer.roles().to_vec();
+    if roles.is_empty() {
+        roles.push(well_known::ANONYMOUS_MACHINE_NAME.to_string());
+        if viewer.authenticated {
+            roles.push(well_known::AUTHENTICATED_MACHINE_NAME.to_string());
+        }
+    }
+    roles
 }
 
 /// Render a single tile to an HTML string: its body by type, in the wrapper.
@@ -243,6 +336,7 @@ impl TileService {
 /// `None` when the tile has nothing it may show this viewer, and so is left
 /// off the page entirely rather than drawn as an empty box.
 async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    let mut title = title_level(tile);
     let body = match tile.tile_type.as_str() {
         "custom_html" => render_custom_html_tile(tile, render)?,
         "menu" => match tile.config.get("display").and_then(|v| v.as_str()) {
@@ -251,7 +345,13 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
             }
             _ => render_menu_tile(tile, render),
         },
-        "gather_query" => render_gather_tile(tile, render).await?,
+        "gather_query" => {
+            let (body, empty) = render_gather_tile(tile, render, title).await?;
+            if empty && gather_tile_hides_title(&tile.config) {
+                title = None;
+            }
+            body
+        }
         "language_switcher" => render_language_switcher_tile(tile, render)?,
         "user_login" => render_login_tile(tile, render).await?,
         "search_form" => render_search_form_tile(tile, render).await?,
@@ -260,20 +360,32 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "chat" => chat_widget(&tile.machine_name, render.state.theme()),
         _ => "<p>Unknown tile type</p>".to_string(),
     };
-    Some(wrap_tile(tile, &body))
+    Some(wrap_tile(tile, title, &body))
+}
+
+/// The heading level `tile`'s title is drawn at, `None` for a tile that
+/// shows none. A stored value that is not one (config import and the tile
+/// form both refuse it) is the default, with a warning.
+fn title_level(tile: &Tile) -> Option<u8> {
+    tile_title_heading(&tile.config).unwrap_or_else(|message| {
+        tracing::warn!(tile = %tile.machine_name, "{message}");
+        Some(TITLE_HEADING_DEFAULT)
+    })
 }
 
 /// The markup every tile shares around its body: the tile's own classes and
-/// id, and its label as a heading.
-fn wrap_tile(tile: &Tile, body: &str) -> String {
+/// id, and its label as a heading of level `title`, or no heading at all.
+fn wrap_tile(tile: &Tile, title: Option<u8>, body: &str) -> String {
+    let heading = title.map_or_else(String::new, |level| {
+        format!(
+            "<h{level} class=\"tile__title\">{label}</h{level}>\n",
+            label = html_escape(&tile.label),
+        )
+    });
     tile_box(
         tile,
         &tile.tile_type,
-        &format!(
-            "<h3 class=\"tile__title\">{label}</h3>\n\
-             <div class=\"tile__content\">\n{body}</div>\n",
-            label = html_escape(&tile.label),
-        ),
+        &format!("{heading}<div class=\"tile__content\">\n{body}</div>\n"),
     )
 }
 
@@ -296,7 +408,8 @@ fn tile_box(tile: &Tile, kind: &str, inner: &str) -> String {
 ///
 /// The rows are drawn through the gather's spread, or the one the tile's
 /// config names (`spread`, `row`, `offset`; [`gather_tile_layout`]), under
-/// the tile's `h3` title, and given to `elements/tile--gather_query.html` as
+/// the tile's title (`title`, its heading level; under the page's `h1` when
+/// it shows none), and given to `elements/tile--gather_query.html` as
 /// `spread_html` beside the raw `rows` a theme's own tile template reads.
 ///
 /// `render.current_item` goes along (B186): a filter naming
@@ -312,10 +425,15 @@ fn tile_box(tile: &Tile, kind: &str, inner: &str) -> String {
 /// month. On any other page there are none, and the tile runs as one without
 /// the setting. Off by default.
 ///
-/// `None`, and so no tile, when the viewer may not run the gather; when the
-/// gather does not exist, the config is invalid or the run fails, also with a
-/// warning naming the tile.
-async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+/// The tile's body, with whether the gather had no rows. `None`, and so no
+/// tile, when the viewer may not run the gather; when the gather does not
+/// exist, the config is invalid or the run fails, also with a warning naming
+/// the tile.
+async fn render_gather_tile(
+    tile: &Tile,
+    render: &TileRenderContext<'_>,
+    title: Option<u8>,
+) -> Option<(String, bool)> {
     let state = render.state;
     let query_id = tile
         .config
@@ -390,6 +508,7 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
         current_item_fields: render.current_item.map(|item| item.fields.clone()),
         viewer: Some(viewer),
         page_at: None,
+        page_size_cap: None,
     };
     if let Err(denied) = crate::gather::authorize_gather(render.viewer, &query) {
         tracing::debug!(tile = %tile.machine_name, query_id, error = %denied, "gather tile not shown to this viewer");
@@ -431,16 +550,17 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
     };
 
     // The rows drawn through the tile's spread: the gather's display unless
-    // the tile overrides it, under the tile's `h3` title.
+    // the tile overrides it, under the tile's title.
+    let empty = result.items.is_empty();
+    let empty_html = crate::display::spread_render::empty_html(
+        &query,
+        false,
+        language.as_deref().unwrap_or(render.language),
+    );
     let mut context = tera::Context::new();
     // No rows and no empty text of its own: the tile draws nothing under its
     // title, as before spreads, rather than the wrapper's generic text.
-    let nothing_to_say = result.items.is_empty()
-        && query
-            .display
-            .empty_text
-            .as_deref()
-            .is_none_or(|t| t.trim().is_empty());
+    let nothing_to_say = empty && empty_html.is_none();
     if through_spread && nothing_to_say && query.display.layout.wrapper.hide_empty {
         return None;
     }
@@ -454,7 +574,11 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
                 viewer: render.viewer,
                 language: &page_language,
                 stage_ids: &stage_ids,
-                heading_level: 3,
+                heading_level: title.unwrap_or(1),
+                region: state
+                    .theme()
+                    .current_page_layout()
+                    .tile_region(state.theme().current_settings().sidebar, &tile.region),
                 // A sortable heading leads to the gather's own page, sorted.
                 links: crate::display::spread_render::Links {
                     more_url: (!more_url.is_empty()).then(|| more_url.clone()),
@@ -468,6 +592,8 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
                 term: None,
                 argument: None,
                 exposed_form: String::new(),
+                filtered: false,
+                page_sizes: false,
                 default_title: false,
                 instance: Some(format!("tile-{}", tile.machine_name)),
                 eager_first_image: false,
@@ -484,8 +610,9 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
     context.insert("tile", tile);
     context.insert("rows", &result.items);
     context.insert("empty_text", &query.display.empty_text);
+    context.insert("empty_html", &empty_html);
     context.insert("more_url", &more_url);
-    Some(render_tile_template(tile, render, &context))
+    Some((render_tile_template(tile, render, &context), empty))
 }
 
 /// A `custom_html` tile: its body, through the text format it names, or,
@@ -1004,7 +1131,7 @@ mod tests {
                 "format": "filtered_html"
             }),
         );
-        let html = wrap_tile(&tile, &custom_html_body(&tile));
+        let html = wrap_tile(&tile, title_level(&tile), &custom_html_body(&tile));
         assert!(html.contains("tile--custom_html"));
         assert!(html.contains("Test Tile"));
         assert!(html.contains("<p>Hello <strong>World</strong></p>"));
@@ -1021,7 +1148,7 @@ mod tests {
                 "format": "full_html"
             }),
         );
-        let html = wrap_tile(&tile, &custom_html_body(&tile));
+        let html = wrap_tile(&tile, title_level(&tile), &custom_html_body(&tile));
         assert!(html.contains(r#"<p class="lead">Hi</p>"#), "{html}");
         assert!(!html.contains("<script"), "{html}");
         assert!(!html.contains("onerror"), "{html}");
@@ -1032,7 +1159,11 @@ mod tests {
         let tile = make_tile("chat", serde_json::json!({}));
         let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
         let theme = crate::theme::ThemeEngine::new(&[templates], None, Default::default()).unwrap();
-        let html = wrap_tile(&tile, &chat_widget(&tile.machine_name, &theme));
+        let html = wrap_tile(
+            &tile,
+            title_level(&tile),
+            &chat_widget(&tile.machine_name, &theme),
+        );
         assert!(html.contains("tile--chat"));
         assert!(html.contains("chat-widget"));
         assert!(html.contains("chat-messages"));

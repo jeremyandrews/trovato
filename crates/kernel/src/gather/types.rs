@@ -883,6 +883,11 @@ pub struct QueryContext {
     /// it was made for this very query and viewer, and its row is still
     /// where it was.
     pub page_at: Option<String>,
+
+    /// The most rows a page may hold for this run, above the engine's own
+    /// limit: the site's cap, when a visitor chose one of the page sizes the
+    /// gather offers. `None` is the engine's limit.
+    pub page_size_cap: Option<u32>,
 }
 
 /// Sort specification.
@@ -1094,6 +1099,54 @@ pub struct DisplayLayout {
     /// already shows them.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "is_zero")]
     pub offset: u32,
+
+    /// One cell's part of the content region, for the `sizes` of the images
+    /// in it, when the spread's own does not fit how a theme lays this
+    /// gather out: the grammar of `crate::display::cell_width`. Kept as
+    /// stored; a value of the free text the grammar replaced is read as it
+    /// was meant (`crate::display::spread::stored_cell_width`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_width: Option<serde_json::Value>,
+
+    /// The page sizes a visitor may choose with `?per_page=`; none offers no
+    /// choice (`crate::gather::page_size`).
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub page_sizes: Option<PageSizes>,
+
+    /// The text shown when a visitor's filters match nothing; `empty_text`
+    /// is the one shown when there is nothing at all.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub no_matches_text: Option<String>,
+
+    /// The two empty texts in other languages: language code, then
+    /// `empty_text` or `no_matches_text`, then the text.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub translations:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
+/// The page sizes a visitor may choose between.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageSizes {
+    /// How many results a page may show, beside the gather's own number.
+    #[serde(default)]
+    pub sizes: Vec<u32>,
+    /// Whether every result may be shown on one page, up to the site's cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -1177,6 +1230,10 @@ pub struct RowChoice {
     /// The values each row shows, in order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<RowField>>,
+    /// Whether each row drawn through its lens is one link: the title's,
+    /// stretched over the card, and no other link to the item in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub card_link: bool,
 }
 
 /// The first rows of a lens spread, drawn through another lens.

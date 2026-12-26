@@ -2338,6 +2338,7 @@ async fn themed_response(
         &mut context,
         path,
         Some(&sections),
+        None,
     )
     .await;
     let (body, headings) = sections.into_parts();

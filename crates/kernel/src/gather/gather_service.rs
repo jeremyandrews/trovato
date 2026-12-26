@@ -230,6 +230,10 @@ pub struct GatherService {
     /// Read once and kept until the `SiteConfig` cache generation moves or
     /// [`SITE_PAGE_SIZE_TTL`] passes, so a listing costs no query to learn it.
     site_page_size: parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
+    /// The most rows a page may hold when a visitor chooses its size
+    /// (`site_config.gather_show_all_cap`), kept as `site_page_size` is.
+    /// Read only for a gather that offers page sizes.
+    site_show_all_cap: parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
     /// Counts hits and misses in `queries` and `distinct_values_cache`.
     metrics: Arc<Metrics>,
     /// The `(record type, field)` pairs a stored gather named without the
@@ -360,6 +364,8 @@ struct RunScope<'a> {
     /// pages link by cursor. A plugin's definition pages by number, which a
     /// cursor read ignores, so it keeps the counted path.
     by_cursor: bool,
+    /// The rows before the first page, which no page shows.
+    skip: u32,
 }
 
 impl RunScope<'static> {
@@ -370,6 +376,7 @@ impl RunScope<'static> {
         own_base: false,
         own_tables: &[],
         by_cursor: true,
+        skip: 0,
     };
 }
 
@@ -453,6 +460,7 @@ impl GatherService {
             item_access: OnceLock::new(),
             writes: tokio::sync::Mutex::new(()),
             site_page_size: parking_lot::RwLock::new(None),
+            site_show_all_cap: parking_lot::RwLock::new(None),
             record_types: OnceLock::new(),
             vocabulary_view: OnceLock::new(),
             users: OnceLock::new(),
@@ -569,16 +577,48 @@ impl GatherService {
     /// A value that is missing, unreadable or zero is the long-standing
     /// default of 10.
     pub async fn site_items_per_page(&self) -> u32 {
-        if let Some((size, loaded)) = *self.site_page_size.read()
+        self.site_number(
+            &self.site_page_size,
+            "items_per_page",
+            DEFAULT_SITE_PAGE_SIZE,
+        )
+        .await
+    }
+
+    /// The most rows a page may hold when a visitor chooses its size
+    /// ([`page_size`](super::page_size)): 200 unless an administrator chose
+    /// another number. Kept as the site's items per page are.
+    pub async fn site_show_all_cap(&self) -> u32 {
+        use super::page_size::{CAP_SETTING, DEFAULT_CAP, MAX_CAP};
+        self.site_number(&self.site_show_all_cap, CAP_SETTING, DEFAULT_CAP)
+            .await
+            .min(MAX_CAP)
+    }
+
+    /// The most rows a page holds when nobody chose its size
+    /// (`GATHER_MAX_PAGE_SIZE`).
+    pub fn max_page_size(&self) -> u32 {
+        self.max_page_size
+    }
+
+    /// The whole number above zero stored under `key`, read at most once per
+    /// [`SITE_PAGE_SIZE_TTL`] into `kept`; `default` when there is none.
+    async fn site_number(
+        &self,
+        kept: &parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
+        key: &str,
+        default: u32,
+    ) -> u32 {
+        if let Some((number, loaded)) = *kept.read()
             && loaded.elapsed() < SITE_PAGE_SIZE_TTL
         {
-            return size;
+            return number;
         }
-        let stored = crate::models::SiteConfig::get(&self.pool, "items_per_page")
+        let stored = crate::models::SiteConfig::get(&self.pool, key)
             .await
             .ok()
             .flatten();
-        let size = stored
+        let number = stored
             .as_ref()
             .and_then(|v| match v {
                 serde_json::Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
@@ -586,16 +626,17 @@ impl GatherService {
                 _ => None,
             })
             .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_SITE_PAGE_SIZE);
-        *self.site_page_size.write() = Some((size, std::time::Instant::now()));
-        size
+            .unwrap_or(default);
+        *kept.write() = Some((number, std::time::Instant::now()));
+        number
     }
 
-    /// Forget the site's items per page, so the next listing reads it again.
+    /// Forget the site's items per page and its page size cap, so the next listing reads it again.
     /// Called on a `SiteConfig` cache generation bump and when the site
     /// settings form saves.
     pub fn clear_site_settings(&self) {
         *self.site_page_size.write() = None;
+        *self.site_show_all_cap.write() = None;
     }
 
     /// Late-bind the shared item-access seam (Story 3.4). Called once by
@@ -1736,6 +1777,36 @@ impl GatherService {
         .await
     }
 
+    /// [`Self::execute_definition_with_stages`] without the first `skip` rows
+    /// the viewer may see, which another listing shows: page 1 begins after
+    /// them and the total leaves them out. They are counted, not fetched, so
+    /// a large `skip` costs a page no more rows than a small one.
+    #[allow(clippy::too_many_arguments)] // The call above and the rows to skip.
+    pub async fn execute_definition_after(
+        &self,
+        definition: &QueryDefinition,
+        display: &QueryDisplay,
+        page: u32,
+        skip: u32,
+        exposed_filters: HashMap<String, FilterValue>,
+        stage_ids: &[Uuid],
+        context: &QueryContext,
+    ) -> Result<GatherResult> {
+        self.run_definition(
+            definition,
+            display,
+            page,
+            exposed_filters,
+            stage_ids,
+            context,
+            &RunScope {
+                skip,
+                ..RunScope::SITE
+            },
+        )
+        .await
+    }
+
     /// Run a definition a plugin submitted through the `query` host interface
     /// (`docs/design/plugin-query-surface.md`).
     ///
@@ -1763,6 +1834,7 @@ impl GatherService {
             own_base: scope.own_base,
             own_tables: &scope.own_tables,
             by_cursor: false,
+            skip: 0,
         };
         self.run_definition(
             definition,
@@ -1797,15 +1869,17 @@ impl GatherService {
             trovato.gather.item_type = definition.item_type.as_deref().unwrap_or(""),
         );
         tracing::Instrument::instrument(
-            self.run_definition_inner(
-                definition,
-                display,
-                page,
-                exposed_filters,
-                stage_ids,
-                context,
-                scope,
-            ),
+            super::boxed(|| {
+                self.run_definition_inner(
+                    definition,
+                    display,
+                    page,
+                    exposed_filters,
+                    stage_ids,
+                    context,
+                    scope,
+                )
+            }),
             span,
         )
         .await
@@ -1852,8 +1926,9 @@ impl GatherService {
         let plain_rows = scope.own_base || entity.is_some();
 
         // The gather's own page size, or the site's when it names none
-        // (B160), capped to the configured maximum (GATHER_MAX_PAGE_SIZE).
-        let max_page = self.max_page_size;
+        // (B160), capped to the configured maximum (GATHER_MAX_PAGE_SIZE), or
+        // to the site's cap where a visitor chooses the size.
+        let max_page = context.page_size_cap.unwrap_or(self.max_page_size);
         let requested = match display.items_per_page {
             Some(own) => own,
             None => self.site_items_per_page().await,
@@ -2036,8 +2111,8 @@ impl GatherService {
 
         // Build and execute queries (per_page clamped to the maximum above)
         let per_page = requested.min(max_page);
-        let (builder, tag_fields) = self
-            .query_builder(
+        let (builder, tag_fields) = super::boxed(|| {
+            self.query_builder(
                 builder_def,
                 record_ctx.as_ref(),
                 plain_rows,
@@ -2045,7 +2120,8 @@ impl GatherService {
                 stage_ids,
                 context,
             )
-            .await?;
+        })
+        .await?;
         // A tag page reads `item_tag_index` by cursor (BG11 part 7): no
         // count, no page number. Only from its first page or a cursor: a
         // numbered page past the first (an old link), and a page offset past
@@ -2119,6 +2195,9 @@ impl GatherService {
         };
         // A gather set to no rows a page shows one, as the scan pages it.
         let per_page = if by_sql { per_page.max(1) } else { per_page };
+        let skip = u64::from(scope.skip);
+        // The page's first row, counted from the listing's first.
+        let start = skip + u64::from(page.saturating_sub(1)) * u64::from(per_page);
 
         // The access scan counts what this viewer can see (`fetch_access_filtered`
         // returns the count with the page). Everywhere else the SQL count is
@@ -2144,7 +2223,7 @@ impl GatherService {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
-                Self::fetch_window(&builder, page, per_page, &mut tx).await?,
+                Self::fetch_window(&builder, start, per_page, &mut tx).await?,
                 false,
                 None,
                 None,
@@ -2155,45 +2234,48 @@ impl GatherService {
             // per-item over-fetch loop — fetch the page and refine fields through
             // the same FR-8 seam Items use.
             let (rows, capped) = self
-                .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc)
+                .fetch_record_page(&builder, &viewer, start, per_page, &mut tx, rc)
                 .await?;
             (access::ItemRows::not_items(rows), capped, None, None)
         } else if let Some(tag) = tag_page {
             // Boxed for the same reason as the access pass below.
-            let (rows, capped, links) = Box::pin(self.fetch_tag_cursor(
-                &builder,
-                &viewer,
-                tag,
-                per_page,
-                &mut tx,
-                is_star,
-                &field_map,
-                &whole_fields_keys,
-                &output_keys,
-                context.page_at.as_deref(),
-            ))
+            let (rows, capped, links) = super::boxed(|| {
+                self.fetch_tag_cursor(
+                    &builder,
+                    &viewer,
+                    tag,
+                    per_page,
+                    &mut tx,
+                    is_star,
+                    &field_map,
+                    &whole_fields_keys,
+                    &output_keys,
+                    context.page_at.as_deref(),
+                )
+            })
             .await?;
             cursor_links = Some(links);
             (rows, capped, None, None)
         } else if let Some(items) = access_checked.filter(|_| by_sql) {
             // Past the end there is nothing to read, and finding that out by
             // offset would read the whole listing.
-            let start = u64::from(page.saturating_sub(1)) * u64::from(per_page);
             let mut rows = if start < sql_total.unwrap_or(0) {
-                Self::fetch_window(&builder, page, per_page, &mut tx).await?
+                Self::fetch_window(&builder, start, per_page, &mut tx).await?
             } else {
                 access::ItemRows::default()
             };
-            Box::pin(self.apply_field_filtering(
-                &mut tx,
-                items,
-                &viewer,
-                &mut rows,
-                is_star,
-                &field_map,
-                &whole_fields_keys,
-                &output_keys,
-            ))
+            super::boxed(|| {
+                self.apply_field_filtering(
+                    &mut tx,
+                    items,
+                    &viewer,
+                    &mut rows,
+                    is_star,
+                    &field_map,
+                    &whole_fields_keys,
+                    &output_keys,
+                )
+            })
             .await;
             (rows, false, None, None)
         } else {
@@ -2201,18 +2283,21 @@ impl GatherService {
             // checks' futures, and inline it pushes a debug build's test
             // threads, which nest a whole request in one future, past their
             // stack.
-            Box::pin(self.fetch_access_filtered(
-                &builder,
-                &viewer,
-                page,
-                per_page,
-                &mut tx,
-                is_star,
-                &field_map,
-                &whole_fields_keys,
-                &output_keys,
-                context.page_at.as_deref(),
-            ))
+            super::boxed(|| {
+                self.fetch_access_filtered(
+                    &builder,
+                    &viewer,
+                    page,
+                    per_page,
+                    skip,
+                    &mut tx,
+                    is_star,
+                    &field_map,
+                    &whole_fields_keys,
+                    &output_keys,
+                    context.page_at.as_deref(),
+                )
+            })
             .await?
         };
 
@@ -2259,7 +2344,10 @@ impl GatherService {
                 .with_access_capped(access_capped)
                 .with_item_ids(item_ids));
         }
-        let total = visible_total.or(sql_total).unwrap_or(0);
+        let total = visible_total
+            .or(sql_total)
+            .unwrap_or(0)
+            .saturating_sub(skip);
         let mut result = GatherResult::new(rows, total, page, per_page)
             .with_access_capped(access_capped)
             .with_item_ids(item_ids);
@@ -2464,9 +2552,10 @@ impl GatherService {
             .collect();
         ids.sort();
         ids.dedup();
+        let shown: Vec<Uuid> = wanted.iter().map(|(_, id, _)| *id).collect();
         let storage = files.storage();
         let found = match items
-            .files_for_rows(&ids, |uri| storage.public_url(uri))
+            .files_for_rows(&ids, &shown, |uri| storage.public_url(uri))
             .await
         {
             Ok(found) => found,
@@ -2630,11 +2719,11 @@ impl GatherService {
     /// table.
     async fn fetch_window(
         builder: &GatherQueryBuilder,
-        page: u32,
+        start: u64,
         per_page: u32,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<access::ItemRows> {
-        let main_sql = builder.build(page, per_page);
+        let main_sql = builder.build_window(start, u64::from(per_page));
         let mut rows: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT row_to_json(t) FROM ({main_sql}) t"
         )))
@@ -2830,6 +2919,7 @@ impl GatherService {
         viewer: &UserContext,
         page: u32,
         per_page: u32,
+        skip: u64,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         is_star: bool,
         field_map: &[(String, String)],
@@ -2840,7 +2930,13 @@ impl GatherService {
         let Some(items) = self.item_access.get() else {
             // Unwired test harness: no enforcement, single window.
             return Ok((
-                Self::fetch_window(builder, page, per_page, tx).await?,
+                Self::fetch_window(
+                    builder,
+                    skip + u64::from(page.saturating_sub(1)) * u64::from(per_page),
+                    per_page,
+                    tx,
+                )
+                .await?,
                 false,
                 None,
                 None,
@@ -2867,7 +2963,7 @@ impl GatherService {
             Some(anchor) => paging::PageRequest::anchored(page, anchor),
             None => paging::PageRequest::page(page),
         };
-        let mut planner = paging::PagePlanner::new(&request, per_page, self.access);
+        let mut planner = paging::PagePlanner::new(&request, per_page, self.access).after(skip);
         let page_size = per_page.max(1) as usize;
 
         // The scan names the columns it reads rather than turning each
@@ -3672,13 +3768,12 @@ impl GatherService {
         &self,
         builder: &GatherQueryBuilder,
         viewer: &UserContext,
-        page: u32,
+        start: u64,
         per_page: u32,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         record_ctx: &RecordContext,
     ) -> Result<(Vec<serde_json::Value>, bool)> {
-        let offset = (page.saturating_sub(1) as u64) * u64::from(per_page);
-        let main_sql = builder.build_window(offset, u64::from(per_page.max(1)));
+        let main_sql = builder.build_window(start, u64::from(per_page.max(1)));
         // Only declared columns leave: a gather listing no fields selects the
         // whole row, which may hold columns the plugin never declared, so the
         // page is projected onto the declared ones before it becomes JSON.

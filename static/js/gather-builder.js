@@ -256,6 +256,8 @@
         items_per_page: null,
         pager: { enabled: true, show_count: false, style: 'full', zero_based: false },
         empty_text: '',
+        no_matches_text: null,
+        page_sizes: null,
         canonical_url: ''
     };
 
@@ -275,6 +277,10 @@
     var baseTableSelect;
     var displaySpreadSelect;
     var displayRowSelect;
+    var cardLinkCheckbox;
+    var noMatchesTextInput;
+    var pageSizesInput;
+    var pageSizesAllCheckbox;
     var itemsPerPageInput;
     var emptyTextInput;
     var canonicalUrlInput;
@@ -309,6 +315,10 @@
         baseTableSelect        = document.getElementById('base_table');
         displaySpreadSelect    = document.getElementById('display_spread');
         displayRowSelect       = document.getElementById('display_row');
+        cardLinkCheckbox       = document.getElementById('row_card_link');
+        noMatchesTextInput     = document.getElementById('no_matches_text');
+        pageSizesInput         = document.getElementById('page_sizes');
+        pageSizesAllCheckbox   = document.getElementById('page_sizes_all');
         itemsPerPageInput      = document.getElementById('items_per_page');
         emptyTextInput         = document.getElementById('empty_text');
         canonicalUrlInput      = document.getElementById('canonical_url');
@@ -385,6 +395,8 @@
                 display.format         = parsed.format         || display.format;
                 display.items_per_page = parsed.items_per_page || null;
                 display.empty_text     = parsed.empty_text !== undefined ? parsed.empty_text : display.empty_text;
+                display.no_matches_text = parsed.no_matches_text || null;
+                display.page_sizes     = parsed.page_sizes || null;
                 display.canonical_url  = parsed.canonical_url !== undefined ? parsed.canonical_url : display.canonical_url;
                 if (parsed.pager) {
                     display.pager.enabled    = parsed.pager.enabled !== undefined ? parsed.pager.enabled : display.pager.enabled;
@@ -427,6 +439,10 @@
         showSpreadSettings();
         if (itemsPerPageInput)      itemsPerPageInput.value      = display.items_per_page || '';
         if (emptyTextInput)         emptyTextInput.value         = display.empty_text;
+        syncCardLink();
+        if (noMatchesTextInput)     noMatchesTextInput.value     = display.no_matches_text || '';
+        if (pageSizesInput)         pageSizesInput.value         = display.page_sizes ? (display.page_sizes.sizes || []).join(', ') : '';
+        if (pageSizesAllCheckbox)   pageSizesAllCheckbox.checked = !!(display.page_sizes && display.page_sizes.all);
         if (canonicalUrlInput)      canonicalUrlInput.value      = display.canonical_url;
         if (pagerEnabledCheckbox)   pagerEnabledCheckbox.checked = display.pager.enabled;
         if (pagerShowCountCheckbox) pagerShowCountCheckbox.checked = display.pager.show_count;
@@ -439,6 +455,31 @@
             }
         }
         if (baseTableSelect)        baseTableSelect.value        = definition.base_table;
+    }
+
+    /** Show whether the row's card is one link; a row of fields has no card. */
+    function syncCardLink() {
+        if (!cardLinkCheckbox) return;
+        cardLinkCheckbox.checked = !!(display.row && display.row.card_link);
+        cardLinkCheckbox.disabled = !!(display.row && display.row.fields);
+    }
+
+    /**
+     * Read the page sizes offered. Text that is no whole number is sent as
+     * typed, so the server's refusal names it rather than it being lost.
+     */
+    function readPageSizes() {
+        var sizes = pageSizesInput.value.split(',').map(function (part) {
+            return part.trim();
+        }).filter(function (part) {
+            return part !== '';
+        }).map(function (part) {
+            return /^\d+$/.test(part) ? parseInt(part, 10) : part;
+        });
+        var all = !!(pageSizesAllCheckbox && pageSizesAllCheckbox.checked);
+        // Null, not left out: a key left out keeps its stored value.
+        display.page_sizes = sizes.length || all ? { sizes: sizes, all: all } : null;
+        syncToHiddenInputs();
     }
 
     // -------------------------------------------------------------------------
@@ -1701,13 +1742,37 @@
                         return { field: key, label: f.label || null };
                     }) };
                 } else if (value.indexOf('lens:') === 0) {
-                    display.row = { lens: value.slice(5) };
+                    display.row = {
+                        lens: value.slice(5),
+                        card_link: !!(display.row && display.row.card_link)
+                    };
                 } else {
                     display.row = null;
                 }
+                syncCardLink();
                 syncToHiddenInputs();
             });
         }
+
+        if (cardLinkCheckbox) {
+            cardLinkCheckbox.addEventListener('change', function () {
+                // A stored row names its lens: the card, when none was chosen.
+                if (!display.row) display.row = { lens: 'card' };
+                display.row.card_link = cardLinkCheckbox.checked;
+                if (displayRowSelect) displayRowSelect.value = 'lens:' + display.row.lens;
+                syncToHiddenInputs();
+            });
+        }
+
+        if (noMatchesTextInput) {
+            noMatchesTextInput.addEventListener('input', function () {
+                display.no_matches_text = noMatchesTextInput.value || null;
+                syncToHiddenInputs();
+            });
+        }
+
+        if (pageSizesInput) pageSizesInput.addEventListener('input', readPageSizes);
+        if (pageSizesAllCheckbox) pageSizesAllCheckbox.addEventListener('change', readPageSizes);
 
         if (itemsPerPageInput) {
             itemsPerPageInput.addEventListener('input', function () {
