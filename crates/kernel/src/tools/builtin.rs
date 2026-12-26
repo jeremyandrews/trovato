@@ -226,6 +226,15 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
     if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
         return ToolError::conflict(refused.to_string(), None);
     }
+    // A comment written as another item is, or without the right.
+    if let Some(refused) = e.downcast_ref::<crate::content::comment_kind::CommentRefused>() {
+        return match refused {
+            crate::content::comment_kind::CommentRefused::Denied => {
+                ToolError::forbidden(refused.to_string())
+            }
+            _ => ToolError::conflict(refused.to_string(), None),
+        };
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
@@ -278,6 +287,8 @@ pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
         || e.is::<crate::content::PageBuilderInvalid>()
         || e.is::<owned_vocabulary::TermsNotOwned>()
         || e.is::<crate::content::InvalidFieldValues>()
+        || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
+            .is_some_and(|r| *r != crate::content::comment_kind::CommentRefused::Denied)
     {
         return write_error(e);
     }

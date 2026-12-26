@@ -1420,7 +1420,7 @@ pub async fn status_line_at(
             }
             // This request's site's items (hosted tenancy part 2).
             let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM item WHERE status = 0{}",
+                "SELECT COUNT(*) FROM item WHERE status = 0 AND kind <> 1{}",
                 crate::tenant_scope::sql_filter("tenant_id")
             )))
             .fetch_one(state.db())

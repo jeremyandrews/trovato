@@ -559,6 +559,7 @@ impl Item {
             group,
             retention_days,
             adoption,
+            None,
         )
         .await?;
         tx.commit().await.context("failed to commit transaction")?;
@@ -586,6 +587,7 @@ impl Item {
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
         adoption: Option<crate::content::media::Adoption<'_>>,
+        comment: Option<(Uuid, &str)>,
     ) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
@@ -593,11 +595,13 @@ impl Item {
         // Insert item (without current_revision_id first)
         sqlx::query(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
                     $12, $13, $15,
-                    COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4)))
+                    CASE WHEN $17::uuid IS NULL THEN
+                        COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4))
+                    END, $17, $18)
             "#,
         )
         .bind(item_id)
@@ -623,6 +627,10 @@ impl Item {
         .bind(crate::tenant_scope::write_tenant())
         // `None` takes the author's own default, `users.data_retention_days`.
         .bind(retention_days)
+        // A comment's host and thread key. It is kept as long as its host is:
+        // its author's default is for the items they write.
+        .bind(comment.map(|(host, _)| host))
+        .bind(comment.map(|(_, key)| key))
         .execute(&mut **tx)
         .await
         .context("failed to insert item")?;
@@ -1081,6 +1089,10 @@ impl Item {
         .execute(&mut **tx)
         .await
         .context("failed to delete item")?;
+        if result.rows_affected() > 0 {
+            // Its comments went with it, and their counts go too.
+            crate::content::comment_kind::release_hosts(tx, &[id]).await?;
+        }
 
         Ok(result.rows_affected() > 0)
     }
