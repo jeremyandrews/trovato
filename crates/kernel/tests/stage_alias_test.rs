@@ -1,0 +1,985 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! An item's web address belongs to its revision (BG15x).
+//!
+//! Before this part, an address was a row of `url_alias` that no revision
+//! knew of: a stage edit of a Live item's address left the old address
+//! answering in the stage, a publish left the old one beside the new, a
+//! revert kept whatever address the item had, and a taken address was logged
+//! and the item saved without it. Here, through real requests with a real
+//! session and CSRF token:
+//!
+//! - an address changed in a stage answers in the stage only, and the old one
+//!   keeps answering on Live but not in the stage;
+//! - an address removed in a stage stops answering there, keeps answering on
+//!   Live, and goes from Live at publish;
+//! - a publish makes the new address current, a discard leaves Live as it
+//!   was, and undoing a publish brings the old address back;
+//! - no other item may take the stage's new address on Live meanwhile, by the
+//!   form, the JSON API, an import or a config import, and of two concurrent
+//!   saves of one address exactly one keeps it;
+//! - a revert to a revision that recorded an address restores it, and one to
+//!   a revision saved before addresses were recorded keeps the current one;
+//! - a translation's address cannot be changed inside a stage;
+//! - an item's extra addresses keep answering through all of it.
+//!
+//! Each test makes its own items, stages and accounts and removes them when
+//! it ends.
+//!
+//! Requires Postgres and Redis; runs in CI.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use common::{TestApp, run_test, shared_app, test_ip_for};
+use uuid::Uuid;
+
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+
+// =============================================================================
+// Requests
+// =============================================================================
+
+async fn body_string(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .expect("read body");
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+/// GET `path` as `cookies` (empty for an anonymous visitor).
+async fn get(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(
+            Request::get(path)
+                .header("x-forwarded-for", test_ip_for(cookies))
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// Whether `path` serves the item titled `title` to `cookies`.
+async fn serves(app: &TestApp, cookies: &str, path: &str, title: &str) -> bool {
+    let (status, body) = get(app, cookies, path).await;
+    status == StatusCode::OK && body.contains(title)
+}
+
+/// The CSRF token of `cookies`'s session, from a page's meta tag.
+async fn csrf(app: &TestApp, cookies: &str) -> String {
+    let (_, html) = get(app, cookies, "/user/profile").await;
+    let marker = r#"<meta name="csrf-token" content=""#;
+    let start = html.find(marker).expect("a csrf-token meta tag") + marker.len();
+    let end = start + html[start..].find('"').unwrap();
+    html[start..end].to_string()
+}
+
+/// POST `body` as JSON to `path` with the session's token.
+async fn post_json(
+    app: &TestApp,
+    cookies: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let token = csrf(app, cookies).await;
+    post_json_with(app, cookies, &token, path, body).await
+}
+
+/// [`post_json`] with a token already read, for requests sent at once.
+async fn post_json_with(
+    app: &TestApp,
+    cookies: &str,
+    token: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let response = app
+        .request_with_cookies(
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-csrf-token", token)
+                .header("x-forwarded-for", test_ip_for(cookies))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    let text = body_string(response).await;
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+    )
+}
+
+async fn api_get(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, serde_json::Value) {
+    let (status, text) = get(app, cookies, path).await;
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+    )
+}
+
+fn input_value(html: &str, name: &str) -> Option<String> {
+    let needle = format!(r#"name="{name}""#);
+    let at = html.find(&needle)?;
+    let start = html[..at].rfind('<')?;
+    let end = at + html[at..].find('>')?;
+    let tag = &html[start..end];
+    let vat = tag.find(r#"value=""#)? + 7;
+    let vend = tag[vat..].find('"')? + vat;
+    Some(tag[vat..vend].to_string())
+}
+
+/// Open the form at `form_uri` and post it with `fields` (already encoded)
+/// after its own `_token` and `_form_build_id`.
+async fn submit_form(
+    app: &TestApp,
+    cookies: &str,
+    form_uri: &str,
+    post_uri: &str,
+    fields: &str,
+) -> axum::response::Response {
+    let (status, html) = get(app, cookies, form_uri).await;
+    assert_eq!(status, StatusCode::OK, "GET {form_uri}: {html}");
+    let at = html
+        .find(r#"name="_form_build_id""#)
+        .expect("a form build id");
+    let scoped = &html[html[..at].rfind("<form").unwrap()..];
+    let body = format!(
+        "_token={}&_form_build_id={}&{fields}",
+        urlencoding::encode(&input_value(scoped, "_token").unwrap()),
+        urlencoding::encode(&input_value(scoped, "_form_build_id").unwrap()),
+    );
+    app.request_with_cookies(
+        Request::post(post_uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("x-forwarded-for", test_ip_for(cookies))
+            .body(Body::from(body))
+            .unwrap(),
+        cookies,
+    )
+    .await
+}
+
+/// Make `stage` the session's stage (Live included).
+async fn switch(app: &TestApp, cookies: &str, stage: Uuid) {
+    let (status, body) = post_json(
+        app,
+        cookies,
+        "/admin/stage/switch",
+        serde_json::json!({ "stage_id": stage.to_string() }),
+    )
+    .await;
+    assert!(status.is_success(), "switch to {stage}: {status} {body}");
+}
+
+// =============================================================================
+// Fixtures, each removed when the test ends
+// =============================================================================
+
+/// A short unique token for titles and addresses.
+fn unique() -> String {
+    Uuid::now_v7().simple().to_string()[20..].to_string()
+}
+
+/// Stages the test made: everything on them goes when it ends, after the
+/// items (cleanups run last registered first, so this is registered first).
+#[derive(Clone, Default)]
+struct Owned {
+    stages: Arc<Mutex<Vec<Uuid>>>,
+    publishes: Arc<Mutex<Vec<Uuid>>>,
+    items: Arc<Mutex<Vec<Uuid>>>,
+}
+
+impl Owned {
+    fn new(app: &TestApp) -> Self {
+        let owned = Self::default();
+        let this = owned.clone();
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let items: Vec<Uuid> = this.items.lock().unwrap().clone();
+            let sources: Vec<String> = items.iter().map(|id| format!("/item/{id}")).collect();
+            sqlx::query("DELETE FROM url_alias WHERE source = ANY($1)")
+                .bind(&sources)
+                .execute(&pool)
+                .await
+                .ok();
+            sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                .bind(&items)
+                .execute(&pool)
+                .await
+                .ok();
+            let publishes: Vec<Uuid> = this.publishes.lock().unwrap().clone();
+            let mut stages: Vec<Uuid> = this.stages.lock().unwrap().clone();
+            let generated: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT undo_stage_id FROM stage_publish WHERE (id = ANY($1) OR stage_id = ANY($2)) \
+                 AND undo_stage_id IS NOT NULL",
+            )
+            .bind(&publishes)
+            .bind(&stages)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+            stages.extend(generated);
+            for sql in [
+                "DELETE FROM stage_item_revision WHERE stage_id = ANY($1)",
+                "DELETE FROM stage_deletion WHERE stage_id = ANY($1)",
+                "DELETE FROM url_alias WHERE stage_id = ANY($1)",
+                "DELETE FROM menu_link WHERE stage_id = ANY($1)",
+                "DELETE FROM item WHERE stage_id = ANY($1)",
+                "DELETE FROM stage_publish WHERE stage_id = ANY($1)",
+                "DELETE FROM stage_config WHERE tag_id = ANY($1)",
+                "DELETE FROM category_tag WHERE id = ANY($1) AND category_id = 'stages'",
+            ] {
+                sqlx::query(sql).bind(&stages).execute(&pool).await.ok();
+            }
+            sqlx::query("DELETE FROM stage_publish WHERE id = ANY($1)")
+                .bind(&publishes)
+                .execute(&pool)
+                .await
+                .ok();
+        });
+        owned
+    }
+
+    async fn stage(&self, app: &TestApp) -> Uuid {
+        let id = common::create_test_stage(app, "bg15x").await;
+        self.stages.lock().unwrap().push(id);
+        id
+    }
+
+    fn item(&self, id: Uuid) -> Uuid {
+        self.items.lock().unwrap().push(id);
+        id
+    }
+
+    fn publish(&self, id: Uuid) -> Uuid {
+        self.publishes.lock().unwrap().push(id);
+        id
+    }
+}
+
+/// An administrator's session, the account removed when the test ends.
+async fn admin(app: &TestApp, prefix: &str) -> String {
+    common::owned_login(app, prefix, true).await.1
+}
+
+/// The id of the item titled `title`, if one was saved.
+async fn item_titled(app: &TestApp, title: &str) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+        .bind(title)
+        .fetch_optional(&app.db)
+        .await
+        .expect("look the item up")
+}
+
+/// A published page titled `title` at `alias`, made through the JSON API on
+/// the session's stage.
+async fn page(app: &TestApp, owned: &Owned, cookies: &str, title: &str, alias: &str) -> Uuid {
+    let (status, body) = post_json(
+        app,
+        cookies,
+        "/item/add/page",
+        serde_json::json!({ "title": title, "status": 1, "url_alias": alias }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create {title}: {body}");
+    let id = item_titled(app, title).await.expect("the page was saved");
+    owned.item(id);
+    id
+}
+
+/// Save `id` through the JSON API with `body` (on the session's stage).
+async fn edit(
+    app: &TestApp,
+    cookies: &str,
+    id: Uuid,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    post_json(app, cookies, &format!("/item/{id}/edit"), body).await
+}
+
+/// Change `id`'s address to `alias` (empty to remove it) through the JSON API.
+async fn set_alias(app: &TestApp, cookies: &str, id: Uuid, alias: &str) {
+    let (status, body) = edit(app, cookies, id, serde_json::json!({ "url_alias": alias })).await;
+    assert_eq!(status, StatusCode::OK, "save {id} at {alias:?}: {body}");
+}
+
+/// The addresses of `id` on `stage`, sorted.
+async fn rows_on(app: &TestApp, id: Uuid, stage: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT alias FROM url_alias WHERE source = $1 AND stage_id = $2 ORDER BY alias",
+    )
+    .bind(format!("/item/{id}"))
+    .bind(stage)
+    .fetch_all(&app.db)
+    .await
+    .expect("read the item's addresses")
+}
+
+/// How many rows of `url_alias` hold `alias`, on any stage.
+async fn holders_of(app: &TestApp, alias: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT source FROM url_alias WHERE alias = $1 ORDER BY source")
+        .bind(alias)
+        .fetch_all(&app.db)
+        .await
+        .expect("read who holds the address")
+}
+
+/// Whether a 422 body names `field` with `code`.
+fn refuses(body: &serde_json::Value, field: &str, code: &str) -> bool {
+    body.to_string().contains(field) && body.to_string().contains(code)
+}
+
+/// Review and publish `stage`, skipping every conflict; the publish record.
+async fn publish(app: &TestApp, owned: &Owned, cookies: &str, stage: Uuid) -> Uuid {
+    let (status, review) = api_get(app, cookies, &format!("/api/v1/stages/{stage}/review")).await;
+    assert_eq!(status, StatusCode::OK, "review: {review}");
+    let (status, outcome) = post_json(
+        app,
+        cookies,
+        &format!("/api/v1/stages/{stage}/publish"),
+        serde_json::json!({ "fingerprint": review["fingerprint"], "overwrite": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish: {outcome}");
+    let id = outcome["publish_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_else(|| panic!("a publish record: {outcome}"));
+    owned.publish(id)
+}
+
+/// Undo publish `publish_id`, which must have no conflict.
+async fn undo(app: &TestApp, owned: &Owned, cookies: &str, publish_id: Uuid) {
+    let (status, review) = post_json(
+        app,
+        cookies,
+        &format!("/api/v1/stage-publishes/{publish_id}/undo"),
+        serde_json::json!({ "review": true, "overwrite": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "undo review: {review}");
+    assert_eq!(
+        review["conflicts"].as_array().map(Vec::len),
+        Some(0),
+        "a clean undo: {review}"
+    );
+    let (status, outcome) = post_json(
+        app,
+        cookies,
+        &format!("/api/v1/stage-publishes/{publish_id}/undo"),
+        serde_json::json!({ "fingerprint": review["fingerprint"], "overwrite": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "undo: {outcome}");
+    if let Some(id) = outcome["publish_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        owned.publish(id);
+    }
+}
+
+// =============================================================================
+// A stage's address
+// =============================================================================
+
+/// An address changed in a stage answers in the stage only: Live keeps the
+/// old one, and the old one no longer answers in the stage.
+#[test]
+fn an_address_changed_in_a_stage_moves_only_the_stage() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_change").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x change {token}");
+        let (old, new) = (format!("/bg15x-old-{token}"), format!("/bg15x-new-{token}"));
+        let id = page(app, &owned, &cookies, &title, &old).await;
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &new).await;
+
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![old.clone()]);
+        assert!(
+            serves(app, "", &old, &title).await,
+            "Live keeps the old address"
+        );
+        assert!(
+            !serves(app, "", &new, &title).await,
+            "Live has not the new one"
+        );
+        assert!(
+            serves(app, &cookies, &new, &title).await,
+            "the stage answers at the new one"
+        );
+        assert!(
+            !serves(app, &cookies, &old, &title).await,
+            "the old address does not answer in the stage"
+        );
+        // The edit form in the stage shows the stage's address.
+        let (_, form) = get(app, &cookies, &format!("/item/{id}/edit")).await;
+        assert_eq!(
+            input_value(&form, "url_alias").as_deref(),
+            Some(new.as_str())
+        );
+    });
+}
+
+/// An address removed in a stage no longer answers there, still answers on
+/// Live, and goes from Live at publish.
+#[test]
+fn an_address_removed_in_a_stage_goes_at_publish() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_remove").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x remove {token}");
+        let old = format!("/bg15x-gone-{token}");
+        let id = page(app, &owned, &cookies, &title, &old).await;
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, "").await;
+
+        assert!(
+            serves(app, "", &old, &title).await,
+            "Live keeps the address"
+        );
+        assert!(
+            !serves(app, &cookies, &old, &title).await,
+            "the stage no longer answers at it"
+        );
+        assert!(
+            serves(app, &cookies, &format!("/item/{id}"), &title).await,
+            "the item is still there in the stage"
+        );
+
+        publish(app, &owned, &cookies, stage).await;
+        assert!(
+            !serves(app, "", &old, &title).await,
+            "the address went at publish"
+        );
+        assert!(rows_on(app, id, LIVE_STAGE_ID).await.is_empty());
+    });
+}
+
+/// A publish makes the stage's address current; undoing the publish puts
+/// the old one back.
+#[test]
+fn publish_makes_the_new_address_current_and_undo_restores_the_old() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_publish").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x publish {token}");
+        let (old, new) = (format!("/bg15x-was-{token}"), format!("/bg15x-is-{token}"));
+        let id = page(app, &owned, &cookies, &title, &old).await;
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &new).await;
+        let published = publish(app, &owned, &cookies, stage).await;
+
+        assert!(
+            serves(app, "", &new, &title).await,
+            "Live answers at the new address"
+        );
+        assert!(
+            !serves(app, "", &old, &title).await,
+            "the old one is replaced"
+        );
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![new.clone()]);
+        let canonical =
+            trovato_kernel::models::UrlAlias::get_canonical_alias(&app.db, &format!("/item/{id}"))
+                .await
+                .unwrap();
+        assert_eq!(canonical.as_deref(), Some(new.as_str()));
+
+        switch(app, &cookies, LIVE_STAGE_ID).await;
+        undo(app, &owned, &cookies, published).await;
+        assert!(
+            serves(app, "", &old, &title).await,
+            "the undo restores the old address"
+        );
+        assert!(
+            !serves(app, "", &new, &title).await,
+            "and takes the new one away"
+        );
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![old.clone()]);
+    });
+}
+
+/// A discard of the stage's edit leaves Live as it was, and the stage
+/// answers at Live's address again.
+#[test]
+fn discard_leaves_live_as_it_was() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_discard").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x discard {token}");
+        let (old, new) = (
+            format!("/bg15x-keep-{token}"),
+            format!("/bg15x-drop-{token}"),
+        );
+        let id = page(app, &owned, &cookies, &title, &old).await;
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &new).await;
+        let (status, body) = post_json(
+            app,
+            &cookies,
+            &format!("/api/v1/stages/{stage}/discard"),
+            serde_json::json!({ "entity": format!("revision:{id}") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "discard: {body}");
+
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![old.clone()]);
+        assert!(
+            rows_on(app, id, stage).await.is_empty(),
+            "the stage's row went"
+        );
+        assert!(serves(app, "", &old, &title).await);
+        assert!(
+            serves(app, &cookies, &old, &title).await,
+            "the stage sees Live's again"
+        );
+        assert!(!serves(app, &cookies, &new, &title).await);
+        assert!(!serves(app, "", &new, &title).await);
+    });
+}
+
+// =============================================================================
+// Claims
+// =============================================================================
+
+/// While a stage holds an item's new address, no other item takes it on
+/// Live: not by the form, the JSON API, an import or a config import.
+#[test]
+fn a_second_item_cannot_take_the_stage_address_on_live() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_claim").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let (old, new) = (
+            format!("/bg15x-mine-{token}"),
+            format!("/bg15x-held-{token}"),
+        );
+        let first = page(app, &owned, &cookies, &format!("BG15x first {token}"), &old).await;
+        let other_title = format!("BG15x other {token}");
+        let other_alias = format!("/bg15x-other-{token}");
+        let other = page(app, &owned, &cookies, &other_title, &other_alias).await;
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, first, &new).await;
+        switch(app, &cookies, LIVE_STAGE_ID).await;
+
+        // The JSON API: a create and an edit are refused at the field.
+        let json_title = format!("BG15x json {token}");
+        let (status, body) = post_json(
+            app,
+            &cookies,
+            "/item/add/page",
+            serde_json::json!({ "title": json_title, "status": 1, "url_alias": new }),
+        )
+        .await;
+        if let Some(id) = item_titled(app, &json_title).await {
+            owned.item(id);
+        }
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(refuses(&body, "url_alias", "unique"), "{body}");
+        assert!(
+            item_titled(app, &json_title).await.is_none(),
+            "nothing was saved"
+        );
+
+        let (status, body) = edit(
+            app,
+            &cookies,
+            other,
+            serde_json::json!({ "title": "BG15x renamed", "url_alias": new }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(refuses(&body, "url_alias", "unique"), "{body}");
+        let kept: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+            .bind(other)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(kept, other_title, "the refused edit saved nothing");
+        assert_eq!(
+            rows_on(app, other, LIVE_STAGE_ID).await,
+            vec![other_alias.clone()]
+        );
+
+        // The form: the add form comes back with the error on the field.
+        let form_title = format!("BG15x form {token}");
+        let response = submit_form(
+            app,
+            &cookies,
+            "/item/add/page",
+            "/item/add/page",
+            &format!(
+                "title={}&body=x&status=1&url_alias={}",
+                urlencoding::encode(&form_title),
+                urlencoding::encode(&new)
+            ),
+        )
+        .await;
+        let status = response.status();
+        let html = body_string(response).await;
+        if let Some(id) = item_titled(app, &form_title).await {
+            owned.item(id);
+        }
+        assert_ne!(status, StatusCode::SEE_OTHER, "the form did not save");
+        assert!(
+            item_titled(app, &form_title).await.is_none(),
+            "nothing was saved"
+        );
+        assert!(
+            html.contains("already in use"),
+            "the field says why: {html}"
+        );
+
+        // An import naming the other item at the address fails.
+        let record = serde_json::json!({
+            "type": "alias", "id": Uuid::now_v7(), "source": format!("/item/{other}"),
+            "alias": new, "created": 1_500_000_000, "changed": 1_500_000_000
+        });
+        let imported = trovato_kernel::import::import(
+            &app.state,
+            std::io::Cursor::new(format!("{record}\n")),
+            false,
+        )
+        .await;
+        assert!(imported.is_err(), "the import is refused: {imported:?}");
+
+        // So does a config import of an alias of the other item.
+        let entity = trovato_kernel::config_storage::ConfigEntity::UrlAlias(
+            trovato_kernel::models::UrlAlias {
+                id: Uuid::now_v7(),
+                source: format!("/item/{other}"),
+                alias: new.clone(),
+                language: "en".to_string(),
+                stage_id: LIVE_STAGE_ID,
+                created: 1_500_000_000,
+                changed: 1_500_000_000,
+            },
+        );
+        let saved = app.config_storage().save(&entity).await;
+        assert!(saved.is_err(), "the config import is refused");
+
+        assert_eq!(
+            holders_of(app, &new).await,
+            vec![format!("/item/{first}")],
+            "the stage's item alone holds the address"
+        );
+    });
+}
+
+/// Two saves of one address at once: exactly one keeps it, the other is
+/// refused at the field and saves nothing.
+#[test]
+fn two_concurrent_saves_of_one_address_leave_exactly_one() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_race").await;
+        let token = unique();
+        let a = page(
+            app,
+            &owned,
+            &cookies,
+            &format!("BG15x race a {token}"),
+            &format!("/bg15x-ra-{token}"),
+        )
+        .await;
+        let b = page(
+            app,
+            &owned,
+            &cookies,
+            &format!("BG15x race b {token}"),
+            &format!("/bg15x-rb-{token}"),
+        )
+        .await;
+        let wanted = format!("/bg15x-race-{token}");
+
+        let body = serde_json::json!({ "url_alias": wanted });
+        let token = csrf(app, &cookies).await;
+        let (path_a, path_b) = (format!("/item/{a}/edit"), format!("/item/{b}/edit"));
+        let ((sa, ba), (sb, bb)) = tokio::join!(
+            post_json_with(app, &cookies, &token, &path_a, body.clone()),
+            post_json_with(app, &cookies, &token, &path_b, body.clone())
+        );
+        let statuses = [sa, sb];
+        assert_eq!(
+            statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+            1,
+            "one save keeps the address: {sa} {ba} / {sb} {bb}"
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|s| **s == StatusCode::UNPROCESSABLE_ENTITY)
+                .count(),
+            1,
+            "the other is refused: {sa} {ba} / {sb} {bb}"
+        );
+        assert_eq!(holders_of(app, &wanted).await.len(), 1);
+    });
+}
+
+// =============================================================================
+// Revisions
+// =============================================================================
+
+/// A revert to a revision that recorded its address restores it; a revert
+/// to one saved before addresses were recorded keeps the current address.
+#[test]
+fn reverting_restores_a_recorded_address_and_keeps_an_unrecorded_one() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_revert").await;
+        let token = unique();
+        let title = format!("BG15x revert {token}");
+        let (first, second) = (format!("/bg15x-r1-{token}"), format!("/bg15x-r2-{token}"));
+        let id = page(app, &owned, &cookies, &title, &first).await;
+        let recorded: Uuid =
+            sqlx::query_scalar("SELECT current_revision_id FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        // A revision as one saved before this part: no address recorded.
+        let unrecorded = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, tenant_id) \
+             SELECT $1, r.item_id, r.author_id, r.title, r.status, r.fields, r.created + 1, 'old', r.tenant_id \
+             FROM item_revision r WHERE r.id = $2",
+        )
+        .bind(unrecorded)
+        .bind(recorded)
+        .execute(&app.db)
+        .await
+        .expect("an unrecorded revision");
+        set_alias(app, &cookies, id, &second).await;
+
+        let user = trovato_kernel::tap::UserContext::administrator(
+            sqlx::query_scalar("SELECT author_id FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap(),
+            vec!["administer site".to_string()],
+        );
+
+        app.state
+            .items()
+            .revert_to_revision(id, recorded, &user)
+            .await
+            .expect("revert to the first revision");
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![first.clone()]);
+        assert!(serves(app, "", &first, &title).await, "its address is back");
+        assert!(!serves(app, "", &second, &title).await);
+
+        app.state
+            .items()
+            .revert_to_revision(id, unrecorded, &user)
+            .await
+            .expect("revert to the unrecorded revision");
+        assert_eq!(
+            rows_on(app, id, LIVE_STAGE_ID).await,
+            vec![first.clone()],
+            "an unrecorded revision keeps the current address"
+        );
+    });
+}
+
+// =============================================================================
+// Translations
+// =============================================================================
+
+/// The one network wide Spanish row, shared with the other tests that add it.
+static SPANISH: common::SiteLock = common::SiteLock::new("language_es");
+
+/// Make Spanish a language of the site for this test, removed afterwards if
+/// this test added it.
+async fn ensure_spanish(app: &TestApp) {
+    SPANISH.hold().await;
+    let added = sqlx::query(
+        "INSERT INTO language (id, label, weight, is_default, direction) \
+         VALUES ('es', 'Spanish', 1, false, 'ltr') ON CONFLICT (id) DO NOTHING",
+    )
+    .execute(&app.db)
+    .await
+    .expect("insert language")
+    .rows_affected()
+        > 0;
+    app.state.reload_languages().await.expect("reload");
+    if added {
+        let db = app.db.clone();
+        let state = app.state.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM language WHERE id = 'es'")
+                .execute(&db)
+                .await;
+            let _ = state.reload_languages().await;
+        });
+    }
+}
+
+/// A translation's address is changed on Live only: in a stage the change
+/// is refused with a message saying so, and Live's stays.
+#[test]
+fn a_translation_address_change_in_a_stage_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_spanish(app).await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_translation").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let id = page(
+            app,
+            &owned,
+            &cookies,
+            &format!("BG15x translated {token}"),
+            &format!("/bg15x-en-{token}"),
+        )
+        .await;
+        let translated = format!("/bg15x-es-{token}");
+        let row = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
+             VALUES ($1, $2, $3, 'es', $4, 1, 1)",
+        )
+        .bind(row)
+        .bind(format!("/item/{id}"))
+        .bind(&translated)
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .expect("a translation's address");
+
+        switch(app, &cookies, stage).await;
+        let form = format!("/admin/structure/aliases/{row}/edit");
+        let response = submit_form(
+            app,
+            &cookies,
+            &form,
+            &form,
+            &format!(
+                "source={}&alias={}&language=es",
+                urlencoding::encode(&format!("/item/{id}")),
+                urlencoding::encode(&format!("/bg15x-es2-{token}"))
+            ),
+        )
+        .await;
+        let status = response.status();
+        let html = body_string(response).await;
+        assert_ne!(
+            status,
+            StatusCode::SEE_OTHER,
+            "the change is refused: {html}"
+        );
+        assert!(html.contains("on Live"), "the refusal says where: {html}");
+        let stored: Vec<(String, Uuid)> =
+            sqlx::query_as("SELECT alias, stage_id FROM url_alias WHERE id = $1")
+                .bind(row)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored,
+            vec![(translated, LIVE_STAGE_ID)],
+            "Live's is unchanged"
+        );
+    });
+}
+
+// =============================================================================
+// Extra addresses
+// =============================================================================
+
+/// An item's extra addresses (older rows beside its canonical one) keep
+/// answering after a Live save, a stage change of the canonical address and
+/// its publish.
+#[test]
+fn extra_addresses_keep_answering() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_extra").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x extra {token}");
+        let (main, extra, moved) = (
+            format!("/bg15x-main-{token}"),
+            format!("/bg15x-extra-{token}"),
+            format!("/bg15x-moved-{token}"),
+        );
+        let id = page(app, &owned, &cookies, &title, &main).await;
+        sqlx::query(
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
+             VALUES ($1, $2, $3, 'en', $4, 1, 1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(format!("/item/{id}"))
+        .bind(&extra)
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .expect("an extra address");
+
+        let renamed = format!("{title} renamed");
+        let (status, body) = edit(app, &cookies, id, serde_json::json!({ "title": renamed })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(serves(app, "", &main, &renamed).await, "after a Live save");
+        assert!(
+            serves(app, "", &extra, &renamed).await,
+            "the extra, after a Live save"
+        );
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &moved).await;
+        assert!(
+            serves(app, "", &extra, &renamed).await,
+            "the extra on Live, during the stage"
+        );
+        assert!(
+            serves(app, &cookies, &extra, &renamed).await,
+            "and in the stage"
+        );
+        publish(app, &owned, &cookies, stage).await;
+        assert!(
+            serves(app, "", &moved, &renamed).await,
+            "the new address after publish"
+        );
+        assert!(
+            serves(app, "", &extra, &renamed).await,
+            "the extra after publish"
+        );
+        assert_eq!(
+            rows_on(app, id, LIVE_STAGE_ID).await,
+            vec![extra.clone(), moved.clone()]
+        );
+    });
+}
