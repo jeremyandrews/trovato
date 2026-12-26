@@ -1353,7 +1353,9 @@ both apply, keeping report only mode and the report address. An error page
 that replaced a map page's body, and a `304`, get the plain policy. Leaflet's
 own script is loaded by the module from the site; the map's rules, with and
 without script, are in `static/css/base.css`, and those of a list with its
-map in `static/css/spreads/map.css`. A page without a map gains no
+map in `static/css/spreads/map.css`. The start's and the routes' are in
+`static/css/map.css`, attached with Leaflet's, so a page without a map does not
+load them. A page without a map gains no
 source, script or stylesheet.
 
 **Plugin pages.** A themed page a plugin answers with

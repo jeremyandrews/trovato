@@ -89,11 +89,12 @@ impl Behaviour {
     }
 
     /// The stylesheets the behaviour needs beside the site's own, attached
-    /// only on a page that uses it: Leaflet's for a map. The rules for the
-    /// markup itself, with or without script, are in `static/css/base.css`.
+    /// only on a page that uses it: for a map, Leaflet's and those of its
+    /// start and routes. The rules for the markup itself, with or without
+    /// script, are in `static/css/base.css`.
     pub fn stylesheets(self) -> &'static [&'static str] {
         match self {
-            Behaviour::Map => &[MAP_STYLESHEET],
+            Behaviour::Map => &[MAP_STYLESHEET, MAP_ROUTES_STYLESHEET],
             _ => &[],
         }
     }
@@ -109,6 +110,10 @@ impl Behaviour {
 
 /// Leaflet's stylesheet, served from the site (`static/vendor/leaflet/`).
 pub const MAP_STYLESHEET: &str = "/static/vendor/leaflet/leaflet.css";
+
+/// The styles of a map's start and its driving routes: a page without a map
+/// does not load them.
+const MAP_ROUTES_STYLESHEET: &str = "/static/css/map.css";
 
 /// The styles of a list with its map (the `map` spread declares them too).
 const MAP_LIST_STYLESHEET: &str = "/static/css/spreads/map.css";
@@ -253,8 +258,8 @@ mod tests {
         }
     }
 
-    /// A map brings the maps menu its popups hold, and Leaflet's
-    /// stylesheet; nothing else does.
+    /// A map brings the maps menu its popups hold, Leaflet's stylesheet and
+    /// its own; nothing else does.
     #[test]
     fn a_map_brings_the_maps_menu_and_its_stylesheet() {
         let map: BTreeSet<_> = [Behaviour::Map].into_iter().collect();
@@ -265,7 +270,10 @@ mod tests {
                 "/static/js/behaviours/map.js"
             ]
         );
-        assert_eq!(stylesheets(&map), ["/static/vendor/leaflet/leaflet.css"]);
+        assert_eq!(
+            stylesheets(&map),
+            ["/static/vendor/leaflet/leaflet.css", "/static/css/map.css"]
+        );
         let others: BTreeSet<_> = Behaviour::ALL
             .into_iter()
             .filter(|b| *b != Behaviour::Map)

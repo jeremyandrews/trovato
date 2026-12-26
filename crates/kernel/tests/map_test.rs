@@ -326,6 +326,7 @@ fn assert_map_page(policy: &str, html: &str, what: &str) {
         "<script type=\"module\" src=\"/static/js/behaviours/map.js?v=",
         "<script type=\"module\" src=\"/static/js/behaviours/open-in-maps.js?v=",
         "<link rel=\"stylesheet\" href=\"/static/vendor/leaflet/leaflet.css?v=",
+        "<link rel=\"stylesheet\" href=\"/static/css/map.css?v=",
         "data-trovato-map-tiles data-leaflet=\"/static/vendor/leaflet/leaflet.js?v=",
         "data-behaviour=\"map\"",
     ] {
@@ -338,6 +339,7 @@ fn assert_no_map(policy: &str, html: &str, what: &str) {
     assert!(!policy.contains(TILES), "{what}: {policy}");
     for needle in [
         "behaviours/map.js",
+        "/static/css/map.css",
         "leaflet",
         "data-trovato-map-tiles",
         "tile.openstreetmap.org",
