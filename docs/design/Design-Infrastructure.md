@@ -17,14 +17,13 @@ A `file_managed` row describes each uploaded file.
 | `filemime` | VARCHAR(255) | The MIME type, checked at upload |
 | `filesize` | BIGINT | Size in bytes |
 | `status` | SMALLINT | 0 is temporary, 1 is permanent |
-| `alt_text` | VARCHAR(1024), nullable | Null means nobody has said what the image shows. An empty string means the image is decorative |
 | `created`, `changed` | BIGINT | Unix timestamps |
 | `media_id` | UUID, nullable | The media item the file belongs to. Null for a temporary upload and for a file whose media item is gone |
 | `media_stage_id` | UUID, nullable | The stage a replaced file waits on. Null once it is Live |
 
 A file belongs to one media item, its owner, and `item_reference` says which items use that media item. An item of the `media` type of earlier releases may show a file another media item owns; it references the owner, and holds the file too.
 
-A second table, `file_reference`, links a file to each item that names it. Both foreign keys cascade, so a row disappears when either side is deleted. It is still written for every file, and decides who may see a file only when the file has no owner.
+What an image shows is said by its media item, in its `alt` field, or by its `decorative` box. The file has no words of its own. An older release kept them in `file_managed.alt_text`, and a file's uses in a table `file_reference`; both are gone (BG15 part 6b).
 
 ### Storage backends
 
@@ -42,18 +41,20 @@ The URI scheme is `local://` with either backend. It names the site's file store
 1. A multipart request arrives at `POST /file/upload`. The body limit is 10 MiB plus a small allowance for the form framing.
 2. `FileService::validate_file` checks the size, the MIME type against an allowlist, the leading bytes against the declared type, and that the filename extension agrees with the content.
 3. The bytes are written to storage and a `file_managed` row is created with `status = 0`.
-4. When an item is saved, `sync_item_file_references` (in `content/file_refs.rs`) rebuilds that item's `file_reference` rows and promotes every file it references to `status = 1`, in the item's own transaction. It finds files named by a File field (an id) and files named inside any string as `local://` URIs or `/files/` URLs, including inside rich text.
+4. When an item is saved, `content::media::adopt_files` gives every file it uses, that has none, a media item, and sets the file's `status` to 1, in the item's own transaction. It finds files named by a File field (an id) and files named inside any string as `local://` URIs or `/files/` URLs, including inside rich text (`content/file_refs.rs`). The item's `item_reference` rows, written in the same transaction, then name the files' media items.
 5. Cron deletes temporary files older than 6 hours.
 
-Deleting an item removes its `file_reference` rows. The file stays until someone deletes it in the media library, which removes the bytes first and the row after, so a row never outlives its access check.
+Deleting an item removes its `item_reference` rows. The file stays until someone deletes it in the media library, which removes the bytes first and the row after, so a row never outlives its access check.
 
 ### Serving
 
 Every file goes through the kernel. `GET /files/{*path}` checks access first (`ItemService::file_access`): a file is served to an administrator or a holder of `access files` or `administer files`, and to anyone who may view a media item that holds it (`access::files`). That is a holder of `administer media`, `edit any media` or `access media overview`, whatever uses the file; the media item's author; and anyone who may view at least one item that uses the media item, by the item check itself, however many items use it. Its uploader may also open a file no content item uses. A denied file answers 404, so existence does not leak. Image style derivatives come from `GET /files/styles/{style}/{*path}` and are checked against their original.
 
-- One statement reads the file and what its own row decides, and at most one more decides the rest. It reads the published uses first, by their index, then every other use, and stops at the first the viewer may see. When a plugin answers `tap_item_access`, the same statement returns the uses the plugins may decide, and they are asked about one at a time until one opens the file.
+- **The fast path.** `media_public_uses` in `item_aggregate` counts a media item's uses that open it to everybody: a published item on Live, in no group, of a type anonymous visitors may view, that names the file in a `File` field or in its text. When it is above zero, the file is on Live and the viewer holds `access content`, the file is served after one read by primary key. A count of zero decides nothing: the exact path below does. So a count that is too low costs a statement, and one that is too high would show a file it should not. Each counted row of `item_reference` therefore carries a marker, `public_use`, and the marker and the count change in one statement, with the row effects of the write that caused it. `trovato aggregates rebuild media_public_uses` counts again from the rows.
+- Three things never take the fast path: a file with `media_stage_id` set; a use that names the media item itself, through a `RecordReference` (it is not counted); and a file whose media item is not on Live.
+- **The exact path.** One statement reads the file and what its own row decides, and at most one more decides the rest. It reads the published uses first, by their index, then every other use, and stops at the first the viewer may see. When a plugin answers `tap_item_access`, the same statement returns the uses the plugins may decide, and they are asked about one at a time until one opens the file.
 - An item that names the media item itself, through a `RecordReference`, opens the file only while the media item is published, on Live and in no group. An item that names the file, in a `File` field or in its text, opens it whatever the media item's status, because a file's own media item often starts unpublished.
-- A file with no owner is served by its `file_reference` rows: to anyone who may view an item that names it, else to its uploader.
+- A file with no media item is an upload no item uses. It is served to its uploader.
 - A file with `media_stage_id` set is served only while that stage exists, and only to a holder of `use stages` who passes the rule by the uses on that stage. This is asked before everything above, so `access files` or being a site's logo does not open it without `use stages`. Each item is judged by its version in the stage, its status and fields included. No use on Live opens the file. Nothing sets the column yet.
 - An item may be given a file only by someone who may open it. A save keeps the files the version it continues already names. Naming a file's media item is not naming the file.
 - A file belongs to one site and is a missing file on every other.
@@ -61,7 +62,7 @@ Every file goes through the kernel. `GET /files/{*path}` checks access first (`I
 
 ### Listing
 
-The media browser (`GET /api/v1/media/browse`) lists by the same rule as serving. A file administrator or an administrator lists every file. Anyone else lists the files they uploaded and the files of the media items they may view, by the items that use them on the stages the request reads: Live, or the session's stage with Live beneath it for a holder of `use stages`. "May view" is decided in SQL by the rule search uses, built once per request by `ItemService::media_viewer`: the stage list, the site rule from `access::sql` and the group predicate, so a file in a private group's item is listed only to those the group lets view it, a viewer without `access content` sees no published file through an item, and an author with `view own unpublished content` sees the files on their own drafts. When a plugin answers `tap_item_access`, the plugins are asked once per request about the rows they may decide among items that use a media item or name a file, as search asks them, and their answers go into the rule: a row a plugin denies is taken out, one a plugin grants is added. The count applies the same rule as the page; the two are separate reads, so a file added or removed between them can make them differ by that file.
+The media browser (`GET /api/v1/media/browse`) lists by the same rule as serving. A file administrator or an administrator lists every file. Anyone else lists the files they uploaded and the files of the media items they may view, by the items that use them on the stages the request reads: Live, or the session's stage with Live beneath it for a holder of `use stages`. "May view" is decided in SQL by the rule search uses, built once per request by `ItemService::media_viewer`: the stage list, the site rule from `access::sql` and the group predicate, so a file in a private group's item is listed only to those the group lets view it, a viewer without `access content` sees no published file through an item, and an author with `view own unpublished content` sees the files on their own drafts. When a plugin answers `tap_item_access`, the plugins are asked once per request about the rows they may decide among items that use a media item, as search asks them, and their answers go into the rule: a row a plugin denies is taken out, one a plugin grants is added. The count applies the same rule as the page; the two are separate reads, so a file added or removed between them can make them differ by that file.
 
 Two cases differ from serving. When more rows than the plugin limit (1,000) are for the plugins to decide, the listing leaves all of those rows out, while serving still asks the plugins per file. A file its uploader may no longer open through any item is listed to them but not served: serving decides a referenced file by its items alone (D-29), and the listing shows a user their own uploads.
 

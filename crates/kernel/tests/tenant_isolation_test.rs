@@ -330,7 +330,6 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM config_revision WHERE tenant_id = $1",
             "DELETE FROM site_config WHERE tenant_id = $1",
             "DELETE FROM item_embed_status WHERE item_id IN (SELECT id FROM item WHERE tenant_id = $1)",
-            "DELETE FROM file_reference WHERE tenant_id = $1",
             "DELETE FROM file_managed WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM redirect WHERE tenant_id = $1",
@@ -2992,7 +2991,7 @@ fn files_never_cross_sites() {
             Ok(item) => {
                 let stored = stored_tenant(
                     app,
-                    "SELECT tenant_id FROM file_reference WHERE item_id = $1",
+                    "SELECT tenant_id FROM item_reference WHERE source_id = $1",
                     item,
                 )
                 .await;
@@ -3023,7 +3022,7 @@ fn files_never_cross_sites() {
             {
                 Ok(item) => {
                     let refs: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM file_reference WHERE item_id = $1",
+                        "SELECT COUNT(*) FROM item_reference WHERE source_id = $1",
                     )
                     .bind(item)
                     .fetch_one(&app.db)
@@ -3040,7 +3039,7 @@ fn files_never_cross_sites() {
         }
         // B's file is still B's, and still not referenced by anything on A.
         let b_refs: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM file_reference WHERE file_id = $1")
+            sqlx::query_scalar("SELECT COUNT(*) FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id WHERE f.id = $1")
                 .bind(file_b.id)
                 .fetch_one(&app.db)
                 .await
@@ -3453,8 +3452,8 @@ fn every_part_three_write_on_site_a_stores_site_a() {
                 file.id,
             ),
             (
-                "file_reference",
-                "SELECT tenant_id FROM file_reference WHERE item_id = $1",
+                "item_reference",
+                "SELECT tenant_id FROM item_reference WHERE source_id = $1",
                 referencing,
             ),
             (
@@ -3593,7 +3592,6 @@ fn a_site_cannot_reach_another_sites_rows_by_id() {
                 mime_type: "text/plain",
                 data: b"overwritten by A",
                 status: FileStatus::Permanent,
-                alt_text: None,
                 tenant_id: None,
                 metadata: trovato_kernel::file::MetadataChoice::SiteDefault,
             }),
@@ -3684,7 +3682,7 @@ fn a_write_from_outside_a_site_keeps_each_row_on_its_site() {
                 continue;
             }
             let refs: Vec<Uuid> =
-                sqlx::query_scalar("SELECT tenant_id FROM file_reference WHERE item_id = $1")
+                sqlx::query_scalar("SELECT tenant_id FROM item_reference WHERE source_id = $1")
                     .bind(item_b)
                     .fetch_all(&app.db)
                     .await
@@ -3742,7 +3740,6 @@ fn a_write_from_outside_a_site_keeps_each_row_on_its_site() {
                 mime_type: "text/plain",
                 data: b"tenant isolation test",
                 status: FileStatus::Permanent,
-                alt_text: Some("renamed"),
                 tenant_id: None,
                 metadata: trovato_kernel::file::MetadataChoice::SiteDefault,
             })
@@ -3860,7 +3857,7 @@ fn a_write_from_outside_a_site_keeps_each_row_on_its_site() {
             match saved {
                 Ok(item) => {
                     let refs: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM file_reference WHERE item_id = $1",
+                        "SELECT COUNT(*) FROM item_reference WHERE source_id = $1",
                     )
                     .bind(item.id)
                     .fetch_one(&app.db)
@@ -3882,13 +3879,37 @@ fn a_write_from_outside_a_site_keeps_each_row_on_its_site() {
         let vouching = item_on(app, tenant_a, &format!("vouch-{m}"), admin, json!({}))
             .await
             .expect("A's vouching item");
-        sqlx::query("INSERT INTO file_reference (file_id, item_id, tenant_id) VALUES ($1, $2, $3)")
-            .bind(file_b2.id)
-            .bind(vouching)
-            .bind(tenant_a)
-            .execute(&app.db)
+        let document: String = sqlx::query_scalar("SELECT media_type_ensure('document')")
+            .fetch_one(&app.db)
             .await
-            .expect("a cross-site reference");
+            .expect("the document media type");
+        let media_b2 = Uuid::now_v7();
+        for sql in [
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+             item_group_id, tenant_id) \
+             SELECT $1, $2, filename, '00000000-0000-0000-0000-000000000000', 1, 1, 1, jsonb_build_object('file', id), $1, \
+             tenant_id FROM file_managed WHERE id = $3",
+            "UPDATE file_managed SET media_id = $1 WHERE id = $3 AND $2 <> ''",
+        ] {
+            sqlx::query(sql)
+                .bind(media_b2)
+                .bind(&document)
+                .bind(file_b2.id)
+                .execute(&app.db)
+                .await
+                .expect("B's media item");
+        }
+        sqlx::query(
+            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+             source_live_published, tenant_id) VALUES ($1, $2, 'note', $4, TRUE, $3)",
+        )
+        .bind(media_b2)
+        .bind(vouching)
+        .bind(tenant_a)
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .expect("a cross-site reference");
         let someone = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
         let listed = tenant_scope::scope(scope_of(tenant_b), async {
             let scope = trovato_kernel::file::MediaScope::VisibleTo(
@@ -10809,7 +10830,6 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/content/comments/{comment}/unpublish"),
     ("GET", "/admin/content/files"),
     ("GET", "/admin/content/files/{none}"),
-    ("POST", "/admin/content/files/{none}/alt-text"),
     ("GET", "/admin/content/files/{none}/delete"),
     ("GET", "/admin/content/overview"),
     ("GET", "/admin/content/stages"),
@@ -12023,8 +12043,82 @@ fn every_scale_measurement_has_a_redis_database_of_its_own() {
     }
 }
 
+/// Set in the process [`a_suite_on_a_redis_database_the_measurements_empty_is_refused`]
+/// starts, which builds the app of this file and nothing else.
+const BUILD_APP_ONLY_ENV: &str = "TROVATO_TEST_BUILD_APP_ONLY";
+
+/// A suite whose `REDIS_URL` names a database the measurements empty is
+/// refused as its app is built, with the reason. It used to run,
+/// and the measurement beside it deleted every session in it: the site owner
+/// of `a_site_owner_on_site_a_reaches_neither_site_b_nor_the_network` was
+/// refused `/user/profile` part way through its rows, as a visitor is
+/// (B575bk).
+#[test]
+fn a_suite_on_a_redis_database_the_measurements_empty_is_refused() {
+    if std::env::var_os(BUILD_APP_ONLY_ENV).is_some() {
+        host_app();
+        return;
+    }
+    let exact =
+        name_in_this_binary("a_suite_on_a_redis_database_the_measurements_empty_is_refused");
+    for measurement in [
+        "a_thousand_sites_cost_no_statement_per_request",
+        NEIGHBOUR_TEST,
+        BENCHMARK_TEST,
+    ] {
+        let db = scale_redis_db_for(measurement);
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args([exact.as_str(), "--exact", "--nocapture"])
+                .env(BUILD_APP_ONLY_ENV, "1")
+                .env("REDIS_URL", redis_url_on(db))
+                .output()
+                .expect("start a suite on the measurement's database");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success()
+                && said.contains(&format!("REDIS_URL names Redis database {db},")),
+            "a suite on Redis database {db}, which {measurement} empties, was not refused: {said}"
+        );
+    }
+}
+
+/// Every database kept for one test is refused, and no other is: a server may
+/// have more than 16.
+#[test]
+fn a_suite_is_refused_on_exactly_the_reserved_redis_databases() {
+    let refused: Vec<u32> = (0..=20)
+        .filter(|db| {
+            let url = format!("redis://127.0.0.1:6379/{db}");
+            std::panic::catch_unwind(|| common::refuse_a_reserved_redis_database(&url)).is_err()
+        })
+        .collect();
+    assert_eq!(refused, (6..=15).collect::<Vec<u32>>());
+    // A URL that names no database is database 0.
+    common::refuse_a_reserved_redis_database("redis://127.0.0.1:6379");
+}
+
+/// The name libtest knows the test `name` of this file by: in a CI shard
+/// bundle the target is a module of the bundle, and its tests are named under
+/// it.
+fn name_in_this_binary(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, target)) => format!("{target}::{name}"),
+        None => name.to_string(),
+    }
+}
+
 /// `REDIS_URL` with the database number replaced by [`scale_redis_db`].
 fn scale_redis_url() -> String {
+    redis_url_on(scale_redis_db())
+}
+
+/// `REDIS_URL` with the database number replaced by `db`.
+fn redis_url_on(db: u32) -> String {
     let base = trovato_test_utils::env::redis_url();
     let (base, query) = base
         .split_once('?')
@@ -12034,7 +12128,6 @@ fn scale_redis_url() -> String {
         Some(p) => &base[..after_scheme + p],
         None => base,
     };
-    let db = scale_redis_db();
     match query {
         Some(q) => format!("{host_part}/{db}?{q}"),
         None => format!("{host_part}/{db}"),
@@ -12108,12 +12201,7 @@ async fn scale_measurement(name: &str, network: usize, full: bool, check: fn(&Sc
         ),
     )
     .await;
-    // The name libtest knows the test by: in a CI shard bundle the target is
-    // a module of the bundle, and its tests are named under it.
-    let exact = match module_path!().split_once("::") {
-        Some((_, target)) => format!("{target}::{name}"),
-        None => name.to_string(),
-    };
+    let exact = name_in_this_binary(name);
     let exe = std::env::current_exe().expect("the test binary's path");
     let alone = name.to_string();
     let command = exact.clone();
@@ -12848,9 +12936,22 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         }
         let a_files: std::collections::BTreeSet<&str> =
             rows_a.iter().map(|r| r.file.as_str()).collect();
-        // Beside them, the record of the main menu the site was made with.
+        // Beside them, what the site was made with: the records of the standard
+        // menus and the tiles that draw them.
+        let made_with: std::collections::BTreeSet<String> = sqlx::query_scalar(
+            "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
+             UNION ALL SELECT 'tile.' || id || '.yml' FROM tile \
+             WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid",
+        )
+        .bind(tenant_a)
+        .fetch_all(&app.db)
+        .await
+        .expect("what A was made with")
+        .into_iter()
+        .collect();
+        assert!(made_with.contains("menu.social.yml"), "{made_with:?}");
         for file in &files {
-            if !a_files.contains(file.as_str()) && file != "menu.main.yml" {
+            if !a_files.contains(file.as_str()) && !made_with.contains(file) {
                 failures.push(format!("{file} is not A's own and was exported"));
             }
         }
@@ -12859,7 +12960,7 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         let again = import_into(app, tenant_a, out.path(), false)
             .await
             .expect("re-import into A");
-        if again.total() != 0 || again.unchanged != rows_a.len() + 1 {
+        if again.total() != 0 || again.unchanged != files.len() {
             failures.push(format!("re-import changed something: {again:?}"));
         }
         if site_checksums(app, tenant_a).await != a_before {
@@ -15178,7 +15279,7 @@ fn an_import_with_no_site_keeps_every_id() {
                 "DELETE FROM url_alias WHERE alias LIKE '/bg43b-%' || $1",
                 "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1 AND parent_id IS NOT NULL",
                 "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1",
-                "DELETE FROM file_reference WHERE file_id IN (SELECT id FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt')",
+                "DELETE FROM item WHERE id IN (SELECT media_id FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt')",
                 "DELETE FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt'",
                 "DELETE FROM item_type WHERE type = 'bg43b_type_' || $1",
                 "DELETE FROM category_tag WHERE label LIKE 'BG43b %' || $1",

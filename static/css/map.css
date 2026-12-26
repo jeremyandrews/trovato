@@ -1,7 +1,7 @@
-/* What a map draws of its start and the driving routes from it
-   (docs/design/display.md, "Driving routes"; static/js/behaviours/map.js).
-   Attached with Leaflet's stylesheet, only on a page with a map: the rest of
-   a map's styles, the list a page shows without script among them, are in
+/* What the script draws on a map: its places' pins and popups, its start and
+   the driving routes from it (docs/design/display.md, "Maps" and "Driving
+   routes"; static/js/behaviours/map.js). Attached with Leaflet's stylesheet,
+   only on a page with a map: the list a page shows without script is in
    base.css. */
 .map__time { color: var(--gray-700, #374151); }
 
@@ -66,3 +66,48 @@
 
 /* Clear of the popup's close button. */
 .map__popup .map__time { display: block; margin-block-end: 0.5rem; padding-inline-end: 1rem; color: #374151; font-size: 0.875rem; }
+
+/* A marker: a round 32 px button on its place, its number on it when it
+   has one, else a dot. */
+.map__pin { background: none; border: 0; }
+
+.map__marker {
+    display: grid;
+    place-items: center;
+    inline-size: 32px;
+    block-size: 32px;
+    padding: 0;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    background: var(--primary, #1d4ed8);
+    color: #fff;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+    cursor: pointer;
+}
+
+.map__marker::before {
+    content: "";
+    inline-size: 10px;
+    block-size: 10px;
+    border-radius: 50%;
+    background: #fff;
+}
+
+.map__marker--numbered::before { content: none; }
+
+.map__marker-number {
+    font-size: 0.875rem;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.map__marker:focus-visible {
+    outline: 3px solid #111827;
+    outline-offset: 2px;
+}
+
+.map__marker[aria-expanded="true"] { background: #111827; }
+
+.map__popup .look-maps { display: block; }
+.map__popup .look-maps__menu { box-shadow: none; border: 0; padding: 0; }
+.map__popup-name { margin: 0; font-weight: 600; }

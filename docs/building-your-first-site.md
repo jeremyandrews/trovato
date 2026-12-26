@@ -86,7 +86,9 @@ A top-level menu entry from any plugin appears in the navigation bar, sorted by 
 The navigation also shows account links:
 - **Logged in as {name}**, **Profile** and **Logout** for signed-in users, and **Admin** for those who may use the admin area
 - **Login** for anonymous visitors
-- any plugin entries registered under `/user`, and the site's `user` menu
+- any plugin entries registered under `/user`, and the site's `account` menu
+
+Four more menus are ready and show from their first link: **Social links**, **Legal** and **Utility** in tiles of their own, and **Footer**. [Regions and tiles](regions.md#menus) says where each goes and how to make a menu of your own.
 
 ## 7. Documentation sites
 

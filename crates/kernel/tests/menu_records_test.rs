@@ -213,13 +213,18 @@ async fn network_person(permissions: &[&str]) -> (String, Uuid) {
     (name, id)
 }
 
-/// The names of the menus `tenant` has a record of, in order.
+/// The names of the menus `tenant` has a record of, in order, besides the
+/// standard ones a new site has a tile for from the start.
 async fn records(db: &PgPool, tenant: Uuid) -> Vec<String> {
-    sqlx::query_scalar("SELECT name FROM menu WHERE tenant_id = $1 ORDER BY name COLLATE \"C\"")
-        .bind(tenant)
-        .fetch_all(db)
-        .await
-        .expect("read the menu records")
+    sqlx::query_scalar(
+        "SELECT name FROM menu WHERE tenant_id = $1 \
+         AND name NOT IN ('footer', 'social', 'legal', 'utility', 'account') \
+         ORDER BY name COLLATE \"C\"",
+    )
+    .bind(tenant)
+    .fetch_all(db)
+    .await
+    .expect("read the menu records")
 }
 
 /// A menu's label and description.
@@ -840,11 +845,12 @@ fn the_upgrade_gives_every_menu_a_record_and_loses_no_link() {
 
         let all_links = "SELECT to_jsonb(m) FROM menu_link m ORDER BY id";
         let before: Vec<Value> = sqlx::query_scalar(all_links).fetch_all(pool).await.unwrap();
-        migrate(pool, None).await;
+        // That migration and none after it.
+        migrate(pool, Some(version + 1)).await;
         let after: Vec<Value> = sqlx::query_scalar(all_links).fetch_all(pool).await.unwrap();
         assert_eq!(before, after);
 
-        // What later migrations seed aside, one record per site and name.
+        // One record per site and name.
         assert_eq!(records(pool, DEFAULT_TENANT_ID).await, ["docs", "main"]);
         assert_eq!(
             records(pool, sites[0]).await,
@@ -1004,7 +1010,7 @@ fn a_link_that_leaves_the_site_is_drawn_as_written() {
         let page = Browser::anonymous(&a.host).page("/").await;
         // Past the site's name in the header, which links to `/` as well.
         let page = page
-            .split("tile-menu__list")
+            .split("main-nav__list")
             .nth(1)
             .expect("the menu's tile");
         for path in [
@@ -1379,7 +1385,8 @@ fn menus_and_their_tiles_move_to_a_clean_site_unchanged() {
             both.push(rows);
         }
         assert_eq!(both[0], both[1]);
-        assert_eq!(both[0].len(), 3);
+        // The six standard menus and the two made here.
+        assert_eq!(both[0].len(), 8);
         let shape = |rows: Vec<(String, String, Option<Uuid>)>| -> Vec<(String, String, bool)> {
             rows.into_iter()
                 .map(|(title, path, parent)| (title, path, parent.is_some()))
