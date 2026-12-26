@@ -834,6 +834,7 @@ async fn insert_plan_alias(app: &common::TestApp, stage: Uuid, source: &str, ali
 
 /// Insert a menu link to `path` in menu `menu` on `stage`.
 async fn insert_plan_menu_link(app: &common::TestApp, stage: Uuid, menu: &str, path: &str) -> Uuid {
+    common::defer_menu_cleanup(&app.db, menu);
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
     sqlx::query(

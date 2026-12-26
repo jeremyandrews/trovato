@@ -1303,14 +1303,18 @@ fn an_old_menu_link_no_form_would_take_comes_back() {
         let app = shared_app().await;
         let owned = Owned::new(&app.db);
         let cookies = publisher(app, &owned).await;
-        let link = insert_link(&app.db, LIVE_STAGE_ID, "/bg100-old", "BG100 old link").await;
+        let first = format!("/bg100-old-{}", Uuid::now_v7().simple());
+        let link = insert_link(&app.db, LIVE_STAGE_ID, &first, "BG100 old link").await;
+        // An address of its own: another run of this test may be on the database.
+        let old = format!("tel:{link}");
         let mut tx = app.db.begin().await.unwrap();
         sqlx::query("SELECT set_config('trovato.restoring_menu_link', 'on', TRUE)")
             .execute(&mut *tx)
             .await
             .unwrap();
-        sqlx::query("UPDATE menu_link SET path = 'tel:+3905500000' WHERE id = $1")
+        sqlx::query("UPDATE menu_link SET path = $2 WHERE id = $1")
             .bind(link)
+            .bind(&old)
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -1329,7 +1333,7 @@ fn an_old_menu_link_no_form_would_take_comes_back() {
         let published = owned.publish(publish(app, &cookies, stage.id).await);
         assert_eq!(path().await, None);
         owned.publish(undo_clean(app, &cookies, published).await);
-        assert_eq!(path().await.as_deref(), Some("tel:+3905500000"));
+        assert_eq!(path().await.as_deref(), Some(old.as_str()));
     });
 }
 
