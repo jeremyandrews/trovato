@@ -2633,7 +2633,7 @@ pub async fn resolve_gather_reference_with(
         // Only a `from` argument reads the page's item; without one the
         // gather runs as it always has, with no current item.
         current_item_id: if reads_item { item.id } else { None },
-        current_item_fields: reads_item.then(|| serde_json::Value::Object(from_values)),
+        current_item_fields: reads_item.then_some(serde_json::Value::Object(from_values)),
         language: None,
         ..Default::default()
     };
