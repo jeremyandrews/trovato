@@ -767,6 +767,7 @@ async fn execute_batch(
                 .execute(&mut **tx)
                 .await
                 .context("failed to delete staged items")?;
+            crate::content::comment_kind::release_hosts(tx, &ids).await?;
             debug!(rows = %deleted.rows_affected(), "deleted items");
             clear_records(tx, source, "item", &ids).await?;
             counts.items_deleted += ids.len() as i64;
@@ -855,7 +856,9 @@ async fn execute_batch(
 /// was, read first): the stage's unique claims become Live's, and a value
 /// the published revision dropped is released unless another stage's
 /// revision of the item still holds it. A publish never fails on uniqueness:
-/// the stage claimed its values when it saved them.
+/// the stage claimed its values when it saved them. A status only a comment has
+/// (2 or 3), which older revisions of other items may hold, is unpublished, as
+/// it was read ([`crate::content::kind::status_of_item`]).
 async fn publish_revisions(
     tx: &mut Transaction<'_, Postgres>,
     source: Uuid,
@@ -883,7 +886,8 @@ async fn publish_revisions(
     .into_iter()
     .collect();
     let rows = sqlx::query(
-        "UPDATE item i SET current_revision_id = r.id, title = r.title, status = r.status, \
+        "UPDATE item i SET current_revision_id = r.id, title = r.title, \
+         status = CASE WHEN i.kind <> 1 AND r.status IN (2, 3) THEN 0 ELSE r.status END, \
          fields = r.fields, changed = $1 \
          FROM unnest($2::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
          JOIN item_revision r ON r.id = s.revision_id AND r.item_id = s.item_id \

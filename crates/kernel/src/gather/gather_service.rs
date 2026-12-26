@@ -2184,8 +2184,17 @@ impl GatherService {
                     .kinds
                     .iter()
                     .any(|k| k == crate::content::kind::MEDIA_KIND);
-                Self::page_path(&mut tx, items, &viewer, stage_aware, lists_media, stage_ids)
-                    .await?
+                let published_only = builder.scan_reads_published_only();
+                Self::page_path(
+                    &mut tx,
+                    items,
+                    &viewer,
+                    published_only,
+                    stage_aware,
+                    lists_media,
+                    stage_ids,
+                )
+                .await?
             }
             _ => access::PagePath::Scan,
         };
@@ -2690,12 +2699,13 @@ impl GatherService {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         items: &ItemService,
         viewer: &UserContext,
+        published_only: bool,
         stage_aware: bool,
         lists_media: bool,
         stage_ids: &[Uuid],
     ) -> Result<access::PagePath> {
         let plugins_vote = items.plugins_vote_on_access();
-        let needs_stages = !plugins_vote
+        let needs_stages = !(plugins_vote && access::votes_count(viewer, published_only))
             && stage_aware
             && !viewer.is_admin()
             && stage_ids.iter().any(|id| *id != LIVE_STAGE_ID);
@@ -2706,6 +2716,7 @@ impl GatherService {
         };
         Ok(access::PagePath::choose(
             plugins_vote,
+            published_only,
             stage_aware,
             lists_media,
             viewer,
