@@ -2119,7 +2119,9 @@ pub fn without_jit(config: &mut Config) {
 }
 
 /// An app where a plugin votes on item access, so a gather's page is read by
-/// the access scan: with none it is one count and one page query (B507). The
+/// the access scan: with none it is one count and one page query (B507), as it
+/// is here for an anonymous visitor who holds `access content` and to whom
+/// nothing opens a draft (B636a). A test of the scan reads as someone else. The
 /// fixture, the only plugin loaded, votes on types of its own. One app for the
 /// binary.
 pub async fn scanning_app() -> &'static TestApp {
