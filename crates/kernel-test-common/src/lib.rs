@@ -20,6 +20,7 @@
 pub mod background_flood;
 pub mod import_fixture;
 pub mod migrated_db;
+pub mod own_site;
 pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;
@@ -406,10 +407,12 @@ const DIRECT_POOL_SIZE: u32 = 5;
 const SHARED_POOL_SIZE: u32 = 25;
 
 /// The Redis databases kept for tests that need one to themselves, which
-/// `REDIS_URL` may therefore not name. `zz_operator_cli_test` empties 6 to 10,
+/// `REDIS_URL` may therefore not name. `zz_operator_cli_test` empties 6 to 9,
 /// the scale measurements of `tenant_isolation_test` 11, 14 and 15, and the
-/// performance site 13, 14 and 15; `cache_test` deletes its own keys from 12.
-/// `scripts/test-all.sh` keeps its lanes below them.
+/// performance site 13, 14 and 15; `cache_test` deletes its own keys from 12;
+/// and 10 is the quiet database (`own_site::QUIET_REDIS_DB`), which servers
+/// that must hear no cache generation bump read and nothing writes a
+/// generation to. `scripts/test-all.sh` keeps its lanes below them.
 const RESERVED_REDIS_DATABASES: std::ops::RangeInclusive<i64> = 6..=15;
 
 /// Refuse a suite whose `REDIS_URL` names a database kept for one test.
