@@ -592,7 +592,16 @@ fn a_hidden_route_never_reaches_the_page() {
         let id = gather(app, &marker, routed()).await;
         let html = get(app, &format!("/gather/{id}")).await;
         assert_eq!(lists(&html)[0].1.len(), 4, "every card stays");
-        for hidden in ["47.65", "8.76", "2 h 12 min", "2 h 13 min", "98"] {
+        // The distance as the card's text and its data would say it: two digits
+        // alone are in any random id.
+        for hidden in [
+            "47.65",
+            "8.76",
+            "2 h 12 min",
+            "2 h 13 min",
+            "98 km",
+            "distance=\"98\"",
+        ] {
             assert!(!html.contains(hidden), "{hidden} is in the page source");
         }
         assert!(
@@ -619,5 +628,7 @@ fn a_hidden_route_never_reaches_the_page() {
             .unwrap();
         let html = String::from_utf8_lossy(&bytes);
         assert_eq!(html.matches("data-route=\"").count(), 4, "all of them");
+        assert!(html.contains("About 2 h 14 min by car, 98 km"));
+        assert!(html.contains("data-route-distance=\"98\""));
     });
 }
