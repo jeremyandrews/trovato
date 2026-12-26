@@ -179,25 +179,26 @@ back() {
     docker exec -i -e PGUSER=trovato -e PGPASSWORD=trovato -e LIVE_HOST=127.0.0.1 -e COPY_HOST=127.0.0.1 -e DB_NAME=site -e COPY_DB=copy -e SITE=site -e WANT_SITE="${WANT_SITE:-site}" \
         "$ID-pg" bash -s -- "$@" <"$HERE/restore-site.sh" >"$WORK/out" 2>&1
 }
+# The four items are the two pages and the media items of the two files they use.
 state() { site_sql -c "SELECT (SELECT count(*) FROM item WHERE title = 'spoiled'), to_regclass('went_wrong') IS NOT NULL, (SELECT count(*) FROM erased_account), (SELECT count(*) FROM mail_outbox WHERE status = 'queued')"; }
 if back replace "then"; then bad "restore-site.sh replaced data with no dump"; else ok "restore-site.sh changes nothing without a dump"; fi
 back dump && ok "it dumps the copy and the site" || { bad "the dump failed"; cat "$WORK/out"; }
 if WANT_SITE=other back replace "then"; then bad "it replaced another site's data than the one named"; else ok "it refuses another site than the one it can log in to"; fi
 says "and says which it works on" 'this pod works on site, not other'
-[[ "$(state)" == "2|t|1|1" ]] && ok "and touched nothing" || bad "the refused replace changed something ($(state))"
+[[ "$(state)" == "4|t|1|1" ]] && ok "and touched nothing" || bad "the refused replace changed something ($(state))"
 docker exec -d "$ID-pg" psql -U trovato -d site -c "SELECT pg_sleep(600)"
 busy() { [[ "$(site_sql -c "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'")" == 1 ]]; }
 wait_for "a connection to the site" busy
 if back replace "then"; then bad "it replaced data under a connected site"; else ok "it refuses while the site is connected"; fi
 says "and says what to do" "stop the site first \(nothing was changed\)$"
-[[ "$(state)" == "2|t|1|1" ]] && ok "and nothing changed" || bad "the refused replace changed something ($(state))"
+[[ "$(state)" == "4|t|1|1" ]] && ok "and nothing changed" || bad "the refused replace changed something ($(state))"
 site_sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'" >/dev/null
 idle() { [[ "$(site_sql -c "SELECT count(*) FROM pg_stat_activity WHERE datname = 'site' AND usename IS NOT NULL")" == 1 ]]; }
 wait_for "the site's database to be idle" idle
 back replace "then" && ok "the site gets the copy's data" || { bad "the replace failed"; cat "$WORK/out"; }
 [[ "$(state)" == "0|f|1|0" ]] && ok "the damage is gone, the erased account stays listed, no old mail waits" || bad "the site is not as it was ($(state))"
 back names && [[ "$(sort "$WORK/out" | tr '\n' ' ')" == "2026/01/private.txt 2026/01/public.txt " ]] && ok "it names the site's files" || bad "it names other files: $(cat "$WORK/out")"
-back replace now && [[ "$(state)" == "2|t|1|1" ]] && ok "and the site as it was before can be put back" || bad "the way back failed ($(state)): $(cat "$WORK/out")"
+back replace now && [[ "$(state)" == "4|t|1|1" ]] && ok "and the site as it was before can be put back" || bad "the way back failed ($(state)): $(cat "$WORK/out")"
 
 # ── restores that must fail ─────────────────────────────────────────────────
 # Each from a database of its own, beside the site's.
