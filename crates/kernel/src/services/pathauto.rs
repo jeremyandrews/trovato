@@ -264,9 +264,10 @@ pub async fn auto_alias_item(pool: &PgPool, item: &Item) -> Result<Option<String
 /// remove the pathauto pattern for the content type.
 ///
 /// The alias rewritten is the item's own on its stage and in its language
-/// when it has one, and otherwise its most recent; it is left on the item's
-/// stage and in its language, which repairs an alias an older release wrote
-/// in `en` on the live stage whatever the item's were.
+/// when it has one, and otherwise its most recent on its stage; it is left in
+/// the item's language, which repairs an alias an older release wrote in `en`
+/// whatever the item's were. A row of another stage is never taken: a
+/// stage's address is the stage's until it is published (BG15x).
 pub async fn update_alias_item(pool: &PgPool, item: &Item) -> Result<Option<String>> {
     let Some(pattern) = get_pattern(pool, &item.item_type).await? else {
         return Ok(None);
@@ -290,7 +291,6 @@ pub async fn update_alias_item(pool: &PgPool, item: &Item) -> Result<Option<Stri
         .iter()
         .find(|a| a.stage_id == item.stage_id && a.language == language)
         .or_else(|| existing.iter().find(|a| a.stage_id == item.stage_id))
-        .or_else(|| existing.first())
     else {
         // No alias exists yet — create one.
         return auto_alias_item(pool, item).await;

@@ -985,3 +985,155 @@ fn extra_addresses_keep_answering() {
         );
     });
 }
+
+/// A stage save that gives an item back Live's address leaves the stage's
+/// other addresses of the item alone: only what a revision wrote there goes.
+#[test]
+fn a_stage_keeps_its_extra_address_when_the_item_takes_lives_back() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_stage_extra").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x stage extra {token}");
+        let (live, moved, extra) = (
+            format!("/bg15x-sl-{token}"),
+            format!("/bg15x-sm-{token}"),
+            format!("/bg15x-sx-{token}"),
+        );
+        let id = page(app, &owned, &cookies, &title, &live).await;
+        // An address of the item the stage holds beside its revision's.
+        sqlx::query(
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
+             VALUES ($1, $2, $3, 'en', $4, 1, 1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(format!("/item/{id}"))
+        .bind(&extra)
+        .bind(stage)
+        .execute(&app.db)
+        .await
+        .expect("a stage's extra address");
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &moved).await;
+        set_alias(app, &cookies, id, &live).await;
+
+        assert_eq!(rows_on(app, id, stage).await, vec![extra.clone()]);
+        assert!(
+            serves(app, &cookies, &live, &title).await,
+            "Live's address again"
+        );
+        assert!(
+            serves(app, &cookies, &extra, &title).await,
+            "the stage's extra stays"
+        );
+        assert!(!serves(app, &cookies, &moved, &title).await);
+    });
+}
+
+/// The content type the pathauto test owns, and the lock on it: its pattern
+/// and its row are this test's, across processes.
+const AUTO_TYPE: &str = "bg15x_auto_page";
+static AUTO: common::SiteLock = common::SiteLock::new("bg15x_auto_page");
+
+/// A Live save of an item whose type has a pattern never takes the stage's
+/// row of its address to Live: pathauto rewrites the item's own stage only.
+#[test]
+fn pathauto_never_takes_a_stage_address_to_live() {
+    run_test(async {
+        let app = shared_app().await;
+        AUTO.hold().await;
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, $1, 'BG15x pathauto fixture', true, 'Title', 'core', '{}'::jsonb) \
+             ON CONFLICT (type) DO NOTHING",
+        )
+        .bind(AUTO_TYPE)
+        .execute(&app.db)
+        .await
+        .expect("seed the type");
+        sqlx::query(
+            "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'pathauto_patterns', $2) \
+             ON CONFLICT (tenant_id, key) DO UPDATE SET value = site_config.value || EXCLUDED.value",
+        )
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .bind(serde_json::json!({ AUTO_TYPE: "bg15x-auto/[title]" }))
+        .execute(&app.db)
+        .await
+        .expect("set the pattern");
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query(
+                "UPDATE site_config SET value = value - $1 WHERE key = 'pathauto_patterns'",
+            )
+            .bind(AUTO_TYPE)
+            .execute(&db)
+            .await
+            .ok();
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(AUTO_TYPE)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        let (name, _) = common::owned_login(app, "bg15x_auto", true).await;
+        let author = common::user_id_of(app, &name).await;
+        let owned = Owned::new(app);
+        let stage = owned.stage(app).await;
+        let token = unique();
+        // A Live item with no address of its own yet.
+        let id = owned.item(Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO item (id, type, title, status, author_id, created, changed, fields, language) \
+             VALUES ($1, $2, $3, 1, $4, 1, 1, '{}'::jsonb, 'en')",
+        )
+        .bind(id)
+        .bind(AUTO_TYPE)
+        .bind(format!("BG15x auto {token}"))
+        .bind(author)
+        .execute(&app.db)
+        .await
+        .expect("an item");
+        let user = trovato_kernel::tap::UserContext::administrator(
+            author,
+            vec!["administer site".to_string()],
+        );
+        let staged = format!("/bg15x-auto-staged-{token}");
+        let edit = |title: Option<String>| trovato_kernel::models::item::UpdateItem {
+            author_id: None,
+            created: None,
+            stage_id: None,
+            title,
+            status: None,
+            promote: None,
+            sticky: None,
+            fields: None,
+            log: None,
+        };
+        app.state
+            .items()
+            .update_addressed(
+                id,
+                edit(None),
+                None,
+                Some(stage),
+                trovato_kernel::content::item_alias::AliasWrite::Set(staged.clone()),
+                &user,
+            )
+            .await
+            .expect("the stage's address");
+        app.state
+            .items()
+            .update(id, edit(Some(format!("BG15x auto renamed {token}"))), &user)
+            .await
+            .expect("a Live save");
+
+        assert_eq!(rows_on(app, id, stage).await, vec![staged.clone()]);
+        assert!(
+            !rows_on(app, id, LIVE_STAGE_ID).await.contains(&staged),
+            "the stage's address is not Live's"
+        );
+    });
+}

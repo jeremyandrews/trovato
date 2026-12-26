@@ -120,9 +120,12 @@ BEGIN
                 VALUES (NEW.tenant_id, '*', 'alias:' || NEW.language, 'v:' || NEW.alias,
                         NEW.item_id, NULLIF(NEW.stage_id, live))
                 ON CONFLICT DO NOTHING;
+                -- Held shared until commit: a release of the key waits until
+                -- this row is visible before it decides the key is unheld.
                 SELECT u.item_id INTO holder FROM item_unique u
                 WHERE u.tenant_id = NEW.tenant_id AND u.item_type = '*'
-                  AND u.field = 'alias:' || NEW.language AND u.value_key = 'v:' || NEW.alias;
+                  AND u.field = 'alias:' || NEW.language AND u.value_key = 'v:' || NEW.alias
+                FOR SHARE;
                 EXIT WHEN holder IS NOT NULL;
             END LOOP;
             IF holder IS DISTINCT FROM NEW.item_id THEN
@@ -148,6 +151,14 @@ BEGIN
         END IF;
     END IF;
     IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.item_id IS NOT NULL THEN
+        -- The key first, so a write that claims it (and holds it shared)
+        -- has committed before the check below, which reads a snapshot of
+        -- its own and so sees that write's row.
+        PERFORM 1 FROM item_unique u
+        WHERE u.tenant_id = OLD.tenant_id AND u.item_type = '*'
+          AND u.field = 'alias:' || OLD.language AND u.value_key = 'v:' || OLD.alias
+          AND u.item_id = OLD.item_id
+        FOR UPDATE;
         DELETE FROM item_unique u
         WHERE u.tenant_id = OLD.tenant_id AND u.item_type = '*'
           AND u.field = 'alias:' || OLD.language AND u.value_key = 'v:' || OLD.alias

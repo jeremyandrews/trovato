@@ -150,7 +150,10 @@ pub async fn write(
     }
 }
 
-/// The item's newest row on `stage` in its language: `(id, alias)`.
+/// The item's newest row on `stage` in its language: `(id, alias)`. On a
+/// stage other than the item's own, only a row a revision wrote there
+/// (`revision_id` set) is the item's address; another is an extra address
+/// of the stage, left alone.
 async fn row_on(
     conn: &mut PgConnection,
     holder: Holder<'_>,
@@ -159,11 +162,13 @@ async fn row_on(
     sqlx::query_as(
         "SELECT id, alias FROM url_alias \
          WHERE item_id = $1 AND language = $2 AND stage_id = $3 \
+         AND (stage_id = $4 OR revision_id IS NOT NULL) \
          ORDER BY created DESC, id DESC LIMIT 1",
     )
     .bind(holder.id)
     .bind(holder.language)
     .bind(stage)
+    .bind(holder.row_stage)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item's address")
@@ -270,15 +275,20 @@ async fn set_pending(
     }
 }
 
-/// Remove the item's rows on `stage` in its language.
+/// Remove the item's rows on `stage` in its language: on another stage than
+/// its own, only those a revision wrote there ([`row_on`]).
 async fn clear_on(conn: &mut PgConnection, holder: Holder<'_>, stage: Uuid) -> Result<()> {
-    sqlx::query("DELETE FROM url_alias WHERE item_id = $1 AND language = $2 AND stage_id = $3")
-        .bind(holder.id)
-        .bind(holder.language)
-        .bind(stage)
-        .execute(&mut *conn)
-        .await
-        .context("failed to remove the item's address")?;
+    sqlx::query(
+        "DELETE FROM url_alias WHERE item_id = $1 AND language = $2 AND stage_id = $3 \
+         AND (stage_id = $4 OR revision_id IS NOT NULL)",
+    )
+    .bind(holder.id)
+    .bind(holder.language)
+    .bind(stage)
+    .bind(holder.row_stage)
+    .execute(&mut *conn)
+    .await
+    .context("failed to remove the item's address")?;
     Ok(())
 }
 
@@ -294,7 +304,8 @@ async fn record_deletion(
         "INSERT INTO stage_deletion \
              (stage_id, entity_type, entity_id, deleted_at, deleted_by, base_version) \
          SELECT $1, 'url_alias', t.id::text, $3, $4, \
-                md5((to_jsonb(t) - 'stage_id' - 'changed' - 'created')::text) \
+                md5((to_jsonb(t) - 'stage_id' - 'changed' - 'created' - 'item_id' \
+                     - 'revision_id')::text) \
          FROM url_alias t WHERE t.id = $2 \
          ON CONFLICT (stage_id, entity_type, entity_id) DO NOTHING",
     )

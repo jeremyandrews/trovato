@@ -267,8 +267,13 @@ impl UrlAlias {
             SELECT a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed,
                    (a.alias = ANY($1)) AS exact,
                    (SELECT o.alias FROM url_alias o
-                     WHERE o.source = a.source AND o.stage_id = a.stage_id AND o.language = $3 /*TENANT_O*/
-                     ORDER BY o.created DESC, o.id DESC LIMIT 1) AS own_alias
+                     WHERE o.source = a.source AND o.language = $3
+                       AND (o.stage_id = $4
+                            OR (o.stage_id = a.stage_id AND NOT EXISTS (
+                                  SELECT 1 FROM stage_deletion d
+                                  WHERE d.stage_id = $4 AND d.entity_type = 'url_alias'
+                                    AND d.entity_id = o.id::text))) /*TENANT_O*/
+                     ORDER BY (o.stage_id = $4) DESC, o.created DESC, o.id DESC LIMIT 1) AS own_alias
             FROM url_alias a
             WHERE (a.alias = ANY($1) OR lower(a.alias) = lower($2))
               AND (a.stage_id = $4
@@ -318,8 +323,13 @@ impl UrlAlias {
             SELECT a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed,
                    TRUE AS exact,
                    (SELECT o.alias FROM url_alias o
-                     WHERE o.source = a.source AND o.stage_id = a.stage_id AND o.language = $2 /*TENANT_O*/
-                     ORDER BY o.created DESC, o.id DESC LIMIT 1) AS own_alias
+                     WHERE o.source = a.source AND o.language = $2
+                       AND (o.stage_id = $5
+                            OR (o.stage_id = a.stage_id AND NOT EXISTS (
+                                  SELECT 1 FROM stage_deletion d
+                                  WHERE d.stage_id = $5 AND d.entity_type = 'url_alias'
+                                    AND d.entity_id = o.id::text))) /*TENANT_O*/
+                     ORDER BY (o.stage_id = $5) DESC, o.created DESC, o.id DESC LIMIT 1) AS own_alias
             FROM url_alias a
             WHERE a.alias = ANY($1) AND a.language = ANY($3) AND a.stage_id = $4
               AND NOT EXISTS (SELECT 1 FROM stage_deletion d

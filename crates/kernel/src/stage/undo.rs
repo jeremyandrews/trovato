@@ -73,10 +73,20 @@ macro_rules! row_version {
     };
 }
 
+/// [`row_version!`] of a URL alias row: also without the item it names and the
+/// revision it indexes (BG15x), which follow from its `source` and from the
+/// item's saves. A row's version is what it was before they were added, so a
+/// deletion record or publish record made before the upgrade still matches.
+macro_rules! alias_row_version {
+    () => {
+        "md5((to_jsonb(t) - 'stage_id' - 'changed' - 'created' - 'item_id' - 'revision_id')::text)"
+    };
+}
+
 /// The Live URL alias rows `$2` of site stage `$1`, with their versions.
 pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
     "SELECT t.id, ",
-    row_version!(),
+    alias_row_version!(),
     " AS version, t.alias AS label, t.changed FROM url_alias t \
      WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
@@ -275,7 +285,7 @@ async fn version_of(conn: &mut PgConnection, entity: &str, id: Uuid) -> Result<O
     let sql = if entity == URL_ALIAS {
         concat!(
             "SELECT ",
-            row_version!(),
+            alias_row_version!(),
             " FROM url_alias t WHERE t.id = $1"
         )
     } else {

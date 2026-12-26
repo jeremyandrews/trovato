@@ -204,6 +204,22 @@ async fn run(database: &str) {
     }
 
     let before = rows(&pool).await;
+    // Each row's version as a stage's deletion record or a publish record
+    // took it (`stage::undo`), before the new columns.
+    let versions = |sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Uuid, String)>(sql)
+                .fetch_all(&pool)
+                .await
+                .expect("read the versions")
+        }
+    };
+    let versions_before = versions(
+        "SELECT t.id, md5((to_jsonb(t) - 'stage_id' - 'changed' - 'created')::text) \
+         FROM url_alias t ORDER BY t.id",
+    )
+    .await;
     let aliases: Vec<String> = before.iter().map(|r| r.2.clone()).collect();
     let answered = answers(&pool, &aliases).await;
 
@@ -214,6 +230,15 @@ async fn run(database: &str) {
         .expect("this migration and the rest");
 
     assert_eq!(rows(&pool).await, before, "no row is changed or lost");
+    assert_eq!(
+        versions(
+            "SELECT t.id, md5((to_jsonb(t) - 'stage_id' - 'changed' - 'created' - 'item_id' \
+             - 'revision_id')::text) FROM url_alias t ORDER BY t.id",
+        )
+        .await,
+        versions_before,
+        "a row's version is what a record made before the upgrade holds"
+    );
     assert_eq!(
         answers(&pool, &aliases).await,
         answered,
