@@ -782,7 +782,10 @@ mod tests {
         assert!(!is_requested_original(&tree, true));
         assert!(is_served_original_path(&tree, false));
         assert!(is_requested_original(&tree, false));
-        assert!(is_requested_original(&format!("{site}/2026/photo.jpg"), true));
+        assert!(is_requested_original(
+            &format!("{site}/2026/photo.jpg"),
+            true
+        ));
         assert!(!is_requested_original("a/../b", false));
         assert!(!is_requested_original("file..name.txt", false));
     }
