@@ -736,32 +736,27 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
 
 /// A gather's `canonical_url` adds a redirect on the site it is made on, and
 /// deleting the gather leaves the redirect; the removal of an own site takes
-/// it, so the counted test leaves no rows behind on a database whose redirects
-/// table carries the sites' rows.
+/// the site's redirects with it. The row is the one `sync_canonical_redirect`
+/// writes, made here directly: a gather of this test would put its redirect
+/// back whenever another test's cache clear reloaded the gathers while it was
+/// being removed.
 #[test]
-fn an_own_sites_gather_redirect_goes_with_the_site() {
+fn an_own_sites_redirects_go_with_the_site() {
     common::ensure_plugin_tables(host_app(), "trovato_redirects");
     let tenant = std::sync::Arc::new(std::sync::Mutex::new(None));
     let made = tenant.clone();
     run_test(async move {
         let site = own_site("b575-redirect").await;
-        let app = host_app();
-        let query_id = site
-            .within(gather(
-                app,
-                &format!("nosuchtitle{}", stamp()),
-                serde_json::json!({}),
-            ))
-            .await;
-        let redirects: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM redirect WHERE tenant_id = $1 AND source = $2",
+        sqlx::query(
+            "INSERT INTO redirect (source, destination, status_code, language, tenant_id) \
+             VALUES ($1, $2, 301, 'en', $3)",
         )
+        .bind(format!("/gather/b575_redirect_{}", stamp()))
+        .bind("/b575-redirect")
         .bind(site.tenant)
-        .bind(format!("/gather/{query_id}"))
-        .fetch_one(&app.db)
+        .execute(&host_app().db)
         .await
-        .unwrap();
-        assert_eq!(redirects, 1, "setup: the gather's canonical URL redirects");
+        .expect("a redirect on the site");
         *made.lock().unwrap() = Some(site.tenant);
     });
     let tenant = tenant.lock().unwrap().expect("the site was made");
