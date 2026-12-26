@@ -11,10 +11,13 @@ A site's `file` record is now read from and stored at `{site}/{path}` and keeps
 the content that names it still works and two sites may each serve
 `/files/kt/logo.png` from their own bytes. Serving finds a file by storage key
 or by public path within the request's site in the one statement it ran before.
-Derivatives of a site's files are written under `{site}/styles/`. `trovato
-config export --site` writes each file's URI and public path, and `config
-import --site` keeps them for a file it creates, under the importing site's
-prefix. A path with no `file_managed` row is served on `NETWORK_HOST` only; a
+Derivatives of a site's files are written under `{site}/styles/`, and go when
+their original is deleted. A write that names a site's file by its public path
+is held to the file access check as one naming its key. `trovato config export
+--site` writes each file's URI and public path, and `config import --site`
+keeps them for a file it creates, under the importing site's prefix, taking a
+URI only where nothing is stored; a restore into another site keeps every
+`/files/...` URL its content names. A path with no `file_managed` row is served on `NETWORK_HOST` only; a
 site's host serves only its own registered files. A single site install is
 unchanged.
 
