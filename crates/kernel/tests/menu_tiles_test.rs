@@ -452,10 +452,6 @@ fn a_new_site_shows_each_standard_menu_from_its_first_link() {
         assert!(page.contains("class=\"main-nav"), "{page}");
         assert!(!page.contains("tile__title\">Main menu"), "{page}");
         assert!(bar.contains("aria-label=\"Main menu\""), "{bar}");
-        assert!(
-            page.contains("<h2 class=\"visually-hidden\">Main menu</h2>"),
-            "{page}"
-        );
         assert_eq!(count(&page, "/user/login"), 1, "{page}");
         // The header has nothing left to fold, so it has no second button.
         assert!(!page.contains("class=\"site-nav__toggle\""), "{page}");

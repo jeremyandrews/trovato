@@ -773,6 +773,15 @@ button.form-submit {
     text-align: start;
 }
 
+/* The standard menus stand under the centred name and in the centred foot. */
+.main-nav__list {
+    justify-content: center;
+}
+
+.site-footer .menu-tile {
+    text-align: center;
+}
+
 .footer-nav {
     display: flex;
     flex-wrap: wrap;

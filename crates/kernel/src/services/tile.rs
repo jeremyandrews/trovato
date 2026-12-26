@@ -353,7 +353,7 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
                 return render_docs_tile(tile, display, render);
             }
             Some(display) if super::standard_menus::is_display(display) => {
-                return render_standard_menu(tile, display, title, render);
+                return render_standard_menu(tile, display, render);
             }
             _ => render_menu_tile(tile, render),
         },
@@ -957,7 +957,6 @@ fn render_menu_tile(tile: &Tile, render: &TileRenderContext<'_>) -> String {
 fn render_standard_menu(
     tile: &Tile,
     display: &str,
-    title: Option<u8>,
     render: &TileRenderContext<'_>,
 ) -> Option<String> {
     let menu = super::standard_menus::menu_of(&tile.config);
@@ -988,8 +987,6 @@ fn render_standard_menu(
     }
     context.insert("tile", tile);
     context.insert("menu_name", menu);
-    // A heading's level, or none: then the label is the `nav`'s own name.
-    context.insert("title_level", &title);
     if display == "social_nav" {
         context.insert("links", &super::social_icons::with_icons(&links));
     } else {

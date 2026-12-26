@@ -141,7 +141,7 @@ link = [
 name = "social"
 link = [
   { title = "Mastodon", path = "https://mastodon.social/" },
-  { title = "Instagram", path = "https://www.instagram.com/" },
+  { title = "YouTube", path = "https://www.youtube.com/" },
   { title = "Harbour radio", path = "https://radio.demo.test/" },
 ]
 

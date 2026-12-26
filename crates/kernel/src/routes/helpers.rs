@@ -783,12 +783,13 @@ fn merge_assets_with(
     tiles: Option<&crate::display::map::MapTiles>,
     versioned: &dyn Fn(&str) -> String,
 ) {
-    use crate::display::behaviour::{Behaviour, MAP_LEAFLET, MAP_SCRIPT};
+    use crate::display::behaviour::{Behaviour, LIGHTBOX_SCRIPT, MAP_LEAFLET, MAP_SCRIPT};
     if stylesheets.is_empty() && scripts.is_empty() {
         return;
     }
     // A module address, its version `?v=…` aside, that is the map's.
-    let is_map = |address: &String| address.split('?').next() == Some(MAP_SCRIPT.as_str());
+    let is_module = |address: &String, module: &str| address.split('?').next() == Some(module);
+    let is_map = |address: &String| is_module(address, &MAP_SCRIPT);
     let current = |context: &mut tera::Context, key: &str| -> Vec<String> {
         context
             .remove(key)
@@ -810,6 +811,12 @@ fn merge_assets_with(
     }
     for item in stylesheets {
         add(&mut sheets, item);
+    }
+    if modules.iter().any(|m| is_module(m, &LIGHTBOX_SCRIPT)) {
+        let used = [Behaviour::Lightbox].into_iter().collect();
+        for item in crate::display::behaviour::stylesheets(&used) {
+            add(&mut sheets, &item);
+        }
     }
     if modules.iter().any(is_map) {
         match tiles {
@@ -2549,7 +2556,10 @@ mod tests {
                 list(&context, "display_behaviours"),
                 ["/static/js/behaviours/lightbox.js?v=1"]
             );
-            assert!(context.get("page_stylesheets").is_none());
+            assert_eq!(
+                list(&context, "page_stylesheets"),
+                ["/static/css/lightbox.css?v=1"]
+            );
             assert!(context.get("map_tiles").is_none());
             axum::response::Response::new(axum::body::Body::empty())
         })

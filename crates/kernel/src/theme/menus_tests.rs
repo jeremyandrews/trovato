@@ -66,7 +66,6 @@ fn every_theme_supports_the_standard_menus() {
                 &format!("elements/tile--{}.html", menu.display),
                 json!({
                     "tile": { "machine_name": menu.tile, "label": menu.label },
-                    "title_level": 2,
                     "menu_name": menu.menu,
                     "links": [
                         { "title": "Here", "path": "/here", "active": true, "children": [] },

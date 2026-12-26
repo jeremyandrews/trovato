@@ -4,13 +4,10 @@
 #}
 
 {#
-  The opening tag of a menu's `nav`, named by the tile's label, after the
-  tile's title as a heading only a screen reader meets.
+  The opening tag of a menu's `nav`. The tile's title is its name, for a
+  screen reader only, and no heading beside it would say it twice.
 #}
-{% macro open(tile, title_level, class, id="") %}
-{%- if title_level %}
-<h{{ title_level }} class="visually-hidden">{{ t(s=tile.label) }}</h{{ title_level }}>
-{%- endif %}
+{% macro open(tile, class, id="") %}
 <nav class="{{ class }}"{% if id %} id="{{ id }}"{% endif %} aria-label="{{ t(s=tile.label) }}">
 {% endmacro %}
 

@@ -5,13 +5,12 @@
   (`site_logout_form`). Override it for one tile with
   `elements/tile--account_nav--{machine_name}.html`.
 
-  Given: `tile` (the tile row), `title_level` (its title's heading level, or
-  null), `menu_name`, `links` and `account_entries` (each a menu as a tree),
+  Given: `tile` (the tile row), `menu_name`, `links` and `account_entries` (each a menu as a tree),
   `user_authenticated`, `user_name`, `user_can_access_admin` and
   `language_prefix`.
 #}
 {% import "macros/standard_menu.html" as standard %}
-{{ standard::open(tile=tile, title_level=title_level, class="menu-row account-nav") }}
+{{ standard::open(tile=tile, class="menu-row account-nav") }}
 <ul>
 {%- if user_authenticated %}
 {%- if user_name %}
