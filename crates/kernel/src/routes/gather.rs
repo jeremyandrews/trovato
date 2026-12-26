@@ -1173,6 +1173,7 @@ pub async fn run_gather(
         let own = std::mem::take(&mut definition.to_mut().sorts);
         let sorts = &mut definition.to_mut().sorts;
         sorts.push(crate::gather::QuerySort {
+            as_listed: false,
             table_alias: None,
             field: sort.field.clone(),
             direction: sort.direction.clone(),

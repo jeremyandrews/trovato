@@ -225,6 +225,7 @@ fn gather_over_stamp(seed: &Seed, id: &str, kinds: Option<Vec<&str>>) -> GatherQ
             widget: Default::default(),
         }],
         sorts: vec![QuerySort {
+            as_listed: false,
             table_alias: None,
             field: "created".to_string(),
             direction: SortDirection::Desc,

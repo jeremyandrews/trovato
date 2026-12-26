@@ -60,6 +60,7 @@ fn item_gather_order() -> &'static [OrderTerm] {
         let definition = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 field: "created".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,

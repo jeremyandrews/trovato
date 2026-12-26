@@ -61,6 +61,7 @@ fn definition(marker: &str) -> QueryDefinition {
             widget: Default::default(),
         }],
         sorts: vec![QuerySort {
+            as_listed: false,
             table_alias: None,
             field: "fields.field_city".to_string(),
             direction: SortDirection::Asc,
@@ -280,6 +281,7 @@ fn a_page_read_while_rows_commit_keeps_its_rows() {
         };
         let mut definition = definition(&marker);
         definition.sorts = vec![QuerySort {
+            as_listed: false,
             table_alias: None,
             field: "created".to_string(),
             direction: SortDirection::Desc,

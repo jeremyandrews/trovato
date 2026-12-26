@@ -374,6 +374,15 @@ impl ComponentRegistry {
                 &mut errors,
             );
         }
+        // The references one page may hold: past either limit the page
+        // would draw without some of them, so the save says so instead.
+        if let Ok(parsed) =
+            serde_json::from_value::<crate::content::page_builder::PuckPage>(page.clone())
+        {
+            for message in crate::content::page_builder::reference_limit_errors(&parsed, self) {
+                errors.push(page_error(&message));
+            }
+        }
         errors
     }
 

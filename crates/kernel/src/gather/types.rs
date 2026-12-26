@@ -345,6 +345,46 @@ impl QueryDefinition {
                 .any(|r| r.conditions.iter().any(names_item))
     }
 
+    /// The arguments this gather declares: every name a filter (top level
+    /// or grouped) reads as [`ContextualValue::UrlArg`]. What a page builder
+    /// gather reference may give it (B540).
+    pub fn declared_arguments(&self) -> std::collections::BTreeSet<String> {
+        self.all_filters()
+            .into_iter()
+            .filter_map(|filter| match &filter.value {
+                FilterValue::Contextual(ContextualValue::UrlArg(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The ids an "as listed" sort orders by: the values of the first top
+    /// level `id` "in" filter on the base table, in their order, once each.
+    /// `None` when the gather has no such filter; read after contextual
+    /// values are resolved, so a contextual list gives its resolved ids.
+    pub fn listed_ids(&self) -> Option<Vec<Uuid>> {
+        let filter = self.filters.iter().find(|f| {
+            f.field == "id" && f.operator == FilterOperator::In && f.table_alias.is_none()
+        })?;
+        let mut seen = std::collections::HashSet::new();
+        Some(
+            filter
+                .value
+                .as_uuid_list()
+                .into_iter()
+                .filter(|id| seen.insert(*id))
+                .collect(),
+        )
+    }
+
+    /// Whether the gather has the `id` "in" filter an "as listed" sort reads
+    /// ([`Self::listed_ids`]), its values fixed or contextual.
+    pub fn has_listed_ids(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| f.field == "id" && f.operator == FilterOperator::In && f.table_alias.is_none())
+    }
+
     /// Every filter, top level and grouped, to rewrite in place.
     pub fn all_filters_mut(&mut self) -> Vec<&mut QueryFilter> {
         let mut out: Vec<&mut QueryFilter> = self.filters.iter_mut().collect();
@@ -862,6 +902,13 @@ pub struct QuerySort {
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_alias: Option<String>,
+
+    /// Order by position in the gather's `id` "in" filter values (fixed or
+    /// contextual) rather than by the field's value: a hand picked list in
+    /// the order its editor chose. Only with `field: "id"`; a gather with no
+    /// such filter is refused at save (`GatherService::validate_definition`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_listed: bool,
 }
 
 /// Sort direction.
@@ -2201,6 +2248,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,

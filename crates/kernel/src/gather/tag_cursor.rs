@@ -121,6 +121,7 @@ pub(crate) fn plan(
             && s.direction == SortDirection::Desc
             && s.table_alias.is_none()
             && s.nulls.is_none()
+            && !s.as_listed
     };
     let sorted = match definition.sorts.as_slice() {
         [created] => newest_first("created", created),

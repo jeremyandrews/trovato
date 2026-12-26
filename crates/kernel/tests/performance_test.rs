@@ -1535,6 +1535,7 @@ fn lens_listing(query_id: &str, items: u32, feed: &str) -> trovato_kernel::gathe
                 .expect("status filter"),
             ],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,

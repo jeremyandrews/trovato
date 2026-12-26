@@ -134,6 +134,7 @@ async fn sorted_titles(
             widget: Default::default(),
         }],
         sorts: vec![QuerySort {
+            as_listed: false,
             table_alias: None,
             field: sort_field.to_string(),
             direction,

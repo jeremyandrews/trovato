@@ -518,6 +518,7 @@ fn sort_on_a_wrapped_integer_field_orders_numerically() {
                 FilterValue::Null(()),
             )],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.field_weight".to_string(),
                 direction: SortDirection::Asc,

@@ -206,6 +206,7 @@ fn pagination_reports_the_true_total_across_every_page() {
             item_type: Some(ITEM_TYPE.to_string()),
             filters: vec![marker_filter(&marker)],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
@@ -401,6 +402,7 @@ fn a_plural_include_lists_a_table_of_contents_in_weight_order() {
                     base_table: "item".to_string(),
                     item_type: Some(ITEM_TYPE.to_string()),
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "fields.field_weight".to_string(),
                         direction: SortDirection::Asc,
@@ -665,6 +667,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             // The assertion below compares two rows in order; without a sort
             // the order is the plan's, and CI has seen it swap.
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Asc,
@@ -739,12 +742,14 @@ fn featured_first_works_via_sticky_then_created_random_order_has_no_variant() {
             filters: vec![marker_filter(&marker)],
             sorts: vec![
                 QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "sticky".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
                 },
                 QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,

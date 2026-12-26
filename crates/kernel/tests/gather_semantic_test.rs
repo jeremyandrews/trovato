@@ -197,6 +197,7 @@ fn id_in_rewrite_selects_only_listed_items() {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
@@ -484,6 +485,7 @@ fn semantic_relevance_order_default_and_sort_override() {
         // Explicit sort by title: alphabetical order wins over relevance.
         let sorted = QueryDefinition {
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,

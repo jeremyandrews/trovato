@@ -1172,6 +1172,7 @@ fn the_first_image_shown_is_eager_past_a_row_without_one() {
                     base_table: "item".to_string(),
                     item_type: Some(item_type.clone()),
                     sorts: vec![trovato_kernel::gather::QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "title".to_string(),
                         direction: trovato_kernel::gather::SortDirection::Asc,

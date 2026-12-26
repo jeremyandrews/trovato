@@ -10,6 +10,11 @@
     {% endfor %}
   {% elif cards %}
     {% for card in cards %}
+    {% if card.item %}
+    {# SAFE: `rendered` is the item drawn by the display plan through its lens templates, every value escaped there, and the component is sanitised again after it is drawn. #}
+    <div class="pb-card pb-card--item">{{ card.item.rendered | safe }}</div>
+    {% elif card.item_unavailable %}{# The item is gone, or not for this viewer: the card is left out. #}
+    {% else %}
     <article class="pb-card">
       {% if card.image_url and variant != "compact" %}
       <img src="{{ card.image_url }}" alt="{{ card.image_alt | default(value='') }}" class="pb-card__image" loading="lazy">
@@ -22,6 +27,11 @@
         {% endif %}
       </div>
     </article>
+    {% endif %}
     {% endfor %}
   {% endif %}
 </div>
+{% if listing %}
+{# SAFE: `html` is the gather's rows drawn through its spread by the display plan, every value escaped there, and the component is sanitised again after it is drawn. #}
+<div class="pb-cards__listing">{{ listing.html | safe }}</div>
+{% endif %}

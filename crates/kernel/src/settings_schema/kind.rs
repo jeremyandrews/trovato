@@ -123,6 +123,11 @@ pub enum FieldKind {
         /// For an item, the content type the editor searches.
         #[serde(skip_serializing_if = "Option::is_none")]
         item_type: Option<String>,
+        /// For an item, the lens it is drawn through for the template's
+        /// `rendered` (`summary` when absent), unless the component's own
+        /// `lens` field picks another.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lens: Option<String>,
     },
     /// A whole number within optional bounds, on a step from `min` (or 0).
     /// `number { integer = true }` means the same with `step = 1`.
@@ -402,6 +407,8 @@ pub struct RawField {
     limit: Option<u32>,
     #[serde(default)]
     item_type: Option<String>,
+    #[serde(default)]
+    lens: Option<String>,
     // field
     #[serde(default)]
     types: Option<Vec<String>>,
@@ -450,6 +457,7 @@ impl RawField {
         note(self.target.is_some(), "target");
         note(self.limit.is_some(), "limit");
         note(self.item_type.is_some(), "item_type");
+        note(self.lens.is_some(), "lens");
         note(self.types.is_some(), "types");
         note(self.of.is_some(), "of");
         keys
@@ -520,7 +528,10 @@ impl RawField {
             "link" => &["label_max_length"],
             "select" => &["options"],
             "list" => &["fields", "min_items", "max_items", "default_item"],
-            "reference" => &["target", "limit", "item_type"],
+            "reference" => &["target", "limit", "item_type", "lens"],
+            // A component picks the lens its item references are drawn
+            // through, so the page builder reads this display kind too.
+            "lens" if surface == Surface::PageBuilder => &[],
             "integer" if display => &["min", "max", "step"],
             "duration" if display => &["min", "max"],
             "spacing" | "aspect_ratio" | "color" | "lens" | "look" | "image_set" if display => &[],
@@ -547,7 +558,7 @@ impl RawField {
             ),
             other => bail!(
                 "field '{name}' has unknown type '{other}' (expected text, rich_text, number, \
-                 heading_level, url, image, link, select, boolean, list or reference)"
+                 heading_level, url, image, link, select, boolean, list, reference or lens)"
             ),
         };
         if let Some(key) = self.set_keys().into_iter().find(|k| !allowed.contains(k)) {
@@ -670,10 +681,19 @@ impl RawField {
                 if self.item_type.is_some() && target != ReferenceTarget::Item {
                     bail!("reference field '{name}': item_type applies to an item reference only");
                 }
+                if let Some(lens) = &self.lens {
+                    if target != ReferenceTarget::Item {
+                        bail!("reference field '{name}': lens applies to an item reference only");
+                    }
+                    if !crate::display::lens::is_lens_name(lens) {
+                        bail!("reference field '{name}': '{lens}' is not a lens name");
+                    }
+                }
                 FieldKind::Reference {
                     target,
                     limit,
                     item_type: self.item_type.clone(),
+                    lens: self.lens.clone(),
                 }
             }
             "integer" => {

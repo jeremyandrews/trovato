@@ -1042,7 +1042,8 @@ impl GatherQueryBuilder {
                 .iter()
                 .any(|r| r.mode != RelationshipMode::Exists)
             || def.sorts.iter().any(|s| {
-                s.table_alias.is_some()
+                s.as_listed
+                    || s.table_alias.is_some()
                     || s.nulls.is_some()
                     || s.field.starts_with("fields.")
                     || !is_safe_identifier(&s.field)
@@ -2241,6 +2242,16 @@ impl GatherQueryBuilder {
                 SortDirection::Desc => Order::Desc,
             };
 
+            // "As listed": each row's position in the id filter's values.
+            // With no ids to place (an empty list) the filter returns no
+            // rows, so there is nothing to order.
+            if sort.as_listed {
+                if let Some(ids) = self.definition.listed_ids().filter(|ids| !ids.is_empty()) {
+                    query.order_by_expr(self.id_position(&ids), order);
+                }
+                continue;
+            }
+
             let null_order = sort.nulls.as_ref().map(|n| match n {
                 NullsOrder::First => sea_query::NullOrdering::First,
                 NullsOrder::Last => sea_query::NullOrdering::Last,
@@ -2331,16 +2342,27 @@ impl GatherQueryBuilder {
     /// `base_table` is a trusted config/plugin-supplied identifier, quoted the
     /// same way SeaQuery quotes it elsewhere.
     fn add_relevance_order(&self, query: &mut SelectStatement, ids: &[Uuid]) {
+        query.order_by_expr(self.id_position(ids), Order::Asc);
+    }
+
+    /// `array_position(ARRAY[...]::uuid[], <base>.id)`: each row's place in
+    /// `ids`, for the relevance order and the "as listed" sort.
+    ///
+    /// # Safety (SQL)
+    ///
+    /// As [`Self::add_relevance_order`]: the ids are typed `Uuid`, whose
+    /// `Display` is hex digits and hyphens only, and `base_table` a checked
+    /// identifier.
+    fn id_position(&self, ids: &[Uuid]) -> sea_query::SimpleExpr {
         let array_literal = ids
             .iter()
             .map(|id| format!("'{id}'"))
             .collect::<Vec<_>>()
             .join(", ");
         let id_col = format!("\"{}\".\"id\"", self.definition.base_table);
-        let expr = Expr::cust(format!(
+        Expr::cust(format!(
             "array_position(ARRAY[{array_literal}]::uuid[], {id_col})"
-        ));
-        query.order_by_expr(expr, Order::Asc);
+        ))
     }
 
     /// Extract a list of strings from a FilterValue.
@@ -2523,6 +2545,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
@@ -2595,6 +2618,7 @@ mod tests {
                 sorts: sorts
                     .into_iter()
                     .map(|(field, direction)| QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: field.to_string(),
                         direction,
@@ -2753,6 +2777,7 @@ mod tests {
             stage_aware: false,
             record_type: Some("conference".to_string()),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created_at".to_string(),
                 direction: SortDirection::Desc,
@@ -2829,6 +2854,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
@@ -2896,6 +2922,7 @@ mod tests {
             base_table: "item".to_string(),
             // A display sort is not the keyset's order.
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "title".to_string(),
                 direction: crate::gather::types::SortDirection::Desc,
@@ -3517,6 +3544,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.weight".to_string(),
                 direction: SortDirection::Asc,
@@ -3543,6 +3571,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.meta.order".to_string(),
                 direction: SortDirection::Asc,
@@ -3596,6 +3625,7 @@ mod tests {
             let def = QueryDefinition {
                 base_table: "item".to_string(),
                 sorts: vec![QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "fields.weight".to_string(),
                     direction: SortDirection::Asc,
@@ -3615,6 +3645,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.x'; DROP TABLE item;--".to_string(),
                 direction: SortDirection::Asc,
@@ -3667,6 +3698,7 @@ mod tests {
             base_table: "item".to_string(),
             relevance_order: Some(vec![a]),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,

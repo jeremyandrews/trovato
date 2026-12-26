@@ -497,23 +497,42 @@ fn check_kind(
                 check_props(fields, item, &format!("{path}[{i}]"), ctx, out);
             }
         }
-        FieldKind::Reference { target, .. } => {
-            let Some(id) = value.as_str() else {
-                return push(out, path, "must be an id");
-            };
-            match target {
-                ReferenceTarget::Item => {
-                    if uuid::Uuid::parse_str(id).is_err() {
-                        push(out, path, "must be a content item id (a UUID)");
-                    }
-                }
-                ReferenceTarget::Gather => {
-                    if !is_gather_id(id) {
-                        push(out, path, "must be a gather query id");
-                    }
+        FieldKind::Reference { target, .. } => match target {
+            ReferenceTarget::Item => {
+                let Some(id) = value.as_str() else {
+                    return push(out, path, "must be an id");
+                };
+                if uuid::Uuid::parse_str(id).is_err() {
+                    push(out, path, "must be a content item id (a UUID)");
                 }
             }
-        }
+            ReferenceTarget::Gather => {
+                // A gather id, or `{ "id": …, "args": { name: value } }`.
+                let (id, args) = match value {
+                    Value::String(id) => (id.as_str(), None),
+                    Value::Object(map) => {
+                        if let Some(key) = map.keys().find(|k| *k != "id" && *k != "args") {
+                            return push(
+                                out,
+                                path,
+                                format!("'{key}' is not part of a gather reference"),
+                            );
+                        }
+                        let Some(id) = map.get("id").and_then(Value::as_str) else {
+                            return push(out, path, "must name a gather query id");
+                        };
+                        (id, map.get("args"))
+                    }
+                    _ => return push(out, path, "must be an id"),
+                };
+                if !is_gather_id(id) {
+                    push(out, path, "must be a gather query id");
+                }
+                if let Some(args) = args {
+                    check_gather_arguments(args, &format!("{path}.args"), out);
+                }
+            }
+        },
         FieldKind::Integer { min, max, step } => {
             // A JSON float, even 2.0, is not a stored integer.
             let Some(n) = value.as_i64().filter(|_| !value.is_f64()) else {
@@ -734,6 +753,77 @@ pub(crate) fn is_one_email(address: &str) -> bool {
         && crate::routes::helpers::is_valid_email(address)
 }
 
+/// Most arguments one gather reference may carry.
+pub const MAX_GATHER_ARGUMENTS: usize = 16;
+
+/// Most characters of a fixed gather argument value.
+pub const MAX_GATHER_ARGUMENT_LENGTH: usize = 255;
+
+/// The prefix of a gather argument read from the page's item: `item.<field>`.
+pub const FROM_ITEM_PREFIX: &str = "item.";
+
+/// Check a gather reference's `args`: an object from argument name to a
+/// fixed string or `{ "from": "item.<field>" }`. Whether the gather declares
+/// each name, and the page's type each field, is checked where both are
+/// known (`ItemService`, on save).
+fn check_gather_arguments(args: &Value, path: &str, out: &mut Issues) {
+    let Some(args) = args.as_object() else {
+        return push(out, path, "must be an object of argument values");
+    };
+    if args.len() > MAX_GATHER_ARGUMENTS {
+        push(
+            out,
+            path,
+            format!("may hold at most {MAX_GATHER_ARGUMENTS} arguments"),
+        );
+    }
+    for (name, value) in args {
+        let at = format!("{path}.{name}");
+        if !is_argument_name(name) {
+            push(
+                out,
+                &at,
+                "an argument name is letters, digits and underscores",
+            );
+            continue;
+        }
+        match value {
+            Value::String(text) => {
+                if text.chars().count() > MAX_GATHER_ARGUMENT_LENGTH {
+                    push(
+                        out,
+                        &at,
+                        format!("must be at most {MAX_GATHER_ARGUMENT_LENGTH} characters"),
+                    );
+                }
+            }
+            Value::Object(map) => {
+                let from = map.get("from").and_then(Value::as_str);
+                let field = from.and_then(|f| f.strip_prefix(FROM_ITEM_PREFIX));
+                if map.len() != 1 || field.is_none_or(|f| !is_machine_name(f)) {
+                    push(
+                        out,
+                        &at,
+                        "must be a fixed value or { \"from\": \"item.<field>\" }",
+                    );
+                }
+            }
+            _ => push(
+                out,
+                &at,
+                "must be a fixed value or { \"from\": \"item.<field>\" }",
+            ),
+        }
+    }
+}
+
+/// Whether `name` may name a gather argument: what a URL argument's name is,
+/// ASCII letters, digits and underscores, at most 64.
+pub fn is_argument_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
