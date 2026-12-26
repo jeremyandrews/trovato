@@ -959,6 +959,8 @@ impl UserService {
         .bind(id)
         .fetch_all(&mut *tx)
         .await?;
+        // The files that stop being served with the account's media items.
+        let files = crate::content::media::file_tags(&mut *tx, None, Some(id)).await?;
         let counts = super::user_erasure::erase(
             &mut tx,
             id,
@@ -1031,6 +1033,7 @@ impl UserService {
             bump(CacheKind::Gather);
             crate::menu::invalidate_config_menus();
             crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_owned()]);
+            crate::edge_cache::purge(files);
             crate::edge_cache::purge(
                 voted_items
                     .into_iter()
