@@ -1,0 +1,18 @@
+name = "trovato_display_example"
+description = "Worked example: a ribbon spread, an initials look, a card lens preset and a badge lens layout, all as data"
+version = "0.108.0"
+api_version = "0.108"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_item_info"]
+weight = 0
+
+# The display definitions are not code: spreads/, looks/, lenses/ and
+# lens_layouts/ declare them, templates/ draws them and static/ styles them
+# (docs/design/display.md, section 8). The WASM only declares the `person`
+# item type the lens preset is for. `logging` because the #[plugin_tap]
+# macro references the logging import on its error paths.
+[capabilities]
+host_interfaces = ["logging"]

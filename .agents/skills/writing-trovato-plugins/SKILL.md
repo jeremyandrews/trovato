@@ -98,6 +98,51 @@ underscores, starting with a letter.
 - Check permissions before a sensitive operation, validate input and sanitize
   output (`docs/plugin-development.md`, "Security").
 
+## Spreads, looks and lenses
+
+A plugin adds to how pages look as data, never code: no tap is called at
+render time ([docs/design/display.md](../../../docs/design/display.md), section
+8; the worked example is `plugins/trovato_display_example/README.md`).
+
+- **Layout.** `spreads/<name>.spread.toml` with `templates/spreads/<name>.html`,
+  stylesheets and at most one ES module under `static/`; `looks/<name>.look.toml`
+  with `templates/looks/<name>.html`; `lenses/<item_type>.<lens>.toml`, a
+  lens preset for an item type the plugin itself declares; and
+  `lens_layouts/<name>.toml` with `templates/lens/layouts/<name>.html`.
+- **Keys.** The kernel's own readers, `deny_unknown_fields`: a spread's
+  `label`, `description`, `rows`, `row_mode`, `template`, `stylesheets`,
+  `module`, `classes`, `cell_width`, `settings`, `constraints`; a look's
+  `label`, `accepts`, `values`, `behaviour`, `classes`, `template`,
+  `stylesheets`, `settings`, `constraints`; a layout's `label`, `regions`,
+  `stylesheets`; a preset is a lens configuration (`layout`, `fields`,
+  `groups`).
+- **Settings** use the closed kinds that choose rather than say: `boolean`,
+  `integer`, `number`, `duration`, `select`, `heading_level`, `spacing`,
+  `aspect_ratio`, `color`, `field`, `lens`, `look`, `image_set`, and
+  `responsive` of those. Free text kinds are refused, and no plugin adds a
+  kind before 1.0. A setting reaches a class list only as a class the
+  definition declares in `classes`.
+- **The lint**, at startup, on every plugin display template: `safe` only on
+  the `html` of a row, a field or a group of the display tree;
+  `include`, `import` and `extends` only of the plugin's own display
+  templates; no inline `<script>`, `<style>`, `style` attribute, `on*`
+  attribute, `javascript:` address, or `base`, `meta`, `link`, `iframe`,
+  `object`, `embed`, `form`, `template`, `svg` or `math` element. Autoescape
+  stays on. What a spread's, look's or layout's template writes passes the
+  display sanitiser too.
+- **Names.** A display template is named for one of the plugin's own
+  definitions (`spreads/<spread>.html`, `spreads/<spread>--<gather>.html`,
+  partials under `spreads/<spread>/`); a plugin ships no lens template.
+- **Refusals** disable only the definition, with an error in the startup log
+  naming the file and the reason: a kernel name (`grid`, `card`, `title`,
+  `stack`), the same name in two plugins (both lose it), an unknown key, a bad
+  setting, a missing template or asset, a lint breach, a module that imports
+  anything (a spread ships one module, which imports nothing). A gather or lens naming a disabled one draws with the
+  kernel default and logs once.
+- **Assets** are served from `/static/plugins/<name>/` and linked once per
+  page, only when the definition draws on it; the module as
+  `<script type="module" src>`. The Content Security Policy is unchanged.
+
 ## The queue
 
 Enqueue work, typically from `tap_cron`, declare the queues in

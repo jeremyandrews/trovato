@@ -154,9 +154,10 @@ const MAX_FIELDS: usize = 200;
 /// The most groups one lens configuration declares.
 const MAX_GROUPS: usize = 50;
 
-/// How the regions of a lens are laid out.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// How the regions of a lens are laid out: a kernel layout, or one a plugin
+/// declares (`lens_layouts/<name>.toml`, [`super::plugin_defs`]). Stored and
+/// shown as its name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Layout {
     /// One region, `body`, everything in order.
     #[default]
@@ -169,36 +170,74 @@ pub enum Layout {
     Overlay,
     /// Body and aside side by side.
     TwoColumn,
+    /// A plugin's layout, by name: drawn through its own template with the
+    /// regions it declares, or as `stack` when no enabled plugin declares
+    /// it.
+    Plugin(String),
 }
+
+/// The kernel's layout names, which no plugin may declare.
+pub const KERNEL_LAYOUTS: &[&str] = &["stack", "media_left", "media_top", "overlay", "two_column"];
 
 impl Layout {
     /// The layout's name, as a class and a configuration spell it.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Layout::Stack => "stack",
             Layout::MediaLeft => "media_left",
             Layout::MediaTop => "media_top",
             Layout::Overlay => "overlay",
             Layout::TwoColumn => "two_column",
+            Layout::Plugin(name) => name,
         }
     }
 
-    /// The layout's regions, in drawing order.
-    pub fn regions(self) -> &'static [&'static str] {
+    /// The layout named `name`: a kernel layout, else a plugin's (which
+    /// need not be enabled, so a stored configuration keeps it); `None`
+    /// for a name that is not a machine name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "stack" => Layout::Stack,
+            "media_left" => Layout::MediaLeft,
+            "media_top" => Layout::MediaTop,
+            "overlay" => Layout::Overlay,
+            "two_column" => Layout::TwoColumn,
+            other if crate::settings_schema::kind::is_machine_name(other) => {
+                Layout::Plugin(other.to_string())
+            }
+            _ => return None,
+        })
+    }
+
+    /// The plugin layout this names, when an enabled plugin declares it.
+    pub fn plugin_layout(&self) -> Option<&'static super::plugin_defs::PluginLayout> {
+        match self {
+            Layout::Plugin(name) => super::plugin_defs::layout(name),
+            _ => None,
+        }
+    }
+
+    /// The layout's regions, in drawing order. A plugin layout no enabled
+    /// plugin declares has `stack`'s.
+    pub fn regions(&self) -> &'static [&'static str] {
         match self {
             Layout::Stack => &["body"],
             Layout::MediaLeft | Layout::MediaTop | Layout::Overlay => {
                 &["media", "header", "body", "footer"]
             }
             Layout::TwoColumn => &["header", "body", "aside", "footer"],
+            Layout::Plugin(_) => self
+                .plugin_layout()
+                .map_or(&["body"][..], |layout| layout.regions()),
         }
     }
 
     /// The part of the lens's width `region` is drawn in, and the viewport
     /// width in pixels from which it is; `None` where it is all of it. What
     /// `.lens-layout` in `static/css/base.css` lays out, which stacks every
-    /// region up to 768 pixels.
-    pub(crate) fn column(self, region: &str) -> Option<(u32, super::cell_width::Fraction)> {
+    /// region up to 768 pixels. A plugin layout's regions count as all of
+    /// it: its stylesheet, not the kernel, decides how they sit.
+    pub(crate) fn column(&self, region: &str) -> Option<(u32, super::cell_width::Fraction)> {
         use super::cell_width::Fraction;
         const BESIDE_FROM: u32 = 769;
         let part = match (self, region) {
@@ -209,9 +248,29 @@ impl Layout {
         Some((BESIDE_FROM, part))
     }
 
-    /// The region a field with none named goes in.
-    pub fn default_region(self) -> &'static str {
-        "body"
+    /// The region a field with none named goes in: `body`, or a plugin
+    /// layout's first region when it has no `body`.
+    pub fn default_region(&self) -> &'static str {
+        match self.plugin_layout() {
+            Some(layout) if !layout.regions().contains(&"body") => {
+                layout.regions().first().copied().unwrap_or("body")
+            }
+            _ => "body",
+        }
+    }
+}
+
+impl Serialize for Layout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Layout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Layout::from_name(&name)
+            .ok_or_else(|| serde::de::Error::custom(format!("'{name}' is not a layout name")))
     }
 }
 
@@ -805,6 +864,14 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         );
     }
     let regions = config.layout.regions();
+    if let Layout::Plugin(name) = &config.layout
+        && config.layout.plugin_layout().is_none()
+    {
+        fail(
+            "layout".into(),
+            format!("no enabled plugin declares the layout '{name}'"),
+        );
+    }
     let mut item_fields: Vec<ItemField> = fields
         .iter()
         .map(|f| ItemField {
@@ -1100,6 +1167,17 @@ pub fn read_lenient(
     fields: &[FieldDefinition],
 ) -> LensConfig {
     let owner = format!("lens.{item_type}.{lens}");
+    if let Layout::Plugin(name) = &config.layout
+        && config.layout.plugin_layout().is_none()
+    {
+        super::plugin_defs::warn_once(
+            &format!("layout:{owner}:{name}"),
+            &format!(
+                "lens {owner} names the layout '{name}', which no enabled plugin declares; drawn as stack"
+            ),
+        );
+        config.layout = Layout::Stack;
+    }
     let groups: HashSet<String> = config.groups.iter().map(|g| g.name.clone()).collect();
     let regions = config.layout.regions();
     config.fields.retain(|entry| {
@@ -1121,7 +1199,13 @@ pub fn read_lenient(
         if let Some(look) = &entry.look
             && !looks::find(look).is_some_and(|l| l.accepts_name(type_name))
         {
-            tracing::warn!(lens = %owner, field = %entry.field, look = %look, "lens names a look that cannot draw the field; its default look is used");
+            super::plugin_defs::warn_once(
+                &format!("look:{owner}:{}:{look}", entry.field),
+                &format!(
+                    "lens {owner}, field {}, names the look '{look}', which is missing, disabled or cannot draw the field; its default look is used",
+                    entry.field
+                ),
+            );
             entry.look = None;
             entry.settings = Map::new();
         }
@@ -1201,7 +1285,7 @@ mod tests {
             Layout::Overlay,
             Layout::TwoColumn,
         ] {
-            let name = serde_json::to_value(layout).unwrap();
+            let name = serde_json::to_value(&layout).unwrap();
             let name = name.as_str().unwrap();
             assert!(css.contains(&format!(".lens-layout--{name} {{")), "{name}");
             for region in layout.regions() {
@@ -1311,6 +1395,30 @@ mod tests {
         assert_eq!(read.fields.len(), 1);
         assert_eq!(read.fields[0].look, None);
         assert_eq!(read.fields[0].group, None);
+    }
+
+    /// A saved lens naming a look that is not there draws with the default
+    /// look on every read, and says so once per server.
+    #[test]
+    fn a_missing_look_is_logged_once() {
+        let look = format!("gone_{}", uuid::Uuid::new_v4().simple());
+        let config: LensConfig = serde_json::from_value(serde_json::json!({
+            "fields": [{ "field": "field_body", "look": look }]
+        }))
+        .unwrap();
+        let ((), log) = crate::test_log::capture_logs(tracing::Level::WARN, || {
+            for _ in 0..3 {
+                let read = read_lenient("page", FULL, config.clone(), &fields());
+                assert_eq!(read.fields[0].look, None);
+            }
+        });
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains(look.as_str()))
+                .count(),
+            1,
+            "{log}"
+        );
     }
 
     /// A saved lens showing one field through two looks keeps both when it

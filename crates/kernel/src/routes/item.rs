@@ -800,6 +800,14 @@ async fn view_item(
         &crate::display::behaviour::scripts(&display.behaviours),
         state.runtime().map_tiles.as_ref(),
     );
+    // The stylesheets the item's plugin looks and layout declare.
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &display.stylesheets.iter().cloned().collect::<Vec<_>>(),
+        &[],
+        state.runtime().map_tiles.as_ref(),
+    );
     // What the page builder's gather references draw needs, after the
     // item's own behaviours.
     super::helpers::merge_page_assets(
