@@ -50,15 +50,15 @@ const USES_CONFIRMED: i64 = 8;
 /// row's item is then read as it is now, so a count a statement past the
 /// kernel left too high opens nothing. The first one confirms it, unless such
 /// a statement took that item down: no more than [`USES_CONFIRMED`] are read,
-/// however many uses there are. Constant SQL.
+/// however many uses there are, each by the item's primary key. Constant SQL.
 pub(crate) fn has_public_use(media: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM item_aggregate a WHERE a.name = '{MEDIA_PUBLIC_USES}' \
              AND a.key = {media}::text AND a.scope = '{SCOPE_ALL}' AND a.value > 0) \
          AND EXISTS (SELECT 1 FROM (SELECT r.source_id FROM item_reference r \
                  WHERE r.target_id = {media} AND r.public_use LIMIT {USES_CONFIRMED}) u \
-             JOIN item s ON s.id = u.source_id \
-             WHERE s.status = 1 AND s.stage_id = '{LIVE_STAGE_ID}'))"
+             WHERE (SELECT s.status = 1 AND s.stage_id = '{LIVE_STAGE_ID}' \
+                    FROM item s WHERE s.id = u.source_id)))"
     )
 }
 

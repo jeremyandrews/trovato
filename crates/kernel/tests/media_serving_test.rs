@@ -2102,7 +2102,7 @@ fn a_count_far_too_high_reads_a_bounded_number_of_uses() {
         let app = plain_site();
         let uploader = account(app).await;
         let file = upload(app, uploader).await;
-        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+        create(app, PAGE, uploader, false, LIVE_STAGE_ID, shows(&file)).await;
         let media = owner_of(app, &file).await.unwrap();
         let marker = many_uses(app, media, PAGE, 500).await;
         sqlx::query(
@@ -2113,6 +2113,11 @@ fn a_count_far_too_high_reads_a_bounded_number_of_uses() {
         .execute(&app.db)
         .await
         .unwrap();
+        // The public page is the last of them.
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+        for sql in ["ANALYZE item_reference", "ANALYZE item"] {
+            maintain(app, sql).await;
+        }
         let visitor = visitor(app).await;
         let (open, statements) = statements_of(served(app, &file, &visitor)).await;
         assert!(open, "the page is public: {statements:#?}");
@@ -2133,9 +2138,16 @@ fn a_count_far_too_high_reads_a_bounded_number_of_uses() {
         .get(0);
         let mut nodes = Vec::new();
         walk(&plan[0]["Plan"], &mut nodes);
+        // Rows of the uses and of the items behind them, and index entries.
+        let of_a_use = |n: &&Value| {
+            ["item_reference", "item"]
+                .iter()
+                .any(|t| n["Relation Name"] == *t)
+                || n["Node Type"] == "Bitmap Index Scan"
+        };
         let uses = nodes
             .iter()
-            .filter(|n| n["Relation Name"] == "item_reference")
+            .filter(of_a_use)
             .map(|n| {
                 n["Actual Rows"].as_f64().unwrap_or(0.0) * n["Actual Loops"].as_f64().unwrap_or(0.0)
             })
