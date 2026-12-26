@@ -411,9 +411,10 @@ async fn page_statements(app: &TestApp, path: &str) -> usize {
     count
 }
 
-/// What resolving a page's files costs: the `file_managed` read and the read
-/// of the items referencing those files, whose access decides what is shown.
-const FILE_LOOKUP_STATEMENTS: usize = 2;
+/// What resolving a published page's files costs: the `file_managed` read, which
+/// carries each media item's public use (BG15 part 6b). It was one more, for the
+/// items using the files, whose access decided what is shown.
+const FILE_LOOKUP_STATEMENTS: usize = 1;
 
 /// An item page with File values costs exactly one file lookup more than one
 /// without, however many files it shows (one or four), and a page whose File

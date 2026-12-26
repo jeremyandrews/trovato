@@ -18,8 +18,7 @@
 //! - `--media` media items of the five default media types (`trovato_media`
 //!   installed), six images in every ten, then a document, a video, an audio
 //!   and a remote video, each with one revision; every item of a file source
-//!   owns one `file_managed` row (`media_id`) with its `file_reference` row,
-//!   and no bytes are stored. Images are published with alt text, except one
+//!   owns one `file_managed` row (`media_id`), and no bytes are stored. Images are published with alt text, except one
 //!   in ten published as decorative without it and one in ten unpublished
 //!   without it and not decorative, the rows a "missing alt text" listing
 //!   finds. With `--media 0` (the default) the marker is the
@@ -169,8 +168,8 @@ const MEDIA_ROTATION: [&str; 10] = [
 
 /// The statement writing media items `$1..=$3` (`$2` the generator's clock)
 /// with their one revision each, and for every type on a file source the
-/// `file_managed` row it owns (`media_id`, no stored bytes) and its
-/// `file_reference` row, as a save of the item writes them.
+/// `file_managed` row it owns (`media_id`, no stored bytes), as a save of the item
+/// writes it.
 ///
 /// Item `n` is of type `MEDIA_ROTATION[(n - 1) % 10]`. Counting images
 /// alone from 0, image `i` is published with alt text, except when `i % 10`
@@ -222,17 +221,14 @@ fn media_sql(seed: u64, users: u64, words: &str) -> String {
                              item_group_id) \
            SELECT id, rev, type, title, author, status, created, created, 0, 0, fields, 0, 'en', id \
            FROM rows \
-         ), files AS ( \
-           INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+         ) \
+         INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
                                      created, changed, media_id, width, height) \
            SELECT file, author, 'media-' || n || '.' || ext, \
                   'local://generated/media/' || n || '.' || ext, mime, filesize, 1, created, \
                   created, id, CASE WHEN type = 'image' THEN width END, \
                   CASE WHEN type = 'image' THEN height END \
-           FROM rows WHERE type <> 'remote_video' \
-         ) \
-         INSERT INTO file_reference (file_id, item_id) \
-         SELECT file, id FROM rows WHERE type <> 'remote_video'",
+           FROM rows WHERE type <> 'remote_video'",
         item_id = id_sql(seed, "media", "n"),
         rev_id = id_sql(seed, "media_rev", "n"),
         file_id = id_sql(seed, "media_file", "n"),

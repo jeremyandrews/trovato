@@ -50,6 +50,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     super::item_ops::register(registry)?;
     super::content_type_ops::register(registry)?;
     super::image_style_ops::register(registry)?;
+    super::menu_ops::register(registry)?;
     super::oauth_ops::register(registry)?;
     super::role_ops::register(registry)?;
     super::site_settings_ops::register(registry)?;

@@ -18,8 +18,7 @@
 .map-list__card[hidden],
 .map-list__show[hidden] { display: none; }
 
-/* Its own stacking order: the map's controls stay under the sticky bar. */
-.map-list__map .map__canvas { isolation: isolate; max-block-size: 50vh; }
+.map-list__map .map__canvas { max-block-size: 50vh; }
 
 .map-list__cards {
     display: grid;

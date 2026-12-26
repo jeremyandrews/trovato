@@ -282,6 +282,7 @@ fn deleting_an_item_removes_its_aliases_and_menu_links() {
         assert_eq!(aliases_of(app, item.id).await.len(), 1);
 
         let menu = format!("b87b-{}", &Uuid::now_v7().simple().to_string()[20..]);
+        common::defer_menu_cleanup(&app.db, &menu);
         let link = |path: String, parent_id: Option<Uuid>| CreateMenuLink {
             menu_name: Some(menu.clone()),
             path,

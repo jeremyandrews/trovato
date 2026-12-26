@@ -164,6 +164,25 @@ where
     DEFERRED_CLEANUPS.with(|pending| pending.borrow_mut().push(Box::new(move || Box::pin(f()))));
 }
 
+/// Remove the record of the network's menu `name` when the current test ends.
+///
+/// A link gives its menu a record, and the record stays when the link goes.
+/// Call it before the first link is made, so that it runs after the links' own
+/// cleanup; a menu that still has links keeps its record.
+pub fn defer_menu_cleanup(db: &PgPool, name: &str) {
+    let (db, name) = (db.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query(
+            "DELETE FROM menu m WHERE m.name = $1 AND m.tenant_id = $2 AND NOT EXISTS \
+             (SELECT 1 FROM menu_link l WHERE l.tenant_id = m.tenant_id AND l.menu_name = m.name)",
+        )
+        .bind(name)
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .execute(&db)
+        .await;
+    });
+}
+
 /// Hold `guard` until the running test's cleanups have run, then release it.
 ///
 /// For the file-level locks (`static FRONT_PAGE: Mutex<()>` and the like) that
@@ -722,11 +741,17 @@ impl TestApp {
         // Without this, connections lazily opened on test runtimes become
         // invalid when those runtimes shut down, causing "Tokio context
         // is being shutdown" errors in later tests that reuse them.
+        //
+        // Until the pool is fully open, not until this task holds all of it: the
+        // field index builds an app starts hold connections while they ask for
+        // one more, and the two then waited for each other until the acquire
+        // timed out, five seconds a site.
         {
             let mut conns = Vec::new();
-            for _ in 0..config.database_max_connections {
-                if let Ok(c) = db.acquire().await {
-                    conns.push(c);
+            while db.size() < config.database_max_connections {
+                match db.acquire().await {
+                    Ok(c) => conns.push(c),
+                    Err(_) => break,
                 }
             }
             drop(conns);

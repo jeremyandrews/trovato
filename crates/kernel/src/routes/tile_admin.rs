@@ -27,7 +27,7 @@ use crate::models::tile::{
     gather_tile_route_args, parse_gather_tile_items, parse_section_menu_min, section_menu_settings,
     switcher_languages, tile_title_heading,
 };
-use crate::models::{Language, User};
+use crate::models::{Language, Menu, User};
 use crate::services::people::site;
 use crate::services::tile_edit::{self, DEFAULT_FORMAT, DEFAULT_MENU, TILE_TYPES, TileFields};
 use crate::state::AppState;
@@ -569,12 +569,18 @@ async fn tile_form(
                 .map_or_else(|| not_offered(value), |format| format.name)
         },
     );
-    let menus = tile_edit::menus(state).await.unwrap_or_else(|e| {
+    let menus = Menu::list(state.db()).await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "failed to read the menus");
-        vec![DEFAULT_MENU.to_string()]
+        Vec::new()
     });
     let menu_options = keeping(
-        menus.into_iter().map(|menu| (menu.clone(), menu)).collect(),
+        menus
+            .into_iter()
+            .map(|menu| {
+                let label = format!("{} ({})", menu.label, menu.name);
+                (menu.name, label)
+            })
+            .collect(),
         &of_type("menu", &stored.menu_name),
         not_offered,
     );
@@ -689,7 +695,7 @@ async fn tile_form(
             "menu_name",
             FormElement::select(menu_options)
                 .title("Menu")
-                .description("The menu to show.")
+                .description("The menu to show. A menu with no links shows nothing.")
                 .default_value(values.menu_name.clone())
                 .required()
                 .data_options()

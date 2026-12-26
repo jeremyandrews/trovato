@@ -35,13 +35,17 @@ use crate::theme::default_tiles::{PLACED_KEY, lock_names};
 /// Every site's `owner` role is seeded with it.
 pub const ADMINISTER_SITE_MENUS: &str = "administer site menus";
 
+/// The permission that edits the menus of the network's own site, on the
+/// network host, and of a single site. No role of a hosted site holds it.
+pub const ADMINISTER_MENUS: &str = "administer menus";
+
 /// The permission that opens the menu screens here: the network's on the
 /// network host and a single site, the site's own on a site's own host.
 pub fn permission_here() -> &'static str {
     if crate::services::people::site().is_some() {
         ADMINISTER_SITE_MENUS
     } else {
-        "administer site"
+        ADMINISTER_MENUS
     }
 }
 

@@ -990,7 +990,6 @@ fn a_replaced_original_serves_its_new_derivative() {
                 mime_type: "image/png",
                 data: &picture_bytes(40, 20, image::ImageFormat::Png),
                 status: FileStatus::Temporary,
-                alt_text: None,
                 tenant_id: None,
                 metadata: MetadataChoice::SiteDefault,
             })

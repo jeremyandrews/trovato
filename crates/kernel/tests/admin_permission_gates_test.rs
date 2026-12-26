@@ -61,7 +61,7 @@ const SURFACES: &[(&str, &str)] = &[
     // it still names the permission its own screen requires.
     ("/admin", "access administration pages"),
     ("/admin/structure/types", "administer site"),
-    ("/admin/structure/menus", "administer site"),
+    ("/admin/structure/menus", "administer menus"),
     ("/admin/content", "edit any content"),
     ("/admin/content/add", "create content"),
     ("/admin/people", "administer users"),
