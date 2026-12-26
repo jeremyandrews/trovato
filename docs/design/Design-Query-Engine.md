@@ -183,8 +183,10 @@ listing, and `total_is_lower_bound`, `access_capped` and `page_at` never
 appear. Field visibility is applied to the page as below. The proof is
 `a_page_without_an_access_plugin_is_filter_then_paginate` in
 `crates/kernel/tests/gather_counted_page_test.rs`, which compares random
-gathers and viewers with `check_access`, and its two companions there do the
-same on a site whose plugin votes every way there is. The count reads one
+gathers and viewers with `check_access`;
+`a_page_where_a_plugin_votes_is_filter_then_paginate` in
+`crates/kernel/tests/gather_counted_votes_test.rs` does the same on a site
+whose plugin votes every way there is. The count reads one
 entry of `idx_item_listing_count` for every row it counts, and the rows
 themselves where group rules apply or the gather filters on another column.
 Page N skips the rows before it. Both grow with the listing, and a read that
