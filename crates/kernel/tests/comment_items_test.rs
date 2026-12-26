@@ -1844,6 +1844,8 @@ fn a_config_item_is_no_comment() {
 fn the_counts_follow_a_deleted_host_and_an_erased_account() {
     run_test(async {
         let app = shared_app().await;
+        // No account is deleted from a site with no active administrator.
+        common::owned_login(app, "bg11p8adm", true).await;
         DEFAULT_STATUS.hold_shared().await;
         let poster = account(app).await;
         let h = host(app).await;
@@ -1984,6 +1986,9 @@ fn an_erasure_racing_moderation_never_deadlocks() {
     run_test(async {
         DEFAULT_STATUS.hold_shared().await;
         let app = shared_app().await;
+        // No account is deleted from a site with no active administrator, and the
+        // one another test made goes when that test ends.
+        common::owned_login(app, "bg11p8adm", true).await;
         let h = host(app).await;
         for round in 0..15u64 {
             let poster = account(app).await;
