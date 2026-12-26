@@ -1417,6 +1417,31 @@ fn the_access_decision_says_a_file_is_a_theme_image() {
     });
 }
 
+/// A logo's file that waits on a stage is that stage's readers', not everyone's.
+#[test]
+fn a_theme_image_waiting_on_a_stage_is_not_served_to_everyone() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let s = site(app, "staged").await;
+        let logo = media(app, &s, "l.png", &png(400, 160), Some("Ours")).await;
+        save(app, &s, "stock", json!({ "logo": logo.id }))
+            .await
+            .unwrap();
+        assert_eq!(status_of(app, &s.host, &logo.url).await, StatusCode::OK);
+        sqlx::query("UPDATE file_managed SET media_stage_id = $2 WHERE id = $1")
+            .bind(logo.file)
+            .bind(Uuid::now_v7())
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            status_of(app, &s.host, &logo.url).await,
+            StatusCode::NOT_FOUND
+        );
+    });
+}
+
 /// Being the site's logo lets anyone fetch the file, and nothing more: it is
 /// not a file others may attach to an item, or see in one.
 #[test]

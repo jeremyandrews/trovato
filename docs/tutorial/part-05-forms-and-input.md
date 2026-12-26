@@ -168,8 +168,9 @@ to add a block...".
 
 ![The Description field's block editor](images/part-05/blocks-widget.png)
 
-The editor's scripts load from `cdn.jsdelivr.net`, so a machine with no network
-gets no editor. The editor saves what you type as JSON:
+The editor's scripts are served by the site itself, from
+`static/js/vendor/editorjs/`, so it works on a machine with no network. The
+editor saves what you type as JSON:
 
 ```json
 [{"type":"paragraph","weight":0,"data":{"text":"Appdevcon is a typed paragraph."}}]

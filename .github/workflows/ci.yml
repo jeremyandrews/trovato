@@ -161,12 +161,14 @@ jobs:
     if: github.event_name != 'schedule'
     name: Scripts under macOS bash 3.2
     runs-on: macos-latest
-    # BUDGET: expected time plus half, to catch a hang. Expected 3.3 minutes:
-    # 161 to 184 s on B575ad's pull request, of which 22 to 26 s builds the
-    # CI tools (half installing the pinned toolchain, half compiling), and
-    # 144 to 195 s on main before it, as main added script tests; macOS
-    # runners vary.
-    timeout-minutes: 5
+    # BUDGET: expected time plus half, to catch a hang. Expected 2.7 minutes:
+    # 106 to 176 s over ten runs on B575bc's pull request, and 190 to 294 s on
+    # main before it, when ci-scripts-test.sh ran its groups of cases one after
+    # another. Of it, ci-scripts-test.sh takes about 105 s, the first 11 of them
+    # installing the pinned toolchain, and the other four test scripts 25 to 30 s.
+    # When added cases take it past 200 s, find what they cost before raising
+    # this.
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v5
       - name: Every shell script parses and works under /bin/bash

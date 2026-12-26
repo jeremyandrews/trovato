@@ -24,6 +24,8 @@
 //! with a clean environment, as `zz_operator_cli_test` does.
 
 mod common;
+#[path = "common/route_walk.rs"]
+mod route_walk;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -657,6 +659,108 @@ fn a_plugin_route_on_a_kernel_path_is_skipped() {
     });
 }
 
+/// B364: a plugin route at a kernel path under a method the kernel does not
+/// serve there, and one at a free path under a kernel reserved prefix that
+/// does not name the plugin, are skipped too, each with its reason, and the
+/// server starts.
+#[test]
+fn a_plugin_route_at_a_kernel_path_or_prefix_is_skipped_whatever_its_method() {
+    run_test(async {
+        let app = app();
+        PLUGIN_TURN.hold().await;
+        catalogue(app).await;
+
+        let skipped = app.state.plugin_route_skips().shared.clone();
+        let reason = |method: &str, path: &str| {
+            skipped
+                .iter()
+                .find(|s| s.plugin == PLUGIN_A && s.method == method && s.path == path)
+                .map(|s| s.reason.clone())
+        };
+        assert_eq!(
+            reason("DELETE", "/user/login").as_deref(),
+            Some("the kernel serves this path"),
+            "{skipped:?}"
+        );
+        assert!(
+            reason("GET", "/admin/b364-probe").is_some(),
+            "a free admin path not naming the plugin: {skipped:?}"
+        );
+
+        let delete = app
+            .request(
+                Request::delete("/user/login")
+                    .header(header::HOST, NETWORK_HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        let status = delete.status();
+        let body = String::from_utf8_lossy(&to_bytes(delete.into_body(), 1 << 20).await.unwrap())
+            .into_owned();
+        assert!(
+            !body.contains(PLUGIN_A),
+            "the plugin answered DELETE /user/login ({status}): {body}"
+        );
+        let (_, body) = get_on(app, NETWORK_HOST, "", "/admin/b364-probe").await;
+        assert!(
+            !body.contains(PLUGIN_A),
+            "the plugin served an admin path: {body}"
+        );
+
+        // The plugin admin page lists each, with the plugin and the reason.
+        let admin = account(app, "b364_admin", true).await;
+        let cookies = {
+            app.state.lockout().clear_all(&admin.name).await.ok();
+            let ip = common::test_ip_for(&admin.name);
+            app.state.rate_limiter().reset("login", &ip).await.ok();
+            let response = app
+                .request(
+                    Request::post("/user/login/json")
+                        .header(header::HOST, NETWORK_HOST)
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", &ip)
+                        .body(Body::from(
+                            json!({ "username": admin.name, "password": PASSWORD }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "admin login");
+            extract_cookies(&response)
+        };
+        let (status, page) = get_on(app, NETWORK_HOST, &cookies, "/admin/plugins").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = page.replace("&#x2F;", "/");
+        for (route, why) in [
+            ("route DELETE /user/login", "the kernel serves this path"),
+            (
+                "route GET /admin/b364-probe",
+                "the path is under a kernel reserved prefix",
+            ),
+        ] {
+            let row = page
+                .split("<tr")
+                .find(|row| row.contains(route))
+                .unwrap_or_else(|| panic!("the plugin page lists {route}: {page}"));
+            assert!(row.contains(PLUGIN_A), "{route}: {row}");
+            assert!(row.contains(why), "{route}: {row}");
+        }
+
+        let ran = trovato(&["plugin", "list"]).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+        for route in ["DELETE /user/login", "GET /admin/b364-probe"] {
+            assert!(
+                ran.stdout.lines().any(|line| line.contains(PLUGIN_A)
+                    && line.contains(route)
+                    && line.contains("skipped")),
+                "plugin list names {route}: {}",
+                ran.all()
+            );
+        }
+    });
+}
+
 /// `trovato site domain primary` switches the primary, which the site's
 /// absolute links then name, and says whether anything changed;
 /// `trovato site domain remove` refuses the primary with the screen's
@@ -758,6 +862,84 @@ fn site_domains_switch_and_go_from_the_cli() {
                 .contains("That domain is not one of this site's domains."),
             "nothing to remove: {}",
             gone.all()
+        );
+    });
+}
+
+/// Paths the source registers with `.route(` that the kernel does not serve:
+/// the throwaway routers of unit tests inside `crates/kernel/src`. A plugin
+/// may hold them, as no kernel route is there.
+const NOT_KERNEL_ROUTES: &[&str] = &[
+    // The mock identity provider of `external_identity/tests.rs`.
+    "/.well-known/openid-configuration",
+    "/keys",
+    "/token",
+    // The scripted AI provider of `services/ai_tools.rs` (a test helper).
+    "/chat/completions",
+    "/messages",
+    // Unit test routers in `routes/helpers.rs` and `routes/plugin_api.rs`.
+    "/page/{id}",
+    "/trips",
+    "/trips/{year}",
+];
+
+/// B364: every kernel route is covered. A plugin route at the path of any
+/// route the kernel's source registers, under any method, is skipped, by the
+/// kernel probe or by the reserved prefixes (`services::reserved_path`).
+#[test]
+fn a_plugin_route_at_any_kernel_route_is_skipped() {
+    run_test(async {
+        let app = app();
+        let kernel =
+            trovato_kernel::routes::kernel_router(&app.state).with_state(app.state.clone());
+        let probe = trovato_kernel::routes::plugin_api::KernelProbe::new(&kernel);
+        let mut paths: Vec<String> = route_walk::registered_routes()
+            .into_iter()
+            .map(|route| route.path)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        assert!(paths.len() > 100, "the walk found the kernel's routes");
+        let menus: Vec<trovato_kernel::menu::MenuDefinition> = paths
+            .iter()
+            .flat_map(|path| {
+                ["GET", "POST", "PUT", "DELETE"].map(|method| {
+                    serde_json::from_value(json!({
+                        "path": path,
+                        "title": "walk",
+                        "plugin": "b364_walker",
+                        "callback": "walk",
+                        "method": method,
+                        "handler_type": "route",
+                    }))
+                    .expect("a menu entry")
+                })
+            })
+            .collect();
+        let built = trovato_kernel::routes::plugin_api::build_plugin_routes(
+            &menus,
+            1024,
+            &trovato_kernel::routes::plugin_api::RouteChecks {
+                kernel: Some(&probe),
+                beside: None,
+            },
+        );
+        let mut served: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| {
+                ["GET", "POST", "PUT", "DELETE"].iter().any(|method| {
+                    !built
+                        .skipped
+                        .iter()
+                        .any(|s| s.path == *path && s.method == *method)
+                })
+            })
+            .collect();
+        served.retain(|path| !NOT_KERNEL_ROUTES.contains(path));
+        assert!(
+            served.is_empty(),
+            "a plugin could serve a kernel route: {served:#?}"
         );
     });
 }

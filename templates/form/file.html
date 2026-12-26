@@ -5,7 +5,7 @@
     </label>
     {% endif %}
 
-    {% if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
+    {% if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: prefix/suffix are the kernel's, or a plugin's cleaned by form::alter_guard #}
 
     <input
         type="file"
@@ -17,7 +17,7 @@
         {% if element.attributes %}{% for key, value in element.attributes %} {{ key }}="{{ value }}"{% endfor %}{% endif %}
     >
 
-    {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
+    {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: prefix/suffix are the kernel's, or a plugin's cleaned by form::alter_guard #}
 
     {% if element.description %}
     <p class="form-item__description">{{ t(s=element.description) }}</p>
