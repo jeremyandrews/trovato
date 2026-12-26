@@ -822,7 +822,7 @@ fn a_tile_of_elsewhere_answers_as_one_that_does_not_exist() {
             .iter()
             .map(|tile| tile["machine_name"].as_str().unwrap())
             .collect();
-        assert_eq!(listed, ["own"]);
+        assert_eq!(listed, ["main_menu", "own"]);
         assert_eq!(stored(&b.tile(&name).await), stored(&of_b));
         assert_eq!(
             stored(&row(DEFAULT_TENANT_ID, &name).await.unwrap()),

@@ -43,3 +43,6 @@ TROVATO="$TROVATO" "$(dirname "$0")/seed-stages.sh"
 
 # The long pages in sections the section menu checks draw (specs/b626.spec.mjs).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-b626.sh"
+
+# The lists with their maps the B628 checks draw (specs/b628.spec.mjs).
+TROVATO="$TROVATO" "$(dirname "$0")/seed-b628.sh"

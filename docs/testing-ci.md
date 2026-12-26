@@ -48,6 +48,15 @@ a `$( )` gives each pattern its leading `(`, as in `("$ROOT"/*)`. The check
 lists every construct it refuses; a line that only names one, in a string,
 ends in `# bash32: ok`.
 
+Most of what `scripts/ci-scripts-test.sh` takes is three groups of cases: the
+Dockerfile recipe check, the watchdog, which is nearly all waiting, and the cases
+that need the CI tools built. It runs those beside the rest, on every system,
+each group in a directory of its own (`scripts/case-groups.sh`, B575bc). A group's
+output is printed whole once it has ended, whichever group ends first, so a
+failed case is shown even while another group hangs. A group that stops before
+its last case fails the run, and a run cut short ends every process its groups
+started. A new case goes in the function of its group.
+
 **Test time budgets**, one small job after the Test shards: the weights
 drift and suite gates, which need every shard's timings, and a job summary
 of each shard and the suite against their budgets.
