@@ -697,3 +697,52 @@ fn a_stored_gather_without_as_listed_round_trips_byte_for_byte() {
         serde_json::to_string(&definition).unwrap()
     );
 }
+
+#[test]
+fn a_stored_page_past_the_gather_limit_shows_editors_a_note_where_each_extra_listing_would_be() {
+    run_test(async {
+        let site = Site::new().await;
+        site.post("alpha", json!({ "field_topic": "rust" })).await;
+        let gather = topic_gather(&site).await;
+        let grid = |n: usize| {
+            card_grid(
+                &[],
+                json!({ "listing": { "id": gather, "args": { "topic": format!("t{n}") } } }),
+            )
+        };
+        let page = site
+            .page(layout((0..20).map(grid).collect()), json!({}))
+            .await
+            .expect("twenty listings save");
+        // Stored before the limit was checked on save: two more listings.
+        let stored = layout((0..22).map(grid).collect());
+        sqlx::query(
+            "UPDATE item SET fields = jsonb_set(fields, '{field_layout}', $1) WHERE id = $2",
+        )
+        .bind(&stored)
+        .bind(page)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        app().state.items().invalidate(page);
+
+        let note = "a page may hold at most 20 gather listings";
+        let anonymous = view(page, "").await;
+        assert!(!anonymous.contains(note), "a visitor sees no note");
+        assert_eq!(
+            anonymous
+                .matches(&format!("Nothing {}", site.marker))
+                .count(),
+            20,
+            "the first twenty listings are drawn"
+        );
+        let (_, cookies) =
+            common::user_holding(app(), "b540ed", &["access content", "use page builder"]).await;
+        let editor = view(page, &cookies).await;
+        assert_eq!(
+            editor.matches(note).count(),
+            2,
+            "a note where each extra listing would be: {editor}"
+        );
+    });
+}
