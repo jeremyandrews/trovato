@@ -1,0 +1,23 @@
+name = "test_comment_taps"
+description = "BG11p8 fixture: records each comment write tap and answers tap_comment_access as told"
+version = "0.108.0"
+api_version = "0.108"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_comment_access",
+    "tap_comment_delete",
+    "tap_comment_insert",
+    "tap_comment_update",
+    "tap_item_delete",
+    "tap_item_insert",
+    "tap_item_update",
+]
+weight = 0
+
+# `variables` is where each tap records its call and where a test says how to
+# vote; `logging` is referenced by the macros' error paths.
+[capabilities]
+host_interfaces = ["variables", "logging"]

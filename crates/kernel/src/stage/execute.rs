@@ -767,6 +767,7 @@ async fn execute_batch(
                 .execute(&mut **tx)
                 .await
                 .context("failed to delete staged items")?;
+            crate::content::comment_kind::release_hosts(tx, &ids).await?;
             debug!(rows = %deleted.rows_affected(), "deleted items");
             clear_records(tx, source, "item", &ids).await?;
             counts.items_deleted += ids.len() as i64;

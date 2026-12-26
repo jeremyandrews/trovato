@@ -581,8 +581,12 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        let mut entities: Vec<ConfigEntity> =
-            types.into_iter().map(ConfigEntity::ItemType).collect();
+        // The comment type is the kernel's own, seeded on every site.
+        let mut entities: Vec<ConfigEntity> = types
+            .into_iter()
+            .filter(|t| t.kind != crate::content::kind::COMMENT_KIND)
+            .map(ConfigEntity::ItemType)
+            .collect();
 
         // Apply limit/offset if specified
         if let Some(f) = filter {
@@ -1537,6 +1541,18 @@ impl DirectConfigStorage {
         let stored = row
             .as_ref()
             .map(|row| (row.item_type.clone(), row.fields.clone()));
+        // A comment is placed on its host, which a config item cannot name.
+        let of_comments: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)",
+        )
+        .bind(&item.item_type)
+        .bind(crate::content::kind::COMMENT_KIND)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to read the imported item's kind")?;
+        if of_comments {
+            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
+        }
         // The upsert keeps the stored item's type, so an import under another
         // type must not carry a different kind's fields into it: an input of
         // the form type naming a content item's id would otherwise publish
@@ -1721,7 +1737,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 ORDER BY created",
+                 FROM item WHERE type = $1 AND kind <> 1 ORDER BY created",
             )
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1731,7 +1747,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item ORDER BY created",
+                 FROM item WHERE kind <> 1 ORDER BY created",
             )
             .fetch_all(&self.pool)
             .await

@@ -18,7 +18,8 @@
 //!    Then [`step_kind`]: an item of any kind but content (a comment, a
 //!    category tag, a form submission, a profile) is decided by its kind's
 //!    rule alone, and no step below ever sees it. A media item is decided by
-//!    the media rule ([`super::media`], BG15 part 4); every other kind has no
+//!    the media rule ([`super::media`], BG15 part 4) and a comment item by the
+//!    comment rule ([`super::comment`], BG11 part 8); every other kind has no
 //!    rule yet, so is denied, until its own part replaces the deny with its
 //!    rule. The role grants that open content (`view any content`, `edit any
 //!    content`, `{op} any {type}`) never reach another kind.
@@ -87,7 +88,9 @@ pub struct AccessFacts {
     /// The item's groups and the viewer's standing in them.
     pub groups: GroupAccessFacts,
     /// Each plugin's `tap_item_access` answer, in dispatch order. An answer
-    /// that could not be read is left out.
+    /// that could not be read is left out. For a comment item, its
+    /// `tap_comment_access` answers ([`super::comment`]), where an answer that
+    /// could not be read is a Deny.
     pub plugins: Vec<PluginVerdict>,
 }
 
@@ -137,6 +140,11 @@ pub struct ItemFacts {
     /// false, so the facts of every other item read and write as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub used_by_viewable: bool,
+    /// The viewer may view the item this comment is on (BG11 part 8). Read
+    /// for a comment item alone, by the comment rule's view. Absent from a
+    /// fact file, and left out of one when false, as `used_by_viewable` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_viewable: bool,
 }
 
 /// A stage's visibility.
@@ -315,7 +323,7 @@ pub enum AccessStep {
     /// Step 1: the administrator.
     Bypass,
     /// The Kind step, right after step 1: an item of a kind other than
-    /// content and media, which no kind's rule allows yet.
+    /// content, media and comment, which no kind's rule allows yet.
     KindDeny,
     /// Step 2: the stage could not be found.
     StageMissing,
@@ -358,6 +366,23 @@ pub enum AccessStep {
     MediaCreate,
     /// The media rule: nothing granted it.
     MediaDeny,
+    /// The comment rule: a published comment on an item the viewer may view.
+    CommentPublished,
+    /// The comment rule: the signed in author, viewing or holding the own
+    /// permission for the operation.
+    CommentOwn,
+    /// The comment rule: `administer comments`.
+    CommentAdminister,
+    /// The comment rule: `edit any comment` or `delete any comment`.
+    CommentAny,
+    /// The comment rule: `post comments`.
+    CommentCreate,
+    /// The comment rule: a plugin granted and none denied.
+    CommentPluginGrant,
+    /// The comment rule: a plugin denied.
+    CommentPluginDeny,
+    /// The comment rule: nothing granted it.
+    CommentDeny,
 }
 
 /// The rule's answer.
@@ -425,7 +450,9 @@ pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
 /// decided by its kind's rule alone, and the steps below (stage, groups, the
 /// published fast path, `tap_item_access`, roles) never see it. A media item
 /// ([`crate::content::kind::MEDIA_CODE`]) is decided by the media rule,
-/// [`super::media::step_media`] (BG15 part 4). No other kind but content has
+/// [`super::media::step_media`] (BG15 part 4), and a comment item
+/// ([`crate::content::kind::COMMENT_CODE`]) by the comment rule,
+/// [`super::comment::step_comment`] (BG11 part 8). No other kind but content has
 /// a rule yet, so each is denied, to every viewer the bypass does not admit,
 /// the background principal included. Content is known by its code alone
 /// ([`crate::content::kind::CONTENT_CODE`]); every other row of the
@@ -434,6 +461,7 @@ pub fn step_kind(facts: &AccessFacts) -> Option<AccessDecision> {
     match facts.item.kind {
         crate::content::kind::CONTENT_CODE => None,
         crate::content::kind::MEDIA_CODE => Some(super::media::step_media(facts)),
+        crate::content::kind::COMMENT_CODE => Some(super::comment::step_comment(facts)),
         _ => Some(AccessDecision::deny(AccessStep::KindDeny)),
     }
 }
@@ -1081,6 +1109,7 @@ impl ItemFacts {
             published: item.is_published(),
             kind: item.kind,
             used_by_viewable: false,
+            host_viewable: false,
         }
     }
 }
@@ -1152,6 +1181,7 @@ mod tests {
                 published,
                 kind: 0,
                 used_by_viewable: false,
+                host_viewable: false,
             },
             stage,
             groups: GroupAccessFacts::none(),

@@ -79,17 +79,19 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
     (h0 : canonicalUuid f.id = .ok f.id)
     (h1 : canonicalUuid f.author_id = .ok f.author_id)
     : fromJson? (toJson f) = .ok f := by
-  -- `used_by_viewable` is written only when true, and read as false when absent.
+  -- `used_by_viewable` and `host_viewable` are each written only when true, and
+  -- read as false when absent.
   cases f with
-  | mk id item_type author_id published kind used =>
-  cases used
+  | mk id item_type author_id published kind used host =>
+  cases used <;> cases host
   · change (do return {
       id := ← canonicalUuid id
       item_type := ← fromJson? (toJson item_type)
       author_id := ← canonicalUuid author_id
       published := ← fromJson? (toJson published)
       kind := ← fromJson? (toJson kind)
-      used_by_viewable := false } : Except String ItemFacts) = _
+      used_by_viewable := false
+      host_viewable := false } : Except String ItemFacts) = _
     simp_all <;> rfl
   · change (do return {
       id := ← canonicalUuid id
@@ -97,7 +99,26 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
       author_id := ← canonicalUuid author_id
       published := ← fromJson? (toJson published)
       kind := ← fromJson? (toJson kind)
-      used_by_viewable := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+      used_by_viewable := false
+      host_viewable := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+    simp_all <;> rfl
+  · change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := false } : Except String ItemFacts) = _
+    simp_all <;> rfl
+  · change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := ← fromJson? (toJson true) } : Except String ItemFacts) = _
     simp_all <;> rfl
 
 @[simp] private theorem stage_roundtrip (s : StageFacts) : fromJson? (toJson s) = .ok s := by

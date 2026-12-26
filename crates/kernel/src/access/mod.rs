@@ -9,9 +9,12 @@
 //!   role grants ([`decide::ROLE_GRANTS`]) step 6 reads.
 //! - [`media`]: the media rule (BG15 part 4), which decides a media item in
 //!   place of the Kind step's deny, and "the media the viewer may use".
+//! - [`comment`]: the comment rule (BG11 part 8), which decides a comment item
+//!   the same way.
 //!
 //! See the access section of `docs/design/Design-Content-Model.md`.
 
+pub mod comment;
 pub mod decide;
 pub(crate) mod files;
 pub mod media;

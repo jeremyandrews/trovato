@@ -239,6 +239,7 @@ pub(crate) async fn load_type_checks(
     Vec<FieldDefinition>,
     crate::content::rules::TypeRules,
     Option<crate::content::media::MediaTypeSettings>,
+    Option<String>,
 )> {
     type Row = (
         Option<serde_json::Value>,
@@ -246,14 +247,15 @@ pub(crate) async fn load_type_checks(
         Option<serde_json::Value>,
         Option<String>,
         Option<serde_json::Value>,
+        String,
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT settings -> 'fields', settings -> 'rules', settings -> 'title_constraints', \
-                title_label, media FROM (\
-                SELECT type, settings, title_label, NULL::jsonb AS media, 0 AS rank \
+                title_label, media, kind FROM (\
+                SELECT type, settings, title_label, NULL::jsonb AS media, 'content' AS kind, 0 AS rank \
                 FROM site_item_type WHERE tenant_id = $2 \
                 UNION ALL SELECT type, settings, title_label, \
-                       CASE WHEN kind = $3 THEN COALESCE(settings -> 'media', '{}'::jsonb) END, 1 \
+                       CASE WHEN kind = $3 THEN COALESCE(settings -> 'media', '{}'::jsonb) END, kind, 1 \
                 FROM item_type) t \
              WHERE type = $1 ORDER BY rank LIMIT 1",
     )
@@ -263,10 +265,11 @@ pub(crate) async fn load_type_checks(
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields and rules")?;
-    let Some((fields, rules, title_constraints, title_label, media)) = row else {
+    let Some((fields, rules, title_constraints, title_label, media, kind)) = row else {
         return Ok((
             Vec::new(),
             crate::content::rules::TypeRules::default(),
+            None,
             None,
         ));
     };
@@ -291,7 +294,7 @@ pub(crate) async fn load_type_checks(
         &definitions,
         title_label.as_deref(),
     );
-    Ok((definitions, type_rules, media))
+    Ok((definitions, type_rules, media, Some(kind)))
 }
 
 /// Rebuild `item_id`'s `file_reference` rows from `refs` and promote every file

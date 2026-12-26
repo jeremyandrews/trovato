@@ -44,6 +44,21 @@ def EDIT_ANY_MEDIA : String := "edit any media"
 def DELETE_OWN_MEDIA : String := "delete own media"
 /-- `DELETE_ANY_MEDIA`. -/
 def DELETE_ANY_MEDIA : String := "delete any media"
+/-- `COMMENT_CODE` (`crates/kernel/src/content/kind.rs`): the code of the
+comment kind, decided by the comment rule (`step_comment`, BG11 part 8). -/
+def COMMENT_CODE : Int := 1
+/-- The comment rule's permissions (`crates/kernel/src/access/comment.rs`). -/
+def ADMINISTER_COMMENTS : String := "administer comments"
+/-- `POST_COMMENTS`. -/
+def POST_COMMENTS : String := "post comments"
+/-- `EDIT_OWN_COMMENTS`. -/
+def EDIT_OWN_COMMENTS : String := "edit own comments"
+/-- `DELETE_OWN_COMMENTS`. -/
+def DELETE_OWN_COMMENTS : String := "delete own comments"
+/-- `EDIT_ANY_COMMENT`. -/
+def EDIT_ANY_COMMENT : String := "edit any comment"
+/-- `DELETE_ANY_COMMENT`. -/
+def DELETE_ANY_COMMENT : String := "delete any comment"
 /-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
 def ANONYMOUS_ROLE : String := "anonymous"
 /-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
@@ -73,7 +88,9 @@ def viewer_is_author (viewer : ViewerFacts) (author : String) : Bool :=
 /-- `ItemFacts`. `kind` is the item's kind code (`item.kind`, an `i16` in
 Rust); serde reads a missing one as content, and so does the decoder.
 `used_by_viewable`: an item the viewer may view uses this one, read by the
-media rule alone; serde reads a missing one as false, and so does the decoder. -/
+media rule alone; serde reads a missing one as false, and so does the decoder.
+`host_viewable`: the viewer may view the item a comment is on, read by the
+comment rule alone, with the same default. -/
 structure ItemFacts where
   id : String
   item_type : String
@@ -81,6 +98,7 @@ structure ItemFacts where
   published : Bool
   kind : Int := CONTENT_CODE
   used_by_viewable : Bool := false
+  host_viewable : Bool := false
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -184,6 +202,14 @@ inductive AccessStep where
   | MediaUsedBy
   | MediaCreate
   | MediaDeny
+  | CommentPublished
+  | CommentOwn
+  | CommentAdminister
+  | CommentAny
+  | CommentCreate
+  | CommentPluginGrant
+  | CommentPluginDeny
+  | CommentDeny
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccessDecision`. -/
@@ -465,12 +491,62 @@ def step_media (facts : AccessFacts) : AccessDecision :=
     deny .MediaDeny
   else media_op facts
 
+/-- The view branch of `step_comment`: the viewer must be able to view the item
+the comment is on; then a published comment is seen, and an unpublished one by
+its signed in author or with `administer comments`. No plugin is asked. -/
+def comment_view (facts : AccessFacts) : AccessDecision :=
+  if !facts.item.host_viewable then deny .CommentDeny
+  else if facts.item.published then allow .CommentPublished
+  else if viewer_is_author facts.viewer facts.item.author_id then allow .CommentOwn
+  else if has_permission facts.viewer ADMINISTER_COMMENTS then allow .CommentAdminister
+  else deny .CommentDeny
+
+/-- The update and delete branches of `step_comment`: the operation's own
+permission for the signed in author, `administer comments`, or the
+operation's any permission. -/
+def comment_write (facts : AccessFacts) (own_permission any : String) : AccessDecision :=
+  if viewer_is_author facts.viewer facts.item.author_id
+      && has_permission facts.viewer own_permission then allow .CommentOwn
+  else if has_permission facts.viewer ADMINISTER_COMMENTS then allow .CommentAdminister
+  else if has_permission facts.viewer any then allow .CommentAny
+  else deny .CommentDeny
+
+/-- The create branch of `step_comment`. -/
+def comment_create (facts : AccessFacts) : AccessDecision :=
+  if has_permission facts.viewer POST_COMMENTS then allow .CommentCreate
+  else deny .CommentDeny
+
+/-- `step_comment` past the stage and the plugins: the operation's branch. -/
+def comment_op (facts : AccessFacts) : AccessDecision :=
+  match facts.operation with
+  | "create" => comment_create facts
+  | "update" => comment_write facts EDIT_OWN_COMMENTS EDIT_ANY_COMMENT
+  | "edit" => comment_write facts EDIT_OWN_COMMENTS EDIT_ANY_COMMENT
+  | "delete" => comment_write facts DELETE_OWN_COMMENTS DELETE_ANY_COMMENT
+  | _ => deny .CommentDeny
+
+/-- `step_comment` (`crates/kernel/src/access/comment.rs`): the comment rule,
+which decides a comment in place of the Kind step's deny (BG11 part 8). The
+stage step holds first, as for content. A view is then `comment_view`; for any
+other operation a plugin's Deny (`tap_comment_access`) denies, a plugin's
+Grant allows, and else the operation's branch decides. `GrantUnpublished`
+counts for nothing. -/
+def step_comment (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .CommentDeny
+  else if facts.operation == "view" then comment_view facts
+  else if facts.plugins.contains .Deny then deny .CommentPluginDeny
+  else if facts.plugins.contains .Grant then allow .CommentPluginGrant
+  else comment_op facts
+
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
-content is decided by its kind's rule alone: a media item by `step_media`;
-no other kind has a rule yet, so each is denied, and no later step sees it. -/
+content is decided by its kind's rule alone: a media item by `step_media`, a
+comment by `step_comment`; no other kind has a rule yet, so each is denied, and
+no later step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
   if facts.item.kind = CONTENT_CODE then none
   else if facts.item.kind = MEDIA_CODE then some (step_media facts)
+  else if facts.item.kind = COMMENT_CODE then some (step_comment facts)
   else some (deny .KindDeny)
 
 /-- `step_stage`: step 2. -/
