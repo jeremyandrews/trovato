@@ -19,8 +19,9 @@ rule is wrong: change the rule.
 ## When a page comes
 
 1. Acknowledge it in Pushover. It stops repeating.
-2. Look at the status page (`https://trovato-status.github.io/`, on GitHub,
-   so it is up when AWS and Cloudflare are not). It says what visitors see.
+2. Look at the status page (`https://status.trovato.site`). It says what visitors
+   see. With Cloudflare's DNS down, look at its repository, which has the same table
+   and is on GitHub alone: `https://github.com/trovato-status/trovato-status.github.io`.
 3. Find the alert below and do what it says.
 4. Took longer than a few minutes? Say so on the status page: open the
    incident's issue in the status repository and write one line.

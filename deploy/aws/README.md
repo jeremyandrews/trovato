@@ -1548,25 +1548,57 @@ Cloudflare (decision 12).
 1. On GitHub, make the organization `trovato-status` (free), then open
    https://github.com/upptime/upptime, "Use this template", owner
    `trovato-status`, name `trovato-status.github.io`, public, **with all
-   branches**.
-2. Give it a token: a fine-grained personal access token for that repository
-   only, with Actions, Contents, Issues, Pages and Workflows read and write.
-   Add it under the repository's Settings, Secrets and variables, Actions, as
-   `GH_PAT`.
-3. Put our settings in it:
+   branches**. Its first two workflow runs fail: there is no token yet.
+2. Give it a token: a fine-grained personal access token with the resource
+   owner `trovato-status`, for that repository only, with Actions, Contents,
+   Issues, Pages and Workflows read and write. It lasts a year at most, and the
+   checks stop when it ends: put the date in your calendar, and do this step
+   again before it. The command asks for the token and does not show it:
+
+   ```sh
+   gh secret set GH_PAT --repo trovato-status/trovato-status.github.io
+   ```
+
+3. Put our settings in it, and our schedule in its workflows. GitHub never
+   started a workflow by the schedule that came with the template, although
+   each was enabled and ran by hand: someone with write access has to commit a
+   change to the `cron` line. Upptime writes the same times from our settings:
 
    ```sh
    gh repo clone trovato-status/trovato-status.github.io /tmp/trovato-status
    cp deploy/aws/observability/status-page/upptimerc.yml /tmp/trovato-status/.upptimerc.yml
-   git -C /tmp/trovato-status commit -am "What to check" && git -C /tmp/trovato-status push
+   cd /tmp/trovato-status/.github/workflows
+   while read -r file cron; do
+     sed -E "s|^( *- cron: ).*|\1\"$cron\"|" "$file.yml" > /tmp/workflow && cp /tmp/workflow "$file.yml"
+   done <<'EOF'
+   uptime 3-58/5 * * * *
+   graphs 17 0 * * *
+   summary 27 0 * * *
+   update-template 37 0 * * *
+   site 17 1 * * *
+   updates 17 3 * * *
+   response-time 17 23 * * *
+   EOF
+   git commit -am "What to check, and when" && git push
+   cd -
    ```
 
-4. The repository's Settings, Pages: branch `gh-pages`, once the first run has
-   made it.
-5. In Cloudflare, zone `trovato.site`: CNAME `status` to
+4. In Cloudflare, zone `trovato.site`: CNAME `status` to
    `trovato-status.github.io`, **DNS only** (grey cloud).
-6. Look: https://status.trovato.site , and https://trovato-status.github.io/ ,
-   which works with Cloudflare down.
+5. The repository's Settings, Pages, once the workflow "Setup CI" that the push
+   started has passed: branch `gh-pages` (GitHub starts with `master`, which is
+   not the page). The custom domain is `status.trovato.site`; if it was there
+   before the record of step 4, remove it and add it again, or GitHub makes no
+   certificate for it. Then tick "Enforce HTTPS", which takes some minutes to
+   be offered.
+6. Look: https://status.trovato.site , with every check up. Look again after
+   half an hour: the repository's Actions, "Uptime CI", must list runs that
+   say "Scheduled". Without them nobody notices an outage.
+
+With Cloudflare's DNS down, look at the repository itself,
+https://github.com/trovato-status/trovato-status.github.io : its first page has the
+same table. https://trovato-status.github.io/ is no help then, since GitHub
+sends it on to `status.trovato.site`.
 
 To write a line during an outage: open the incident's issue in that repository
 and comment.
