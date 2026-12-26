@@ -64,13 +64,18 @@ test('A finger opens the links under a link before it follows it', async ({ brow
   await useSettings({ palette: palettes[0] });
   const context = await browser.newContext({ hasTouch: true, viewport: { width: 1024, height: 768 } });
   const page = await context.newPage();
-  // No demo menu has links under a link, so this page is given some.
-  const parent = '<li class="main-nav__item main-nav__item--parent"><a href="/blog">Parent</a>'
-    + '<ul class="main-nav__children"><li class="main-nav__item"><a href="/">Child</a></li></ul></li>';
-  await page.route(url(demoSite), async (route) => {
-    const response = await route.fetch();
-    const body = await response.text();
-    await route.fulfill({ response, body: body.replace('<ul class="main-nav__list">', (list) => list + parent) });
+  // No demo menu has links under a link, so this page is given some as it
+  // arrives, before its scripts run.
+  await page.addInitScript(() => {
+    new MutationObserver((_, seen) => {
+      const list = document.querySelector('.main-nav__list');
+      if (list) {
+        seen.disconnect();
+        list.insertAdjacentHTML('afterbegin',
+          '<li class="main-nav__item main-nav__item--parent"><a href="/blog">Parent</a>'
+            + '<ul class="main-nav__children"><li class="main-nav__item"><a href="/">Child</a></li></ul></li>');
+      }
+    }).observe(document, { childList: true, subtree: true });
   });
   await open(page, url(demoSite), 'h1');
   const before = page.url();
