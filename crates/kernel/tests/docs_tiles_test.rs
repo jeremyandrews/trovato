@@ -286,6 +286,7 @@ struct Docs {
 }
 
 async fn docs_menu(app: &TestApp, menu: &str) -> Docs {
+    common::defer_menu_cleanup(&app.db, menu);
     let m = &Uuid::now_v7().simple().to_string()[20..];
     let docs = Docs {
         start: page(app, &format!("Start {m}"), &sections(1)).await,
@@ -697,6 +698,7 @@ fn the_tile_form_groups_the_menu_controls_and_keeps_the_chosen_display() {
 
         let machine = format!("docs_form_{}", Uuid::now_v7().simple());
         let menu = format!("docs_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        common::defer_menu_cleanup(&app.db, &menu);
         let (db, forget) = (app.db.clone(), machine.clone());
         defer_cleanup(move || async move {
             sqlx::query("DELETE FROM tile WHERE machine_name = $1")
@@ -756,6 +758,7 @@ fn a_link_with_a_language_prefix_marks_only_that_language() {
     run_test(async {
         let app = app();
         let menu = format!("docs_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        common::defer_menu_cleanup(&app.db, &menu);
         let guide = page(app, "Guide", "<p>Guide.</p>").await;
         link(
             app,

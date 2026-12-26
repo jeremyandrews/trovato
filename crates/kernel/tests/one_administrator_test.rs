@@ -151,7 +151,9 @@ fn the_administrator_role_still_opens_the_item_route() {
 /// the dashboard its own `access administration pages`, which a role granted
 /// `administer site` afterwards does not get for free — an upgrading site's
 /// roles were granted it once by migration, and that is the only automatic
-/// grant. `access_administration_pages_test` covers the dashboard.
+/// grant. `access_administration_pages_test` covers the dashboard. The menus
+/// went the same way in BG100: they ask for `administer menus`, which the
+/// roles of an upgrading site were granted once.
 #[test]
 fn administer_site_still_opens_the_structure_and_configuration_screens() {
     run_test(async {
@@ -159,7 +161,7 @@ fn administer_site_still_opens_the_structure_and_configuration_screens() {
 
         let cookies = user_holding(app, "onadmin-structure", &["administer site"]).await;
 
-        for path in ["/admin/structure/types", "/admin/structure/menus"] {
+        for path in ["/admin/structure/types", "/admin/structure/aliases"] {
             let status = get_as(app, path, &cookies, "onadmin-structure").await;
             assert_eq!(
                 status,
@@ -167,6 +169,8 @@ fn administer_site_still_opens_the_structure_and_configuration_screens() {
                 "`administer site` must still open {path}, got {status}"
             );
         }
+        let status = get_as(app, "/admin/structure/menus", &cookies, "onadmin-structure").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "menus have their own");
     });
 }
 
