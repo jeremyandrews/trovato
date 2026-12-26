@@ -60,6 +60,7 @@ pub mod plugin_defs;
 pub mod plugin_output;
 pub mod post_list;
 pub mod prepare;
+pub mod route;
 pub mod spread;
 pub mod spread_plan;
 pub mod spread_render;

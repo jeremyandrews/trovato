@@ -2727,20 +2727,42 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
     });
 }
 
-/// The place type the B628 map rows are drawn from.
-const B628_PLACE: &str = "perf_b628_place";
-
 /// A gather page drawn through the `map` spread (B628,
 /// `docs/design/display.md`, "A list with its map") runs the same
 /// statements, cache lookups and plugin calls at 5 rows and at 20: a card's
 /// place, number and directions are read from the gather's own row.
 ///
-/// The test makes its type, 20 places, their `summary` lens and the two
-/// gathers while it holds the site alone, and removes them before it lets go.
+/// The counts are the same at both, and so are the plugin calls.
 #[test]
 fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
+    map_list_costs_the_same("perf_b628", ["page_map_list_5", "page_map_list_20"], false);
+}
+
+/// The same page with a start and a stored driving route on every place
+/// (B629, `docs/design/display.md`, "Driving routes") costs the same at 5 and
+/// at 20: a route is read from the gather's own row too, and nothing is asked
+/// for one.
+#[test]
+fn a_list_with_driving_routes_costs_the_same_at_5_and_20_rows() {
+    map_list_costs_the_same(
+        "perf_b629",
+        ["page_map_routes_5", "page_map_routes_20"],
+        true,
+    );
+}
+
+/// Draw a gather through the `map` spread at 5 rows and at 20 (`pages`, the
+/// keys of their counts), each place with a stored route when `routes`, and
+/// check the counts and that both cost the same.
+///
+/// The test makes its type, 20 places, their `summary` lens and the two
+/// gathers, all named from `prefix`, while it holds the site alone, and
+/// removes them before it lets go.
+fn map_list_costs_the_same(prefix: &'static str, pages: [&'static str; 2], routes: bool) {
     use trovato_sdk::types::{FieldDefinition, FieldType};
-    run_test(async {
+    run_test(async move {
+        let kind = format!("{prefix}_place");
+        let kind = kind.as_str();
         let _rows = COMMENT_ROWS.lock().await;
         let site = shared_site();
         let app = &site.app;
@@ -2750,25 +2772,27 @@ fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
         );
         let alone = site.alone().await;
 
-        app.cleanup_content_type_on_exit(B628_PLACE);
+        app.cleanup_content_type_on_exit(kind);
         {
-            let pool = app.db.clone();
+            let (pool, kind) = (app.db.clone(), kind.to_string());
             common::defer_cleanup(move || async move {
                 let _ = sqlx::query("DELETE FROM item WHERE type = $1")
-                    .bind(B628_PLACE)
+                    .bind(&kind)
                     .execute(&pool)
                     .await;
-                let _ = trovato_kernel::display::store::delete(&pool, B628_PLACE, "summary").await;
+                let _ = trovato_kernel::display::store::delete(&pool, &kind, "summary").await;
             });
         }
         let fields = vec![
             FieldDefinition::new("field_lat", FieldType::Float),
             FieldDefinition::new("field_lon", FieldType::Float),
+            FieldDefinition::new("field_route", FieldType::TextLong),
+            FieldDefinition::new("field_drive", FieldType::Integer),
         ];
         app.state
             .content_types()
             .replace(
-                B628_PLACE,
+                kind,
                 "Map place probe",
                 None,
                 serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
@@ -2778,24 +2802,32 @@ fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
         let lens: trovato_kernel::display::lens::LensConfig =
             serde_json::from_value(serde_json::json!({ "fields": [{ "field": "title" }] }))
                 .expect("the places' lens");
-        trovato_kernel::display::store::save(&app.db, B628_PLACE, "summary", &lens, &fields)
+        trovato_kernel::display::store::save(&app.db, kind, "summary", &lens, &fields)
             .await
             .unwrap()
             .expect("a valid lens");
 
         let mut items = Vec::new();
         for n in 1..=20 {
+            let (lat, lon) = (43.0 + f64::from(n) / 100.0, 11.0 + f64::from(n) / 100.0);
+            let mut fields = serde_json::json!({ "field_lat": lat, "field_lon": lon });
+            if routes {
+                fields["field_drive"] = serde_json::json!(60 + n);
+                fields["field_route"] = serde_json::json!({
+                    "format": "plain_text",
+                    "value": format!(
+                        r#"{{"type":"LineString","coordinates":[[11.04,43.47],[{lon},{lat}]]}}"#
+                    ),
+                });
+            }
             let place = trovato_kernel::models::CreateItem {
-                item_type: B628_PLACE.to_string(),
+                item_type: kind.to_string(),
                 title: format!("Map place {n}"),
                 author_id: uuid::Uuid::nil(),
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({
-                    "field_lat": 43.0 + f64::from(n) / 100.0,
-                    "field_lon": 11.0 + f64::from(n) / 100.0,
-                })),
+                fields: Some(fields),
                 stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: None,
@@ -2806,10 +2838,12 @@ fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
         let places = |query_id: &str, items: u32| {
             let mut query = lens_listing(query_id, items, "/unused.xml");
             query.display.feed = None;
-            query.definition.item_type = Some(B628_PLACE.to_string());
+            query.definition.item_type = Some(kind.to_string());
             query.display.layout = serde_json::from_value(serde_json::json!({
                 "spread": { "name": "map", "settings": {
                     "place_field": "field_lat", "longitude_field": "field_lon",
+                    "route_field": if routes { "field_route" } else { "" },
+                    "route_minutes_field": if routes { "field_drive" } else { "" },
                     "openstreetmap": true, "origin_latitude": 43.47,
                     "origin_longitude": 11.04, "origin_label": "The house",
                 } },
@@ -2818,7 +2852,10 @@ fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
             .expect("map layout");
             query
         };
-        let queries = [places("perf_b628_5", 5), places("perf_b628_20", 20)];
+        let queries = [
+            places(&format!("{prefix}_5"), 5),
+            places(&format!("{prefix}_20"), 20),
+        ];
         for query in &queries {
             let gather = std::sync::Arc::clone(app.state.gather());
             let id = query.query_id.clone();
@@ -2834,12 +2871,10 @@ fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
         common::settle_cache_generations().await;
 
         let mut visits = Vec::new();
-        for (page, path) in [
-            ("page_map_list_5", "/gather/perf_b628_5"),
-            ("page_map_list_20", "/gather/perf_b628_20"),
-        ] {
+        for (page, query) in pages.into_iter().zip(&queries) {
+            let path = format!("/gather/{}", query.query_id);
             for caches in BOTH {
-                visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
+                visits.push(alone.visit(page, Visitor::Anonymous, caches, &path).await);
             }
         }
 
@@ -2854,15 +2889,15 @@ fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
         for id in items {
             app.state.items().delete(id, &admin).await.unwrap();
         }
-        trovato_kernel::display::store::delete(&app.db, B628_PLACE, "summary")
+        trovato_kernel::display::store::delete(&app.db, kind, "summary")
             .await
             .unwrap();
         sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(B628_PLACE)
+            .bind(kind)
             .execute(&app.db)
             .await
             .unwrap();
-        app.state.content_types().invalidate(B628_PLACE);
+        app.state.content_types().invalidate(kind);
         common::settle_cache_generations().await;
         drop(alone);
 
@@ -2875,6 +2910,8 @@ fn a_list_with_its_map_costs_the_same_at_5_and_20_rows() {
                 ("data-behaviour=\"map\"", 1),
                 ("data-map-card", rows),
                 ("data-map-show", rows),
+                ("data-route=", if routes { rows } else { 0 }),
+                ("class=\"map-list__time\"", if routes { rows } else { 0 }),
                 ("data-behaviour=\"open_in_maps\"", rows),
                 ("src=\"/static/js/behaviours/map.js?v=", 1),
                 ("href=\"/static/vendor/leaflet/leaflet.css?v=", 1),
