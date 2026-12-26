@@ -1784,10 +1784,14 @@ fn field_edit_form(
                 (rich_text::PLAIN.to_string(), "Plain text box".to_string()),
             ])
             .title("How people edit this field")
-            .description(
+            .description(if field.cardinality == 1 {
                 "The rich text editor shows headings, lists and links as they will look, and \
-                 offers only what the text format keeps. Text already saved is not changed.",
-            )
+                 offers only what the text format keeps. Text already saved is not changed."
+            } else {
+                "The rich text editor shows headings, lists and links as they will look. This \
+                 field holds several values, and a new one is always plain text, so only a \
+                 value already saved as HTML opens in the editor."
+            })
             .default_value(editor.clone())
             .required()
             .weight(2),

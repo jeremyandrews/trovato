@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { TextSelection } from "@tiptap/pm/state";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Format } from "./format";
+import { linkable, type Format } from "./format";
 import { open, type Opened } from "./main";
 import { toolsFor } from "./schema";
-import { linkable, toolbar } from "./toolbar";
+import { toolbar } from "./toolbar";
 
 // What the kernel seeds (`FilteredHtmlFilter::seeded`), as `data-formats` writes it.
 const filtered: Format = {
@@ -128,6 +128,36 @@ describe("what the editor writes", () => {
     expect(opened.value().match(/id=/g)).toHaveLength(1);
   });
 
+  it("writes no list number, list type or dead link the format strips", () => {
+    vi.stubGlobal("ClipboardEvent", Event);
+    const opened = edit("<p>x</p>", filtered);
+    opened.editor.view.pasteHTML('<ol start="3" type="a"><li><a href="file:///C:/x">y</a></li></ol>');
+    expect(opened.value()).toContain("<ol><li>");
+    expect(opened.value()).not.toContain("<a");
+    expect(opened.editor.getHTML()).not.toMatch(/start|type/);
+    const numbered = { ...filtered, attributes: { ...filtered.attributes, ol: ["start"] } };
+    const kept = edit('<ol start="3"><li>x</li></ol>', numbered);
+    retype(kept, "x", "y");
+    expect(kept.value()).toBe('<ol start="3"><li>y</li></ol>');
+  });
+
+  it("keeps the text of a page's title, as the server does", () => {
+    const opened = edit("<html><head><title>Foo</title></head><body><p>x</p></body></html>", filtered);
+    retype(opened, "x", "y");
+    expect(opened.value()).toBe("<p>Foo</p><p>y</p>");
+  });
+
+  it("makes bold only what the page shows bold", () => {
+    expect(edit("<p><b>x</b></p>", page).editor.getHTML()).toBe("<p>x</p>");
+  });
+
+  it("leaves the source alone around a space that is typed", () => {
+    const source = "<h2>T&rsquo;s</h2>\n\n<p>\n  a &mdash; b\n</p>\n<p>last</p>";
+    const opened = edit(source, filtered);
+    retype(opened, "last", "last ");
+    expect(opened.value()).toBe(source.replace("last", "last "));
+  });
+
   it("puts one edited paragraph in a quote and leaves the rest as it was", () => {
     const source = "<p>one</p>\n<p>two</p>\n<p>three</p>";
     const opened = edit(source, filtered);
@@ -176,7 +206,7 @@ describe("HTML the format keeps and the editor cannot", () => {
 
 describe("a link", () => {
   it("goes nowhere the server would strip", () => {
-    for (const address of ["javascript:alert(1)", " java\tscript:alert(1)", "data:text/html,x", "JAVASCRIPT:x", "nonsense:x"]) {
+    for (const address of ["javascript:alert(1)", " java\tscript:alert(1)", "data:text/html,x", "JAVASCRIPT:x", "nonsense:x", "file:///C:/x", "https://a b.com/", "http://x.com:99999/", "https://"]) {
       expect(linkable(address), address).toBe(false);
     }
     for (const address of ["https://example.com", "/about", "#top", "mailto:a@example.com", "page?x=a:b"]) {
@@ -286,6 +316,25 @@ describe("the field", () => {
       expect(textarea.value).toBe(source.replace(">a<", ">edited<"));
     },
   );
+
+  it("follows the format a page gone back to has restored", async () => {
+    const { textarea, select } = field("<p>a</p>");
+    await mounted();
+    select.value = "plain";
+    window.dispatchEvent(new Event("pageshow"));
+    expect(textarea.hidden).toBe(false);
+    select.value = "html";
+    window.dispatchEvent(new Event("pageshow"));
+    expect(textarea.hidden).toBe(true);
+  });
+
+  it("is the textarea in a format that keeps no paragraphs", async () => {
+    const { textarea } = field("One");
+    textarea.dataset.formats = JSON.stringify({ html: { filter: "html", tags: ["strong", "a", "br"] } });
+    await mounted();
+    expect(textarea.hidden).toBe(false);
+    expect(document.querySelector("[role=textbox]")).toBeNull();
+  });
 
   it("shows what something else writes to it", async () => {
     const { textarea } = field("<p>a</p>");

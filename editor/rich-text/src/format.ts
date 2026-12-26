@@ -23,10 +23,9 @@ export function keepsTag(format: Format, tag: string): boolean {
 
 /** Whether `format` keeps `name="value"` on `tag`. */
 export function keepsAttribute(format: Format, tag: string, name: string, value: string): boolean {
-  if (/^on/.test(name) || (tag === "a" && name === "href" && /^(javascript|data|vbscript):/.test(scheme(value)))) {
-    return false;
-  }
-  if (format.filter === "none") return true;
+  if (/^on/.test(name) || (tag === "a" && name === "href" && !linkable(value))) return false;
+  // Full HTML keeps more than the editor writes, but not a list's `type`.
+  if (format.filter === "none") return !(tag === "ol" && name === "type");
   const declared = [...(format.attributes?.[tag] ?? []), ...(format.attributes?.["*"] ?? [])];
   return declared.some((text) => {
     const [, declaredName, list] = /^([^=]+?)(?:\s*=\s*"(.*)")?$/.exec(text.trim()) ?? [];
@@ -41,14 +40,30 @@ export function keepsAttribute(format: Format, tag: string, name: string, value:
   });
 }
 
-/** `address` as a browser reads its scheme: it ignores control characters and
- * spaces that would hide one. */
-export function scheme(address: string): string {
-  return address.replace(/[\u0000-\u0020]/g, "").toLowerCase();
+/** The schemes the server's filter keeps in a link (ammonia's own list). */
+const SCHEMES =
+  "bitcoin ftp ftps geo http https im irc ircs magnet mailto mms mx news nntp openpgp4fpr sip sms smsto ssh tel url webcal wtai xmpp".split(" ");
+
+/** Whether a link to `address` survives the server's filter: a relative one
+ * does, and one with a scheme it keeps that reads as an address. */
+export function linkable(address: string): boolean {
+  // A browser ignores the control characters and spaces that hide a scheme.
+  const named = /^([a-z][a-z0-9+.-]*):/i.exec(address.replace(/[\u0000-\u0020]/g, ""));
+  if (!named) return true;
+  try {
+    new URL(address);
+  } catch {
+    return false;
+  }
+  return SCHEMES.includes(named[1]!.toLowerCase());
 }
 
+/** `html` read as the server reads it: inside a `div`, not as a page, where a
+ * leading `title` would leave the body. Nothing in it runs or loads. */
 export function parse(html: string): HTMLElement {
-  return new DOMParser().parseFromString(html, "text/html").body;
+  const root = new DOMParser().parseFromString("", "text/html").createElement("div");
+  root.innerHTML = html;
+  return root;
 }
 
 const ALIASES: Record<string, string> = { b: "strong", i: "em" };
@@ -67,7 +82,7 @@ export function clean(html: string, format: Format): { body: HTMLElement; stripp
   }
   for (let element of [...body.querySelectorAll("*")]) {
     const alias = ALIASES[element.localName];
-    if (alias && keepsTag(format, alias)) {
+    if (alias && keepsTag(format, element.localName) && keepsTag(format, alias)) {
       const renamed = body.ownerDocument.createElement(alias);
       for (const { name, value } of [...element.attributes]) renamed.setAttribute(name, value);
       renamed.append(...element.childNodes);

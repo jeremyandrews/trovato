@@ -219,6 +219,8 @@ fn a_value_in_a_format_the_person_may_not_use_has_no_editor() {
     });
 }
 
+/// A guard, true before the editor too: what is posted is stored and filtered
+/// as it was, whatever a page's script did or did not do.
 #[test]
 fn a_posted_value_is_stored_and_filtered_as_before() {
     run_test(async {

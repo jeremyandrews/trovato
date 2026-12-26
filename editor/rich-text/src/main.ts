@@ -5,7 +5,7 @@
 // the textarea is what is edited, as it is without JavaScript.
 import { Editor, getSchema, type Extensions } from "@tiptap/core";
 import { DOMParser as DocumentParser, type Node as DocumentNode } from "@tiptap/pm/model";
-import { clean, loses, parse, type Format } from "./format";
+import { clean, keepsTag, loses, parse, type Format } from "./format";
 import { merge } from "./merge";
 import { extensionsFor, toolsFor } from "./schema";
 import { toolbar, type Strings } from "./toolbar";
@@ -61,8 +61,8 @@ export function open(
     const after = write(editor);
     if (after === before) return source;
     const merged = after && !stripped ? merge(source, before, after) : null;
-    const same = merged !== null && read(clean(merged, format).body, extensions).toJSON();
-    return same && JSON.stringify(same) === JSON.stringify(editor.getJSON()) ? merged! : after;
+    const says = (html: string): string => JSON.stringify(read(clean(html, format).body, extensions).toJSON());
+    return merged !== null && says(merged) === says(after) ? merged : after;
   };
   return { editor, value };
 }
@@ -90,6 +90,7 @@ function attach(textarea: HTMLTextAreaElement): void {
   let box: HTMLElement | null = null;
   let opened: Opened | null = null;
   let shown = "";
+  let started = select?.value;
 
   const plain = (why: string): void => {
     opened?.editor.destroy();
@@ -148,10 +149,12 @@ function attach(textarea: HTMLTextAreaElement): void {
   };
 
   const start = (): void => {
+    started = select?.value;
     plain("");
     const format = chosen();
     if (!format) return;
-    if (format.filter !== "html" && format.filter !== "none") return plain(strings.plain ?? "");
+    // Without `p` the format would run the editor's paragraphs together.
+    if (!keepsTag(format, "p")) return plain(strings.plain ?? "");
     try {
       rich(format);
     } catch (error) {
@@ -162,12 +165,13 @@ function attach(textarea: HTMLTextAreaElement): void {
   start();
 
   select?.addEventListener("change", start);
-  // Something else wrote to the field: the AI assistant, a restored page.
+  // Something else wrote to the field, such as the AI assistant.
   const follow = (): void => {
     if (opened && textarea.value !== shown) start();
   };
   textarea.addEventListener("input", follow);
-  window.addEventListener("pageshow", follow);
+  // Going back to a page restores its fields, the format too, with no event.
+  window.addEventListener("pageshow", () => (select?.value === started ? follow() : start()));
   // What sends focus to the field (its label, the error summary) means the editor.
   label?.addEventListener("click", () => opened?.editor.view.focus());
   const focus = textarea.focus.bind(textarea);

@@ -166,7 +166,20 @@ export function extensionsFor(format: Format): Extensions {
     );
   }
   if (has.has("ul")) extensions.push(BulletList);
-  if (has.has("ol")) extensions.push(OrderedList);
+  if (has.has("ol")) {
+    extensions.push(
+      OrderedList.extend({
+        addAttributes: () => ({
+          ...kept(format, "type", () => "ol"),
+          start: {
+            default: 1,
+            parseHTML: (element: HTMLElement) => (keepsAttribute(format, "ol", "start", "") && Number.parseInt(element.getAttribute("start") ?? "", 10)) || 1,
+            renderHTML: ({ start }) => (start !== 1 && keepsAttribute(format, "ol", "start", "") ? { start } : {}),
+          },
+        }),
+      }),
+    );
+  }
   if (has.has("ul") || has.has("ol")) {
     // Tab moves on to the next control, as everywhere else on the form.
     extensions.push(

@@ -1,20 +1,10 @@
 // The toolbar (WAI-ARIA toolbar pattern: one tab stop, arrow keys, Home and
 // End) and the link dialog. Every word comes from the server, translated.
 import type { Editor } from "@tiptap/core";
-import { keepsAttribute, scheme, type Format } from "./format";
+import { keepsAttribute, linkable, type Format } from "./format";
 import type { Tool } from "./schema";
 
 export type Strings = Record<string, string>;
-
-/** The schemes the server's filter keeps in a link (ammonia's own list). */
-const SCHEMES =
-  "bitcoin ftp ftps geo http https im irc ircs magnet mailto mms mx news nntp openpgp4fpr sip sms smsto ssh tel url webcal wtai xmpp".split(" ");
-
-/** Whether a link to `address` survives the server's filter. */
-export function linkable(address: string): boolean {
-  const named = /^([a-z][a-z0-9+.-]*):/.exec(scheme(address));
-  return !named || SCHEMES.includes(named[1]!);
-}
 
 function make<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -61,6 +51,7 @@ export function toolbar(editor: Editor, tools: Tool[], format: Format, label: st
   current(0);
   element.addEventListener("focusin", (event) => current(buttons.indexOf(event.target as HTMLButtonElement)));
   element.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     const at = buttons.indexOf(event.target as HTMLButtonElement);
     const step = getComputedStyle(element).direction === "rtl" ? -1 : 1;
     const to = { ArrowRight: at + step, ArrowLeft: at - step, Home: 0, End: buttons.length - 1 }[event.key];
