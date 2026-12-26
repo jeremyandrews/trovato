@@ -1526,18 +1526,25 @@ async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> S
         .await
         .expect("the triggers back on");
     seed.commit().await.expect("commit the seed");
-    let (rows, shapes): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(DISTINCT to_jsonb(i) - 'id' - 'item_group_id' - 'created' \
-                                                     - 'changed') \
-         FROM item i WHERE title = $1",
+    // Each row against the first with the first's id and times swapped for its
+    // own: every other column, those added later too, must be equal. Compared
+    // as records, row by row, rather than as distinct JSONB values, which
+    // spilled a sort of 10,000 rows to disk and took seconds on a busy server.
+    let (rows, differing): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), \
+                count(*) FILTER (WHERE jsonb_populate_record(first, jsonb_build_object( \
+                    'id', i.id, 'item_group_id', i.item_group_id, \
+                    'created', i.created, 'changed', i.changed)) IS DISTINCT FROM i) \
+         FROM item i, item first \
+         WHERE first.id = md5($1 || 1)::uuid AND i.title = $1",
     )
     .bind(&marker)
     .fetch_one(&app.db)
     .await
-    .unwrap();
+    .expect("compare the copies with the first");
     assert_eq!(
-        (rows, shapes),
-        (i64::from(count), 1),
+        (rows, differing),
+        (i64::from(count), 0),
         "one row, {count} times"
     );
     sqlx::query(
