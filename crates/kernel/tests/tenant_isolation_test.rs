@@ -10901,8 +10901,11 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/structure/categories/add"),
     ("GET", "/admin/structure/categories/{category}/tags/add"),
     ("GET", "/admin/structure/menus"),
+    ("GET", "/admin/structure/menus/add"),
     ("GET", "/admin/structure/menus/main"),
     ("GET", "/admin/structure/menus/main/add"),
+    ("GET", "/admin/structure/menus/main/delete"),
+    ("GET", "/admin/structure/menus/main/edit"),
     ("GET", "/admin/structure/menus/main/{none}/delete"),
     ("GET", "/admin/structure/menus/main/{none}/edit"),
     ("GET", "/admin/structure/overview"),
@@ -11150,6 +11153,9 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/categories/{category}/delete"),
     ("POST", "/admin/structure/categories/{category}/edit"),
     ("POST", "/admin/structure/categories/{category}/tags/add"),
+    ("POST", "/admin/structure/menus/add"),
+    ("POST", "/admin/structure/menus/main/delete"),
+    ("POST", "/admin/structure/menus/main/edit"),
     ("POST", "/admin/structure/menus/main/add"),
     ("POST", "/admin/structure/menus/main/{none}/delete"),
     ("POST", "/admin/structure/menus/main/{none}/edit"),
@@ -12527,6 +12533,7 @@ const SITE_TABLE_CHECKSUMS: &[&str] = &[
     "SELECT 'category', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category t WHERE tenant_id = $1",
     "SELECT 'category_tag', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category_tag t WHERE tenant_id = $1",
     "SELECT 'url_alias', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM url_alias t WHERE tenant_id = $1",
+    "SELECT 'menu', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.name), '')) FROM menu t WHERE tenant_id = $1",
     "SELECT 'menu_link', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM menu_link t WHERE tenant_id = $1",
     "SELECT 'tile', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile t WHERE tenant_id = $1",
     "SELECT 'file_managed', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM file_managed t WHERE tenant_id = $1",
@@ -12841,8 +12848,9 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         }
         let a_files: std::collections::BTreeSet<&str> =
             rows_a.iter().map(|r| r.file.as_str()).collect();
+        // Beside them, the record of the main menu the site was made with.
         for file in &files {
-            if !a_files.contains(file.as_str()) {
+            if !a_files.contains(file.as_str()) && file != "menu.main.yml" {
                 failures.push(format!("{file} is not A's own and was exported"));
             }
         }
@@ -12851,7 +12859,7 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         let again = import_into(app, tenant_a, out.path(), false)
             .await
             .expect("re-import into A");
-        if again.total() != 0 || again.unchanged != rows_a.len() {
+        if again.total() != 0 || again.unchanged != rows_a.len() + 1 {
             failures.push(format!("re-import changed something: {again:?}"));
         }
         if site_checksums(app, tenant_a).await != a_before {
@@ -13250,10 +13258,11 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         )
         .await
         .expect("re-import into A");
-        // The two files, and the links and the tile of the main menu the site
-        // was made with.
+        // The two files, and the record, the links and the tile of the main
+        // menu the site was made with.
         let menu: i64 = sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
+            "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM tile WHERE tenant_id = $1)",
         )
         .bind(tenant_a)
