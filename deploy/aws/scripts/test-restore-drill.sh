@@ -151,6 +151,21 @@ gone() {
 }
 gone && ok "the drill deleted everything it made" || bad "the drill left something behind"
 
+# As in the cluster, where the copy runs with the ConfigMap of a hosted network
+# served over https://, and is asked by its host name.
+if SITE_URL=https://drill.example.com SMOKE_HOST=drill.example.com TENANT_RESOLUTION_METHOD=host NETWORK_HOST=drill.example.com BASE_DOMAIN=drill.example.com \
+    drill "$WORK/site.dump" "$WORK/out"; then ok "the drill passes for a hosted network on https"; else bad "the drill failed for a hosted network on https"; sed 's/^/     /' "$WORK/out"; fi
+says "its administrator signs in and gets the private file" '^ok +private file served to an administrator, as stored$'
+gone && ok "and it deleted everything too" || bad "and it left something behind"
+# The drills' image has jq 1.6, which refuses a keyword as a variable's name;
+# the jq of a laptop and of CI takes it.
+# shellcheck disable=SC2016 # a regular expression, not a variable
+if grep -nE 'as \$(__loc__|and|as|catch|def|elif|else|end|foreach|if|import|include|label|or|reduce|then|try)\b' "$HERE"/{restore-drill,restore-files,restore-site,failover-drill}.sh; then
+    bad "a jq variable above is named after a keyword"
+else
+    ok "no jq variable is named after a keyword"
+fi
+
 # ── the site's own bucket, in place (the runbook's way) ─────────────────────
 restore() { DATABASE_URL="$SITE_DB" "$HERE/restore-files.sh" --from site-files --at "$AT" --in-place "$@" >"$WORK/out" 2>&1; }
 versions >"$WORK/before"

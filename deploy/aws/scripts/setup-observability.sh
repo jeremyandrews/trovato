@@ -49,12 +49,13 @@ done < <(jq -r '.sites | keys[]' <<<"$json")
 [[ ${#sites[@]} -gt 0 ]] || die "no site is on the cluster yet"
 
 write_manifests() { # write_manifests <directory>
-    local site k="$AWS_DIR/kubernetes/observability"
+    local site host k="$AWS_DIR/kubernetes/observability"
     mkdir -p "$1/alloy"
     cp "$k/config.alloy" "$1/alloy/"
     for site in "${sites[@]}"; do
         # A name in Alloy's language has no hyphen.
-        SITE="$site" ID="${site//-/_}" render "$k/site.alloy" >"$1/alloy/site-$site.alloy"
+        host="$(jq -er --arg s "$site" '.sites[$s] | .hosted.network_host // .hostnames[0]' <<<"$json")" || die "$site has no host name"
+        SITE="$site" ID="${site//-/_}" METRICS_HOST="$host" render "$k/site.alloy" >"$1/alloy/site-$site.alloy"
         SITE="$site" render "$k/site.yaml" >"$1/site-$site.yaml"
     done
     CONFIG_HASH="$(cat "$1"/alloy/*.alloy | openssl dgst -sha256 -r | cut -c1-16)" render "$k/00-observability.yaml" >"$1/00-observability.yaml"
@@ -82,8 +83,14 @@ unset fields keys metrics token
 
 dir="$PRIVATE_DIR/observability"
 write_manifests "$dir"
+# The config before the Deployment that a change of it restarts: the other way
+# round, the new collector could start on the old config and keep it. The first
+# time there is no namespace yet, and the collector waits for its config.
+config() { kubectl -n trovato-observability create configmap alloy --from-file="$dir/alloy" --dry-run=client -o yaml | kubectl apply -f -; }
+there="$(kubectl get namespace trovato-observability --ignore-not-found -o name)" || die "could not ask the cluster for trovato-observability"
+[[ -z "$there" ]] || config
 kubectl apply -f "$dir/00-observability.yaml"
-kubectl -n trovato-observability create configmap alloy --from-file="$dir/alloy" --dry-run=client -o yaml | kubectl apply -f -
+[[ -n "$there" ]] || config
 for site in "${sites[@]}"; do kubectl apply -f "$dir/site-$site.yaml"; done
 kubectl -n trovato-observability annotate externalsecret collector "force-sync=$(date +%s)" --overwrite >/dev/null
 kubectl -n trovato-observability wait --for=condition=Ready externalsecret/collector --timeout=5m

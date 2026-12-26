@@ -22,19 +22,35 @@ discovery.relabel "${ID}" {
     target_label  = "pod"
   }
   rule {
-    replacement  = "${SITE}"
-    target_label = "site"
+    source_labels = ["__address__"]
+    target_label  = "server"
   }
 }
 
-prometheus.scrape "${ID}" {
-  targets         = discovery.relabel.${ID}.output
-  job_name        = "trovato"
-  scrape_interval = "60s"
-  scrape_timeout  = "20s"
-  authorization {
-    type             = "Bearer"
-    credentials_file = "/etc/collector/metrics-${SITE}"
+// A hosted network answers a request only on a host it knows, and Prometheus
+// does not let a scrape name one. So each server is asked for the site's own
+// host as if the server were a proxy: the address dialled is the server's, the
+// host in the request the site's.
+foreach "${ID}" {
+  collection = discovery.relabel.${ID}.output
+  var        = "each"
+  template {
+    prometheus.scrape "server" {
+      targets = [{
+        "__address__" = "${METRICS_HOST}:80",
+        "instance"    = each["server"],
+        "pod"         = each["pod"],
+        "site"        = "${SITE}",
+      }]
+      job_name        = "trovato"
+      proxy_url       = "http://" + each["server"]
+      scrape_interval = "60s"
+      scrape_timeout  = "20s"
+      authorization {
+        type             = "Bearer"
+        credentials_file = "/etc/collector/metrics-${SITE}"
+      }
+      forward_to = [prometheus.relabel.keep.receiver]
+    }
   }
-  forward_to = [prometheus.relabel.keep.receiver]
 }

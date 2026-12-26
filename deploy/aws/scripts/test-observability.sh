@@ -59,7 +59,7 @@ is "the on call guide has each alert and no other" "$guide" "$rules"
 
 INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" bash "$AWS/scripts/setup-observability.sh" --render "$WORK/rendered"
 chmod -R a+rX "$WORK/rendered"
-check "the collector's config, with a file per site" docker run --rm -v "$WORK/rendered/alloy":/c:ro "$ALLOY" validate /c
+check "the collector's config, with a file per site" docker run --rm -v "$WORK/rendered/alloy":/c:ro "$ALLOY" validate --stability.level=experimental /c
 
 # The collector itself: its config, with a file of metrics in place of a site.
 mkdir -p "$WORK/collector" "$WORK/run" "$WORK/metrics"
