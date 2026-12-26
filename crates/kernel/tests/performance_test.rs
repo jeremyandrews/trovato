@@ -369,6 +369,202 @@ fn page_with_media_references() {
     });
 }
 
+/// A page builder page whose Card Grid names items, drawn through the card
+/// lens (B540), costs the same with one reference as with ten: the items load
+/// in one statement, their access is decided and their addresses read once
+/// for the page, and they are planned and drawn in one batch, so nothing
+/// grows with the references.
+///
+/// As [`page_with_media_references`], the test holds the site alone while
+/// its types and items exist and removes them before it lets go.
+#[test]
+fn page_with_item_references() {
+    run_test(async {
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let post_type = "perf_ref_post";
+        let page_type = "perf_ref_page";
+
+        let alone = site.alone().await;
+        for name in [page_type, post_type] {
+            app.cleanup_content_type_on_exit(name);
+            let pool = app.db.clone();
+            let name = name.to_string();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(&name)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let post_fields = vec![
+            trovato_sdk::types::FieldDefinition::new(
+                "field_image",
+                trovato_sdk::types::FieldType::File,
+            ),
+            trovato_sdk::types::FieldDefinition::new(
+                "field_summary",
+                trovato_sdk::types::FieldType::Text { max_length: None },
+            ),
+        ];
+        let page_fields = vec![trovato_sdk::types::FieldDefinition::new(
+            "field_layout",
+            trovato_sdk::types::FieldType::PageBuilder,
+        )];
+        for (name, fields) in [(post_type, post_fields), (page_type, page_fields)] {
+            app.state
+                .content_types()
+                .replace(
+                    name,
+                    "Item reference probe",
+                    None,
+                    serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() }),
+                )
+                .await
+                .unwrap();
+        }
+        let create = |item_type: &'static str, title: String, fields: serde_json::Value| {
+            let admin = admin.clone();
+            async move {
+                app.state
+                    .items()
+                    .create(
+                        trovato_kernel::models::CreateItem {
+                            item_type: item_type.to_string(),
+                            title,
+                            author_id: uuid::Uuid::nil(),
+                            status: Some(1),
+                            promote: Some(0),
+                            sticky: Some(0),
+                            fields: Some(fields),
+                            stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                            language: Some("en".to_string()),
+                            log: None,
+                        },
+                        &admin,
+                    )
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let mut files = Vec::new();
+        let mut posts = Vec::new();
+        for n in 1..=10 {
+            let up = app
+                .state
+                .files()
+                .upload(
+                    uuid::Uuid::nil(),
+                    &format!("perf-ref-{n}.png"),
+                    "image/png",
+                    &small_png(),
+                )
+                .await
+                .unwrap();
+            let file_id = up.id;
+            let store = app.state.files().clone();
+            common::defer_cleanup(move || async move {
+                let _ = store.delete(file_id).await;
+            });
+            files.push(file_id);
+            posts.push(
+                create(
+                    post_type,
+                    format!("Perf referenced post {n}"),
+                    serde_json::json!({
+                        "field_image": file_id.to_string(),
+                        "field_summary": format!("Perf referenced summary {n}"),
+                    }),
+                )
+                .await,
+            );
+        }
+        let grid = |ids: &[uuid::Uuid]| {
+            serde_json::json!({ "field_layout": {
+                "root": { "title": "Perf references" },
+                "content": [{ "type": "CardGrid", "props": {
+                    "id": "CardGrid-1",
+                    "lens": "card",
+                    "cards": ids.iter().map(|id| serde_json::json!({ "item": id.to_string() }))
+                        .collect::<Vec<_>>(),
+                } }],
+            } })
+        };
+        let one = create(
+            page_type,
+            "Perf page with one reference".to_string(),
+            grid(&posts[..1]),
+        )
+        .await;
+        let ten = create(
+            page_type,
+            "Perf page with ten references".to_string(),
+            grid(&posts),
+        )
+        .await;
+
+        let mut visits = Vec::new();
+        for (page, id) in [("item_refs_1", one), ("item_refs_10", ten)] {
+            for caches in BOTH {
+                visits.push(
+                    alone
+                        .visit(page, Visitor::Anonymous, caches, &format!("/item/{id}"))
+                        .await,
+                );
+            }
+        }
+
+        for id in [one, ten].into_iter().chain(posts.iter().copied()) {
+            app.state.items().delete(id, &admin).await.unwrap();
+        }
+        for name in [page_type, post_type] {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(name)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.content_types().invalidate(name);
+        }
+        for id in files {
+            app.state.files().delete(id).await.unwrap();
+        }
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        for visit in &visits {
+            assert_eq!(visit.status, 200, "{}", visit.key);
+            assert!(
+                visit.body.contains("Perf referenced summary 1"),
+                "{} draws no card",
+                visit.key
+            );
+        }
+        assert!(visits[2].body.contains("Perf referenced summary 10"));
+        assert!(visits[3].body.contains("Perf referenced summary 10"));
+        for (with_one, with_ten) in [(&visits[0], &visits[2]), (&visits[1], &visits[3])] {
+            assert_eq!(
+                with_one.counts.queries, with_ten.counts.queries,
+                "{} and {} must cost the same statements",
+                with_one.key, with_ten.key
+            );
+            assert_eq!(
+                with_one.counts.plugin_calls, with_ten.counts.plugin_calls,
+                "{} and {} must make the same plugin calls",
+                with_one.key, with_ten.key
+            );
+        }
+        for visit in &visits {
+            check(visit);
+        }
+    });
+}
+
 #[test]
 fn category_page() {
     run_test(async {
