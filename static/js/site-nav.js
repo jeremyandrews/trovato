@@ -57,6 +57,21 @@
         Array.prototype.forEach.call(parents, function (item) {
             item.addEventListener('mouseleave', reopen);
             item.addEventListener('focusout', reopen);
+            // A finger cannot hover: its first tap opens the links under a
+            // link, and the next one follows it.
+            var link = item.querySelector('a');
+            var under = item.querySelector('ul');
+            var opens = false;
+            link.addEventListener('pointerdown', function (event) {
+                opens = event.pointerType === 'touch' && getComputedStyle(under).display === 'none';
+            });
+            link.addEventListener('click', function (event) {
+                if (opens) {
+                    event.preventDefault();
+                    link.focus();
+                }
+                opens = false;
+            });
         });
         document.addEventListener('keydown', function (event) {
             if (event.key !== 'Escape' || narrow.matches) {

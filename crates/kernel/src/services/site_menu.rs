@@ -180,6 +180,9 @@ pub struct Replacement {
     /// The tiles it brings that take the place of another standard menu's
     /// seeded one, with that one's name.
     standard: Vec<(Uuid, &'static str)>,
+    /// The tiles it brings under the name of one of those the page template can
+    /// draw, showing something else: the template draws that menu again.
+    others: Vec<(Uuid, &'static str)>,
     /// The site keeps the seeded tile though the links are replaced.
     keeps_tile: bool,
 }
@@ -212,6 +215,13 @@ impl Replacement {
         if tile.stage_id == LIVE_STAGE_ID {
             self.standard
                 .extend(replaces(tile).map(|name| (tile.id, name)));
+            if let Some(menu) = standard_menus::of_tile(&tile.machine_name)
+                && menu.in_template
+                && menu.menu != "main"
+                && !menu.shown_by(&tile.tile_type, &tile.config)
+            {
+                self.others.push((tile.id, menu.tile));
+            }
         }
         if tile.status == 1
             && tile.stage_id == LIVE_STAGE_ID
@@ -328,6 +338,24 @@ impl Replacement {
             .execute(&mut *tx)
             .await
             .context("failed to remove the seeded menu tiles")?
+            .rows_affected();
+        }
+        if !self.others.is_empty() {
+            let (ids, names): (Vec<Uuid>, Vec<&str>) = self.others.iter().copied().unzip();
+            gone += sqlx::query(
+                "UPDATE site_config SET updated = NOW(), value = value - ARRAY(\
+                     SELECT brought.name FROM unnest($3::uuid[], $4::text[]) AS brought (id, name) \
+                     WHERE NOT EXISTS (SELECT 1 FROM tile t \
+                                       WHERE t.id = brought.id AND t.tenant_id <> $1)) \
+                 WHERE tenant_id = $1 AND key = $2 AND value ?| $4",
+            )
+            .bind(site)
+            .bind(PLACED_KEY)
+            .bind(&ids)
+            .bind(&names)
+            .execute(&mut *tx)
+            .await
+            .context("failed to give the page template its menus back")?
             .rows_affected();
         }
         tx.commit().await?;

@@ -127,8 +127,10 @@ templates are `templates/elements/tile--<display>.html` and the styles
 `static/css/menus.css`, linked only on a page with one.
 
 The account menu was called `user`. The upgrade renames it where a site has no
-`account` menu, and an import of a set with no menu records maps the old name. A
-site that has both keeps both: the `user` links come first in the account links.
+`account` menu, and an import of a set with no menu records maps the old name.
+A site that already had a menu named `account` keeps it where it was: its setting
+`account_menu_apart` keeps those links out of the account links, until a tile
+puts them there. Where a site has a `user` menu too, its links come first.
 
 The social marks are from Simple Icons 13.21.0, whose licence is CC0 1.0
 (`services::social_icons` holds the paths and the domains).
@@ -146,6 +148,9 @@ the settings and tiles the page has loaded anyway:
 | a single site, or a network's own site, from before | the template, until the same | tiles, placed by the upgrade |
 | any site whose theme draws its own menus | the template, always; the tiles stand aside (a hosted site's seeded main menu stays a tile) | tiles |
 
+A tile the owner made takes a menu over only on a page that shows it: where its
+visibility rules or its region hide it, the template draws the menu.
+
 So each menu is drawn once. A theme draws its own menus when a page template of
 its own (`page.html` or `page--*.html`, but not the admin ones) neither reads
 `account_in_tiles` nor extends another page template
@@ -158,7 +163,8 @@ ones, unlike its other tiles, unless it declares a tile of the same name itself.
 Choosing a theme places those the site has never had
 ([themes.md](themes.md), `theme::default_tiles`); a tile the owner moved, changed
 or removed is never put back, and none is placed for a menu a tile of the site
-already shows. Saving the settings of the theme a site already uses does not
+already shows, nor for `social`, `legal` or `utility` where the site has links in
+that menu and no tile was ever given for it: publishing them is the owner's choice. Saving the settings of the theme a site already uses does not
 move its header into tiles.
 
 A single site with no `main` menu keeps the plugins' entries: a

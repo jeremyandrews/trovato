@@ -896,12 +896,7 @@ async fn import_set(
     )
     .await?;
     let site = crate::tenant_scope::site_host_tenant();
-    name_menus_as_now(
-        pool,
-        site.unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
-        &mut parsed,
-    )
-    .await?;
+    name_menus_as_now(pool, site, &mut parsed).await?;
     if let Some(site) = site {
         remap_ids(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
         narrow_to_site(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
@@ -1257,12 +1252,13 @@ async fn remap_ids(
 
 /// Read a set from before the standard menus had tiles as one written now
 /// (`services::standard_menus`), which is told by its holding no menu record:
-/// the `user` menu is the `account` menu, in its links and in the tiles that
-/// name it, unless the set or the site has both; and the tile the main menu
+/// the `user` menu is the `account` menu, in its links, in the tiles that name
+/// it and in what a content type offers, unless the set or the site (for a set
+/// of a whole network, any site of it) has a `user` menu to keep; and the tile the main menu
 /// was drawn by, still where it was made, is the navigation bar.
 async fn name_menus_as_now(
     pool: &PgPool,
-    site: Uuid,
+    site: Option<Uuid>,
     parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
 ) -> Result<()> {
     use crate::services::standard_menus::{OLD_ACCOUNT, display_of, menu_of};
@@ -1282,7 +1278,8 @@ async fn name_menus_as_now(
     let rename = named(OLD_ACCOUNT)
         && !named("account")
         && !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM menu WHERE tenant_id = $1 AND name = $2)",
+            "SELECT EXISTS (SELECT 1 FROM menu \
+             WHERE ($1::uuid IS NULL OR tenant_id = $1) AND name = $2)",
         )
         .bind(site)
         .bind(OLD_ACCOUNT)
@@ -1293,6 +1290,17 @@ async fn name_menus_as_now(
         match &mut pe.entity {
             ConfigEntity::MenuLink(link) if rename && link.menu_name == OLD_ACCOUNT => {
                 link.menu_name = "account".to_string();
+            }
+            ConfigEntity::ItemType(kind) if rename => {
+                if let Some(menus) = kind
+                    .settings
+                    .get_mut("menus")
+                    .and_then(|m| m.as_array_mut())
+                    && menus.iter().any(|menu| menu == OLD_ACCOUNT)
+                {
+                    menus.retain(|menu| menu != OLD_ACCOUNT && menu != "account");
+                    menus.push("account".into());
+                }
             }
             ConfigEntity::Tile(tile) if tile.tile_type == "menu" => {
                 let menu = menu_of(&tile.config).to_string();
@@ -1801,8 +1809,10 @@ async fn site_rows(
                     return true;
                 };
                 // The site's own record of the tiles it was given, which every
-                // site has: nothing an operator could act on.
-                if key == crate::theme::default_tiles::PLACED_KEY {
+                // site has, and of what the upgrade found: nothing an operator could act on.
+                if key == crate::theme::default_tiles::PLACED_KEY
+                    || key == crate::services::standard_menus::APART_KEY
+                {
                     return false;
                 }
                 let reason = super::site::variable_not_per_site(

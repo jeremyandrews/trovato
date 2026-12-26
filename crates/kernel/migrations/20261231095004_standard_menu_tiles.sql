@@ -16,6 +16,12 @@ CREATE OR REPLACE FUNCTION menu_label_of(menu_name TEXT) RETURNS TEXT AS $$
                      || substr(btrim(translate(menu_name, '_-', '  ')), 2) END
 $$ LANGUAGE sql IMMUTABLE;
 
+-- A menu a site already called `account` was in no page's account links, and
+-- stays where that site shows it (`services::standard_menus::APART_KEY`).
+INSERT INTO site_config (tenant_id, key, value, updated)
+SELECT tenant_id, 'account_menu_apart', 'true', NOW() FROM menu WHERE name = 'account'
+ON CONFLICT (tenant_id, key) DO NOTHING;
+
 -- The menu named `user`, whose links the page template puts with the account
 -- links, is the `account` menu now, where a site has none of that name. A
 -- server of the previous release finds no `user` menu until it is replaced,
@@ -43,12 +49,23 @@ WHERE tile.tenant_id = r.tenant_id AND tile_type = 'menu' AND config->>'menu_nam
 DELETE FROM menu USING renamed_menu r
 WHERE menu.tenant_id = r.tenant_id AND name = 'user';
 
--- A type offers its item form menus by name, on every site of a network.
+-- A type offers its item form menus by name: a network's on every site, where
+-- one that kept its `user` menu still needs that offered beside `account`, and
+-- a site's own on that site.
 UPDATE item_type
 SET settings = jsonb_set(settings, '{menus}',
+                         CASE WHEN EXISTS (SELECT 1 FROM menu WHERE name = 'user')
+                              THEN (settings->'menus') - 'account'
+                              ELSE (settings->'menus') - 'user' - 'account' END
+                         || '["account"]'::jsonb)
+WHERE jsonb_typeof(settings->'menus') = 'array' AND settings->'menus' ? 'user';
+
+UPDATE site_item_type b
+SET settings = jsonb_set(settings, '{menus}',
                          (settings->'menus') - 'user' - 'account' || '["account"]'::jsonb)
-WHERE jsonb_typeof(settings->'menus') = 'array' AND settings->'menus' ? 'user'
-  AND NOT EXISTS (SELECT 1 FROM menu WHERE name = 'user');
+FROM renamed_menu r
+WHERE b.tenant_id = r.tenant_id
+  AND jsonb_typeof(settings->'menus') = 'array' AND settings->'menus' ? 'user';
 
 -- The main menu a site was made with is a navigation bar, no longer a boxed
 -- list with a title, unless its owner has moved it out of the navigation band.

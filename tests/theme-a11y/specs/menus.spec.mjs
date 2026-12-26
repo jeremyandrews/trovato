@@ -59,3 +59,27 @@ test('Logout in the account menu signs out', async ({ page }) => {
   await expect(account.getByRole('button', { name: 'Logout' })).toBeVisible();
   await expect(account.getByRole('link', { name: 'Profile' })).toBeVisible();
 });
+
+test('A finger opens the links under a link before it follows it', async ({ browser }) => {
+  await useSettings({ palette: palettes[0] });
+  const context = await browser.newContext({ hasTouch: true, viewport: { width: 1024, height: 768 } });
+  const page = await context.newPage();
+  // No demo menu has links under a link, so this page is given some.
+  const parent = '<li class="main-nav__item main-nav__item--parent"><a href="/blog">Parent</a>'
+    + '<ul class="main-nav__children"><li class="main-nav__item"><a href="/">Child</a></li></ul></li>';
+  await page.route(url(demoSite), async (route) => {
+    const response = await route.fetch();
+    const body = await response.text();
+    await route.fulfill({ response, body: body.replace('<ul class="main-nav__list">', (list) => list + parent) });
+  });
+  await open(page, url(demoSite), 'h1');
+  const before = page.url();
+  const nav = page.getByRole('navigation', { name: 'Main menu', exact: true });
+  await expect(nav.getByText('Child')).toBeHidden();
+  await nav.getByRole('link', { name: 'Parent' }).tap();
+  await expect(nav.getByRole('link', { name: 'Child' })).toBeVisible();
+  expect(page.url()).toBe(before);
+  await nav.getByRole('link', { name: 'Parent' }).tap();
+  await expect(page).toHaveURL(/blog$/);
+  await context.close();
+});

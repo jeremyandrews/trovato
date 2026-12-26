@@ -32,6 +32,11 @@ pub const STYLESHEET: &str = "/static/css/menus.css";
 /// renames it and an import maps it.
 pub const OLD_ACCOUNT: &str = "user";
 
+/// Set by the upgrade on a site that already had a menu of its own named
+/// `account`. No page put that one with the account links, so no page template
+/// does now; a tile that names it shows it.
+pub const APART_KEY: &str = "account_menu_apart";
+
 /// One standard menu and its placement out of the box.
 #[derive(Debug)]
 pub struct StandardMenu {
@@ -195,13 +200,15 @@ impl Drawn {
 /// ([`crate::models::SiteConfig::all_shown_here`]), `tiles` its active ones.
 ///
 /// A tile draws a menu once the site was given the tile, wherever its owner
-/// has since put it, and also when any tile of theirs shows the menu as its
-/// standard kind.
+/// has since put it, and also on a page that shows (`on_page`) a tile of theirs
+/// drawing the menu as its standard kind. Where such a tile is hidden, by its
+/// rules or by its region, the template draws the menu.
 pub fn settle(
     state: &AppState,
     config: &HashMap<String, Value>,
     tiles: &[Tile],
     menus: &mut SiteMenus,
+    on_page: impl Fn(&Tile) -> bool,
 ) -> Drawn {
     let hosted = state.runtime().tenant_resolution == TenantResolution::Host;
     let placed = |name: &str| {
@@ -215,7 +222,7 @@ pub fn settle(
         placed(menu.tile)
             || tiles
                 .iter()
-                .any(|tile| menu.shown_by(&tile.tile_type, &tile.config))
+                .any(|tile| menu.shown_by(&tile.tile_type, &tile.config) && on_page(tile))
     };
     let mut drawn = Drawn::default();
     for menu in ALL.iter().filter(|menu| menu.in_template) {
@@ -253,9 +260,15 @@ pub fn settle(
             .get(OLD_ACCOUNT)
             .cloned()
             .unwrap_or_default();
-    } else if let Some(account) = menus.menus_by_name.get("account").cloned() {
+    }
+    let apart = config.get(APART_KEY).and_then(Value::as_bool) == Some(true);
+    if !apart && let Some(account) = menus.menus_by_name.get("account").cloned() {
         // The name templates have always read it by.
-        menus.menus_by_name.insert(OLD_ACCOUNT.to_string(), account);
+        menus
+            .menus_by_name
+            .entry(OLD_ACCOUNT.to_string())
+            .or_default()
+            .extend(account);
     }
     drawn.account_entries = menus
         .menus_by_parent

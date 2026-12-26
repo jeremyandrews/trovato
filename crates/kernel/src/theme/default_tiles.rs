@@ -101,9 +101,10 @@ pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> 
 /// anything.
 ///
 /// A standard menu (`services::standard_menus`) is not placed where a tile of
-/// the site's own shows it already, and is not taken for placed where a tile
-/// of its tile's name shows something else: the page template then goes on
-/// drawing it. Its tile's id says whose it is, as the seeded main menu's does
+/// the site's own shows it already, where a tile of its tile's name shows
+/// something else, or where the site has links in it that no tile was ever
+/// given to: those are the owner's to show. One a page template can draw is not
+/// taken for placed then, so the template goes on drawing it. Its tile's id says whose it is, as the seeded main menu's does
 /// (`services::site_menu`).
 pub(crate) async fn place_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -126,36 +127,59 @@ pub(crate) async fn place_in(
     }
     let standard =
         |tile: &DefaultTile| crate::services::standard_menus::of_tile(&tile.machine_name);
-    let theirs: Vec<(String, serde_json::Value)> = if missing.iter().any(|t| standard(t).is_some())
-    {
-        sqlx::query_as(
-            "SELECT machine_name, config FROM tile \
+    let mut theirs: Vec<(bool, serde_json::Value)> = Vec::new();
+    let mut linked: Vec<String> = Vec::new();
+    let mut apart = false;
+    if missing.iter().any(|t| standard(t).is_some()) {
+        theirs = sqlx::query_as(
+            "SELECT status = 1, config FROM tile \
              WHERE tenant_id = $1 AND stage_id = $2 AND tile_type = 'menu'",
         )
         .bind(tenant)
         .bind(crate::models::stage::LIVE_STAGE_ID)
         .fetch_all(&mut **tx)
+        .await?;
+        linked =
+            sqlx::query_scalar("SELECT DISTINCT menu_name FROM menu_link WHERE tenant_id = $1")
+                .bind(tenant)
+                .fetch_all(&mut **tx)
+                .await?;
+        apart = crate::models::SiteConfig::get_own_for_tenant(
+            &mut **tx,
+            crate::services::standard_menus::APART_KEY,
+            tenant,
+        )
         .await?
-    } else {
-        Vec::new()
-    };
+            == Some(serde_json::Value::Bool(true));
+    }
     let now = chrono::Utc::now().timestamp();
     for tile in missing {
         let mut id = Uuid::now_v7();
         if let Some(menu) = standard(tile) {
-            let shown = theirs.iter().any(|(_, config)| {
-                menu.shown_by("menu", config)
-                    || (!menu.in_template
-                        && crate::services::standard_menus::menu_of(config) == menu.menu)
-            });
-            if shown {
+            if menu.in_template {
+                if (menu.menu == "account" && apart)
+                    || theirs
+                        .iter()
+                        .any(|(on, config)| *on && menu.shown_by("menu", config))
+                {
+                    continue;
+                }
+            } else if theirs
+                .iter()
+                .any(|(_, config)| crate::services::standard_menus::menu_of(config) == menu.menu)
+            {
                 placed.push(tile.machine_name.clone());
                 continue;
+            } else if linked.iter().any(|name| name == menu.menu) {
+                continue;
             }
-            let (named, seeded): (bool, Uuid) = sqlx::query_as(
+            // An id somebody else's row has, or this site's in another stage, is
+            // not this tile's.
+            let (named, seeded): (bool, Option<Uuid>) = sqlx::query_as(
                 "SELECT EXISTS (SELECT 1 FROM tile WHERE tenant_id = $1 AND stage_id = $2 \
                                 AND machine_name = $3), \
-                        md5($1::text || ':' || $3)::uuid",
+                        (SELECT s.id FROM (SELECT md5($1::text || ':' || $3)::uuid AS id) s \
+                         WHERE NOT EXISTS (SELECT 1 FROM tile t WHERE t.id = s.id))",
             )
             .bind(tenant)
             .bind(crate::models::stage::LIVE_STAGE_ID)
@@ -165,7 +189,7 @@ pub(crate) async fn place_in(
             if named {
                 continue;
             }
-            id = seeded;
+            id = seeded.unwrap_or(id);
         }
         sqlx::query(
             "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \

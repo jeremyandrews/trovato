@@ -142,8 +142,12 @@ struct Site {
     machine: String,
 }
 
+/// One at a time: of two reads of the domains at once, the older could be kept.
+static MAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A new site, its owner's account able to sign in.
 async fn new_site(label: &str) -> Site {
+    let _one = MAKING.lock().await;
     let app = app();
     let machine = format!("{label}-{}", suffix());
     let created = tenant_service::create_site_with_new_owner(
@@ -722,6 +726,96 @@ fn a_tile_takes_a_menu_over_from_the_template() {
     });
 }
 
+impl Site {
+    /// Run `sql`, whose `$1` is the site.
+    async fn sql(&self, sql: &'static str) {
+        sqlx::query(sql)
+            .bind(self.tenant)
+            .execute(&app().db)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// A tile that shows a menu the template can draw takes it over only on the
+/// pages, and for the visitors, it is there for.
+#[test]
+fn a_restricted_tile_leaves_the_menu_in_the_template_elsewhere() {
+    run_test(async {
+        let site = older_site("bg100res").await;
+        site.fill().await;
+        site.sql(
+            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
+             created, changed, tenant_id) VALUES \
+             (gen_random_uuid(), 'bg100_searching', 'Ours', 'sidebar', 'menu', \
+              '{\"menu_name\": \"footer\", \"display\": \"footer_nav\"}', '{\"paths\": [\"/search\"]}', 0, 0, $1), \
+             (gen_random_uuid(), 'bg100_insiders', 'Members', 'sidebar', 'menu', \
+              '{\"menu_name\": \"account\", \"display\": \"account_nav\"}', \
+              '{\"audience\": \"authenticated\"}', 0, 0, $1)",
+        )
+        .await;
+        each_once(&site.front().await, "where the tiles are hidden");
+        each_once(&site.inner().await, "where one is shown");
+        // A region the theme does not have draws nothing.
+        site.sql(
+            "UPDATE tile SET region = 'nowhere', visibility = '{}' \
+             WHERE tenant_id = $1 AND machine_name = 'bg100_searching'",
+        )
+        .await;
+        each_once(&site.front().await, "in no region");
+        // A theme chosen then places none for a menu a tile of theirs has.
+        site.use_theme("foglio").await;
+        each_once(&site.front().await, "with a theme chosen");
+    });
+}
+
+/// A switched off tile of the owner's shows nothing, so a theme chosen then
+/// places its own, under an id of its own where another row has the usual one.
+#[test]
+fn a_tile_that_shows_nothing_takes_no_menu_away() {
+    run_test(async {
+        let site = older_site("bg100off").await;
+        site.fill().await;
+        site.sql(
+            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, status, created, \
+             changed, tenant_id) VALUES (md5($1::text || ':footer_menu')::uuid, 'bg100_off', 'Off', \
+             'footer', 'menu', '{\"menu_name\": \"footer\", \"display\": \"footer_nav\"}', 0, 0, 0, $1)",
+        )
+        .await;
+        each_once(&site.front().await, "as it was");
+        site.use_theme("rivista").await;
+        each_once(&site.front().await, "with a theme chosen");
+        assert!(
+            site.tiles()
+                .await
+                .iter()
+                .any(|(name, _, _)| name == "footer_menu"),
+            "the theme's own tile"
+        );
+    });
+}
+
+/// Links in one of the new menus that no tile ever showed are not published by
+/// choosing a theme.
+#[test]
+fn a_theme_does_not_publish_links_no_tile_showed() {
+    run_test(async {
+        let site = older_site("bg100pub").await;
+        site.sql("DELETE FROM tile WHERE tenant_id = $1 AND machine_name = 'legal_menu'")
+            .await;
+        site.sql(
+            "UPDATE site_config SET value = value - 'legal_menu' \
+             WHERE tenant_id = $1 AND key = 'theme_tiles_placed'",
+        )
+        .await;
+        site.put("legal", "Draft", "/in-legal").await;
+        for theme in ["foglio", "pietra"] {
+            site.use_theme(theme).await;
+            assert_eq!(count(&site.front().await, "/in-legal"), 0, "{theme}");
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // A single site
 // ---------------------------------------------------------------------------
@@ -824,7 +918,7 @@ fn the_upgrade_keeps_what_sites_have() {
         let pool = db.pool();
         let file = migration_ending(MIGRATION);
         migrate(pool, Some(version_of(&file))).await;
-        let sites: Vec<Uuid> = (0..4).map(|_| Uuid::now_v7()).collect();
+        let sites: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
         for (at, id) in sites.iter().enumerate() {
             sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
                 .bind(id)
@@ -838,7 +932,7 @@ fn the_upgrade_keeps_what_sites_have() {
                 .await
                 .unwrap();
         }
-        let [plain, moved, own, both] = sites[..] else {
+        let [plain, moved, own, both, apart] = sites[..] else {
             unreachable!()
         };
         sqlx::query("UPDATE tile SET region = 'sidebar' WHERE tenant_id = $1")
@@ -851,6 +945,7 @@ fn the_upgrade_keeps_what_sites_have() {
             (own, "social", "/profile"),
             (both, "user", "/old"),
             (both, "account", "/new"),
+            (apart, "account", "/ours"),
         ] {
             sqlx::query(
                 "INSERT INTO menu_link (id, menu_name, path, title, created, changed, tenant_id) \
@@ -877,7 +972,52 @@ fn the_upgrade_keeps_what_sites_have() {
         .await
         .unwrap();
 
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, settings) \
+             VALUES ('bg100t', 'Offers', 'core', '{\"menus\": [\"main\", \"user\"]}')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for site in [plain, both] {
+            sqlx::query(
+                "INSERT INTO site_item_type (tenant_id, type, label, settings) \
+                 VALUES ($1, $2, 'Offers', '{\"menus\": [\"main\", \"user\"]}')",
+            )
+            .bind(site)
+            .bind(if site == plain { "bg100p" } else { "bg100b" })
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
         migrate(pool, None).await;
+
+        // A menu of the site's own named `account` is not the account links.
+        let set_apart: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT tenant_id FROM site_config WHERE key = 'account_menu_apart' \
+             AND value = 'true' ORDER BY tenant_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(set_apart, [both, apart]);
+        // A type offers the menu under the names the sites it serves have.
+        for (kind, menus) in [
+            ("bg100t", json!(["main", "user", "account"])),
+            ("bg100p", json!(["main", "account"])),
+            ("bg100b", json!(["main", "user"])),
+        ] {
+            let offered: Value = sqlx::query_scalar(
+                "SELECT settings->'menus' FROM item_type WHERE type = $1 \
+                 UNION ALL SELECT settings->'menus' FROM site_item_type WHERE type = $1",
+            )
+            .bind(kind)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(offered, menus, "{kind}");
+        }
 
         let given = placements(&["footer_menu", "account_menu"]);
         let mut with_members = given.clone();
@@ -944,17 +1084,31 @@ fn the_upgrade_keeps_what_sites_have() {
     });
 }
 
-/// A site that kept both a `user` and an `account` menu shows each where it
-/// was: `user` with the account links, and `account` nowhere it was not.
+/// A site that had an `account` menu of its own before the upgrade, with a
+/// `user` menu or without, shows each where it was: `user` with the account
+/// links, and `account` nowhere it was not, a theme chosen since or not.
 #[test]
 fn a_site_with_both_account_menus_keeps_its_header() {
     run_test(async {
         let site = older_site("bg100two").await;
-        site.put("user", "Old", "/in-user").await;
+        sqlx::query(
+            "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'account_menu_apart', 'true')",
+        )
+        .bind(site.tenant)
+        .execute(&app().db)
+        .await
+        .unwrap();
         site.put("account", "New", "/in-account").await;
+        assert_eq!(count(&site.front().await, "/in-account"), 0, "alone");
+        site.put("user", "Old", "/in-user").await;
         let page = site.front().await;
         assert_eq!(count(&page, "/in-user"), 1, "{page}");
         assert_eq!(count(&page, "/in-account"), 0, "{page}");
+        site.use_theme("foglio").await;
+        let page = site.front().await;
+        assert_eq!(count(&page, "/in-user"), 1, "{page}");
+        assert_eq!(count(&page, "/in-account"), 0, "{page}");
+        assert_eq!(count(&page, "/user/login"), 1, "{page}");
     });
 }
 
@@ -1026,6 +1180,7 @@ fn the_standard_tiles_move_to_a_clean_site_unchanged() {
 fn an_old_export_comes_in_under_the_new_names() {
     run_test(async {
         let site = older_site("bg100imp").await;
+        let members = format!("members_{}", suffix());
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::now_v7();
         std::fs::write(
@@ -1040,7 +1195,7 @@ fn an_old_export_comes_in_under_the_new_names() {
         .unwrap();
         for (name, region, menu) in [
             ("main_menu", "navigation", "main"),
-            ("members", "sidebar", "user"),
+            (members.as_str(), "sidebar", "user"),
         ] {
             let id = Uuid::now_v7();
             std::fs::write(
@@ -1055,7 +1210,25 @@ fn an_old_export_comes_in_under_the_new_names() {
             )
             .unwrap();
         }
-        assert_eq!(import_into(&site.machine, dir.path()).await, 3);
+        let kind = format!("t{}", suffix().replace('-', ""));
+        std::fs::write(
+            dir.path().join(format!("item_type.{kind}.yml")),
+            json!({
+                "type": kind, "label": "Offers", "description": null, "has_title": true,
+                "title_label": "Title", "plugin": "core",
+                "settings": { "menus": ["main", "user"] },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(import_into(&site.machine, dir.path()).await, 4);
+        let offered: Value =
+            sqlx::query_scalar("SELECT settings->'menus' FROM site_item_type WHERE type = $1")
+                .bind(&kind)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        assert_eq!(offered, json!(["main", "account"]));
         assert_eq!(import_into(&site.machine, dir.path()).await, 0);
         let names: Vec<String> = sqlx::query_scalar(
             "SELECT menu_name FROM menu_link WHERE tenant_id = $1 AND path = '/in-user'",
@@ -1073,5 +1246,45 @@ fn an_old_export_comes_in_under_the_new_names() {
         // Once with the account links, once in their own tile, as before.
         let page = site.front().await;
         assert_eq!(count(&page, "/in-user"), 2, "{page}");
+    });
+}
+
+/// A tile brought under a standard tile's name that shows something else takes
+/// the name, and the page template draws the menu: nobody loses Log in.
+#[test]
+fn an_import_that_reuses_a_standard_tiles_name_loses_no_menu() {
+    run_test(async {
+        let site = new_site("bg100nam").await;
+        site.fill().await;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, kind, config) in [
+            ("account_menu", "menu", json!({ "menu_name": "user" })),
+            (
+                "footer_menu",
+                "custom_html",
+                json!({ "html": "<p>Ours</p>" }),
+            ),
+        ] {
+            let id = Uuid::now_v7();
+            std::fs::write(
+                dir.path().join(format!("tile.{id}.yml")),
+                json!({
+                    "id": id, "machine_name": name, "label": name, "region": "sidebar",
+                    "tile_type": kind, "config": config, "visibility": {},
+                    "weight": 0, "status": 1, "plugin": "core", "stage_id": LIVE_STAGE_ID,
+                    "created": 0, "changed": 0,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        assert_eq!(import_into(&site.machine, dir.path()).await, 2);
+        let page = site.front().await;
+        assert_eq!(count(&page, "/user/login"), 1, "{page}");
+        assert_eq!(count(&page, "/in-footer"), 1, "{page}");
+        // With the account links, and in the site's own tile, as where it came
+        // from.
+        assert_eq!(count(&page, "/in-account"), 2, "{page}");
+        assert_eq!(import_into(&site.machine, dir.path()).await, 0);
     });
 }

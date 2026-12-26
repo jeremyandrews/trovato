@@ -22,7 +22,8 @@ it.
   already has links in a menu of one of those names, or a tile that shows it,
   gets no tile for it.
 - The menu named `user` is called `account`, on each site that has no `account`
-  menu already. Its links, and what a page shows, are the same.
+  menu already. Its links, and what a page shows, are the same. A menu a site
+  already called `account` stays out of its account links, as before.
 - The main, footer and account links an existing site draws in its header and
   foot stay there. They move into tiles when the site's owner chooses another
   theme, or adds a tile that shows one of them its standard way.
