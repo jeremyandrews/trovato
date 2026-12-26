@@ -1,7 +1,8 @@
 # Grafana Cloud (docs/design/production-hosting.md, decision 11): the alert
 # rules of rules.yaml, the checks from outside, and who hears about each. It
 # runs outside AWS, so an AWS outage still pages. Applied by hand (README,
-# Alerts); needs GRAFANA_URL, GRAFANA_AUTH and GRAFANA_SM_ACCESS_TOKEN.
+# Alerts); needs GRAFANA_URL, GRAFANA_AUTH, GRAFANA_SM_URL and
+# GRAFANA_SM_ACCESS_TOKEN.
 
 provider "grafana" {}
 

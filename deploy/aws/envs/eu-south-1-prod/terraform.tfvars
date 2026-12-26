@@ -32,10 +32,11 @@ cloudflare_ipv6 = [
   "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
 ]
 
-# Each admin's Pushover email alias with emergency priority (README, step 9).
+# Each admin's own address that forwards to their Pushover alias with emergency
+# priority, never the alias: it drops SNS mail (README, Alerts).
 page_emails    = []
 morning_emails = []
-# The same Pushover accounts' aliases with normal priority: backups that need
+# The same for their aliases with normal priority: backups that need
 # a look before the night (README, Alerts). Empty: morning_emails.
 day_emails = []
 

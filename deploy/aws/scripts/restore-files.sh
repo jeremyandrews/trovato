@@ -16,7 +16,8 @@
 #
 # Fails, naming each, when a file the database names has no version left. A
 # lost S3 bucket is restored the same way from its Frankfurt replica (--from
-# the replica). Needs aws, jq and, without --names, psql.
+# the replica). Needs aws, jq and, without --names, psql. The drills' image has
+# jq 1.6, which takes no keyword ($then, $end) as a variable's name.
 set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -73,11 +74,11 @@ jq -r --arg at "${at%Z}" --arg prefix "$prefix/" --rawfile names "$work/names" '
      + [(.DeleteMarkers // [])[] | {k: .Key, v: .VersionId, t: .LastModified[0:19], l: .IsLatest, d: true}])
     | to_entries | map(.value + {i: .key, p: (.value.k | ltrimstr($prefix))})
     | (map(select(.l and (.d | not))) | map({key: .k, value: .v}) | from_entries) as $now
-    | (group_by(.k) | map(map(select(.t <= $at)) | select(length > 0) | max_by([.t, .l, (.d | not), -.i]) | select(.d | not))) as $then
-    | ($then | map(select((.p | working | not) and (.p | owner) != null))) as $want
+    | (group_by(.k) | map(map(select(.t <= $at)) | select(length > 0) | max_by([.t, .l, (.d | not), -.i]) | select(.d | not))) as $past
+    | ($past | map(select((.p | working | not) and (.p | owner) != null))) as $want
     | ($want | map({key: .k, value: true}) | from_entries) as $keep
     | ($want[] | [if $now[.k] == .v then "same" else "copy" end, .v, .k]),
-      ($then[] | select($keep[.k] | not) | ["left", .v, .k]),
+      ($past[] | select($keep[.k] | not) | ["left", .v, .k]),
       ($now | to_entries[] | select($keep[.key] | not) | ["drop", .value, .key]),
       ($named | keys[] | select($keep[$prefix + .] | not) | ["missing", "", $prefix + .])
     | @tsv' "$work/versions" >"$work/plan"
