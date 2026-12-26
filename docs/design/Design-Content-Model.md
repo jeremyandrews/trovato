@@ -58,7 +58,7 @@ them with the type.
 | `type` | VARCHAR(32) | References `item_type(type)`. |
 | `title` | VARCHAR(255) | The title. |
 | `author_id` | UUID | References `users(id)`. |
-| `status` | SMALLINT | 0 unpublished, 1 published. |
+| `status` | SMALLINT | 0 unpublished, 1 published; for a comment also 2 pending and 3 spam, which a check constraint keeps out of every other kind. |
 | `created`, `changed` | BIGINT | Unix timestamps. |
 | `promote`, `sticky` | SMALLINT | Front page and list placement flags. |
 | `fields` | JSONB | The custom fields. |
@@ -71,6 +71,8 @@ them with the type.
 | `retention_days` | INTEGER | A per item retention period. |
 | `tenant_id` | UUID | The site the row belongs to. |
 | `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media. A copy of its type's kind, set by a database trigger. |
+| `host_id` | UUID | A comment's host: the item it is on. References `item(id)` and goes with it. NULL for every other kind. |
+| `thread` | TEXT | A comment's place in its host's thread: one segment per level joined by `.`, so that keys sort into thread order. NULL for every other kind. |
 
 ### Item kinds
 
@@ -107,6 +109,22 @@ filter, never instead of it. A load by id, and a count that must include every
 kind (deletion, erasure, a type's item count before the type is deleted), are
 not listings and stay unfiltered. The design is in
 [everything-is-an-item.md](everything-is-an-item.md#item-kinds).
+
+### Comment items
+
+A comment can be stored as an item of the kernel's type `comment` (kind
+`comment`, code 1): its title is the subject, its fields are `body`, `parent`
+(the comment it answers) and `tombstone`, and it needs a subject or a body.
+`ItemService::create_comment`, `update_comment`, `delete_comment` and
+`comment_thread` (`crate::content::comment_kind`) are its operations. A generic
+create refuses the type, because a comment needs its host; so do `trovato
+import` and config import. Comment items are Live only, are in no listing, and
+fire the comment taps, never the item taps. The type is not offered where
+content types are listed.
+
+The comment routes still read and write the `comment` table. Moving the stored
+comments, and the routes, is part 9 of
+[everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
 
 ### Media items
 
@@ -544,7 +562,17 @@ is the answer:
    content`. A gather that lists media is read by the access scan for a
    viewer who does not see every media item, because the SQL form of "used
    by" counts only a using item on Live in no group; its narrowing by status
-   and by group rules holds for content rows alone. No
+   and by group rules holds for content rows alone. A comment item (kind
+   `comment`, code 1) is decided by the comment rule (BG11 part 8,
+   `crate::access::comment`), after the same two stage denials: to view it, the
+   viewer must be allowed to view its host (`ItemFacts::host_viewable`, a fact
+   the caller reads), and it must be published, or theirs as its signed in
+   author, or they hold `administer comments`; for any other operation the
+   answers of `tap_comment_access` come first (a Deny denies, then a Grant
+   allows), then `administer comments`, `edit any comment` or `delete any
+   comment`, `edit own comments` or `delete own comments` for its signed in
+   author, and `post comments` to create one. The SQL forms of the rule admit
+   no comment row, since nothing lists comment items yet. No
    other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
    each kind's own part replaces the deny with its rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an

@@ -530,6 +530,7 @@ it.
 | :- | :- | :- | :- | :- |
 | test_ai_background: background AI principal. Not taught: test plugin | internal | `plugins/test_ai_background` | no | not taught: test plugin |
 | test_assistant_scope: assistant scope fixture. Not taught: test plugin | internal | `plugins/test_assistant_scope` | no | not taught: test plugin |
+| test_comment_taps: comment write taps and access votes. Not taught: test plugin | internal | `plugins/test_comment_taps` | no | not taught: test plugin |
 | test_e2e_bystander, test_e2e_callee, test_e2e_caller, test_e2e_nocaps: plugin-to-plugin invoke and sandbox. Not taught: test plugins | internal | `plugins/test_e2e_caller` | no | not taught: test plugin |
 | test_form_taps, test_form_taps_b: form alter, validate and submit. Not taught: test plugins | internal | `plugins/test_form_taps` | no | not taught: test plugin |
 | test_item_background, test_item_deny, test_item_grant, test_item_writer: item-api fixtures. Not taught: test plugins | internal | `plugins/test_item_writer` | no | not taught: test plugin |

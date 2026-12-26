@@ -498,6 +498,7 @@ pub(crate) async fn erase(
 ) -> anyhow::Result<Impact> {
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
+    let hosts = crate::content::comment_kind::hold_hosts_of_author(tx, id).await?;
     loop {
         let items: Vec<crate::models::Item> = sqlx::query_as(
             "SELECT * FROM item WHERE author_id=$1 ORDER BY id LIMIT 128 FOR UPDATE",
@@ -539,7 +540,10 @@ pub(crate) async fn erase(
             .bind(&ids)
             .execute(&mut **tx)
             .await?;
+        crate::content::comment_kind::release_hosts(tx, &ids).await?;
     }
+    // Once for each item the account commented on, however many times.
+    crate::content::comment_kind::recount(tx, &hosts).await?;
     let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
         .bind(id)
         .fetch_one(&mut **tx)

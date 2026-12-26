@@ -118,6 +118,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             published,
             kind: 0,
             used_by_viewable: false,
+            host_viewable: false,
         })
 }
 
@@ -452,13 +453,13 @@ proptest! {
         }
     }
 
-    /// 6. Every kind but content and media is denied at the Kind step,
+    /// 6. Every kind but content, media and comment is denied at the Kind step,
     ///    unless the administrator asks. The background principal is no
     ///    exception.
     #[test]
     fn every_kind_but_content_is_denied_at_the_kind_step(
         mut f in facts(),
-        kind in prop_oneof![1_i16..=4, 6_i16..=i16::MAX, i16::MIN..=-1],
+        kind in prop_oneof![2_i16..=4, 6_i16..=i16::MAX, i16::MIN..=-1],
         every_grant in any::<bool>(),
     ) {
         f.item.kind = kind;
@@ -522,6 +523,84 @@ proptest! {
         let d = decide_item_access(&f);
         prop_assert!(!d.allowed, "{f:?} -> {d:?}");
         prop_assert_eq!(d.step, AccessStep::MediaDeny);
+    }
+
+    /// 8. A comment is decided by the comment rule alone: every content grant
+    ///    and group standing together open nothing to a viewer who is not its
+    ///    author, holds no comment permission and whom no plugin grants, but the
+    ///    view of a published comment on an item they may view.
+    #[test]
+    fn no_content_grant_reaches_a_comment(
+        mut f in facts(),
+        op in prop::sample::select(vec!["view", "update", "edit", "delete", "create"]),
+        host_viewable in any::<bool>(),
+    ) {
+        f.item.kind = 1;
+        f.item.host_viewable = host_viewable;
+        f.viewer.admin = false;
+        f.operation = op.to_string();
+        if f.viewer.is_author(f.item.author_id) {
+            f.item.author_id = Uuid::from_u128(0xdead);
+        }
+        for op in ["view", "update", "edit", "delete", "create"] {
+            for p in [
+                format!("{op} any content"),
+                format!("{op} any {}", f.item.item_type),
+                format!("{op} {} content", f.item.item_type),
+                format!("{op} own content"),
+                format!("{op} own {}", f.item.item_type),
+            ] {
+                f.viewer.permissions.push(p);
+            }
+        }
+        f.viewer.permissions.push("access content".to_string());
+        f.viewer.permissions.push("view own unpublished content".to_string());
+        f.viewer.permissions.push("bypass group access".to_string());
+        f.plugins.retain(|v| *v != PluginVerdict::Grant);
+        f.plugins.push(PluginVerdict::GrantUnpublished);
+        let d = decide_item_access(&f);
+        if d.allowed {
+            prop_assert_eq!(d.step, AccessStep::CommentPublished);
+            prop_assert!(op == "view" && host_viewable && f.item.published, "{f:?} -> {d:?}");
+        } else {
+            prop_assert!(
+                matches!(d.step, AccessStep::CommentDeny | AccessStep::CommentPluginDeny),
+                "{f:?} -> {d:?}"
+            );
+        }
+    }
+
+    /// 9. A comment is hidden with the item it is on, from everybody but the
+    ///    administrator, whatever they hold and whatever a plugin answers; and
+    ///    a plugin's Deny denies every operation on it but the view.
+    #[test]
+    fn a_comment_is_hidden_with_its_host_and_closed_by_a_plugin_deny(
+        mut f in facts(),
+        op in prop::sample::select(vec!["update", "edit", "delete", "create", "publish"]),
+    ) {
+        f.item.kind = 1;
+        f.viewer.admin = false;
+        for p in [
+            "administer comments",
+            "post comments",
+            "edit own comments",
+            "delete own comments",
+            "edit any comment",
+            "delete any comment",
+        ] {
+            f.viewer.permissions.push(p.to_string());
+        }
+        f.operation = "view".to_string();
+        f.item.host_viewable = false;
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+        prop_assert_eq!(d.step, AccessStep::CommentDeny);
+
+        f.operation = op.to_string();
+        f.item.host_viewable = true;
+        f.plugins.push(PluginVerdict::Deny);
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
     }
 
     /// The rule is total and deterministic: the same facts, the same answer.

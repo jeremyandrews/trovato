@@ -155,6 +155,28 @@ fn uuid() -> impl Strategy<Value = Uuid> {
     ]
 }
 
+/// The media rule's permissions (BG15 part 4), and one that it does not read.
+const MEDIA_PERMISSIONS: [&str; 8] = [
+    "access media overview",
+    "create media",
+    "edit own media",
+    "edit any media",
+    "delete own media",
+    "delete any media",
+    "administer media",
+    "administer media types",
+];
+
+/// The comment rule's permissions (BG11 part 8).
+const COMMENT_PERMISSIONS: [&str; 6] = [
+    "administer comments",
+    "post comments",
+    "edit own comments",
+    "delete own comments",
+    "edit any comment",
+    "delete any comment",
+];
+
 /// Every site permission step 4, 5 and 6 can read, plus one that grants
 /// nothing.
 fn site_permissions() -> Vec<String> {
@@ -164,19 +186,8 @@ fn site_permissions() -> Vec<String> {
         "view own unpublished content".to_string(),
         "administer site".to_string(),
     ];
-    // The media rule's permissions (BG15 part 4).
-    for p in [
-        "access media overview",
-        "create media",
-        "edit own media",
-        "edit any media",
-        "delete own media",
-        "delete any media",
-        "administer media",
-        "administer media types",
-    ] {
-        all.push(p.to_string());
-    }
+    all.extend(MEDIA_PERMISSIONS.iter().map(|p| p.to_string()));
+    all.extend(COMMENT_PERMISSIONS.iter().map(|p| p.to_string()));
     for op in ["view", "update", "edit", "delete", "create"] {
         all.push(format!("{op} any content"));
         all.push(format!("{op} own content"));
@@ -208,6 +219,11 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         prop::bool::weighted(0.27),
         prop::bool::weighted(0.2),
         some_of(&SITE_ROLES, 2),
+        // Drawn apart from the pool, so that a media item and a comment, one
+        // item in eight each, are decided by each of their permissions often
+        // enough to be compared.
+        some_of(&MEDIA_PERMISSIONS, 3),
+        some_of(&COMMENT_PERMISSIONS, 3),
     )
         .prop_map(
             |(
@@ -220,7 +236,11 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
                 bypass,
                 own,
                 roles,
+                media,
+                comment,
             )| {
+                permissions.extend(media);
+                permissions.extend(comment);
                 // Common enough to matter, rare enough not to decide everything.
                 if access {
                     permissions.push("access content".to_string());
@@ -249,26 +269,31 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         prop::sample::select(ITEM_TYPES.to_vec()),
         uuid(),
         prop::bool::weighted(0.5),
-        // Content most draws; media (decided by the media rule) one in seven;
-        // otherwise a registered kind or any other code, which the Kind step
-        // denies alike.
+        // Content most draws; media (decided by the media rule) and a comment
+        // (by the comment rule) one in eight each; otherwise a registered kind
+        // or any other code, which the Kind step denies alike.
         prop_oneof![
-            18 => Just(0_i16),
-            3 => Just(5_i16),
-            1 => 1_i16..=4,
+            30 => Just(0_i16),
+            5 => Just(5_i16),
+            5 => Just(1_i16),
+            1 => 2_i16..=4,
             1 => any::<i16>(),
         ],
         // Used by an item the viewer may view: read by the media rule alone.
         prop::bool::weighted(0.3),
+        // The item it is on is one the viewer may view: read by the comment
+        // rule alone.
+        prop::bool::weighted(0.7),
     )
         .prop_map(
-            |(id, t, author_id, published, kind, used_by_viewable)| ItemFacts {
+            |(id, t, author_id, published, kind, used_by_viewable, host_viewable)| ItemFacts {
                 id,
                 item_type: t.to_string(),
                 author_id,
                 published,
                 kind,
                 used_by_viewable,
+                host_viewable,
             },
         )
 }
@@ -713,6 +738,14 @@ steps!(
     MediaUsedBy,
     MediaCreate,
     MediaDeny,
+    CommentPublished,
+    CommentOwn,
+    CommentAdminister,
+    CommentAny,
+    CommentCreate,
+    CommentPluginGrant,
+    CommentPluginDeny,
+    CommentDeny,
 );
 
 // ---------------------------------------------------------------------------
@@ -826,7 +859,8 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
         pct(n)
     );
     // Every step is reached once the run is big enough to expect it: the
-    // rarest decides about 0.3% of cases, so 20,000 expect about 60 each.
+    // rarest (a comment created) decides about 0.05% of cases, so 20,000
+    // expect about ten.
     if counts.cases >= 20_000 {
         for &step in EVERY_STEP {
             assert!(
@@ -917,6 +951,7 @@ fn own_unpublished_line(author: &str) -> String {
             published: false,
             kind: 0,
             used_by_viewable: false,
+            host_viewable: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1037,6 +1072,7 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 item_type: "item type".into(),
                 kind: i16::try_from(i).expect("a small index"),
                 used_by_viewable: i == 9,
+                host_viewable: i == 10,
             },
             stage: if i == 12 {
                 StageFacts::Missing

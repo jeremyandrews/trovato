@@ -62,7 +62,7 @@ account; the content importer keeps each record's own author.
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
-| `trovato aggregates rebuild [<name>] [--site <name>]` | Recount the aggregate store (`tagged`: published items per tag) and rewrite the tag index from the items' fields, for every site or one; online, idempotent. |
+| `trovato aggregates rebuild [<name>] [--site <name>]` | Recount the aggregate store (`tagged`: published items per tag; `comments`: comment items per item) and rewrite the tag index from the items' fields, for every site or one; online, idempotent. |
 | `trovato references rebuild [--site <name>]` | Rewrite the item reference index (which items reference which) from the items' fields, for every site or one; online, idempotent. |
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
@@ -754,13 +754,17 @@ trovato aggregates rebuild [<name>] [--site <machine_name>]
 ```
 
 Recounts the aggregate store (`item_aggregate`: counts of items kept as the
-items change, one row per name, key and scope) from its source. Its one name
-so far is `tagged`, the published Live content items holding each tag, which
-moves with the tag index (`item_tag_index`, the ordered copy a tag page reads
+items change, one row per name, key and scope) from its source. Its names
+are `comments`, the comment items on each item (all of them, and those a
+visitor of the item sees), and `tagged`, the published Live content items
+holding each tag, which moves with the tag index (`item_tag_index`, the ordered copy a tag page reads
 by cursor). Every item write keeps both exact in its own transaction, so this
 is for after the upgrade that adds them (they start empty), after a rollback
 and upgrade again, after a type's field definitions change which fields hold
 tags, and for repair.
+
+For `comments` it walks the items that have comments, or a count of them, by
+id and recounts each as below.
 
 For `tagged` it first rewrites the tag index from the items' fields, 1,000
 items per transaction with the batch's rows locked, then walks the tags by
@@ -769,10 +773,11 @@ counts the tag's index rows, and writes the count. A save that moves the
 count meanwhile waits for that lock or is already in the count, so nothing is
 lost or counted twice: it runs on a live site, and a second run changes
 nothing. Without a name it rebuilds every name; without `--site`, every site,
-and it then deletes the counts of tags that no longer exist. It prints:
+and it then deletes the counts of tags and items that no longer exist. It prints:
 
 ```
 Indexed the tags of 1204 items.
+Recounted 5 keys of 'comments'.
 Recounted 37 keys of 'tagged'.
 ```
 
