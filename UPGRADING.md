@@ -7,6 +7,49 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Plugins: form alterations, raw answers, reserved paths and page templates are narrower
+
+**Who this affects:** a site running a plugin that is not in this repository
+and that alters kernel forms, serves raw HTML or JavaScript, declares routes
+under `/user`, `/admin`, `/api` or another kernel prefix, or ships page
+templates. The plugins in this repository need nothing.
+
+**What changed:**
+
+- `tap_form_alter` may still add, reorder and relabel elements, but a change to
+  a form's `action`, `method`, `enctype` or `target`, to the type or name of an
+  element the kernel built, a hidden input's value, or a removed kernel element
+  is taken back and logged. An element may not carry `formaction`, `formmethod`,
+  `formenctype`, `formtarget`, `form` or `hidden`. The account forms (ids
+  starting `user_`) take no alteration at all. The form a plugin is handed no
+  longer carries the CSRF token. A kernel element moved under a text field or
+  a button, or disabled, is put back. A prefix, suffix or markup element a
+  plugin writes is cleaned: it keeps text, links, `class`, `id`, `data-*` and
+  a `button` of type `button` or `submit`, and loses scripts, inputs and
+  inline styles.
+- The policy is `form-action 'self'`: a form whose answer redirects to another
+  site is blocked by the browser. A plugin route that answers a form post with
+  a redirect off the site needs a page with a link instead.
+- A raw plugin answer with a JavaScript content type is a 500. A raw HTML, SVG
+  or XML answer is sandboxed: no script runs and no form in it posts. A plugin
+  page that needs either answers with `ApiResponse::themed`, which renders in
+  the site theme under the site's policy, or with a kernel built form
+  (`ApiResponse::with_form`).
+- A plugin route is skipped when the kernel serves its path under any method,
+  when its path starts with a parameter (`/{section}/x`),
+  when it is under `/user`, and when it is under another kernel reserved prefix
+  without a segment naming the plugin (`/admin/config/my-plugin/...` for
+  `my_plugin`).
+- A plugin template whose name starts `page`, `html` or `maintenance` is not
+  loaded.
+
+**How to find out:** after the upgrade, search the log for `refused a plugin's
+form alteration`, `discarded a plugin's alteration of an account form`,
+`refused a plugin's raw response`, `skipping plugin route` and `refused a
+plugin template`, each of which names the plugin. `trovato plugin list` and
+the plugin admin page (`/admin/plugins`) also list every skipped route with
+its reason.
+
 ## Every file belongs to a media item: planned downtime
 
 **Who this affects:** every site. The upgrade needs planned downtime, and it
@@ -41,12 +84,19 @@ cannot be undone by putting the old version back.
   public, and neither is its file: a media item shows through the items that
   use it, and has no public page of its own. An image placed only in a tile, by
   its address, is one. The upgrade warns with the number of such items.
-- Until the release that serves files through their media items, a page that
-  shows an item of the old `media` type through a reference field loses the
-  picture for visitors when the page is next saved, and a page made after the
-  upgrade does not show it to them. Until then, put the image in a File field
-  of the page, or do not edit such pages. Pages with File fields and with
-  images in their text are not affected.
+- A file is served to whoever may see its media item: to anyone who may view an
+  item that uses it, to the media item's author, and to every role with
+  `administer media`, `edit any media` or `access media overview`. Those roles
+  open the files of every media item of the site, the pictures in drafts and in
+  private groups included. A file no media item owns, such as an upload nothing
+  uses yet, stays with its uploader and the roles with `access files`. A role with `access files` had that already; each site's `owner`
+  role gains it. A page that shows an item of the old `media` type through a
+  reference field keeps its picture for visitors, as long as the media item is
+  published and in no group.
+- Behind a CDN, the answers for public files and images carry a cache tag, and
+  unpublishing or deleting a media item, or deleting its author's account,
+  purges its files. A copy a CDN stored before the upgrade has no tag: it stays
+  until it expires, or until you purge everything.
 - If a site had a content type of its own named `image`, `document`, `video` or
   `audio`, it is untouched, and the media type is named `media_image` and so
   on. The upgrade warns about it.

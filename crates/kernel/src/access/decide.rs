@@ -1096,10 +1096,15 @@ impl StageFacts {
 
     /// The facts of a stage row.
     pub fn of(stage: &crate::models::stage::Stage) -> Self {
+        Self::found(stage.machine_name.clone(), stage.visibility)
+    }
+
+    /// The facts of a stage of this name and visibility.
+    pub fn found(machine_name: String, visibility: crate::models::stage::StageVisibility) -> Self {
         use crate::models::stage::StageVisibility;
         Self::Found {
-            machine_name: stage.machine_name.clone(),
-            visibility: match stage.visibility {
+            machine_name,
+            visibility: match visibility {
                 StageVisibility::Public => StageVisibilityFact::Public,
                 StageVisibility::Accessible => StageVisibilityFact::Accessible,
                 StageVisibility::Internal => StageVisibilityFact::Internal,

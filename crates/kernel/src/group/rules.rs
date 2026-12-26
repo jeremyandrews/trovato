@@ -475,6 +475,9 @@ pub struct GroupPredicate {
     /// the operation, or a group item of such a type. Its own values.
     governed_template: String,
     governed_values: Vec<Value>,
+    /// The placeholder the rendered text reads the viewer's id at, `None`
+    /// for the id itself ([`Self::reading_viewer_at`]).
+    viewer_at: Option<&'static str>,
 }
 
 impl GroupPredicate {
@@ -487,6 +490,7 @@ impl GroupPredicate {
             unpublished: false,
             governed_template: "TRUE".to_string(),
             governed_values: Vec::new(),
+            viewer_at: None,
         }
     }
 
@@ -507,6 +511,7 @@ impl GroupPredicate {
                 unpublished: false,
                 governed_template: format!("(NOT {OUTSIDE_SITE_TYPES})"),
                 governed_values: Vec::new(),
+                viewer_at: None,
             },
         }
     }
@@ -519,6 +524,31 @@ impl GroupPredicate {
         self.unpublished
     }
 
+    /// The predicate whose rendered text ([`Self::to_sql`],
+    /// [`Self::governed_sql`]) reads the viewer's id at the placeholder
+    /// `param`, where the statement it goes into binds it: viewers who hold the
+    /// same roles then run one statement.
+    pub(crate) fn reading_viewer_at(mut self, param: &'static str) -> Self {
+        self.viewer_at = Some(param);
+        self
+    }
+
+    /// `template` over `values` as SQL text.
+    fn rendered(&self, template: &str, values: &[Value]) -> String {
+        let sql = render(Expr::cust_with_values(
+            template.to_string(),
+            values.to_vec(),
+        ));
+        let Some(param) = self.viewer_at else {
+            return sql;
+        };
+        // The one uuid a predicate binds is the viewer's, and no name is one.
+        match values.iter().find(|v| matches!(v, Value::Uuid(_))) {
+            Some(id) => sql.replace(&render(Expr::val(id.clone()).into()), param),
+            None => sql,
+        }
+    }
+
     /// The expression Gather adds to its query.
     pub fn expr(&self) -> SimpleExpr {
         Expr::cust_with_values(self.template.clone(), self.values.clone())
@@ -527,10 +557,7 @@ impl GroupPredicate {
     /// The expression rendered as one SQL string, its values inlined and
     /// escaped by the query builder, for a caller that runs plain SQL.
     pub fn to_sql(&self) -> String {
-        render(Expr::cust_with_values(
-            self.template.clone(),
-            self.values.clone(),
-        ))
+        self.rendered(&self.template, &self.values)
     }
 
     /// Whether the `item` row is governed by group rules for this operation,
@@ -539,10 +566,7 @@ impl GroupPredicate {
     /// own status rule (search narrows to published rows) combines the two
     /// with [`Self::with_site_rule`].
     pub fn governed_sql(&self) -> String {
-        render(Expr::cust_with_values(
-            self.governed_template.clone(),
-            self.governed_values.clone(),
-        ))
+        self.rendered(&self.governed_template, &self.governed_values)
     }
 
     /// `site_rule` (the listing's own condition for an ungrouped row, such
@@ -837,6 +861,7 @@ fn predicate_sql(
             unpublished,
             governed_template,
             governed_values,
+            viewer_at: None,
         });
     }
     // `bypass group access` drops a group's Deny and keeps its Allow: no row
@@ -850,6 +875,7 @@ fn predicate_sql(
         unpublished,
         governed_template: format!("({governed_template} AND {shifted})"),
         governed_values: both,
+        viewer_at: None,
     })
 }
 
@@ -1782,6 +1808,25 @@ impl GroupRules {
         unless_exempt(user, self.build_predicate(op, user, item_types).await)
     }
 
+    /// [`Self::predicate_expr`] over every item type with no statement of its
+    /// own: what the viewer holds in each group is read by the statement the
+    /// predicate goes into, not computed beforehand. For a statement over a few
+    /// rows, where reading the grants first would cost one more.
+    pub async fn predicate_in_sql(
+        &self,
+        op: &str,
+        user: &UserContext,
+    ) -> Result<Option<GroupPredicate>> {
+        if skips_group_facts(user) {
+            return Ok(None);
+        }
+        let built = self
+            .types()
+            .await
+            .map(|set| set.predicate_expr_for(op, user, None));
+        unless_exempt(user, built)
+    }
+
     async fn build_predicate(
         &self,
         op: &'static str,
@@ -2064,6 +2109,35 @@ mod tests {
             sql.contains("gm.id IS NOT NULL AND g.type IN ('team')"),
             "{sql}"
         );
+    }
+
+    /// Read at a placeholder of the caller's statement, the viewer's id is in
+    /// neither text, so members of the same groups run one statement.
+    #[test]
+    fn a_predicate_reads_the_viewer_at_the_callers_placeholder() {
+        // A group type that lists its own type as content reads the viewer in
+        // the governed rule too.
+        let mut t = set().get("team").unwrap().clone();
+        t.content_types.push(crate::group::GroupContentType {
+            item_type: "team".into(),
+            cardinality: 1,
+        });
+        let set = GroupTypeSet::new([t]);
+        let texts = |id: u128| {
+            let user = UserContext::authenticated(Uuid::from_u128(id), vec![])
+                .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
+            let p = set.predicate_expr_for("view", &user, None).unwrap();
+            assert!(p.to_sql().contains(&user.id.to_string()));
+            assert!(p.governed_sql().contains(&user.id.to_string()));
+            let p = p.reading_viewer_at("$2");
+            [p.to_sql(), p.governed_sql()]
+        };
+        let one = texts(7);
+        assert_eq!(one, texts(8));
+        for sql in &one {
+            assert!(sql.contains("gm.target_id = $2::uuid"), "{sql}");
+            assert!(!sql.contains(&Uuid::from_u128(7).to_string()), "{sql}");
+        }
     }
 
     #[test]

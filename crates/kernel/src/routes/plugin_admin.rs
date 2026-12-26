@@ -142,6 +142,21 @@ fn dropped_declarations(state: &AppState) -> Vec<DroppedDeclaration> {
                 reason: r.reason.clone(),
             }),
     );
+    // The plugin routes the router skipped: at a kernel path, under a kernel
+    // reserved prefix (B364), or beside a gather, network wide or on a site.
+    let skips = state.plugin_route_skips();
+    dropped.extend(skips.shared.iter().map(|r| DroppedDeclaration {
+        plugin: r.plugin.clone(),
+        declaration: format!("route {} {}", r.method, r.path),
+        reason: r.reason.clone(),
+    }));
+    dropped.extend(skips.sites.iter().flat_map(|(site, routes)| {
+        routes.iter().map(move |r| DroppedDeclaration {
+            plugin: r.plugin.clone(),
+            declaration: format!("route {} {}", r.method, r.path),
+            reason: format!("{} (on site {site})", r.reason),
+        })
+    }));
     dropped
 }
 

@@ -1,0 +1,42 @@
+query_id: b628_places
+label: Two towns to visit
+description: Places in San Gimignano and Siena, each town with its map.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: b628_place
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 30
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: map
+    settings:
+      place_field: field_lat
+      longitude_field: field_lon
+  wrapper:
+    grouping:
+    - field: fields.field_town
+  row:
+    lens: summary
+plugin: core

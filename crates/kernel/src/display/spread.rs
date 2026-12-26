@@ -49,6 +49,8 @@ pub const GALLERY: &str = "gallery";
 pub const ACCORDION: &str = "accordion";
 /// The `tabs` spread.
 pub const TABS: &str = "tabs";
+/// The `map` spread.
+pub const MAP: &str = "map";
 /// The spread a `custom` format is read as: the named template, drawn as
 /// before spreads.
 pub const LEGACY_TEMPLATE: &str = "legacy_template";
@@ -301,6 +303,7 @@ pub const KERNEL_SPREAD_FILES: &[(&str, &str)] = kernel_spreads![
     "gallery",
     "accordion",
     "tabs",
+    "map",
     "legacy_template"
 ];
 
@@ -619,7 +622,7 @@ pub fn effective(query: &GatherQuery) -> Effective {
     let mut row = stored_row.or(default_row).unwrap_or_else(|| {
         if items && spread.row_mode().lens() {
             RowPlan::Lens {
-                lens: if matches!(spread.name(), GRID | CAROUSEL | GALLERY) {
+                lens: if matches!(spread.name(), GRID | CAROUSEL | GALLERY | MAP) {
                     super::lens::CARD
                 } else {
                     super::lens::SUMMARY
@@ -838,12 +841,13 @@ mod tests {
                 GALLERY,
                 ACCORDION,
                 TABS,
+                MAP,
                 LEGACY_TEMPLATE
             ]
         );
         // The interactive spreads draw items through a lens; a script of
         // their own they do not ship: the kernel behaviours enhance them.
-        for name in [CAROUSEL, GALLERY, ACCORDION, TABS] {
+        for name in [CAROUSEL, GALLERY, ACCORDION, TABS, MAP] {
             let spread = find(name).unwrap();
             assert_eq!(spread.rows(), RowsAccepted::Items, "{name}");
             assert!(spread.row_mode().lens() && !spread.row_mode().fields());

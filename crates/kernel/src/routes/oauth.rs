@@ -636,7 +636,20 @@ async fn show_consent(
         .tera()
         .render("user/oauth-consent.html", &context)
     {
-        Ok(html) => ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
+        Ok(html) => {
+            let mut response = ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response();
+            // The answer to this form is a redirect to the client, which a
+            // browser holds to `form-action` too: this page alone may post
+            // to, or be sent on to, the client's checked address (B364).
+            if let Some(origin) =
+                crate::middleware::security_headers::FormActionOrigin::for_redirect(
+                    &request.redirect_uri,
+                )
+            {
+                response.extensions_mut().insert(origin);
+            }
+            response
+        }
         Err(e) => failed(&e.into()),
     }
 }

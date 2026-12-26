@@ -35,6 +35,8 @@ for (const spread of document.querySelectorAll('[data-behaviour="show_more"][dat
     for (const row of rest) row.hidden = false;
     button.setAttribute("aria-expanded", "true");
     button.hidden = true;
+    // A list's map (`map.js`) gains the pins of the rows now on show.
+    rest[0].dispatchEvent(new CustomEvent("display:rows-shown", { bubbles: true, detail: { rows: [...rest] } }));
     // Focus moves to the first row revealed, so a keyboard user is placed
     // where the new rows start.
     const first = rest[0];
