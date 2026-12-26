@@ -4,16 +4,14 @@
 #}
 
 {#
-  The opening tag of a menu's `nav`, named by the tile's label: through a
-  heading a screen reader lists when the tile has a title, else directly.
+  The opening tag of a menu's `nav`, named by the tile's label, after the
+  tile's title as a heading only a screen reader meets.
 #}
 {% macro open(tile, title_level, class, id="") %}
 {%- if title_level %}
-<h{{ title_level }} class="visually-hidden" id="tile-{{ tile.machine_name }}-title">{{ t(s=tile.label) }}</h{{ title_level }}>
-<nav class="{{ class }}"{% if id %} id="{{ id }}"{% endif %} aria-labelledby="tile-{{ tile.machine_name }}-title">
-{%- else %}
-<nav class="{{ class }}"{% if id %} id="{{ id }}"{% endif %} aria-label="{{ t(s=tile.label) }}">
+<h{{ title_level }} class="visually-hidden">{{ t(s=tile.label) }}</h{{ title_level }}>
 {%- endif %}
+<nav class="{{ class }}"{% if id %} id="{{ id }}"{% endif %} aria-label="{{ t(s=tile.label) }}">
 {% endmacro %}
 
 {# The links of a menu in one row, those under a link after it. #}

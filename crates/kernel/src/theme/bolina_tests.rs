@@ -49,6 +49,17 @@ pub(super) fn draw(
 ) -> String {
     // A draw that failed left the engine whole.
     let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
+    draw_with(&engine, theme, settings, template, context)
+}
+
+/// [`draw`] by an engine of the caller's.
+pub(super) fn draw_with(
+    engine: &ThemeEngine,
+    theme: &str,
+    settings: serde_json::Value,
+    template: &str,
+    context: serde_json::Value,
+) -> String {
     let rows = [
         ("theme_default".to_string(), json!(theme)),
         ("themes_extra".to_string(), json!([theme])),

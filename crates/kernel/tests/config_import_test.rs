@@ -320,11 +320,15 @@ async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
         );
     }
 
-    // Tiles and menu links were in the failing set too.
-    let tiles: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tile")
-        .fetch_one(db.pool())
-        .await
-        .expect("failed to count tiles");
+    // Tiles and menu links were in the failing set too. The install's own tiles,
+    // of the standard menus, are told by their ids.
+    let tiles: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tile \
+         WHERE id <> md5(tenant_id::text || ':' || machine_name)::uuid",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("failed to count tiles");
     assert_eq!(tiles, 1, "the fixture's tile should have landed");
 
     let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link")

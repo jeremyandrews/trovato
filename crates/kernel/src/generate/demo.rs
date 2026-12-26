@@ -59,6 +59,8 @@ struct Content {
     person: Vec<Person>,
     /// Alt text by photo file name.
     alt: BTreeMap<String, String>,
+    /// Menus every site has, but for one that writes its own of that name.
+    menu: Vec<Menu>,
     site: Vec<Site>,
 }
 
@@ -699,7 +701,11 @@ pub async fn seed(
             tx.commit().await?;
             posts += 1;
         }
-        for menu in &site.menu {
+        let shared = content.menu.iter().filter(|menu| {
+            let own = site.menu.iter().any(|own| own.name == menu.name);
+            !own
+        });
+        for menu in site.menu.iter().chain(shared) {
             let link_id =
                 |path: &str| id(&format!("menu:{}:{}:{path}", site.machine_name, menu.name));
             // The site's own main menu takes the place of the one it was made

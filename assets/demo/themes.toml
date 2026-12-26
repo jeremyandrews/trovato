@@ -128,6 +128,43 @@ display_name = "Chiara Lunardi"
 "sailing-06.jpg" = "Close view of the varnished golden wooden gunwale of a classic sailboat."
 
 # A sailing log: places, conditions, positions and wide photos.
+# The standard menus besides the main one, for the theme accessibility job: a
+# site's own profiles are elsewhere, so these name the services alone.
+[[menu]]
+name = "footer"
+link = [
+  { title = "Posts", path = "/blog" },
+  { title = "Search", path = "/search" },
+]
+
+[[menu]]
+name = "social"
+link = [
+  { title = "Mastodon", path = "https://mastodon.social/" },
+  { title = "Instagram", path = "https://www.instagram.com/" },
+  { title = "Harbour radio", path = "https://radio.demo.test/" },
+]
+
+[[menu]]
+name = "legal"
+link = [
+  { title = "Privacy", path = "/privacy" },
+  { title = "Imprint", path = "/imprint" },
+]
+
+[[menu]]
+name = "utility"
+link = [
+  { title = "Write to us", path = "mailto:hello@demo.test" },
+  { title = "Newsletter", path = "/newsletter" },
+]
+
+[[menu]]
+name = "account"
+link = [
+  { title = "Help", path = "/help" },
+]
+
 [[site]]
 machine_name = "sailing"
 name = "Log of the Gabbiano"
