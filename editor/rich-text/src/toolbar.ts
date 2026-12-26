@@ -48,7 +48,10 @@ export function toolbar(editor: Editor, tools: Tool[], format: Format, label: st
     // The selection stays where it is while the mouse presses a button.
     button.addEventListener("mousedown", (event) => event.preventDefault());
     button.addEventListener("click", () => {
-      if (tool.run) tool.run(editor.chain().focus()).run();
+      // Not Tiptap's `focus`, which waits a frame: keys pressed at once after
+      // the button would press it again.
+      editor.view.focus();
+      if (tool.run) tool.run(editor.chain()).run();
       else openLink();
     });
     return button;
@@ -108,14 +111,14 @@ function linkDialog(editor: Editor, format: Format, word: (key: string) => strin
   const dialog = make("dialog", { class: "rich-text-link", "aria-labelledby": `${id}-title` }, form);
   const finish = (change?: () => void): void => {
     dialog.close();
-    if (change) change();
-    else editor.commands.focus();
+    editor.view.focus();
+    change?.();
   };
   cancel.addEventListener("click", () => finish());
   if (on) {
     const remove = make("button", { type: "button", class: "button button--secondary" }, word("remove_link"));
     remove.addEventListener("click", () =>
-      finish(() => editor.chain().focus().extendMarkRange("link").unsetMark("link").run()),
+      finish(() => editor.chain().extendMarkRange("link").unsetMark("link").run()),
     );
     actions.append(remove);
   }
@@ -132,7 +135,7 @@ function linkDialog(editor: Editor, format: Format, word: (key: string) => strin
     // A target the dialog does not offer stays as it was.
     const attributes = { href: to, target: newTab.checked ? "_blank" : target === "_blank" ? null : (target ?? null), title: title ?? null };
     finish(() => {
-      const chain = editor.chain().focus();
+      const chain = editor.chain();
       if (on) chain.extendMarkRange("link").setMark("link", attributes).run();
       else if (editor.state.selection.empty) {
         chain.insertContent({ type: "text", text: to, marks: [{ type: "link", attrs: attributes }] }).run();

@@ -299,7 +299,7 @@ fn merge_declared_fields_sql(declared_param: &str) -> String {
            SELECT COALESCE( \
                     (SELECT d.field || jsonb_build_object('settings', \
                               (CASE WHEN jsonb_typeof(d.field -> 'settings') = 'object' \
-                               THEN d.field -> 'settings' - 'editor' ELSE '{{}}'::jsonb END) \
+                               THEN (d.field -> 'settings') - 'editor' ELSE '{{}}'::jsonb END) \
                               || jsonb_strip_nulls(jsonb_build_object('filterable', \
                                    e.field -> 'settings' -> 'filterable', \
                                    'access', e.field -> 'settings' -> 'access', \

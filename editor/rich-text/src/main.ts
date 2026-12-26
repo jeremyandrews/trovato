@@ -169,9 +169,9 @@ function attach(textarea: HTMLTextAreaElement): void {
   textarea.addEventListener("input", follow);
   window.addEventListener("pageshow", follow);
   // What sends focus to the field (its label, the error summary) means the editor.
-  label?.addEventListener("click", () => opened?.editor.commands.focus());
+  label?.addEventListener("click", () => opened?.editor.view.focus());
   const focus = textarea.focus.bind(textarea);
-  textarea.focus = (options) => (opened ? void opened.editor.commands.focus() : focus(options));
+  textarea.focus = (options) => (opened ? void opened.editor.view.focus() : focus(options));
 }
 
 function attachAll(root: ParentNode): void {
