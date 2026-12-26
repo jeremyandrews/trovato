@@ -1,17 +1,25 @@
 //! A hosted site of one test's own, for a test that counts what a page costs.
 //!
-//! Every page of the network draws every active tile placed on it, and the
-//! network is shared: a test in another target, running at the same time on
-//! the same database, can place a tile there between two measured renders,
-//! and its statements then land in the second count only (B575bf: a foreign
-//! `gather_query` tile adds three to every render). Tiles, gathers and items
-//! belong to the site they were made on, so a page of a site only this test
-//! knows reads only this test's tiles, whatever the rest of the suite does.
+//! A count taken on the network depends on what every other target running on
+//! the database does at the time, in two ways (B575bf):
+//!
+//! - Every page of the network draws every active tile placed on it, and a
+//!   test in another target can place one between two measured renders: a
+//!   foreign `gather_query` tile adds its three statements to every render.
+//!   Tiles, gathers and items belong to the site they were made on, so a page
+//!   of a site only this test knows reads only this test's tiles.
+//! - Any process's cache generation bump clears that kind in every app that
+//!   watches the shared Redis, and a count then pays for the refill: a role
+//!   granted to some user in another target clears every server's permission
+//!   cache. [`host_app`] watches a Redis database nothing bumps in, so only
+//!   its own process's writes clear its caches.
 //!
 //! [`host_app`] is one `host` mode app per test binary, on the shared runtime;
 //! [`own_site`] makes a site on it, removed with everything left on it when
 //! the test ends. Make the page's rows inside [`OwnSite::within`] and request
-//! it with [`OwnSite::get`].
+//! it with [`OwnSite::get`]. Caches that live in the process rather than in
+//! an app (the config menus) are cleared by any app's watcher; a count empties
+//! every cache with `clear_local_caches` before the request it counts.
 
 use std::sync::OnceLock;
 
@@ -30,19 +38,37 @@ const BASE_DOMAIN: &str = "own-site.invalid";
 /// The network host of [`host_app`]; nothing is requested on it.
 const NETWORK_HOST: &str = "network.own-site.invalid";
 
+/// The Redis database [`host_app`] keeps its sessions in and reads its cache
+/// generations from. Nothing bumps a generation there: every write in the
+/// process bumps those of the shared Redis, which [`host_app`] makes the
+/// process's choice before it is built. `token_scopes_test`'s quiet server
+/// reads this one for the same reason.
+const QUIET_REDIS_DB: u32 = 9;
+
 static APP: OnceLock<TestApp> = OnceLock::new();
 
 /// The `host` mode app every [`own_site`] in this binary is served by, built
-/// on first use on the shared runtime.
+/// on first use on the shared runtime. It hears no other process's cache
+/// generation bump, and no write of this process but its own clears its
+/// caches.
 ///
 /// # Panics
 ///
 /// Panics if the app cannot be built.
 pub fn host_app() -> &'static TestApp {
     APP.get_or_init(|| {
+        // The first state built in a process chooses where every bump of the
+        // process goes. The shared Redis, before this app is built: a bump
+        // sent to the quiet database would reach a second copy of this
+        // target's own app.
+        let shared = redis::Client::open(trovato_test_utils::env::redis_url())
+            .expect("REDIS_URL is a Redis URL");
+        trovato_kernel::cache::generation::init(&shared);
+        let quiet = crate::perf::perf_redis_url(QUIET_REDIS_DB);
         let handle = crate::shared_runtime_handle();
         std::thread::spawn(move || {
             handle.block_on(TestApp::with_config(|config| {
+                config.redis_url = quiet;
                 config.runtime.tenant_resolution = TenantResolution::Host;
                 config.runtime.network_host = Some(NETWORK_HOST.to_string());
                 config.runtime.base_domain = Some(BASE_DOMAIN.to_string());

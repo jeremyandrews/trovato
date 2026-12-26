@@ -327,7 +327,7 @@ pub struct PerfSite {
 }
 
 /// The Redis URL with the database number replaced by `db`.
-fn perf_redis_url(db: u32) -> String {
+pub(crate) fn perf_redis_url(db: u32) -> String {
     let base = trovato_test_utils::env::redis_url();
     let (base, query) = base
         .split_once('?')
