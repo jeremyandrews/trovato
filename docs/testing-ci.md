@@ -1439,6 +1439,11 @@ cargo nextest list --workspace --run-ignored all --message-format oneline
 cargo test --all --doc -- --list
 ```
 
+`REDIS_URL` names one of Redis databases 0 to 5 (0 when it names none). Tests
+that need a Redis to themselves take databases 6 to 15 of the same server and
+empty them, so a suite pointed at one of those is refused as it starts: it would
+lose its sessions part way through a test.
+
 That is what CI itself runs. For local work, including by an agent, see "How
 to test fast" in `CONTRIBUTING.md`: `scripts/test-changed.sh` while iterating
 and `scripts/test-all.sh` for the final run. The measurements behind them are
