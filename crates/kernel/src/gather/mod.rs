@@ -19,6 +19,7 @@ mod handlers;
 pub mod joinable;
 #[doc(hidden)]
 pub mod lean_spec;
+pub mod page_size;
 mod paging;
 mod query_builder;
 pub mod ranked;
@@ -60,3 +61,14 @@ pub use types::{
     QueryDisplay, QueryField, QueryFilter, QueryRelationship, QuerySort, RelationshipMode,
     RowChoice, RowField, SortDirection, SpreadChoice, WrapperConfig,
 };
+
+/// `make`'s future, on the heap.
+///
+/// `Box::pin(work())` builds the future in the caller's frame first, and an
+/// unoptimised build keeps that room for as long as the caller runs. Built
+/// here, it costs the caller a pointer. A gather runs, and its page is drawn,
+/// deep in the middleware's stack, so their large steps are made this way.
+#[inline(never)]
+pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}

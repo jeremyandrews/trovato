@@ -370,15 +370,17 @@ async fn handle_gather_route(
             },
         }
     } else {
-        match super::gather::execute_and_render(
-            &state,
-            &session,
-            &config.query_id,
-            params,
-            &base_path,
-            language,
-            requested_path.as_deref(),
-        )
+        match crate::gather::boxed(|| {
+            super::gather::execute_and_render(
+                &state,
+                &session,
+                &config.query_id,
+                params,
+                &base_path,
+                language,
+                requested_path.as_deref(),
+            )
+        })
         .await
         {
             Ok(Html(html)) => Html(html).into_response(),

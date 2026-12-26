@@ -1,0 +1,18 @@
+# B478l: on the page of the `stories_carousel` gather only, where its empty
+# gather leaves the sidebar empty.
+id: b478f000-0000-4000-8000-000000000004
+machine_name: stories_hidden
+label: Never drawn
+region: sidebar
+tile_type: gather_query
+config:
+  query_id: stories_hidden
+visibility:
+  paths:
+  - /gather/stories_carousel
+weight: 4
+status: 1
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1767225600
+changed: 1767225600

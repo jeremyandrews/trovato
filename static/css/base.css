@@ -1561,6 +1561,16 @@ pre .tok-comment { color: var(--code-comment); }
 }
 
 /* ═══════════════════════════════════════════════════════════════
+   TILE TITLES
+   ═══════════════════════════════════════════════════════════════ */
+/* The same at every heading level the tile chooses. No weight in the cascade,
+   so any theme's own rule decides. */
+:where(.tile__title) {
+    font-size: 1.17em;
+    margin-block: 1em;
+}
+
+/* ═══════════════════════════════════════════════════════════════
    NARROW SCREENS
    ═══════════════════════════════════════════════════════════════ */
 @media (max-width: 768px) {

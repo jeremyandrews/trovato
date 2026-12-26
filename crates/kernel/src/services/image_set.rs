@@ -21,7 +21,6 @@ use uuid::Uuid;
 
 use super::image_style::{self, Format, ImageEffect, MAX_DIMENSION};
 use crate::routes::helpers::html_escape;
-use crate::theme::tokens::{Breakpoint, ThemeTokens};
 
 /// The format token that means "the original's own format".
 pub const ORIGINAL: &str = "original";
@@ -673,37 +672,6 @@ pub fn responsive_image(
     picture(&set, &file, sizes).html(&alt, priority, class)
 }
 
-/// The `sizes` value of an image in a cell `cell_widths` wide, per
-/// breakpoint (as [`crate::display::spread::Spread::cell_widths`] gives
-/// them), the widest breakpoint first and `base` last: `(min-width: 1024px)
-/// 33.33vw, (min-width: 768px) 50.00vw, 100vw`. An image in no spread is
-/// `100vw`.
-pub fn sizes(cell_widths: &[(String, String)], tokens: &ThemeTokens) -> String {
-    let mut rules: Vec<(u32, &str)> = Vec::new();
-    let mut base = "100vw";
-    for (bp, width) in cell_widths {
-        match Breakpoint::parse(bp) {
-            Some(Breakpoint::Base) | None => base = width.as_str(),
-            Some(bp) => {
-                if let Some((_, px)) = tokens.breakpoints.iter().find(|(b, _)| *b == bp) {
-                    rules.push((*px, width.as_str()));
-                }
-            }
-        }
-    }
-    rules.sort_by_key(|rule| std::cmp::Reverse(rule.0));
-    let mut parts: Vec<String> = Vec::new();
-    // A rule equal to the one below it says nothing: keep the narrowest.
-    for (i, (px, width)) in rules.iter().enumerate() {
-        let below = rules.get(i + 1).map_or(base, |(_, w)| *w);
-        if *width != below {
-            parts.push(format!("(min-width: {px}px) {width}"));
-        }
-    }
-    parts.push(base.to_string());
-    parts.join(", ")
-}
-
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -982,27 +950,6 @@ mod tests {
             "{eager}"
         );
         assert!(!eager.contains("loading=\"lazy\""));
-    }
-
-    #[test]
-    fn sizes_reads_the_cell_width_per_breakpoint() {
-        let tokens = ThemeTokens::default();
-        let cells = vec![
-            ("base".to_string(), "100vw".to_string()),
-            ("md".to_string(), "50.00vw".to_string()),
-            ("lg".to_string(), "33.33vw".to_string()),
-        ];
-        assert_eq!(
-            sizes(&cells, &tokens),
-            "(min-width: 1024px) 33.33vw, (min-width: 768px) 50.00vw, 100vw"
-        );
-        assert_eq!(sizes(&[], &tokens), "100vw");
-        // A breakpoint that changes nothing is left out.
-        let same = vec![
-            ("base".to_string(), "100vw".to_string()),
-            ("md".to_string(), "100vw".to_string()),
-        ];
-        assert_eq!(sizes(&same, &tokens), "100vw");
     }
 
     #[test]

@@ -3890,6 +3890,8 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 crate::models::tile::gather_tile_items(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             }
+            crate::models::tile::tile_title_heading(&tile.config)
+                .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             if tile.tile_type == "language_switcher" {
                 crate::models::tile::switcher_languages(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;

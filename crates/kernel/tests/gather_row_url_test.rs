@@ -377,3 +377,32 @@ fn the_shipped_blog_listing_links_to_the_resolved_url() {
     );
     assert!(!html.contains("/item/0193a5a0"), "got {html}");
 }
+
+/// The listing's own template draws what every gather page has: the exposed
+/// form, whose page size choice a gather may offer, its own empty text, and
+/// without one a search that matched nothing told from a listing with no posts.
+#[test]
+fn the_shipped_blog_listing_draws_the_form_and_each_empty_text() {
+    let draw = |form: &str, empty: Option<&str>, filtered: bool| {
+        let mut context = tera::Context::new();
+        context.insert("query", &serde_json::json!({ "label": "Blog" }));
+        context.insert("rows", &serde_json::json!([]));
+        context.insert("pager", &serde_json::Value::Null);
+        context.insert("exposed_filter_form", form);
+        context.insert("empty_html", &empty);
+        context.insert("filtered", &filtered);
+        render_shipped("templates/gather/query--blog_listing.html", context)
+    };
+    let choice = "<form><select name=\"per_page\"></select></form>";
+    let html = draw(choice, Some("Come back <em>soon</em>."), true);
+    assert!(html.contains(choice), "{html}");
+    assert!(html.contains("Come back <em>soon</em>."), "{html}");
+    assert!(!html.contains("No blog posts yet."), "{html}");
+
+    const NONE: &str = "No blog posts yet.";
+    const NO_MATCH: &str = "Nothing matches your filters.";
+    let html = draw("", None, false);
+    assert!(html.contains(NONE) && !html.contains(NO_MATCH), "{html}");
+    let html = draw("", None, true);
+    assert!(html.contains(NO_MATCH) && !html.contains(NONE), "{html}");
+}

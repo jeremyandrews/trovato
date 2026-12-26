@@ -848,6 +848,7 @@ fn search_result_meta(
     let context = plan::Context {
         now: chrono::Utc::now().timestamp(),
         image_sizes: None,
+        card_link: false,
         eager_first_image: false,
         ..plan::Context::default()
     };
