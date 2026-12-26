@@ -2,7 +2,10 @@
 {% import "admin/macros/list.html" as list %}
 
 {#- The media library, a grid. `list` is its filter and page
-    (routes::admin_list); the text filter matches the file name. -#}
+    (routes::admin_list); the text filter matches the file name. `media` holds
+    each file's media item by the file's id: its title, its alternative text
+    (absent when nobody has said, empty when decorative) and whether the viewer
+    may edit it. -#}
 
 {% block page_title %}{{ t(s="Media Library") }}{% endblock page_title %}
 
@@ -15,6 +18,7 @@
 {{ list::count(list=list) }}
 <ul class="media-grid">
     {% for file in files %}
+    {% set item = media[file.id] | default(value=false) %}
     <li class="media-card">
         <a href="/admin/content/files/{{ file.id }}" class="media-card__link">
             {% if file.filemime is starting_with("image/") %}
@@ -23,7 +27,7 @@
                 {# The card's own link text is the filename, so a preview with no
                    recorded alt text is decorative here and takes an empty alt
                    rather than repeating the filename. #}
-                <img src="{{ file_urls[file.id] }}" alt="{{ file.alt_text | default(value='') }}" loading="lazy">
+                <img src="{{ file_urls[file.id] }}" alt="{{ item.alt | default(value='') }}" loading="lazy">
             </div>
             {% else %}
             <div class="media-card__preview media-card__preview--icon">
@@ -35,18 +39,23 @@
                 {% set size_kb = (file.filesize / 1024) | round(precision=1) %}
                 <div class="media-card__meta">{{ t(s="{size} KB", size=size_kb) }}</div>
                 {# Which images still need alt text is the thing a library view can
-                   tell you at a glance; the card links to where it is edited. #}
-                {% if file.filemime is starting_with("image/") %}
-                {% if file.alt_text is undefined %}
+                   tell you at a glance; the link below is to where it is edited. #}
+                {% if item and file.filemime is starting_with("image/") %}
+                {% if item.alt is undefined %}
                 <div class="media-card__alt media-card__alt--missing">{{ t(s="No alt text") }}</div>
-                {% elif file.alt_text == "" %}
+                {% elif item.alt == "" %}
                 <div class="media-card__alt">{{ t(s="Decorative") }}</div>
                 {% else %}
-                <div class="media-card__alt">{{ file.alt_text | truncate(length=24) }}</div>
+                <div class="media-card__alt">{{ item.alt | truncate(length=120) }}</div>
                 {% endif %}
                 {% endif %}
             </div>
         </a>
+        {% if item and item.editable %}
+        <a href="/item/{{ item.id }}/edit" class="media-card__edit">{{ t(s="Edit {title}", title=item.title) }}</a>
+        {% elif item %}
+        <span class="media-card__edit">{{ item.title }}</span>
+        {% endif %}
     </li>
     {% endfor %}
 </ul>

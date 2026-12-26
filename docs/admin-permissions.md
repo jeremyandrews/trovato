@@ -179,7 +179,6 @@ implicitly, like every permission here.
 | `/admin/content/files` | GET | `access files` |
 | `/admin/content/files/{id}` | GET | `access files` |
 | `/admin/content/files/{id}/delete` | POST | `administer files` |
-| `/admin/content/files/{id}/alt-text` | POST | `administer files` |
 | `/admin/media` | GET | `access files` |
 
 ### Media items

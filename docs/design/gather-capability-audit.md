@@ -171,10 +171,9 @@ applied to a join condition, so a relationship to `file_managed` keyed on a
 File field fails outright with `column item.fields.field_photo does not
 exist`, proven in
 `gather_capability_audit_test.rs::a_manual_relationship_cannot_join_on_a_jsonb_field_value`.
-`file_managed` itself already has everything needed — `uri`, `filename`,
-`filemime`, and `alt_text` (added by
-`crates/kernel/migrations/20260818000001_add_file_alt_text.sql`) — there is
-simply no enrichment pass that reaches it from a row.
+`file_managed` itself had everything needed (`uri`, `filename`, `filemime`, and
+then `alt_text`, which is the media item's `alt` field since BG15 part 6b); there
+was simply no enrichment pass that reaches it from a row.
 
 **Fixed in Part 3.** `GatherService::resolve_row_files` runs after
 `resolve_row_authors` and gives every item row `files.<field>`, the item

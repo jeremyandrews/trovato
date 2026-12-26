@@ -140,12 +140,30 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
     .execute(&app.db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO file_reference (file_id, item_id) VALUES ($1, $2)")
-        .bind(file)
+    // The open item's text shows it, as a save records it.
+    let shown = serde_json::json!({ "body": format!("<a href=\"/files/b384b/{file}.txt\">a</a>") });
+    sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
         .bind(ids[0].0)
+        .bind(&shown)
         .execute(&app.db)
         .await
         .unwrap();
+    let mut conn = app.db.acquire().await.unwrap();
+    trovato_kernel::content::media::adopt_files(
+        &mut conn,
+        trovato_kernel::content::item_write::ItemRow {
+            id: ids[0].0,
+            item_type: &open_type,
+            fields: &shown,
+        },
+        &[file],
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("give the file its media item");
+    drop(conn);
 
     let pool = app.db.clone();
     let all_items: Vec<Uuid> = ids.iter().map(|i| i.0).collect();
@@ -154,6 +172,12 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
             "DELETE FROM security_audit_log WHERE kind = 'account.deleted' AND subject_hash = $1",
         )
         .bind(trovato_kernel::audit::hash_subject(&user.to_string()))
+        .execute(&pool)
+        .await;
+        let _ = sqlx::query(
+            "DELETE FROM item WHERE id = (SELECT media_id FROM file_managed WHERE id = $1)",
+        )
+        .bind(file)
         .execute(&pool)
         .await;
         let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
@@ -465,6 +489,82 @@ fn a_comment_on_someone_elses_item_is_released_or_deleted_by_its_type() {
             author_of(app, "item", other.open_item).await,
             other.user,
             "someone else's item keeps its author"
+        );
+    });
+}
+
+/// The media item that owns `file`.
+async fn media_of(app: &TestApp, file: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT media_id FROM file_managed WHERE id = $1")
+        .bind(file)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+/// A comment on someone else's media item is released; the media item is still
+/// its author's.
+#[test]
+fn a_commented_media_item_keeps_its_author() {
+    run_test(async {
+        let app = shared_app().await;
+        let f = fixture(app, None).await;
+        let other = fixture(app, None).await;
+        let media = media_of(app, other.file).await;
+        assert_eq!(author_of(app, "item", media).await, other.user);
+        let comment = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, \
+             status, created, changed) VALUES ($1, $2, NULL, $3, 'Nice', 'plain_text', 1, 1, 1)",
+        )
+        .bind(comment)
+        .bind(media)
+        .bind(f.user)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let preview = app.state.users().release_preview(f.user).await.unwrap();
+        let preview = preview.expect("the fixture account exists");
+        assert_eq!((preview.items, preview.comments), (1, 2));
+        delete(app, &f, true).await;
+        assert_eq!(author_of(app, "item", media).await, other.user);
+        assert_eq!(
+            author_of(app, "comment", comment).await,
+            common::deleted_user_id(&app.db).await
+        );
+    });
+}
+
+/// A media item something forbids releasing goes, with its file, though a
+/// released post shows it: the post stays without it, and the preview says so.
+#[test]
+fn a_forbidden_media_item_goes_even_when_a_released_post_shows_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let f = fixture(app, Some(true)).await;
+        let media = media_of(app, f.file).await;
+        app.state
+            .users()
+            .release_policies()
+            .register(Arc::new(ForbidOne(media)));
+        let preview = app.state.users().release_preview(f.user).await.unwrap();
+        let preview = preview.expect("the fixture account exists");
+        assert_eq!((preview.items, preview.items_refused), (2, 1));
+        delete(app, &f, true).await;
+        assert!(!exists(app, "item", media).await, "the media item goes");
+        assert!(!exists(app, "file_managed", f.file).await, "and its file");
+        assert_eq!(
+            author_of(app, "item", f.open_item).await,
+            common::deleted_user_id(&app.db).await
+        );
+        let fields: serde_json::Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(f.open_item)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert!(
+            !fields.to_string().contains(&f.file.to_string()),
+            "{fields}"
         );
     });
 }

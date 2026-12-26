@@ -317,7 +317,6 @@ impl DocConvertService {
                         mime_type: &image.mime,
                         data: &image.bytes,
                         status: FileStatus::Permanent,
-                        alt_text: None,
                         tenant_id: Some(tenant),
                         metadata: crate::file::MetadataChoice::SiteDefault,
                     })
