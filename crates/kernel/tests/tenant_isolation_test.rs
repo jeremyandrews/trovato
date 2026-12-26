@@ -12048,7 +12048,7 @@ fn every_scale_measurement_has_a_redis_database_of_its_own() {
 const BUILD_APP_ONLY_ENV: &str = "TROVATO_TEST_BUILD_APP_ONLY";
 
 /// A suite whose `REDIS_URL` names a database the measurements empty is
-/// refused as its app is built, by name and with the reason. It used to run,
+/// refused as its app is built, with the reason. It used to run,
 /// and the measurement beside it deleted every session in it: the site owner
 /// of `a_site_owner_on_site_a_reaches_neither_site_b_nor_the_network` was
 /// refused `/user/profile` part way through its rows, as a visitor is
@@ -12085,6 +12085,21 @@ fn a_suite_on_a_redis_database_the_measurements_empty_is_refused() {
             "a suite on Redis database {db}, which {measurement} empties, was not refused: {said}"
         );
     }
+}
+
+/// Every database kept for one test is refused, and no other is: a server may
+/// have more than 16.
+#[test]
+fn a_suite_is_refused_on_exactly_the_reserved_redis_databases() {
+    let refused: Vec<u32> = (0..=20)
+        .filter(|db| {
+            let url = format!("redis://127.0.0.1:6379/{db}");
+            std::panic::catch_unwind(|| common::refuse_a_reserved_redis_database(&url)).is_err()
+        })
+        .collect();
+    assert_eq!(refused, (6..=15).collect::<Vec<u32>>());
+    // A URL that names no database is database 0.
+    common::refuse_a_reserved_redis_database("redis://127.0.0.1:6379");
 }
 
 /// The name libtest knows the test `name` of this file by: in a CI shard
