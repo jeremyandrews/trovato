@@ -2702,6 +2702,10 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             )?,
         )
         .with_upload_ceiling(config.runtime.upload_max_file_size)
+        .with_hosted(
+            config.runtime.tenant_resolution
+                == trovato_kernel::middleware::TenantResolution::Host,
+        )
         .with_scan_unavailable(
             config
                 .slots

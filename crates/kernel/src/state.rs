@@ -543,7 +543,8 @@ impl AppState {
         )?;
         let files = Arc::new(
             FileService::new(db.clone(), file_storage)
-                .with_upload_ceiling(config.runtime.upload_max_file_size),
+                .with_upload_ceiling(config.runtime.upload_max_file_size)
+                .with_hosted(config.runtime.tenant_resolution == crate::middleware::TenantResolution::Host),
         );
 
         let direct_storage = Arc::new(

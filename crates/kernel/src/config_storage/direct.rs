@@ -432,7 +432,8 @@ impl DirectConfigStorage {
     /// the anonymous user (config import has no acting user), through the
     /// same validation as an upload. In a site's scope (`--site`) a new file
     /// keeps the storage URI its export carried, under this site's prefix,
-    /// and its public path (S16); outside one it gets a new URI, as before.
+    /// and answers at the address its exported content names it by (S16);
+    /// outside one it gets a new URI, as before.
     async fn save_file(&self, file: &ConfigFile) -> Result<()> {
         let data = file
             .data
@@ -446,9 +447,20 @@ impl DirectConfigStorage {
             .as_deref()
             .filter(|_| in_scope)
             .and_then(|uri| crate::file::prefix::rebase_key(uri, tenant_id));
+        // The address the exported content names the file by: its public
+        // path, or else the address of its exported storage key. A file this
+        // site stores at another key (under its own prefix, or a new URI when
+        // the kept one is taken) still answers at it; the store drops an
+        // address that is its own key's.
+        let address = file.public_path.clone().or_else(|| {
+            file.uri
+                .as_deref()
+                .and_then(|uri| uri.strip_prefix("local://"))
+                .map(crate::file::prefix::public_path_of)
+        });
         let place = crate::file::KeptPlace {
             uri: kept_uri.as_deref(),
-            public_path: file.public_path.as_deref().filter(|_| in_scope),
+            public_path: address.as_deref().filter(|_| in_scope),
         };
         self.files()?
             .store_within_ceiling_at(

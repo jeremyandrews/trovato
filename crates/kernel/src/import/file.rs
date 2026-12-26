@@ -117,6 +117,13 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
             crate::file::site_static::OBJECT_DIR
         );
     }
+    // A site's file is served at its record's path, so the path is one the
+    // `/files/` route answers.
+    if prefix.is_some()
+        && !crate::file::prefix::is_public_path(&crate::file::prefix::public_path_of(path))
+    {
+        anyhow::bail!("'{path}' is not a path /files/ serves");
+    }
     // A site's path is relative to its own prefix, so one that starts with a
     // site's prefix names another site's tree (or this site's, spelled
     // twice): refused before anything is read.

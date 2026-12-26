@@ -55,17 +55,14 @@ pub fn public_path_of(key: &str) -> String {
 }
 
 /// Whether `path` is a public path this kernel would store: `/files/`
-/// followed by a relative path of non-empty segments, none `.` or `..`, with
-/// no backslash or NUL.
+/// followed by a path the `/files/` route answers on a `host` mode install
+/// (`routes::file::is_requested_original`), so an address a file is
+/// given is always one a request reaches: no `..`, empty or `.` segment,
+/// backslash or NUL, no derivative tree (`styles/`, `{site}/styles/`), no
+/// `data-export/` or site static tree, and no working file name.
 pub fn is_public_path(path: &str) -> bool {
-    path.strip_prefix("/files/").is_some_and(|rest| {
-        !rest.is_empty()
-            && !rest.contains('\\')
-            && !rest.contains('\0')
-            && rest
-                .split('/')
-                .all(|c| !c.is_empty() && c != "." && c != "..")
-    })
+    path.strip_prefix("/files/")
+        .is_some_and(|rest| crate::routes::file::is_requested_original(rest, true))
 }
 
 /// The storage URI `uri` (a `local://` URI a config export carried) placed
@@ -171,9 +168,17 @@ mod tests {
             "/files/a/./b",
             "/static/x",
             "/files/a\\b",
+            "/files/styles/w400.v1/x.png",
+            "/files/STYLES/x.png",
+            "/files/data-export/x.zip",
+            "/files/a/.trovato-tmp-0197abc",
+            "/files/a..b/x.png",
         ] {
             assert!(!is_public_path(bad), "{bad}");
         }
+        let site = Uuid::now_v7().simple().to_string();
+        assert!(!is_public_path(&format!("/files/{site}/styles/w400.v1/x.png")));
+        assert!(is_public_path(&format!("/files/{site}/2026/12/x.png")));
         assert_eq!(public_path_of("kt/logo.png"), "/files/kt/logo.png");
     }
 }

@@ -245,7 +245,6 @@ pub(crate) async fn served_file_cache_control(
 /// `/static/` address on its own site only ([`crate::file::site_static`]).
 pub(crate) fn is_original_upload_path(path: &str) -> bool {
     !crate::file::site_static::is_object_key(path)
-        && !is_site_derivative_key(path)
         && !path.split('/').next().is_some_and(|first| {
             first.eq_ignore_ascii_case("styles") || first.eq_ignore_ascii_case("data-export")
         })
@@ -348,9 +347,17 @@ pub(crate) fn range_not_satisfiable_response(total: u64) -> Response {
         .into_response()
 }
 
-/// A key in a site's own derivative tree, `{site}/styles/...` (S16): served
-/// only by the image style route, as the network's `styles/` tree is. Any
-/// spelling of a site id counts, for a case-insensitive directory.
+/// [`is_original_upload_path`] for a request on an install that is `hosted`
+/// (`host` mode, hosted tenancy S16), where a site's own derivative tree,
+/// `{site}/styles/...`, is served only by the image style route, as the
+/// network's `styles/` tree is. Elsewhere a first segment shaped like a
+/// site id is an ordinary directory, as it always was.
+pub(crate) fn is_served_original_path(path: &str, hosted: bool) -> bool {
+    is_original_upload_path(path) && !(hosted && is_site_derivative_key(path))
+}
+
+/// A key in a site's own derivative tree, `{site}/styles/...`. Any spelling
+/// of a site id counts, for a case-insensitive directory.
 fn is_site_derivative_key(path: &str) -> bool {
     let mut parts = path.split('/');
     parts
@@ -411,6 +418,22 @@ async fn get_file_info(
     }
 }
 
+/// Whether `/files/{path}` (the path after `/files/`, its leading slashes
+/// trimmed) is one the original file route answers on an install that is
+/// `hosted` or not: no traversal or path injection (axum's `Path` extractor
+/// URL-decodes, so `%2e%2e` is `..` here), and an original upload's path
+/// ([`is_served_original_path`]). A public path a file is given is held to
+/// the same rule ([`crate::file::prefix::is_public_path`]), so every address
+/// stored is one this route reaches.
+pub(crate) fn is_requested_original(path: &str, hosted: bool) -> bool {
+    !(path.is_empty()
+        || path.contains("..")
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.starts_with('/'))
+        && is_served_original_path(path, hosted)
+}
+
 /// Serve an uploaded file from the uploads directory.
 ///
 /// GET /files/{*path}
@@ -425,15 +448,7 @@ async fn serve_uploaded_file(
 ) -> Response {
     let path = path.trim_start_matches('/');
 
-    // Reject directory traversal and path injection attempts.
-    // Axum's Path extractor URL-decodes, so %2e%2e becomes ".." before we see it.
-    if path.is_empty()
-        || path.contains("..")
-        || path.contains('\0')
-        || path.contains('\\')
-        || path.starts_with('/')
-        || !is_original_upload_path(path)
-    {
+    if !is_requested_original(path, state.files().hosted()) {
         return StatusCode::NOT_FOUND.into_response();
     }
 

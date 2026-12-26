@@ -2,7 +2,7 @@
 //!
 //! Loads style configuration from DB, applies effect chains
 //! (scale, crop, resize, desaturate). The route stores each derivative through
-//! the file store, at [`derivative_uri`].
+//! the file store, at [`placed_derivative_uri`].
 //!
 //! Every derivative address the kernel builds carries the version of the
 //! effects it is made with (`/files/styles/<style>.<version>/<path>`,
@@ -262,25 +262,28 @@ pub fn segment(name: &str, version: &str) -> String {
 /// The file store URI of the derivative of the original stored at
 /// `original_path` (its storage key) under the style segment `segment`
 /// (versioned, `<style>.<version>`), beside the originals, so with an S3 store
-/// every server shares one copy: `local://styles/<segment>/<path>` for an
-/// original under no site prefix, the tree the disk cache always used
-/// (`UPLOADS_DIR/styles/...`), and `local://{site}/styles/<segment>/<rest>`
-/// for one under a site's prefix (hosted tenancy S16), so a site's
-/// derivatives are removed and moved with its prefix. The `/files/` route
-/// never serves either tree (`is_original_upload_path`); derivatives are
-/// served only by the image style route, which checks access against the
+/// every server shares one copy: `local://styles/<segment>/<path>`, the tree
+/// the disk cache always used (`UPLOADS_DIR/styles/...`). On a `host` mode
+/// install (`hosted`) an original under a site's prefix has its derivative at
+/// `local://{site}/styles/<segment>/<rest>` instead (hosted tenancy S16), so
+/// a site's derivatives are removed and moved with its prefix; elsewhere no
+/// key is read as under a prefix, whatever its first segment. The `/files/`
+/// route never serves either tree (`is_original_upload_path`); derivatives
+/// are served only by the image style route, which checks access against the
 /// original.
-pub fn derivative_uri(segment: &str, original_path: &str) -> String {
+pub fn placed_derivative_uri(segment: &str, original_path: &str, hosted: bool) -> String {
     match crate::file::prefix::split_prefix(original_path) {
-        ("", path) => format!("local://styles/{segment}/{path}"),
-        (site, rest) => format!("local://{site}/styles/{segment}/{rest}"),
+        (site, rest) if hosted && !site.is_empty() => {
+            format!("local://{site}/styles/{segment}/{rest}")
+        }
+        _ => derivative_uri(segment, original_path),
     }
 }
 
-/// Where [`derivative_uri`] put a derivative before S16: always under the
-/// network's `styles/` tree, a site's prefix inside it. Still removed with
-/// its original; never written or read again.
-pub fn legacy_derivative_uri(segment: &str, original_path: &str) -> String {
+/// [`placed_derivative_uri`] in the network's `styles/` tree, where every
+/// derivative is on a single site, and where a site's were before S16. Those
+/// are still removed with their original, never written or read again.
+pub fn derivative_uri(segment: &str, original_path: &str) -> String {
     format!("local://styles/{segment}/{original_path}")
 }
 

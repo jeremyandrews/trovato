@@ -101,7 +101,8 @@ async fn serve_derivative(
     // another derivative (`styles/...`) or one of Trovato's working files.
     let parsed = crate::services::image_style::split_segment(&segment);
     let Some((style_name, asked_version)) = parsed.filter(|_| {
-        validate_image_path(&file_path) && crate::routes::file::is_original_upload_path(&file_path)
+        validate_image_path(&file_path)
+            && crate::routes::file::is_served_original_path(&file_path, state.files().hosted())
     }) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -233,7 +234,11 @@ async fn serve_derivative(
     let original_key = original_uri
         .strip_prefix("local://")
         .unwrap_or(&original_uri);
-    let derivative_uri = crate::services::image_style::derivative_uri(&versioned, original_key);
+    let derivative_uri = crate::services::image_style::placed_derivative_uri(
+        &versioned,
+        original_key,
+        state.files().hosted(),
+    );
     match state
         .files()
         .storage()
