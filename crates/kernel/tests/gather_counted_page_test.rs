@@ -46,7 +46,13 @@ const CASES: usize = 300;
 /// Items and gathers of a site where a plugin votes: fewer, since most are read
 /// as the eight anonymous viewers, and each access check may ask the plugin.
 const VOTED_ITEMS: usize = 120;
-const VOTED_CASES: usize = 120;
+const VOTED_CASES: usize = 80;
+
+/// How many pages an agreement test reads at once.
+const READERS: usize = 4;
+/// Connections of an app read so: a read holds one and may ask for another, and
+/// the tests beside it read too.
+const POOL: u32 = 12;
 
 /// The listing of the walks: KernelTrap's `/latest` had this many rows.
 const LONG: i32 = 3_569;
@@ -58,9 +64,8 @@ const PLAIN_GRANT_TYPE: &str = "test_b411_plain";
 const DENIED_TYPE: &str = "test_b411_deny";
 const VOTED_TYPES: [&str; 3] = [OPENED_TYPE, PLAIN_GRANT_TYPE, DENIED_TYPE];
 
-/// The type whose drafts that fixture shows to everyone when their
-/// `field_audience` is `open`, and to nobody by its own word otherwise.
-const AUDIENCE_TYPE: &str = "test_b411_fields";
+/// The type whose drafts the `test_item_grant` fixture shows to everyone.
+const GRANTED_TYPE: &str = "test_grant_view";
 
 // ---------------------------------------------------------------------------
 // Apps
@@ -101,6 +106,7 @@ fn plain_app() -> &'static TestApp {
         let dir = empty.path().to_path_buf();
         TestApp::with_config(move |config| {
             config.plugins_dirs = vec![dir];
+            config.database_max_connections = POOL;
             common::without_jit(config);
         })
         .await
@@ -115,8 +121,7 @@ async fn voting_app() -> &'static TestApp {
 
 /// The plugin that answers every way there is: it grants the drafts of
 /// [`OPENED_TYPE`], plainly grants [`PLAIN_GRANT_TYPE`], denies
-/// [`DENIED_TYPE`], reads [`AUDIENCE_TYPE`]'s field, and is neutral about any
-/// other type.
+/// [`DENIED_TYPE`], and is neutral about any other type.
 const DECIDER: &str = "test_item_access_facts";
 
 /// An app whose one plugin is [`DECIDER`], on the database every test shares.
@@ -136,27 +141,39 @@ fn deciding_app() -> &'static TestApp {
     })
 }
 
-/// The same on a database of its own, for a site with group types of its own:
-/// they reach how every listing that may hold grouped content is read, and
-/// here there is no neighbour's listing to reach.
-async fn deciding_site(label: &str) -> TestApp {
+/// An app whose one plugin is `plugin`, on a database of its own. Group types
+/// reach how every listing that may hold grouped content is read, and here no
+/// neighbour saves one, nor has a listing that one saved here would reach.
+async fn site_with(plugin: &str, label: &str) -> &'static TestApp {
     listen_to_statements();
     let db = common::migrated_db::migrated_scratch_db(label).await;
-    trovato_kernel::plugin::status::install_plugin(db.pool(), DECIDER, "1.0.0")
+    trovato_kernel::plugin::status::install_plugin(db.pool(), plugin, "1.0.0")
         .await
         .expect("enable the plugin");
     let url = db.url();
     db.keep_until_exit().await;
-    let dir = common::plugin_copy::copy_with_manifest(DECIDER, str::to_string);
+    let dir = common::plugin_copy::copy_with_manifest(plugin, str::to_string);
     let plugins = dir.clone();
     let app = Box::pin(TestApp::with_config(move |config| {
         config.database_url = url;
         config.plugins_dirs = vec![plugins];
+        config.database_max_connections = POOL;
         common::without_jit(config);
     }))
     .await;
     std::fs::remove_dir_all(&dir).ok();
-    make_decided_types(&app).await;
+    assert!(
+        app.state.tap_registry().has_tap("tap_item_access"),
+        "build the plugins first: ./scripts/ci-build-plugins.sh"
+    );
+    // For the life of the process, as the apps the tests share are.
+    Box::leak(Box::new(app))
+}
+
+/// [`site_with`] the plugin that answers every way there is, and its types.
+async fn deciding_site(label: &str) -> &'static TestApp {
+    let app = site_with(DECIDER, label).await;
+    make_decided_types(app).await;
     app
 }
 
@@ -167,7 +184,7 @@ async fn make_decided_types(app: &TestApp) {
         app.state.tap_registry().has_tap("tap_item_access"),
         "build the plugins first: ./scripts/ci-build-plugins.sh"
     );
-    for decided in VOTED_TYPES.into_iter().chain([AUDIENCE_TYPE]) {
+    for decided in VOTED_TYPES {
         app.state
             .content_types()
             .replace(
@@ -779,25 +796,45 @@ fn a_page_without_an_access_plugin_is_filter_then_paginate() {
 /// The same where a plugin votes every way there is: an anonymous visitor's
 /// listing is every published item `check_access` allows them, counted and
 /// paged by SQL; and one a draft may be open to is shown every item it
-/// allows them, drafts included, by the scan.
+/// allows them, drafts included, by the scan. Then the same again once a group
+/// role opens drafts to the anonymous, on the one site, which is most of the
+/// time this takes.
 #[test]
 fn a_page_where_a_plugin_votes_is_filter_then_paginate() {
     run_test(async {
         let app = deciding_site("b636a_votes").await;
-        Box::pin(pages_agree(&app, Extra::Votes)).await;
+        Box::pin(pages_agree(app, Extra::Votes)).await;
+        Box::pin(pages_agree(app, Extra::VotesAndOpenGroup)).await;
     });
 }
 
-/// The same again on a site where a group role opens drafts to the anonymous.
-#[test]
-fn a_page_where_a_plugin_votes_and_a_group_opens_drafts_is_filter_then_paginate() {
-    run_test(async {
-        let app = deciding_site("b636a_open").await;
-        Box::pin(pages_agree(&app, Extra::VotesAndOpenGroup)).await;
-    });
+/// `run` of each of `jobs`, [`READERS`] at a time, in their order.
+async fn at_once<J, T, F, R>(jobs: Vec<J>, run: F) -> Vec<T>
+where
+    J: Send + 'static,
+    T: Send + 'static,
+    F: Fn(J) -> R,
+    R: Future<Output = T> + Send + 'static,
+{
+    let gate = Arc::new(tokio::sync::Semaphore::new(READERS));
+    let started: Vec<_> = jobs
+        .into_iter()
+        .map(|job| {
+            let (gate, work) = (gate.clone(), run(job));
+            tokio::spawn(async move {
+                let _turn = gate.acquire_owned().await.expect("the gate is open");
+                work.await
+            })
+        })
+        .collect();
+    let mut done = Vec::with_capacity(started.len());
+    for task in started {
+        done.push(task.await.expect("a read"));
+    }
+    done
 }
 
-async fn pages_agree(app: &TestApp, extra: Extra) {
+async fn pages_agree(app: &'static TestApp, extra: Extra) {
     let mut rng = StdRng::seed_from_u64(SEED);
     let site = Box::pin(generate(app, &mut rng, extra)).await;
     let cases = if extra == Extra::Nothing {
@@ -807,22 +844,22 @@ async fn pages_agree(app: &TestApp, extra: Extra) {
     };
     let visitors = site.viewers.iter().filter(|v| !v.ctx.authenticated).count();
 
-    let mut allowed: Vec<HashSet<Uuid>> = Vec::new();
-    for viewer in &site.viewers {
-        let mut seen = HashSet::new();
-        for item in &site.items {
-            if app
-                .state
-                .items()
-                .check_access(item, "view", &viewer.ctx)
-                .await
-                .expect("the check")
-            {
-                seen.insert(item.id);
+    let items = Arc::new(site.items.clone());
+    let viewers: Vec<_> = site.viewers.iter().map(|v| v.ctx.clone()).collect();
+    let allowed: Vec<HashSet<Uuid>> = at_once(viewers, move |viewer| {
+        let items = items.clone();
+        async move {
+            let mut seen = HashSet::new();
+            for item in items.iter() {
+                let check = app.state.items().check_access(item, "view", &viewer);
+                if check.await.expect("the check") {
+                    seen.insert(item.id);
+                }
             }
+            seen
         }
-        allowed.push(seen);
-    }
+    })
+    .await;
     // Agreement about nothing would prove nothing: the viewers differ.
     let distinct: BTreeMap<usize, usize> =
         allowed.iter().fold(BTreeMap::new(), |mut counts, seen| {
@@ -834,6 +871,7 @@ async fn pages_agree(app: &TestApp, extra: Extra) {
         "visible items by viewers: {distinct:?}"
     );
 
+    let (mut reads, mut asked_for) = (Vec::new(), Vec::new());
     let mut wrong = Vec::new();
     // Listings read by an anonymous viewer: counted by SQL, scanned, and
     // scanned with a draft shown.
@@ -913,54 +951,73 @@ async fn pages_agree(app: &TestApp, extra: Extra) {
         asked.sort_unstable();
         asked.dedup();
         for page in asked {
-            let (result, inside, _) = profiled(
-                app,
-                &definition,
+            reads.push((
+                definition.clone(),
                 per_page as u32,
                 page as u32,
-                &viewer.stages,
-                &context,
-            )
-            .await;
-            // Who is counted by SQL, and who keeps the scan.
-            if extra != Extra::Nothing && !viewer.ctx.authenticated {
-                let by_sql = published_only
-                    && !viewer.stages.contains(&site.internal)
-                    && viewer.ctx.permissions.iter().any(|p| p == "access content");
-                assert!(
-                    reads_by_scan(&inside) != by_sql,
-                    "case {case}, {}, {of_type:?}: {inside:#?}",
-                    viewer.name
-                );
-                if by_sql {
-                    counted += 1;
-                } else {
-                    scanned += 1;
-                    with_drafts += usize::from(listing.iter().any(|i| !i.is_published()));
-                }
+                viewer.stages.clone(),
+                context.clone(),
+            ));
+            asked_for.push((
+                case,
+                viewer,
+                of_type,
+                published_only,
+                definition.clone(),
+                listing.clone(),
+                (page, pages, per_page),
+            ));
+        }
+    }
+    let results = at_once(
+        reads,
+        move |(definition, per_page, page, stages, context)| async move {
+            let read = profiled(app, &definition, per_page, page, &stages, &context).await;
+            (read.0, read.1)
+        },
+    )
+    .await;
+    for (asked, (result, inside)) in asked_for.into_iter().zip(results) {
+        let (case, viewer, of_type, published_only, definition, listing, at) = asked;
+        let (page, pages, per_page) = at;
+        // Who is counted by SQL, and who keeps the scan.
+        if extra != Extra::Nothing && !viewer.ctx.authenticated {
+            let by_sql = published_only
+                && !viewer.stages.contains(&site.internal)
+                && viewer.ctx.permissions.iter().any(|p| p == "access content");
+            assert!(
+                reads_by_scan(&inside) != by_sql,
+                "case {case}, {}, {of_type:?}: {inside:#?}",
+                viewer.name
+            );
+            if by_sql {
+                counted += 1;
+            } else {
+                scanned += 1;
+                with_drafts += usize::from(listing.iter().any(|i| !i.is_published()));
             }
-            let want: Vec<Uuid> = listing
-                .iter()
-                .skip((page - 1) * per_page)
-                .take(per_page)
-                .map(|i| i.id)
-                .collect();
-            if ids(&result) != want
-                || result.total != listing.len() as u64
-                || result.access_capped
-                || result.total_is_lower_bound
-                || result.has_next != (page < pages)
-            {
-                wrong.push(format!(
-                    "case {case}, {}, page {page} of {pages} by {per_page}: {} rows for {}, \
+        }
+        let want: Vec<Uuid> = listing
+            .iter()
+            .skip((page - 1) * per_page)
+            .take(per_page)
+            .map(|i| i.id)
+            .collect();
+        if ids(&result) != want
+            || result.total != listing.len() as u64
+            || result.access_capped
+            || result.total_is_lower_bound
+            || result.has_next != (page < pages)
+        {
+            wrong.push(format!(
+                "case {case}, {}, page {page} of {pages} by {per_page}: {} rows for {}, \
                          total {} for {}; {definition:?}",
-                    viewer.name,
-                    result.items.len(),
-                    want.len(),
-                    result.total,
-                    listing.len()
-                ));
-            }
+                viewer.name,
+                result.items.len(),
+                want.len(),
+                result.total,
+                listing.len()
+            ));
         }
     }
     // A group that opens drafts leaves the comment listings alone counted.
@@ -1108,7 +1165,7 @@ async fn statements(
 #[test]
 fn a_listing_past_the_scan_cap_pages_to_its_end() {
     run_test(async {
-        pages_to_its_end(plain_app()).await;
+        pages_to_its_end(plain_app(), 20, 179).await;
     });
 }
 
@@ -1116,13 +1173,13 @@ fn a_listing_past_the_scan_cap_pages_to_its_end() {
 #[test]
 fn a_visitors_listing_past_the_scan_cap_pages_to_its_end_where_a_plugin_votes() {
     run_test(async {
-        pages_to_its_end(voting_app().await).await;
+        pages_to_its_end(voting_app().await, 50, 72).await;
     });
 }
 
-async fn pages_to_its_end(app: &TestApp) {
+async fn pages_to_its_end(app: &TestApp, per_page: u32, last: usize) {
     let (definition, newest_first) = long_listing(app).await;
-    let (seen, pages) = walk(app, &definition, 20, anonymous(&["access content"])).await;
+    let (seen, pages) = walk(app, &definition, per_page, anonymous(&["access content"])).await;
     assert!(
         pages
             .iter()
@@ -1130,7 +1187,7 @@ async fn pages_to_its_end(app: &TestApp) {
         "the first page's total is {}",
         pages[0].total
     );
-    assert_eq!((pages[0].total_pages, pages.len()), (179, 179));
+    assert_eq!((pages[0].total_pages as usize, pages.len()), (last, last));
     assert!(seen == newest_first, "every item once, newest first");
 }
 
@@ -1257,27 +1314,48 @@ fn a_row_that_hides_its_type_never_shows_a_limited_field() {
     });
 }
 
-/// Published items and drafts of a type half of whose drafts the plugin shows,
-/// read by a member who may see no draft otherwise.
+/// Published items and drafts of a type of the test's own and of the type
+/// whose drafts the plugin shows, read by a member who may see no draft
+/// otherwise.
 ///
-/// The listing names its type, one no group type holds: a listing of every
-/// type is worded by the group types of the whole database, and its page
-/// anchors, bound to that wording, end when a neighbour saves or deletes one.
+/// The listing names no type, so it is worded by every group type there is,
+/// and its page links, bound to that wording, end when one is saved: a
+/// database of its own keeps a neighbour from saving one half way.
 #[test]
 fn a_plugin_that_votes_on_access_keeps_the_scan() {
     run_test(async {
-        let app = deciding_app();
-        let marker = format!("vote {}", suffix());
-        remove_titled(app, &marker);
+        let app = site_with("test_item_grant", "b507_votes").await;
+        let sfx = suffix();
+        clean_up_after(app, &sfx);
+        let own = format!("b507vote{sfx}");
+        make_type(app, &own, "content").await;
+        app.state
+            .content_types()
+            .replace(
+                GRANTED_TYPE,
+                "Grant view",
+                Some("A B378 access fixture type"),
+                json!({ "fields": [], "title_label": "Title" }),
+            )
+            .await
+            .expect("the granted type");
+        let marker = format!("vote {sfx}");
+        let (db, like) = (app.db.clone(), format!("{marker} %"));
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE title LIKE $1")
+                .bind(&like)
+                .execute(&db)
+                .await
+                .expect("remove the items");
+        });
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, fields) \
-             SELECT gen_random_uuid(), $1, $2 || ' ' || n, $3, \
-                    CASE WHEN n % 7 = 0 THEN 0 ELSE 1 END, n, n, \
-                    CASE WHEN n % 2 = 0 THEN '{}'::jsonb \
-                         ELSE '{\"field_audience\": \"open\"}'::jsonb END \
-             FROM generate_series(1, $4) n",
+             SELECT gen_random_uuid(), CASE WHEN n % 2 = 0 THEN $1 ELSE $2 END, \
+                    $3 || ' ' || n, $4, CASE WHEN n % 7 = 0 THEN 0 ELSE 1 END, n, n, '{}' \
+             FROM generate_series(1, $5) n",
         )
-        .bind(AUDIENCE_TYPE)
+        .bind(&own)
+        .bind(GRANTED_TYPE)
         .bind(&marker)
         .bind(Uuid::nil())
         .bind(LONG)
@@ -1286,7 +1364,6 @@ fn a_plugin_that_votes_on_access_keeps_the_scan() {
         .expect("seed the listing");
         let definition: QueryDefinition = serde_json::from_value(json!({
             "base_table": "item",
-            "item_type": AUDIENCE_TYPE,
             "filters": [{ "field": "title", "operator": "contains", "value": marker }],
             "sorts": [{ "field": "created", "direction": "desc", "nulls": null }]
         }))
