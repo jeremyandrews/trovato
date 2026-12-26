@@ -1,0 +1,10 @@
+{#- The `initials` look of trovato_display_example: each value's initials in
+    a badge, the whole value for screen readers. `display.values` are the
+    values the kernel prepared (`text`, `href`), never stored markup;
+    `display.settings.letters` is how many initials to show. -#}
+{%- for value in display.values -%}
+{%- set words = value.text | trim | split(pat=" ") -%}
+<span class="look-initials"><span class="look-initials__badge" aria-hidden="true">
+{%- for word in words | slice(end=display.settings.letters) -%}{{ word | truncate(length=1, end="") | upper }}{%- endfor -%}
+</span><span class="visually-hidden">{{ value.text }}</span></span>
+{%- endfor -%}

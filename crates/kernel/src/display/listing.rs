@@ -286,6 +286,8 @@ pub struct Listing {
     pub rows: Vec<Drawn>,
     /// The kernel behaviours the rows' looks need, for the page head.
     pub behaviours: BTreeSet<Behaviour>,
+    /// The stylesheets the rows' plugin looks and layouts declare.
+    pub stylesheets: BTreeSet<String>,
     /// Those of [`Options::also_files`] the viewer may be served.
     pub files: HashMap<Uuid, Value>,
 }
@@ -294,6 +296,11 @@ impl Listing {
     /// The module addresses the page attaches.
     pub fn scripts(&self) -> Vec<String> {
         super::behaviour::scripts(&self.behaviours)
+    }
+
+    /// The stylesheet addresses the page links.
+    pub fn stylesheets(&self) -> Vec<String> {
+        self.stylesheets.iter().cloned().collect()
     }
 }
 
@@ -625,6 +632,7 @@ pub async fn render(
             crate::edge_cache::tags::record_tag(tag);
         }
         listing.behaviours.extend(tree.behaviours.iter().copied());
+        listing.stylesheets.extend(tree.stylesheets.iter().cloned());
         let html = if options.templates {
             render_row(tera, &tree, &item, in_thread, &log, brief.as_ref())
         } else {

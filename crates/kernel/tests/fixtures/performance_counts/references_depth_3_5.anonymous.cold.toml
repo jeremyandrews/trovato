@@ -1,0 +1,69 @@
+["references_depth_3_5.anonymous.cold"]
+queries = 18
+cache_gets = 39
+cache_misses = 15
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["references_depth_3_5.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["references_depth_3_5.anonymous.cold".statements."select:category:dac124a8"]
+count = 1
+sql = "select id, label, description, hierarchy, weight, owner_type, owner_id from category where id = $?"
+
+["references_depth_3_5.anonymous.cold".statements."select:category_tag:7218de29"]
+count = 1
+sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where id = any($?)"
+
+["references_depth_3_5.anonymous.cold".statements."select:item:f1255439"]
+count = 4
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, tenant_id from item where id = any($?)"
+
+["references_depth_3_5.anonymous.cold".statements."select:menu_link:9cd7ee24"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || ? || path)::uuid) order by menu_name asc, weight asc, title asc"
+
+["references_depth_3_5.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["references_depth_3_5.anonymous.cold".statements."select:select:7a3754e4"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".*, "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."title" asc, "item"."id" asc limit ? offset ?) t'
+
+["references_depth_3_5.anonymous.cold".statements."select:select:b6f70747"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t._access_id), ?, to_jsonb(t._access_type), ?, to_jsonb(t._access_status), ?, to_jsonb(t._access_author_id), ?, to_jsonb(t._access_stage_id), ?, to_jsonb(t._access_kind)) from (select "item".*, "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."title" asc, "item"."id" asc limit ? offset ?) t'
+
+["references_depth_3_5.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["references_depth_3_5.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["references_depth_3_5.anonymous.cold".statements."select:tile:ce02dcc8"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ?)::uuid) order by weight asc, label asc"
+
+["references_depth_3_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["references_depth_3_5.anonymous.cold".statements."select:users:37216782"]
+count = 1
+sql = "select * from users where id = $?"
+
+["references_depth_3_5.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["references_depth_3_5.anonymous.cold".statements."with:category_tag:470e691d"]
+count = 1
+sql = "with recursive ancestors as ( select h.tag_id as origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, ? as depth from category_tag t inner join category_tag_hierarchy h on t.id = h.parent_id where h.tag_id = any($?) and h.parent_id is not null union all select a.origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, a.depth + ? from category_tag t inner join category_tag_hierarchy h on t.id = h.parent_id inner join ancestors a on h.tag_id = a.id where h.parent_id is not null ) select distinct origin, id, category_id, label, description, slug, weight, created, changed, depth from ancestors order by origin, depth desc, weight, label"

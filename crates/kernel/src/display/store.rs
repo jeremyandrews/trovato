@@ -67,7 +67,11 @@ fn replace(rows: Vec<StoredLens>) {
 }
 
 /// The configuration `item_type` draws `lens` with: the stored one, read
-/// leniently against the type's current `fields`, or the generated default.
+/// leniently against the type's current `fields`; else the preset the
+/// plugin declaring the type ships ([`super::plugin_defs::preset`]), read
+/// the same way; else the generated default. A site's saved configuration
+/// always wins over a preset, and a preset is never written to the table,
+/// so enabling, upgrading or reinstalling its plugin never replaces one.
 pub fn resolve(item_type: &str, lens_name: &str, fields: &[FieldDefinition]) -> ResolvedLens {
     match snapshot().get(&(item_type.to_string(), lens_name.to_string())) {
         Some(stored) => ResolvedLens {
@@ -76,7 +80,15 @@ pub fn resolve(item_type: &str, lens_name: &str, fields: &[FieldDefinition]) -> 
             generated: false,
             version: stored.changed,
         },
-        None => ResolvedLens::generated(lens_name, fields),
+        None => match super::plugin_defs::preset(item_type, lens_name) {
+            Some(preset) => ResolvedLens {
+                lens: lens_name.to_string(),
+                config: lens::read_lenient(item_type, lens_name, preset.clone(), fields),
+                generated: false,
+                version: 0,
+            },
+            None => ResolvedLens::generated(lens_name, fields),
+        },
     }
 }
 

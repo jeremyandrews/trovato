@@ -1,0 +1,50 @@
+# The `ribbon` spread: a gather's rows side by side in one horizontal
+# list, with a separator between them and, optionally, a count. Read by the
+# kernel at startup with the same reader as its own spreads
+# (crates/kernel/spreads/), so an unknown key here disables this spread with
+# an error in the log, and the site keeps working.
+label = "Ribbon"
+description = "Rows side by side in one line that scrolls sideways, with a separator between them."
+rows = "items"
+row_mode = "lens"
+template = "spreads/ribbon.html"
+stylesheets = ["css/ribbon.css"]
+# At most one same origin ES module, served from /static/plugins/trovato_display_example/.
+module = "js/ribbon.js"
+# Every class a setting may add. A setting value never reaches a class list
+# as written: only these can be drawn.
+classes = [
+  "spread-ribbon--separator-dot",
+  "spread-ribbon--separator-slash",
+  "spread-ribbon--separator-bar",
+  "spread-ribbon--show_count",
+  "spread-ribbon--gap-sm",
+  "spread-ribbon--gap-md",
+  "spread-ribbon--gap-lg",
+]
+cell_width = "1/1"
+
+# A separator token: a choice from a closed list, each a declared class.
+[[settings]]
+name = "separator"
+label = "Separator"
+type = "select"
+default = "dot"
+options = [
+  { value = "dot", label = "Dot", class = "spread-ribbon--separator-dot" },
+  { value = "slash", label = "Slash", class = "spread-ribbon--separator-slash" },
+  { value = "bar", label = "Bar", class = "spread-ribbon--separator-bar" },
+]
+
+# A gap token of the theme's gap scale, never a length.
+[[settings]]
+name = "gap"
+label = "Space between rows"
+type = "spacing"
+default = "md"
+
+[[settings]]
+name = "show_count"
+label = "Show how many rows there are"
+type = "boolean"
+default = false

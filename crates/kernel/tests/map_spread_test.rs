@@ -181,7 +181,7 @@ fn between(html: &str, from: &str, to: &str) -> Option<String> {
 
 /// The lists of a page, each the name of its map and its cards.
 fn lists(html: &str) -> Vec<(String, Vec<Card>)> {
-    html.split("data-map-list>")
+    html.split("data-map-list=\"\">")
         .skip(1)
         .map(|list| {
             let name = between(list, "aria-label=\"", "\"").unwrap_or_default();
@@ -194,7 +194,7 @@ fn lists(html: &str) -> Vec<(String, Vec<Card>)> {
                     let lon = between(tag, "data-lon=\"", "\"");
                     Card {
                         pin: between(tag, "data-number=\"", "\""),
-                        printed: between(card, "data-row-number>", "<"),
+                        printed: between(card, "data-row-number=\"\">", "<"),
                         at: lat.zip(lon).map(|(a, b)| format!("{a},{b}")),
                         show: card.contains("data-map-show"),
                         directions: card.contains("data-behaviour=\"open_in_maps\""),
@@ -254,14 +254,18 @@ fn cards_and_pins_carry_the_same_numbers() {
         ] {
             assert!(html.contains(needle), "{needle} missing");
         }
-        let from = html.find("data-map-list>").unwrap();
+        let from = html.find("data-map-list=\"\">").unwrap();
         let drawn = &html[from..html.find("</main>").unwrap()];
         assert!(!drawn.contains("style=\""), "no inline style: {drawn}");
         assert!(!drawn.contains("<script"), "no inline script: {drawn}");
         // Without script: the map box and every "Show on map" are hidden.
         let map = between(drawn, "<div class=\"map ", ">").expect("a map box");
-        assert!(map.ends_with(" hidden"), "{map}");
-        assert_eq!(drawn.matches("data-map-show hidden>").count(), 3, "{drawn}");
+        assert!(map.ends_with(" hidden=\"\""), "{map}");
+        assert_eq!(
+            drawn.matches("data-map-show=\"\" hidden=\"\">").count(),
+            3,
+            "{drawn}"
+        );
     });
 }
 
@@ -432,7 +436,11 @@ fn a_later_page_numbers_on() {
         assert!(second.contains("start=\"3\""), "the list starts at 3");
         for html in [&first, &second] {
             assert_eq!(html.matches("data-rows-section").count(), 1);
-            assert_eq!(html.matches("data-rows-list data-rows-numbered").count(), 1);
+            assert_eq!(
+                html.matches("data-rows-list=\"\" data-rows-numbered=\"\"")
+                    .count(),
+                1
+            );
         }
     });
 }
