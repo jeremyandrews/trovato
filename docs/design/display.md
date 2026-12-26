@@ -1659,6 +1659,8 @@ this for a map of places and for cards tied to a map.
   motion asked for it is there at once.
 - **The label** is a polite live region in the map's corner. While the place's
   own popup is open, which says the time, only screen readers get the label.
+  Such a popup is kept low enough that its pin, where the route ends, stays in
+  sight below it; its links scroll inside when the map is short.
 
 **Checks.** `display::route` (each reason a route is refused, the time, the
 log), `map_spread_test.rs` (the card's data and time, a bad route, fields the

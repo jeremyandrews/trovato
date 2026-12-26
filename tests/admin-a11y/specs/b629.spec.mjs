@@ -330,12 +330,9 @@ test('the keyboard: the route stays through the popup, and Escape ends both', as
   await expectRoute(map, 'About 45 min by car');
   await map.locator('.leaflet-popup-close-button').focus();
   await expectRoute(map, 'About 45 min by car');
-  await map.locator('.leaflet-popup a.look-maps__link--apple').focus();
   await page.keyboard.press('Escape');
   await expect(map.locator('.leaflet-popup')).toHaveCount(0);
-  // Focus is back on the pin, which shows its route until focus leaves.
   await expect(pin(map, 'Volterra')).toBeFocused();
-  await pin(map, 'Volterra').evaluate((b) => b.blur());
   await expectNoRoute(map);
   await context.close();
 });

@@ -533,19 +533,23 @@ function drawPopups(L, map, root, canvas, found, drives) {
     // Built when the popup first opens, then kept: a map of many places
     // copies no menu the visitor never opens.
     let content = null;
+    // Escape in the popup, its close button included, closes it and puts
+    // focus back on its marker.
+    const escape = (key) => {
+      if (key.key !== "Escape") return;
+      marker.closePopup();
+      button.focus();
+    };
     const popupFor = () => {
       if (content) return content;
       content = popupContent(L, place);
-      // Escape inside the popup closes it and puts focus back on its marker.
-      content.addEventListener("keydown", (key) => {
-        if (key.key !== "Escape") return;
-        marker.closePopup();
-        button.focus();
-      });
       return content;
     };
     marker.on("dblclick", keepDoubleTap);
-    marker.bindPopup(popupFor, { maxWidth: 300, autoPanPadding: [16, 16] });
+    // A popup that says a driving time leaves its pin in sight below it, clear
+    // of the credit in the corner: the pin is where the route ends.
+    const timed = place.item.querySelector(".map__time") !== null;
+    marker.bindPopup(popupFor, { maxWidth: 300, autoPanPadding: [16, timed ? 8 : 16] });
     button.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") byKeyboard = true;
     });
@@ -560,6 +564,7 @@ function drawPopups(L, map, root, canvas, found, drives) {
       const popup = event.popup;
       // The place's route stays as long as its popup.
       drives.open(place, popup.getElement());
+      popup.getElement()?.addEventListener("keydown", escape);
       const closeButton = popup.getElement()?.querySelector(".leaflet-popup-close-button");
       if (closeButton) {
         closeButton.setAttribute("aria-label", close);
@@ -576,7 +581,8 @@ function drawPopups(L, map, root, canvas, found, drives) {
       window.setTimeout(() => {
         const copy = popupFor().querySelector(MENU);
         if (copy) copy.open = true;
-        popup.options.maxHeight = Math.max(96, canvas.clientHeight - 64);
+        const credit = map.attributionControl?.getContainer()?.offsetHeight || 0;
+        popup.options.maxHeight = Math.max(96, canvas.clientHeight - (timed ? 78 + credit : 64));
         if (popup.isOpen()) popup.update();
         if (keyboard) (popupFor().querySelector(".look-maps__links a[href]") || popupFor().querySelector("summary"))?.focus();
       }, 0);
