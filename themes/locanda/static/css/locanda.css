@@ -50,7 +50,8 @@ h1, h2, h3, h4, h5, h6 {
 
 h1 { font-size: clamp(2rem, 1.5rem + 2.2vw, 3.25rem); }
 h2 { font-size: 1.5em; }
-h3 { font-size: 1.2em; }
+/* A tile's title is this size at every level its tile chooses. */
+h3, .tile__title { font-size: 1.2em; }
 h4, h5, h6 { font-size: 1em; }
 
 a {
@@ -193,6 +194,11 @@ body:has(.locanda-hero__photo) .header {
 }
 
 body:has(.locanda-hero__photo) :is(.site-branding__name, .site-nav__link, .site-nav__toggle) {
+    color: var(--locanda-on-ground);
+}
+
+/* The tile that draws the site's main menu, while it is in the header. */
+body:has(.locanda-hero__photo) .header .tile--main_menu .tile-menu__link {
     color: var(--locanda-on-ground);
 }
 

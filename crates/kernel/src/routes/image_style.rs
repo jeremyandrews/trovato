@@ -215,12 +215,15 @@ async fn serve_derivative(
         cache_control.push_str(", immutable");
     }
     let range = requested_range(&headers);
+    let tag = crate::routes::file::file_tag_header(&state, &original_uri, &cache_control);
     let response_headers = || {
-        vec![
+        let mut headers = vec![
             (header::CONTENT_TYPE, format.mime().to_string()),
             (header::CACHE_CONTROL, cache_control.clone()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-        ]
+        ];
+        headers.extend(tag.clone());
+        headers
     };
 
     // A derivative made before, by any server, is in the file store beside
@@ -361,14 +364,21 @@ async fn redirect(
 ) -> Response {
     let cache_control =
         served_file_cache_control(state, original_uri, viewer, theme_image, REDIRECT_MAX_AGE).await;
-    (
+    let tag = crate::routes::file::file_tag_header(state, original_uri, &cache_control);
+    let mut response = (
         StatusCode::FOUND,
         [
             (header::LOCATION, url.to_string()),
             (header::CACHE_CONTROL, cache_control),
         ],
     )
-        .into_response()
+        .into_response();
+    if let Some((name, tag)) = tag
+        && let Ok(tag) = header::HeaderValue::from_str(&tag)
+    {
+        response.headers_mut().insert(name, tag);
+    }
+    response
 }
 
 #[cfg(test)]

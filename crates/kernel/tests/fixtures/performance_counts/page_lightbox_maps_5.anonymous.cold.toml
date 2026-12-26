@@ -12,13 +12,13 @@ renders = 1
 count = 4
 sql = "commit"
 
-["page_lightbox_maps_5.anonymous.cold".statements."select:file_managed:e2db8225"]
+["page_lightbox_maps_5.anonymous.cold".statements."select:file_managed:0b42a676"]
 count = 3
-sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, null::uuid as media_author, true as stage_exists, false as used, false as held, coalesce(o.items, n.items, ?) as referenced_by from file_managed f left join (select u.media_id, array_agg(distinct u.item_id) as items from ( select r.target_id as media_id, r.source_id as item_id from item_reference r join item s on s.id = r.source_id and s.stage_id = r.stage_id where r.source_id = any($?) union all select w.id, w.id from unnest($?) as w(id)) u group by u.media_id) o on o.media_id = f.media_id left join (select fr.file_id, array_agg(fr.item_id) as items from file_reference fr where fr.item_id = any($?) group by fr.file_id) n on n.file_id = f.id and f.media_id is null where f.id = any($?)"
 
-["page_lightbox_maps_5.anonymous.cold".statements."select:menu_link:17337ab4"]
+["page_lightbox_maps_5.anonymous.cold".statements."select:menu_link:9cd7ee24"]
 count = 1
-sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || ? || path)::uuid) order by menu_name asc, weight asc, title asc"
 
 ["page_lightbox_maps_5.anonymous.cold".statements."select:role_permissions:fd553152"]
 count = 1
@@ -40,9 +40,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["page_lightbox_maps_5.anonymous.cold".statements."select:tile:d8c5d665"]
+["page_lightbox_maps_5.anonymous.cold".statements."select:tile:ce02dcc8"]
 count = 1
-sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
+sql = "select * from tile where stage_id = $? and status = ? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ?)::uuid) order by weight asc, label asc"
 
 ["page_lightbox_maps_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 4

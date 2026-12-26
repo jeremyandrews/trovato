@@ -1,0 +1,54 @@
+# B478l: a grid of cards that are one link each, whose reader chooses how many
+# are on a page, with a filter that can find none.
+query_id: stories_sized
+label: Stories by the page
+description: Choose how many stories a page shows.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  - exposed: true
+    exposed_label: Title contains
+    field: title
+    operator: contains
+    value: null
+  includes: {}
+  item_type: story
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: <p>No stories have been told yet.</p>
+  no_matches_text: <p>No story has that in its title. <a href="/gather/stories_sized">See every story</a>.</p>
+  footer: null
+  format: grid
+  header: null
+  items_per_page: 6
+  page_sizes:
+    sizes:
+    - 12
+    all: true
+  pager:
+    enabled: true
+    show_count: true
+    style: full
+  spread:
+    name: grid
+    settings:
+      columns:
+        base: 1
+        md: 2
+        lg: 3
+  row:
+    lens: card
+    card_link: true
+plugin: core

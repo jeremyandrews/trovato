@@ -9,7 +9,9 @@ label = "Map"
 description = "Numbered cards beside a map of their places, one list and map per group."
 rows = "items"
 row_mode = "lens"
-cell_width = "100vw"
+# The whole width: the cards take half only beside a map on show, which a
+# visitor without script, or a group without a place, does not have.
+cell_width = "1/1"
 stylesheets = ["css/spreads/map.css"]
 
 [[settings]]

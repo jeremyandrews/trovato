@@ -181,7 +181,7 @@ fn long(value: &str) -> Value {
     json!({ "value": value, "format": "filtered_html" })
 }
 
-fn cases() -> Vec<Case> {
+fn look_cases() -> Vec<Case> {
     let body = "<p>The harbour at <strong>dawn</strong> is quiet.</p><p>Second paragraph.</p>";
     vec![
         // Text.
@@ -195,7 +195,7 @@ fn cases() -> Vec<Case> {
             .absent(&["three"]),
         case("text_linked", text(), json!("Go <home>"))
             .plan(&["\"href\":\"/harbour\""])
-            .html(&["<a href=\"/harbour\">Go &lt;home&gt;</a>"]),
+            .html(&["<a href=\"/harbour\">Go &lt;home&gt;<span class=\"visually-hidden\">: Item 0193</span></a>"]),
         case("text_trimmed_formatted", FieldType::TextLong, long(body))
             .settings(json!({ "length": 4, "unit": "words" }))
             .html(&["<p>The harbour at <strong>dawn</strong>…</p>"])
@@ -365,7 +365,13 @@ fn cases() -> Vec<Case> {
         // only content: the link is then named by the item's title.
         case("image", FieldType::File, json!(IMAGE_2))
             .settings(json!({ "link": "item" }))
-            .html(&["alt=\"Item "]),
+            .html(&["alt=\"Item "])
+            .absent(&["visually-hidden"]),
+        // With one, the link to the item is named by the title as well, so
+        // two items showing one photo are two names.
+        case("image", FieldType::File, json!(IMAGE))
+            .settings(json!({ "link": "item" }))
+            .html(&["alt=\"Boats at dawn\"", "<span class=\"visually-hidden\">: Item 0193</span></a>"]),
         case("image", FieldType::File, json!(PDF))
             .plan(&["[]"])
             .absent(&["<img"]),
@@ -659,7 +665,7 @@ fn lightbox_and_maps_cases() -> Vec<Case> {
 fn every_look_plans_and_draws_its_value() {
     let theme = engine();
     let mut failures = Vec::new();
-    for case in cases()
+    for case in look_cases()
         .into_iter()
         .chain(media_cases())
         .chain(lightbox_and_maps_cases())
@@ -725,7 +731,7 @@ fn a_formatted_table_scrolls_in_a_box_named_by_its_caption() {
 
 #[test]
 fn every_look_of_the_catalogue_has_a_case() {
-    let covered: std::collections::BTreeSet<&str> = cases()
+    let covered: std::collections::BTreeSet<&str> = look_cases()
         .iter()
         .chain(&media_cases())
         .chain(&lightbox_and_maps_cases())
@@ -1241,9 +1247,16 @@ fn the_plan_marks_only_the_pages_first_image_eager() {
         file["height"] = json!(1200);
     }
     let sizes = "(min-width: 768px) 50.00vw, 100vw";
+    let cell = crate::display::cell_width::CellSizes::new(
+        crate::display::cell_width::ContentRegion::viewport(),
+        vec![
+            (0, crate::display::cell_width::Fraction::FULL),
+            (768, crate::display::cell_width::Fraction::one_of(2)),
+        ],
+    );
     let plan = |lens: &ResolvedLens, eager: bool| {
         let context = Context {
-            image_sizes: Some(sizes.into()),
+            image_sizes: Some(cell.clone()),
             eager_first_image: eager,
             ..Context::default()
         };

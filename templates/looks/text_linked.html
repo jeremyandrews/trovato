@@ -1,2 +1,2 @@
-{#- `text_linked` look (docs/design/display.md, section 2): the text linked to the item. Context: `display.values` (prepared by the plan), `display.settings`. -#}
-{%- for value in display.values -%}{% if value.href %}<a href="{{ value.href }}">{{ value.text }}</a>{% else %}{{ value.text }}{% endif %}{%- endfor -%}
+{#- `text_linked` look (docs/design/display.md, section 2): the text linked to the item, whose title follows it for a screen reader, so equal texts name different links. The title of a card that is one link covers the card (`lens__card-link`). Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{% if value.href %}<a href="{{ value.href }}"{% if value.card_link %} class="lens__card-link"{% endif %}>{{ value.text }}{% if value.title and value.title != value.text %}<span class="visually-hidden">: {{ value.title }}</span>{% endif %}</a>{% else %}{{ value.text }}{% endif %}{%- endfor -%}

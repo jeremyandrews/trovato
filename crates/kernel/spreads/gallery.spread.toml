@@ -8,7 +8,7 @@ description = "Each row's image as a thumbnail, opening the full image with prev
 rows = "items"
 row_mode = "lens"
 stylesheets = ["css/spreads/gallery.css"]
-cell_width = "100vw / columns"
+cell_width = "1/columns"
 
 [[settings]]
 name = "label"

@@ -1,0 +1,22 @@
+# B478l: on the page of the `stories_sized` gather only.
+id: b478f000-0000-4000-8000-000000000001
+machine_name: stories_first
+label: First stories
+region: sidebar
+tile_type: gather_query
+config:
+  query_id: stories_accordion
+  items: 3
+  spread:
+    name: list
+  row:
+    lens: summary
+visibility:
+  paths:
+  - /gather/stories_sized
+weight: 1
+status: 1
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1767225600
+changed: 1767225600

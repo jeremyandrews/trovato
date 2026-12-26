@@ -32,7 +32,8 @@ use crate::models::language::validate_language_id;
 use crate::models::menu_link::MenuLink;
 use crate::models::tile::{
     CreateTile, GATHER_TILE_DEFAULT_ITEMS, SECTION_MENU_LEVEL_ERROR, Tile, UpdateTile,
-    gather_tile_items, gather_tile_route_args, section_menu_settings, switcher_languages,
+    gather_tile_hides_title, gather_tile_items, gather_tile_route_args, section_menu_settings,
+    switcher_languages, tile_title_heading,
 };
 use crate::routes::helpers::is_valid_machine_name;
 use crate::services::ai_switch::AiFeature;
@@ -100,6 +101,10 @@ pub struct TileFields {
     /// sidebar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+    /// The heading the label is drawn as: h2, h3, h4, or none to show no
+    /// title. h2 when never set. It looks the same at every level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_heading: Option<String>,
     /// custom_html, menu, gather_query, chat, language_switcher, user_login,
     /// search_form or section_menu. Changing it starts the type's own
     /// settings afresh.
@@ -129,6 +134,10 @@ pub struct TileFields {
     /// gather page the tile is shown on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_args: Option<bool>,
+    /// gather_query: whether to leave the title out while the gather has no
+    /// rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_title_when_empty: Option<bool>,
     /// search_form: the visible label. "Search" when blank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_label: Option<String>,
@@ -172,6 +181,11 @@ impl TileFields {
             ("query_id", "gather_query", self.query_id.is_some()),
             ("items", "gather_query", self.items.is_some()),
             ("route_args", "gather_query", self.route_args.is_some()),
+            (
+                "hide_title_when_empty",
+                "gather_query",
+                self.hide_title_when_empty.is_some(),
+            ),
             ("search_label", "search_form", self.search_label.is_some()),
             (
                 "search_placeholder",
@@ -469,7 +483,39 @@ impl Check<'_> {
             "language_switcher" => self.language_switcher(fields, &stored, &mut config, fresh),
             _ => {}
         }
+        self.title_heading(fields, &mut config);
         Ok(Value::Object(config))
+    }
+
+    /// The level of the title's heading. It is no type's own setting, so a
+    /// tile that changes its type keeps it. Written only when it is not the
+    /// default, so a tile saved without it keeps the config it always had.
+    fn title_heading(&mut self, fields: &TileFields, config: &mut Map<String, Value>) {
+        const KEY: &str = "title_heading";
+        let stored = self.before.and_then(|tile| tile.config.get(KEY));
+        let level = |value: &str| tile_title_heading(&json!({ KEY: value }));
+        let unchanged = |wanted: &str| {
+            stored.map_or(level(wanted) == level(""), |stored| {
+                stored.as_str() == Some(wanted)
+            })
+        };
+        match fields.title_heading.as_deref() {
+            Some(wanted) if !unchanged(wanted) => {
+                if let Err(message) = level(wanted) {
+                    self.refuse("title_heading", UiMessage::new(message));
+                }
+                if level(wanted) == level("") {
+                    config.remove(KEY);
+                } else {
+                    config.insert(KEY.to_string(), json!(wanted));
+                }
+            }
+            _ => {
+                if let Some(stored) = stored {
+                    config.insert(KEY.to_string(), stored.clone());
+                }
+            }
+        }
     }
 
     fn custom_html(
@@ -570,17 +616,29 @@ impl Check<'_> {
                 self.refuse("items", UiMessage::new(message));
             }
         }
-        // Written only when set, so a tile saved without it keeps the config
-        // it always had.
-        let route_args = gather_tile_route_args(stored);
-        match fields.route_args {
-            Some(true) if !route_args => {
-                config.insert("route_args".to_string(), json!(true));
+        // Written only when set, so a tile saved without them keeps the
+        // config it always had.
+        for (key, wanted, stored) in [
+            (
+                "route_args",
+                fields.route_args,
+                gather_tile_route_args(stored),
+            ),
+            (
+                "hide_title_when_empty",
+                fields.hide_title_when_empty,
+                gather_tile_hides_title(stored),
+            ),
+        ] {
+            match wanted {
+                Some(true) if !stored => {
+                    config.insert(key.to_string(), json!(true));
+                }
+                Some(false) if stored => {
+                    config.remove(key);
+                }
+                _ => {}
             }
-            Some(false) if route_args => {
-                config.remove("route_args");
-            }
-            _ => {}
         }
     }
 

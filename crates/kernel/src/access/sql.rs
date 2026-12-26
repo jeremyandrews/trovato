@@ -101,6 +101,11 @@ pub(crate) fn id_list(ids: &[Uuid]) -> String {
     list(ids)
 }
 
+/// The Live stage's id as a SQL literal.
+pub(super) fn live_stage() -> String {
+    render("$1", vec![crate::models::stage::LIVE_STAGE_ID.into()])
+}
+
 /// One expression as SQL text, its values inlined and escaped.
 fn render(template: &str, values: Vec<Value>) -> String {
     let rendered = Query::select()
@@ -209,8 +214,13 @@ pub fn site_rule_sql(
     internal_stages: &[Uuid],
     author_param: &str,
 ) -> SiteRule {
-    let (content, content_reads_author) =
-        content_rule(viewer, op, internal_stages, author_param, "item");
+    let (content, content_reads_author) = content_rule(
+        viewer,
+        op,
+        not_internal(internal_stages).as_deref(),
+        author_param,
+        "item",
+    );
     let (media, media_reads_author) = match media_rule(viewer, op, author_param) {
         // Step 2 holds for media too: no Internal stage for the anonymous.
         Some((m, reads)) => match (not_internal(internal_stages), viewer.authenticated) {
@@ -235,19 +245,20 @@ pub fn site_rule_sql(
 
 /// The content rule over the row named `alias` (`item`, or a subquery's own
 /// name for the row): the Kind step for content, step 2, step 4 and step 6.
+/// `not_internal` is the condition that the row's stage is not an Internal one,
+/// `None` when no row can be on one.
 /// Returns the expression and whether it reads the author placeholder.
-fn content_rule(
+pub(super) fn content_rule(
     viewer: &ViewerFacts,
     op: &str,
-    internal_stages: &[Uuid],
+    not_internal: Option<&str>,
     author_param: &str,
     alias: &str,
 ) -> (String, bool) {
-    let not_internal = not_internal_on(internal_stages, alias);
     let mut reads_author = false;
 
     let mut allowed = Vec::new();
-    if let Some(fast) = fast_path_on(viewer, op, not_internal.as_deref(), alias) {
+    if let Some(fast) = fast_path_on(viewer, op, not_internal, alias) {
         allowed.push(fast);
     }
     let grants = Grants::of(viewer, op);
@@ -286,7 +297,7 @@ fn content_rule(
         [one] => format!("({content} AND {one})"),
         many => format!("({content} AND ({}))", many.join(" OR ")),
     };
-    let sql = match (&not_internal, viewer.authenticated) {
+    let sql = match (not_internal, viewer.authenticated) {
         (Some(n), false) => format!("({n} AND {allowed})"),
         _ => allowed,
     };
@@ -354,11 +365,11 @@ fn media_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(Str
 /// it, so it never admits a row the check refuses.
 pub fn used_by_viewable_sql(viewer: &ViewerFacts, author_param: &str) -> Option<(String, bool)> {
     // Live is always Public, so the source's rule needs no Internal stage.
-    let (source_rule, reads_author) = content_rule(viewer, "view", &[], author_param, "src");
+    let (source_rule, reads_author) = content_rule(viewer, "view", None, author_param, "src");
     if source_rule == "FALSE" {
         return None;
     }
-    let live = render("$1", vec![crate::models::stage::LIVE_STAGE_ID.into()]);
+    let live = live_stage();
     Some((
         format!(
             "EXISTS (SELECT 1 FROM item_reference r JOIN item src ON src.id = r.source_id \
@@ -425,13 +436,7 @@ pub fn declared_fields_sql(
 
 /// `item.stage_id NOT IN (...)` over `internal_stages`, when there are any.
 fn not_internal(internal_stages: &[Uuid]) -> Option<String> {
-    not_internal_on(internal_stages, "item")
-}
-
-/// [`not_internal`] over the row named `alias`.
-fn not_internal_on(internal_stages: &[Uuid], alias: &str) -> Option<String> {
-    (!internal_stages.is_empty())
-        .then(|| format!("{alias}.stage_id NOT IN {}", list(internal_stages)))
+    (!internal_stages.is_empty()).then(|| format!("item.stage_id NOT IN {}", list(internal_stages)))
 }
 
 /// Step 4 as SQL: viewing a published item on a stage that is not Internal,
@@ -441,7 +446,7 @@ fn fast_path(viewer: &ViewerFacts, op: &str, not_internal: Option<&str>) -> Opti
 }
 
 /// [`fast_path`] over the row named `alias`.
-fn fast_path_on(
+pub(super) fn fast_path_on(
     viewer: &ViewerFacts,
     op: &str,
     not_internal: Option<&str>,

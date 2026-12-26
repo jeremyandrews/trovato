@@ -330,22 +330,25 @@ pub struct RebuildReport {
     pub references: u64,
 }
 
-/// Rewrite the `item_reference` rows of items `ids`, inside the caller's
-/// transaction on `conn`: each item's row references and each open stage
-/// revision's, with the field definitions of its own site, and none on a
-/// stage it has no open revision on. The items' rows are locked first.
-/// With `reference_types_only`, an item whose type has no field that names
-/// items and whose text embeds no file is left as it is (an import's second pass); otherwise its rows are
-/// rewritten too, so the rows of a field that no longer names items go.
-///
-/// # Errors
-///
-/// A statement's failure.
-pub(crate) async fn rewrite(
+/// What one item holds, read by [`holders`]: its row's references and those of
+/// each stage it has an open revision on.
+struct Holder {
+    id: Uuid,
+    /// The `File` fields of its type.
+    files: Vec<String>,
+    /// The row's (`None`), then each open stage revision's, by its stage.
+    versions: Vec<(Option<Uuid>, Held)>,
+}
+
+/// What items `ids` hold, with the field definitions of each one's own site.
+/// The items' rows are locked first. With `reference_types_only`, an item
+/// whose type has no field that names items and whose text embeds no file is
+/// left out.
+async fn holders(
     conn: &mut PgConnection,
     ids: &[Uuid],
     reference_types_only: bool,
-) -> Result<()> {
+) -> Result<Vec<Holder>> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
     let items: Vec<(Uuid, String, Value, Uuid)> = sqlx::query_as(
         "SELECT id, type, fields, tenant_id FROM item WHERE id = ANY($1) ORDER BY id FOR UPDATE",
@@ -374,7 +377,7 @@ pub(crate) async fn rewrite(
         })
         .collect();
     if items.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ids: Vec<Uuid> = items.iter().map(|i| i.0).collect();
     let mut pending: HashMap<Uuid, Vec<(Uuid, Value)>> = HashMap::new();
@@ -389,33 +392,123 @@ pub(crate) async fn rewrite(
     for (item, stage, fields) in revisions {
         pending.entry(item).or_default().push((stage, fields));
     }
-    for (id, item_type, fields, tenant) in items {
-        let defs = &definitions[&(*tenant, item_type.clone())];
-        let held = pending.remove(id).unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .map(|(id, item_type, fields, tenant)| {
+            let defs = &definitions[&(*tenant, item_type.clone())];
+            let mut versions = vec![(None, Held::of(fields, defs))];
+            for (stage, fields) in pending.remove(id).unwrap_or_default() {
+                versions.push((Some(stage), Held::of(&fields, defs)));
+            }
+            Holder {
+                id: *id,
+                files: file_fields(defs),
+                versions,
+            }
+        })
+        .collect())
+}
+
+/// Rewrite the `item_reference` rows of items `ids`, inside the caller's
+/// transaction on `conn`: each item's row references and each open stage
+/// revision's, with the field definitions of its own site, and none on a
+/// stage it has no open revision on. The items' rows are locked first.
+/// With `reference_types_only`, an item whose type has no field that names
+/// items and whose text embeds no file is left as it is (an import's second pass); otherwise its rows are
+/// rewritten too, so the rows of a field that no longer names items go.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn rewrite(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+    reference_types_only: bool,
+) -> Result<()> {
+    for holder in holders(conn, ids, reference_types_only).await? {
         // Rows of a stage the item has no open revision on go.
-        let stages: Vec<Uuid> = held.iter().map(|(stage, _)| *stage).collect();
+        let stages: Vec<Uuid> = holder.versions.iter().filter_map(|(s, _)| *s).collect();
         sqlx::query(
             "DELETE FROM item_reference r USING item i \
              WHERE r.source_id = $1 AND i.id = r.source_id \
                AND r.stage_id <> i.stage_id AND NOT r.stage_id = ANY($2)",
         )
-        .bind(id)
+        .bind(holder.id)
         .bind(&stages)
         .execute(&mut *conn)
         .await
         .context("failed to delete the item's stale references")?;
-        let files = file_fields(defs);
-        write(conn, *id, None, &Held::of(fields, defs), &files).await?;
-        for (stage, revision_fields) in &held {
-            write(
-                conn,
-                *id,
-                Some(*stage),
-                &Held::of(revision_fields, defs),
-                &files,
-            )
-            .await?;
+        for (stage, held) in &holder.versions {
+            write(conn, holder.id, *stage, held, &holder.files).await?;
         }
+    }
+    Ok(())
+}
+
+/// Add the rows of items `ids` to the media items that own `files`, each `(id,
+/// storage URI)`, inside the transaction on `conn` that gave the files their
+/// owners: one row for each field, on the row and on each open stage revision,
+/// that names or embeds one of them. A file with no owner before had no rows,
+/// so none is deleted and nothing else the items hold is touched. At most
+/// [`REBUILD_BATCH`] items are read at a time, and each batch is one write,
+/// however many items use the files.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn add_owned(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+    files: &[(Uuid, &str)],
+) -> Result<()> {
+    for chunk in ids.chunks(REBUILD_BATCH_SIZE) {
+        let (mut sources, mut stages, mut fields, mut named) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for holder in holders(conn, chunk, false).await? {
+            for (stage, held) in &holder.versions {
+                for (file, uri) in files {
+                    let attached = held
+                        .named
+                        .iter()
+                        .filter(|(field, id)| id == file && holder.files.contains(field))
+                        .map(|(field, _)| field);
+                    let embedded = held
+                        .embedded
+                        .iter()
+                        .filter(|(_, held)| held == uri)
+                        .map(|(field, _)| field);
+                    for field in attached.chain(embedded) {
+                        sources.push(holder.id);
+                        stages.push(*stage);
+                        fields.push(field.clone());
+                        named.push(*file);
+                    }
+                }
+            }
+        }
+        if sources.is_empty() {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                         source_live_published, tenant_id) \
+             SELECT DISTINCT f.media_id, i.id, n.field, COALESCE(n.stage, i.stage_id), \
+                    (n.stage IS NULL AND i.stage_id = $5 AND i.status = 1), i.tenant_id \
+             FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::uuid[]) \
+                  AS n(source, stage, field, file) \
+             JOIN item i ON i.id = n.source \
+             JOIN file_managed f ON f.id = n.file AND f.tenant_id = i.tenant_id \
+             WHERE f.media_id IS NOT NULL AND f.media_id <> i.id \
+             ON CONFLICT (target_id, source_id, field, stage_id) DO NOTHING",
+        )
+        .bind(&sources)
+        .bind(&stages)
+        .bind(&fields)
+        .bind(&named)
+        .bind(LIVE_STAGE_ID)
+        .execute(&mut *conn)
+        .await
+        .context("failed to write the references to the files' media items")?;
     }
     Ok(())
 }

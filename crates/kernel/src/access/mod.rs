@@ -13,6 +13,7 @@
 //! See the access section of `docs/design/Design-Content-Model.md`.
 
 pub mod decide;
+pub(crate) mod files;
 pub mod media;
 pub mod sql;
 
