@@ -2460,6 +2460,51 @@ fn render_with_spreads(
     Ok(rendered)
 }
 
+/// A page field's stored value as plain values a gather filter compares:
+/// text, a number or a boolean as text; a reference's id (`{ "target_id" }`,
+/// `{ "id" }`) or a wrapped value (`{ "value" }`); a list of those, one
+/// value being that value alone. `None` when nothing usable is left: an
+/// empty or absent field.
+fn argument_value(value: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    fn scalar(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Object(map) => ["target_id", "id", "value"]
+                .iter()
+                .find_map(|key| map.get(*key).and_then(scalar)),
+            _ => None,
+        }
+    }
+    match value {
+        Value::Array(items) => {
+            let mut values: Vec<String> = items.iter().filter_map(scalar).collect();
+            match values.len() {
+                0 => None,
+                1 => values.pop().map(Value::String),
+                _ => Some(Value::Array(
+                    values.into_iter().map(Value::String).collect(),
+                )),
+            }
+        }
+        other => scalar(other).map(Value::String),
+    }
+}
+
+/// Whether `operator` compares with a list of values, so a `from` field
+/// holding several may fill it.
+fn takes_a_list(operator: &crate::gather::FilterOperator) -> bool {
+    use crate::gather::FilterOperator;
+    matches!(
+        operator,
+        FilterOperator::In
+            | FilterOperator::NotIn
+            | FilterOperator::HasAnyTag
+            | FilterOperator::HasAllTags
+    )
+}
 /// A page builder gather reference resolved: what its template receives,
 /// and what the page attaches for its spread.
 #[derive(Debug, Clone)]
@@ -2525,8 +2570,13 @@ pub async fn resolve_gather_reference_with(
     let mut shown = query.clone();
     let mut url_args = std::collections::HashMap::new();
     let mut reads_item = false;
+    // What each `from` field gives, reduced to plain values, only when every
+    // filter it fills can use it: anything else is left out, so the filter
+    // finds the field empty and the listing shows nothing.
+    let mut from_values = serde_json::Map::new();
     if !args.is_empty() {
         let declared = query.definition.declared_arguments();
+        let mut unusable: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (name, argument) in args {
             if !declared.contains(name) {
                 continue;
@@ -2538,17 +2588,33 @@ pub async fn resolve_gather_reference_with(
                 GatherArgument::From { .. } => {
                     let field = argument.from_field().unwrap_or_default().to_string();
                     reads_item = true;
+                    let value = item
+                        .fields
+                        .and_then(|fields| fields.get(&field))
+                        .and_then(argument_value);
                     for filter in shown.definition.filters_and_conditions_mut() {
                         if matches!(&filter.value,
                             FilterValue::Contextual(ContextualValue::UrlArg(arg)) if arg == name)
                         {
+                            if value
+                                .as_ref()
+                                .is_none_or(|v| v.is_array() && !takes_a_list(&filter.operator))
+                            {
+                                unusable.insert(field.clone());
+                            }
                             filter.value = FilterValue::Contextual(
                                 ContextualValue::CurrentItemField(field.clone()),
                             );
                         }
                     }
+                    if let Some(value) = value {
+                        from_values.insert(field, value);
+                    }
                 }
             }
+        }
+        for field in unusable {
+            from_values.remove(&field);
         }
     }
     let context = crate::gather::QueryContext {
@@ -2558,11 +2624,7 @@ pub async fn resolve_gather_reference_with(
         // Only a `from` argument reads the page's item; without one the
         // gather runs as it always has, with no current item.
         current_item_id: if reads_item { item.id } else { None },
-        current_item_fields: if reads_item {
-            item.fields.cloned()
-        } else {
-            None
-        },
+        current_item_fields: reads_item.then(|| serde_json::Value::Object(from_values)),
         language: None,
         ..Default::default()
     };

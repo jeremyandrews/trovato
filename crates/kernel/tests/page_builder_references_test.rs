@@ -117,6 +117,11 @@ impl Site {
             .label("Layout"),
             text("field_topic"),
             text("field_secret_topic"),
+            {
+                let mut topics = text("field_topics");
+                topics.cardinality = -1;
+                topics
+            },
         ];
         let types = app.state.content_types();
         for (name, fields) in [(&post_type, post_fields), (&page_type, page_fields)] {
@@ -419,24 +424,31 @@ fn a_save_past_the_reference_limits_is_refused_naming_the_limit() {
                 .await,
         );
         assert!(
-            message.contains("200"),
+            message.contains("a page may refer to at most 200 items"),
             "the item limit is named: {message}"
         );
 
-        let gather = site.gather("limit", json!([]), json!([])).await;
-        let grids: Vec<Value> = (0..21)
-            .map(|n| {
-                card_grid(
-                    &[],
-                    json!({ "listing": { "id": gather, "args": { "n": n.to_string() } } }),
-                )
-            })
-            .collect();
-        let message = refusal(site.page(layout(grids), json!({})).await);
+        // 21 listings of one gather, each with its own declared argument,
+        // so nothing but the limit refuses them; 20 save.
+        let gather = topic_gather(&site).await;
+        let grids = |count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|n| {
+                    card_grid(
+                        &[],
+                        json!({ "listing": { "id": gather, "args": { "topic": format!("t{n}") } } }),
+                    )
+                })
+                .collect()
+        };
+        let message = refusal(site.page(layout(grids(21)), json!({})).await);
         assert!(
-            message.contains("20"),
+            message.contains("a page may hold at most 20 gather listings"),
             "the gather limit is named: {message}"
         );
+        site.page(layout(grids(20)), json!({}))
+            .await
+            .expect("20 gather references save");
 
         // At the limits, the page saves.
         let ids: Vec<Uuid> = (0..200).map(|_| Uuid::now_v7()).collect();
@@ -744,5 +756,80 @@ fn a_stored_page_past_the_gather_limit_shows_editors_a_note_where_each_extra_lis
             2,
             "a note where each extra listing would be: {editor}"
         );
+    });
+}
+
+#[test]
+fn a_from_field_holding_several_values_lists_nothing_for_a_single_value_filter() {
+    run_test(async {
+        let site = Site::new().await;
+        site.post("alpha", json!({ "field_topic": "rust" })).await;
+        site.post("beta", json!({ "field_topic": "tera" })).await;
+        let gather = topic_gather(&site).await;
+        let listing = layout(vec![card_grid(
+            &[],
+            json!({ "listing": { "id": gather,
+                                  "args": { "topic": { "from": "item.field_topics" } } } }),
+        )]);
+
+        // One value: the listing filters by it.
+        let one = site
+            .page(listing.clone(), json!({ "field_topics": ["rust"] }))
+            .await
+            .expect("saves");
+        let html = view(one, "").await;
+        assert!(html.contains(&format!("{} alpha", site.marker)), "{html}");
+        assert!(!html.contains(&format!("{} beta", site.marker)), "{html}");
+
+        // Two values, and the filter compares with one: nothing, never
+        // every row.
+        let two = site
+            .page(listing, json!({ "field_topics": ["rust", "tera"] }))
+            .await
+            .expect("saves");
+        let html = view(two, "").await;
+        for name in ["alpha", "beta"] {
+            assert!(
+                !html.contains(&format!("{} {name}", site.marker)),
+                "several values list nothing: {html}"
+            );
+        }
+        assert!(html.contains(&format!("Nothing {}", site.marker)), "{html}");
+    });
+}
+
+#[test]
+fn an_editor_sees_a_note_where_an_item_reference_past_the_limit_would_be() {
+    run_test(async {
+        let site = Site::new().await;
+        let post = site.post("only", json!({})).await;
+        let page = site
+            .page(layout(vec![card_grid(&[post], json!({}))]), json!({}))
+            .await
+            .expect("saves");
+        // Stored before the limit was checked on save: 200 other references
+        // first, so this grid's is the 201st.
+        let filler: Vec<Uuid> = (0..200).map(|_| Uuid::now_v7()).collect();
+        let stored = layout(vec![
+            card_grid(&filler, json!({})),
+            card_grid(&[post], json!({})),
+        ]);
+        sqlx::query(
+            "UPDATE item SET fields = jsonb_set(fields, '{field_layout}', $1) WHERE id = $2",
+        )
+        .bind(&stored)
+        .bind(page)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        app().state.items().invalidate(page);
+
+        let note = "a page may refer to at most 200 items";
+        let anonymous = view(page, "").await;
+        assert!(!anonymous.contains(note), "a visitor sees no note");
+        let (_, cookies) =
+            common::user_holding(app(), "b540it", &["access content", "use page builder"]).await;
+        let editor = view(page, &cookies).await;
+        assert_eq!(editor.matches(note).count(), 1, "{editor}");
     });
 }

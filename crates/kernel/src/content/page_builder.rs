@@ -293,7 +293,7 @@ fn reference_key(
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedReferences {
     resolved: HashMap<ReferenceKey, serde_json::Value>,
-    /// The gather references past [`MAX_GATHER_REFERENCES`], left
+    /// The references past [`MAX_ITEM_REFERENCES`] or [`MAX_GATHER_REFERENCES`], left
     /// unresolved: a viewer who may compose layouts sees a note in place of
     /// each component holding one.
     over_limit: std::collections::HashSet<ReferenceKey>,
@@ -385,7 +385,7 @@ fn collect_in(
 /// `keys` cut to what one page resolves: the first
 /// [`MAX_ITEM_REFERENCES`] item references and the first
 /// [`MAX_GATHER_REFERENCES`] gather references, in page order, and the
-/// gather references past that limit.
+/// references past either limit.
 pub fn within_limits(keys: Vec<ReferenceKey>) -> (Vec<ReferenceKey>, Vec<ReferenceKey>) {
     let (mut items, mut gathers) = (0usize, 0usize);
     let mut kept = Vec::with_capacity(keys.len());
@@ -396,6 +396,8 @@ pub fn within_limits(keys: Vec<ReferenceKey>) -> (Vec<ReferenceKey>, Vec<Referen
                 items += 1;
                 if items <= MAX_ITEM_REFERENCES {
                     kept.push(key);
+                } else {
+                    over.push(key);
                 }
             }
             ReferenceTarget::Gather => {
@@ -477,9 +479,9 @@ pub fn gather_argument_errors(
     }
     out
 }
-/// The gather references a component holds directly (not in its zones),
-/// for the over limit note.
-fn component_gather_keys(
+/// The references a component holds directly (not in its zones), for the
+/// over limit note.
+fn component_reference_keys(
     def: &ComponentDefinition,
     props: &serde_json::Value,
 ) -> Vec<ReferenceKey> {
@@ -490,7 +492,6 @@ fn component_gather_keys(
         component_lens(&def.fields, props),
         &mut out,
     );
-    out.retain(|k| k.target == ReferenceTarget::Gather);
     out
 }
 
@@ -875,24 +876,35 @@ impl Renderer<'_> {
             return Ok(self.placeholder(def));
         }
 
-        // A listing past the page's limit is not run. Anyone else sees the
-        // component without it, as before; a viewer who may compose layouts
-        // sees, in its place, why.
-        if self.may_edit
-            && component_gather_keys(def, &component.props)
-                .iter()
-                .any(|key| self.references.over_limit.contains(key))
-        {
-            return Ok(format!(
-                r#"<div class="pb-render-error" role="note">{}</div>"#,
-                crate::i18n::html(
+        // A reference past the page's limits is not resolved. Anyone else
+        // sees the component without it, as before; a viewer who may compose
+        // layouts sees, in its place, which limit it passed.
+        if self.may_edit {
+            let over: Vec<ReferenceKey> = component_reference_keys(def, &component.props)
+                .into_iter()
+                .filter(|key| self.references.over_limit.contains(key))
+                .collect();
+            let note = |message: String| {
+                format!(r#"<div class="pb-render-error" role="note">{message}</div>"#)
+            };
+            if over.iter().any(|k| k.target == ReferenceTarget::Gather) {
+                return Ok(note(crate::i18n::html(
                     "The {label} component is not shown: a page may hold at most {limit} gather listings.",
                     &[
                         ("label", &def.label),
                         ("limit", &MAX_GATHER_REFERENCES.to_string()),
-                    ]
-                )
-            ));
+                    ],
+                )));
+            }
+            if !over.is_empty() {
+                return Ok(note(crate::i18n::html(
+                    "The {label} component is not shown: a page may refer to at most {limit} items.",
+                    &[
+                        ("label", &def.label),
+                        ("limit", &MAX_ITEM_REFERENCES.to_string()),
+                    ],
+                )));
+            }
         }
 
         // Accessibility validation

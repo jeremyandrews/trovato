@@ -2243,12 +2243,17 @@ impl GatherQueryBuilder {
             };
 
             // "As listed": each row's position in the id filter's values.
-            // With no ids to place (an empty list) the filter returns no
-            // rows, so there is nothing to order.
+            // With no ids to place (a contextual list left unanswered, which
+            // constrains nothing) the rows are ordered by id instead, so the
+            // order stays total and pages neither repeat nor skip a row.
             if sort.as_listed {
-                if let Some(ids) = self.definition.listed_ids().filter(|ids| !ids.is_empty()) {
-                    query.order_by_expr(self.id_position(&ids), order);
-                }
+                match self.definition.listed_ids().filter(|ids| !ids.is_empty()) {
+                    Some(ids) => query.order_by_expr(self.id_position(&ids), order),
+                    None => query.order_by(
+                        (Alias::new(&self.definition.base_table), Alias::new("id")),
+                        order,
+                    ),
+                };
                 continue;
             }
 
@@ -3688,6 +3693,58 @@ mod tests {
         // ordering keys off the item id column.
         assert!(sql.contains(&format!("'{a}'")) && sql.contains(&format!("'{b}'")));
         assert!(sql.contains("\"item\".\"id\""), "{sql}");
+    }
+
+    /// B540: an "as listed" sort orders by the id filter's values, in their
+    /// order, and with no ids to place falls back to the id so the order
+    /// stays total.
+    #[test]
+    fn an_as_listed_sort_orders_by_the_id_filter_values() {
+        let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let sort = QuerySort {
+            as_listed: true,
+            field: "id".to_string(),
+            direction: SortDirection::Asc,
+            nulls: None,
+            table_alias: None,
+        };
+        let listed = |value: FilterValue| QueryDefinition {
+            base_table: "item".to_string(),
+            filters: vec![QueryFilter {
+                field: "id".to_string(),
+                operator: FilterOperator::In,
+                value,
+                table_alias: None,
+                exposed: false,
+                exposed_label: None,
+                widget: Default::default(),
+            }],
+            sorts: vec![sort.clone()],
+            ..Default::default()
+        };
+        let sql = GatherQueryBuilder::new(
+            listed(FilterValue::List(vec![
+                FilterValue::Uuid(c),
+                FilterValue::Uuid(a),
+                FilterValue::Uuid(b),
+            ])),
+            LIVE_STAGE_ID,
+        )
+        .build(1, 10);
+        let order = sql.split("ORDER BY").nth(1).unwrap_or_default();
+        assert!(
+            order.contains(&format!(
+                "array_position(ARRAY['{c}', '{a}', '{b}']::uuid[]"
+            )),
+            "{sql}"
+        );
+
+        // An unanswered contextual list constrains nothing: ordered by id.
+        let sql =
+            GatherQueryBuilder::new(listed(FilterValue::Null(())), LIVE_STAGE_ID).build(1, 10);
+        let order = sql.split("ORDER BY").nth(1).unwrap_or_default();
+        assert!(!order.contains("array_position"), "{sql}");
+        assert!(order.contains("\"item\".\"id\" ASC"), "{sql}");
     }
 
     // PF-4.1 Task 1: an explicit gather sort overrides relevance ordering.
