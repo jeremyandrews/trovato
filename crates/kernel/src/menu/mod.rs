@@ -6,6 +6,7 @@
 //! - Permission requirements per route
 
 pub mod docs;
+pub mod link_path;
 pub mod navigation;
 mod registry;
 

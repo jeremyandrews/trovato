@@ -29,7 +29,6 @@ use crate::content::text_format;
 use crate::i18n::UiMessage;
 use crate::middleware::language::NO_LANGUAGE;
 use crate::models::language::validate_language_id;
-use crate::models::menu_link::MenuLink;
 use crate::models::tile::{
     CreateTile, GATHER_TILE_DEFAULT_ITEMS, SECTION_MENU_LEVEL_ERROR, Tile, UpdateTile,
     gather_tile_hides_title, gather_tile_items, gather_tile_route_args, section_menu_settings,
@@ -282,12 +281,11 @@ pub fn gathers(state: &AppState) -> Vec<(String, String)> {
 ///
 /// When they cannot be read.
 pub async fn menus(state: &AppState) -> Result<Vec<String>> {
-    let mut menus = MenuLink::menu_names(state.db()).await?;
-    for name in crate::routes::admin_menu::THEME_MENUS {
-        if !menus.iter().any(|menu| menu == name) {
-            menus.push(name.to_string());
-        }
-    }
+    let mut menus: Vec<String> = crate::models::Menu::list(state.db())
+        .await?
+        .into_iter()
+        .map(|menu| menu.name)
+        .collect();
     menus.sort();
     Ok(menus)
 }

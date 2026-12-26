@@ -404,6 +404,7 @@ fn a_menu_tile_renders_its_menu_filtered_for_the_viewer() {
         MENU_CACHE.hold().await;
         let s = stamp();
         let menu = format!("b74tile{s}");
+        common::defer_menu_cleanup(&app.db, &menu);
         link(
             app,
             &menu,
@@ -549,9 +550,11 @@ fn a_warm_page_with_four_menus_runs_no_menu_or_alias_query() {
             None,
         )
         .await;
+        let other = format!("b74qc{s}");
+        common::defer_menu_cleanup(&app.db, &other);
         link(
             app,
-            &format!("b74qc{s}"),
+            &other,
             &format!("/b74-qc-x-{s}"),
             &format!("B74 qc x {s}"),
             None,
