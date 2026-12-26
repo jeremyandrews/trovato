@@ -160,7 +160,10 @@ fn write_error_code(e: &anyhow::Error) -> i32 {
     if e.downcast_ref::<WriteDenied>().is_some() || e.to_string().contains("access denied") {
         return host_errors::ERR_ITEM_ACCESS_DENIED;
     }
-    if e.downcast_ref::<InvalidFieldValues>().is_some() {
+    if e.downcast_ref::<InvalidFieldValues>().is_some()
+        || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
+            .is_some()
+    {
         return host_errors::ERR_ITEM_INVALID_FIELDS;
     }
     warn!(error = %e, "item-api write failed");
