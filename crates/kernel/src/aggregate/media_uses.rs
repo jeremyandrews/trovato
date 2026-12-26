@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::{Delta, MEDIA_PUBLIC_USES, SCOPE_ALL};
+use super::{ALL, Delta, MEDIA_PUBLIC_USES};
 use crate::models::stage::LIVE_STAGE_ID;
 
 /// The `item` row `alias` is one every holder of `access content` may view,
@@ -54,7 +54,7 @@ const USES_CONFIRMED: i64 = 8;
 pub(crate) fn has_public_use(media: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM item_aggregate a WHERE a.name = '{MEDIA_PUBLIC_USES}' \
-             AND a.key = {media}::text AND a.scope = '{SCOPE_ALL}' AND a.value > 0) \
+             AND a.key = {media}::text AND a.scope = '{ALL}' AND a.value > 0) \
          AND EXISTS (SELECT 1 FROM (SELECT r.source_id FROM item_reference r \
                  WHERE r.target_id = {media} AND r.public_use LIMIT {USES_CONFIRMED}) u \
              WHERE (SELECT s.status = 1 AND s.stage_id = '{LIVE_STAGE_ID}' \
@@ -67,7 +67,7 @@ pub(crate) fn has_public_use(media: &str) -> String {
 pub(crate) async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) -> Result<()> {
     let deltas: Vec<Delta> = moved
         .iter()
-        .map(|(media, amount)| Delta::new(MEDIA_PUBLIC_USES, media.to_string(), SCOPE_ALL, *amount))
+        .map(|(media, amount)| Delta::new(MEDIA_PUBLIC_USES, media.to_string(), ALL, *amount))
         .collect();
     super::apply(conn, &deltas).await
 }
@@ -291,7 +291,7 @@ pub(super) async fn counted(pool: &PgPool, tenant: Option<Uuid>, after: Uuid) ->
     .bind(after)
     .bind(tenant)
     .bind(MEDIA_PUBLIC_USES)
-    .bind(SCOPE_ALL)
+    .bind(ALL)
     .bind(REBUILD_BATCH)
     .fetch_all(pool)
     .await

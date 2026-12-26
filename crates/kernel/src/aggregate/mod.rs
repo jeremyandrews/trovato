@@ -10,7 +10,7 @@
 //! moves the counts.
 //!
 //! The store is generic: a name, a key, a scope and a signed amount. A later
-//! kind adds its names (comments, submissions) as rows, never as a column. Every key names a per site thing (a tag is one site's); a key
+//! kind adds its names (submissions) as rows, never as a column. Every key names a per site thing (a tag is one site's); a key
 //! whose subject every site shares is written `<tenant_id>:<name>`.
 //!
 //! The first name is [`TAGGED`]: for each tag (key, the tag's id), the
@@ -21,11 +21,17 @@
 //! is shown only to holders of `administer categories` and the bypass, and
 //! never on a public page.
 //!
-//! [`MEDIA_PUBLIC_USES`] counts, for each media item, its uses by items every
-//! reader may view ([`media_uses`]); its scope is [`SCOPE_ALL`]. The rule that
-//! serves files reads it.
+//! The second is [`COMMENTS`]: for each item with comment items (key, the
+//! host's id), all of them (scope [`ALL`]) and those a visitor of the host
+//! sees (scope [`PUBLIC`]). Its `all` row is also the lock a host's thread keys
+//! are allocated under ([`crate::content::comment_kind`]).
 //!
-//! An item about to be deleted leaves every count first (`release`).
+//! The third is [`MEDIA_PUBLIC_USES`]: for each media item (key, its id), its
+//! uses by items every reader may view ([`media_uses`], scope [`ALL`]). The rule
+//! that serves files reads it.
+//!
+//! An item about to be deleted leaves the counts of tags and media uses first
+//! (`release`).
 //!
 //! [`rebuild`] recounts online: `trovato aggregates rebuild [name]`.
 
@@ -47,16 +53,26 @@ pub const TAGGED: &str = "tagged";
 /// ([`media_uses`]).
 pub const MEDIA_PUBLIC_USES: &str = "media_public_uses";
 
-/// The scope of a count that is the same whoever reads it.
-pub const SCOPE_ALL: &str = "all";
-
 /// The scope of a count of published Live content items: what a visitor may
 /// at most see.
 pub const PUBLISHED: &str = "published";
 
+/// The name of the comment items on an item, keyed by the item's id.
+pub const COMMENTS: &str = "comments";
+
+/// The scope of a count of what a visitor of the subject sees.
+pub const PUBLIC: &str = "public";
+
+/// The scope of a count of everything, whoever may see it.
+pub const ALL: &str = "all";
+
 /// The names [`rebuild`] knows how to count from their source, each with its
 /// scopes.
-pub const NAMES: &[(&str, &[&str])] = &[(TAGGED, &[PUBLISHED]), (MEDIA_PUBLIC_USES, &[SCOPE_ALL])];
+pub const NAMES: &[(&str, &[&str])] = &[
+    (TAGGED, &[PUBLISHED]),
+    (COMMENTS, &[ALL, PUBLIC]),
+    (MEDIA_PUBLIC_USES, &[ALL]),
+];
 
 /// One change to one count: `amount` added to the row `(name, key, scope)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -271,7 +287,13 @@ async fn count_source(conn: &mut PgConnection, name: &str, key: &str, scope: &st
                 .await
                 .context("failed to count a tag's items")
         }
-        (MEDIA_PUBLIC_USES, SCOPE_ALL) => {
+        (COMMENTS, PUBLIC | ALL) => {
+            let Ok(host) = key.parse::<Uuid>() else {
+                return Ok(0);
+            };
+            crate::content::comment_kind::count_source(conn, host, scope).await
+        }
+        (MEDIA_PUBLIC_USES, ALL) => {
             let Ok(media) = key.parse::<Uuid>() else {
                 return Ok(0);
             };
@@ -383,6 +405,26 @@ pub struct RebuildReport {
     pub orphans: u64,
 }
 
+/// The next items after `$1`, on every site, that have comments or a count of
+/// the name `$3`: at most `$2`, in id order. Each half is a walk of an index:
+/// one probe for each item with comments, however many it has, and the counts
+/// by key, a UUID as text sorting as the UUID does.
+const HOSTS_SQL: &str = "WITH RECURSIVE commented(id, n) AS ( \
+         (SELECT host_id, 1 FROM item \
+          WHERE host_id IS NOT NULL AND host_id > $1 ORDER BY host_id LIMIT 1) \
+         UNION ALL \
+         SELECT next.host_id, c.n + 1 FROM commented c CROSS JOIN LATERAL ( \
+             SELECT host_id FROM item \
+             WHERE host_id IS NOT NULL AND host_id > c.id ORDER BY host_id LIMIT 1) next \
+         WHERE c.n < $2 \
+     ) \
+     SELECT id FROM ( \
+         SELECT id FROM commented \
+         UNION \
+         (SELECT key::uuid FROM item_aggregate \
+          WHERE name = $3 AND key > $1::text ORDER BY key LIMIT $2) \
+     ) h ORDER BY id LIMIT $2";
+
 /// How many keys or items one walk step reads.
 const REBUILD_BATCH: i64 = 1_000;
 
@@ -390,9 +432,11 @@ const REBUILD_BATCH: i64 = 1_000;
 /// `tenant` (every site when `None`). For [`TAGGED`], the tag index is
 /// rebuilt from the items' fields first ([`tag_index::rebuild`]), then every
 /// tag is walked by keyset and recounted ([`rebuild_key_with`]), each in its
-/// own short transaction; a row whose tag no longer exists is deleted. For
-/// [`MEDIA_PUBLIC_USES`], every use is marked again, then every media item with
-/// a public use or a count is recounted, in the same way.
+/// own short transaction; a row whose tag no longer exists is deleted.
+/// For [`COMMENTS`], every item that has comments, or a count of them, is
+/// walked the same way. For [`MEDIA_PUBLIC_USES`], every use is marked again,
+/// then every media item with a public use or a count is recounted, in the same
+/// way.
 ///
 /// # Errors
 ///
@@ -475,6 +519,50 @@ pub async fn rebuild(
                 .execute(pool)
                 .await
                 .context("failed to delete the counts of deleted tags")?;
+                report.orphans += gone.rows_affected();
+            }
+        }
+        if name == COMMENTS {
+            // The items with comments, or with a count that says so.
+            let mut after = Uuid::nil();
+            let mut keys = 0u64;
+            loop {
+                let batch: Vec<Uuid> = sqlx::query_scalar(HOSTS_SQL)
+                    .bind(after)
+                    .bind(REBUILD_BATCH)
+                    .bind(COMMENTS)
+                    .fetch_all(pool)
+                    .await
+                    .context("failed to read a batch of items with comments")?;
+                let Some(last) = batch.last().copied() else {
+                    break;
+                };
+                let hosts: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM item WHERE id = ANY($1) \
+                     AND ($2::uuid IS NULL OR tenant_id = $2) ORDER BY id",
+                )
+                .bind(&batch)
+                .bind(tenant)
+                .fetch_all(pool)
+                .await
+                .context("failed to read the site's items with comments")?;
+                for host in hosts {
+                    rebuild_key_with(pool, COMMENTS, &host.to_string(), |_| async {}).await?;
+                    keys += 1;
+                }
+                after = last;
+            }
+            report.keys.insert(COMMENTS.to_string(), keys);
+            if tenant.is_none() {
+                // A key whose item is gone, or was deleted while this ran.
+                let gone = sqlx::query(
+                    "DELETE FROM item_aggregate a WHERE a.name = $1 AND NOT EXISTS \
+                     (SELECT 1 FROM item i WHERE i.id::text = a.key)",
+                )
+                .bind(COMMENTS)
+                .execute(pool)
+                .await
+                .context("failed to delete the comment counts of deleted items")?;
                 report.orphans += gone.rows_affected();
             }
         }

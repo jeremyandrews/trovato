@@ -1041,6 +1041,40 @@ async fn run_gather_export_job(
     }
 }
 
+/// Run one job of a comment's delete ([`crate::content::comment_kind`]). A
+/// job that is delivered twice finds nothing left the second time.
+async fn run_comment_delete_job(
+    pool: PgPool,
+    items: Arc<ItemService>,
+    job: ClaimedJob,
+) -> Result<JobOutcome> {
+    let Ok(delete) = serde_json::from_value(job.payload.clone()) else {
+        // A kernel-produced payload is always well-formed; discard the rest.
+        warn!(
+            row_id = job.id,
+            "malformed comment delete job payload; discarding"
+        );
+        mark_job_succeeded(&pool, job.id).await?;
+        return Ok(JobOutcome::Succeeded);
+    };
+    match items.run_comment_delete(&delete).await {
+        Ok(()) => {
+            mark_job_succeeded(&pool, job.id).await?;
+            Ok(JobOutcome::Succeeded)
+        }
+        Err(e) => {
+            let err = format!("comment delete job failed: {e:#}");
+            mark_job_failed(
+                &pool,
+                &job,
+                crate::content::comment_kind::QUEUE_PLUGIN,
+                &err,
+            )
+            .await
+        }
+    }
+}
+
 /// Redis key holding the sites `tap_cron` visits first in the next tick: those
 /// the last tick had no time for, then those it cut off.
 const TAP_CRON_RESUME_KEY: &str = "cron:tap_cron_resume";
@@ -2226,6 +2260,22 @@ impl CronService {
                 Some(Err(e)) => warn!(error = %e, "gather export queue drain failed"),
                 None => {}
             }
+            match bounded(
+                "comment_deletes",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_comment_deletes(),
+            )
+            .await
+            {
+                Some(Ok(stats)) => {
+                    if stats.total() > 0 || stats.errors > 0 {
+                        tasks_run.push(format!("comment_deletes: {}", stats.total()));
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "comment delete queue drain failed"),
+                None => {}
+            }
         }
         // Exports nobody downloaded in time lose their parts. Not a queue
         // drain, so it runs whoever owns the drains.
@@ -2990,6 +3040,54 @@ impl CronService {
         Ok(stats)
     }
 
+    /// Drain the deletes of comments with more replies than one request
+    /// deletes (BG11 part 8): the native consumer arm for
+    /// [`crate::content::comment_kind::QUEUE_PLUGIN`], claimed as the gather
+    /// export arm claims its own, each job on the site it was queued from.
+    ///
+    /// A no-op when no item service is wired.
+    ///
+    /// # Errors
+    ///
+    /// A failed claim. A failed job is retried by the queue.
+    pub async fn drain_comment_deletes(&self) -> Result<QueueDrainStats> {
+        use crate::content::comment_kind::{QUEUE_NAME, QUEUE_PLUGIN};
+        let mut stats = QueueDrainStats::default();
+        let Some(items) = self.items.clone() else {
+            return Ok(stats);
+        };
+        if let Err(e) = self.reap_exhausted_jobs(QUEUE_PLUGIN).await {
+            warn!(error = %e, "failed to reap exhausted comment delete queue items");
+        }
+        let mut processed: i64 = 0;
+        while processed < MAX_QUEUE_ITEMS_PER_CYCLE {
+            let claimed = self.claim_batch(QUEUE_PLUGIN, QUEUE_NAME, 1).await?;
+            if claimed.is_empty() {
+                break;
+            }
+            processed += claimed.len() as i64;
+            for job in claimed {
+                let outcome = crate::tenant_scope::for_job(
+                    job.tenant_id,
+                    Box::pin(run_comment_delete_job(
+                        self.pool.clone(),
+                        items.clone(),
+                        job,
+                    )),
+                )
+                .await;
+                match outcome {
+                    Ok(outcome) => stats.record(outcome),
+                    Err(e) => {
+                        warn!(error = %e, "comment delete job bookkeeping failed");
+                        stats.errors += 1;
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
     /// Delete the parts of gather exports that expired or were downloaded.
     /// Returns how many exports lost their parts. A no-op when no executor is
     /// wired.
@@ -3359,6 +3457,10 @@ impl CronService {
             // And the gather export queue (BG11 part 15).
             if let Err(e) = self.drain_gather_export_jobs().await {
                 warn!(error = %e, "queue-runner gather export drain failed");
+            }
+            // And the deletes of large comment threads (BG11 part 8).
+            if let Err(e) = self.drain_comment_deletes().await {
+                warn!(error = %e, "queue-runner comment delete drain failed");
             }
         }
     }
