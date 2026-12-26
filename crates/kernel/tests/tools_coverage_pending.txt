@@ -89,9 +89,6 @@ POST /admin/structure/categories/add admin_taxonomy::add_category_submit
 POST /admin/structure/categories/{id}/delete admin_taxonomy::delete_category
 POST /admin/structure/categories/{id}/edit admin_taxonomy::edit_category_submit
 POST /admin/structure/categories/{id}/tags/add admin_taxonomy::add_tag_submit
-POST /admin/structure/menus/{menu}/add admin_menu::add_link_submit
-POST /admin/structure/menus/{menu}/{id}/delete admin_menu::delete_link
-POST /admin/structure/menus/{menu}/{id}/edit admin_menu::edit_link_submit
 POST /admin/structure/stages/add admin_stage::add_stage_submit
 POST /admin/structure/stages/{id}/delete admin_stage::delete_stage
 POST /admin/structure/stages/{id}/edit admin_stage::edit_stage_submit

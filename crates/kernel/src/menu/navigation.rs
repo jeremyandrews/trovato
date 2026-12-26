@@ -456,8 +456,12 @@ fn without_descendants_of(links: Vec<MenuLink>, mut dropped: HashSet<Uuid>) -> V
 /// Refused when the path serves a gather the viewer may not run (the same
 /// [`authorize_gather`](crate::gather::authorize_gather) check the gather's own
 /// routes make), or a plugin route whose registered permission they lack.
+/// An address off the site is never hidden: nobody here can say who may read it.
 /// Anything else is assumed reachable: this hides links, it does not gate pages.
 pub fn viewer_may_follow(state: &AppState, viewer: &UserContext, path: &str) -> bool {
+    if super::link_path::leaves_site(path) {
+        return true;
+    }
     if let Some(query) = state.gather().query_for_path(path)
         && crate::gather::authorize_gather(viewer, &query).is_err()
     {
@@ -518,8 +522,11 @@ fn item_id_from_source(path: &str) -> Option<Uuid> {
 /// requested path starts with the link path followed by `/`), so `/devices`
 /// is active on `/devices/new`. `/` is active only on `/`, or it would be
 /// active everywhere. A link's query string and fragment are not part of the
-/// comparison.
+/// comparison. A link off the site is never active.
 pub fn is_active(link_path: &str, requested: &str) -> bool {
+    if super::link_path::leaves_site(link_path) {
+        return false;
+    }
     let link_path = strip_query(link_path);
     if link_path == requested {
         return true;

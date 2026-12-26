@@ -1,0 +1,16 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Delete {name}", name=menu.label) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    {% if refusal %}
+    <p role="alert">{{ refusal }}</p>
+    <p><a href="/admin/structure/menus/{{ menu.name }}" class="button button--secondary">{{ t(s="Back to the menu") }}</a></p>
+    {% else %}
+    <p>{{ t(s="Delete this menu? It has no links and no tile shows it.") }}</p>
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    <p><a href="/admin/structure/menus/{{ menu.name }}">{{ t(s="Cancel") }}</a></p>
+    {% endif %}
+</div>
+{% endblock content %}

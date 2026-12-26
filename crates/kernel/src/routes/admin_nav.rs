@@ -204,7 +204,7 @@ pub enum Gate {
     /// host `administer site tiles`, for that site's own
     /// ([`crate::services::tile_edit::permission_here`]).
     ManagesTiles,
-    /// Whoever edits the menus here: `administer site`, or on a site's own
+    /// Whoever edits the menus here: `administer menus`, or on a site's own
     /// host `administer site menus`, for that site's own
     /// ([`crate::services::site_menu::permission_here`]).
     ManagesMenus,
@@ -3515,12 +3515,12 @@ mod tests {
         assert!(!offered_to(own), "a single site");
     }
 
-    /// The menus are on every host, for whoever holds `administer site` or,
+    /// The menus are on every host, for whoever holds `administer menus` or,
     /// on a site's own host, for the site's own permission.
     #[tokio::test]
     async fn the_menus_are_the_sites_own_on_a_site() {
         let href = "/admin/structure/menus";
-        let site = "administer site";
+        let site = crate::services::site_menu::ADMINISTER_MENUS;
         let own = crate::services::site_menu::ADMINISTER_SITE_MENUS;
         let offered_to = |permission: &'static str| {
             let viewer = UserContext::authenticated(Uuid::now_v7(), vec![permission.to_string()]);

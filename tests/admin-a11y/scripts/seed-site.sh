@@ -26,6 +26,9 @@ done
 "$TROVATO" generate --items 40 --comments 60 --tags 24 --users 30 \
     --admin-password "$ADMIN_A11Y_PASSWORD"
 
+# A menu of the site's own: only such a menu has a page to delete it on.
+"$TROVATO" config import tests/admin-a11y/fixtures/bg100/config
+
 # The photo stories and the gathers the interactive spread checks draw
 # (specs/spreads.spec.mjs).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-stories.sh"

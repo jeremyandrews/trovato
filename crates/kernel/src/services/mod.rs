@@ -38,6 +38,7 @@ pub mod mail_log;
 pub mod mail_slot;
 pub mod mail_transport;
 pub mod mail_worker;
+pub mod menu_edit;
 pub mod menu_link;
 pub mod message;
 pub mod oauth;
