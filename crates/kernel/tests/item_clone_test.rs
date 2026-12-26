@@ -127,7 +127,7 @@ async fn source_item(app: &TestApp, item_type: &str, author: Uuid, file_id: Uuid
 
 async fn file_ids_of(app: &TestApp, item_id: Uuid) -> Vec<Uuid> {
     sqlx::query_scalar::<_, Uuid>(
-        "SELECT file_id FROM file_reference WHERE item_id = $1 ORDER BY file_id",
+        "SELECT f.id FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id WHERE r.source_id = $1 ORDER BY f.id",
     )
     .bind(item_id)
     .fetch_all(&app.db)

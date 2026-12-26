@@ -194,8 +194,8 @@ down the page:
   adds a Comments section, which Part 6 sets up.
 
 The logo shows how a file reaches a page. A File field stores only a file's id.
-The kernel looks the file up and hands the template its public URL and its
-alternative text in `referenced_files`, for files this visitor may fetch:
+The kernel looks the file up and hands the template its public URL and its media
+item's alternative text in `referenced_files`, for files this visitor may fetch:
 
 ```text
     {% set logos = referenced_files.field_logo | default(value=[]) %}
@@ -206,7 +206,7 @@ alternative text in `referenced_files`, for files this visitor may fetch:
     {% endif %}
 ```
 
-When the file has no alternative text, the template falls back to the
+When the media item has no alternative text, the template falls back to the
 conference title followed by "logo". You see both cases in Step 6.
 
 The template does not print `children`, the string the kernel builds from every
@@ -578,9 +578,10 @@ its row.
 
 ![A file's page, with its alternative text and details](images/part-03/file-detail.png)
 
-The page shows an empty **Alternative text** box whose hint starts "Not set.",
-and the file's details: Filename, MIME Type, Size, URI, Public URL and more. Now
-open **Reports > Accessibility**
+The page shows the file's details: Filename, Media item, Alternative text, MIME
+Type, Size, URI, Public URL and more. Saving the conference gave the file a media
+item, which holds what the site says about the image. Its **Alternative text** is
+"No alt text". Now open **Reports > Accessibility**
 (`/admin/reports/accessibility`):
 
 ```text
@@ -588,10 +589,10 @@ open **Reports > Accessibility**
 ```
 
 Under it, a link that reads "Add a text alternative to" followed by your file's
-name leads back to the file's page. Type a description of the image
-in **Alternative text**, such as `RustConf logo`, and click **Save**. Reload the
+name leads to the edit form of the file's media item. Type a description of the
+image in **Alternative text**, such as `RustConf logo`, and click **Save**. Reload the
 conference page. The `alt` is now your text, because the template
-prefers the file's alternative text to its fallback. The accessibility report
+prefers the media item's alternative text to its fallback. The accessibility report
 says "Every image has a text alternative."
 
 ### Image styles

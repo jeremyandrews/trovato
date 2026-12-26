@@ -300,7 +300,6 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/tokens` | `api_token::create_token_form` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/{id}/cancel` | `admin_user::cancel_submit` | pending |
 | files and media | POST | `/admin/config/media` | `admin_config::media_config_submit` | pending |
-| files and media | POST | `/admin/content/files/{id}/alt-text` | `admin::set_file_alt_text` | pending |
 | files and media | POST | `/admin/content/files/{id}/delete` | `admin::delete_file` | pending |
 | files and media | POST | `/file/upload` | `file::upload_file` | pending |
 | gather, text formats, languages and translations | POST | `/admin/config/formats/add` | `admin_text_format::add_submit` | pending |

@@ -396,15 +396,32 @@ fn the_media_listing_takes_the_plugins_answers_in() {
                     .mark_permanent(up.id)
                     .await
                     .expect("permanent");
-                sqlx::query(
-                    "INSERT INTO file_reference (file_id, item_id, tenant_id) \
-                     SELECT $1, $2, tenant_id FROM file_managed WHERE id = $1",
+                // The item's text shows the file, as a save records it.
+                let path = up.uri.trim_start_matches("local://");
+                let (item_type, fields): (String, serde_json::Value) = sqlx::query_as(
+                    "UPDATE item SET fields = COALESCE(fields, '{}') || jsonb_build_object('attached', $2::text) \
+                     WHERE id = $1 RETURNING type, fields",
                 )
-                .bind(up.id)
                 .bind(item)
-                .execute(&app.db)
+                .bind(format!("<a href=\"/files/{path}\">file</a>"))
+                .fetch_one(&app.db)
                 .await
-                .expect("reference");
+                .expect("attach");
+                let mut conn = app.db.acquire().await.unwrap();
+                trovato_kernel::content::media::adopt_files(
+                    &mut conn,
+                    trovato_kernel::content::item_write::ItemRow {
+                        id: item,
+                        item_type: &item_type,
+                        fields: &fields,
+                    },
+                    &[up.id],
+                    &[],
+                    None,
+                    None,
+                )
+                .await
+                .expect("give the file its media item");
                 up.uri
             }
         };

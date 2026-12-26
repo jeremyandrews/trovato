@@ -21,13 +21,23 @@ use std::path::{Path, PathBuf};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{TestApp, run_test, shared_app};
+use common::{TestApp, defer_cleanup, run_test, shared_app};
 use trovato_kernel::config_storage::yaml::{ConfigImportFailed, export_config, import_config};
 use trovato_kernel::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileStatus};
+use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// A minimal PDF: what `infer` recognizes as `application/pdf`.
 const PDF: &[u8] = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
+
+/// A 1x1 PNG, so uploads pass the magic-byte check.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
 
 struct SetDir(PathBuf);
 
@@ -124,7 +134,10 @@ fn a_config_set_ships_a_file_an_item_serves() {
         assert_eq!(file.status, FileStatus::Permanent);
         assert_eq!(file.filename, "programme.pdf");
         assert_eq!(file.filemime, "application/pdf");
-        assert_eq!(file.alt_text.as_deref(), Some("Conference programme"));
+        assert!(
+            media_of(app, file_id).await.is_some(),
+            "the file belongs to a media item"
+        );
         assert_eq!(
             app.state.files().storage().read(&file.uri).await.unwrap(),
             PDF
@@ -139,6 +152,166 @@ fn a_config_set_ships_a_file_an_item_serves() {
         );
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(body.as_ref(), PDF);
+    });
+}
+
+/// The media item that owns `file`: its id and fields.
+async fn media_of(app: &TestApp, file: Uuid) -> Option<(Uuid, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT m.id, m.fields FROM file_managed f JOIN item m ON m.id = f.media_id WHERE f.id = $1",
+    )
+    .bind(file)
+    .fetch_optional(&app.db)
+    .await
+    .unwrap()
+}
+
+/// Remove what a set brought when the test ends: `items`, the media items made
+/// for `files`, and the files with their bytes.
+fn remove_on_exit(app: &TestApp, files: &[Uuid], items: &[Uuid]) {
+    let (service, stored, db) = (
+        app.state.items().clone(),
+        app.state.files().clone(),
+        app.db.clone(),
+    );
+    let (files, mut items) = (files.to_vec(), items.to_vec());
+    defer_cleanup(move || async move {
+        let media: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT media_id FROM file_managed WHERE id = ANY($1) AND media_id IS NOT NULL",
+        )
+        .bind(&files)
+        .fetch_all(&db)
+        .await
+        .unwrap_or_default();
+        items.extend(media);
+        let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+        for id in items {
+            let _ = service.delete(id, &admin).await;
+        }
+        for id in files {
+            let _ = stored.delete(id).await;
+        }
+    });
+}
+
+/// The `alt_text` a set gives an image is its media item's text, and is what
+/// an export writes back. It is a start, not an instruction: importing the set
+/// again leaves words an editor has given the media item since.
+#[test]
+fn a_shipped_images_alternative_text_is_its_media_items() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_type().await;
+        let (file_id, item_id) = (Uuid::now_v7(), Uuid::now_v7());
+        remove_on_exit(app, &[file_id], &[item_id]);
+        let set = SetDir::new("alt");
+        set.write(
+            &format!("file.{file_id}.yml"),
+            file_yaml(file_id, "stage.png", "image/png", "files/stage.png").as_bytes(),
+        );
+        set.write("files/stage.png", PNG);
+        set.write(
+            &format!("item.{item_id}.yml"),
+            item_yaml(item_id, file_id).as_bytes(),
+        );
+        import(app, set.path()).await.expect("the set imports");
+
+        let (media, fields) = media_of(app, file_id).await.expect("a media item");
+        assert_eq!(fields["alt"], "Conference programme");
+        let exported = app
+            .config_storage()
+            .load(
+                trovato_kernel::config_storage::entity_types::FILE,
+                &file_id.to_string(),
+            )
+            .await
+            .unwrap()
+            .expect("the file is exported");
+        assert_eq!(
+            serde_json::to_value(&exported).unwrap()["data"]["alt_text"],
+            "Conference programme"
+        );
+
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"alt\": \"The main stage\"}' WHERE id = $1",
+        )
+        .bind(media)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        import(app, set.path())
+            .await
+            .expect("the set imports again");
+        let (again, fields) = media_of(app, file_id).await.expect("a media item");
+        assert_eq!((again, &fields["alt"]), (media, &"The main stage".into()));
+    });
+}
+
+/// An image a set places in a text alone, by its address, gets the words the set
+/// gives it as an attached one does.
+#[test]
+fn a_shipped_image_in_a_text_gets_its_alternative_text() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_type().await;
+        let (file_id, item_id) = (Uuid::now_v7(), Uuid::now_v7());
+        remove_on_exit(app, &[file_id], &[item_id]);
+        let set = SetDir::new("alt_text");
+        set.write(
+            &format!("file.{file_id}.yml"),
+            file_yaml(file_id, "stage.png", "image/png", "files/stage.png").as_bytes(),
+        );
+        set.write("files/stage.png", PNG);
+        import(app, set.path()).await.expect("the file imports");
+        assert!(media_of(app, file_id).await.is_none(), "nothing uses it");
+
+        let file = app.state.files().get(file_id).await.unwrap().unwrap();
+        let path = file.uri.strip_prefix("local://").unwrap();
+        set.write(
+            &format!("item.{item_id}.yml"),
+            item_in_text(item_id, path).as_bytes(),
+        );
+        import(app, set.path()).await.expect("the set imports");
+        let (_, fields) = media_of(app, file_id).await.expect("a media item");
+        assert_eq!(fields["alt"], "Conference programme");
+    });
+}
+
+/// An item showing the file at `path` in a text.
+fn item_in_text(id: Uuid, path: &str) -> String {
+    format!(
+        "id: {id}\ntype: conference\ntitle: Imported Conference {}\nstatus: 1\n\
+         fields:\n  field_start_date: '2026-09-01'\n  field_end_date: '2026-09-03'\n\
+         \x20 field_editor_notes: 'See /files/{path}'\n",
+        id.simple()
+    )
+}
+
+/// The words a set gives an image are that import's: a later one, through the
+/// same storage, that does not bring them leaves the image undescribed.
+#[test]
+fn an_import_does_not_use_the_words_of_an_earlier_one() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_type().await;
+        let (file_id, item_id) = (Uuid::now_v7(), Uuid::now_v7());
+        remove_on_exit(app, &[file_id], &[item_id]);
+        let first = SetDir::new("words");
+        first.write(
+            &format!("file.{file_id}.yml"),
+            file_yaml(file_id, "stage.png", "image/png", "files/stage.png").as_bytes(),
+        );
+        first.write("files/stage.png", PNG);
+        import(app, first.path()).await.expect("the file imports");
+
+        let second = SetDir::new("no_words");
+        second.write(
+            &format!("item.{item_id}.yml"),
+            item_yaml(item_id, file_id).as_bytes(),
+        );
+        import(app, second.path()).await.expect("the item imports");
+        let (_, fields) = media_of(app, file_id).await.expect("a media item");
+        assert_eq!(fields.get("alt"), None, "{fields}");
     });
 }
 

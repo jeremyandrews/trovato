@@ -867,7 +867,8 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
         !report.ready(),
         "the previous binary must refuse this schema"
     );
-    assert_eq!(report.problems().len(), 3, "{:?}", report.problems());
+    // Every migration of the move, and the one that drops the old tables.
+    assert_eq!(report.problems().len(), 4, "{:?}", report.problems());
     drop(conn);
 
     // What a visitor could read through the page they still can, whatever the

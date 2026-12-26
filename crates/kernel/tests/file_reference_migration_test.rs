@@ -8,6 +8,9 @@
 //! of uuids, with no `file_reference` rows, and the files still `Temporary`.
 //! The migration's SQL is then applied twice. The rows it leaves are printed,
 //! so a CI log shows them.
+//!
+//! `file_reference` went in a later release (BG15 part 6b), so the scratch
+//! database is migrated to just before that.
 
 use uuid::Uuid;
 
@@ -34,7 +37,25 @@ async fn temporary_file(pool: &sqlx::PgPool, name: &str) -> Uuid {
 async fn the_migration_indexes_file_field_uuids_and_promotes_their_files() {
     let db = trovato_test_utils::ScratchDb::create("b72_fileref_migration").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
+    let dropped = migrator
+        .migrations
+        .iter()
+        .find(|m| {
+            m.description
+                .replace(' ', "_")
+                .contains("drop_file_reference")
+        })
+        .map(|m| m.version)
+        .expect("the migration that drops file_reference");
+    migrator.migrations = migrator
+        .migrations
+        .iter()
+        .filter(|m| m.version < dropped)
+        .cloned()
+        .collect();
+    migrator.run(pool).await.unwrap();
 
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \

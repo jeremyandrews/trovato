@@ -967,7 +967,6 @@ fn storing_the_same_id_twice_writes_nothing_the_second_time() {
                 mime_type: "image/jpeg",
                 data: &data,
                 status: FileStatus::Permanent,
-                alt_text: None,
                 tenant_id: None,
                 metadata: MetadataChoice::SiteDefault,
             })

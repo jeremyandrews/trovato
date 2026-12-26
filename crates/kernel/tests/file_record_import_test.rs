@@ -87,10 +87,12 @@ async fn place_file(app: &TestApp, rel: &str, data: &[u8]) {
 fn forget_file(app: &TestApp, id: Uuid) {
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM file_reference WHERE file_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await;
+        let _ = sqlx::query(
+            "DELETE FROM item WHERE id = (SELECT media_id FROM file_managed WHERE id = $1)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await;
         let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
             .bind(id)
             .execute(&pool)
@@ -381,7 +383,7 @@ fn an_item_can_reference_an_imported_file() {
         });
 
         let referenced: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM file_reference WHERE file_id = $1 AND item_id = $2")
+            sqlx::query_scalar("SELECT 1 FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id WHERE f.id = $1 AND r.source_id = $2")
                 .bind(file_id)
                 .bind(item.id)
                 .fetch_optional(&app.db)

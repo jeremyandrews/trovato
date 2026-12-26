@@ -2,21 +2,19 @@
 {% import "admin/macros/list.html" as list %}
 
 {% block page_title %}{{ t(s="File: {name}", name=file.filename) }}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="An uploaded file: its details, its alternative text if it is an image, and where it is served from.") }}</p>{% endblock page_intro %}
+{% block page_intro %}<p class="page-intro">{{ t(s="An uploaded file: its details, the media item it belongs to, and where it is served from.") }}</p>{% endblock page_intro %}
 
 {% block content %}
+{% if file.filemime is starting_with("image/") %}
 <div class="admin-card">
-    {% if file.filemime is starting_with("image/") %}
     <div class="file-preview">
         {# The filename is not alternative text. It is displayed as text right
            above this preview, so with no alt text recorded the preview is
            decorative and takes an empty alt (WCAG H67). #}
-        <img src="{{ public_url }}" alt="{{ file.alt_text | default(value='') }}" class="file-preview-image">
+        <img src="{{ public_url }}" alt="{{ media.alt | default(value='') }}" class="file-preview-image">
     </div>
-    {% endif %}
-
-    {{ alt_text_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
+{% endif %}
 
 <section class="admin-card" aria-labelledby="file-info-heading">
     <h2 id="file-info-heading">{{ t(s="Details") }}</h2>
@@ -24,6 +22,12 @@
         <dt>{{ t(s="Filename") }}</dt>
         <dd>{{ file.filename }}</dd>
 
+        <dt>{{ t(s="Media item") }}</dt>
+        <dd>{% if not media %}{{ t(s="None: no content uses this file yet") }}{% elif media.editable %}<a href="/item/{{ media.id }}/edit">{{ t(s="Edit {title}", title=media.title) }}</a>{% else %}{{ media.title }}{% endif %}</dd>
+{% if media and file.filemime is starting_with("image/") %}
+        <dt>{{ t(s="Alternative text") }}</dt>
+        <dd>{% if media.alt is undefined %}{{ t(s="No alt text") }}{% elif media.alt == "" %}{{ t(s="Decorative") }}{% else %}{{ media.alt }}{% endif %}</dd>
+{% endif %}
         <dt>{{ t(s="MIME Type") }}</dt>
         <dd>{{ file.filemime }}</dd>
 

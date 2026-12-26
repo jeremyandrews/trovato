@@ -413,7 +413,7 @@ fn the_media_listing_and_download_follow_the_item_access_rule() {
             .expect("active member");
 
         let refs: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM file_reference fr JOIN file_managed f ON f.id = fr.file_id \
+            "SELECT COUNT(*) FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id \
              WHERE f.filename LIKE $1",
         )
         .bind(format!("{}-%", fx.marker))

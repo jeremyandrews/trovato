@@ -761,12 +761,13 @@ async fn execute_batch(
         }
         PublishStep::DeleteItem { .. } => {
             // The same items the delete takes, on whichever site.
-            crate::aggregate::tag_index::release_everywhere(tx, &ids).await?;
+            let freed = crate::aggregate::release_everywhere(tx, &ids).await?;
             let deleted = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
                 .bind(&ids)
                 .execute(&mut **tx)
                 .await
                 .context("failed to delete staged items")?;
+            freed.recount(tx).await?;
             debug!(rows = %deleted.rows_affected(), "deleted items");
             clear_records(tx, source, "item", &ids).await?;
             counts.items_deleted += ids.len() as i64;
@@ -904,8 +905,9 @@ async fn publish_revisions(
             items.len()
         );
     }
-    // Each item's file references follow its published fields, as on any
-    // save; a type's field definitions are read once for the batch.
+    // A file a published version holds has a media item, as after any save (the
+    // save in the stage gave it one; an item deleted since may have been it); a
+    // type's field definitions are read once for the batch.
     let mut definitions = HashMap::new();
     for row in &rows {
         let id: Uuid = row.get("id");
@@ -917,7 +919,19 @@ async fn publish_revisions(
         }
         let refs =
             crate::content::file_refs::extract_file_references(&fields, &definitions[&item_type]);
-        crate::content::file_refs::sync_item_file_references(tx, id, &refs).await?;
+        crate::content::media::adopt_files(
+            tx,
+            crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &fields,
+            },
+            &refs.ids,
+            &refs.uris,
+            None,
+            None,
+        )
+        .await?;
     }
     // From now on these revisions are Live history, published now.
     sqlx::query(

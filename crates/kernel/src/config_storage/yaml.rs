@@ -851,6 +851,19 @@ pub async fn import_config_with_env(
     import_set(storage, pool, dir, dry_run, env, false).await
 }
 
+/// Tells the storage which files an import brought once it ends, however it
+/// does ([`ConfigStorage::forget_files`]).
+struct BroughtFiles<'a> {
+    storage: &'a dyn ConfigStorage,
+    files: Vec<Uuid>,
+}
+
+impl Drop for BroughtFiles<'_> {
+    fn drop(&mut self) {
+        self.storage.forget_files(&self.files);
+    }
+}
+
 /// The import itself; `skip_unchanged` leaves out what is stored already
 /// ([`import_changed_config`]).
 async fn import_set(
@@ -983,6 +996,15 @@ async fn import_set(
         .chain(table_names.iter().map(String::as_str))
         .collect();
     let mut migrated = false;
+    let _brought = BroughtFiles {
+        storage,
+        files: parsed
+            .get(entity_types::FILE)
+            .into_iter()
+            .flatten()
+            .filter_map(|pe| pe.entity.id().parse().ok())
+            .collect(),
+    };
     for entity_type in order {
         // Once the plugins are enabled or disabled as the set says, bring the
         // enabled ones' tables up to date, as the server would at boot, so

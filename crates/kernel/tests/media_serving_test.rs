@@ -342,7 +342,7 @@ fn embeds(file: &Uploaded) -> Value {
 }
 
 /// An old media item of `author` showing `file`, as the files move left it:
-/// the file's owner when it had none, and its use in `file_reference`.
+/// the file's owner when it had none.
 async fn old_media(app: &TestApp, author: Uuid, file: &Uploaded) -> Uuid {
     let item = Item::create(
         &app.db,
@@ -362,7 +362,6 @@ async fn old_media(app: &TestApp, author: Uuid, file: &Uploaded) -> Uuid {
     .await
     .expect("create an old media item")
     .id;
-    file_reference(app, file, item).await;
     sqlx::query(
         "UPDATE file_managed SET media_id = COALESCE(media_id, $1), status = 1 WHERE id = $2",
     )
@@ -389,19 +388,6 @@ async fn old_media(app: &TestApp, author: Uuid, file: &Uploaded) -> Uuid {
     item
 }
 
-/// Record that `item` uses `file` in the index the earlier rule read.
-async fn file_reference(app: &TestApp, file: &Uploaded, item: Uuid) {
-    sqlx::query(
-        "INSERT INTO file_reference (file_id, item_id, tenant_id) \
-         SELECT $1, id, tenant_id FROM item WHERE id = $2 ON CONFLICT DO NOTHING",
-    )
-    .bind(file.id)
-    .bind(item)
-    .execute(&app.db)
-    .await
-    .unwrap();
-}
-
 /// The media item owning `file`.
 async fn owner_of(app: &TestApp, file: &Uploaded) -> Option<Uuid> {
     sqlx::query_scalar("SELECT media_id FROM file_managed WHERE id = $1")
@@ -426,6 +412,19 @@ async fn in_private_group(app: &TestApp, item: Uuid) -> Uuid {
         .await
         .expect("add the item to the group");
     group
+}
+
+/// The count kept of the public uses of the media item owning `file`.
+async fn public_uses(app: &TestApp, file: &Uploaded) -> i64 {
+    let media = owner_of(app, file).await.expect("a media item owns it");
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT value FROM item_aggregate \
+         WHERE name = 'media_public_uses' AND key = $1 AND scope = 'all'), 0)",
+    )
+    .bind(media.to_string())
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
 }
 
 // =============================================================================
@@ -486,8 +485,8 @@ use Seen::{Hidden as N, Private as S, Public as P};
 const OPENED: Seen = Seen::Private;
 /// 404 before, wrongly: the uploader of a file no content uses.
 const WRONG: Seen = Seen::Private;
-/// 404 before, wrongly: the page's use of the media item was in no
-/// `file_reference` row.
+/// 404 before, wrongly: the page's use of the media item, by its
+/// id, was not read.
 const LOST: Seen = Seen::Public;
 /// As [`LOST`], for a viewer whose permission opened the file even so.
 const SHUT: Seen = Seen::Public;
@@ -503,7 +502,7 @@ const TABLE: [(&str, [Seen; 9]); 13] = [
     ("on an internal stage",           [N,   N,   OPENED, N,   S,   N,   S,   S,   OPENED]),
     ("in no item, uploaded",           [N,   N,   S,      N,   N,   N,   N,   S,   N]),
     ("in a published page's text",     [P,   P,   P,      P,   P,   P,   P,   P,   P]),
-    ("in a draft's text",              [N,   N,   N,      S,   S,   N,   S,   S,   N]),
+    ("in a draft's text",              [N,   N,   OPENED, S,   S,   N,   S,   S,   OPENED]),
     ("of an old media item on a page", [P,   P,   P,      P,   P,   P,   P,   P,   P]),
     ("of an old media item nothing uses",
                                        [N,   N,   WRONG,  N,   N,   N,   N,   S,   OPENED]),
@@ -511,7 +510,7 @@ const TABLE: [(&str, [Seen; 9]); 13] = [
                                        [LOST, LOST, LOST,   LOST,LOST,LOST,LOST,SHUT,LOST]),
     ("of an old media item, new page",
                                        [LOST, LOST, LOST,   LOST,LOST,LOST,LOST,SHUT,LOST]),
-    ("in a group post's text",         [N,   N,   N,      N,   N,   S,   N,   S,   N]),
+    ("in a group post's text",         [N,   N,   OPENED, N,   N,   S,   N,   S,   OPENED]),
 ];
 
 /// The statements of one request for the file (its image derivative takes the
@@ -523,13 +522,17 @@ const TABLE: [(&str, [Seen; 9]); 13] = [
 /// A group's post took one statement more for each viewer asked about, (4, 5)
 /// and (4, 8): the viewer's standing in the group was read by a statement of its own, and is
 /// read inside the one that decides now.
+///
+/// A file a public page uses took (3, 6) until its media item's public uses
+/// were counted (BG15 part 6b): the statement that reads the file reads the
+/// count, and no other decides.
 const STATEMENTS: [(&str, (u32, u32)); 6] = [
-    ("on a published page", (3, 6)),
+    ("on a published page", (2, 4)),
     ("on a draft", (3, 4)),
     ("on a private group's post", (3, 4)),
-    ("on a group's and a public post", (3, 6)),
+    ("on a group's and a public post", (2, 4)),
     ("in no item, uploaded", (2, 3)),
-    ("in a published page's text", (3, 6)),
+    ("in a published page's text", (2, 4)),
 ];
 
 /// Everyone in [`VIEWERS`], with the cookies each asks with.
@@ -598,10 +601,10 @@ async fn files(
 
     files.insert("in no item, uploaded", upload(app, uploader).await);
 
-    // Placed by its address after the move: permanent, and no media item's.
+    // Placed by its address: kept, and given its media item by the save.
     let file = upload(app, uploader).await;
     create(app, PAGE, author, true, live, embeds(&file)).await;
-    assert_eq!(owner_of(app, &file).await, None, "text gives no owner");
+    assert!(owner_of(app, &file).await.is_some(), "text gives an owner");
     let status: i16 = sqlx::query_scalar("SELECT status FROM file_managed WHERE id = $1")
         .bind(file.id)
         .fetch_one(&app.db)
@@ -619,11 +622,10 @@ async fn files(
     app.state.groups().add_content(group, post).await.unwrap();
     files.insert("in a group post's text", file);
 
-    // An upgraded site: the page's use of the file is in `file_reference`.
+    // An upgraded site: the page names the media item, not its file.
     let file = upload(app, uploader).await;
     let media = old_media(app, uploader, &file).await;
-    let page = create(app, PAGE, author, true, live, shows_media(media)).await;
-    file_reference(app, &file, page).await;
+    create(app, PAGE, author, true, live, shows_media(media)).await;
     files.insert("of an old media item on a page", file);
 
     let file = upload(app, uploader).await;
@@ -633,7 +635,6 @@ async fn files(
     let file = upload(app, uploader).await;
     let media = old_media(app, uploader, &file).await;
     let page = create(app, PAGE, author, true, live, shows_media(media)).await;
-    file_reference(app, &file, page).await;
     save(app, page, shows_media(media)).await;
     files.insert("of an old media item, page saved", file);
 
@@ -824,8 +825,7 @@ async fn visited(app: &TestApp, file: &Uploaded) -> StatusCode {
 }
 
 /// A published page showing an old media item by reference still shows its
-/// picture to a visitor after the page is saved, though the save dropped the
-/// row the upgrade wrote.
+/// picture to a visitor after the page is saved.
 #[test]
 fn a_saved_page_still_shows_the_file_of_an_old_media_item() {
     run_test(async {
@@ -834,14 +834,13 @@ fn a_saved_page_still_shows_the_file_of_an_old_media_item() {
         let file = upload(app, uploader).await;
         let media = old_media(app, uploader, &file).await;
         let page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
-        file_reference(app, &file, page).await;
         assert_eq!(visited(app, &file).await, StatusCode::OK, "as upgraded");
         save(app, page, shows_media(media)).await;
         assert_eq!(visited(app, &file).await, StatusCode::OK, "after the save");
     });
 }
 
-/// A page made after the upgrade, which never had that row, shows it too.
+/// A page made after the upgrade shows it too.
 #[test]
 fn a_new_page_shows_the_file_of_an_old_media_item() {
     run_test(async {
@@ -1819,4 +1818,516 @@ async fn purged(app: &TestApp) -> Vec<String> {
         DrainOutcome::Nothing => Vec::new(),
         other => panic!("the drain did not finish: {other:?}"),
     }
+}
+
+// =============================================================================
+// The count of public uses (BG15 part 6b)
+// =============================================================================
+
+/// Publish or unpublish `item` through `ItemService`, as its form does.
+async fn publish(app: &TestApp, item: Uuid, published: bool) {
+    app.state
+        .items()
+        .update(
+            item,
+            UpdateItem {
+                status: Some(i16::from(published)),
+                ..no_change()
+            },
+            &admin(),
+        )
+        .await
+        .expect("save the status")
+        .expect("the item");
+}
+
+/// The count follows what a visitor may see: a page published, unpublished,
+/// put in a group and taken out of it, saved without the file and deleted.
+#[test]
+fn the_count_of_public_uses_follows_the_pages() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let live = LIVE_STAGE_ID;
+        let file = upload(app, uploader).await;
+        let page = create(app, PAGE, uploader, false, live, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 0, "a draft");
+        for published in [true, false, true] {
+            publish(app, page, published).await;
+            assert_eq!(public_uses(app, &file).await, i64::from(published));
+            let status = visited(app, &file).await;
+            assert_eq!(status == StatusCode::OK, published, "{status}");
+        }
+        let text = create(app, PAGE, uploader, true, live, embeds(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 2, "and one in a text");
+        save(app, text, json!({ "field_body": "Nothing to see" })).await;
+        assert_eq!(public_uses(app, &file).await, 1, "taken out of the text");
+        let post = create(app, POST, uploader, true, live, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 2);
+        app.state.items().delete(page, &admin()).await.unwrap();
+        assert_eq!(public_uses(app, &file).await, 1, "the page is deleted");
+
+        let group = in_private_group(app, post).await;
+        assert_eq!(public_uses(app, &file).await, 0, "in a private group");
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+        // A save of the grouped post does not count it again.
+        publish(app, post, false).await;
+        publish(app, post, true).await;
+        assert_eq!(public_uses(app, &file).await, 0, "still in the group");
+        app.state
+            .groups()
+            .remove_content(group, post)
+            .await
+            .unwrap();
+        assert_eq!(public_uses(app, &file).await, 1, "out of the group");
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+    });
+}
+
+/// A group that is deleted lets go of its posts, which are then public.
+#[test]
+fn a_deleted_groups_posts_are_counted_again() {
+    run_test(async {
+        let app = plain_site();
+        let file = upload(app, account(app).await).await;
+        let live = LIVE_STAGE_ID;
+        let post = create(app, POST, Uuid::nil(), true, live, shows(&file)).await;
+        let group = in_private_group(app, post).await;
+        assert_eq!(public_uses(app, &file).await, 0);
+        app.state.items().delete(group, &admin()).await.unwrap();
+        assert_eq!(public_uses(app, &file).await, 1);
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+    });
+}
+
+/// A file a public page uses is served by the statement that reads it, which
+/// looks its count up by its primary key; nothing asks who may view the page.
+#[test]
+fn a_file_with_a_public_use_is_served_after_one_primary_key_read() {
+    run_test(async {
+        for app in [plain_site(), voting_site()] {
+            let uploader = account(app).await;
+            let file = upload(app, uploader).await;
+            create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+            let reader = signed_in(account(app).await, &[]);
+            for viewer in [visitor(app).await, reader] {
+                let (open, statements) = statements_of(served(app, &file, &viewer)).await;
+                assert!(open);
+                assert_eq!(statements.len(), 1, "{statements:#?}");
+                assert!(statements[0].contains("item_aggregate"), "{statements:#?}");
+                assert_eq!(decisions(&statements), 0);
+            }
+            // The count opens nothing to a viewer who may not read content.
+            let mut outsider = UserContext::anonymous();
+            outsider.permissions.clear();
+            assert!(!served(app, &file, &outsider).await);
+        }
+    });
+}
+
+/// A published page that names a media item, not its file, opens the file while
+/// the media item is one its readers may see, and not a moment longer.
+#[test]
+fn a_page_naming_a_media_item_shows_its_file_only_while_it_is_shown() {
+    run_test(async {
+        for app in [plain_site(), voting_site()] {
+            let uploader = account(app).await;
+            let file = upload(app, uploader).await;
+            let media = create(
+                app,
+                "image",
+                uploader,
+                false,
+                LIVE_STAGE_ID,
+                json!({ "file": file.id.to_string(), "alt": "A square" }),
+            )
+            .await;
+            let page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, json!({})).await;
+            save(app, page, shows_media(media)).await;
+            assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND, "a draft");
+            for published in [true, false, true] {
+                publish(app, media, published).await;
+                let status = visited(app, &file).await;
+                assert_eq!(status == StatusCode::OK, published, "{status}");
+            }
+            let post = create(app, POST, uploader, true, LIVE_STAGE_ID, json!({})).await;
+            let group = in_private_group(app, post).await;
+            sqlx::query(
+                "INSERT INTO group_relationship \
+                 (id, group_id, kind, target_type, target_id, created) \
+                 VALUES (gen_random_uuid(), $1, 'content', 'item', $2, 1)",
+            )
+            .bind(group)
+            .bind(media)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND, "grouped");
+        }
+    });
+}
+
+/// A file waiting on a stage is not a visitor's however many public pages its
+/// media item counts.
+#[test]
+fn a_public_use_does_not_open_a_file_waiting_on_a_stage() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 1);
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+        let stage = common::create_test_stage(app, "bg15gb").await;
+        waits_on(app, &file, stage).await;
+        assert_eq!(public_uses(app, &file).await, 1, "the page still uses it");
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+        assert!(!served(app, &file, &signed_in(account(app).await, &[])).await);
+    });
+}
+
+/// A media item on an Internal stage is not shown to a visitor by its uses.
+#[test]
+fn a_media_item_on_an_internal_stage_keeps_its_file() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+        let stage = common::create_test_stage(app, "bg15gb").await;
+        sqlx::query("UPDATE item SET stage_id = $2 WHERE id = $1")
+            .bind(owner_of(app, &file).await)
+            .bind(stage)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(public_uses(app, &file).await, 1);
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+    });
+}
+
+/// A page taken down past the kernel's own writes, as a plugin holding the
+/// `item` table may, shuts the file though the count has not heard of it.
+#[test]
+fn a_count_that_is_too_high_opens_nothing() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        let page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+        sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+            .bind(page)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(public_uses(app, &file).await, 1, "the count is behind");
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+    });
+}
+
+/// `trovato aggregates rebuild media_public_uses` counts what is there, from
+/// any count and on a site upgraded with none.
+#[test]
+fn the_rebuild_counts_the_public_uses_again() {
+    run_test(async {
+        // A site of its own: a rebuild recounts every media item of a site.
+        static OWN: OnceLock<TestApp> = OnceLock::new();
+        let app = site(&OWN, None);
+        let uploader = account(app).await;
+        let live = LIVE_STAGE_ID;
+        let file = upload(app, uploader).await;
+        create(app, PAGE, uploader, true, live, shows(&file)).await;
+        create(app, PAGE, uploader, true, live, embeds(&file)).await;
+        create(app, PAGE, uploader, false, live, shows(&file)).await;
+        let media = owner_of(app, &file).await.unwrap();
+        for wrong in [
+            "DELETE FROM item_aggregate WHERE name = 'media_public_uses' AND key = $1",
+            "UPDATE item_aggregate SET value = 7 WHERE name = 'media_public_uses' AND key = $1",
+        ] {
+            sqlx::query(wrong)
+                .bind(media.to_string())
+                .execute(&app.db)
+                .await
+                .unwrap();
+            trovato_kernel::aggregate::rebuild(&app.db, Some("media_public_uses"), None)
+                .await
+                .expect("rebuild");
+            assert_eq!(public_uses(app, &file).await, 2, "{wrong}");
+        }
+    });
+}
+
+/// A file placed in a text by its address belongs to a media item once the
+/// item is saved, on Live or in a stage, and a permanent one with no media item
+/// is served to nobody but who uploaded it.
+#[test]
+fn a_file_placed_in_a_text_gets_its_media_item() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let live = LIVE_STAGE_ID;
+        let file = upload(app, uploader).await;
+        let page = create(app, PAGE, Uuid::nil(), true, live, embeds(&file)).await;
+        let media = owner_of(app, &file).await.expect("a media item");
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+
+        let staged = upload(app, uploader).await;
+        let stage = common::create_test_stage(app, "bg15gb").await;
+        in_stage(app, page, stage, None, embeds(&staged)).await;
+        assert!(owner_of(app, &staged).await.is_some(), "saved in a stage");
+        let status: i16 = sqlx::query_scalar("SELECT status FROM file_managed WHERE id = $1")
+            .bind(staged.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(status, 1, "and kept");
+
+        // With no owner, only its uploader has it, until the page is saved.
+        app.state.items().delete(media, &admin()).await.unwrap();
+        assert_eq!(owner_of(app, &file).await, None);
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+        assert!(served(app, &file, &signed_in(uploader, &[])).await);
+        save(app, page, embeds(&file)).await;
+        assert!(owner_of(app, &file).await.is_some());
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+    });
+}
+
+/// Past a handful of uses whose items a statement took down behind the count,
+/// the read of the file looks no further, however many there are, and the exact
+/// rule finds the page that is still public.
+#[test]
+fn a_count_far_too_high_reads_a_bounded_number_of_uses() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        create(app, PAGE, uploader, false, LIVE_STAGE_ID, shows(&file)).await;
+        let media = owner_of(app, &file).await.unwrap();
+        let marker = many_uses(app, media, PAGE, 500).await;
+        sqlx::query(
+            "UPDATE item_reference SET public_use = TRUE \
+             WHERE source_id IN (SELECT id FROM item WHERE title = $1)",
+        )
+        .bind(&marker)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        // The public page is the last of them.
+        create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows(&file)).await;
+        for sql in ["ANALYZE item_reference", "ANALYZE item"] {
+            maintain(app, sql).await;
+        }
+        let visitor = visitor(app).await;
+        let (open, statements) = statements_of(served(app, &file, &visitor)).await;
+        assert!(open, "the page is public: {statements:#?}");
+        let read = statements
+            .iter()
+            .find(|s| s.contains("item_aggregate"))
+            .expect("the read of the file");
+        use sqlx::Row;
+        let plan: Value = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {read}"
+        )))
+        .bind(Vec::<String>::new())
+        .bind(vec![file.id])
+        .bind(None::<Uuid>)
+        .fetch_one(&app.db)
+        .await
+        .expect("explain the read")
+        .get(0);
+        let mut nodes = Vec::new();
+        walk(&plan[0]["Plan"], &mut nodes);
+        // Rows of the uses and of the items behind them, and index entries.
+        let of_a_use = |n: &&Value| {
+            ["item_reference", "item"]
+                .iter()
+                .any(|t| n["Relation Name"] == *t)
+                || n["Node Type"] == "Bitmap Index Scan"
+        };
+        let uses = nodes
+            .iter()
+            .filter(of_a_use)
+            .map(|n| {
+                n["Actual Rows"].as_f64().unwrap_or(0.0) * n["Actual Loops"].as_f64().unwrap_or(0.0)
+            })
+            .fold(0.0, f64::max);
+        assert!(
+            (1.0..=8.0).contains(&uses),
+            "{uses} uses are read: {plan:#}"
+        );
+    });
+}
+
+/// Two pages show a file whose media item is deleted. Once one of them, a
+/// draft, is saved and the file has a media item again, saving the other as it
+/// is brings its reference back too, and the file with it.
+#[test]
+fn a_page_saved_as_it_is_gets_back_a_file_another_page_gave_a_media_item() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let live = LIVE_STAGE_ID;
+        for shown in [shows as fn(&Uploaded) -> Value, embeds] {
+            let file = upload(app, uploader).await;
+            let public = create(app, PAGE, Uuid::nil(), true, live, shown(&file)).await;
+            let draft = create(app, PAGE, Uuid::nil(), false, live, shown(&file)).await;
+            // A second revision each, as a page that has been edited has.
+            save(app, public, shown(&file)).await;
+            save(app, draft, shown(&file)).await;
+            let media = owner_of(app, &file).await.unwrap();
+            app.state.items().delete(media, &admin()).await.unwrap();
+            assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+
+            save(app, draft, shown(&file)).await;
+            assert!(owner_of(app, &file).await.is_some());
+            assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND, "a draft");
+            save(app, public, shown(&file)).await;
+            assert_eq!(visited(app, &file).await, StatusCode::OK);
+            assert_eq!(public_uses(app, &file).await, 1);
+            let uses: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM item_reference WHERE target_id = $1")
+                    .bind(owner_of(app, &file).await)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(uses, 2, "both pages use it");
+        }
+    });
+}
+
+/// A content type of the test's own, taken away with it.
+async fn own_type(app: &TestApp) -> String {
+    let name = format!("bg15gb_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    ItemType::create(
+        &app.db,
+        CreateItemType {
+            type_name: name.clone(),
+            label: name.clone(),
+            description: None,
+            has_title: Some(true),
+            title_label: None,
+            plugin: "core".to_string(),
+            settings: Some(json!({ "fields": [
+                { "field_name": "field_image", "label": "Image", "field_type": "File",
+                  "cardinality": -1 }] })),
+            kind: "content".to_string(),
+        },
+    )
+    .await
+    .expect("create a type");
+    app.state.content_types().reload_from_db().await.unwrap();
+    name
+}
+
+/// A group type one site owns closes nothing on another: the items of a type of
+/// that name there are no groups.
+#[test]
+fn a_group_type_of_one_site_leaves_the_counts_of_the_others() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let live = LIVE_STAGE_ID;
+        let name = own_type(app).await;
+        let file = upload(app, uploader).await;
+        let page = create(app, &name, uploader, true, live, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 1);
+
+        let site = Uuid::now_v7();
+        let machine_name = format!("s{}", &site.simple().to_string()[20..]);
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(&machine_name)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // As that site's own form leaves it, for a type of its own of that name.
+        sqlx::query(
+            "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
+             SELECT $1, 'Club', config, 1, 1, $2 FROM group_type WHERE machine_name = $3",
+        )
+        .bind(&name)
+        .bind(site)
+        .bind(GROUP)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        publish(app, page, false).await;
+        assert_eq!(public_uses(app, &file).await, 0, "a draft");
+        publish(app, page, true).await;
+        assert_eq!(public_uses(app, &file).await, 1, "not this site's type");
+        create(app, &name, uploader, true, live, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 2, "nor for a new item");
+    });
+}
+
+/// A new group type waits for the writes of items of its own type, whose uses it
+/// then closes, and for no other: a write of references elsewhere, still open,
+/// does not hold it up.
+#[test]
+fn a_new_group_type_waits_for_its_own_items_alone() {
+    run_test(async {
+        let app = plain_site();
+        let uploader = account(app).await;
+        let name = own_type(app).await;
+        let file = upload(app, uploader).await;
+        let item = create(app, &name, uploader, false, LIVE_STAGE_ID, shows(&file)).await;
+        assert_eq!(public_uses(app, &file).await, 0, "a draft");
+
+        // Some other item's references are being written.
+        let mut elsewhere = app.db.begin().await.unwrap();
+        sqlx::query("DELETE FROM item_reference WHERE source_id = $1")
+            .bind(Uuid::now_v7())
+            .execute(&mut *elsewhere)
+            .await
+            .unwrap();
+        // The draft is published by a transaction that has not ended.
+        let mut writer = app.db.begin().await.unwrap();
+        sqlx::query("UPDATE item SET status = 1 WHERE id = $1")
+            .bind(item)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let fields = shows(&file);
+        let row = trovato_kernel::content::item_write::ItemRow {
+            id: item,
+            item_type: &name,
+            fields: &fields,
+        };
+        trovato_kernel::content::item_write::apply_row_effects(
+            &mut writer,
+            Some(row),
+            Some(row),
+            trovato_kernel::content::item_write::WriteStage::Row,
+        )
+        .await
+        .expect("mark the item's use");
+
+        let groups = app.state.groups().clone();
+        let club = GroupType::new(&name, "Club", GroupVisibility::Private);
+        let saving = tokio::spawn(async move { groups.save_type(&club).await });
+        // It waits for the writer, and for nothing else.
+        loop {
+            let waiting: Vec<String> = sqlx::query_scalar(
+                "SELECT l.locktype FROM pg_locks l \
+                 JOIN pg_database d ON d.oid = l.database AND d.datname = current_database() \
+                 WHERE NOT l.granted AND (l.locktype = 'advisory' \
+                    OR l.relation = 'item_reference'::regclass)",
+            )
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+            assert!(!waiting.iter().any(|l| l == "relation"), "{waiting:?}");
+            if waiting.iter().any(|l| l == "advisory") {
+                break;
+            }
+            assert!(!saving.is_finished(), "the type did not wait for the write");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        writer.commit().await.unwrap();
+        saving.await.unwrap().expect("save the group type");
+        elsewhere.rollback().await.unwrap();
+        assert_eq!(public_uses(app, &file).await, 0, "the item is a group");
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+    });
 }

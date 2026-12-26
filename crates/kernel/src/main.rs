@@ -888,7 +888,8 @@ enum AggregatesAction {
     /// lost or counted twice. Safe to run on a live site, and again. Run once
     /// after upgrading to the release that adds the store, and to repair it.
     Rebuild {
-        /// The aggregate to rebuild (`tagged`); every one otherwise.
+        /// The aggregate to rebuild (`tagged` or `media_public_uses`); every
+        /// one otherwise.
         name: Option<String>,
         /// Rebuild only this site (its machine name); every site otherwise.
         #[arg(long)]

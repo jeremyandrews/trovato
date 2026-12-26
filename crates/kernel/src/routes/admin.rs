@@ -470,14 +470,8 @@ async fn list_files(
     .await
 }
 
-/// The alternative text form on a file's details page.
-const FILE_ALT_TEXT_FORM_ID: &str = "file_alt_text_form";
-
 /// The form on the page that confirms deleting a file.
 const FILE_DELETE_FORM_ID: &str = "file_delete_form";
-
-/// The longest alternative text the form takes, the limit its field shows.
-const ALT_TEXT_MAX_CHARS: usize = 1024;
 
 /// A delete confirmation form: one danger button posting to `action`, with a
 /// Cancel link beside it back to `cancel`, its word in the viewer's admin
@@ -504,27 +498,69 @@ async fn delete_confirm_form(
     )
 }
 
-/// The alternative text form for `file`, showing `value`.
-fn alt_text_form(file: &crate::file::service::FileInfo, value: &str) -> crate::form::Form {
-    // With nothing recorded the hint says so first, so an image nobody has
-    // described is not mistaken for one marked decorative.
-    let hint = if file.alt_text.is_none() {
-        "Not set. What the image shows, for readers who cannot see it. Leave empty only if the image is decorative and carries no information."
-    } else {
-        "What the image shows, for readers who cannot see it. Leave empty only if the image is decorative and carries no information."
-    };
-    crate::form::Form::new(FILE_ALT_TEXT_FORM_ID)
-        .action(format!("/admin/content/files/{}/alt-text", file.id))
-        .element(
-            "alt_text",
-            FormElement::textfield()
-                .title("Alternative text")
-                .description(hint)
-                .default_value(value.to_string())
-                .max_length(ALT_TEXT_MAX_CHARS)
-                .weight(0),
-        )
-        .element("op", FormElement::submit("Save").weight(10))
+/// A file's media item, as the media library and the file's page show it.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+struct FileMedia {
+    #[serde(skip)]
+    file_id: uuid::Uuid,
+    /// The media item.
+    id: uuid::Uuid,
+    /// Its title.
+    title: String,
+    /// What it says the picture shows: absent when nobody has said, empty when
+    /// it is marked decorative. A template tells the two apart, so the first is
+    /// left out rather than null, which Tera cannot test for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alt: Option<String>,
+    /// Whether the viewer may edit it.
+    #[sqlx(skip)]
+    editable: bool,
+}
+
+/// The media items of the files `ids`, by file id: two statements however many
+/// files. A file with none, an upload no item uses, is left out.
+async fn media_of_files(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    ids: &[uuid::Uuid],
+) -> anyhow::Result<std::collections::HashMap<String, FileMedia>> {
+    let mut found: Vec<FileMedia> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT f.id AS file_id, m.id, m.title, {} AS alt \
+         FROM file_managed f JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+         WHERE f.id = ANY($1){}",
+        crate::content::media::alt_sql("m"),
+        crate::tenant_scope::sql_filter("f.tenant_id"),
+    )))
+    .bind(ids)
+    .fetch_all(state.db())
+    .await?;
+    let media: Vec<uuid::Uuid> = found.iter().map(|m| m.id).collect();
+    let editable = editable_items(state, viewer, &media).await?;
+    Ok(found
+        .drain(..)
+        .map(|mut m| {
+            m.editable = editable.contains(&m.id);
+            (m.file_id.to_string(), m)
+        })
+        .collect())
+}
+
+/// Which of the items `ids` the viewer may edit.
+pub(super) async fn editable_items(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    ids: &[uuid::Uuid],
+) -> anyhow::Result<std::collections::HashSet<uuid::Uuid>> {
+    let mut editable = std::collections::HashSet::new();
+    if ids.is_empty() {
+        return Ok(editable);
+    }
+    for item in crate::models::Item::find_by_ids(state.db(), ids).await? {
+        if state.items().check_access(&item, "edit", viewer).await? {
+            editable.insert(item.id);
+        }
+    }
+    Ok(editable)
 }
 
 /// Show file details.
@@ -539,31 +575,20 @@ async fn file_details(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    render_file_details(&state, &session, &user, file_id, None, &[]).await
-}
-
-/// The file details page, its alternative text form showing `alt_value`
-/// (the stored text when `None`) and `errors`.
-async fn render_file_details(
-    state: &AppState,
-    session: &Session,
-    user: &crate::models::User,
-    file_id: uuid::Uuid,
-    alt_value: Option<&str>,
-    errors: &[ValidationError],
-) -> Response {
     let Some(file) = state.files().get(file_id).await.ok().flatten() else {
         return render_not_found();
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let media = match media_of_files(&state, &viewer, &[file_id]).await {
+        Ok(mut media) => media.remove(&file_id.to_string()),
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "failed to load a file's media item");
+            return render_server_error("Failed to load the file.");
+        }
     };
 
     let owner = state.users().find_by_id(file.owner_id).await.ok().flatten();
     let public_url = state.files().storage().public_url(&file.uri);
-    let value = alt_value.unwrap_or_else(|| file.alt_text.as_deref().unwrap_or_default());
-    let form_html =
-        match admin_form::render(state, session, user, alt_text_form(&file, value), errors).await {
-            Ok(html) => html,
-            Err(response) => return response,
-        };
 
     let mut context = tera::Context::new();
     context.insert("file", &file);
@@ -573,16 +598,10 @@ async fn render_file_details(
     );
     context.insert("owner", &owner);
     context.insert("public_url", &public_url);
-    context.insert("alt_text_form", &form_html);
+    context.insert("media", &media);
     context.insert("path", &format!("/admin/content/files/{file_id}"));
 
-    render_admin_template(
-        state,
-        &super::helpers::user_context_for(state, user).await,
-        "admin/file-details.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/file-details.html", context).await
 }
 
 /// Confirm deleting a file.
@@ -674,72 +693,10 @@ async fn delete_file(
 // Media Library
 // =============================================================================
 
-/// Set a file's alternative text.
-///
-/// POST /admin/content/files/{id}/alt-text
-///
-/// An empty value means "explicitly decorative", which is a real answer
-/// rather than an absent one. An optional `redirect_to` names where to return
-/// to, so the media library and the file details page can share one endpoint
-/// without one of them throwing the user to the other.
-async fn set_file_alt_text(
-    State(state): State<AppState>,
-    session: Session,
-    Path(file_id): Path<uuid::Uuid>,
-    Form(pairs): Form<Vec<(String, String)>>,
-) -> Response {
-    let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer files").await {
-        Ok(user) => user,
-        Err(redirect) => return redirect,
-    };
-
-    let alt_text = posted.get("alt_text").unwrap_or_default().to_string();
-    let mut errors = Vec::new();
-    if alt_text.chars().count() > ALT_TEXT_MAX_CHARS {
-        errors.push(ValidationError::field(
-            "alt_text",
-            "Alternative text must be at most 1024 characters.",
-        ));
-    }
-    let form_state = match admin_form::check(
-        &state,
-        &session,
-        &user,
-        &posted,
-        FILE_ALT_TEXT_FORM_ID,
-        errors,
-    )
-    .await
-    {
-        Ok(form_state) => form_state,
-        Err(Ok(errors)) => {
-            return render_file_details(&state, &session, &user, file_id, Some(&alt_text), &errors)
-                .await;
-        }
-        Err(Err(response)) => return response,
-    };
-
-    match state.files().set_alt_text(file_id, Some(&alt_text)).await {
-        Ok(true) => {
-            admin_form::submitted(&state, &user, &form_state, &posted).await;
-            // Only a same-site path is honoured, so the return target cannot be
-            // turned into an open redirect by a crafted form post.
-            let target = posted
-                .get("redirect_to")
-                .filter(|path| path.starts_with('/') && !path.starts_with("//"))
-                .map_or_else(|| format!("/admin/content/files/{file_id}"), str::to_string);
-            Redirect::to(&target).into_response()
-        }
-        Ok(false) => render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to set file alt text");
-            render_server_error("Failed to save alternative text.")
-        }
-    }
-}
-
 /// Media library page with grid display.
+///
+/// Lists the files with the media item of each: its title, its alternative text
+/// and, for someone who may edit it, the link to its form.
 ///
 /// GET /admin/media
 async fn media_library(
@@ -806,6 +763,16 @@ async fn media_library(
         .map(|f| (f.id.to_string(), storage.public_url(&f.uri)))
         .collect();
 
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let ids: Vec<uuid::Uuid> = files.iter().map(|f| f.id).collect();
+    let media = match media_of_files(&state, &viewer, &ids).await {
+        Ok(media) => media,
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "failed to load the files' media items");
+            return render_server_error("Failed to load media library.");
+        }
+    };
+
     let list = query.view(total, files.len(), None);
     // "All files" is the type select's empty choice; an older address's
     // `type=all` still reads as no type.
@@ -841,16 +808,11 @@ async fn media_library(
     forms.insert_into(&mut context);
     context.insert("files", &files);
     context.insert("file_urls", &file_urls);
+    context.insert("media", &media);
     context.insert("list", &list);
     context.insert("path", "/admin/media");
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/media-library.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/media-library.html", context).await
 }
 
 // =============================================================================
@@ -1803,10 +1765,6 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/content/files/{id}/delete",
             get(delete_file_form).post(delete_file),
-        )
-        .route(
-            "/admin/content/files/{id}/alt-text",
-            post(set_file_alt_text),
         )
         // Media library
         .route("/admin/media", get(media_library))

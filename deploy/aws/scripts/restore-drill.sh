@@ -443,7 +443,7 @@ FROM users WHERE name = :'admin';
 SQL
 check_private "the drill's own file" "$own"
 # And one that was restored: the newest that only unpublished items use.
-private="$(sql -v tenant="$tenant" <<<"SELECT substr(f.uri, 9) FROM file_managed f WHERE f.uri LIKE 'local://%' AND f.tenant_id = :'tenant' AND EXISTS (SELECT 1 FROM file_reference r WHERE r.file_id = f.id) AND NOT EXISTS (SELECT 1 FROM file_reference r JOIN item i ON i.id = r.item_id WHERE r.file_id = f.id AND i.status <> 0) ORDER BY f.changed DESC, f.id LIMIT 1")"
+private="$(sql -v tenant="$tenant" <<<"SELECT substr(f.uri, 9) FROM file_managed f WHERE f.uri LIKE 'local://%' AND f.tenant_id = :'tenant' AND EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id) AND NOT EXISTS (SELECT 1 FROM item_reference r JOIN item i ON i.id = r.source_id WHERE r.target_id = f.media_id AND i.status <> 0) ORDER BY f.changed DESC, f.id LIMIT 1")"
 if [[ -n "$private" ]]; then check_private "private file" "$private"; else echo "note no restored file is used by unpublished items alone: only the drill's own was checked"; fi
 
 waiting="$(sql -c "SELECT (SELECT count(*) FROM mail_outbox WHERE status IN ('queued', 'sending')) + (SELECT count(*) FROM message_outbox WHERE status IN ('queued', 'sending')) + (SELECT count(*) FROM plugin_queue) + (SELECT count(*) FROM scheduled_timer)")"

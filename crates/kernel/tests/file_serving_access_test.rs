@@ -6,7 +6,7 @@
 //! boundary: a file referenced only by a restricted item is denied (404) to a
 //! viewer who cannot see that item, an authorized viewer receives the bytes,
 //! and a file referenced by no item (orphan / in-flight upload) is servable
-//! only to its uploader and admins. They also pin that the `file_reference`
+//! only to its uploader and admins. They also pin that the reference
 //! index is maintained on item edit (adding/removing a reference flips
 //! servability).
 //!
@@ -274,10 +274,10 @@ fn orphan_file_servable_only_to_uploader_and_admin() {
     });
 }
 
-/// The `file_reference` index is maintained on item edit: while referenced by a
-/// restricted item the uploader cannot serve it (referenced files are governed
-/// by referencing-item access, D-29); once the edit removes the reference it
-/// becomes an orphan the uploader may serve again.
+/// The reference index is maintained on item edit: a file in a draft's text is
+/// served to nobody else than its uploader, who is the author of its media item
+/// (BG15 part 6b); once an edit publishes the item it is served to its readers,
+/// and once an edit removes it from the text it is the uploader's alone again.
 #[test]
 fn reference_index_updates_on_item_edit() {
     run_test(async {
@@ -288,16 +288,16 @@ fn reference_index_updates_on_item_edit() {
         let (uri, _path) = upload(app, owner).await;
         let owner_ctx = UserContext::authenticated(owner, vec!["access content".to_string()]);
 
-        // Referenced by an unpublished item: even the uploader is denied
-        // (referenced ⇒ governed by referencing-item access, not ownership).
+        // Referenced by an unpublished item: the uploader opens it as the
+        // author of its media item.
         let item_id = item_referencing(app, "Draft With Attachment", 0, &uri).await;
         assert!(
-            !app.state
+            app.state
                 .items()
                 .can_serve_file(&uri, &owner_ctx)
                 .await
                 .unwrap(),
-            "uploader denied while the file is referenced by a restricted item"
+            "the author of the file's media item may open it"
         );
         assert!(
             !app.state
@@ -308,7 +308,37 @@ fn reference_index_updates_on_item_edit() {
             "stranger denied a referenced restricted file"
         );
 
-        // Edit the item to drop the reference → the file becomes an orphan.
+        // Publish the item, which still holds the file: its readers get it.
+        app.state
+            .items()
+            .update(
+                item_id,
+                trovato_kernel::models::UpdateItem {
+                    author_id: None,
+                    created: None,
+                    stage_id: None,
+                    title: None,
+                    status: Some(1),
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    log: None,
+                },
+                &admin(),
+            )
+            .await
+            .expect("update")
+            .expect("item exists");
+        assert!(
+            app.state
+                .items()
+                .can_serve_file(&uri, &stranger())
+                .await
+                .unwrap(),
+            "a reader is served the file of a published item"
+        );
+
+        // Edit the item to drop the reference: no content uses the file.
         app.state
             .items()
             .update(
@@ -336,7 +366,7 @@ fn reference_index_updates_on_item_edit() {
                 .can_serve_file(&uri, &owner_ctx)
                 .await
                 .unwrap(),
-            "uploader may serve the file once it is orphaned by the edit"
+            "the uploader may still open the file no content uses"
         );
         assert!(
             !app.state
@@ -344,7 +374,7 @@ fn reference_index_updates_on_item_edit() {
                 .can_serve_file(&uri, &stranger())
                 .await
                 .unwrap(),
-            "stranger still denied the orphan file"
+            "stranger denied once the edit removed the reference"
         );
     });
 }
@@ -1298,7 +1328,7 @@ impl trovato_kernel::file::FileStorage for CountingStorage {
 /// `serve_derivative` call, and check, strictly before their own
 /// `FileStorage::read_stream` call (see `routes/file.rs` and
 /// `routes/image_style.rs`) never reads a byte of the file it is deciding
-/// about: it is pure `file_managed`/`file_reference`/item-access lookups.
+/// about: it is pure `file_managed`/reference/item-access lookups.
 /// `TestApp` has no seam to swap its own `FileStorage` for an instrumented
 /// one, so this pins the access layer directly with its own `FileService`
 /// sharing the same database, rather than through the HTTP route: a denied

@@ -892,12 +892,16 @@ async fn save_page_not_found_settings(
     Redirect::to("/admin/reports/page-not-found/settings").into_response()
 }
 
-/// An image file that has no text alternative.
+/// An image whose media item says nothing about what it shows.
 #[derive(Debug, Serialize, sqlx::FromRow)]
 struct MissingAlt {
-    id: uuid::Uuid,
+    /// The media item, whose form takes the text.
+    media_id: uuid::Uuid,
     filename: String,
     created: i64,
+    /// Whether the viewer may edit the media item.
+    #[sqlx(skip)]
+    may_fix: bool,
 }
 
 /// Most images the accessibility report lists.
@@ -926,10 +930,18 @@ async fn accessibility_report(State(state): State<AppState>, session: Session) -
     };
     let viewer = super::helpers::user_context_for(&state, &user).await;
 
-    let site = crate::tenant_scope::sql_filter("tenant_id");
+    // An image nobody has described, whether or not an item uses it yet. One
+    // marked decorative has its answer; a file only an earlier revision of its
+    // media item shows is not asked about.
+    let undescribed = format!(
+        "FROM file_managed f JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+         WHERE f.filemime LIKE 'image/%' AND {} IS NULL AND {}{}",
+        crate::content::media::alt_sql("m"),
+        crate::content::references::names_file("m", "f"),
+        crate::tenant_scope::sql_filter("f.tenant_id"),
+    );
     let missing_total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM file_managed WHERE filemime LIKE 'image/%' \
-         AND (alt_text IS NULL OR btrim(alt_text) = ''){site}"
+        "SELECT COUNT(*) {undescribed}"
     )))
     .fetch_one(state.db())
     .await
@@ -937,18 +949,24 @@ async fn accessibility_report(State(state): State<AppState>, session: Session) -
         tracing::warn!(error = %e, "accessibility report: count images");
         0
     });
-    let missing: Vec<MissingAlt> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, filename, created FROM file_managed WHERE filemime LIKE 'image/%' \
-         AND (alt_text IS NULL OR btrim(alt_text) = ''){site} \
-         ORDER BY created DESC, id DESC LIMIT $1"
+    let mut missing: Vec<MissingAlt> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT m.id AS media_id, f.filename, f.created {undescribed} \
+         ORDER BY f.created DESC, f.id DESC LIMIT $1"
     )))
     .bind(MISSING_ALT_ROWS)
     .fetch_all(state.db())
     .await
     .unwrap_or_default();
-    // A file's page is where its text alternative is set; link to it only
-    // for someone who may open it.
-    let may_fix = viewer.can("access files");
+    let media: Vec<uuid::Uuid> = missing.iter().map(|m| m.media_id).collect();
+    let editable = super::admin::editable_items(&state, &viewer, &media)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "accessibility report: who may edit the images");
+            Default::default()
+        });
+    for image in &mut missing {
+        image.may_fix = editable.contains(&image.media_id);
+    }
 
     let (content_missing_total, content_missing) = content_missing_alt(&state, &viewer).await;
 
@@ -957,7 +975,6 @@ async fn accessibility_report(State(state): State<AppState>, session: Session) -
     let mut context = tera::Context::new();
     context.insert("missing_total", &missing_total);
     context.insert("missing", &missing);
-    context.insert("may_fix", &may_fix);
     context.insert("content_missing_total", &content_missing_total);
     context.insert("content_missing", &content_missing);
     context.insert("pref_theme", prefs.theme.as_deref().unwrap_or("system"));

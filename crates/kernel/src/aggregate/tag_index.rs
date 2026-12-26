@@ -158,50 +158,17 @@ async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) -> Result<(
     super::apply(conn, &deltas).await
 }
 
-/// Remove the rows of items `ids` on the request's site, which the caller's
-/// transaction is about to delete with the same site filter, and their counts.
-///
-/// The items' rows are locked first, so a write to one of them that is still
-/// open (a tagging whose index row is not committed yet) finishes before its
-/// rows are read here: its row then goes with the item and its count with it,
-/// rather than by the foreign key's cascade with no count moved.
+/// Remove the rows of the items `ids`, about to be deleted and locked by the
+/// caller (`release`), and their counts.
 ///
 /// # Errors
 ///
 /// A statement's failure.
-pub(crate) async fn release(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
-    release_where(conn, ids, &crate::tenant_scope::sql_filter("tenant_id")).await
-}
-
-/// [`release`] for a delete that takes items `ids` on whichever site they
-/// are, such as an account's erasure, which removes its items on every site.
-///
-/// # Errors
-///
-/// A statement's failure.
-pub(crate) async fn release_everywhere(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
-    release_where(conn, ids, "").await
-}
-
-/// [`release`] with `filter` (a site filter's SQL, or nothing) on the lock.
-async fn release_where(conn: &mut PgConnection, ids: &[Uuid], filter: &str) -> Result<()> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM item WHERE id = ANY($1){filter} ORDER BY id FOR UPDATE"
-    )))
-    .bind(ids)
-    .fetch_all(&mut *conn)
-    .await
-    .context("failed to lock the items to release")?;
-    if locked.is_empty() {
-        return Ok(());
-    }
+pub(super) async fn release(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
     let gone: Vec<(Uuid, i64)> = sqlx::query_as(
         "DELETE FROM item_tag_index WHERE item_id = ANY($1) RETURNING tag_id, -1::bigint",
     )
-    .bind(&locked)
+    .bind(ids)
     .fetch_all(&mut *conn)
     .await
     .context("failed to release the items' tag index rows")?;

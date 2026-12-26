@@ -1,7 +1,7 @@
 {% extends "page--admin.html" %}
 {#- The accessibility report (routes::admin_reports): images without a text
     alternative, your own settings, and how the administration is checked.
-    Context: missing_total, missing (id, filename, created), may_fix,
+    Context: missing_total, missing (media_id, filename, created, may_fix),
     content_missing_total, content_missing (title, item_type, count, href),
     pref_theme, pref_slash, pref_key. -#}
 
@@ -25,7 +25,7 @@
         <tbody>
             {% for file in missing %}
             <tr>
-                <th scope="row">{% if may_fix %}<a href="/admin/content/files/{{ file.id }}">{{ t(s="Add a text alternative to {name}", name=file.filename) }}</a>{% else %}{{ file.filename }}{% endif %}</th>
+                <th scope="row">{% if file.may_fix %}<a href="/item/{{ file.media_id }}/edit">{{ t(s="Add a text alternative to {name}", name=file.filename) }}</a>{% else %}{{ file.filename }}{% endif %}</th>
                 <td>{{ admin_time(ts=file.created) }}</td>
             </tr>
             {% endfor %}

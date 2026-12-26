@@ -1,5 +1,5 @@
 //! FR-8 Story 3.5 — the file reference seam: which files an item's field
-//! values reference, and the `file_reference` rows and promotion that follow.
+//! values reference.
 //!
 //! Items reference uploaded files in two ways:
 //!
@@ -10,11 +10,10 @@
 //!   `/files/{path}` public URL (block-editor images, rich-text `<img src>`,
 //!   page-builder content). Both forms carry the same `{path}`.
 //!
-//! [`extract_file_references`] collects both, and [`sync_item_file_references`]
-//! is the one statement set every item write runs inside its own transaction:
-//! replace the item's `file_reference` rows, then promote every referenced
-//! `Temporary` file to `Permanent` so the temporary file cleanup cannot delete
-//! it. `ItemService` create, update and revert, and config import, all call it.
+//! [`extract_file_references`] collects both. Every item write gives the ones
+//! no media item owns an owner ([`crate::content::media::adopt_files`]), which
+//! also makes a temporary upload permanent, and records the use of that owner
+//! in the reference index ([`crate::content::references`]).
 //!
 //! The string scan is shape-agnostic (it recurses through arbitrary nested
 //! objects/arrays) and HTML-aware (it scans *within* each string, so an `<img
@@ -30,8 +29,6 @@ use anyhow::{Context, Result};
 use sqlx::PgConnection;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
-
-use crate::file::FileStatus;
 
 /// Characters permitted inside a file storage path. Scanning stops at the first
 /// character outside this set — quotes, angle brackets, whitespace, JSON/HTML
@@ -294,92 +291,16 @@ pub(crate) async fn load_type_checks(
     Ok((definitions, type_rules, media))
 }
 
-/// Rebuild `item_id`'s `file_reference` rows from `refs` and promote every file
-/// the item now references out of `Temporary`, on the caller's connection, so
-/// it commits or rolls back with the item write it belongs to.
-///
-/// Three statements whatever the number of files: delete the rows of files the
-/// item no longer names, insert one per managed file matching a URI or an id,
-/// promote the referenced temporary files.
-///
-/// The insert locks each file the item takes that no media item owns, as
-/// [`crate::content::media::adopt_files`] does before it gives a file one. So
-/// of a write that takes a file in its text and one that gives the same file
-/// its media item, the second to come waits for the first: either the file's
-/// owner is read by the write's own references, or the write's row here is read
-/// by the adoption. A file the item already had is not locked: its row here is
-/// one the adoption reads, and it then waits for the item's own row, which this
-/// write holds.
-pub(crate) async fn sync_item_file_references(
+/// What `fields`, the values of an item of `item_type`, reference, with the
+/// type's field definitions read on `conn`: for a writer that has not already
+/// extracted them.
+pub(crate) async fn references_of(
     conn: &mut PgConnection,
-    item_id: Uuid,
-    refs: &FileReferences,
-) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM file_reference fr WHERE fr.item_id = $1 AND NOT EXISTS ( \
-             SELECT 1 FROM file_managed f WHERE f.id = fr.file_id \
-             AND (f.uri = ANY($2) OR f.id = ANY($3)) AND f.tenant_id = fr.tenant_id)",
-    )
-    .bind(item_id)
-    .bind(&refs.uris)
-    .bind(&refs.ids)
-    .execute(&mut *conn)
-    .await
-    .context("failed to clear file references")?;
-    if refs.uris.is_empty() && refs.ids.is_empty() {
-        return Ok(());
-    }
-    // The item's own site, not the request's: a stage published from the
-    // network host, config import and the CLI all write items of any site.
-    // A file of another site than the item's is skipped, as a file that does
-    // not exist is.
-    sqlx::query(
-        "WITH named AS MATERIALIZED ( \
-             SELECT f.id, i.tenant_id, f.media_id FROM file_managed f JOIN item i ON i.id = $1 \
-             WHERE (f.uri = ANY($2) OR f.id = ANY($3)) AND f.tenant_id = i.tenant_id \
-             AND NOT EXISTS (SELECT 1 FROM file_reference fr \
-                             WHERE fr.file_id = f.id AND fr.item_id = $1)), \
-         locked AS MATERIALIZED ( \
-             SELECT f.id FROM file_managed f \
-             WHERE f.id IN (SELECT id FROM named WHERE media_id IS NULL) \
-             ORDER BY f.id FOR NO KEY UPDATE) \
-         INSERT INTO file_reference (file_id, item_id, tenant_id) \
-         SELECT n.id, $1, n.tenant_id FROM named n \
-         WHERE (SELECT count(*) FROM locked) >= 0 \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(item_id)
-    .bind(&refs.uris)
-    .bind(&refs.ids)
-    .execute(&mut *conn)
-    .await
-    .context("failed to insert file references")?;
-    sqlx::query(
-        "UPDATE file_managed SET status = $2, changed = EXTRACT(EPOCH FROM NOW())::bigint \
-         WHERE id IN (SELECT file_id FROM file_reference WHERE item_id = $1) AND status = $3",
-    )
-    .bind(item_id)
-    .bind(FileStatus::Permanent as i16)
-    .bind(FileStatus::Temporary as i16)
-    .execute(&mut *conn)
-    .await
-    .context("failed to promote referenced files")?;
-    Ok(())
-}
-
-/// Load `item_type`'s field definitions, extract what `fields` references and
-/// sync it, all on `conn`: the whole seam for a writer that has not already
-/// extracted the references (config import). Returns what it found.
-pub(crate) async fn sync_item_file_references_for(
-    conn: &mut PgConnection,
-    item_id: Uuid,
     item_type: &str,
     fields: &serde_json::Value,
 ) -> Result<FileReferences> {
     let definitions = load_field_definitions(conn, item_type).await?;
-    let refs = extract_file_references(fields, &definitions);
-    sync_item_file_references(conn, item_id, &refs).await?;
-    Ok(refs)
+    Ok(extract_file_references(fields, &definitions))
 }
 
 /// Remove stored references to files whose bytes are being erased. Resolve

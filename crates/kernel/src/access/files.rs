@@ -16,11 +16,19 @@
 //! than its file, opens the file only while the media item is published, on
 //! Live and in no group ([`shown_by_use`]).
 //!
+//! Most files a site serves are on a page everyone may view. Those are not
+//! decided here: the read of the file itself says that its media item has a
+//! public use, by the count kept for it ([`crate::aggregate::media_uses`]),
+//! and a viewer who may read published content is served it. The count never
+//! says more than the rule here would: it leaves out a file that waits on a
+//! stage, a media item that is not on Live, a use that names the media item
+//! itself, and every use a group rule or a plugin could have a say in.
+//!
 //! Its uploader is also served a file no content item uses.
 //!
-//! A file with no owner keeps the rule of before media items: a content item
-//! naming it in `file_reference`, which the viewer may view, or its uploader
-//! when no content names it.
+//! A file with no owner is an upload no item uses yet: it is its uploader's
+//! alone, which the caller decides from the file's own row. Every item write
+//! gives the files it uses an owner ([`crate::content::media::adopt_files`]).
 //!
 //! A file with `media_stage_id` set is a stage's version of its media item. It
 //! is decided among the uses of that stage alone, so no use on Live opens it,
@@ -166,16 +174,6 @@ impl SourceRule {
             other = self.other,
         )
     }
-
-    /// A content item the viewer may view names the file row `file`, which
-    /// has no owner, in `file_reference`.
-    pub(crate) fn names(&self, file: &str) -> String {
-        format!(
-            "({file}.media_stage_id IS NULL AND EXISTS (SELECT 1 {} AND {}))",
-            names_from(file),
-            self.other
-        )
-    }
 }
 
 /// The use `r` by the row `item` shows the file of the media item `media`: it
@@ -200,12 +198,12 @@ fn shown_by_use(media: &str, file: &str, reading: Reading) -> String {
 
 /// The longest a value naming a uuid is once its ends are trimmed: every form
 /// a uuid is written in is shorter, and a longer text is not looked into.
-const UUID_TEXT_MAX: usize = 64;
+pub(crate) const UUID_TEXT_MAX: usize = 64;
 
 /// Whether a string anywhere in the JSON `value` is the uuid `id`, in any form
 /// one is read in (`file_refs::uuid_values`): any case, with or without
 /// hyphens, in braces, as a URN, with space around it.
-fn names_uuid(value: &str, id: &str) -> String {
+pub(crate) fn names_uuid(value: &str, id: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM jsonb_path_query({value}, '$.** ? (@.type() == \"string\")') v \
          WHERE CASE WHEN length(btrim(v #>> '{{}}', E' \\t\\n\\r')) <= {UUID_TEXT_MAX} \
@@ -224,14 +222,6 @@ fn uses_from(media: &str, file: &str, reading: Reading) -> String {
          AND item.tenant_id = {file}.tenant_id \
          AND r.stage_id = COALESCE({file}.media_stage_id, item.stage_id)",
         items = reading.items("item", file),
-    )
-}
-
-/// The items `file_reference` says name the file row `file`.
-fn names_from(file: &str) -> String {
-    format!(
-        "FROM file_reference fr JOIN item ON item.id = fr.item_id \
-         WHERE fr.file_id = {file}.id AND item.tenant_id = {file}.tenant_id"
     )
 }
 
@@ -272,8 +262,8 @@ pub(crate) fn held_by_others(file: &str, reading: Reading) -> String {
 /// ([`undecided_sql`]); `declared` is [`super::sql::declared_fields_sql`]'s
 /// expression over `item`.
 ///
-/// What needs no read of the uses (a viewer who sees every media item, the
-/// owner's author, an unused file) the caller has decided from the file's own
+/// Each file has an owner. What needs no read of the uses (a viewer who sees
+/// every media item, the owner's author, an unused file) the caller has decided from the file's own
 /// row. A `group` predicate reads the viewer's id at `$2` too
 /// ([`GroupPredicate::reading_viewer_at`]). `reading` is [`Reading::Stage`]
 /// when any of the files waits on a stage.
@@ -300,22 +290,17 @@ pub(crate) fn decide_sql(
     let held = held_by_others("f", reading);
     let content = format!("item.kind <> {MEDIA_CODE}");
     let open = format!(
-        "CASE WHEN f.media_id IS NOT NULL THEN \
-         ({owner_shown} AND {owner_used}) \
+        "({owner_shown} AND {owner_used}) \
          OR EXISTS ({held} SELECT 1 FROM held h WHERE {holder_shown} \
                     AND (($3 AND h.author_id = $2) OR {holder_used})) \
          OR ($3 AND f.owner_id = $2 \
              AND NOT EXISTS (SELECT 1 {owner_uses} AND {content}) \
              AND NOT EXISTS ({held} SELECT 1 FROM held h \
-                             WHERE EXISTS (SELECT 1 {holder_uses} AND {content}))) \
-         ELSE {named} \
-         OR ($3 AND f.owner_id = $2 AND NOT EXISTS (SELECT 1 {names} AND {content})) END",
+                             WHERE EXISTS (SELECT 1 {holder_uses} AND {content})))",
         owner_used = rule.uses("f.media_id", "f"),
         holder_used = rule.uses("h.id", "f"),
         owner_uses = uses_from("f.media_id", "f", reading),
         holder_uses = uses_from("h.id", "f", reading),
-        named = rule.names("f"),
-        names = names_from("f"),
     );
     if !plugins_vote {
         return format!(
@@ -340,8 +325,7 @@ pub(crate) fn decide_sql(
 }
 
 /// The items through which a plugin may open the file row `f`, none once it is
-/// open: every use of its holders, or every item naming a file with no owner,
-/// that the stage step lets through, no group governs and the published fast
+/// open: every use of its holders that the stage step lets through, no group governs and the published fast
 /// path leaves open. `owner_shown` and `holder_shown` are the media rule's
 /// stage step over the owner and over a holder.
 fn undecided_sql(
@@ -376,14 +360,10 @@ fn undecided_sql(
          UNION ALL \
          SELECT s.* FROM (SELECT h.id, h.stage_id {holders} AND NOT f.open) h \
          JOIN LATERAL (SELECT {columns} {of_holder} AND {region} \
-           AND {shown_by_holder}) s ON {holder_shown} \
-         UNION ALL \
-         SELECT {columns} {names} AND NOT f.open AND f.media_id IS NULL \
-         AND f.media_stage_id IS NULL AND {region}",
+           AND {shown_by_holder}) s ON {holder_shown}",
         of_owner = uses_from("f.media_id", "f", reading),
         shown_by_owner = shown_by_use("f.media_id", "f", reading),
         shown_by_holder = shown_by_use("h.id", "f", reading),
-        names = names_from("f"),
     )
 }
 

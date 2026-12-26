@@ -855,7 +855,8 @@ async fn restore_item_row(
         .await
         .context("failed to put a deleted item's publish history back")?;
     }
-    // What the row holds claims its unique values and writes its
+    // What the row holds gives its files their media items, claims its unique
+    // values and writes its
     // references, on the undo stage, as a new item made there does.
     let item_type = row
         .get("type")
@@ -863,18 +864,20 @@ async fn restore_item_row(
         .unwrap_or_default()
         .to_string();
     let fields = row.get("fields").cloned().unwrap_or_else(|| json!({}));
+    let restored = crate::content::item_write::ItemRow {
+        id,
+        item_type: &item_type,
+        fields: &fields,
+    };
+    let refs = crate::content::file_refs::references_of(conn, &item_type, &fields).await?;
+    crate::content::media::adopt_files(conn, restored, &refs.ids, &refs.uris, None, None).await?;
     crate::content::item_write::apply_row_effects(
         conn,
         None,
-        Some(crate::content::item_write::ItemRow {
-            id,
-            item_type: &item_type,
-            fields: &fields,
-        }),
+        Some(restored),
         crate::content::item_write::WriteStage::Row,
     )
     .await?;
-    crate::content::file_refs::sync_item_file_references_for(conn, id, &item_type, &fields).await?;
     // The items that referred to it write those references again.
     let referred: Vec<Uuid> = before
         .get("referenced_by")

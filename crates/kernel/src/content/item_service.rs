@@ -729,7 +729,8 @@ struct ManagedFile {
     filename: String,
     filemime: String,
     filesize: i64,
-    alt_text: Option<String>,
+    /// What its media item says it shows ([`crate::content::media::alt_sql`]).
+    alt: Option<String>,
     /// Its upright size in pixels, when it is an image whose size is recorded.
     width: Option<i32>,
     /// See [`Self::width`].
@@ -737,8 +738,7 @@ struct ManagedFile {
     /// The site the file belongs to: a file of another site is never served,
     /// listed or attached, and answers as a missing file does.
     tenant_id: Uuid,
-    /// The media item that owns it, `None` for a file no item attached through
-    /// a `File` value.
+    /// The media item that owns it, `None` for an upload no item uses.
     media_id: Option<Uuid>,
     /// The stage it waits on, `None` once Live.
     media_stage_id: Option<Uuid>,
@@ -746,12 +746,15 @@ struct ManagedFile {
     stage_exists: bool,
     /// The author of the media item that owns it.
     media_author: Option<Uuid>,
-    /// Whether any item uses it: its media item, or, with no owner, the file
-    /// itself.
+    /// Whether any item uses its media item.
     used: bool,
-    /// Whether the item being saved has it as the reference index says: it is
-    /// the media item that owns it, or `file_reference` names the item for a
-    /// file with no owner. `false` outside a save.
+    /// Whether a page every holder of `access content` may view shows it, as the
+    /// count of its media item's public uses says
+    /// ([`crate::aggregate::media_uses`]). Never for a file that waits on a
+    /// stage, nor for one whose media item is not on Live.
+    public: bool,
+    /// Whether the item being saved is the media item that owns it. `false`
+    /// outside a save.
     held: bool,
 }
 
@@ -779,7 +782,7 @@ impl ManagedFile {
             "filename": self.filename,
             "mime": self.filemime,
             "size": self.filesize,
-            "alt": self.alt_text,
+            "alt": self.alt,
             "width": self.width,
             "height": self.height,
         })
@@ -789,26 +792,29 @@ impl ManagedFile {
 /// The [`ManagedFile`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`; `$3` is the item being saved, or NULL.
 ///
-/// An item that names the file through its media item, or in text, has an
-/// `item_reference` row to the owner; `file_reference` is read only for a file
-/// with no owner. A row to the owner does not say the item holds this file (it
+/// An item that uses the file, attached or in its text, has an
+/// `item_reference` row to the owner. A row to the owner does not say the item holds this file (it
 /// may name the media item alone), so what a save already holds is also read
 /// from the item's stored values
 /// ([`ItemService::authorize_new_file_references`]).
-const MANAGED_FILES_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, \
+static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let public = crate::aggregate::media_uses::has_public_use("f.media_id");
+    let live = crate::models::stage::LIVE_STAGE_ID;
+    let alt = crate::content::media::alt_sql("m");
+    format!(
+        "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, {alt} AS alt, f.width, f.height, f.tenant_id, \
      f.media_id, f.media_stage_id, m.author_id AS media_author, \
      f.media_stage_id IS NULL OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
          WHERE sc.tag_id = f.media_stage_id) AS stage_exists, \
-     CASE WHEN f.media_id IS NOT NULL \
-          THEN EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id) \
-          ELSE EXISTS (SELECT 1 FROM file_reference fr WHERE fr.file_id = f.id) END AS used, \
-     COALESCE(CASE WHEN f.media_id IS NOT NULL \
-          THEN f.media_id = $3 AND f.media_stage_id IS NULL \
-          ELSE EXISTS (SELECT 1 FROM file_reference fr \
-                       WHERE fr.file_id = f.id AND fr.item_id = $3) END, FALSE) AS held \
+     EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id) AS used, \
+     COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
+     COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
+          THEN {public} END, FALSE) AS public \
      FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
-     WHERE f.uri = ANY($1) OR f.id = ANY($2)";
+     WHERE f.uri = ANY($1) OR f.id = ANY($2)"
+    )
+});
 
 /// A row of the statement that decides files ([`crate::access::files::decide_sql`]):
 /// a file, whether it is open, and, where plugins vote, an item a plugin's
@@ -3523,7 +3529,7 @@ impl ItemService {
             self.audit("delete", id, Some(user), Self::audit_details(&item))
                 .await;
         }
-        // The item's `file_reference` rows are removed by the FK cascade
+        // The item's `item_reference` rows are removed by the FK cascade
         // (`ON DELETE CASCADE` on `item_id`) when the item row is deleted above.
 
         Ok(deleted)
@@ -3605,7 +3611,7 @@ impl ItemService {
             return Ok(());
         }
         // A file of another site is a file that does not exist here: it is
-        // neither refused nor attached (`sync_item_file_references` skips it),
+        // neither refused nor attached (`media::adopt_files` skips it),
         // so a write answers the same whichever site owns the file.
         let has = |f: &ManagedFile| {
             f.held
@@ -3637,7 +3643,7 @@ impl ItemService {
         ids: &[Uuid],
         saving: Option<Uuid>,
     ) -> Result<Vec<ManagedFile>> {
-        Ok(sqlx::query_as(MANAGED_FILES_SQL)
+        Ok(sqlx::query_as(AssertSqlSafe(MANAGED_FILES_SQL.as_str()))
             .bind(uris)
             .bind(ids)
             .bind(saving)
@@ -3651,11 +3657,14 @@ impl ItemService {
     /// First the stage: a file that waits on one is served only while the stage
     /// exists, and only to a holder of `use stages`, by that stage's uses.
     ///
+    /// Then whether a page every reader of the site may view shows it, which
+    /// the statement that read the file already says
+    /// ([`crate::aggregate::media_uses`]).
+    ///
     /// The viewer administers files ([`crate::file::administers_files`]); or
     /// sees every media item of the site; or is the author of the file's
     /// media item; or may view an item that uses it; or uploaded it, when no
-    /// content uses it. A file with no owner is served through the items
-    /// `file_reference` names, else to its uploader.
+    /// content uses it. A file with no owner is an upload no item uses.
     ///
     /// At most one statement for the whole set, however many items use the
     /// files: a file whose own row decides needs none. Where plugins vote on
@@ -3674,6 +3683,9 @@ impl ItemService {
         let mut reading = Reading::Live;
         let administers = crate::file::administers_files(viewer);
         let sees_all = crate::access::media::sees_all_media(&facts);
+        // Everyone this is true of may view every item the count counts.
+        let reads_public =
+            crate::access::decide::has_permission(&facts, crate::access::decide::ACCESS_CONTENT);
         let mut servable = HashSet::new();
         let mut undecided = Vec::new();
         for file in files {
@@ -3688,6 +3700,7 @@ impl ItemService {
             }
             let theirs = || file.media_author.is_some_and(|a| viewer.is_author(a));
             if administers
+                || (file.public && reads_public)
                 || (file.media_id.is_some() && sees_all)
                 || theirs()
                 || (!file.used && viewer.is_author(file.owner_id))
@@ -3870,25 +3883,25 @@ impl ItemService {
             file: ManagedFile,
             referenced_by: Vec<Uuid>,
         }
-        let found: Vec<Row> = sqlx::query_as(
+        let found: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
             // The rows' references are read once and matched to the files, not
             // looked for again under each file.
-            "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, \
+            "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, {alt} AS alt, \
              f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
-             NULL::uuid AS media_author, TRUE AS stage_exists, FALSE AS used, FALSE AS held, \
-             COALESCE(o.items, n.items, '{}') AS referenced_by \
+             NULL::uuid AS media_author, TRUE AS stage_exists, FALSE AS used, FALSE AS public, \
+             FALSE AS held, \
+             COALESCE(o.items, '{{}}') AS referenced_by \
              FROM file_managed f \
+             LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
              LEFT JOIN (SELECT u.media_id, array_agg(DISTINCT u.item_id) AS items FROM ( \
                      SELECT r.target_id AS media_id, r.source_id AS item_id \
                      FROM item_reference r JOIN item s ON s.id = r.source_id \
                       AND s.stage_id = r.stage_id WHERE r.source_id = ANY($2) \
                      UNION ALL SELECT w.id, w.id FROM unnest($2) AS w(id)) u \
                  GROUP BY u.media_id) o ON o.media_id = f.media_id \
-             LEFT JOIN (SELECT fr.file_id, array_agg(fr.item_id) AS items \
-                 FROM file_reference fr WHERE fr.item_id = ANY($2) \
-                 GROUP BY fr.file_id) n ON n.file_id = f.id AND f.media_id IS NULL \
              WHERE f.id = ANY($1)",
-        )
+            alt = crate::content::media::alt_sql("m"),
+        )))
         .bind(ids)
         .bind(rows)
         .fetch_all(&self.inner.pool)
@@ -4145,7 +4158,7 @@ impl ItemService {
     /// same stage list, site rule and group predicate, built once here and
     /// carried by [`crate::file::MediaScope::VisibleTo`]. When a plugin
     /// answers `tap_item_access`, the plugins are asked once about the rows
-    /// they may decide among items that use a media item or name a file, as
+    /// they may decide among items that use a media item, as
     /// search asks them (`SearchVisibility::item_rule_with_plugins`).
     pub async fn media_viewer(
         &self,
@@ -4162,8 +4175,7 @@ impl ItemService {
                 &self.inner.pool,
                 &format!(
                     "EXISTS (SELECT 1 FROM item_reference r JOIN item m ON m.id = r.target_id \
-                  AND m.kind = {} WHERE r.source_id = item.id) \
-                 OR EXISTS (SELECT 1 FROM file_reference fr WHERE fr.item_id = item.id)",
+                  AND m.kind = {} WHERE r.source_id = item.id)",
                     crate::content::kind::MEDIA_CODE
                 ),
             )

@@ -62,7 +62,7 @@ account; the content importer keeps each record's own author.
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
-| `trovato aggregates rebuild [<name>] [--site <name>]` | Recount the aggregate store (`tagged`: published items per tag) and rewrite the tag index from the items' fields, for every site or one; online, idempotent. |
+| `trovato aggregates rebuild [<name>] [--site <name>]` | Recount the aggregate store (`tagged`: published items per tag; `media_public_uses`: public uses per media item) and rewrite the tag index from the items' fields, for every site or one; online, idempotent. |
 | `trovato references rebuild [--site <name>]` | Rewrite the item reference index (which items reference which) from the items' fields, for every site or one; online, idempotent. |
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
@@ -754,8 +754,9 @@ trovato aggregates rebuild [<name>] [--site <machine_name>]
 ```
 
 Recounts the aggregate store (`item_aggregate`: counts of items kept as the
-items change, one row per name, key and scope) from its source. Its one name
-so far is `tagged`, the published Live content items holding each tag, which
+items change, one row per name, key and scope) from its source. It has two
+names. `media_public_uses` is the uses of each media item that open its file to
+everybody. `tagged` is the published Live content items holding each tag, which
 moves with the tag index (`item_tag_index`, the ordered copy a tag page reads
 by cursor). Every item write keeps both exact in its own transaction, so this
 is for after the upgrade that adds them (they start empty), after a rollback
@@ -769,7 +770,14 @@ counts the tag's index rows, and writes the count. A save that moves the
 count meanwhile waits for that lock or is already in the count, so nothing is
 lost or counted twice: it runs on a live site, and a second run changes
 nothing. Without a name it rebuilds every name; without `--site`, every site,
-and it then deletes the counts of tags that no longer exist. It prints:
+and it then deletes the counts of tags that no longer exist.
+
+For `media_public_uses` it walks the media items the same way, marks the rows
+of the reference index that open a file to everybody, and writes how many there
+are. Until it has run after the upgrade that adds the name, files are served by
+the longer check, never wrongly.
+
+It prints:
 
 ```
 Indexed the tags of 1204 items.

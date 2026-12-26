@@ -70,6 +70,39 @@ fn png() -> Vec<u8> {
     out.into_inner()
 }
 
+/// Give image `file` its media item, saying `alt`.
+async fn describe(app: &TestApp, file: Uuid, alt: &str) {
+    let media_type: String = sqlx::query_scalar("SELECT media_type_ensure('image')")
+        .fetch_one(&app.db)
+        .await
+        .expect("the image media type");
+    let media = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, item_group_id) \
+         VALUES ($1, $2, 'Photo', $3, 1, 1, 1, $4, $1)",
+    )
+    .bind(media)
+    .bind(&media_type)
+    .bind(Uuid::nil())
+    .bind(serde_json::json!({ "file": file, "alt": alt }))
+    .execute(&app.db)
+    .await
+    .expect("the photo's media item");
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(media)
+            .execute(&pool)
+            .await;
+    });
+    sqlx::query("UPDATE file_managed SET media_id = $2, status = 1 WHERE id = $1")
+        .bind(file)
+        .bind(media)
+        .execute(&app.db)
+        .await
+        .expect("the media item owns its file");
+}
+
 #[test]
 fn file_fields_resolve_to_urls_on_the_item_page() {
     common::run_test(async {
@@ -90,10 +123,7 @@ fn file_fields_resolve_to_urls_on_the_item_page() {
             .upload(Uuid::nil(), "stage.png", "image/png", &png())
             .await
             .expect("upload png");
-        files
-            .set_alt_text(photo.id, Some("The main stage"))
-            .await
-            .unwrap();
+        describe(app, photo.id, "The main stage").await;
         let missing = Uuid::now_v7();
 
         let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);

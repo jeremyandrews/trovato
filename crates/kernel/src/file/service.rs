@@ -178,8 +178,7 @@ pub enum MediaScope {
     /// What one viewer may see (B437): the files they uploaded, and the files
     /// of the media items they may view (BG15 part 6a, `access::files`):
     /// their own, every one for a viewer who sees all media, and those an item
-    /// they may view uses. A file with no owner is shown through the items
-    /// `file_reference` names. An item is decided by the rule the
+    /// they may view uses. An item is decided by the rule the
     /// item check and search use ([`crate::access::sql::site_rule_sql`], the
     /// group predicate, and the plugins' `tap_item_access` answers on the
     /// rows they may decide) over the request's stages.
@@ -250,9 +249,7 @@ impl MediaViewer {
         let clause = format!(
             " AND (file_managed.media_stage_id IS NULL OR file_managed.media_stage_id = ANY($2)) \
              AND (file_managed.owner_id = $1 \
-             OR (file_managed.media_id IS NOT NULL AND {owned}) \
-             OR (file_managed.media_id IS NULL AND {named}))",
-            named = rule.names(FILE),
+             OR (file_managed.media_id IS NOT NULL AND {owned}))",
         );
         Self {
             viewer_id: viewer.id,
@@ -329,19 +326,6 @@ pub struct FileInfo {
     pub status: FileStatus,
     pub created: i64,
     pub changed: i64,
-
-    /// Alternative text for an image.
-    ///
-    /// `None` means nobody has said what the image shows; `Some("")` means it was
-    /// explicitly marked decorative, which is a real answer and the correct alt
-    /// for an image carrying no information. Templates must not fall back to the
-    /// filename — that is the defect this field exists to fix.
-    ///
-    /// Skipped when absent so a template can tell the two apart: Tera has no
-    /// `is null` test, so a serialized `null` and an empty string would both read
-    /// as falsy. Omitted ⇒ `is undefined`; decorative ⇒ `== ""`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alt_text: Option<String>,
 }
 
 /// Database row for file.
@@ -356,7 +340,6 @@ struct FileRow {
     status: i16,
     created: i64,
     changed: i64,
-    alt_text: Option<String>,
 }
 
 impl From<FileRow> for FileInfo {
@@ -371,7 +354,6 @@ impl From<FileRow> for FileInfo {
             status: FileStatus::from(row.status),
             created: row.created,
             changed: row.changed,
-            alt_text: row.alt_text,
         }
     }
 }
@@ -391,8 +373,6 @@ pub struct StoreFile<'a> {
     pub data: &'a [u8],
     /// `Temporary` for an upload, `Permanent` for a config import.
     pub status: FileStatus,
-    /// Alternative text, `None` when nobody has said.
-    pub alt_text: Option<&'a str>,
     /// Tenant scoping for the storage URI.
     pub tenant_id: Option<Uuid>,
     /// Which metadata policy applies to an image.
@@ -714,7 +694,6 @@ impl FileService {
             mime_type,
             data,
             status: FileStatus::Temporary,
-            alt_text: None,
             tenant_id,
             metadata: MetadataChoice::SiteDefault,
         })
@@ -891,7 +870,6 @@ impl FileService {
         }
 
         let now = chrono::Utc::now().timestamp();
-        let alt_text = file.alt_text.map(|t| t.trim().to_string());
         // An image's upright size, read from its header, for the `width` and
         // `height` its pictures are drawn with.
         let dimensions: Option<(i32, i32)> = file
@@ -904,8 +882,8 @@ impl FileService {
         // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
-            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id, scan_verdict, scan_provider, width, height)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11, $12, $13, $14, $15)
+            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, tenant_id, scan_verdict, scan_provider, width, height)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $10, $11, $12, $13, $14)
             ON CONFLICT (id) DO UPDATE SET
                 filename = EXCLUDED.filename,
                 width = EXCLUDED.width,
@@ -913,16 +891,14 @@ impl FileService {
                 filemime = EXCLUDED.filemime,
                 filesize = EXCLUDED.filesize,
                 status = EXCLUDED.status,
-                alt_text = EXCLUDED.alt_text,
                 scan_verdict = EXCLUDED.scan_verdict,
                 scan_provider = EXCLUDED.scan_provider,
                 changed = EXCLUDED.changed
             WHERE file_managed.tenant_id = EXCLUDED.tenant_id
-              AND ($10
+              AND ($9
                OR file_managed.filename IS DISTINCT FROM EXCLUDED.filename
                OR file_managed.filemime IS DISTINCT FROM EXCLUDED.filemime
-               OR file_managed.status IS DISTINCT FROM EXCLUDED.status
-               OR file_managed.alt_text IS DISTINCT FROM EXCLUDED.alt_text)
+               OR file_managed.status IS DISTINCT FROM EXCLUDED.status)
             "#,
         )
         .bind(file.id)
@@ -933,7 +909,6 @@ impl FileService {
         .bind(file.data.len() as i64)
         .bind(file.status as i16)
         .bind(now)
-        .bind(alt_text)
         .bind(bytes_changed)
         .bind(tenant)
         .bind(scanned.verdict)
@@ -1023,7 +998,7 @@ impl FileService {
     /// List all files.
     pub async fn list(&self) -> Result<Vec<FileInfo>> {
         let rows: Vec<FileRow> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC"
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC"
         )))
         .fetch_all(&self.pool)
         .await
@@ -1035,7 +1010,7 @@ impl FileService {
     /// List files with pagination.
     pub async fn list_paginated(&self, limit: i64, offset: i64) -> Result<Vec<FileInfo>> {
         let rows: Vec<FileRow> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC LIMIT $1 OFFSET $2"
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC LIMIT $1 OFFSET $2"
         )))
         .bind(limit)
         .bind(offset)
@@ -1056,7 +1031,7 @@ impl FileService {
         let rows: Vec<FileRow> = match status {
             Some(s) => {
                 sqlx::query_as(AssertSqlSafe(tenant_scoped(
-                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE status = $1 /*TENANT*/ ORDER BY created DESC LIMIT $2 OFFSET $3"
+                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE status = $1 /*TENANT*/ ORDER BY created DESC LIMIT $2 OFFSET $3"
                 )))
                 .bind(s as i16)
                 .bind(limit)
@@ -1067,7 +1042,7 @@ impl FileService {
             }
             None => {
                 sqlx::query_as(AssertSqlSafe(tenant_scoped(
-                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC LIMIT $1 OFFSET $2"
+                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC LIMIT $1 OFFSET $2"
                 )))
                 .bind(limit)
                 .bind(offset)
@@ -1112,8 +1087,8 @@ impl FileService {
             "created DESC, id DESC"
         };
         let list_sql = format!(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, \
-             alt_text FROM file_managed WHERE 1=1{conditions} \
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed \
+             FROM file_managed WHERE 1=1{conditions} \
              ORDER BY {order_by}, {ties} LIMIT ${} OFFSET ${}",
             n + 1,
             n + 2
@@ -1189,7 +1164,7 @@ impl FileService {
         // values are bound as parameters (never interpolated); the scope's
         // item rule is the query builder's escaped output.
         let mut sql = tenant_scoped(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE 1=1/*TENANT*/",
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE 1=1/*TENANT*/",
         );
         let (filters, mut param_idx) = media_filters(
             status.is_some(),
@@ -1282,7 +1257,7 @@ impl FileService {
     /// Get file info by ID.
     pub async fn get(&self, id: Uuid) -> Result<Option<FileInfo>> {
         let row = sqlx::query_as::<_, FileRow>(AssertSqlSafe(tenant_scoped(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE id = $1 /*TENANT*/"
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE id = $1 /*TENANT*/"
         )))
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1290,33 +1265,6 @@ impl FileService {
         .context("failed to fetch file")?;
 
         Ok(row.map(FileInfo::from))
-    }
-
-    /// Set or clear a file's alternative text.
-    ///
-    /// The two ways of having no alt text are kept distinct, because they mean
-    /// different things to a screen reader:
-    ///
-    /// - `Some("")`, or any whitespace-only value, stores the empty string: the
-    ///   image is explicitly decorative, and `alt=""` is the correct markup for
-    ///   one (WCAG H67).
-    /// - `None` stores NULL: nobody has said what the image shows.
-    ///
-    /// Returns whether a row was updated.
-    pub async fn set_alt_text(&self, id: Uuid, alt_text: Option<&str>) -> Result<bool> {
-        let stored = alt_text.map(|text| text.trim().to_string());
-
-        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
-            "UPDATE file_managed SET alt_text = $1, changed = $2 WHERE id = $3 /*TENANT*/",
-        )))
-        .bind(stored)
-        .bind(chrono::Utc::now().timestamp())
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .context("failed to update file alt text")?;
-
-        Ok(result.rows_affected() > 0)
     }
 
     /// Mark a file as permanent (attached to content).
@@ -1402,8 +1350,8 @@ impl FileService {
     /// committed instead (`import::Run::file_bytes_to_remove`), so a rolled
     /// back import never removes a byte, and a committed one still ends up
     /// with no bytes kept behind a row that no longer exists to gate access
-    /// to them. `file_reference` rows for any item that referenced it
-    /// cascade, as they do for [`Self::delete`].
+    /// to them. An item that names it keeps its
+    /// value, as after [`Self::delete`].
     pub async fn delete_row_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
@@ -1685,7 +1633,7 @@ impl FileService {
         // Get files to delete
         let files: Vec<FileRow> = sqlx::query_as(
             r#"
-            SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text
+            SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed
             FROM file_managed
             WHERE status = $1 AND created < $2
             "#,

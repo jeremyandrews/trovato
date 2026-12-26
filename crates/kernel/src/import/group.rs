@@ -267,6 +267,9 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     .execute(&mut *run.tx)
     .await
     .context("failed to write the group type")?;
+    if old.is_none() {
+        crate::aggregate::media_uses::close_type(&mut run.tx, &name, owner).await?;
+    }
     // Items of this type already stored are groups from now on.
     sqlx::query(
         "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
@@ -629,6 +632,9 @@ async fn write_relationship(run: &mut Run<'_>, t: &GroupType, w: Wanted) -> Resu
             .execute(&mut *run.tx)
             .await
             .context("failed to insert the relationship")?;
+            if w.kind == "content" {
+                crate::aggregate::media_uses::lock_and_sync(&mut run.tx, &[w.target_id]).await?;
+            }
             Outcome::Created
         }
     };

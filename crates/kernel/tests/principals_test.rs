@@ -371,6 +371,35 @@ fn a_deleted_accounts_content_belongs_to_the_deleted_user() {
     });
 }
 
+/// Migrate `pool` to just before the migration that drops `file_reference`
+/// (BG15 part 6b), which the principals migration reads.
+async fn migrate_to_before_the_drop(pool: &sqlx::PgPool) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path())
+        .await
+        .expect("read the migrations");
+    let dropped = migrator
+        .migrations
+        .iter()
+        .find(|m| {
+            m.description
+                .replace(' ', "_")
+                .contains("drop_file_reference")
+        })
+        .map(|m| m.version)
+        .expect("the migration that drops file_reference");
+    migrator.migrations = migrator
+        .migrations
+        .iter()
+        .filter(|m| m.version < dropped)
+        .cloned()
+        .collect();
+    migrator
+        .run(pool)
+        .await
+        .expect("migrate the scratch database");
+}
+
 /// The migration, run again over rows a previous release left behind, on a
 /// database of its own: it rewrites every tenant's rows, so it never runs
 /// against the shared one another test is using.
@@ -378,9 +407,7 @@ fn a_deleted_accounts_content_belongs_to_the_deleted_user() {
 fn the_migration_moves_every_nil_authored_row_to_a_real_account() {
     run_test(async {
         let db = trovato_test_utils::ScratchDb::create("bg95_principals").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate the scratch database");
+        migrate_to_before_the_drop(db.pool()).await;
         let pool = db.pool();
         let nil = Uuid::nil();
         let net = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -538,9 +565,7 @@ fn the_migration_moves_every_nil_authored_row_to_a_real_account() {
 fn the_migration_refuses_a_system_role_a_person_holds() {
     run_test(async {
         let db = trovato_test_utils::ScratchDb::create("bg95_system_role").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate the scratch database");
+        migrate_to_before_the_drop(db.pool()).await;
         let pool = db.pool();
         let tenant = trovato_kernel::models::tenant::Tenant::create(pool, "bg95-held", "bg95-held")
             .await

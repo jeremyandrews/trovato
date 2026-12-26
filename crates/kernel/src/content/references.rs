@@ -8,7 +8,7 @@
 //! whose value, a file id, names the media item that owns the file
 //! (`file_managed.media_id`, [`crate::content::media`]). A file's path embedded
 //! in any field's text (`/files/{path}`, `local://{path}`: an image in a
-//! body, what `file_refs` finds for `file_reference`) names the same media item,
+//! body, what `file_refs` finds) names the same media item,
 //! under the field that holds it. A media item's own source field names the
 //! item itself, so it writes no row.
 //!
@@ -22,6 +22,8 @@
 //!   Live and published. The `item_reference_published` trigger keeps it
 //!   when the source's status changes, whatever writes it; `move_rows` when
 //!   its stage does.
+//! - `public_use` is true on the rows that show their media item's file to
+//!   every visitor, and counted ([`crate::aggregate::media_uses`]).
 //! - No row names its own source, nor an id that is not an item of the
 //!   source's site; `tenant_id` is the source's site. A source written before
 //!   its target exists (an import, where records keep their ids and come in
@@ -126,6 +128,10 @@ pub(crate) struct Held {
     named: BTreeSet<Reference>,
     /// `(field, storage URI)` of each file whose path a field's text embeds.
     embedded: BTreeSet<(String, String)>,
+    /// `(field, id)` of each uuid written anywhere in the value of a field of
+    /// `named` or `embedded`: whether a use names the media item itself, not
+    /// only its file ([`crate::aggregate::media_uses`]), turns on them.
+    written: BTreeSet<Reference>,
 }
 
 impl Held {
@@ -141,9 +147,24 @@ impl Held {
                 );
             }
         }
+        let named = references_in(fields, definitions);
+        let mut written = BTreeSet::new();
+        let using: BTreeSet<&String> = named
+            .iter()
+            .map(|(field, _)| field)
+            .chain(embedded.iter().map(|(field, _)| field))
+            .collect();
+        for field in using {
+            if let Some(value) = fields.get(field) {
+                uuids_written(value, &mut |id| {
+                    written.insert((field.clone(), id));
+                });
+            }
+        }
         Self {
-            named: references_in(fields, definitions),
+            named,
             embedded,
+            written,
         }
     }
 
@@ -158,6 +179,41 @@ impl Held {
     }
 }
 
+/// The uuid the string `s` is, as the file rule reads it
+/// (`access::files::names_uuid`): braces, hyphens, a URN prefix and white space
+/// anywhere in it are left out. More forms than [`ids_in`] takes: a value the
+/// rule would answer otherwise for must not pass as unchanged.
+fn uuid_written(s: &str) -> Option<Uuid> {
+    let s = s.trim();
+    if s.chars().count() > crate::access::files::UUID_TEXT_MAX {
+        return None;
+    }
+    let bare: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '{' | '}' | '-'))
+        .collect::<String>()
+        .to_lowercase()
+        .replace("urn:uuid:", "");
+    // 32 digits: the one form left.
+    (bare.len() == 32)
+        .then(|| bare.parse::<Uuid>().ok())
+        .flatten()
+}
+
+/// Call `found` with every string of `value`, at any depth, that is a uuid.
+fn uuids_written(value: &Value, found: &mut impl FnMut(Uuid)) {
+    match value {
+        Value::String(s) => {
+            if let Some(id) = uuid_written(s) {
+                found(id);
+            }
+        }
+        Value::Array(values) => values.iter().for_each(|v| uuids_written(v, found)),
+        Value::Object(map) => map.values().for_each(|v| uuids_written(v, found)),
+        _ => {}
+    }
+}
+
 /// Make the rows of `source` for one stage exactly what `held` names, in one
 /// statement on `conn`: insert the new ones, delete the gone ones, and set
 /// `source_live_published` on the rest. `stage` is the open stage revision's
@@ -168,6 +224,11 @@ impl Held {
 /// and a file no media item owns names nothing. A reference to the source itself (a media item's own
 /// file), or to an id that is not an item of the source's site, writes no
 /// row.
+///
+/// A row that shows its target's file to every visitor is marked, and the
+/// target's count moves with the marks in a second statement
+/// ([`crate::aggregate::media_uses`]): the caller holds the source's row lock,
+/// and, for the row's own references, its type's (`media_uses::lock_types`).
 ///
 /// # Errors
 ///
@@ -186,14 +247,18 @@ pub(crate) async fn write(
         .iter()
         .map(|(f, uri)| (f.as_str(), uri.as_str()))
         .unzip();
-    sqlx::query(
+    let public = crate::aggregate::media_uses::public_source("s");
+    let named = crate::access::files::names_uuid("s.fields -> w.field", "t.id");
+    let moved: Vec<(Uuid, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH src AS ( \
-             SELECT id, tenant_id, COALESCE($2, stage_id) AS stage_id, \
-                    ($2::uuid IS NULL AND stage_id = $5 AND status = 1) AS published \
-             FROM item WHERE id = $1), \
+             SELECT s.id, s.tenant_id, COALESCE($2, s.stage_id) AS stage_id, s.fields, \
+                    ($2::uuid IS NULL AND s.stage_id = $5 AND s.status = 1) AS published, \
+                    ($2::uuid IS NULL AND {public}) AS public \
+             FROM item s WHERE s.id = $1), \
          wanted AS ( \
              SELECT DISTINCT w.field, t.id AS target_id, s.id AS source_id, s.stage_id, \
-                    s.published, s.tenant_id \
+                    s.published, s.tenant_id, \
+                    CASE WHEN s.public THEN NOT {named} ELSE FALSE END AS public_use \
              FROM src s \
              CROSS JOIN LATERAL ( \
                  SELECT n.field, CASE WHEN n.field = ANY($6) \
@@ -213,15 +278,28 @@ pub(crate) async fn write(
              WHERE r.source_id = s.id AND r.stage_id = s.stage_id \
                AND r.tenant_id = s.tenant_id \
                AND NOT EXISTS (SELECT 1 FROM wanted w \
-                               WHERE w.field = r.field AND w.target_id = r.target_id)) \
-         INSERT INTO item_reference (target_id, source_id, field, stage_id, \
-                                     source_live_published, tenant_id) \
-         SELECT target_id, source_id, field, stage_id, published, tenant_id FROM wanted \
-         ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
-             SET source_live_published = EXCLUDED.source_live_published \
-             WHERE item_reference.source_live_published \
-                   IS DISTINCT FROM EXCLUDED.source_live_published",
-    )
+                               WHERE w.field = r.field AND w.target_id = r.target_id) \
+             RETURNING r.target_id, r.public_use), \
+         was AS ( \
+             SELECT r.target_id, r.field, r.public_use FROM item_reference r \
+             JOIN src s ON r.source_id = s.id AND r.stage_id = s.stage_id), \
+         put AS ( \
+             INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                         source_live_published, tenant_id, public_use) \
+             SELECT target_id, source_id, field, stage_id, published, tenant_id, public_use \
+             FROM wanted \
+             ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
+                 SET source_live_published = EXCLUDED.source_live_published, \
+                     public_use = EXCLUDED.public_use \
+                 WHERE (item_reference.source_live_published, item_reference.public_use) \
+                       IS DISTINCT FROM (EXCLUDED.source_live_published, EXCLUDED.public_use) \
+             RETURNING target_id, field, public_use) \
+         SELECT target_id, -1::bigint FROM gone WHERE public_use \
+         UNION ALL \
+         SELECT p.target_id, CASE WHEN p.public_use THEN 1 ELSE -1 END::bigint FROM put p \
+         LEFT JOIN was w ON w.target_id = p.target_id AND w.field = p.field \
+         WHERE p.public_use <> COALESCE(w.public_use, FALSE)",
+    )))
     .bind(source)
     .bind(stage)
     .bind(&fields)
@@ -230,16 +308,17 @@ pub(crate) async fn write(
     .bind(file_fields)
     .bind(&embedded_in)
     .bind(&uris)
-    .execute(conn)
+    .fetch_all(&mut *conn)
     .await
     .context("failed to write the item's references")?;
-    Ok(())
+    crate::aggregate::media_uses::apply_moves(conn, &moved).await
 }
 
 /// Move the rows items `sources` hold on stage `from` to stage `to`, as their
 /// rows move (a publish of items made in a stage, a workflow move), with
 /// `source_live_published` from each item as it is now. A row `to` already
-/// has is kept and updated.
+/// has is kept and updated. The items' public uses are marked and counted again
+/// ([`crate::aggregate::media_uses`]).
 ///
 /// # Errors
 ///
@@ -253,26 +332,29 @@ pub(crate) async fn move_rows(
     if from == to {
         return Ok(());
     }
-    sqlx::query(
+    let gone: Vec<(Uuid, i64)> = sqlx::query_as(
         "WITH moved AS ( \
              DELETE FROM item_reference WHERE source_id = ANY($1) AND stage_id = $2 \
-             RETURNING target_id, source_id, field, tenant_id) \
+             RETURNING target_id, source_id, field, tenant_id, public_use), \
+         put AS ( \
          INSERT INTO item_reference (target_id, source_id, field, stage_id, \
                                      source_live_published, tenant_id) \
          SELECT m.target_id, m.source_id, m.field, $3, \
                 ($3 = $4 AND i.stage_id = $4 AND i.status = 1), m.tenant_id \
          FROM moved m JOIN item i ON i.id = m.source_id AND i.tenant_id = m.tenant_id \
          ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
-             SET source_live_published = EXCLUDED.source_live_published",
+             SET source_live_published = EXCLUDED.source_live_published) \
+         SELECT target_id, -1::bigint FROM moved WHERE public_use",
     )
     .bind(sources)
     .bind(from)
     .bind(to)
     .bind(LIVE_STAGE_ID)
-    .execute(conn)
+    .fetch_all(&mut *conn)
     .await
     .context("failed to move the items' references")?;
-    Ok(())
+    crate::aggregate::media_uses::apply_moves(conn, &gone).await?;
+    crate::aggregate::media_uses::sync(conn, sources).await
 }
 
 /// Delete the rows of `sources` on `stage`: the stage's revisions of them
@@ -421,19 +503,27 @@ pub(crate) async fn rewrite(
     ids: &[Uuid],
     reference_types_only: bool,
 ) -> Result<()> {
-    for holder in holders(conn, ids, reference_types_only).await? {
+    let holders = holders(conn, ids, reference_types_only).await?;
+    if !holders.is_empty() {
+        let ids: Vec<Uuid> = holders.iter().map(|h| h.id).collect();
+        crate::aggregate::media_uses::lock_types(conn, &ids).await?;
+    }
+    for holder in holders {
         // Rows of a stage the item has no open revision on go.
         let stages: Vec<Uuid> = holder.versions.iter().filter_map(|(s, _)| *s).collect();
-        sqlx::query(
-            "DELETE FROM item_reference r USING item i \
-             WHERE r.source_id = $1 AND i.id = r.source_id \
-               AND r.stage_id <> i.stage_id AND NOT r.stage_id = ANY($2)",
+        let gone: Vec<(Uuid, i64)> = sqlx::query_as(
+            "WITH gone AS (DELETE FROM item_reference r USING item i \
+                 WHERE r.source_id = $1 AND i.id = r.source_id \
+                   AND r.stage_id <> i.stage_id AND NOT r.stage_id = ANY($2) \
+                 RETURNING r.target_id, r.public_use) \
+             SELECT target_id, -1::bigint FROM gone WHERE public_use",
         )
         .bind(holder.id)
         .bind(&stages)
-        .execute(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
         .context("failed to delete the item's stale references")?;
+        crate::aggregate::media_uses::apply_moves(conn, &gone).await?;
         for (stage, held) in &holder.versions {
             write(conn, holder.id, *stage, held, &holder.files).await?;
         }
@@ -441,72 +531,34 @@ pub(crate) async fn rewrite(
     Ok(())
 }
 
-/// Add the rows of items `ids` to the media items that own `files`, each `(id,
-/// storage URI)`, inside the transaction on `conn` that gave the files their
-/// owners: one row for each field, on the row and on each open stage revision,
-/// that names or embeds one of them. A file with no owner before had no rows,
-/// so none is deleted and nothing else the items hold is touched. At most
-/// [`REBUILD_BATCH`] items are read at a time, and each batch is one write,
-/// however many items use the files.
-///
-/// # Errors
-///
-/// A statement's failure.
-pub(crate) async fn add_owned(
-    conn: &mut PgConnection,
-    ids: &[Uuid],
-    files: &[(Uuid, &str)],
-) -> Result<()> {
-    for chunk in ids.chunks(REBUILD_BATCH_SIZE) {
-        let (mut sources, mut stages, mut fields, mut named) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for holder in holders(conn, chunk, false).await? {
-            for (stage, held) in &holder.versions {
-                for (file, uri) in files {
-                    let attached = held
-                        .named
-                        .iter()
-                        .filter(|(field, id)| id == file && holder.files.contains(field))
-                        .map(|(field, _)| field);
-                    let embedded = held
-                        .embedded
-                        .iter()
-                        .filter(|(_, held)| held == uri)
-                        .map(|(field, _)| field);
-                    for field in attached.chain(embedded) {
-                        sources.push(holder.id);
-                        stages.push(*stage);
-                        fields.push(field.clone());
-                        named.push(*file);
-                    }
-                }
-            }
-        }
-        if sources.is_empty() {
-            continue;
-        }
-        sqlx::query(
-            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
-                                         source_live_published, tenant_id) \
-             SELECT DISTINCT f.media_id, i.id, n.field, COALESCE(n.stage, i.stage_id), \
-                    (n.stage IS NULL AND i.stage_id = $5 AND i.status = 1), i.tenant_id \
-             FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::uuid[]) \
-                  AS n(source, stage, field, file) \
-             JOIN item i ON i.id = n.source \
-             JOIN file_managed f ON f.id = n.file AND f.tenant_id = i.tenant_id \
-             WHERE f.media_id IS NOT NULL AND f.media_id <> i.id \
-             ON CONFLICT (target_id, source_id, field, stage_id) DO NOTHING",
-        )
-        .bind(&sources)
-        .bind(&stages)
-        .bind(&fields)
-        .bind(&named)
-        .bind(LIVE_STAGE_ID)
-        .execute(&mut *conn)
-        .await
-        .context("failed to write the references to the files' media items")?;
-    }
-    Ok(())
+/// The values of the item row `item` name the file row `file`, by its id or its
+/// address, as SQL: which of the files of a media item it uses (a media item
+/// also owns the files of its earlier revisions). As `file_refs` reads them: the
+/// id in any form a uuid is written in, and the whole of the path after
+/// `local://` or `/files/`, so a path another one begins with, or ends with, is
+/// not named by it. Constant SQL.
+pub(crate) fn names_file(item: &str, file: &str) -> String {
+    let path = format!("substr({file}.uri, length('local://') + 1)");
+    format!(
+        "({by_id} OR CASE WHEN strpos({item}.fields::text, {path}) > 0 \
+              AND {path} ~ '^[A-Za-z0-9/_.~-]+$' \
+          THEN {item}.fields::text ~ ('(local://|/files/)' || replace({path}, '.', '\\.') \
+                                      || '([^A-Za-z0-9/_.~-]|$)') \
+          ELSE FALSE END)",
+        by_id = crate::access::files::names_uuid(&format!("{item}.fields"), &format!("{file}.id")),
+    )
+}
+
+/// The `FROM` and `WHERE` of the files `f` the item row `item` uses now, on its
+/// own stage, or holds as their media item, as SQL. Constant SQL.
+pub(crate) fn files_of(item: &str) -> String {
+    format!(
+        "FROM (SELECT {item}.id AS media UNION SELECT fu.target_id FROM item_reference fu \
+               WHERE fu.source_id = {item}.id AND fu.stage_id = {item}.stage_id) fm \
+         JOIN file_managed f ON f.media_id = fm.media AND f.tenant_id = {item}.tenant_id \
+         WHERE {}",
+        names_file(item, "f")
+    )
 }
 
 /// Write again the references of the items `ids` a run of writes stored
@@ -625,6 +677,39 @@ mod tests {
         ]
     }
 
+    /// An id written beside a file's address changes what is held in every form
+    /// the file rule reads one in, so a write that adds it is never taken for
+    /// one that changes nothing.
+    #[test]
+    fn an_id_the_file_rule_reads_is_held_in_every_form() {
+        let id = Uuid::now_v7();
+        let (plain, bare) = (id.to_string(), id.simple().to_string());
+        let held = |beside: &str| {
+            let value = json!({ "field_plain": ["/files/a/b.png", beside] });
+            Held::of(&value, &definitions())
+        };
+        let without = held("");
+        for form in [
+            plain.clone(),
+            plain.to_uppercase(),
+            bare.clone(),
+            format!("{{{plain}}}"),
+            format!("urn:uuid:{plain}"),
+            format!("{} {}", &plain[..9], &plain[9..]),
+            format!("\t{}\n{}", &bare[..5], &bare[5..]),
+        ] {
+            assert_ne!(held(&form), without, "{form:?}");
+            assert_eq!(held(&form), held(&plain), "{form:?}");
+        }
+        for other in [
+            "not an id".to_string(),
+            format!("see {plain}"),
+            "7".repeat(80),
+        ] {
+            assert_eq!(held(&other), without, "{other:?}");
+        }
+    }
+
     #[test]
     fn every_stored_shape_of_a_reference_names_its_item_once() {
         let a = Uuid::now_v7();
@@ -667,6 +752,25 @@ mod tests {
         assert!(held.embeds_files());
         assert!(Held::of(&json!({ "field_plain": "no path" }), &definitions()).is_empty());
         assert!(Held::of(&Value::Null, &definitions()).is_empty());
+    }
+
+    #[test]
+    fn a_uuid_beside_a_files_path_is_a_change_of_what_is_held() {
+        let id = Uuid::now_v7();
+        let held = |also: Value| {
+            Held::of(
+                &json!({ "blocks": [{ "url": "/files/a.png" }, also],
+                         "field_plain": id.to_string() }),
+                &definitions(),
+            )
+        };
+        let named = held(json!({ "media": format!(" {{{id}}} ") }));
+        assert_eq!(
+            named.written,
+            BTreeSet::from([("blocks".to_string(), id)]),
+            "a field that uses nothing is not read"
+        );
+        assert_ne!(named, held(json!("no id")));
     }
 
     #[test]
