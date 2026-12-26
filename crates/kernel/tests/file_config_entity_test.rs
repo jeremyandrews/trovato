@@ -29,6 +29,15 @@ use uuid::Uuid;
 /// A minimal PDF: what `infer` recognizes as `application/pdf`.
 const PDF: &[u8] = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
 
+/// A 1x1 PNG, so uploads pass the magic-byte check.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
 struct SetDir(PathBuf);
 
 impl SetDir {
@@ -124,7 +133,10 @@ fn a_config_set_ships_a_file_an_item_serves() {
         assert_eq!(file.status, FileStatus::Permanent);
         assert_eq!(file.filename, "programme.pdf");
         assert_eq!(file.filemime, "application/pdf");
-        assert_eq!(file.alt_text.as_deref(), Some("Conference programme"));
+        assert!(
+            media_of(app, file_id).await.is_some(),
+            "the file belongs to a media item"
+        );
         assert_eq!(
             app.state.files().storage().read(&file.uri).await.unwrap(),
             PDF
@@ -139,6 +151,69 @@ fn a_config_set_ships_a_file_an_item_serves() {
         );
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(body.as_ref(), PDF);
+    });
+}
+
+/// The media item that owns `file`: its id and fields.
+async fn media_of(app: &TestApp, file: Uuid) -> Option<(Uuid, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT m.id, m.fields FROM file_managed f JOIN item m ON m.id = f.media_id WHERE f.id = $1",
+    )
+    .bind(file)
+    .fetch_optional(&app.db)
+    .await
+    .unwrap()
+}
+
+/// The `alt_text` a set gives an image is its media item's text, and is what
+/// an export writes back. It is a start, not an instruction: importing the set
+/// again leaves words an editor has given the media item since.
+#[test]
+fn a_shipped_images_alternative_text_is_its_media_items() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_type().await;
+        let (file_id, item_id) = (Uuid::now_v7(), Uuid::now_v7());
+        let set = SetDir::new("alt");
+        set.write(
+            &format!("file.{file_id}.yml"),
+            file_yaml(file_id, "stage.png", "image/png", "files/stage.png").as_bytes(),
+        );
+        set.write("files/stage.png", PNG);
+        set.write(
+            &format!("item.{item_id}.yml"),
+            item_yaml(item_id, file_id).as_bytes(),
+        );
+        import(app, set.path()).await.expect("the set imports");
+
+        let (media, fields) = media_of(app, file_id).await.expect("a media item");
+        assert_eq!(fields["alt"], "Conference programme");
+        let exported = app
+            .config_storage()
+            .load(
+                trovato_kernel::config_storage::entity_types::FILE,
+                &file_id.to_string(),
+            )
+            .await
+            .unwrap()
+            .expect("the file is exported");
+        assert_eq!(
+            serde_json::to_value(&exported).unwrap()["data"]["alt_text"],
+            "Conference programme"
+        );
+
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"alt\": \"The main stage\"}' WHERE id = $1",
+        )
+        .bind(media)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        import(app, set.path())
+            .await
+            .expect("the set imports again");
+        let (again, fields) = media_of(app, file_id).await.expect("a media item");
+        assert_eq!((again, &fields["alt"]), (media, &"The main stage".into()));
     });
 }
 

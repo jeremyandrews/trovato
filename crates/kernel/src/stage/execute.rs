@@ -905,8 +905,9 @@ async fn publish_revisions(
             items.len()
         );
     }
-    // Each item's file references follow its published fields, as on any
-    // save; a type's field definitions are read once for the batch.
+    // A file a published version holds has a media item, as after any save (the
+    // save in the stage gave it one; an item deleted since may have been it); a
+    // type's field definitions are read once for the batch.
     let mut definitions = HashMap::new();
     for row in &rows {
         let id: Uuid = row.get("id");
@@ -918,7 +919,19 @@ async fn publish_revisions(
         }
         let refs =
             crate::content::file_refs::extract_file_references(&fields, &definitions[&item_type]);
-        crate::content::file_refs::sync_item_file_references(tx, id, &refs).await?;
+        crate::content::media::adopt_files(
+            tx,
+            crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &fields,
+            },
+            &refs.ids,
+            &refs.uris,
+            None,
+            None,
+        )
+        .await?;
     }
     // From now on these revisions are Live history, published now.
     sqlx::query(

@@ -279,14 +279,15 @@ fn a_media_page_puts_the_caption_and_credit_in_one_figcaption_under_the_image() 
 }
 
 #[test]
-fn an_empty_alt_text_falls_back_to_the_files_alt_text_then_to_nothing() {
+fn an_empty_alt_text_falls_back_to_the_words_of_the_files_own_media_item_then_to_nothing() {
     run_test(async {
         let app = shared_app().await;
         let tag = suffix();
         let media_type = format!("b498_fall_{tag}");
         put_media_type(app, &media_type).await;
         let file = upload(app, &format!("fall-{tag}.png"), "image/png", &small_png()).await;
-        let sql = "UPDATE file_managed SET alt_text = $2 WHERE id = $1";
+        let sql = "UPDATE item SET fields = fields || jsonb_build_object('alt', $2::text) \
+                   WHERE id = (SELECT media_id FROM file_managed WHERE id = $1)";
         let page_with_file_alt = |alt: Option<&'static str>, key: &'static str| {
             let media_type = media_type.clone();
             async move {
@@ -306,11 +307,12 @@ fn an_empty_alt_text_falls_back_to_the_files_alt_text_then_to_nothing() {
                 alts(article(&get_page(app, id, key).await))
             }
         };
+        // The first item to use the file gives it its media item.
+        assert_eq!(page_with_file_alt(None, "b498_fa2").await, [""]);
         assert_eq!(
             page_with_file_alt(Some("From the file"), "b498_fa1").await,
             ["From the file"]
         );
-        assert_eq!(page_with_file_alt(None, "b498_fa2").await, [""]);
     });
 }
 

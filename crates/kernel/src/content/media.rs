@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
 use tokio_stream::StreamExt;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
@@ -471,7 +471,7 @@ struct ManagedFileWithTenant {
 }
 
 /// What a writer hands an item model write so it runs [`adopt_files`] in its
-/// transaction, beside the file references the write records: the store the
+/// transaction, with the files the write holds: the store the
 /// files' bytes are in, and the media settings of the item's own type.
 #[derive(Clone, Copy)]
 pub struct Adoption<'a> {
@@ -493,7 +493,7 @@ impl Adoption<'_> {
         item: ItemRow<'_>,
         refs: &crate::content::file_refs::FileReferences,
     ) -> Result<Vec<Uuid>> {
-        adopt_files(conn, item, &refs.ids, self.storage, self.media).await
+        adopt_files(conn, item, &refs.ids, &refs.uris, self.storage, self.media).await
     }
 }
 
@@ -535,6 +535,62 @@ struct MediaType {
     source: &'static MediaSource,
 }
 
+/// The source of the default media type for files of `mime`: the image, video
+/// or audio source for a file of that family, else the one that takes any.
+fn default_source(mime: &str) -> &'static MediaSource {
+    SOURCES
+        .iter()
+        .filter_map(|s| s.accepts(mime).map(|rank| (rank, s)))
+        .max_by_key(|(rank, _)| *rank)
+        .map_or(&SOURCES[0], |(_, s)| s)
+}
+
+/// The network's media types, by name. One statement.
+async fn stored_types(conn: &mut PgConnection) -> Result<Vec<MediaType>> {
+    let rows: Vec<(String, Value)> =
+        sqlx::query_as("SELECT type, settings FROM item_type WHERE kind = $1 ORDER BY type")
+            .bind(MEDIA_KIND)
+            .fetch_all(conn)
+            .await
+            .context("failed to read the media types")?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(name, settings)| {
+            let settings = check_type_settings(&name, &settings).ok()?;
+            let source = settings.source()?;
+            Some(MediaType {
+                name,
+                settings,
+                source,
+            })
+        })
+        .collect())
+}
+
+/// The media types `files` may be adopted into: those the network has, with the
+/// default type made first for each family of file that has none.
+async fn types_for(conn: &mut PgConnection, files: &[&ManagedFile]) -> Result<Vec<MediaType>> {
+    let types = stored_types(conn).await?;
+    let missing: BTreeSet<&'static str> = files
+        .iter()
+        .map(|f| default_source(&f.filemime))
+        .filter(|source| !types.iter().any(|t| t.source.id == source.id))
+        .map(|source| source.default_type)
+        .collect();
+    if missing.is_empty() {
+        return Ok(types);
+    }
+    for family in missing {
+        let made: String = sqlx::query_scalar("SELECT media_type_ensure($1)")
+            .bind(family)
+            .fetch_one(&mut *conn)
+            .await
+            .context("failed to make a default media type")?;
+        info!(media_type = %made, "media: the default media type a file needs is there");
+    }
+    stored_types(conn).await
+}
+
 /// The media type a file of `mime` is adopted into: the type whose source
 /// accepts the MIME type most closely (an exact type, then its family, then
 /// any), the source's default type first among equals, then by name; else
@@ -553,6 +609,102 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
         })
         .map(|(_, t)| t)
         .or_else(|| types.iter().find(|t| t.name == FALLBACK_TYPE))
+}
+
+/// The fields that hold a media item's alternative text, in the order they are
+/// read: `alt`, and what the old type `media` calls it.
+const ALT_FIELDS: [&str; 2] = ["alt", "field_alt_text"];
+
+/// What the media item row `alias` says its picture shows, as SQL: its words;
+/// `''` when it is marked decorative; NULL when nobody has said. An empty text
+/// and NULL are told apart because a screen reader must be. Constant SQL.
+pub(crate) fn alt_sql(alias: &str) -> String {
+    let words = ALT_FIELDS.map(|field| {
+        format!(
+            "NULLIF(btrim(CASE jsonb_typeof({alias}.fields -> '{field}') \
+             WHEN 'object' THEN {alias}.fields -> '{field}' ->> 'value' \
+             ELSE {alias}.fields ->> '{field}' END), '')"
+        )
+    });
+    format!(
+        "COALESCE({}, CASE WHEN {alias}.fields ->> 'decorative' IN ('true', '1') THEN '' END)",
+        words.join(", ")
+    )
+}
+
+/// What the media item of the file `file` says it shows ([`alt_sql`]), for a
+/// config export; `None` for a file with no media item.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn alt_of(pool: &sqlx::PgPool, file: Uuid) -> Result<Option<String>> {
+    let alt: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM file_managed f JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+         WHERE f.id = $1",
+        alt_sql("m")
+    )))
+    .bind(file)
+    .fetch_optional(pool)
+    .await
+    .context("failed to read a file's alternative text")?;
+    Ok(alt.flatten())
+}
+
+/// Give the media item that owns the file `file` the alternative text `alt`,
+/// in a revision of its own, when it says nothing yet: not when it has words,
+/// nor when it is marked decorative. An empty `alt` marks it decorative. A file
+/// with no owner, or whose media type has no field for the text, is left.
+/// Returns whether it was written.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn give_alt(conn: &mut PgConnection, file: Uuid, alt: &str) -> Result<bool> {
+    let row: Option<(Uuid, Value, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT m.id, m.fields, COALESCE(t.settings -> 'fields', '[]'::jsonb) \
+         FROM file_managed f JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+         JOIN item_type t ON t.type = m.type WHERE f.id = $1 AND {} IS NULL FOR UPDATE OF m",
+        alt_sql("m")
+    )))
+    .bind(file)
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to read the file's media item")?;
+    let Some((media, Value::Object(mut fields), Value::Array(definitions))) = row else {
+        return Ok(false);
+    };
+    let has = |name: &str| {
+        definitions
+            .iter()
+            .any(|d| d.get("field_name").and_then(Value::as_str) == Some(name))
+    };
+    let words = alt.trim();
+    let (field, value) = match ALT_FIELDS.into_iter().find(|f| has(f)) {
+        Some(field) if !words.is_empty() => (field, Value::from(words)),
+        Some(_) if has("decorative") => ("decorative", Value::from(true)),
+        _ => return Ok(false),
+    };
+    fields.insert(field.to_string(), value);
+    // A revision when the item has one: config import writes items without.
+    sqlx::query(
+        "WITH rev AS (INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                 created, log, tenant_id, retention_days) \
+             SELECT $2, id, author_id, title, status, $3, $4, 'Alternative text of the file', \
+                    tenant_id, retention_days \
+             FROM item WHERE id = $1 AND current_revision_id IS NOT NULL RETURNING id) \
+         UPDATE item SET fields = $3, changed = $4, \
+             current_revision_id = COALESCE((SELECT id FROM rev), current_revision_id) \
+         WHERE id = $1",
+    )
+    .bind(media)
+    .bind(Uuid::now_v7())
+    .bind(Value::Object(fields))
+    .bind(chrono::Utc::now().timestamp())
+    .execute(conn)
+    .await
+    .context("failed to write the media item's alternative text")?;
+    Ok(true)
 }
 
 /// The cache tags ([`crate::edge_cache::tags::file_tag`]) of the files that
@@ -635,37 +787,38 @@ pub async fn may_use_page(
         .context("page through the media the viewer may use")
 }
 
-/// Give every file of `file_ids` that `item` attaches through a `File` value,
-/// and that no media item owns, a media item that owns it, inside the write's
-/// transaction on `conn`, after the item's row is written and before its
-/// side effects ([`crate::content::item_write::apply_row_effects`]).
+/// Give every file `item` uses that no media item owns a media item that owns
+/// it, inside the write's transaction on `conn`, after the item's row is
+/// written and before its side effects
+/// ([`crate::content::item_write::apply_row_effects`]), which index the use.
 ///
-/// `file_ids` are the `File` values of the write (what
-/// `file_refs::extract_file_references` found), and `media` the
-/// `settings.media` of the item's type when it is a media type. A file
-/// another site holds, or that a media item owns already, is left as it is:
-/// a file is owned once. On a media item, the files of its own source field
-/// become its own, and one another media item owns already refuses the
-/// write, unless an earlier revision of the item holds it: two old `media`
+/// `file_ids` are the `File` values of the write and `file_uris` the storage
+/// addresses its texts embed (what `file_refs::extract_file_references`
+/// found), and `media` the `settings.media` of the item's type when it is a
+/// media type. A file another site holds, or that a media item owns already, is
+/// left as it is: a file is owned once. On a media item, the files of its own
+/// source field become its own, and one another media item owns already refuses
+/// the write, unless an earlier revision of the item holds it: two old `media`
 /// items could share a file, the files move gave it to one of them, and the
-/// other keeps showing it and is still saved. Any other file gets a new media item: of the media type whose
-/// source accepts its MIME type most closely, unpublished, on Live, authored
-/// by the file's uploader, titled from the file name, in the item's site and
-/// language, with its source field and metadata written, a `file_reference`
-/// row of its own, and a revision when the item has one. A file no media
-/// type accepts (none is installed: the `trovato_media` plugin is not
-/// enabled) stays unowned, and is logged as a warning when media types
-/// exist.
+/// other keeps showing it and is still saved. Any other file gets a new media
+/// item: of the media type whose source accepts its MIME type most closely,
+/// unpublished, on Live, authored by the file's uploader, titled from the file
+/// name, in the item's site and language, with its source field and metadata
+/// written, and a revision when the item has one. Where the network has no media
+/// type for the file's family (the `trovato_media` plugin was never enabled,
+/// say) its default type is made first (`media_type_ensure`), so a file an
+/// item uses is never without an owner, who says who may read it.
+///
+/// An owned file is permanent: the cleanup of temporary uploads leaves it.
 ///
 /// When a media item is made, the item's references are written again from
 /// what it holds now (`references::rewrite`), so the
 /// index names the new media item even when the write left the item's
-/// values as they were (a file attached before media were items).
+/// values as they were (a file whose media item was deleted).
 ///
-/// No statement runs when `file_ids` is empty; otherwise one locks the
-/// unowned files (`FOR NO KEY UPDATE`: the file reference a write inserts
-/// first holds a key share lock on the file, which this does not wait on,
-/// so two writes attaching one file queue here rather than deadlock), one
+/// No statement runs when the write holds no file; otherwise one locks the
+/// unowned files (`FOR NO KEY UPDATE`, so two writes that take one file queue
+/// here: the second finds it owned, and its references name that owner), one
 /// checks a media item's own files, and when any file is unowned, one reads
 /// the media types and one writes each new media item with its revision and
 /// the file's owner.
@@ -681,10 +834,11 @@ pub async fn adopt_files(
     conn: &mut PgConnection,
     item: ItemRow<'_>,
     file_ids: &[Uuid],
+    file_uris: &[String],
     storage: Option<&dyn FileStorage>,
     media: Option<&MediaTypeSettings>,
 ) -> Result<Vec<Uuid>> {
-    if file_ids.is_empty() {
+    if file_ids.is_empty() && file_uris.is_empty() {
         return Ok(Vec::new());
     }
     // Locked, so a concurrent write of the same file waits here and then
@@ -692,13 +846,15 @@ pub async fn adopt_files(
     let unowned: Vec<ManagedFile> = sqlx::query_as(
         "SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri \
          FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
-         WHERE f.id = ANY($2) AND f.media_id IS NULL ORDER BY f.id FOR NO KEY UPDATE OF f",
+         WHERE (f.id = ANY($2) OR f.uri = ANY($3)) AND f.media_id IS NULL \
+         ORDER BY f.id FOR NO KEY UPDATE OF f",
     )
     .bind(item.id)
     .bind(file_ids)
+    .bind(file_uris)
     .fetch_all(&mut *conn)
     .await
-    .context("failed to read the files the item attaches")?;
+    .context("failed to read the files the item uses")?;
 
     // A media item's own source field files are its own, and never another
     // media item's: read after the lock above, so a concurrent claim of the
@@ -744,26 +900,6 @@ pub async fn adopt_files(
     if unowned.is_empty() {
         return Ok(Vec::new());
     }
-    let rows: Vec<(String, Value)> =
-        sqlx::query_as("SELECT type, settings FROM item_type WHERE kind = $1 ORDER BY type")
-            .bind(MEDIA_KIND)
-            .fetch_all(&mut *conn)
-            .await
-            .context("failed to read the media types")?;
-    let installed = rows.len();
-    let types: Vec<MediaType> = rows
-        .into_iter()
-        .filter_map(|(name, settings)| {
-            let settings = check_type_settings(&name, &settings).ok()?;
-            let source = settings.source()?;
-            Some(MediaType {
-                name,
-                settings,
-                source,
-            })
-        })
-        .collect();
-
     let mine: Vec<Uuid> = unowned
         .iter()
         .filter(|f| own.contains(&f.id))
@@ -771,30 +907,30 @@ pub async fn adopt_files(
         .collect();
     if !mine.is_empty() {
         sqlx::query(
-            "UPDATE file_managed SET media_id = $1 WHERE id = ANY($2) AND media_id IS NULL",
+            "UPDATE file_managed SET media_id = $1, status = $3 \
+             WHERE id = ANY($2) AND media_id IS NULL",
         )
         .bind(item.id)
         .bind(&mine)
+        .bind(FileStatus::Permanent as i16)
         .execute(&mut *conn)
         .await
         .context("failed to give the media item its files")?;
     }
 
+    let others: Vec<&ManagedFile> = unowned.iter().filter(|f| !own.contains(&f.id)).collect();
+    if others.is_empty() {
+        return Ok(Vec::new());
+    }
+    let types = types_for(conn, &others).await?;
     let mut made = Vec::new();
-    for file in unowned.iter().filter(|f| !own.contains(&f.id)) {
-        let Some(media_type) = type_for(&types, &file.filemime) else {
-            // With no media type at all, media are not in use on this site
-            // (`trovato_media` is not enabled): a file stays a plain file.
-            if installed == 0 {
-                debug!(file = %file.id, "media: no media type is installed");
-            } else {
-                warn!(
-                    file = %file.id, mime = %file.filemime,
-                    "media: no media type accepts the attached file, which stays unowned"
-                );
-            }
-            continue;
-        };
+    for file in others {
+        let media_type = type_for(&types, &file.filemime).with_context(|| {
+            format!(
+                "no media type takes file {} of type {}",
+                file.id, file.filemime
+            )
+        })?;
         let mut fields = Map::new();
         fields.insert(
             media_type.settings.source_field.clone(),
@@ -805,30 +941,34 @@ pub async fn adopt_files(
         let revision = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let title: String = file.filename.chars().take(255).collect();
-        // One statement: the media item on Live, its own file reference, and
-        // the file's owner, all in the item's site; with a revision when
-        // the item has one (config import writes items without).
+        // One statement: the media item on Live and the file's owner, both in
+        // the item's site; with a revision when the item has one (config
+        // import writes items without). Its author is the uploader, or the
+        // site's `system` account when the uploader is not an account of the
+        // site: content names an author of its own site.
         let written = sqlx::query(
-            "WITH src AS (SELECT language, tenant_id, current_revision_id IS NOT NULL AS revised \
-                         FROM item WHERE id = $1), \
+            "WITH src AS (SELECT i.language, i.tenant_id, i.current_revision_id IS NOT NULL AS revised, \
+                                CASE WHEN $6 = '00000000-0000-0000-0000-000000000000'::uuid \
+                                       OR EXISTS (SELECT 1 FROM users u \
+                                                  WHERE u.id = $6 AND u.tenant_id = i.tenant_id) \
+                                     THEN $6 \
+                                     ELSE (SELECT s.id FROM users s WHERE s.tenant_id = i.tenant_id \
+                                           AND s.service_kind = 'system') END AS author \
+                         FROM item i WHERE i.id = $1), \
              made AS ( \
                  INSERT INTO item (id, current_revision_id, type, title, author_id, status, \
                                    created, changed, promote, sticky, fields, stage_id, language, \
                                    item_group_id, tenant_id, retention_days) \
-                 SELECT $2, CASE WHEN src.revised THEN $3::uuid END, $4, $5, $6, 0, $7, $7, \
+                 SELECT $2, CASE WHEN src.revised THEN $3::uuid END, $4, $5, src.author, 0, $7, $7, \
                         0, 0, $8, $9, src.language, $2, src.tenant_id, \
-                        (SELECT data_retention_days FROM users WHERE id = $6) \
-                 FROM src RETURNING id, tenant_id, retention_days), \
+                        (SELECT data_retention_days FROM users WHERE id = src.author) \
+                 FROM src RETURNING id, tenant_id, author_id, retention_days), \
              rev AS ( \
                  INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
                                             created, log, tenant_id, retention_days) \
-                 SELECT $3, made.id, $6, $5, 0, $8, $7, 'Made for an attached file', \
+                 SELECT $3, made.id, made.author_id, $5, 0, $8, $7, 'Made for an attached file', \
                         made.tenant_id, made.retention_days \
-                 FROM made, src WHERE src.revised RETURNING item_id), \
-             referenced AS ( \
-                 INSERT INTO file_reference (file_id, item_id, tenant_id) \
-                 SELECT $10, made.id, made.tenant_id FROM made \
-                 ON CONFLICT DO NOTHING RETURNING item_id) \
+                 FROM made, src WHERE src.revised RETURNING item_id) \
              UPDATE file_managed SET media_id = $2, status = $11, changed = $7 \
              WHERE id = $10 AND media_id IS NULL AND EXISTS (SELECT 1 FROM made)",
         )
@@ -852,38 +992,8 @@ pub async fn adopt_files(
         }
         made.push(id);
     }
-    // The items whose references change with the files' new owner: this one,
-    // whose `File` values name the media items just made, whether or not the
-    // write changed them; and every other item that holds one of the files in
-    // its text, whose readers were served it as a file with no owner and are
-    // now served it through that owner. An item saved at the same moment that
-    // takes one of the files for the first time has either committed, and is
-    // seen here, or waits for this transaction and then finds the owner
-    // (`file_refs::sync_item_file_references` locks the file).
-    let mut owned = mine;
     if !made.is_empty() {
         debug!(item = %item.id, count = made.len(), "media: made media items for attached files");
-        owned.extend(unowned.iter().map(|f| f.id));
-    }
-    let users: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT fr.item_id FROM file_reference fr JOIN file_managed f ON f.id = fr.file_id \
-         WHERE fr.file_id = ANY($1) AND f.media_id IS NOT NULL \
-           AND fr.item_id <> f.media_id AND fr.item_id <> $2 ORDER BY fr.item_id",
-    )
-    .bind(&owned)
-    .bind(item.id)
-    .fetch_all(&mut *conn)
-    .await
-    .context("failed to read the items that already use the files")?;
-    if !users.is_empty() {
-        let files: Vec<(Uuid, &str)> = unowned
-            .iter()
-            .filter(|f| owned.contains(&f.id))
-            .map(|f| (f.id, f.uri.as_str()))
-            .collect();
-        crate::content::references::add_owned(conn, &users, &files).await?;
-    }
-    if !made.is_empty() {
         crate::content::references::rewrite(conn, &[item.id], false).await?;
     }
     Ok(made)

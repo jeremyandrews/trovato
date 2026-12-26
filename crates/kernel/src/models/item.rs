@@ -656,9 +656,6 @@ impl Item {
             .await
             .context("failed to update item with revision id")?;
 
-        if let Some(refs) = refs {
-            crate::content::file_refs::sync_item_file_references(tx, item_id, refs).await?;
-        }
         if let Some(group) = group {
             group.write(tx, item_id).await?;
         }
@@ -883,9 +880,6 @@ impl Item {
             crate::content::references::move_rows(tx, &[id], current.stage_id, stage_id).await?;
         }
 
-        if let Some(refs) = refs {
-            crate::content::file_refs::sync_item_file_references(tx, id, refs).await?;
-        }
         // What decides whether the row is listed under its tags, before and
         // after: a write that moves none of it and no field rewrites nothing.
         let listing = (

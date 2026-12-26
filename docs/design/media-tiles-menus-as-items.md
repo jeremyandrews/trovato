@@ -85,9 +85,10 @@ changed or were wrong are marked **changed**.
   VARCHAR(1024)` (`20260818000001_add_file_alt_text.sql`), NULL for "never
   set" and the empty string for "decorative", edited at
   `/admin/content/files/{id}` through `FileService::set_alt_text`
-  (`crates/kernel/src/file/service.rs`). There is still no caption, credit or
+  (`crates/kernel/src/file/service.rs`). Part 6b moved it to the media item and
+  dropped the column. There is still no caption, credit or
   licence, and a file is not a reusable managed object with fields.
-- `file_reference(file_id, item_id, tenant_id)`
+- `file_reference(file_id, item_id, tenant_id)`, dropped by part 6b
   (`20260402000002`, `20261120100001`, `20261225000102`): which items
   reference a file, from File field values and from `/files/` paths embedded
   in field text (`crates/kernel/src/content/file_refs.rs`), written on every
@@ -1464,7 +1465,7 @@ store), BG11u (stages for non content kinds).
      the media rule of part 4. The checks warn with the count.
    Waits on: BG15e. Unblocks: BG15g.
 
-6. **Files move into media: serving (BG15g).** **Split in two; 6a built.**
+6. **Files move into media: serving (BG15g).** **Split in two, both built.**
    **6a. Files served through their media item (BG15ga).** **Built.** The file
    and derivative routes, `MediaViewer` and `MediaScope` decide by `media_id`,
    the media view rule and `item_reference`, on the exact path alone, with
@@ -1493,10 +1494,43 @@ store), BG11u (stages for non content kinds).
      which made PostgreSQL compile the statement on every request.
    - One cache tag per file, `/files/{path}`, is on the file and on all its
      derivatives, so a purge need not know which derivatives exist.
-   **6b. The rest (BG15gb).** Not built: the `media_public_uses` fast path, an
-   owner for files that have none, the file alt form's removal,
-   `/admin/media` through `media_id`, the `trovato_media` rewrite, and the drop
-   of `file_reference` and `file_managed.alt_text`.
+   **6b. The rest (BG15gb).** **Built.** The `media_public_uses` fast path, a
+   media item for every file an item uses, the file alt form's removal,
+   `/admin/media` through `media_id`, and the drop of `file_reference` and
+   `file_managed.alt_text`. `trovato_media` needed no rewrite: BG15f had already
+   taken its content type and its `tap_item_access` out, and its menu entry and
+   eight permissions are the ones planned here.
+   Migrations: `20261231081404_media_public_uses.sql` and its index (additive),
+   and `20261231092523_incompatible_drop_file_reference.sql`.
+   As built:
+   - `item_reference` has a marker, `public_use`, on each row the count holds.
+     The marker and the count change in one statement, so a write that is
+     repeated, or a rebuild beside writes, never counts a use twice.
+   - A use through a `RecordReference` is not counted, so the exact path keeps
+     deciding it. Whether a `Media` field's uses count is for BG15k, with the
+     rule it already has to choose.
+   - The media item must be on Live. One on an Internal stage is not shown to an
+     anonymous visitor by the items that use it.
+   - "No `tap_item_access` plugin for the type" is always true for a counted
+     use: plugins are not asked about an item its own row publishes.
+   - A count that is too low is safe, and every rule that could make one too
+     high closes it first: a type anonymous visitors lose, or that gets a group
+     rule, sets its counts to zero in the same transaction.
+   - The upgrade leaves the counts of existing files at zero.
+     `trovato aggregates rebuild media_public_uses` fills them.
+   - An item's save gives a media item to a file named only by its `/files/`
+     address too, and the migration does so for the files already stored. So
+     its uploader, the author of its media item, opens it whatever uses it, as
+     BG15ga decided for attached files.
+   - A family no media type takes gets the default type when a file of it is
+     first used (`media_type_ensure`). Before, the file stayed without an owner,
+     and only `file_reference` served it.
+   - Config import's `alt_text` gives an image its first words. It never
+     replaces words its media item has.
+   - Deleting a media item that is in use leaves its file with no owner until
+     the item that uses it is saved again. BG15j refuses that delete.
+   - The accessibility report lists the images content uses that nobody has
+     described. A decorative one is no longer listed.
    The plan of both parts:
    Scope: file and derivative serving through `media_id`, the media view rule
    and `item_reference` (the `media_public_uses` fast path, then the exact

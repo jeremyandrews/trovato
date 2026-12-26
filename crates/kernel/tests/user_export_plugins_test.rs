@@ -505,6 +505,7 @@ fn attachments_are_the_referenced_files_the_archive_holds() {
         .bind(json!({
             "field_body": {"value": "<p>Blog text</p>", "format": "filtered_html"},
             "note": format!("see {mentioned}"),
+            "field_logo": [kept, unreadable],
         }))
         .execute(&app.db)
         .await
@@ -535,17 +536,38 @@ fn attachments_are_the_referenced_files_the_archive_holds() {
             .await
             .unwrap();
         }
+        let fields: serde_json::Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(item)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let mut conn = app.db.acquire().await.unwrap();
         for file in [kept, unreadable] {
-            sqlx::query("INSERT INTO file_reference (file_id, item_id, tenant_id) SELECT $1, id, tenant_id FROM item WHERE id=$2")
-                .bind(file)
-                .bind(item)
-                .execute(&app.db)
-                .await
-                .unwrap();
+            trovato_kernel::content::media::adopt_files(
+                &mut conn,
+                trovato_kernel::content::item_write::ItemRow {
+                    id: item,
+                    item_type: "conference",
+                    fields: &fields,
+                },
+                &[file],
+                &[],
+                None,
+                None,
+            )
+            .await
+            .expect("give the file its media item");
         }
 
+        drop(conn);
         let (export, names) = export_with_names(&app, id).await;
-        let article = &export["items"][0];
+        // The files' media items are the uploader's too, and exported beside it.
+        let article = export["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["trovato:id"] == item.to_string())
+            .expect("the item is exported");
         assert!(article["content"].as_str().unwrap().contains("Blog text"));
         assert_eq!(article["trovato:revision_id"], revision.to_string());
         let attachments = article["attachment"].as_array().unwrap();

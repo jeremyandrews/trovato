@@ -358,8 +358,47 @@ fn the_accessibility_report_lists_images_without_a_text_alternative() {
         .execute(&app.db)
         .await
         .unwrap();
+        // Its media item, which nobody has described, and an item that uses it.
+        let image_type: String = sqlx::query_scalar("SELECT media_type_ensure('image')")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let media_id = Uuid::now_v7();
+        for (item, item_type, fields) in [
+            (
+                media_id,
+                image_type.as_str(),
+                serde_json::json!({ "file": file_id }),
+            ),
+            (Uuid::now_v7(), "page", serde_json::json!({})),
+        ] {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, item_group_id) \
+                 VALUES ($1, $2, $3, $4, 1, $5, $5, $6, $1)",
+            )
+            .bind(item)
+            .bind(item_type)
+            .bind(format!("{tag} image"))
+            .bind(id)
+            .bind(now)
+            .bind(fields)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE file_managed SET media_id = $2 WHERE id = $1")
+            .bind(file_id)
+            .bind(media_id)
+            .execute(&app.db)
+            .await
+            .unwrap();
         let pool = app.db.clone();
+        let titles = format!("{tag} image");
         defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE title = $1")
+                .bind(titles)
+                .execute(&pool)
+                .await;
             let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
                 .bind(file_id)
                 .execute(&pool)
@@ -373,18 +412,20 @@ fn the_accessibility_report_lists_images_without_a_text_alternative() {
             "{html}"
         );
         assert!(html.contains(&format!(
-            r#"<a href="/admin/content/files/{file_id}">Add a text alternative to {tag}.png</a>"#
+            r#"<a href="/item/{media_id}/edit">Add a text alternative to {tag}.png</a>"#
         )));
         assert!(html.contains("How this administration is checked"));
         let (_, landing) = get(app, &cookies, "/admin/reports/overview").await;
         assert!(landing.contains(r#"href="/admin/reports/accessibility""#));
 
         // Given a text alternative, the image leaves the list.
-        sqlx::query("UPDATE file_managed SET alt_text = 'A test image' WHERE id = $1")
-            .bind(file_id)
-            .execute(&app.db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"alt\": \"A test image\"}' WHERE id = $1",
+        )
+        .bind(media_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
         let (_, html) = get(app, &cookies, "/admin/reports/accessibility").await;
         assert!(!html.contains(&format!("{tag}.png")));
 

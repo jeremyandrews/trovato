@@ -240,8 +240,8 @@ directory for a symlink to escape, so that check does not apply there.
 Importing a `file` before the items that reference it (by its id in a File
 field, or its `local://path` / `/files/path` embedded in a rich text field)
 lets those items resolve it exactly as they would resolve an uploaded file:
-`file_refs::sync_item_file_references` finds a managed file by id or URI alone
-and does not care how it got there. A `file` record is written `Permanent`
+`content::media::adopt_files` finds a managed file by id or URI alone, gives it
+its media item, and does not care how it got there. A `file` record is written `Permanent`
 (not the temporary status a fresh upload gets), since it is already attached
 to the content that references it. Size is measured from the bytes the file
 store holds, never trusted from the record. The file's storage path (and so

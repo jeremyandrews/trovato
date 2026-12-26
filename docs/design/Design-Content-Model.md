@@ -150,19 +150,22 @@ the earlier file keeps its owner. Deleting a file deletes the media item made
 for it while that item is untouched (unpublished, with only the revision it
 was made with, its current source field holding the file); a media item
 someone published or edited stays, and is deleted as an item. Every write
-that attaches a file through a `File` value (`ItemService`, `trovato
-import`, config import) calls `content::media::adopt_files` in its
+that attaches a file, through a `File` value or by its `/files/` address in a
+text (`ItemService`, `trovato import`, config import) calls `content::media::adopt_files` in its
 transaction: a file no media item owns gets a new unpublished media item of
 the type whose source accepts its MIME type, authored by the file's
-uploader, on Live and in the item's site. With no media type installed
-(`trovato_media` not enabled) a file stays a plain file. A media item's own
+uploader, on Live and in the item's site. When no media
+type takes the file (`trovato_media` not enabled), the kernel adds the default
+type of its family (`image`, `document`, `video` or `audio`) through the SQL
+function `media_type_ensure`, so no used file is without a media item. An
+uploader with no account on the item's site is replaced as author by that site's
+`system` account. A media item's own
 source file is its own, never another media item's, and of a MIME type its
 source accepts. The usage of a media item is the item reference index: a
-`File` value names the media item owning its file. When a file named before it
-had an owner gets one, `adopt_files` writes the references of every item that
-names it (from `file_reference`) in the same transaction, one write for each
-1,000 of them, so none of them loses the file. A write that takes such a file
-at the same moment waits for the other: both lock the file's row. Media items are Live
+`File` value, or a `/files/` address in a text, names the media item owning its
+file. A write that takes a file at the same moment as another waits for it:
+both lock the file's row. An image's alternative text is its media item's `alt`
+field, edited on the media item's form; the file has none. Media items are Live
 only for now: a media item's save in a stage is refused, and every writer
 puts a new one on Live. `file_managed.media_stage_id` is there for a
 replacement made in a stage; nothing sets it yet. Who may open a file follows

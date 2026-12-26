@@ -7,6 +7,57 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Alternative text is the media item's, and two old places are dropped: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back.
+
+**What changed:**
+
+- An image's alternative text is a field of its media item, and is edited on the
+  media item's form. The form on the file's page is gone. The media library, the
+  file's page and the accessibility report link to the media item instead.
+- The column `file_managed.alt_text` is dropped. Before it goes, a media item
+  with no alternative text of its own takes its file's. Text a media item has is
+  never replaced.
+- The table `file_reference` is dropped: which items use a file is said by the
+  index of references to its media item. Before it goes, every permanent file
+  that still has no media item gets one, with the rows of the items that use it.
+  Those are images placed in a text by their address, and files attached while
+  `trovato_media` was not enabled.
+- Saving an item gives a media item to every file it uses, in its text too, and
+  adds the media type the file needs if the site has none. So the person who
+  uploaded a file placed in a text can open it whatever uses it, as was already
+  so for an attached file.
+- A file a public page uses is served after one read of the database, where it
+  took two. This takes effect for the files you have when you run the second
+  command below.
+- The accessibility report lists the images that content uses and nobody has
+  described. An image marked decorative, and an upload nothing uses, are no
+  longer listed.
+- Deleting a media item that a page uses leaves the page without its file until
+  the page is saved again, which gives the file a new media item.
+
+**What to do:**
+
+1. Take a backup of the database.
+2. Stop every server, run `trovato migrate` with the new version and start it.
+   The old version refuses to become ready once the new one has migrated. The
+   change is one transaction: if it fails, nothing has changed.
+3. With the site running again, run:
+
+   ```sh
+   trovato aggregates rebuild media_public_uses
+   ```
+
+   Until it has run, files are served as they were before, at the old cost.
+
+**How to find out whether something of yours reads the old places:** search your
+plugins and scripts for `file_reference` and `alt_text`. A plugin that lists
+`file_reference` under `db_tables` or in raw SQL has to read `item_reference`
+instead. A configuration set may keep `alt_text` in a `file.*.yml`: it gives an
+image its first alternative text, and never replaces what its media item says.
+
 ## Tile titles are second level headings, and `cell_width` has a grammar
 
 **Who this affects:** a site with tiles whose own HTML starts its headings at

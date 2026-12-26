@@ -417,7 +417,7 @@ pub async fn preview(pool: &sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<Impa
 
 /// Count across the network because accounts are shared across sites.
 pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<Impact> {
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT count(*) FROM item WHERE author_id=$1) AS items,
            (SELECT count(*) FROM comment WHERE author_id=$1) AS comments,
            (SELECT count(*) FROM comment c JOIN item i ON i.id=c.item_id
@@ -429,14 +429,21 @@ pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Re
             WHERE r.author_id=$1 AND i.author_id<>$1) AS revisions,
            (SELECT count(*) FROM file_managed WHERE owner_id=$1) AS files,
            (SELECT count(*) FROM file_managed f WHERE f.owner_id=$1 AND EXISTS
-             (SELECT 1 FROM file_reference r JOIN item i ON i.id=r.item_id
-              WHERE r.file_id=f.id AND i.author_id<>$1)) AS shared_files",
-    )
+             (SELECT 1 FROM (SELECT f.media_id AS id UNION
+                SELECT r.source_id FROM item_reference r WHERE r.target_id=f.media_id) u
+              JOIN item i ON i.id=u.id
+              WHERE i.author_id<>$1 AND {names})) AS shared_files",
+        names = crate::content::references::names_file("i", "f"),
+    )))
     .bind(id)
     .fetch_one(conn)
     .await?)
 }
 
+/// Take the files of `owner`, about to be deleted with their bytes, out of the
+/// items of everyone else that show them, and write those items' references
+/// again. Before the account's own items go: an item is found by the media item
+/// it uses the file through, and most of those are the account's.
 async fn remove_file_values(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner: uuid::Uuid,
@@ -446,8 +453,10 @@ async fn remove_file_values(
     loop {
         let rows: Vec<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
             "SELECT i.id,i.type,i.fields FROM item i WHERE ($2::uuid IS NULL OR i.id>$2)
-             AND EXISTS (SELECT 1 FROM file_reference r JOIN file_managed f ON f.id=r.file_id
-                         WHERE r.item_id=i.id AND f.owner_id=$1)
+             AND i.author_id<>$1 AND i.id IN
+               (SELECT f.media_id FROM file_managed f WHERE f.owner_id=$1
+                UNION SELECT r.source_id FROM file_managed f
+                      JOIN item_reference r ON r.target_id=f.media_id WHERE f.owner_id=$1)
              ORDER BY i.id LIMIT 128 FOR UPDATE",
         )
         .bind(owner)
@@ -459,10 +468,17 @@ async fn remove_file_values(
         }
         last = rows.last().map(|r| r.0);
         let ids: Vec<_> = rows.iter().map(|r| r.0).collect();
-        let refs: Vec<(uuid::Uuid,uuid::Uuid,String)> = sqlx::query_as(
-            "SELECT r.item_id,f.id,f.uri FROM file_reference r JOIN file_managed f ON f.id=r.file_id
-             WHERE r.item_id=ANY($1) AND f.owner_id=$2",
-        ).bind(&ids).bind(owner).fetch_all(&mut **tx).await?;
+        let refs: Vec<(uuid::Uuid, uuid::Uuid, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT i.id,used.id,used.uri FROM item i
+             CROSS JOIN LATERAL (SELECT f.id,f.uri,f.owner_id {}) used
+             WHERE i.id=ANY($1) AND used.owner_id=$2",
+                crate::content::references::files_of("i")
+            )))
+            .bind(&ids)
+            .bind(owner)
+            .fetch_all(&mut **tx)
+            .await?;
         let mut definitions = std::collections::HashMap::new();
         let mut updated = Vec::new();
         for (id, kind, mut fields) in rows {
@@ -480,14 +496,16 @@ async fn remove_file_values(
             file_refs::remove_erased_references(&mut fields, &definitions[&kind], &file_ids, &uris);
             updated.push(fields);
         }
-        sqlx::query(
+        let changed: Vec<uuid::Uuid> = sqlx::query_scalar(
             "UPDATE item i SET fields=v.fields FROM unnest($1::uuid[],$2::jsonb[]) v(id,fields)
-                     WHERE i.id=v.id AND i.fields IS DISTINCT FROM v.fields",
+                     WHERE i.id=v.id AND i.fields IS DISTINCT FROM v.fields
+                     RETURNING i.id",
         )
         .bind(&ids)
         .bind(&updated)
-        .execute(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
+        crate::content::references::rewrite(tx, &changed, false).await?;
     }
 }
 
@@ -498,6 +516,9 @@ pub(crate) async fn erase(
 ) -> anyhow::Result<Impact> {
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
+    if impact.shared_files > 0 {
+        remove_file_values(tx, id).await?;
+    }
     loop {
         let items: Vec<crate::models::Item> = sqlx::query_as(
             "SELECT * FROM item WHERE author_id=$1 ORDER BY id LIMIT 128 FOR UPDATE",
@@ -565,9 +586,6 @@ pub(crate) async fn erase(
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    if impact.shared_files > 0 {
-        remove_file_values(tx, id).await?;
-    }
     sqlx::query(
         "WITH gone AS (DELETE FROM file_managed WHERE owner_id=$1 RETURNING uri)
                  INSERT INTO pending_file_erasure(uri) SELECT uri FROM gone",

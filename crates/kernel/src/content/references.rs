@@ -504,72 +504,26 @@ pub(crate) async fn rewrite(
     Ok(())
 }
 
-/// Add the rows of items `ids` to the media items that own `files`, each `(id,
-/// storage URI)`, inside the transaction on `conn` that gave the files their
-/// owners: one row for each field, on the row and on each open stage revision,
-/// that names or embeds one of them. A file with no owner before had no rows,
-/// so none is deleted and nothing else the items hold is touched. At most
-/// [`REBUILD_BATCH`] items are read at a time, and each batch is one write,
-/// however many items use the files.
-///
-/// # Errors
-///
-/// A statement's failure.
-pub(crate) async fn add_owned(
-    conn: &mut PgConnection,
-    ids: &[Uuid],
-    files: &[(Uuid, &str)],
-) -> Result<()> {
-    for chunk in ids.chunks(REBUILD_BATCH_SIZE) {
-        let (mut sources, mut stages, mut fields, mut named) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for holder in holders(conn, chunk, false).await? {
-            for (stage, held) in &holder.versions {
-                for (file, uri) in files {
-                    let attached = held
-                        .named
-                        .iter()
-                        .filter(|(field, id)| id == file && holder.files.contains(field))
-                        .map(|(field, _)| field);
-                    let embedded = held
-                        .embedded
-                        .iter()
-                        .filter(|(_, held)| held == uri)
-                        .map(|(field, _)| field);
-                    for field in attached.chain(embedded) {
-                        sources.push(holder.id);
-                        stages.push(*stage);
-                        fields.push(field.clone());
-                        named.push(*file);
-                    }
-                }
-            }
-        }
-        if sources.is_empty() {
-            continue;
-        }
-        sqlx::query(
-            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
-                                         source_live_published, tenant_id) \
-             SELECT DISTINCT f.media_id, i.id, n.field, COALESCE(n.stage, i.stage_id), \
-                    (n.stage IS NULL AND i.stage_id = $5 AND i.status = 1), i.tenant_id \
-             FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::uuid[]) \
-                  AS n(source, stage, field, file) \
-             JOIN item i ON i.id = n.source \
-             JOIN file_managed f ON f.id = n.file AND f.tenant_id = i.tenant_id \
-             WHERE f.media_id IS NOT NULL AND f.media_id <> i.id \
-             ON CONFLICT (target_id, source_id, field, stage_id) DO NOTHING",
-        )
-        .bind(&sources)
-        .bind(&stages)
-        .bind(&fields)
-        .bind(&named)
-        .bind(LIVE_STAGE_ID)
-        .execute(&mut *conn)
-        .await
-        .context("failed to write the references to the files' media items")?;
-    }
-    Ok(())
+/// The values of the item row `item` name the file row `file`, by its id or its
+/// address, as SQL: which of the files of a media item it uses (a media item
+/// also owns the files of its earlier revisions). Constant SQL.
+pub(crate) fn names_file(item: &str, file: &str) -> String {
+    format!(
+        "(strpos(lower({item}.fields::text), {file}.id::text) > 0 \
+          OR strpos({item}.fields::text, substr({file}.uri, length('local://') + 1)) > 0)"
+    )
+}
+
+/// The `FROM` and `WHERE` of the files `f` the item row `item` uses now, on its
+/// own stage, or holds as their media item, as SQL. Constant SQL.
+pub(crate) fn files_of(item: &str) -> String {
+    format!(
+        "FROM (SELECT {item}.id AS media UNION SELECT fu.target_id FROM item_reference fu \
+               WHERE fu.source_id = {item}.id AND fu.stage_id = {item}.stage_id) fm \
+         JOIN file_managed f ON f.media_id = fm.media AND f.tenant_id = {item}.tenant_id \
+         WHERE {}",
+        names_file(item, "f")
+    )
 }
 
 /// Write again the references of the items `ids` a run of writes stored

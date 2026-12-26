@@ -1190,12 +1190,41 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
             .upload(author.id, "garden.txt", "text/plain", b"garden field notes")
             .await
             .unwrap();
-        sqlx::query("INSERT INTO file_reference(file_id,item_id) VALUES ($1,$2)")
-            .bind(upload.id)
+        // The neighbor's text shows the file, as a save records it.
+        let path = upload.uri.trim_start_matches("local://");
+        let shown = serde_json::json!({
+            "field_body": { "value": format!("<img src=\"/files/{path}\">") }
+        });
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
             .bind(neighbor.item_id)
+            .bind(&shown)
             .execute(&app.db)
             .await
             .unwrap();
+        let mut conn = app.db.acquire().await.unwrap();
+        let media = trovato_kernel::content::media::adopt_files(
+            &mut conn,
+            trovato_kernel::content::item_write::ItemRow {
+                id: neighbor.item_id,
+                item_type: "conference",
+                fields: &shown,
+            },
+            &[upload.id],
+            &[],
+            None,
+            None,
+        )
+        .await
+        .expect("give the file its media item");
+        drop(conn);
+        let uses = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM item_reference WHERE target_id = ANY($1)",
+            )
+            .bind(&media)
+            .fetch_one(&app.db)
+        };
+        assert_eq!(uses().await.unwrap(), 1);
         assert!(files.storage().exists(&upload.uri).await.unwrap());
         let index = common::search_index::Index::new(&app.db, app.state.items()).await;
         let needle = common::search_index::unique_word("erased");
@@ -1234,12 +1263,7 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
         index.update().await;
         assert!(index.search("en", &needle).is_empty());
         assert!(!files.storage().exists(&upload.uri).await.unwrap());
-        let refs: i64 = sqlx::query_scalar("SELECT count(*) FROM file_reference WHERE file_id=$1")
-            .bind(upload.id)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-        assert_eq!(refs, 0);
+        assert_eq!(uses().await.unwrap(), 0);
         assert_eq!(matches().await.unwrap(), 0);
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE title=$1")
             .bind(&word)

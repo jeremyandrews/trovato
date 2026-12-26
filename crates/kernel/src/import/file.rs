@@ -10,8 +10,9 @@
 //! checked ([`FileService::validate_file`]) and to measure its own size, then
 //! writes one `file_managed` row whose `uri` is that same path. An item's File
 //! field or embedded `local://`/`/files/` reference finds it exactly as it
-//! would find an upload, because `file_refs::sync_item_file_references` only
-//! ever looks the file up by `file_managed` id or uri.
+//! would find an upload, because a save
+//! ever only looks the file up by `file_managed` id or uri (`media::adopt_files`)
+//! and gives it its media item then.
 
 use std::path::{Component, Path};
 

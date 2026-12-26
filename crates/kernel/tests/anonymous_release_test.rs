@@ -140,12 +140,30 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
     .execute(&app.db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO file_reference (file_id, item_id) VALUES ($1, $2)")
-        .bind(file)
+    // The open item's text shows it, as a save records it.
+    let shown = serde_json::json!({ "body": format!("<a href=\"/files/b384b/{file}.txt\">a</a>") });
+    sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
         .bind(ids[0].0)
+        .bind(&shown)
         .execute(&app.db)
         .await
         .unwrap();
+    let mut conn = app.db.acquire().await.unwrap();
+    trovato_kernel::content::media::adopt_files(
+        &mut conn,
+        trovato_kernel::content::item_write::ItemRow {
+            id: ids[0].0,
+            item_type: &open_type,
+            fields: &shown,
+        },
+        &[file],
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("give the file its media item");
+    drop(conn);
 
     let pool = app.db.clone();
     let all_items: Vec<Uuid> = ids.iter().map(|i| i.0).collect();
@@ -154,6 +172,12 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
             "DELETE FROM security_audit_log WHERE kind = 'account.deleted' AND subject_hash = $1",
         )
         .bind(trovato_kernel::audit::hash_subject(&user.to_string()))
+        .execute(&pool)
+        .await;
+        let _ = sqlx::query(
+            "DELETE FROM item WHERE id = (SELECT media_id FROM file_managed WHERE id = $1)",
+        )
+        .bind(file)
         .execute(&pool)
         .await;
         let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")

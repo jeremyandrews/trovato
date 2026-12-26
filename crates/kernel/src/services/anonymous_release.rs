@@ -223,6 +223,77 @@ impl ReleaseCounts {
     }
 }
 
+/// The media items of `user`, once it is known which content items are
+/// `released`: one a released item uses stays with it, with its file, owned by
+/// `deleted`, whatever its own type says, or the post would lose its picture;
+/// it is part of the post and not counted beside it. Any other is decided by
+/// its type and the providers, as content is.
+#[allow(clippy::too_many_arguments)] // The state of one release; a struct would only rename it.
+async fn release_media(
+    conn: &mut sqlx::PgConnection,
+    user: uuid::Uuid,
+    deleted: uuid::Uuid,
+    types: &TypeSettings,
+    providers: &[Arc<dyn AnonymousReleasePolicy>],
+    media: Vec<Item>,
+    mut released: Vec<uuid::Uuid>,
+    apply: bool,
+    counts: &mut ReleaseCounts,
+) -> anyhow::Result<()> {
+    let ids: Vec<uuid::Uuid> = media.iter().map(|m| m.id).collect();
+    let used: std::collections::HashSet<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT r.target_id FROM item_reference r
+         WHERE r.target_id = ANY($1) AND r.source_id = ANY($2)",
+    )
+    .bind(&ids)
+    .bind(&released)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let mut kept = Vec::new();
+    for item in &media {
+        if used.contains(&item.id) {
+            kept.push(item.id);
+            continue;
+        }
+        match decide(item, types, providers).await {
+            Decision::Allowed => {
+                counts.items += 1;
+                kept.push(item.id);
+            }
+            Decision::Forbidden { by, .. } => {
+                let (label, provider) = match by {
+                    PolicySource::ContentType(t) => (types.label(&t).to_string(), false),
+                    PolicySource::Provider(name) => (name, true),
+                };
+                counts.refuse(&label, provider, 1, 0);
+            }
+        }
+    }
+    released.extend(&kept);
+    if !apply || released.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE file_managed SET owner_id = $2 WHERE owner_id = $1 AND id IN
+           (SELECT used.id FROM item i CROSS JOIN LATERAL (SELECT f.id {}) used
+            WHERE i.id = ANY($3))",
+        crate::content::references::files_of("i")
+    )))
+    .bind(user)
+    .bind(deleted)
+    .bind(&released)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE item SET author_id = $2 WHERE id = ANY($1)")
+        .bind(&kept)
+        .bind(deleted)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Decide, and when `apply` write, the release of `user`'s items, comments
 /// and the files attached to released items. With `apply` false nothing is
 /// written: the confirmation screen's counts.
@@ -255,6 +326,9 @@ pub(crate) async fn release(
     let providers = policies.snapshot();
     let mut counts = ReleaseCounts::default();
     let mut last: Option<uuid::Uuid> = None;
+    // Media items are decided after the content that uses them.
+    let mut media: Vec<Item> = Vec::new();
+    let mut released: Vec<uuid::Uuid> = Vec::new();
     loop {
         // A preview only reads; only a deletion locks the rows it rewrites.
         let items: Vec<Item> = sqlx::query_as(if apply {
@@ -288,6 +362,10 @@ pub(crate) async fn release(
         .into_iter()
         .collect();
         for item in &items {
+            if item.kind == crate::content::kind::MEDIA_CODE {
+                media.push(item.clone());
+                continue;
+            }
             let decision = decide(item, &types, &providers).await;
             let own = item.author_id == user;
             let comments =
@@ -312,20 +390,11 @@ pub(crate) async fn release(
                 }
             }
         }
+        released.extend(&released_items);
         if !apply {
             continue;
         }
         if !released_items.is_empty() {
-            // The file stays, owned by the `deleted user`, when a released item shows it.
-            sqlx::query(
-                "UPDATE file_managed SET owner_id = $2 WHERE owner_id = $1 AND id IN
-                   (SELECT file_id FROM file_reference WHERE item_id = ANY($3))",
-            )
-            .bind(user)
-            .bind(deleted)
-            .bind(&released_items)
-            .execute(&mut *conn)
-            .await?;
             sqlx::query("UPDATE item SET author_id = $2 WHERE id = ANY($1)")
                 .bind(&released_items)
                 .bind(deleted)
@@ -343,5 +412,17 @@ pub(crate) async fn release(
             .await?;
         }
     }
+    release_media(
+        conn,
+        user,
+        deleted,
+        &types,
+        &providers,
+        media,
+        released,
+        apply,
+        &mut counts,
+    )
+    .await?;
     Ok(Some(counts))
 }

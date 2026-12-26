@@ -610,10 +610,28 @@ pub async fn seed(
             .execute(&mut *tx)
             .await
             .with_context(|| format!("writing {key}"))?;
-            crate::content::file_refs::sync_item_file_references_for(
-                &mut tx, item, item_type, &fields,
+            // Its photo's media item, with the words the content set has for it.
+            let refs =
+                crate::content::file_refs::references_of(&mut tx, item_type, &fields).await?;
+            crate::content::media::adopt_files(
+                &mut tx,
+                crate::content::item_write::ItemRow {
+                    id: item,
+                    item_type,
+                    fields: &fields,
+                },
+                &refs.ids,
+                &refs.uris,
+                Some(state.files().storage().as_ref()),
+                None,
             )
             .await?;
+            if let Some(image) = &post.image
+                && let (Some(file), Some(alt)) =
+                    (photos.get(image.as_str()), content.alt.get(image.as_str()))
+            {
+                crate::content::media::give_alt(&mut tx, *file, alt).await?;
+            }
             // The row's side effects, as every item write runs them.
             crate::content::item_write::apply_row_effects(
                 &mut tx,
@@ -736,7 +754,8 @@ pub async fn seed(
     Ok(report)
 }
 
-/// Store the photo `file` on `site` as `owner`'s, with its alt text.
+/// Store the photo `file` on `site` as `owner`'s. A photo with no alt text in the
+/// content set is refused: the media item its post gives it takes the words.
 async fn store(
     state: &AppState,
     content: &Content,
@@ -748,10 +767,9 @@ async fn store(
 ) -> Result<Uuid> {
     let data = std::fs::read(assets.join(file))
         .with_context(|| format!("reading {}", assets.join(file).display()))?;
-    let alt = content
-        .alt
-        .get(file)
-        .with_context(|| format!("{file} has no alt text in themes.toml"))?;
+    if !content.alt.contains_key(file) {
+        bail!("{file} has no alt text in themes.toml");
+    }
     let stored = state
         .files()
         .store_within_ceiling(StoreFile {
@@ -764,7 +782,6 @@ async fn store(
             mime_type: "image/jpeg",
             data: &data,
             status: FileStatus::Permanent,
-            alt_text: Some(alt),
             tenant_id: Some(tenant),
             metadata: MetadataChoice::SiteDefault,
         })

@@ -12,9 +12,9 @@ renders = 1
 count = 4
 sql = "commit"
 
-["page_lightbox_maps_20.anonymous.warm".statements."select:file_managed:0b42a676"]
+["page_lightbox_maps_20.anonymous.warm".statements."select:file_managed:2136fd0d"]
 count = 3
-sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, null::uuid as media_author, true as stage_exists, false as used, false as held, coalesce(o.items, n.items, ?) as referenced_by from file_managed f left join (select u.media_id, array_agg(distinct u.item_id) as items from ( select r.target_id as media_id, r.source_id as item_id from item_reference r join item s on s.id = r.source_id and s.stage_id = r.stage_id where r.source_id = any($?) union all select w.id, w.id from unnest($?) as w(id)) u group by u.media_id) o on o.media_id = f.media_id left join (select fr.file_id, array_agg(fr.item_id) as items from file_reference fr where fr.item_id = any($?) group by fr.file_id) n on n.file_id = f.id and f.media_id is null where f.id = any($?)"
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, coalesce(nullif(btrim(case jsonb_typeof(m.fields -> ?) when ? then m.fields -> ? ->> ? else m.fields ->> ? end), ?), nullif(btrim(case jsonb_typeof(m.fields -> ?) when ? then m.fields -> ? ->> ? else m.fields ->> ? end), ?), case when m.fields ->> ? in (?) then ? end) as alt, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, null::uuid as media_author, true as stage_exists, false as used, false as public, false as held, coalesce(o.items, ?) as referenced_by from file_managed f left join item m on m.id = f.media_id and m.tenant_id = f.tenant_id left join (select u.media_id, array_agg(distinct u.item_id) as items from ( select r.target_id as media_id, r.source_id as item_id from item_reference r join item s on s.id = r.source_id and s.stage_id = r.stage_id where r.source_id = any($?) union all select w.id, w.id from unnest($?) as w(id)) u group by u.media_id) o on o.media_id = f.media_id where f.id = any($?)"
 
 ["page_lightbox_maps_20.anonymous.warm".statements."select:select:06b25b9b"]
 count = 4

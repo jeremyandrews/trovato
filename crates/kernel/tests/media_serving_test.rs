@@ -342,7 +342,7 @@ fn embeds(file: &Uploaded) -> Value {
 }
 
 /// An old media item of `author` showing `file`, as the files move left it:
-/// the file's owner when it had none, and its use in `file_reference`.
+/// the file's owner when it had none.
 async fn old_media(app: &TestApp, author: Uuid, file: &Uploaded) -> Uuid {
     let item = Item::create(
         &app.db,
@@ -362,7 +362,6 @@ async fn old_media(app: &TestApp, author: Uuid, file: &Uploaded) -> Uuid {
     .await
     .expect("create an old media item")
     .id;
-    file_reference(app, file, item).await;
     sqlx::query(
         "UPDATE file_managed SET media_id = COALESCE(media_id, $1), status = 1 WHERE id = $2",
     )
@@ -387,19 +386,6 @@ async fn old_media(app: &TestApp, author: Uuid, file: &Uploaded) -> Uuid {
         .unwrap();
     }
     item
-}
-
-/// Record that `item` uses `file` in the index the earlier rule read.
-async fn file_reference(app: &TestApp, file: &Uploaded, item: Uuid) {
-    sqlx::query(
-        "INSERT INTO file_reference (file_id, item_id, tenant_id) \
-         SELECT $1, id, tenant_id FROM item WHERE id = $2 ON CONFLICT DO NOTHING",
-    )
-    .bind(file.id)
-    .bind(item)
-    .execute(&app.db)
-    .await
-    .unwrap();
 }
 
 /// The media item owning `file`.
@@ -499,8 +485,8 @@ use Seen::{Hidden as N, Private as S, Public as P};
 const OPENED: Seen = Seen::Private;
 /// 404 before, wrongly: the uploader of a file no content uses.
 const WRONG: Seen = Seen::Private;
-/// 404 before, wrongly: the page's use of the media item was in no
-/// `file_reference` row.
+/// 404 before, wrongly: the page's use of the media item, by its
+/// id, was not read.
 const LOST: Seen = Seen::Public;
 /// As [`LOST`], for a viewer whose permission opened the file even so.
 const SHUT: Seen = Seen::Public;
@@ -636,11 +622,10 @@ async fn files(
     app.state.groups().add_content(group, post).await.unwrap();
     files.insert("in a group post's text", file);
 
-    // An upgraded site: the page's use of the file is in `file_reference`.
+    // An upgraded site: the page names the media item, not its file.
     let file = upload(app, uploader).await;
     let media = old_media(app, uploader, &file).await;
-    let page = create(app, PAGE, author, true, live, shows_media(media)).await;
-    file_reference(app, &file, page).await;
+    create(app, PAGE, author, true, live, shows_media(media)).await;
     files.insert("of an old media item on a page", file);
 
     let file = upload(app, uploader).await;
@@ -650,7 +635,6 @@ async fn files(
     let file = upload(app, uploader).await;
     let media = old_media(app, uploader, &file).await;
     let page = create(app, PAGE, author, true, live, shows_media(media)).await;
-    file_reference(app, &file, page).await;
     save(app, page, shows_media(media)).await;
     files.insert("of an old media item, page saved", file);
 
@@ -841,8 +825,7 @@ async fn visited(app: &TestApp, file: &Uploaded) -> StatusCode {
 }
 
 /// A published page showing an old media item by reference still shows its
-/// picture to a visitor after the page is saved, though the save dropped the
-/// row the upgrade wrote.
+/// picture to a visitor after the page is saved.
 #[test]
 fn a_saved_page_still_shows_the_file_of_an_old_media_item() {
     run_test(async {
@@ -851,14 +834,13 @@ fn a_saved_page_still_shows_the_file_of_an_old_media_item() {
         let file = upload(app, uploader).await;
         let media = old_media(app, uploader, &file).await;
         let page = create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
-        file_reference(app, &file, page).await;
         assert_eq!(visited(app, &file).await, StatusCode::OK, "as upgraded");
         save(app, page, shows_media(media)).await;
         assert_eq!(visited(app, &file).await, StatusCode::OK, "after the save");
     });
 }
 
-/// A page made after the upgrade, which never had that row, shows it too.
+/// A page made after the upgrade shows it too.
 #[test]
 fn a_new_page_shows_the_file_of_an_old_media_item() {
     run_test(async {
