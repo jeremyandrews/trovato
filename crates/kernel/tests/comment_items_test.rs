@@ -1927,11 +1927,14 @@ fn a_recount_survives_the_deletion_of_its_row() {
             assert!(!recount.is_finished(), "the recount waits for the row");
             tokio::task::yield_now().await;
         }
-        sqlx::query("DELETE FROM item_aggregate WHERE name = 'comments' AND key = $1")
-            .bind(h.to_string())
-            .execute(&mut *other)
-            .await
-            .unwrap();
+        sqlx::query(
+            "DELETE FROM item_aggregate \
+             WHERE name = 'comments' AND key = $1 AND scope = 'public'",
+        )
+        .bind(h.to_string())
+        .execute(&mut *other)
+        .await
+        .unwrap();
         other.commit().await.unwrap();
         recount.await.unwrap().expect("the recount");
         assert_eq!(counts(app, h).await, (1, 1));
