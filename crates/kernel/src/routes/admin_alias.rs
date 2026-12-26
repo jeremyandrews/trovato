@@ -164,6 +164,48 @@ fn read_alias(posted: &PostedForm) -> (AliasValues, Vec<ValidationError>) {
     (values, errors)
 }
 
+/// The refusal of an alias write made with the session in a stage that would
+/// change an item's address on Live (BG15x): this screen writes Live rows.
+/// A translation's address (a language other than the item's own) can be
+/// changed on Live only until translations' addresses are staged; the item's
+/// own is changed in the stage on its edit form. `sources` are the paths the
+/// write touches (the posted one and, on an edit, the stored one).
+async fn stage_refusal(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    sources: &[&str],
+    languages: &[&str],
+) -> Option<ValidationError> {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    super::helpers::viewer_stage(state, &viewer, session).await?;
+    for source in sources {
+        let normalized = crate::services::url_alias::normalize_path(source);
+        let Some(id) = normalized
+            .strip_prefix("/item/")
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        else {
+            continue;
+        };
+        let Ok(Some(item)) = state.items().load(id).await else {
+            continue;
+        };
+        let translation = languages
+            .iter()
+            .any(|language| !language.is_empty() && *language != item.language);
+        return Some(ValidationError::field(
+            "alias",
+            if translation {
+                "A translation's address can be changed on Live only: switch to Live to change it."
+            } else {
+                "An item's address in a stage is changed on the item's edit form in the stage, \
+                 or here on Live."
+            },
+        ));
+    }
+    None
+}
+
 /// Render the add form, or the edit form of the alias `editing`.
 async fn render_alias_form(
     state: &AppState,
@@ -324,6 +366,17 @@ async fn add_alias_submit(
         &mut errors,
     )
     .await;
+    if let Some(refusal) = stage_refusal(
+        &state,
+        &session,
+        &user,
+        &[&values.source],
+        &[&values.language],
+    )
+    .await
+    {
+        errors.push(refusal);
+    }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -398,6 +451,21 @@ async fn edit_alias_submit(
         &mut errors,
     )
     .await;
+    let stored = UrlAlias::find_by_id(state.db(), alias_id).await.ok().flatten();
+    let (stored_source, stored_language) = stored
+        .map(|a| (a.source, a.language))
+        .unwrap_or_default();
+    if let Some(refusal) = stage_refusal(
+        &state,
+        &session,
+        &user,
+        &[&values.source, &stored_source],
+        &[&values.language, &stored_language],
+    )
+    .await
+    {
+        errors.push(refusal);
+    }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
             Ok(form_state) => form_state,

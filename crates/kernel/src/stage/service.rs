@@ -563,6 +563,22 @@ impl StageService {
         {
             delete_deletion_records(&mut tx, stage_id, entity_type, entity_id).await?;
         }
+        // A pending revision takes the stage's removal of its item's Live
+        // address with it: Live's answers in the stage again.
+        if let DiscardTarget::Revision(id) = &target
+            && !removed.deletions.is_empty()
+        {
+            sqlx::query(
+                "DELETE FROM stage_deletion d USING url_alias a \
+                 WHERE d.stage_id = $1 AND d.entity_type = 'url_alias' \
+                 AND d.entity_id = a.id::text AND a.item_id = $2",
+            )
+            .bind(stage_id)
+            .bind(*id)
+            .execute(&mut *tx)
+            .await
+            .context("failed to discard the revision's removal of Live's address")?;
+        }
         if !removed.revisions.is_empty() {
             // The pointer, then the revision it named: never a Live one (a
             // pending revision is not current until a publish, which drops
@@ -772,6 +788,35 @@ async fn discard_set(
             .context("failed to find the pending revision")?;
             preview.revisions = rows.iter().map(|(item, _)| *item).collect();
             preview.revision_ids = rows.iter().map(|(_, revision)| *revision).collect();
+            // The address the revision gave the item in the stage (BG15x): the
+            // stage's row of it, and the stage's removal of Live's row.
+            if !rows.is_empty() {
+                preview.aliases = stage_ids(
+                    format!(
+                        "SELECT id FROM url_alias WHERE stage_id = $1 AND item_id::text = ANY($2) \
+                         AND revision_id IS NOT NULL ORDER BY id{lock_clause}"
+                    ),
+                    vec![id.to_string()],
+                )
+                .fetch_all(&mut **tx)
+                .await
+                .context("failed to find the revision's address")?;
+                let removed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT d.entity_id FROM stage_deletion d \
+                     JOIN url_alias a ON a.id::text = d.entity_id \
+                     WHERE d.stage_id = $1 AND d.entity_type = 'url_alias' AND a.item_id = $2 \
+                     ORDER BY d.entity_id{lock_clause}"
+                )))
+                .bind(stage_id)
+                .bind(*id)
+                .fetch_all(&mut **tx)
+                .await
+                .context("failed to find the revision's removal of Live's address")?;
+                preview.deletions = removed
+                    .iter()
+                    .map(|entity| review::deletion_key("url_alias", entity))
+                    .collect();
+            }
         }
         DiscardTarget::AliasId(id) => {
             preview.aliases = stage_ids(

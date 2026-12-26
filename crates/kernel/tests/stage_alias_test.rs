@@ -428,7 +428,9 @@ fn an_address_changed_in_a_stage_moves_only_the_stage() {
         // The edit form in the stage shows the stage's address.
         let (_, form) = get(app, &cookies, &format!("/item/{id}/edit")).await;
         assert_eq!(
-            input_value(&form, "url_alias").as_deref(),
+            input_value(&form, "url_alias")
+                .map(|v| v.replace("&#x2F;", "/"))
+                .as_deref(),
             Some(new.as_str())
         );
     });
