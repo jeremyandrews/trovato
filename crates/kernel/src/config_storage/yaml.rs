@@ -909,6 +909,7 @@ async fn import_set(
     )
     .await?;
     let site = crate::tenant_scope::site_host_tenant();
+    name_menus_as_now(pool, site, &mut parsed).await?;
     if let Some(site) = site {
         remap_ids(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
         narrow_to_site(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
@@ -1268,6 +1269,81 @@ async fn remap_ids(
         }
     }
     refuse_other_sites_items(storage, pool, site, parsed, failures).await?;
+    Ok(())
+}
+
+/// Read a set from before the standard menus had tiles as one written now
+/// (`services::standard_menus`), which is told by its holding no menu record:
+/// the `user` menu is the `account` menu, in its links, in the tiles that name
+/// it and in what a content type offers, unless the set or the site (for a set
+/// of a whole network, any site of it) has a `user` menu to keep; and the tile the main menu
+/// was drawn by, still where it was made, is the navigation bar.
+async fn name_menus_as_now(
+    pool: &PgPool,
+    site: Option<Uuid>,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+) -> Result<()> {
+    use crate::services::standard_menus::{OLD_ACCOUNT, display_of, menu_of};
+    if parsed
+        .get(entity_types::MENU)
+        .is_some_and(|menus| !menus.is_empty())
+    {
+        return Ok(());
+    }
+    let named = |name: &str| {
+        parsed.values().flatten().any(|pe| match &pe.entity {
+            ConfigEntity::MenuLink(link) => link.menu_name == name,
+            ConfigEntity::Tile(tile) => tile.tile_type == "menu" && menu_of(&tile.config) == name,
+            _ => false,
+        })
+    };
+    let rename = named(OLD_ACCOUNT)
+        && !named("account")
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM menu \
+             WHERE ($1::uuid IS NULL OR tenant_id = $1) AND name = $2)",
+        )
+        .bind(site)
+        .bind(OLD_ACCOUNT)
+        .fetch_one(pool)
+        .await
+        .context("failed to look for the menu named user")?;
+    for pe in parsed.values_mut().flatten() {
+        match &mut pe.entity {
+            ConfigEntity::MenuLink(link) if rename && link.menu_name == OLD_ACCOUNT => {
+                link.menu_name = "account".to_string();
+            }
+            ConfigEntity::ItemType(kind) if rename => {
+                if let Some(menus) = kind
+                    .settings
+                    .get_mut("menus")
+                    .and_then(|m| m.as_array_mut())
+                    && menus.iter().any(|menu| menu == OLD_ACCOUNT)
+                {
+                    menus.retain(|menu| menu != OLD_ACCOUNT && menu != "account");
+                    menus.push("account".into());
+                }
+            }
+            ConfigEntity::Tile(tile) if tile.tile_type == "menu" => {
+                let menu = menu_of(&tile.config).to_string();
+                let Some(config) = tile.config.as_object() else {
+                    continue;
+                };
+                let mut config = config.clone();
+                if rename && menu == OLD_ACCOUNT {
+                    config.insert("menu_name".to_string(), "account".into());
+                } else if menu == "main"
+                    && tile.machine_name == "main_menu"
+                    && tile.region == "navigation"
+                    && display_of(&tile.config).is_empty()
+                {
+                    config.insert("display".to_string(), "main_nav".into());
+                }
+                tile.config = config.into();
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -1755,8 +1831,10 @@ async fn site_rows(
                     return true;
                 };
                 // The site's own record of the tiles it was given, which every
-                // site has: nothing an operator could act on.
-                if key == crate::theme::default_tiles::PLACED_KEY {
+                // site has, and of what the upgrade found: nothing an operator could act on.
+                if key == crate::theme::default_tiles::PLACED_KEY
+                    || key == crate::services::standard_menus::APART_KEY
+                {
                     return false;
                 }
                 let reason = super::site::variable_not_per_site(
