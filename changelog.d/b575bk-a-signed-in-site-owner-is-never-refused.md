@@ -1,0 +1,1 @@
+The test suite refuses to start when `REDIS_URL` names one of Redis databases 6 to 15, which some tests empty for themselves: a full local run on database 14 lost the signed in site owner's session part way through `tenant_isolation_test`, whose own scale measurement had emptied it.

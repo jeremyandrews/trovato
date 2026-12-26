@@ -377,6 +377,39 @@ const DIRECT_POOL_SIZE: u32 = 5;
 /// concurrently"), so it keeps the larger pool.
 const SHARED_POOL_SIZE: u32 = 25;
 
+/// The Redis databases a suite may run on, which `REDIS_URL` names and every
+/// test beside another shares. The rest of a server's 16 belong to tests that
+/// take one for themselves and empty it: 6 to 10 `zz_operator_cli_test`, and
+/// 11 to 15 the scale measurements of `tenant_isolation_test`, the performance
+/// site and `cache_test`. `scripts/test-all.sh` keeps its lanes inside it.
+const SUITE_REDIS_DATABASES: std::ops::RangeInclusive<i64> = 0..=5;
+
+/// Refuse a suite whose `REDIS_URL` names a database other tests empty.
+///
+/// It would run, and lose every session and cache generation in it whenever
+/// one of those tests started: a signed in person is then refused as a visitor
+/// is, in whichever test is making requests at that moment (B575bk).
+///
+/// # Panics
+///
+/// When `REDIS_URL` is no Redis URL, or names such a database.
+fn refuse_an_emptied_redis_database(redis_url: &str) {
+    use redis::IntoConnectionInfo;
+
+    let db = redis_url
+        .into_connection_info()
+        .expect("REDIS_URL is a Redis URL")
+        .redis
+        .db;
+    assert!(
+        SUITE_REDIS_DATABASES.contains(&db),
+        "REDIS_URL names Redis database {db}, which other tests may empty while this suite runs, \
+         ending every session in it. Name one of {} to {}, or give the run a Redis of its own.",
+        SUITE_REDIS_DATABASES.start(),
+        SUITE_REDIS_DATABASES.end(),
+    );
+}
+
 impl TestApp {
     /// Create a new test application with full kernel initialization.
     pub async fn new() -> Self {
@@ -432,6 +465,9 @@ impl TestApp {
         // field override, because `Config` now owns every value the kernel used
         // to re-read from the environment at the point of use.
         trovato_test_utils::env::load_dotenv();
+        // The suite's own database, not `config.redis_url`: a test that empties
+        // a database of its own names that one in `customize`.
+        refuse_an_emptied_redis_database(&trovato_test_utils::env::redis_url());
 
         let project_root = project_root();
 
