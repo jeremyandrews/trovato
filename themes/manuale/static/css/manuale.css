@@ -10,6 +10,7 @@
     --ma-small: 0.875rem;
     --ma-side: 15rem;
     --ma-header: 4rem;
+    --ma-bar: 0rem;
     /* How far a sticky column stays below the window's top. */
     --ma-top: 1rem;
     --shadow-xs: none;
@@ -214,12 +215,45 @@ a {
 
 /* `compact` stays in view from 64rem, where it is one row of a fixed height
    whose navigation scrolls rather than wraps, and the page's anchors land
-   below it. A header an owner gave more than the switcher is as tall as
-   what it holds, so it scrolls away. */
+   below it. The bar of the main menu's tile is a second such row. A header
+   an owner gave more is as tall as what it holds, so it scrolls away. */
 @media (min-width: 64rem) {
-    :root:has(.theme-header--compact):not(:has(.site-navigation, .region--header .tile:not(.tile--language_switcher))) {
-        --ma-top: calc(var(--ma-header) + 1rem);
-        scroll-padding-block-start: calc(var(--ma-header) + 0.5rem);
+    :root:has(.theme-header--compact):not(:has(.region--navigation .tile:not(.menu-tile--main_nav), .region--header .tile:not(.tile--language_switcher))) {
+        --ma-top: calc(var(--ma-header) + var(--ma-bar) + 1rem);
+        scroll-padding-block-start: calc(var(--ma-header) + var(--ma-bar) + 0.5rem);
+
+        &:has(.region--navigation) {
+            --ma-bar: 3.25rem;
+        }
+
+        & .region--navigation {
+            padding-block: 0;
+        }
+
+        & .main-nav {
+            overflow-x: auto;
+            margin-inline: -0.375rem;
+            padding-inline: 0.375rem;
+            white-space: nowrap;
+        }
+
+        & .main-nav ul {
+            position: static;
+            display: flex;
+            flex-wrap: nowrap;
+            gap: 1.25rem;
+            padding: 0;
+            border: 0;
+        }
+
+        & .main-nav li {
+            display: flex;
+            gap: 1.25rem;
+        }
+
+        & .main-nav li > a::after {
+            content: none;
+        }
 
         & .header {
             position: sticky;

@@ -80,10 +80,13 @@ test('A finger opens the links under a link before it follows it', async ({ brow
   await open(page, url(demoSite), 'h1');
   const before = page.url();
   const nav = page.getByRole('navigation', { name: 'Main menu', exact: true });
-  await expect(nav.getByText('Child')).toBeHidden();
-  await nav.getByRole('link', { name: 'Parent' }).tap();
+  // A header that stays in view has them in its one row, open already.
+  if (await page.locator('.theme-header--compact').count() === 0) {
+    await expect(nav.getByText('Child')).toBeHidden();
+    await nav.getByRole('link', { name: 'Parent' }).tap();
+    expect(page.url()).toBe(before);
+  }
   await expect(nav.getByRole('link', { name: 'Child' })).toBeVisible();
-  expect(page.url()).toBe(before);
   await nav.getByRole('link', { name: 'Parent' }).tap();
   await expect(page).toHaveURL(/blog$/);
   await context.close();

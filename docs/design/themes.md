@@ -5038,9 +5038,10 @@ rather than opening it.
   front page does any of this.
 - **The header** `compact` stays in view from 64rem only while it holds one
   row: the name, the slogan (which gives way first), the navigation (which
-  scrolls) and the language switcher. Any other tile in the `header` region,
-  or one in `navigation`, makes it as tall as its content, so it scrolls
-  away. `scroll-padding-block-start` on the root clears it.
+  scrolls) and the language switcher. The main menu's bar in `navigation` is a
+  second such row, `--ma-bar` high, its links under a link beside it. Any
+  other tile in the `header` region or in `navigation` makes it as tall as its
+  content, so it scrolls away. `scroll-padding-block-start` on the root clears it.
 - **Tiles.** `[[tiles]]` places the docs tree, the contents, the pager and
   the language switcher the first time a site uses the theme. As with every
   placed tile they stay with the site: on another theme the docs tiles go on

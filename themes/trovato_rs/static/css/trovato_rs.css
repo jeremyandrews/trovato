@@ -101,6 +101,11 @@ button.form-submit,
     background: var(--page);
 }
 
+/* With the menu in a tile's bar the header is one row. */
+:root:not(:has(.tr-nav)) {
+    --ma-header: 4.5rem;
+}
+
 .tr-header {
     display: flex;
     flex-wrap: wrap;
