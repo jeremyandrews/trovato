@@ -31,6 +31,18 @@ ALTER TABLE item
         CASE WHEN kind = 1 THEN status BETWEEN 0 AND 3 ELSE status NOT IN (2, 3) END
     ) NOT VALID;
 
+-- Making a type gives the `system` role `create <type> content`. No such grant
+-- makes a comment (`post comments` does), so a comment type gives none.
+CREATE OR REPLACE FUNCTION item_type_grant_system_create() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.kind <> 'comment' THEN
+        PERFORM grant_system_create(NEW.type);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
 -- The default comment type. A network or a site that already uses the name
 -- `comment` for a type of its own keeps it, and has no comment items until
 -- that type is renamed. `has_page` is off: a comment is shown on its host.

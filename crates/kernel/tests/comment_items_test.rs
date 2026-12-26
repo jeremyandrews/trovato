@@ -1463,6 +1463,13 @@ fn a_comment_item_is_in_no_listing() {
             .map(|t| t.machine_name)
             .collect();
         assert!(!types.contains(&"comment".to_string()), "{types:?}");
+        let granted: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT permission FROM role_permissions WHERE permission LIKE '%comment content'",
+        )
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert!(granted.is_empty(), "no role is granted {granted:?}");
     });
 }
 
