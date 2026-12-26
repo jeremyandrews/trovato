@@ -43,12 +43,13 @@ const SEED: u64 = 507;
 const ITEMS: usize = 240;
 /// Gathers it reads, each as one viewer over several pages.
 const CASES: usize = 300;
+/// Items and gathers of a site where a plugin votes: fewer, since most are read
+/// as the eight anonymous viewers, and each access check may ask the plugin.
+const VOTED_ITEMS: usize = 120;
+const VOTED_CASES: usize = 120;
 
 /// The listing of the walks: KernelTrap's `/latest` had this many rows.
 const LONG: i32 = 3_569;
-
-/// The type whose drafts the `test_item_grant` fixture shows to everyone.
-const GRANTED_TYPE: &str = "test_grant_view";
 
 /// The types the `test_item_access_facts` fixture votes on: the explicit
 /// unpublished grant, a plain Grant, and a Deny, each for everyone.
@@ -56,6 +57,10 @@ const OPENED_TYPE: &str = "test_b411_unpub";
 const PLAIN_GRANT_TYPE: &str = "test_b411_plain";
 const DENIED_TYPE: &str = "test_b411_deny";
 const VOTED_TYPES: [&str; 3] = [OPENED_TYPE, PLAIN_GRANT_TYPE, DENIED_TYPE];
+
+/// The type whose drafts that fixture shows to everyone when their
+/// `field_audience` is `open`, and to nobody by its own word otherwise.
+const AUDIENCE_TYPE: &str = "test_b411_fields";
 
 // ---------------------------------------------------------------------------
 // Apps
@@ -108,40 +113,72 @@ async fn voting_app() -> &'static TestApp {
     common::scanning_app().await
 }
 
-/// An app whose one plugin answers every way there is: it grants the drafts
-/// of [`OPENED_TYPE`], plainly grants [`PLAIN_GRANT_TYPE`], denies
-/// [`DENIED_TYPE`], and is neutral about any other type. The three types are
-/// made here and left in place: a neighbour may be using them.
+/// The plugin that answers every way there is: it grants the drafts of
+/// [`OPENED_TYPE`], plainly grants [`PLAIN_GRANT_TYPE`], denies
+/// [`DENIED_TYPE`], reads [`AUDIENCE_TYPE`]'s field, and is neutral about any
+/// other type.
+const DECIDER: &str = "test_item_access_facts";
+
+/// An app whose one plugin is [`DECIDER`], on the database every test shares.
 fn deciding_app() -> &'static TestApp {
     static APP: OnceLock<TestApp> = OnceLock::new();
     app_once(&APP, async {
-        let plugin = "test_item_access_facts";
-        let dir = common::plugin_copy::copy_with_manifest(plugin, str::to_string);
+        let dir = common::plugin_copy::copy_with_manifest(DECIDER, str::to_string);
         let plugins = dir.clone();
-        let app = common::boot_with_plugins_enabled(&[plugin], move |config| {
+        let app = common::boot_with_plugins_enabled(&[DECIDER], move |config| {
             config.plugins_dirs = vec![plugins];
             common::without_jit(config);
         })
         .await;
         std::fs::remove_dir_all(&dir).ok();
-        assert!(
-            app.state.tap_registry().has_tap("tap_item_access"),
-            "build the plugins first: ./scripts/ci-build-plugins.sh"
-        );
-        for voted in VOTED_TYPES {
-            app.state
-                .content_types()
-                .replace(
-                    voted,
-                    voted,
-                    Some("A B411 access fixture type"),
-                    json!({ "fields": [], "title_label": "Title" }),
-                )
-                .await
-                .expect("a type the plugin votes on");
-        }
+        make_decided_types(&app).await;
         app
     })
+}
+
+/// The same on a database of its own, for a site with group types of its own:
+/// they reach how every listing that may hold grouped content is read, and
+/// here there is no neighbour's listing to reach.
+async fn deciding_site(label: &str) -> TestApp {
+    listen_to_statements();
+    let db = common::migrated_db::migrated_scratch_db(label).await;
+    trovato_kernel::plugin::status::install_plugin(db.pool(), DECIDER, "1.0.0")
+        .await
+        .expect("enable the plugin");
+    let url = db.url();
+    db.keep_until_exit().await;
+    let dir = common::plugin_copy::copy_with_manifest(DECIDER, str::to_string);
+    let plugins = dir.clone();
+    let app = Box::pin(TestApp::with_config(move |config| {
+        config.database_url = url;
+        config.plugins_dirs = vec![plugins];
+        common::without_jit(config);
+    }))
+    .await;
+    std::fs::remove_dir_all(&dir).ok();
+    make_decided_types(&app).await;
+    app
+}
+
+/// Make the types [`DECIDER`] votes on. On the shared database they are left
+/// in place: a neighbour may be using them.
+async fn make_decided_types(app: &TestApp) {
+    assert!(
+        app.state.tap_registry().has_tap("tap_item_access"),
+        "build the plugins first: ./scripts/ci-build-plugins.sh"
+    );
+    for decided in VOTED_TYPES.into_iter().chain([AUDIENCE_TYPE]) {
+        app.state
+            .content_types()
+            .replace(
+                decided,
+                decided,
+                Some("A B411 access fixture type"),
+                json!({ "fields": [], "title_label": "Title" }),
+            )
+            .await
+            .expect("a type the plugin votes on");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +254,8 @@ fn remove_titled(app: &TestApp, marker: &str) {
 }
 
 /// Save a public group type of `content` whose role opens its groups' drafts
-/// to the anonymous visitor. The caller holds [`OPEN_GROUPS`] alone.
+/// to the anonymous visitor. On the shared database the caller holds
+/// [`OPEN_GROUPS`] alone.
 async fn make_open_group_type(app: &TestApp, name: &str, content: &[&str]) {
     let mut group = GroupType::new(name, "B507 open group", GroupVisibility::Public);
     group.content_types = content
@@ -612,6 +650,14 @@ async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
             None,
         ),
     ];
+    // Where a plugin votes the visitors are the point: three signed in readers.
+    let signed_in: Vec<_> = signed_in
+        .into_iter()
+        .filter(|(label, ..)| {
+            extra == Extra::Nothing
+                || ["author of drafts", "member", "group editor"].contains(label)
+        })
+        .collect();
     let mut authors = vec![Uuid::nil()];
     for (i, (label, permissions, stages, standing)) in signed_in.into_iter().enumerate() {
         let id = make_user(app, &name(&format!("u{i}"))).await;
@@ -650,7 +696,12 @@ async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
     let marker = format!("agree{sfx}");
     remove_titled(app, &marker);
     let mut made = Vec::new();
-    for n in 0..ITEMS {
+    let count = if extra == Extra::Nothing {
+        ITEMS
+    } else {
+        VOTED_ITEMS
+    };
+    for n in 0..count {
         let id = Uuid::now_v7();
         let voted = extra != Extra::Nothing && rng.gen_bool(0.5);
         let item_type = match rng.gen_range(0..10) {
@@ -704,7 +755,7 @@ async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
         made.push(id);
     }
     let items = Item::find_by_ids(&app.db, &made).await.expect("the items");
-    assert_eq!(items.len(), ITEMS);
+    assert_eq!(items.len(), count);
     Site {
         marker,
         types,
@@ -732,8 +783,8 @@ fn a_page_without_an_access_plugin_is_filter_then_paginate() {
 #[test]
 fn a_page_where_a_plugin_votes_is_filter_then_paginate() {
     run_test(async {
-        OPEN_GROUPS.hold_shared().await;
-        Box::pin(pages_agree(deciding_app(), Extra::Votes)).await;
+        let app = deciding_site("b636a_votes").await;
+        Box::pin(pages_agree(&app, Extra::Votes)).await;
     });
 }
 
@@ -741,14 +792,19 @@ fn a_page_where_a_plugin_votes_is_filter_then_paginate() {
 #[test]
 fn a_page_where_a_plugin_votes_and_a_group_opens_drafts_is_filter_then_paginate() {
     run_test(async {
-        OPEN_GROUPS.hold().await;
-        Box::pin(pages_agree(deciding_app(), Extra::VotesAndOpenGroup)).await;
+        let app = deciding_site("b636a_open").await;
+        Box::pin(pages_agree(&app, Extra::VotesAndOpenGroup)).await;
     });
 }
 
 async fn pages_agree(app: &TestApp, extra: Extra) {
     let mut rng = StdRng::seed_from_u64(SEED);
     let site = Box::pin(generate(app, &mut rng, extra)).await;
+    let cases = if extra == Extra::Nothing {
+        CASES
+    } else {
+        VOTED_CASES
+    };
     let visitors = site.viewers.iter().filter(|v| !v.ctx.authenticated).count();
 
     let mut allowed: Vec<HashSet<Uuid>> = Vec::new();
@@ -774,7 +830,7 @@ async fn pages_agree(app: &TestApp, extra: Extra) {
             counts
         });
     assert!(
-        distinct.len() >= 8,
+        distinct.len() >= if extra == Extra::Nothing { 8 } else { 6 },
         "visible items by viewers: {distinct:?}"
     );
 
@@ -782,10 +838,10 @@ async fn pages_agree(app: &TestApp, extra: Extra) {
     // Listings read by an anonymous viewer: counted by SQL, scanned, and
     // scanned with a draft shown.
     let (mut counted, mut scanned, mut with_drafts) = (0, 0, 0);
-    for case in 0..CASES {
-        // Where a plugin votes, every other case is an anonymous viewer's.
-        let at = if extra != Extra::Nothing && case % 2 == 0 {
-            case / 2 % visitors
+    for case in 0..cases {
+        // Where a plugin votes, three cases in four are an anonymous viewer's.
+        let at = if extra != Extra::Nothing && case % 4 != 0 {
+            (case - case / 4 - 1) % visitors
         } else {
             case % site.viewers.len()
         };
@@ -915,7 +971,7 @@ async fn pages_agree(app: &TestApp, extra: Extra) {
     );
     assert!(
         wrong.is_empty(),
-        "{} pages of {CASES} gathers disagree with check_access (seed {SEED}):\n{}",
+        "{} pages of {cases} gathers disagree with check_access (seed {SEED}):\n{}",
         wrong.len(),
         wrong
             .iter()
@@ -1201,46 +1257,27 @@ fn a_row_that_hides_its_type_never_shows_a_limited_field() {
     });
 }
 
-/// Published items and drafts of a type of the test's own and of the type
-/// whose drafts the plugin shows, read by a member who may see no draft
-/// otherwise.
+/// Published items and drafts of a type half of whose drafts the plugin shows,
+/// read by a member who may see no draft otherwise.
+///
+/// The listing names its type, one no group type holds: a listing of every
+/// type is worded by the group types of the whole database, and its page
+/// anchors, bound to that wording, end when a neighbour saves or deletes one.
 #[test]
 fn a_plugin_that_votes_on_access_keeps_the_scan() {
     run_test(async {
-        let app = voting_app().await;
-        let sfx = suffix();
-        clean_up_after(app, &sfx);
-        let own = format!("b507vote{sfx}");
-        make_type(app, &own, "content").await;
-        // As `anonymous_write_access_test` seeds it, and left in place as
-        // there: a neighbour may be using the type.
-        app.state
-            .content_types()
-            .replace(
-                GRANTED_TYPE,
-                "Grant view",
-                Some("A B378 access fixture type"),
-                json!({ "fields": [], "title_label": "Title" }),
-            )
-            .await
-            .expect("the granted type");
-        let marker = format!("vote {sfx}");
-        let (db, like) = (app.db.clone(), format!("{marker} %"));
-        defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM item WHERE title LIKE $1")
-                .bind(&like)
-                .execute(&db)
-                .await
-                .expect("remove the items");
-        });
+        let app = deciding_app();
+        let marker = format!("vote {}", suffix());
+        remove_titled(app, &marker);
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, fields) \
-             SELECT gen_random_uuid(), CASE WHEN n % 2 = 0 THEN $1 ELSE $2 END, \
-                    $3 || ' ' || n, $4, CASE WHEN n % 7 = 0 THEN 0 ELSE 1 END, n, n, '{}' \
-             FROM generate_series(1, $5) n",
+             SELECT gen_random_uuid(), $1, $2 || ' ' || n, $3, \
+                    CASE WHEN n % 7 = 0 THEN 0 ELSE 1 END, n, n, \
+                    CASE WHEN n % 2 = 0 THEN '{}'::jsonb \
+                         ELSE '{\"field_audience\": \"open\"}'::jsonb END \
+             FROM generate_series(1, $4) n",
         )
-        .bind(&own)
-        .bind(GRANTED_TYPE)
+        .bind(AUDIENCE_TYPE)
         .bind(&marker)
         .bind(Uuid::nil())
         .bind(LONG)
@@ -1249,6 +1286,7 @@ fn a_plugin_that_votes_on_access_keeps_the_scan() {
         .expect("seed the listing");
         let definition: QueryDefinition = serde_json::from_value(json!({
             "base_table": "item",
+            "item_type": AUDIENCE_TYPE,
             "filters": [{ "field": "title", "operator": "contains", "value": marker }],
             "sorts": [{ "field": "created", "direction": "desc", "nulls": null }]
         }))
