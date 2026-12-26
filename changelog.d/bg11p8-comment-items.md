@@ -1,0 +1,1 @@
+Comments can be stored as items: a comment is an item of the new kind `comment` with its host and its place in the thread on its own row, and the item service creates, edits, deletes and reads a thread of them with today's comment rules. Nothing changes for a visitor yet: comments are still read from and written to the `comment` table, and a later release moves them.

@@ -6390,6 +6390,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_comment_taps"
+version = "0.108.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_display_refusals"
 version = "0.108.0"
 dependencies = [

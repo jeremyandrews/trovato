@@ -1,0 +1,17 @@
+[package]
+name = "test_comment_taps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BG11p8 test fixture: records each comment write tap and answers tap_comment_access as told"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
