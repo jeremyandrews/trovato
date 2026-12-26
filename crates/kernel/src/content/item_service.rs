@@ -139,18 +139,18 @@ impl StageView {
 /// Service for item CRUD operations with tap integration.
 #[derive(Clone)]
 pub struct ItemService {
-    inner: Arc<ItemServiceInner>,
+    pub(super) inner: Arc<ItemServiceInner>,
 }
 
-struct ItemServiceInner {
-    pool: PgPool,
-    dispatcher: Arc<TapDispatcher>,
+pub(super) struct ItemServiceInner {
+    pub(super) pool: PgPool,
+    pub(super) dispatcher: Arc<TapDispatcher>,
     /// Services template for tap dispatch — cloned per invocation.
     tap_services: RequestServices,
     /// Keyed by id alone and shared by every site, so each entry carries the
     /// site its item belongs to and every read checks it (hosted tenancy
     /// part 2).
-    cache: Cache<Uuid, (Arc<Item>, Uuid)>,
+    pub(super) cache: Cache<Uuid, (Arc<Item>, Uuid)>,
     /// Cached field access decisions keyed by "perm_hash:item_type:field_name:operation".
     /// Deny-wins aggregation result, 5-minute TTL. **Shared** (`Arc`) with the
     /// `tap_services` `RequestServices` so a plugin config write flushes the same
@@ -164,7 +164,7 @@ struct ItemServiceInner {
         std::sync::OnceLock<Arc<crate::content::page_builder_components::ComponentRegistry>>,
     /// What item writes are audited through. Set once by `AppState`; a
     /// service built without it records nothing.
-    audit: std::sync::OnceLock<crate::services::audit::AuditTrail>,
+    pub(super) audit: std::sync::OnceLock<crate::services::audit::AuditTrail>,
     /// The field kinds the loaded plugins declare (B314). Set once at startup;
     /// a service built without it knows no plugin kind.
     field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
@@ -1231,13 +1231,13 @@ impl ItemService {
     }
 
     /// Build a `RequestState` for tap dispatch with the user context and services.
-    fn tap_state(&self, user: &UserContext) -> RequestState {
+    pub(super) fn tap_state(&self, user: &UserContext) -> RequestState {
         RequestState::new(user.clone(), self.inner.tap_services.clone())
     }
 
     /// Refuse a write nested [`MAX_ITEM_WRITE_DEPTH`] write taps deep, before
     /// anything is decided or written. See [`reentry`].
-    fn refuse_if_too_deep() -> Result<()> {
+    pub(super) fn refuse_if_too_deep() -> Result<()> {
         if reentry::write_depth() >= MAX_ITEM_WRITE_DEPTH {
             return Err(WriteTooDeep.into());
         }
@@ -1252,7 +1252,7 @@ impl ItemService {
     /// plugin makes from its own tap does not fire back into that plugin. Weight
     /// order and the log-and-skip handling of a failed handler are the
     /// dispatcher's, unchanged.
-    async fn dispatch_write_tap(
+    pub(super) async fn dispatch_write_tap(
         &self,
         tap: &str,
         input: &str,
@@ -1454,7 +1454,7 @@ impl ItemService {
         // An item created without `fields` is stored with none, so it is
         // judged as an empty map: a required field refuses it.
         let fields = input.fields.get_or_insert_with(|| serde_json::json!({}));
-        let (refs, _, media) = self
+        let (refs, _, media, kind) = self
             .checked_file_references(
                 &input.item_type,
                 Some(fields),
@@ -1468,6 +1468,11 @@ impl ItemService {
                 },
             )
             .await?;
+        // A comment is placed on its host, which this input cannot name.
+        if kind.as_deref() == Some(crate::content::kind::COMMENT_KIND) {
+            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
+        }
+        Self::gate_status(input.status)?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
         // A media item is created by the media rule's create alone, whatever
@@ -1789,9 +1794,14 @@ impl ItemService {
         .await?;
         self.validate_owned_terms(item_type, Some(fields), previous)
             .await?;
-        self.checked_file_references(item_type, Some(fields), previous, titles)
-            .await
-            .map(|(refs, _, media)| (refs, media))
+        let (refs, _, media, kind) = self
+            .checked_file_references(item_type, Some(fields), previous, titles)
+            .await?;
+        // An import names no host, so it writes no comment.
+        if kind.as_deref() == Some(crate::content::kind::COMMENT_KIND) {
+            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
+        }
+        Ok((refs, media))
     }
 
     /// Change a stored item from type `from` to type `to` inside the
@@ -2565,7 +2575,7 @@ impl ItemService {
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
             return true;
         }
-        item.kind != crate::content::kind::MEDIA_CODE
+        item.kind == crate::content::kind::CONTENT_CODE
             && user.has_permission(TRANSLATE_CONTENT)
             && self.check_access(item, "view", user).await.unwrap_or(false)
     }
@@ -2926,6 +2936,15 @@ impl ItemService {
         stage: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
+        // A comment is saved by its own rule, with its own taps.
+        if self
+            .load(id)
+            .await?
+            .is_some_and(|item| item.kind == crate::content::kind::COMMENT_CODE)
+        {
+            return Box::pin(self.update_comment_item(id, input, stage, user)).await;
+        }
+        Self::gate_status(input.status)?;
         let mut attempt = 1;
         let mut presaved = None;
         loop {
@@ -3204,7 +3223,7 @@ impl ItemService {
         };
         let (refs, locked, media) = match input.fields.as_mut() {
             Some(fields) => {
-                let (refs, locked, media) = self
+                let (refs, locked, media, _) = self
                     .checked_file_references(
                         &existing.item_type,
                         Some(fields),
@@ -3238,7 +3257,7 @@ impl ItemService {
             // what a published item needs.
             None if input.title.is_some() || input.status.is_some() => {
                 let mut conn = self.inner.pool.acquire().await?;
-                let (definitions, type_rules, _) =
+                let (definitions, type_rules, _, _) =
                     file_refs::load_type_checks(&mut conn, &existing.item_type).await?;
                 drop(conn);
                 let locked = crate::content::item_checks::check_title_change(
@@ -3450,6 +3469,10 @@ impl ItemService {
         let mut owners = Vec::new();
         let mut names = Vec::new();
         for item in items {
+            // No item tap hears of a comment.
+            if item.kind == crate::content::kind::COMMENT_CODE {
+                continue;
+            }
             let mut input = serde_json::to_value(item)?;
             input["account_erasure"] = serde_json::Value::Bool(true);
             for result in self
@@ -3492,6 +3515,10 @@ impl ItemService {
         let Some(item) = self.load(id).await? else {
             return Ok(false);
         };
+        // A comment goes with its replies, by its own rule and taps.
+        if item.kind == crate::content::kind::COMMENT_CODE {
+            return self.delete_comment(id, user).await;
+        }
 
         // Check access
         if !self.check_access(&item, "delete", user).await? {
@@ -3543,8 +3570,9 @@ impl ItemService {
     /// read of the type's field definitions serves all three, and the tags the
     /// write names are looked up in one query. See [`file_refs`]. The same
     /// read gives the type's media settings when it is a media type.
-    /// ([`crate::content::media`]), returned third.
-    async fn checked_file_references(
+    /// ([`crate::content::media`]), returned third, and the name of its kind,
+    /// fourth (`None` for a type that is not there, or a write of no fields).
+    pub(super) async fn checked_file_references(
         &self,
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
@@ -3554,12 +3582,18 @@ impl ItemService {
         FileReferences,
         LockedCheck,
         Option<crate::content::media::MediaTypeSettings>,
+        Option<String>,
     )> {
         let Some(fields) = fields else {
-            return Ok((FileReferences::default(), LockedCheck::default(), None));
+            return Ok((
+                FileReferences::default(),
+                LockedCheck::default(),
+                None,
+                None,
+            ));
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let (definitions, type_rules, media) =
+        let (definitions, type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
@@ -3580,6 +3614,7 @@ impl ItemService {
             file_refs::extract_file_references(fields, locked.definitions()),
             locked,
             media,
+            kind,
         ))
     }
 
@@ -3595,7 +3630,7 @@ impl ItemService {
     /// other write gate; the background principal is decided like anyone, from
     /// its role's grants. Config import does not come through here: it writes
     /// as the `system` account (see `config_storage::direct`).
-    async fn authorize_new_file_references(
+    pub(super) async fn authorize_new_file_references(
         &self,
         stored: Option<(Uuid, &FileReferences)>,
         refs: &FileReferences,
@@ -4568,7 +4603,10 @@ impl ItemService {
         // viewer may view uses the media item (BG15 part 4).
         // A media item reads its stage first, below, as content does.
         let media = item.kind == crate::content::kind::MEDIA_CODE;
-        if !media && decide::step_kind(&facts).is_some() {
+        // A comment item reads its stage first too, and then what the comment
+        // rule reads: its host's own answer, or the comment plugins'.
+        let comment = item.kind == crate::content::kind::COMMENT_CODE;
+        if !media && !comment && decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
 
@@ -4605,6 +4643,13 @@ impl ItemService {
         if media {
             if operation == "view" && !crate::access::media::step_media(&facts).allowed {
                 facts.item.used_by_viewable = self.media_used_by_viewable(item, user).await;
+            }
+            return Ok(facts);
+        }
+        if comment {
+            // The stage alone may close it, before anything else is asked.
+            if decide::step_stage(&facts).is_none() {
+                self.comment_access_facts(item, user, &mut facts).await?;
             }
             return Ok(facts);
         }
@@ -5548,6 +5593,22 @@ impl ItemService {
                 Some(_) => Err(WriteDenied::Publish),
             },
         }
+    }
+
+    /// Refuse a status only a comment has (pending and spam), which the
+    /// database keeps out of every other item.
+    fn gate_status(status: Option<i16>) -> Result<()> {
+        if !matches!(status, Some(2 | 3)) {
+            return Ok(());
+        }
+        Err(super::InvalidFieldValues(vec![super::FieldValueError {
+            field: "status".to_string(),
+            code: crate::content::constraints::ALLOWED_VALUES,
+            message: "Status must be 0 or 1.".to_string(),
+            element: None,
+            path: None,
+        }])
+        .into())
     }
 
     /// Decide whether a write may set `promote` and `sticky`.

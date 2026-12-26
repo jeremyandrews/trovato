@@ -723,11 +723,14 @@ reads a page of a million comment thread from an index in order.
   the subtree it stopped in. Flat: by `(created, id)` on the same partial
   index family.
 - A published reply under an unpublished parent stays hidden, as today: the
-  page reads the host's non-published keys that are either inside the page's
-  key range or a prefix of the page's first key (its ancestors, one key per
-  level), from a partial index (`status <> 1`), and drops every row under one
-  of them. A hidden ancestor of any row on the page is one of those two, so a
-  page that starts inside a hidden subtree still hides it.
+  keys of a comment's ancestors are the prefixes of its own, so the page looks
+  up the prefixes of its rows that are not on the page (`thread = ANY($2)`, one
+  key per level) and drops every row with an ancestor that is not published,
+  or not there. A page that starts inside a hidden subtree therefore still
+  hides it, in every order. In thread order the read then goes on past the
+  whole hidden subtree by moving its cursor there. After ten such rounds a
+  page is returned short, with its cursor, so no request reads a whole hidden
+  thread.
 - The item page shows a page of the thread by cursor (`?after=<key>`);
   `/comment/{id}` keeps redirecting to the page holding the comment, now by
   cursor. `?page=N` links from before the move still work for
@@ -1120,9 +1123,10 @@ observe them on the scale fixture.
 
 | Hot query | Index | Plan |
 |---|---|---|
-| Thread page, oldest first, of a post with 1,000,000 comments | `(host_id, thread) WHERE kind = 1` | Index Scan on it, `host_id = $1 AND thread > $2`, Limit 50: reads 50 index entries and 50 heap rows whatever the thread size |
+| Thread page, oldest first, of a post with 1,000,000 comments | `(host_id, thread) WHERE host_id IS NOT NULL` (the predicate the `ON DELETE CASCADE` of `host_id` can use too) | Index Scan on it, `host_id = $1 AND thread > $2`, Limit 50: reads 50 index entries and 50 heap rows whatever the thread size |
 | Thread roots, newest first | `(host_id, thread DESC) WHERE kind = 1 AND strpos(thread, '.') = 0` | Index Scan, Limit; then one range Index Scan per root subtree on the first index |
-| Hidden subtrees in a page | `(host_id, thread) WHERE kind = 1 AND status <> 1` | Index Scan over the page's key range: a handful of rows |
+| Hidden ancestors of a page's rows | the same index | Index Scan, `host_id = $1 AND thread = ANY($2)`: one entry per level above the page |
+| Thread page, flat | `(host_id, created, id) WHERE kind = 1` | Index Scan, forward or backward, with keyset `(created, id)`, Limit |
 | Comment count on an item page | `item_aggregate` primary key | Index Scan, one row; no `count(*)` |
 | Moderation queue (by status, newest first) | `(tenant_id, status, created DESC, id) WHERE kind = 1` | Index Scan with keyset `(created, id) < ($c, $i)`, Limit |
 | Trust ladder: has the author 3 published comments | `(author_id, created) WHERE kind = 1 AND status = 1` | Index Only Scan, Limit 3 |
@@ -1518,6 +1522,14 @@ every kind is an item.
    Depends on: 5 (the count is of kind 0).
 
 8. **Comment items: the kind in `ItemService` (BG11i).**
+   **Built (BG11p8):** `crates/kernel/src/content/comment_kind.rs`,
+   `crates/kernel/src/access/comment.rs`. Differs from the scope below in three
+   ways. Hidden ancestors are found by the prefixes of a page's keys, so there
+   is no `status <> 1` index. The thread index is partial on `host_id IS NOT
+   NULL`, so the foreign key's cascade uses it. And an
+   account's erasure deletes its comment items and counts their hosts
+   again; tombstones for those with replies come with the move (part 9), before
+   anything a visitor writes is stored here.
    Scope: `host_id` and `thread` columns and their partial indexes; the
    `comment` type seeded (title "Subject", `body`, `parent`, `tombstone`, the
    at least one rule, `max_length` 255); `ItemService` create, update and

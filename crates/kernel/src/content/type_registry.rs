@@ -848,10 +848,16 @@ impl ContentTypeRegistry {
         self.get(type_name)
     }
 
-    /// List all content types.
+    /// List all content types: every type an editor makes items of. The
+    /// comment type is none; it is found by its name ([`Self::get`]).
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
-        let mut all: Vec<ContentTypeDefinition> =
-            self.inner.types.iter().map(|(_k, v)| v.def).collect();
+        let mut all: Vec<ContentTypeDefinition> = self
+            .inner
+            .types
+            .iter()
+            .filter(|(name, _v)| self.kind_of(name) != crate::content::kind::COMMENT_KIND)
+            .map(|(_k, v)| v.def)
+            .collect();
         if let Some(site) = crate::tenant_scope::site_host_tenant() {
             all.extend(
                 self.inner

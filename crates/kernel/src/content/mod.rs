@@ -16,6 +16,7 @@ pub mod accessibility_scan;
 pub mod block_render;
 pub mod block_types;
 pub mod body_field;
+pub mod comment_kind;
 pub mod comment_settings;
 pub mod compound;
 pub mod constraints;

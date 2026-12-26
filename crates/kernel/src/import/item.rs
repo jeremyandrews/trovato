@@ -240,6 +240,15 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         .as_ref()
         .map(|s| s.item_type.as_str())
         .filter(|from| *from != r.item_type);
+    if stored
+        .as_ref()
+        .is_some_and(|s| s.kind == crate::content::kind::COMMENT_CODE)
+    {
+        anyhow::bail!(
+            "item {} is a comment, which an import does not change",
+            r.id
+        );
+    }
     // `check_fields` also puts the values in their canonical shape (a
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.

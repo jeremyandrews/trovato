@@ -634,7 +634,9 @@ fn a_large_subtree_is_deleted_by_the_queue() {
         assert_eq!(rows, n as i64 + 2, "the replies wait for the queue");
         while rows != 2 {
             tokio::task::yield_now().await;
-            trovato_kernel::cron::drain_comment_deletes(&app.db, items)
+            app.state
+                .cron()
+                .drain_comment_deletes()
                 .await
                 .expect("drain the queue");
             rows = left().await;
@@ -1398,10 +1400,10 @@ fn a_comment_item_is_in_no_listing() {
             }
         }
         // The type is not one an editor creates, lists or grants on.
-        for uri in ["/item/add", "/admin/structure/types"] {
+        for uri in ["/admin/content/add", "/admin/structure/types"] {
             let (status, body) = get(app, &cookies, uri).await;
             assert_eq!(status, StatusCode::OK, "{uri}");
-            assert!(!body.contains("/item/add/comment"), "{uri}");
+            assert!(!body.contains("/content/add/comment\""), "{uri}");
             assert!(!body.contains("/admin/structure/types/comment/"), "{uri}");
         }
         let types: Vec<String> = app
