@@ -1532,7 +1532,9 @@ pre .tok-comment { color: var(--code-comment); }
     grid-template-areas: "media" "header" "body" "footer";
 }
 
+/* Its own stacking context: the numbers of its regions stay in it. */
 .lens-layout--overlay {
+    isolation: isolate;
     grid-template-areas: "media" "header" "body" "footer";
     grid-template-rows: 1fr auto auto auto;
 }
@@ -2083,7 +2085,11 @@ ul.map__places { list-style: none; padding-inline-start: 0; }
 
 .map__name { font-weight: 600; }
 
+/* Its own stacking context: Leaflet numbers its layers and controls up to
+   1000, and without one those numbers compete with the whole page and put the
+   map over a menu or bar opened above it. */
 .map__canvas {
+    isolation: isolate;
     block-size: 22rem;
     inline-size: 100%;
     border: 1px solid var(--gray-300, #d1d5db);
