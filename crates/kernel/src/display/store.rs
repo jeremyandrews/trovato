@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use trovato_sdk::types::FieldDefinition;
 
 use super::lens::{self, LensConfig, LensError, ResolvedLens};
+use crate::cache::reload::ReloadOrder;
 
 /// One stored configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -174,10 +175,11 @@ pub async fn find(pool: &PgPool, item_type: &str, lens_name: &str) -> Result<Opt
 }
 
 /// Load the stored configurations into the registry. A database the
-/// migration has not reached yet loads none.
+/// migration has not reached yet loads none. Of two reloads at once the one
+/// begun last wins.
 pub async fn reload(pool: &PgPool) -> Result<()> {
-    replace(list(pool).await?);
-    Ok(())
+    static ORDER: ReloadOrder = ReloadOrder::new();
+    ORDER.run(list(pool), replace).await
 }
 
 /// Save `config` as `lens` of `item_type`, whose fields are `fields`, after

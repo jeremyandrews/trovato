@@ -28,6 +28,7 @@ use super::filter::{
     AttributeDecl, ConfiguredHtmlFilter, FilterPipeline, FilteredHtmlFilter, HtmlEscapeFilter,
     MarkdownFilter, NewlineFilter, TrustedHtmlFilter, UrlFilter,
 };
+use crate::cache::reload::ReloadOrder;
 
 /// The format every user may use, and the fallback for an unknown one.
 pub const PLAIN_TEXT: &str = "plain_text";
@@ -302,14 +303,21 @@ pub fn replace_site_owned(own: HashMap<Uuid, Vec<TextFormat>>) {
 
 /// Load the stored formats into the registry: the network's, and every
 /// site's own. An empty network table (a database the migration has not
-/// reached) leaves the built-in definitions in place.
+/// reached) leaves the built-in definitions in place. Of two
+/// reloads at once the one begun last wins; a failed read changes nothing.
 pub async fn reload(pool: &PgPool) -> Result<()> {
-    let formats = list_network(pool).await?;
-    if !formats.is_empty() {
-        replace(formats);
-    }
-    replace_site_owned(list_site_owned(pool).await?);
-    Ok(())
+    static ORDER: ReloadOrder = ReloadOrder::new();
+    ORDER
+        .run(
+            async { Ok((list_network(pool).await?, list_site_owned(pool).await?)) },
+            |(network, own)| {
+                if !network.is_empty() {
+                    replace(network);
+                }
+                replace_site_owned(own);
+            },
+        )
+        .await
 }
 
 // =============================================================================

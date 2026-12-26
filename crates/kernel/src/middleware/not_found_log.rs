@@ -23,6 +23,7 @@ use axum::response::Response;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 
+use crate::cache::reload::ReloadOrder;
 use crate::middleware::language::ResolvedLanguage;
 use crate::middleware::redirect::skips_redirects;
 use crate::state::AppState;
@@ -462,6 +463,8 @@ pub struct NotFoundLogState {
     sender: mpsc::Sender<NotFoundHit>,
     receiver: tokio::sync::Mutex<Option<mpsc::Receiver<NotFoundHit>>>,
     settings: parking_lot::RwLock<std::sync::Arc<NotFoundLogSettings>>,
+    /// Orders [`Self::reload_settings`]: a save and a bump often overlap.
+    reloads: ReloadOrder,
 }
 
 impl NotFoundLogState {
@@ -471,6 +474,7 @@ impl NotFoundLogState {
             sender,
             receiver: tokio::sync::Mutex::new(Some(receiver)),
             settings: parking_lot::RwLock::new(std::sync::Arc::new(settings)),
+            reloads: ReloadOrder::new(),
         }
     }
 
@@ -481,10 +485,15 @@ impl NotFoundLogState {
 
     /// Read the settings again from the database and serve them from the
     /// next request: what a save on the settings form, here or on another
-    /// server, does.
+    /// server, does. Of two at once the one begun last wins.
     pub async fn reload_settings(&self, pool: &PgPool) {
-        let settings = NotFoundLogSettings::load(pool).await;
-        *self.settings.write() = std::sync::Arc::new(settings);
+        let read = async { Ok(NotFoundLogSettings::load(pool).await) };
+        let Ok::<(), std::convert::Infallible>(()) = self
+            .reloads
+            .run(read, |settings| {
+                *self.settings.write() = std::sync::Arc::new(settings);
+            })
+            .await;
     }
 
     /// Hand a hit to the channel. Never waits: a full channel drops it.
