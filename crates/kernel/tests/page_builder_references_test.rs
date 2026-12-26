@@ -771,30 +771,35 @@ fn an_as_listed_sort_without_an_id_filter_is_refused() {
 
 #[test]
 fn a_stored_gather_without_as_listed_round_trips_byte_for_byte() {
-    let stored = r#"{"base_table":"item","item_type":"page","filters":[],"sorts":[{"field":"created","direction":"desc","nulls":null}],"stage_aware":true}"#;
+    // A gather as it is stored (every key the definition writes), with a
+    // sort from before the "as listed" order existed.
+    let stored = STORED_GATHER;
     let definition: QueryDefinition = serde_json::from_str(stored).unwrap();
-    let sorts = serde_json::to_string(&definition.sorts).unwrap();
+    assert!(definition.sorts.iter().all(|s| !s.as_listed));
     assert_eq!(
-        sorts, r#"[{"field":"created","direction":"desc","nulls":null}]"#,
-        "a sort without the key serializes without it"
-    );
-    let again: QueryDefinition =
-        serde_json::from_str(&serde_json::to_string(&definition).unwrap()).unwrap();
-    assert_eq!(
-        serde_json::to_string(&again).unwrap(),
-        serde_json::to_string(&definition).unwrap()
+        serde_json::to_string(&definition).unwrap(),
+        stored,
+        "the stored gather serializes to its own bytes"
     );
 }
+
+/// A stored gather definition, byte for byte as the definition writes it.
+const STORED_GATHER: &str = r#"{"base_table":"item","item_type":"page","fields":[],"filters":[],"sorts":[{"field":"created","direction":"desc","nulls":null}],"relationships":[],"includes":{},"stage_aware":true}"#;
 
 #[test]
 fn a_stored_page_past_the_gather_limit_shows_editors_a_note_where_each_extra_listing_would_be() {
     run_test(async {
         let site = Site::new().await;
-        site.post("alpha", json!({ "field_topic": "rust" })).await;
+        // The last grid draws a card besides its extra listing.
+        let alpha = site.post("alpha", json!({ "field_topic": "rust" })).await;
         let gather = topic_gather(&site).await;
         let grid = |n: usize| {
             card_grid(
-                &[],
+                if n == 21 {
+                    std::slice::from_ref(&alpha)
+                } else {
+                    &[]
+                },
                 json!({ "listing": { "id": gather, "args": { "topic": format!("t{n}") } } }),
             )
         };
@@ -831,6 +836,11 @@ fn a_stored_page_past_the_gather_limit_shows_editors_a_note_where_each_extra_lis
             editor.matches(note).count(),
             2,
             "a note where each extra listing would be: {editor}"
+        );
+        let card = format!("{} alpha", site.marker);
+        assert!(
+            editor.contains(&card),
+            "the component with an extra listing still draws its card: {editor}"
         );
     });
 }
