@@ -1741,7 +1741,8 @@ async fn save_item_with_an_expected_revision_writes_only_over_that_revision() {
     let pool = probe_pool().await;
     ensure_type(&pool, "page").await;
     let items = items_for(&pool);
-    let created = json!({"type": "page", "title": unique("guard"), "status": 0}).to_string();
+    let made_as = unique("guard");
+    let created = json!({"type": "page", "title": made_as, "status": 0}).to_string();
     let created = run(&pool, admin(), &items, "save-item", &created, true, false).await;
     let created: serde_json::Value = serde_json::from_str(&created.body).unwrap();
     let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
@@ -1800,7 +1801,7 @@ async fn save_item_with_an_expected_revision_writes_only_over_that_revision() {
     )
     .await;
     assert_eq!(missing.body, "null", "no such item, as without the guard");
-    forget(&pool, id, "guard").await;
+    forget(&pool, id, &made_as).await;
 }
 
 /// Of ten saves decided on one revision at once, one is written: the
@@ -1810,7 +1811,8 @@ async fn of_saves_expecting_one_revision_one_is_written() {
     let pool = probe_pool().await;
     ensure_type(&pool, "page").await;
     let items = items_for(&pool);
-    let created = json!({"type": "page", "title": unique("race"), "status": 0}).to_string();
+    let made_as = unique("race");
+    let created = json!({"type": "page", "title": made_as, "status": 0}).to_string();
     let created = run(&pool, admin(), &items, "save-item", &created, true, false).await;
     let created: serde_json::Value = serde_json::from_str(&created.body).unwrap();
     let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
@@ -1857,7 +1859,7 @@ async fn of_saves_expecting_one_revision_one_is_written() {
             .await
             .unwrap();
     assert_eq!(revisions, 2, "the one it was made with and the one written");
-    forget(&pool, id, "race").await;
+    forget(&pool, id, &made_as).await;
 }
 
 /// A guarded save is built from the revision it names, never from an older
