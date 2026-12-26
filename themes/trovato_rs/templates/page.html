@@ -62,6 +62,8 @@
     <div class="tr-header__tools">
         {% set region_name = "header" %}{% set region_class = "" %}
         {% include "elements/region.html" %}
+        {#- A site given a tile for the account links has them there. -#}
+        {% if not account_in_tiles | default(value=false) %}
         <nav aria-label="{% if it %}Account utente{% else %}{{ t(s='Account') }}{% endif %}">
             <ul class="tr-account">
                 {% if user_authenticated %}
@@ -77,6 +79,7 @@
                 {% endif %}
             </ul>
         </nav>
+        {% endif %}
     </div>
     <form class="tr-search" action="{{ prefix }}/search" method="get" role="search" aria-label="{% if it %}Cerca dall’intestazione{% else %}Search from the header{% endif %}">
         <label class="visually-hidden" for="tr-search-q">{% if it %}Cerca nel sito{% else %}Search this site{% endif %}</label>

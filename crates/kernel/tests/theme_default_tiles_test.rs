@@ -90,11 +90,12 @@ async fn use_theme(app: &TestApp, tenant: Uuid, theme: &str) {
     .unwrap_or_else(|e| panic!("use {theme}: {e:?}"));
 }
 
-/// The site's tiles: machine name, region and config, by name.
+/// The site's tiles but the standard menus': machine name, region and config,
+/// by name.
 async fn tiles(app: &TestApp, tenant: Uuid) -> Vec<(String, String, serde_json::Value)> {
     sqlx::query_as(
         "SELECT machine_name, region, config FROM tile WHERE tenant_id = $1 \
-         AND id <> md5($1::text || ':main_menu')::uuid ORDER BY machine_name",
+         AND id <> md5($1::text || ':' || machine_name)::uuid ORDER BY machine_name",
     )
     .bind(tenant)
     .fetch_all(&app.db)

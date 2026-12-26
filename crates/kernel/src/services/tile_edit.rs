@@ -574,7 +574,9 @@ impl Check<'_> {
             if wanted.is_empty() {
                 config.remove("display");
             } else {
-                if !DOCS_DISPLAYS.contains(&wanted) {
+                if !DOCS_DISPLAYS.contains(&wanted)
+                    && !crate::services::standard_menus::is_display(wanted)
+                {
                     self.refuse(
                         "menu_display",
                         UiMessage::new("Choose one of the displays offered."),

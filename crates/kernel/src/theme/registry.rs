@@ -77,7 +77,8 @@ pub struct ThemeInfo {
     /// (`[[regions]]`); the standard set for the stock theme.
     pub regions: Vec<super::regions::Region>,
     /// The tiles it places on a site that first uses it (`[[tiles]]`): its
-    /// own, not its base's.
+    /// own, and the standard menus' (`services::standard_menus`), which every
+    /// theme places as its base does unless it declares a tile of the name.
     pub tiles: Vec<super::default_tiles::DefaultTile>,
     /// How wide its page is and where its sidebars stand beside the content
     /// (`[page_layout]`): its own, not its base's.
@@ -112,7 +113,7 @@ impl ThemeInfo {
             font_budget_reason: String::new(),
             schema: super::settings::ThemeSchema::default(),
             regions: super::regions::standard(),
-            tiles: Vec::new(),
+            tiles: crate::services::standard_menus::placements(),
             page_layout: super::page_layout::PageLayout::stock(),
             chain: Vec::new(),
         }
@@ -417,39 +418,50 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
         let result = (|| {
             check_chain(index, found, by_name)?;
             let base = info.base.as_str();
-            let (base_schema, base_chain, base_is_stock, base_regions) = if base == STOCK {
-                (
-                    super::settings::ThemeSchema::default(),
-                    Vec::new(),
-                    true,
-                    super::regions::standard(),
-                )
-            } else {
-                if !is_machine_name(base) {
-                    return Err(format!("its base {base:?} is not a theme machine name"));
-                }
-                let Some(&base_index) = by_name.get(base) else {
-                    return Err(format!("its base {base} is not installed"));
+            let (base_schema, base_chain, base_is_stock, base_regions, base_tiles) =
+                if base == STOCK {
+                    (
+                        super::settings::ThemeSchema::default(),
+                        Vec::new(),
+                        true,
+                        super::regions::standard(),
+                        crate::services::standard_menus::placements(),
+                    )
+                } else {
+                    if !is_machine_name(base) {
+                        return Err(format!("its base {base:?} is not a theme machine name"));
+                    }
+                    let Some(&base_index) = by_name.get(base) else {
+                        return Err(format!("its base {base} is not installed"));
+                    };
+                    let parent = resolve(base_index, found, by_name, done)
+                        .map_err(|_| format!("its base {base} is refused"))?;
+                    (
+                        parent.schema.clone(),
+                        parent.chain_dirs(),
+                        false,
+                        parent.regions.clone(),
+                        parent.tiles.clone(),
+                    )
                 };
-                let parent = resolve(base_index, found, by_name, done)
-                    .map_err(|_| format!("its base {base} is refused"))?;
-                (
-                    parent.schema.clone(),
-                    parent.chain_dirs(),
-                    false,
-                    parent.regions.clone(),
-                )
-            };
             let schema = manifest.settings()?.apply(&base_schema, base_is_stock)?;
             let regions = super::regions::combine(&base_regions, &manifest.regions)?;
             super::default_tiles::check(&manifest.tiles, &regions)?;
+            let mut tiles = manifest.tiles.clone();
+            tiles.extend(base_tiles.into_iter().filter(|tile| {
+                crate::services::standard_menus::of_tile(&tile.machine_name).is_some()
+                    && !manifest
+                        .tiles
+                        .iter()
+                        .any(|own| own.machine_name == tile.machine_name)
+            }));
             manifest.page_layout.check(&regions)?;
             let mut chain = base_chain;
             chain.extend(info.dir.clone());
             Ok(ThemeInfo {
                 schema,
                 regions,
-                tiles: manifest.tiles.clone(),
+                tiles,
                 chain,
                 ..info.clone()
             })

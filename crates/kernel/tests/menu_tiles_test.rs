@@ -74,10 +74,18 @@ fn app() -> &'static TestApp {
 async fn build_app(mode: TenantResolution) -> TestApp {
     let db = common::migrated_db::migrated_scratch_db("bg100t").await;
     let url = db.url();
+    trovato_kernel::plugin::status::install_plugin(db.pool(), "trovato_blog", "1.0.0")
+        .await
+        .expect("enable the plugin");
     db.keep_until_exit().await;
     let root = common::project_root();
-    TestApp::with_config(move |config| {
+    let plugins = tempfile::tempdir().expect("a plugins directory");
+    copy_plugin("trovato_blog", plugins.path());
+    let dir = plugins.path().to_path_buf();
+    let app = TestApp::with_config(move |config| {
         config.database_url = url;
+        config.plugins_dirs = vec![dir];
+        config.disabled_plugins = Vec::new();
         config.database_max_connections = 8;
         config.themes_dirs = vec![
             root.join("themes"),
@@ -89,7 +97,28 @@ async fn build_app(mode: TenantResolution) -> TestApp {
             config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
         }
     })
-    .await
+    .await;
+    // Loaded at boot; nothing a test here requests reads it afterwards.
+    plugins.close().expect("remove the plugins directory");
+    app
+}
+
+fn copy_plugin(name: &str, into: &std::path::Path) {
+    let from = common::project_root().join("plugins").join(name);
+    let to = into.join(name);
+    std::fs::create_dir_all(to.join("migrations")).unwrap();
+    for file in [format!("{name}.wasm"), format!("{name}.info.toml")] {
+        std::fs::copy(from.join(&file), to.join(&file))
+            .unwrap_or_else(|e| panic!("copy {name}/{file} (build the plugins first): {e}"));
+    }
+    for migration in std::fs::read_dir(from.join("migrations")).unwrap() {
+        let migration = migration.unwrap().path();
+        std::fs::copy(
+            &migration,
+            to.join("migrations").join(migration.file_name().unwrap()),
+        )
+        .unwrap();
+    }
 }
 
 fn suffix() -> String {
@@ -192,6 +221,12 @@ impl Site {
 
     async fn front(&self) -> String {
         Browser::anonymous(app(), &self.host).page("/").await
+    }
+
+    /// A page with no menu in its content: some themes' front pages lead
+    /// with links of the main menu besides.
+    async fn inner(&self) -> String {
+        Browser::anonymous(app(), &self.host).page("/search").await
     }
 
     async fn owner(&self) -> Browser {
@@ -564,12 +599,12 @@ fn every_theme_draws_every_menu_once_on_every_site() {
         let (new, older) = (new_site("bg100th").await, older_site("bg100ol").await);
         new.fill().await;
         older.fill().await;
-        each_once(&older.front().await, "the older site, before any choice");
+        each_once(&older.inner().await, "the older site, before any choice");
         let mut themes = built_in_themes();
         themes.extend(["inside".to_string(), "outside".to_string()]);
         for theme in &themes {
             new.use_theme(theme).await;
-            each_once(&new.front().await, &format!("{theme}, a new site"));
+            each_once(&new.inner().await, &format!("{theme}, a new site"));
 
             // As the upgrade finds a site on this theme: chosen long ago.
             let before = older_site("bg100be").await;
@@ -585,7 +620,7 @@ fn every_theme_draws_every_menu_once_on_every_site() {
             .await
             .unwrap();
             trovato_kernel::theme::registry::load_active(&app().db, app().state.theme()).await;
-            let page = before.front().await;
+            let page = before.inner().await;
             each_once(&page, &format!("{theme}, a site from before"));
             // Saving the choice it already has moves nothing.
             before.use_theme(theme).await;
@@ -594,11 +629,11 @@ fn every_theme_draws_every_menu_once_on_every_site() {
                 4 + 3 * usize::from(["manuale", "trovato_rs"].contains(&theme.as_str())),
                 "{theme}"
             );
-            each_once(&before.front().await, &format!("{theme}, chosen again"));
+            each_once(&before.inner().await, &format!("{theme}, chosen again"));
 
             older.use_theme(theme).await;
             each_once(
-                &older.front().await,
+                &older.inner().await,
                 &format!("{theme}, chosen by an older site"),
             );
         }

@@ -14,7 +14,14 @@ use crate::tenant_scope::write_tenant;
 
 /// The menus every site has, by name and label: offered whether or not the
 /// site has a record of them yet, and never deleted.
-pub const STANDARD_MENUS: [(&str, &str); 2] = [("main", "Main navigation"), ("footer", "Footer")];
+pub const STANDARD_MENUS: [(&str, &str); 6] = [
+    ("main", "Main navigation"),
+    ("footer", "Footer"),
+    ("social", "Social links"),
+    ("legal", "Legal"),
+    ("utility", "Utility"),
+    ("account", "Account"),
+];
 
 /// How deep a menu nests when its record does not say.
 const DEFAULT_MAX_DEPTH: i32 = 9;

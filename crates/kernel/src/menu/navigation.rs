@@ -753,6 +753,10 @@ pub struct SiteMenus {
     pub menus_tree: Vec<MenuTreeLink>,
     /// Every config menu as a tree, by menu name.
     pub menus_by_name: BTreeMap<String, Vec<MenuTreeLink>>,
+    /// Whether the site has a `user` menu beside its `account` one, which the
+    /// `user` menu became (`services::standard_menus`).
+    #[serde(skip)]
+    pub old_account_owned: bool,
     /// Plugin entries this viewer may see as trees, by parent path.
     pub menus_by_parent: BTreeMap<String, Vec<MenuTreeLink>>,
 }
@@ -796,6 +800,7 @@ pub async fn site_menus(
         main_menu: menu("main"),
         footer_menu: menu("footer"),
         main_menu_owned: config.has_menu("main"),
+        old_account_owned: config.has_menu(crate::services::standard_menus::OLD_ACCOUNT),
         menus,
         menus_tree,
         menus_by_name: config_trees(&followable, &requested),

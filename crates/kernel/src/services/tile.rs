@@ -41,6 +41,9 @@ pub struct TileRenderContext<'a> {
     /// Every config menu as a tree for this viewer, by name, as the page
     /// context carries it in `menus_by_name`.
     pub menus_by_name: &'a BTreeMap<String, Vec<MenuTreeLink>>,
+    /// Which of the standard menus the page template can draw itself a tile
+    /// draws here, with the account menu's entries from elsewhere.
+    pub standard_menus: &'a super::standard_menus::Drawn,
     /// The page's root values, as the page context carries them in
     /// `page_root` (see `content::page_builder::page_root_values`): every
     /// tile template receives them, so a tile can follow a page's settings.
@@ -299,7 +302,13 @@ pub async fn draw_first(
             drawn.insert(tile.id, html);
             shows
         } else {
-            tile.tile_type == "menu" && tile.config.get("display").is_none()
+            // A bar of links and the account links always have something to
+            // show; the other standard menus draw nothing when empty.
+            tile.tile_type == "menu"
+                && matches!(
+                    super::standard_menus::display_of(&tile.config),
+                    "" | "main_nav" | "account_nav"
+                )
         };
         if shows {
             filled.insert(tile.region.clone());
@@ -342,6 +351,9 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "menu" => match tile.config.get("display").and_then(|v| v.as_str()) {
             Some(display) if DOCS_DISPLAYS.contains(&display) => {
                 return render_docs_tile(tile, display, render);
+            }
+            Some(display) if super::standard_menus::is_display(display) => {
+                return render_standard_menu(tile, display, title, render);
             }
             _ => render_menu_tile(tile, render),
         },
@@ -932,6 +944,73 @@ fn render_menu_tile(tile: &Tile, render: &TileRenderContext<'_>) -> String {
             .unwrap_or_default(),
     );
     render_tile_template(tile, render, &context)
+}
+
+/// A `menu` tile that shows its menu as one of the standard ones
+/// ([`super::standard_menus`]), through `elements/tile--<display>.html` and
+/// with the menus' stylesheet: a plain wrapper rather than a tile's card, and
+/// no title but the one a screen reader has.
+///
+/// `None` for a menu with no link this viewer may follow, but for the account
+/// menu, which always has the kernel's own, and for a menu this page's
+/// template draws itself.
+fn render_standard_menu(
+    tile: &Tile,
+    display: &str,
+    title: Option<u8>,
+    render: &TileRenderContext<'_>,
+) -> Option<String> {
+    let menu = super::standard_menus::menu_of(&tile.config);
+    if !render.standard_menus.allows(menu, display) {
+        return None;
+    }
+    let mut links = render.menus_by_name.get(menu).cloned().unwrap_or_default();
+    let mut context = tera::Context::new();
+    if display == "account_nav" {
+        if menu == "account" {
+            let mut all = render.standard_menus.old_account.clone();
+            all.append(&mut links);
+            links = all;
+        }
+        context.insert("account_entries", &render.standard_menus.account_entries);
+        context.insert("user_authenticated", &render.viewer.authenticated);
+        context.insert("user_name", &render.viewer.name());
+        context.insert(
+            "user_can_access_admin",
+            &render.viewer.can("access administration pages"),
+        );
+        context.insert(
+            "language_prefix",
+            &render.state.languages().prefix(render.language),
+        );
+    } else if links.is_empty() {
+        return None;
+    }
+    context.insert("tile", tile);
+    context.insert("menu_name", menu);
+    // A heading's level, or none: then the label is the `nav`'s own name.
+    context.insert("title_level", &title);
+    if display == "social_nav" {
+        context.insert("links", &super::social_icons::with_icons(&links));
+    } else {
+        context.insert("links", &links);
+    }
+    let body = render_template_for(tile, display, render, &context);
+    if body.trim().is_empty() {
+        return None;
+    }
+    render.assets.add(
+        &[render
+            .state
+            .theme()
+            .asset_address(super::standard_menus::STYLESHEET)],
+        &[],
+    );
+    Some(format!(
+        "<div class=\"menu-tile menu-tile--{display} tile--{name}\" id=\"tile-{name}\">\n{body}</div>\n",
+        display = html_escape(display),
+        name = html_escape(&tile.machine_name),
+    ))
 }
 
 /// The displays a `menu` tile can have beside the menu itself: the docs

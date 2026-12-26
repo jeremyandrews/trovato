@@ -35,6 +35,13 @@
             <span class="site-branding__slogan">{{ site_slogan }}</span>
             {% endif %}
         </div>
+        {# What a tile draws (services::standard_menus) is not drawn here: the
+           kernel leaves the main and footer menus out of the variables below
+           and says in `account_in_tiles` that the account links are a tile's.
+           With nothing left the header has no nav at all. #}
+        {% set header_account = not account_in_tiles | default(value=false) %}
+        {% set header_main = main_menu_owned | default(value=false) or main_menu | default(value=[]) | length > 0 or menus_tree | default(value=[]) | length > 0 %}
+        {% if header_account or header_main %}
         {# Below 768px the nav folds behind this button; static/js/site-nav.js
            reveals the button and toggles the nav. With JavaScript off the
            button stays hidden and the nav stays open. #}
@@ -72,6 +79,7 @@
             </ul>
             {# The account area: the kernel's own links, then the plugin entries
                registered under /user and the site's own `user` menu. #}
+            {% if header_account %}
             <ul class="site-nav__account">
             {% if user_authenticated %}
             {% if user_name is defined %}<li class="site-nav__item"><span class="site-nav__link">{{ t(s="Logged in as {name}", name=user_name) }}</span></li>{% endif %}
@@ -88,7 +96,9 @@
             </li>
             {% endif %}
             </ul>
+            {% endif %}
         </nav>
+        {% endif %}
         {% if venue is defined and venue.book %}<div class="locanda-book-slot"><a class="locanda-book" href="{% if venue.book.local %}{{ language_prefix | default(value="") }}{% endif %}{{ venue.book.href }}">{% if venue.book.label %}{{ venue.book.label }}{% else %}{{ t(s="Book") }}{% endif %}</a></div>{% endif %}
     </div>
     {% set region_name = "header" %}{% set region_class = "container" %}

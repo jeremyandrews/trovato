@@ -1,0 +1,18 @@
+{#
+  A `menu` tile shown as a navigation bar: the menu's links in a row, a link's
+  own under it, opened by pointing at it or by reaching it with the keyboard.
+  On a narrow screen static/js/site-nav.js folds it behind the page's Menu
+  button: the header's, when the page has one, else the button here. With
+  JavaScript off the button stays hidden and the links stay open. Override it
+  for one tile with `elements/tile--main_nav--{machine_name}.html`.
+
+  Given: `tile` (the tile row), `title_level` (its title's heading level, or
+  null), `menu_name`, and `links`, the menu as a tree: each link has `title`,
+  `path`, `active` and `children`.
+#}
+{% import "macros/menu.html" as menu %}
+{% import "macros/standard_menu.html" as standard %}
+<button type="button" class="main-nav__toggle" aria-expanded="false" aria-controls="nav-{{ tile.machine_name }}" hidden>{{ t(s="Menu") }}</button>
+{{- standard::open(tile=tile, title_level=title_level, class="main-nav", id="nav-" ~ tile.machine_name) }}
+<ul class="main-nav__list">{{ menu::items(links=links, prefix="main-nav") }}</ul>
+</nav>

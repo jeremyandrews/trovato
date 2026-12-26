@@ -413,6 +413,8 @@ async fn create_site_inner(
 
     // The main menu a visitor finds there, for its owner to edit (BG79).
     crate::services::site_menu::seed_in(&mut tx, tenant.id).await?;
+    // The other standard menus, empty until the owner adds a link (BG100).
+    crate::services::standard_menus::place_on_new_site(&mut tx, tenant.id).await?;
 
     tx.commit().await?;
 

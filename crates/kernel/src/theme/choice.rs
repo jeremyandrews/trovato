@@ -748,6 +748,8 @@ pub async fn write_by(
     }
 
     let themes = engine.themes();
+    // The theme the site is drawn with until this write.
+    let before = engine.site_theme(tenant).theme;
     // For a settings write: the theme and its checked settings.
     let mut look: Option<(ThemeInfo, ThemeSettings)> = None;
     // For a write to the site's look: the note of the revision it records.
@@ -879,13 +881,36 @@ pub async fn write_by(
     // already saved.
     let placed = match stored.as_str().and_then(|name| loaded(&themes, name)) {
         Some(theme) if key == DEFAULT_THEME_KEY => {
-            super::default_tiles::place(pool, tenant, &theme.tiles).await
+            let tiles = placements(engine, theme, before != theme.machine_name);
+            super::default_tiles::place(pool, tenant, &tiles).await
         }
         _ => Ok(()),
     };
     announce();
     placed?;
     Ok(stored)
+}
+
+/// The tiles a site is given with `theme`: all of them when it is a new
+/// `choice`. A site already drawn with it keeps the menus its page template
+/// draws, `main`, `footer` and `account`, there, and so does one choosing a
+/// theme whose own template always draws them.
+fn placements(
+    engine: &super::ThemeEngine,
+    theme: &ThemeInfo,
+    choice: bool,
+) -> Vec<super::default_tiles::DefaultTile> {
+    let from_template = choice && !engine.theme_draws_its_own_menus(&theme.machine_name);
+    theme
+        .tiles
+        .iter()
+        .filter(|tile| {
+            from_template
+                || !crate::services::standard_menus::of_tile(&tile.machine_name)
+                    .is_some_and(|menu| menu.in_template)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Tell every server a theme key changed: one whole kind bump, on which each
@@ -993,7 +1018,8 @@ pub async fn set_for_host(
             check_stored_choice(pool, &engine.themes(), tenant, theme).await?;
             // A first choice may have stopped after the save and before its
             // tiles; one the site was given is never put back.
-            super::default_tiles::place(pool, tenant, &info.tiles).await?;
+            let tiles = placements(engine, info, false);
+            super::default_tiles::place(pool, tenant, &tiles).await?;
             return Ok(tenant);
         }
     }

@@ -1,0 +1,25 @@
+{#
+  What the templates of the standard menus share (elements/tile--main_nav.html
+  and its siblings, services::standard_menus).
+#}
+
+{#
+  The opening tag of a menu's `nav`, named by the tile's label: through a
+  heading a screen reader lists when the tile has a title, else directly.
+#}
+{% macro open(tile, title_level, class, id="") %}
+{%- if title_level %}
+<h{{ title_level }} class="visually-hidden" id="tile-{{ tile.machine_name }}-title">{{ t(s=tile.label) }}</h{{ title_level }}>
+<nav class="{{ class }}"{% if id %} id="{{ id }}"{% endif %} aria-labelledby="tile-{{ tile.machine_name }}-title">
+{%- else %}
+<nav class="{{ class }}"{% if id %} id="{{ id }}"{% endif %} aria-label="{{ t(s=tile.label) }}">
+{%- endif %}
+{% endmacro %}
+
+{# The links of a menu in one row, those under a link after it. #}
+{% macro row(links) %}
+{%- for link in links %}
+<li><a href="{{ link.path }}"{% if link.active %} aria-current="page"{% endif %}>{{ link.title }}</a></li>
+{{- self::row(links=link.children) }}
+{%- endfor %}
+{% endmacro %}

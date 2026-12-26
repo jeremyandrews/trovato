@@ -367,9 +367,15 @@ impl Table {
             Table::MenuLink => {
                 // What was on Live goes back as it was, even an address no new
                 // link may have (the `menu_link_menu` trigger).
+                // A link kept before the `user` menu became `account` goes
+                // back under the new name.
                 "INSERT INTO menu_link SELECT r.* FROM \
                  set_config('trovato.restoring_menu_link', 'on', TRUE), \
-                 jsonb_populate_record(NULL::menu_link, $1) r"
+                 jsonb_populate_record(NULL::menu_link, CASE \
+                     WHEN $1->>'menu_name' = 'user' AND NOT EXISTS ( \
+                         SELECT 1 FROM menu m WHERE m.name = 'user' \
+                         AND m.tenant_id = ($1->>'tenant_id')::uuid) \
+                     THEN $1 || '{\"menu_name\": \"account\"}'::jsonb ELSE $1 END) r"
             }
         }
     }

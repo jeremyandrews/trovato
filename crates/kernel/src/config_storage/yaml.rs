@@ -896,6 +896,12 @@ async fn import_set(
     )
     .await?;
     let site = crate::tenant_scope::site_host_tenant();
+    name_menus_as_now(
+        pool,
+        site.unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
+        &mut parsed,
+    )
+    .await?;
     if let Some(site) = site {
         remap_ids(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
         narrow_to_site(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
@@ -1246,6 +1252,68 @@ async fn remap_ids(
         }
     }
     refuse_other_sites_items(storage, pool, site, parsed, failures).await?;
+    Ok(())
+}
+
+/// Read a set from before the standard menus had tiles as one written now
+/// (`services::standard_menus`), which is told by its holding no menu record:
+/// the `user` menu is the `account` menu, in its links and in the tiles that
+/// name it, unless the set or the site has both; and the tile the main menu
+/// was drawn by, still where it was made, is the navigation bar.
+async fn name_menus_as_now(
+    pool: &PgPool,
+    site: Uuid,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+) -> Result<()> {
+    use crate::services::standard_menus::{OLD_ACCOUNT, display_of, menu_of};
+    if parsed
+        .get(entity_types::MENU)
+        .is_some_and(|menus| !menus.is_empty())
+    {
+        return Ok(());
+    }
+    let named = |name: &str| {
+        parsed.values().flatten().any(|pe| match &pe.entity {
+            ConfigEntity::MenuLink(link) => link.menu_name == name,
+            ConfigEntity::Tile(tile) => tile.tile_type == "menu" && menu_of(&tile.config) == name,
+            _ => false,
+        })
+    };
+    let rename = named(OLD_ACCOUNT)
+        && !named("account")
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM menu WHERE tenant_id = $1 AND name = $2)",
+        )
+        .bind(site)
+        .bind(OLD_ACCOUNT)
+        .fetch_one(pool)
+        .await
+        .context("failed to look for the menu named user")?;
+    for pe in parsed.values_mut().flatten() {
+        match &mut pe.entity {
+            ConfigEntity::MenuLink(link) if rename && link.menu_name == OLD_ACCOUNT => {
+                link.menu_name = "account".to_string();
+            }
+            ConfigEntity::Tile(tile) if tile.tile_type == "menu" => {
+                let menu = menu_of(&tile.config).to_string();
+                let Some(config) = tile.config.as_object() else {
+                    continue;
+                };
+                let mut config = config.clone();
+                if rename && menu == OLD_ACCOUNT {
+                    config.insert("menu_name".to_string(), "account".into());
+                } else if menu == "main"
+                    && tile.machine_name == "main_menu"
+                    && tile.region == "navigation"
+                    && display_of(&tile.config).is_empty()
+                {
+                    config.insert("display".to_string(), "main_nav".into());
+                }
+                tile.config = config.into();
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 

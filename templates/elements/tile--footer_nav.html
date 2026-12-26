@@ -1,0 +1,12 @@
+{#
+  A `menu` tile shown as a row of links, as a page footer has them. Override
+  it for one tile with `elements/tile--footer_nav--{machine_name}.html`.
+
+  Given: `tile` (the tile row), `title_level` (its title's heading level, or
+  null), `menu_name`, and `links`, the menu as a tree: each link has `title`,
+  `path`, `active` and `children`.
+#}
+{% import "macros/standard_menu.html" as standard %}
+{{ standard::open(tile=tile, title_level=title_level, class="menu-row footer-nav") }}
+<ul>{{ standard::row(links=links) }}</ul>
+</nav>

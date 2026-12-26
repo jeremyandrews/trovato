@@ -468,16 +468,26 @@ pub async fn inject_site_context_with_sections(
         .unwrap_or(path)
         .to_string();
     //
-    // A hosted site's main menu is drawn by the tile it was given
-    // (`services::site_menu`), so the header is told of none and the visitor
-    // sees it once; `menus_by_name` still has it, for the tile and for the
-    // sticky bar's panel.
+    // A menu a tile draws (`services::standard_menus`) is left out of what the
+    // template draws, so the visitor sees it once; `menus_by_name` still has
+    // it, for the tile and for the sticky bar's panel. The page's one read of
+    // its tiles is made here, since a tile of the owner's own may be the one.
+    let page_tiles = match tiles {
+        Some(tiles) => tiles,
+        None => crate::services::tile::PageTiles {
+            active: state.tiles().active().await.unwrap_or_default(),
+            ..Default::default()
+        },
+    };
     let mut site_menus =
         crate::menu::navigation::site_menus(state, viewer, &active_language, &requested_path).await;
-    if crate::services::site_menu::drawn_by_tile(state, &all_config) {
-        site_menus.main_menu_owned = false;
-        site_menus.main_menu.clear();
-    }
+    let drawn_menus = crate::services::standard_menus::settle(
+        state,
+        &all_config,
+        &page_tiles.active,
+        &mut site_menus,
+    );
+    context.insert("account_in_tiles", &drawn_menus.account);
     context.insert("main_menu_owned", &site_menus.main_menu_owned);
     context.insert("main_menu", &site_menus.main_menu);
     context.insert("footer_menu", &site_menus.footer_menu);
@@ -655,13 +665,7 @@ pub async fn inject_site_context_with_sections(
         active,
         drawn,
         assets: tile_assets,
-    } = match tiles {
-        Some(tiles) => tiles,
-        None => crate::services::tile::PageTiles {
-            active: state.tiles().active().await.unwrap_or_default(),
-            ..Default::default()
-        },
-    };
+    } = page_tiles;
     let tile_render = crate::services::tile::TileRenderContext {
         state,
         session,
@@ -669,6 +673,7 @@ pub async fn inject_site_context_with_sections(
         language: &active_language,
         roles: &user_roles,
         menus_by_name: &site_menus.menus_by_name,
+        standard_menus: &drawn_menus,
         page_root: &page_root,
         current_path: &requested_path,
         translations: translations.as_deref(),
