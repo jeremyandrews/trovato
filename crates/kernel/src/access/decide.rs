@@ -141,8 +141,9 @@ pub struct ItemFacts {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub used_by_viewable: bool,
     /// The viewer may view the item this comment is on, and no comment above
-    /// it in the thread was deleted (BG11 part 8). Read for a comment item alone, by the comment rule's view. Absent from a
-    /// fact file, and left out of one when false, as `used_by_viewable` is.
+    /// it in the thread was deleted (BG11 part 8). Read for a comment item
+    /// alone, by the comment rule's view. Absent from a fact file, and left
+    /// out of one when false, as `used_by_viewable` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_viewable: bool,
 }
