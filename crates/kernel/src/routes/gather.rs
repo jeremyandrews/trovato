@@ -97,6 +97,11 @@ struct QuerySummary {
     label: String,
     description: Option<String>,
     plugin: String,
+    /// The arguments the gather declares (its filters' URL argument
+    /// names), which a page builder gather reference may give it; left out
+    /// when it declares none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arguments: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -528,6 +533,7 @@ async fn list_queries(
         .into_iter()
         .filter(|q| authorize_gather(&viewer, q).is_ok())
         .map(|q| QuerySummary {
+            arguments: q.definition.declared_arguments().into_iter().collect(),
             query_id: q.query_id,
             label: q.label,
             description: q.description,

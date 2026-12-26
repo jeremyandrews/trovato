@@ -119,3 +119,19 @@ export function puckToStored(data: PuckData, rootFields?: string[]): StoredPage 
     content: (data.content ?? []).map(convert),
   };
 }
+
+import type { Choice } from "./registry";
+
+/** The `[{ value, label }]` list a widget attribute holds, or none. */
+export function parseChoices(raw: string | undefined): Choice[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (c): c is Choice => typeof c?.value === "string" && typeof c?.label === "string",
+    );
+  } catch {
+    return [];
+  }
+}

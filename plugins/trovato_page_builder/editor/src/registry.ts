@@ -26,7 +26,8 @@ export type FieldKind =
       max_items?: number;
       default_item?: Record<string, unknown>;
     }
-  | { type: "reference"; target: "item" | "gather"; limit: number; item_type?: string };
+  | { type: "reference"; target: "item" | "gather"; limit: number; item_type?: string; lens?: string }
+  | { type: "lens" };
 
 export type FieldDefinition = FieldKind & {
   name: string;
@@ -63,10 +64,23 @@ export type ComponentDefinition = {
 export type RootFieldDefinition = FieldDefinition & { source: ComponentSource };
 
 /** The whole `/api/v1/page-builder/components` answer. */
+/** A value the editor offers in a list, with its label in the viewer's language. */
+export type Choice = { value: string; label: string };
+
 export type RegistryResponse = {
   data: ComponentDefinition[];
   root_fields?: RootFieldDefinition[];
+  /** The lenses a referenced item may be drawn through. */
+  lenses?: Choice[];
+  /** The content types an item reference may search. */
+  item_types?: Choice[];
 };
+
+/** A gather reference argument: a fixed value, or a field of the page's item. */
+export type GatherArgument = string | { from: string };
+
+/** A gather reference's stored value: its id, or its id with arguments. */
+export type GatherReferenceValue = string | { id: string; args?: Record<string, GatherArgument> };
 
 /** An image field's value. */
 export type ImageValue = { src?: string; alt?: string; decorative?: boolean };
