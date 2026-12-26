@@ -196,6 +196,11 @@ body:has(.locanda-hero__photo) :is(.site-branding__name, .site-nav__link, .site-
     color: var(--locanda-on-ground);
 }
 
+/* The tile that draws the site's main menu, while it is in the header. */
+body:has(.locanda-hero__photo) .header .tile--main_menu .tile-menu__link {
+    color: var(--locanda-on-ground);
+}
+
 body:has(.locanda-hero__photo) .site-branding__slogan {
     color: var(--locanda-on-ground-muted);
 }
