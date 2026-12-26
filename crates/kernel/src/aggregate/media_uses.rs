@@ -1,6 +1,6 @@
 //! The count of a media item's public uses (BG15 part 6b):
 //! [`super::MEDIA_PUBLIC_USES`], which lets a file a public page shows be
-//! served by the statement that reads the file ([`crate::access::files`]).
+//! served by the statement that reads the file (`access::files`).
 //!
 //! A use is a row of `item_reference`: one field of one item that attaches or
 //! embeds a file of the media item. It is public when everyone holding `access
@@ -15,7 +15,7 @@
 //! change it: an item's references ([`crate::content::references`]), an item's
 //! status or stage ([`crate::content::item_write::apply_row_effects`]), a
 //! group's content and the group types ([`crate::group`]), and a delete
-//! ([`super::release`]). Each holds the lock of the item whose rows it marks.
+//! (`release`). Each holds the lock of the item whose rows it marks.
 //!
 //! What no write of the kernel did (a plugin's own statement on `item`) leaves
 //! the count behind until the item is saved or the count rebuilt: too low only

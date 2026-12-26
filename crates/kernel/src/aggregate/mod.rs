@@ -25,7 +25,7 @@
 //! reader may view ([`media_uses`]); its scope is [`SCOPE_ALL`]. The rule that
 //! serves files reads it.
 //!
-//! An item about to be deleted leaves every count first ([`release`]).
+//! An item about to be deleted leaves every count first (`release`).
 //!
 //! [`rebuild`] recounts online: `trovato aggregates rebuild [name]`.
 

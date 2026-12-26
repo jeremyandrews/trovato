@@ -14,7 +14,7 @@
 //! date) the rows follow. A tag is listed only when it is a tag of the
 //! item's own site.
 //!
-//! A delete releases the item's rows first ([`super::release`]); the foreign keys'
+//! A delete releases the item's rows first (`release`); the foreign keys'
 //! cascades are the fallback, which `trovato aggregates rebuild` repairs.
 
 use std::collections::hash_map::Entry;
@@ -159,7 +159,7 @@ async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) -> Result<(
 }
 
 /// Remove the rows of the items `ids`, about to be deleted and locked by the
-/// caller ([`super::release`]), and their counts.
+/// caller (`release`), and their counts.
 ///
 /// # Errors
 ///
