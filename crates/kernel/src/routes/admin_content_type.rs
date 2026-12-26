@@ -13,7 +13,7 @@ use axum::{Form, Json, Router};
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::content::{AddFieldError, CreateContentTypeError};
+use crate::content::{AddFieldError, CreateContentTypeError, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
 use crate::state::AppState;
@@ -1665,6 +1665,8 @@ struct FieldEditValues {
     allowed_values: Option<String>,
     /// A Date and time field's default zone, `None` for any other kind.
     default_zone: Option<String>,
+    /// How people edit a long text field, `None` for any other kind.
+    editor: Option<String>,
 }
 
 /// Parse a List field's "Allowed values" textarea: one `key|label` per line,
@@ -1771,6 +1773,26 @@ fn field_edit_form(
                 .weight(2),
         );
     }
+    if let Some(editor) = &values.editor {
+        form = form.element(
+            rich_text::SETTING,
+            FormElement::radio(vec![
+                (
+                    rich_text::RICH_TEXT.to_string(),
+                    "Rich text editor".to_string(),
+                ),
+                (rich_text::PLAIN.to_string(), "Plain text box".to_string()),
+            ])
+            .title("How people edit this field")
+            .description(
+                "The rich text editor shows headings, lists and links as they will look, and \
+                 offers only what the text format keeps. Text already saved is not changed.",
+            )
+            .default_value(editor.clone())
+            .required()
+            .weight(2),
+        );
+    }
     if let Some(allowed_values) = &values.allowed_values {
         form = form.element(
             "allowed_values",
@@ -1871,6 +1893,8 @@ async fn render_field_edit(
         allowed_values: is_list_field.then(|| allowed_values_text(field)),
         default_zone: matches!(field.field_type, trovato_sdk::types::FieldType::DateTime)
             .then(|| crate::content::datetime::default_zone_setting(&field.settings)),
+        editor: matches!(field.field_type, trovato_sdk::types::FieldType::TextLong)
+            .then(|| rich_text::editor_of(field).to_string()),
     });
     let path = format!("/admin/structure/types/{type_name}/fields/{field_name}/edit");
     let viewer = super::helpers::user_context_for(state, user).await;
@@ -2001,6 +2025,21 @@ async fn edit_field_submit(
             "The default time zone is not a time zone the kernel knows.",
         ));
     }
+    // A form that did not offer the choice changes nothing.
+    let editor = matches!(field.field_type, trovato_sdk::types::FieldType::TextLong).then(|| {
+        posted
+            .get(rich_text::SETTING)
+            .unwrap_or_else(|| rich_text::editor_of(field))
+            .to_string()
+    });
+    if let Some(editor) = &editor
+        && ![rich_text::RICH_TEXT, rich_text::PLAIN].contains(&editor.as_str())
+    {
+        errors.push(ValidationError::field(
+            rich_text::SETTING,
+            "Choose the rich text editor or the plain text box.",
+        ));
+    }
     let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
     let allowed_values_input = posted.get("allowed_values").unwrap_or_default().to_string();
     let allowed_values = if is_list_field {
@@ -2058,6 +2097,7 @@ async fn edit_field_submit(
                     filterable,
                     allowed_values: is_list_field.then_some(allowed_values_input),
                     default_zone: is_datetime_field.then(|| default_zone_input.clone()),
+                    editor,
                 };
                 return render_field_edit(
                     &state,
@@ -2091,6 +2131,11 @@ async fn edit_field_submit(
                 serde_json::Value::String(default_zone_input.clone())
             },
         ));
+    }
+    if let Some(editor) = editor
+        && editor != rich_text::editor_of(field)
+    {
+        settings_changes.push((rich_text::SETTING, serde_json::Value::String(editor)));
     }
     let edit = crate::content::FieldEdit {
         label: &label,

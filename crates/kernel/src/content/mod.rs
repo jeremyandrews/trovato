@@ -46,6 +46,7 @@ mod record_type;
 pub mod reentry;
 pub mod references;
 pub mod revision_compare;
+pub mod rich_text;
 pub mod rules;
 pub mod submission;
 pub mod text_format;
