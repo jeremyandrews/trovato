@@ -773,4 +773,17 @@ mod tests {
         assert!(!is_original_upload_path("styles/w400/photo.jpg"));
         assert!(!is_original_upload_path("styles"));
     }
+
+    #[test]
+    fn a_site_shaped_directory_is_a_derivative_tree_only_when_hosted() {
+        let site = Uuid::now_v7().simple().to_string();
+        let tree = format!("{site}/styles/w400.v1/photo.jpg");
+        assert!(!is_served_original_path(&tree, true));
+        assert!(!is_requested_original(&tree, true));
+        assert!(is_served_original_path(&tree, false));
+        assert!(is_requested_original(&tree, false));
+        assert!(is_requested_original(&format!("{site}/2026/photo.jpg"), true));
+        assert!(!is_requested_original("a/../b", false));
+        assert!(!is_requested_original("file..name.txt", false));
+    }
 }

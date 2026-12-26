@@ -67,35 +67,17 @@ fn single() -> &'static Fixture {
     &fixtures().single
 }
 
-/// Both apps, built inside one window in which `trovato_image_styles` is
-/// enabled: `AppState` builds its image style service only for a plugin
-/// enabled when it is made. The plugin's status is put back the way it was
-/// found once both exist, so other test binaries sharing the database are
-/// unaffected.
+/// Both apps, each booted with `trovato_image_styles` enabled
+/// (`common::boot_with_plugins_enabled`): `AppState` builds its image style
+/// service only for a plugin enabled when it is made. The helper takes the
+/// suites' boot lock, so no other process sees the plugin's status change or
+/// changes it under this boot, and puts the status back once the app exists.
 async fn build_fixtures() -> Fixtures {
-    trovato_test_utils::env::load_dotenv();
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    common::ensure_database_migrated(&database_url).await;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&database_url)
-        .await
-        .expect("connect for the fixture");
-    let before: Option<i16> =
-        sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-            .bind(IMAGE_STYLES)
-            .fetch_optional(&pool)
-            .await
-            .expect("read the plugin's status");
-    trovato_kernel::plugin::status::install_plugin(&pool, IMAGE_STYLES, "1.0.0")
-        .await
-        .unwrap_or_else(|e| panic!("failed to install '{IMAGE_STYLES}': {e:#}"));
-
     let build = |mode: TenantResolution| async move {
         let uploads = std::env::temp_dir().join(format!("trovato-bg57s16-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&uploads).expect("the files directory");
         let dir = uploads.clone();
-        let app = TestApp::with_config(move |config| {
+        let app = common::boot_with_plugins_enabled(&[IMAGE_STYLES], move |config| {
             config.database_max_connections = 8;
             config.runtime.tenant_resolution = mode;
             if mode == TenantResolution::Host {
@@ -114,25 +96,6 @@ async fn build_fixtures() -> Fixtures {
     };
     let host = build(TenantResolution::Host).await;
     let single = build(TenantResolution::Default).await;
-
-    match before {
-        Some(status) => {
-            sqlx::query("UPDATE plugin_status SET status = $2 WHERE name = $1")
-                .bind(IMAGE_STYLES)
-                .bind(status)
-                .execute(&pool)
-                .await
-                .expect("restore the plugin's status");
-        }
-        None => {
-            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                .bind(IMAGE_STYLES)
-                .execute(&pool)
-                .await
-                .expect("remove the plugin's status");
-        }
-    }
-    pool.close().await;
     Fixtures { host, single }
 }
 
@@ -531,8 +494,13 @@ fn a_config_export_keeps_each_files_uri_and_public_path() {
             .uri
             .strip_prefix(&format!("local://{}/", a.prefix()))
             .unwrap();
+        // The upload is stored under the fresh site's prefix and still answers
+        // at the address the exported content names it by, its key on `a`.
         let mut wanted = vec![
-            (format!("local://{}/{rest}", b.prefix()), None),
+            (
+                format!("local://{}/{rest}", b.prefix()),
+                Some(format!("/files/{}/{rest}", a.prefix())),
+            ),
             (
                 format!("local://{}/kt/logo.png", b.prefix()),
                 Some("/files/kt/logo.png".to_string()),
@@ -605,15 +573,29 @@ fn a_single_site_is_unchanged() {
         let path = format!("{dir}/logo.png");
         let (db, uploads, removed) = (f.app.db.clone(), f.uploads.clone(), dir.clone());
         defer_cleanup(move || async move {
+            // Each statement binds only the ids it names.
+            sqlx::query("DELETE FROM file_reference WHERE item_id = $1 OR file_id = $2")
+                .bind(page)
+                .bind(file)
+                .execute(&db)
+                .await
+                .expect("remove the file's references");
             for sql in [
-                "DELETE FROM file_reference WHERE item_id = $1 OR file_id = $2",
                 "UPDATE item SET current_revision_id = NULL WHERE id = $1",
                 "DELETE FROM item_revision WHERE item_id = $1",
                 "DELETE FROM item WHERE id = $1",
-                "DELETE FROM file_managed WHERE id = $2",
             ] {
-                let _ = sqlx::query(sql).bind(page).bind(file).execute(&db).await;
+                sqlx::query(sql)
+                    .bind(page)
+                    .execute(&db)
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
             }
+            sqlx::query("DELETE FROM file_managed WHERE id = $1")
+                .bind(file)
+                .execute(&db)
+                .await
+                .expect("remove the file's row");
             let _ = sqlx::query("DELETE FROM users WHERE id = $1")
                 .bind(owner)
                 .execute(&db)
@@ -659,5 +641,460 @@ fn a_single_site_is_unchanged() {
             get(f, None, &format!("/files/{dir}/loose.txt")).await,
             (StatusCode::OK, b"unmanaged".to_vec())
         );
+    });
+}
+
+/// A text that names a site's file by its public path is decided as one that
+/// names it by its storage key: a writer who may not view the file is refused
+/// before anything is written, and its uploader may attach it.
+#[test]
+fn a_file_named_by_its_public_path_is_decided_before_it_is_attached() {
+    use trovato_kernel::models::CreateItem;
+    use trovato_kernel::tap::UserContext;
+    run_test(async {
+        let f = host();
+        let a = seed_site("s16h").await;
+        place(f, &format!("{}/kt/logo.png", a.prefix()), &png([3, 3, 3]));
+        let file = Uuid::now_v7();
+        import_lines(f, Some(a.id), &[file_line(file, a.owner, "kt/logo.png")])
+            .await
+            .expect("import the file");
+
+        let name = common::username("s16writer");
+        f.app
+            .create_test_user(&name, "test-password-123", &format!("{name}@example.test"))
+            .await;
+        f.app.put_account_on_host(&name, &a.host).await;
+        let writer = common::user_id_of(&f.app, &name).await;
+        let perms = vec!["access content".to_string(), "create content".to_string()];
+        let page = |author: Uuid, src: &str| CreateItem {
+            item_type: "page".to_string(),
+            title: "Logo".to_string(),
+            author_id: author,
+            status: Some(0),
+            promote: Some(0),
+            sticky: Some(0),
+            fields: Some(json!({
+                "body": {"value": format!("<p><img src=\"{src}\"></p>"), "format": "filtered_html"}
+            })),
+            stage_id: None,
+            language: None,
+            log: None,
+        };
+        let key = format!("/files/{}/kt/logo.png", a.prefix());
+        for src in ["/files/kt/logo.png", key.as_str()] {
+            let refusal = tenant_scope::scope(
+                scope_of(a.id),
+                f.app.state.items().create(
+                    page(writer, src),
+                    &UserContext::authenticated(writer, perms.clone()),
+                ),
+            )
+            .await
+            .expect_err("a file the writer may not view");
+            assert_eq!(
+                refusal.downcast_ref::<trovato_kernel::content::WriteDenied>(),
+                Some(&trovato_kernel::content::WriteDenied::Files),
+                "{src}: {refusal:#}"
+            );
+        }
+        let held: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM file_reference WHERE file_id = $1")
+                .bind(file)
+                .fetch_one(&f.app.db)
+                .await
+                .unwrap();
+        assert_eq!(held, 0, "nothing was attached");
+
+        let item = tenant_scope::scope(
+            scope_of(a.id),
+            f.app.state.items().create(
+                page(a.owner, "/files/kt/logo.png"),
+                &UserContext::authenticated(a.owner, perms.clone()),
+            ),
+        )
+        .await
+        .expect("the uploader attaches the file by its public path");
+        let held: Vec<Uuid> =
+            sqlx::query_scalar("SELECT item_id FROM file_reference WHERE file_id = $1")
+                .bind(file)
+                .fetch_all(&f.app.db)
+                .await
+                .unwrap();
+        assert_eq!(held, vec![item.id]);
+    });
+}
+
+/// `config import --site` of another site's export keeps every address the
+/// exported content names: an upload under the source's prefix and a file
+/// stored outside any prefix before S16 both serve the fresh site's bytes at
+/// the URLs its restored page holds, with the source's objects gone.
+#[test]
+fn a_restored_sites_content_finds_its_files_at_their_old_addresses() {
+    run_test(async {
+        let f = host();
+        let a = seed_site("s16i").await;
+        let (upload_bytes, legacy_bytes) = (png([11, 120, 13]), png([140, 15, 160]));
+        let upload = tenant_scope::scope(scope_of(a.id), async {
+            let up = f
+                .app
+                .state
+                .files()
+                .upload(a.owner, "pic.png", "image/png", &upload_bytes)
+                .await
+                .expect("upload");
+            f.app.state.files().mark_permanent(up.id).await.unwrap();
+            up
+        })
+        .await;
+        // A file a site stored outside its prefix before S16, at a path its
+        // content names: its row has no public path.
+        let dir = format!("s16-legacy-{}", Uuid::now_v7().simple());
+        let legacy_key = format!("{dir}/old.png");
+        let uploads = f.uploads.clone();
+        let removed = dir.clone();
+        defer_cleanup(move || async move {
+            let _ = std::fs::remove_dir_all(uploads.join(removed));
+        });
+        place(f, &legacy_key, &legacy_bytes);
+        sqlx::query(
+            "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+             created, changed, tenant_id) VALUES ($1, $2, 'old.png', $3, 'image/png', $4, 1, $5, $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(a.owner)
+        .bind(format!("local://{legacy_key}"))
+        .bind(legacy_bytes.len() as i64)
+        .bind(Y2019)
+        .bind(a.id)
+        .execute(&f.app.db)
+        .await
+        .expect("the legacy file's row");
+        let upload_key = upload.uri.strip_prefix("local://").unwrap().to_string();
+        let (upload_url, legacy_url) = (
+            format!("/files/{upload_key}"),
+            format!("/files/{legacy_key}"),
+        );
+        let both = json!({
+            "type": "item", "id": Uuid::now_v7(), "item_type": "page", "title": "Both",
+            "author_id": a.owner, "created": Y2019, "changed": Y2019, "status": 1,
+            "fields": {"body": {"value": format!(
+                "<p><img src=\"{upload_url}\"><img src=\"{legacy_url}\"></p>"
+            ), "format": "filtered_html"}}
+        });
+        import_lines(f, Some(a.id), &[both])
+            .await
+            .expect("the page");
+
+        let storage =
+            || DirectConfigStorage::new(f.app.db.clone()).with_files(f.app.state.files().clone());
+        let out = tempfile::tempdir().expect("the export directory");
+        let scope = tenant_scope::of_site(&f.app.db, &a.machine).await.unwrap();
+        tenant_scope::scope(
+            scope,
+            config_yaml::export_config(&storage(), &f.app.db, out.path(), false),
+        )
+        .await
+        .expect("export");
+        let b = seed_site("s16j").await;
+        let scope = tenant_scope::of_site(&f.app.db, &b.machine).await.unwrap();
+        tenant_scope::scope(
+            scope,
+            config_yaml::import_config(&storage(), &f.app.db, out.path(), false),
+        )
+        .await
+        .expect("import into the fresh site");
+
+        // Only the fresh site's objects are left to serve.
+        std::fs::remove_file(f.uploads.join(&upload_key)).unwrap();
+        std::fs::remove_file(f.uploads.join(&legacy_key)).unwrap();
+        for (url, bytes) in [(&upload_url, &upload_bytes), (&legacy_url, &legacy_bytes)] {
+            assert_eq!(
+                get(f, Some(&b.host), url).await,
+                (StatusCode::OK, bytes.clone()),
+                "{url} on the fresh site"
+            );
+        }
+        let outside: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM file_managed WHERE tenant_id = $1 AND uri NOT LIKE $2",
+        )
+        .bind(b.id)
+        .bind(format!("local://{}/%", b.prefix()))
+        .fetch_one(&f.app.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            outside, 0,
+            "every file of the fresh site is under its prefix"
+        );
+    });
+}
+
+/// Deleting a site's file, through the file service or an import's `delete`
+/// record, removes its derivatives too, so a file stored at the same key
+/// afterwards is never served a derivative made of the old bytes.
+#[test]
+fn a_deleted_files_derivatives_go_with_it() {
+    run_test(async {
+        let f = host();
+        let a = seed_site("s16k").await;
+        let derivatives_of = |rest: &str| -> Vec<String> {
+            files_under(&f.uploads.join(a.prefix()).join("styles"))
+                .into_iter()
+                .filter(|m| m.ends_with(&format!("/{rest}")))
+                .collect()
+        };
+
+        // An import's delete record, then new bytes at the same path.
+        place(f, &format!("{}/kt/logo.png", a.prefix()), &png([250, 0, 0]));
+        let old = Uuid::now_v7();
+        import_lines(
+            f,
+            Some(a.id),
+            &[
+                file_line(old, a.owner, "kt/logo.png"),
+                page_line(Uuid::now_v7(), a.owner, "/files/kt/logo.png"),
+            ],
+        )
+        .await
+        .expect("import the file");
+        let (status, _) = get(f, Some(&a.host), "/files/styles/w400/kt/logo.png").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !derivatives_of("kt/logo.png").is_empty(),
+            "a derivative was made"
+        );
+        import_lines(
+            f,
+            Some(a.id),
+            &[json!({"type": "delete", "kind": "file", "id": old})],
+        )
+        .await
+        .expect("delete the file");
+        assert_eq!(derivatives_of("kt/logo.png"), Vec::<String>::new());
+        place(f, &format!("{}/kt/logo.png", a.prefix()), &png([0, 0, 250]));
+        import_lines(
+            f,
+            Some(a.id),
+            &[
+                file_line(Uuid::now_v7(), a.owner, "kt/logo.png"),
+                page_line(Uuid::now_v7(), a.owner, "/files/kt/logo.png"),
+            ],
+        )
+        .await
+        .expect("import new bytes at the path");
+        let (status, body) = get(f, Some(&a.host), "/files/styles/w400/kt/logo.png").await;
+        assert_eq!(status, StatusCode::OK);
+        let pixel = image::load_from_memory(&body).unwrap().to_rgb8();
+        let [r, _, b] = pixel.get_pixel(0, 0).0;
+        assert!(
+            b > 200 && r < 50,
+            "made of the new bytes: {:?}",
+            pixel.get_pixel(0, 0)
+        );
+
+        // The file service's delete.
+        let upload = tenant_scope::scope(
+            scope_of(a.id),
+            f.app
+                .state
+                .files()
+                .upload(a.owner, "pic.png", "image/png", &png([5, 200, 5])),
+        )
+        .await
+        .expect("upload");
+        let key = upload.uri.strip_prefix("local://").unwrap().to_string();
+        let rest = key
+            .strip_prefix(&format!("{}/", a.prefix()))
+            .unwrap()
+            .to_string();
+        import_lines(
+            f,
+            Some(a.id),
+            &[page_line(Uuid::now_v7(), a.owner, &format!("/files/{key}"))],
+        )
+        .await
+        .expect("a page naming the upload");
+        let (status, _) = get(f, Some(&a.host), &format!("/files/styles/w400/{key}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!derivatives_of(&rest).is_empty(), "a derivative was made");
+        let deleted = tenant_scope::scope(scope_of(a.id), f.app.state.files().delete(upload.id))
+            .await
+            .expect("delete the upload");
+        assert!(deleted);
+        assert_eq!(derivatives_of(&rest), Vec::<String>::new());
+    });
+}
+
+/// On a single site a first directory shaped like a site's id is an ordinary
+/// directory: its derivatives are under `styles/` as before, and an original
+/// under `{that}/styles/` is served by the `/files/` route.
+#[test]
+fn a_single_site_reads_no_prefix_into_its_paths() {
+    run_test(async {
+        let f = single();
+        let name = common::username("s16hex");
+        f.app
+            .create_test_user(&name, "test-password-123", &format!("{name}@example.test"))
+            .await;
+        let owner = common::user_id_of(&f.app, &name).await;
+        let (file, page) = (Uuid::now_v7(), Uuid::now_v7());
+        let dir = Uuid::now_v7().simple().to_string();
+        let path = format!("{dir}/logo.png");
+        let (db, uploads, removed) = (f.app.db.clone(), f.uploads.clone(), dir.clone());
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM file_reference WHERE item_id = $1 OR file_id = $2")
+                .bind(page)
+                .bind(file)
+                .execute(&db)
+                .await
+                .expect("remove the file's references");
+            for sql in [
+                "UPDATE item SET current_revision_id = NULL WHERE id = $1",
+                "DELETE FROM item_revision WHERE item_id = $1",
+                "DELETE FROM item WHERE id = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(page)
+                    .execute(&db)
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            sqlx::query("DELETE FROM file_managed WHERE id = $1")
+                .bind(file)
+                .execute(&db)
+                .await
+                .expect("remove the file's row");
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(owner)
+                .execute(&db)
+                .await;
+            let _ = std::fs::remove_dir_all(uploads.join(&removed));
+            if let Ok(styles) = std::fs::read_dir(uploads.join("styles")) {
+                for style in styles.flatten() {
+                    let _ = std::fs::remove_dir_all(style.path().join(&removed));
+                }
+            }
+        });
+        place(f, &path, &png([9, 99, 199]));
+        place(f, &format!("{dir}/styles/note.txt"), b"an original");
+        import_lines(
+            f,
+            None,
+            &[
+                file_line(file, owner, &path),
+                page_line(page, owner, &format!("/files/{path}")),
+            ],
+        )
+        .await
+        .expect("import");
+        assert_eq!(stored_uri(f, file).await, format!("local://{path}"));
+
+        let (status, _) = get(f, None, &format!("/files/styles/w400/{path}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let made = files_under(&f.uploads.join("styles"));
+        assert!(
+            made.iter()
+                .any(|m| m.starts_with("w400.") && m.ends_with(&format!("/{path}"))),
+            "the derivative is under styles/: {made:?}"
+        );
+        assert_eq!(
+            files_under(&f.uploads.join(&dir)),
+            vec!["logo.png".to_string(), "styles/note.txt".to_string()],
+            "nothing was written under the directory"
+        );
+        assert_eq!(
+            get(f, None, &format!("/files/{dir}/styles/note.txt")).await,
+            (StatusCode::OK, b"an original".to_vec())
+        );
+    });
+}
+
+/// A config import keeps an exported URI only where the store holds nothing:
+/// two imports keeping one URI at once each end with their own bytes behind
+/// their own row, and an object already at the URI, even one of the same
+/// bytes, is never written over or removed.
+#[test]
+fn a_kept_uri_never_takes_another_object() {
+    use trovato_kernel::file::{FileStatus, KeptPlace, MetadataChoice, StoreFile};
+    run_test(async {
+        let f = host();
+        let a = seed_site("s16l").await;
+        let files = f.app.state.files();
+        let kept = format!("local://{}/kt/shared.png", a.prefix());
+        let store = |id: Uuid, data: Vec<u8>| {
+            let kept = kept.clone();
+            async move {
+                files
+                    .store_within_ceiling_at(
+                        StoreFile {
+                            id,
+                            owner_id: a.owner,
+                            filename: "shared.png",
+                            mime_type: "image/png",
+                            data: &data,
+                            status: FileStatus::Permanent,
+                            alt_text: None,
+                            tenant_id: Some(a.id),
+                            metadata: MetadataChoice::SiteDefault,
+                        },
+                        KeptPlace {
+                            uri: Some(&kept),
+                            public_path: None,
+                        },
+                    )
+                    .await
+                    .map(|stored| (stored.uri, data))
+            }
+        };
+        let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+        let (first, second) = tokio::join!(
+            tenant_scope::scope(scope_of(a.id), store(one, png([1, 100, 1]))),
+            tenant_scope::scope(scope_of(a.id), store(two, png([100, 1, 1]))),
+        );
+        let (first, second) = (first.expect("first"), second.expect("second"));
+        assert_ne!(first.0, second.0, "one URI, one file");
+        assert!(
+            first.0 == kept || second.0 == kept,
+            "one keeps the URI: {first:?} {second:?}"
+        );
+        for (uri, data) in [&first, &second] {
+            let key = uri.strip_prefix("local://").unwrap();
+            assert_eq!(&std::fs::read(f.uploads.join(key)).unwrap(), data, "{uri}");
+        }
+
+        // An object no row names, of the very bytes a third file brings.
+        let orphan = format!("{}/kt/orphan.png", a.prefix());
+        let bytes = png([7, 7, 70]);
+        place(f, &orphan, &bytes);
+        let third = tenant_scope::scope(scope_of(a.id), async {
+            files
+                .store_within_ceiling_at(
+                    StoreFile {
+                        id: Uuid::now_v7(),
+                        owner_id: a.owner,
+                        filename: "orphan.png",
+                        mime_type: "image/png",
+                        data: &bytes,
+                        status: FileStatus::Permanent,
+                        alt_text: None,
+                        tenant_id: Some(a.id),
+                        metadata: MetadataChoice::SiteDefault,
+                    },
+                    KeptPlace {
+                        uri: Some(&format!("local://{orphan}")),
+                        public_path: Some("/files/kt/orphan.png"),
+                    },
+                )
+                .await
+        })
+        .await
+        .expect("third");
+        assert_ne!(
+            third.uri,
+            format!("local://{orphan}"),
+            "a held URI is not kept"
+        );
+        assert_eq!(std::fs::read(f.uploads.join(&orphan)).unwrap(), bytes);
     });
 }

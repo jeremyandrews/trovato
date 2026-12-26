@@ -177,7 +177,9 @@ mod tests {
             assert!(!is_public_path(bad), "{bad}");
         }
         let site = Uuid::now_v7().simple().to_string();
-        assert!(!is_public_path(&format!("/files/{site}/styles/w400.v1/x.png")));
+        assert!(!is_public_path(&format!(
+            "/files/{site}/styles/w400.v1/x.png"
+        )));
         assert!(is_public_path(&format!("/files/{site}/2026/12/x.png")));
         assert_eq!(public_path_of("kt/logo.png"), "/files/kt/logo.png");
     }

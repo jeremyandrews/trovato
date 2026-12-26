@@ -1723,11 +1723,9 @@ impl FileService {
                 styles.insert(site.to_string(), listed);
             }
             copies.extend(
-                styles[site]
-                    .iter()
-                    .map(|name| {
-                        crate::services::image_style::placed_derivative_uri(name, path, true)
-                    }),
+                styles[site].iter().map(|name| {
+                    crate::services::image_style::placed_derivative_uri(name, path, true)
+                }),
             );
         }
         Ok(copies)
