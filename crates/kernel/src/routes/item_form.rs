@@ -98,7 +98,8 @@ pub(crate) async fn build(
             &moderation.state,
         ));
     }
-    extra.push(url_alias_element(state, item).await);
+    let stage = super::helpers::viewer_stage(state, user, session).await;
+    extra.push(url_alias_element(state, item, stage).await);
     extra.extend(publishing_element(state, user, type_name, item).await);
     let type_row = match crate::models::ItemType::find_by_type(state.db(), type_name).await {
         Ok(row) => row,
@@ -1661,18 +1662,20 @@ pub(crate) async fn delete_link_element(
 
 /// The URL alias input, on the add and the edit form alike, so an alias can be
 /// given when the item is created and not only afterwards. An existing item's
-/// current alias is filled in.
+/// address is filled in: its own, or in `stage` the stage's (BG15x), which is
+/// what a save there leaves when the field is sent back unchanged.
 pub(crate) async fn url_alias_element(
     state: &AppState,
     item: Option<&Item>,
+    stage: Option<Uuid>,
 ) -> (String, FormElement) {
     let current = match item {
-        Some(item) => {
-            crate::models::UrlAlias::get_canonical_alias(state.db(), &format!("/item/{}", item.id))
-                .await
-                .unwrap_or(None)
-                .unwrap_or_default()
-        }
+        Some(item) => crate::content::item_alias::value_on(state.db(), item.id, stage)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, item_id = %item.id, "reading the item's address failed");
+                String::new()
+            }),
         None => String::new(),
     };
     let description = if item.is_some() {
@@ -1689,54 +1692,6 @@ pub(crate) async fn url_alias_element(
             .default_value(current)
             .weight(crate::content::LOG_WEIGHT - 10),
     )
-}
-
-/// Apply the alias a saved form asked for to `item`: a value replaces the
-/// alias the pathauto pattern gave it, if any, on the item's stage and in its
-/// language. An empty field on the edit form (`created` false) removes the
-/// item's aliases; on the add form it leaves the automatic one. `None` (the
-/// field was not posted) changes nothing. A refused alias is logged, not
-/// fatal: the item is already saved.
-///
-/// `staged` is an edit in a stage of an item that is not the stage's own
-/// (B441): `item` is the stage's version, and an empty field clears only the
-/// aliases on that stage, never Live's address or another stage's.
-pub(crate) async fn apply_url_alias(
-    state: &AppState,
-    item: &Item,
-    requested: Option<&str>,
-    created: bool,
-    staged: bool,
-) {
-    let Some(alias) = requested.map(str::trim) else {
-        return;
-    };
-    if alias.is_empty() {
-        let cleared = match (created, staged) {
-            (true, _) => Ok(0),
-            (false, true) => state.aliases().clear_for_item_on_its_stage(item).await,
-            (false, false) => state.aliases().clear_for_item(item).await,
-        };
-        if let Err(e) = cleared {
-            tracing::warn!(error = %e, "failed to delete url alias");
-        }
-        return;
-    }
-    // The edit form shows the current alias; sent back unchanged it is not
-    // written again.
-    if !created
-        && crate::models::UrlAlias::get_canonical_alias(state.db(), &format!("/item/{}", item.id))
-            .await
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(alias)
-    {
-        return;
-    }
-    if let Err(e) = state.aliases().set_for_item(item, alias).await {
-        tracing::warn!(error = %e, "failed to update url alias");
-    }
 }
 
 #[cfg(test)]
