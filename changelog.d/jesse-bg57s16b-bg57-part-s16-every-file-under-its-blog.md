@@ -27,3 +27,7 @@ hosted import placed) stay where they are and keep serving until S17's
 `trovato files relocate --site` moves them. Existing derivatives are not moved;
 each is made again at its new key the next time it is asked for, and the old
 copy is removed with its original.
+
+Tests: a test binary migrates every database it builds an app on, not only
+the first, so a target with a scratch database of its own and the shared one
+no longer finds the shared one unmigrated on a fresh server.
