@@ -818,6 +818,20 @@ async fn insert_plan_item(
 /// Insert a URL alias `alias` for `source` on `stage`.
 async fn insert_plan_alias(app: &common::TestApp, stage: Uuid, source: &str, alias: &str) -> Uuid {
     let id = Uuid::now_v7();
+    // Two items at one address on Live and a stage is a state no write makes
+    // since an address is claimed (BG15x), but an upgraded site can hold it:
+    // the upgrade keeps both rows and leaves the claim with the first holder.
+    // The row is inserted so, the claim kept by whoever held it before.
+    let mut tx = app.db.begin().await.expect("begin");
+    let held: Vec<(Uuid, String, String, String, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "DELETE FROM item_unique WHERE item_type = '*' AND field = 'alias:en' \
+         AND value_key = 'v:' || $1 \
+         RETURNING tenant_id, item_type, field, value_key, item_id, stage_id",
+    )
+    .bind(alias)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("set the claim aside");
     sqlx::query(
         "INSERT INTO url_alias (id, source, alias, language, stage_id, created) VALUES ($1, $2, $3, 'en', $4, $5)",
     )
@@ -826,9 +840,36 @@ async fn insert_plan_alias(app: &common::TestApp, stage: Uuid, source: &str, ali
     .bind(alias)
     .bind(stage)
     .bind(chrono::Utc::now().timestamp())
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await
     .expect("failed to create plan test alias");
+    for (tenant, item_type, field, key, item, claim_stage) in held {
+        sqlx::query(
+            "DELETE FROM item_unique WHERE tenant_id = $1 AND item_type = $2 AND field = $3 \
+             AND value_key = $4",
+        )
+        .bind(tenant)
+        .bind(&item_type)
+        .bind(&field)
+        .bind(&key)
+        .execute(&mut *tx)
+        .await
+        .expect("drop the new claim");
+        sqlx::query(
+            "INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(tenant)
+        .bind(&item_type)
+        .bind(&field)
+        .bind(&key)
+        .bind(item)
+        .bind(claim_stage)
+        .execute(&mut *tx)
+        .await
+        .expect("put the first holder's claim back");
+    }
+    tx.commit().await.expect("commit");
     id
 }
 

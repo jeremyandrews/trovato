@@ -451,10 +451,12 @@ async fn edit_alias_submit(
         &mut errors,
     )
     .await;
-    let stored = UrlAlias::find_by_id(state.db(), alias_id).await.ok().flatten();
-    let (stored_source, stored_language) = stored
-        .map(|a| (a.source, a.language))
-        .unwrap_or_default();
+    let stored = UrlAlias::find_by_id(state.db(), alias_id)
+        .await
+        .ok()
+        .flatten();
+    let (stored_source, stored_language) =
+        stored.map(|a| (a.source, a.language)).unwrap_or_default();
     if let Some(refusal) = stage_refusal(
         &state,
         &session,

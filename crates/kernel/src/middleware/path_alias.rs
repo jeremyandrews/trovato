@@ -207,7 +207,8 @@ async fn lookup_alias(
             tracing::warn!(path = %path, stage = %stage_id, error = %e, "error looking up alias");
             None
         }
-    }}
+    }
+}
 
 /// How long an answer of [`cached_exact_alias`] is kept without being
 /// reread: the bound on staleness for an alias written by a process this one

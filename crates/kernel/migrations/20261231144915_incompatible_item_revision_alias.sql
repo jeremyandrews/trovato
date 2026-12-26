@@ -195,3 +195,20 @@ LANGUAGE sql STABLE AS $$
          FROM own, i),
         '')
 $$;
+
+-- An address written before its item (a config import writes the alias of
+-- an item it creates later in the same run) names the item once it exists,
+-- and claims its address then.
+CREATE OR REPLACE FUNCTION item_url_alias_adopt() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE url_alias SET item_id = NEW.id
+    WHERE source = '/item/' || NEW.id::text AND tenant_id = NEW.tenant_id AND item_id IS NULL;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS item_url_alias_adopt ON item;
+CREATE TRIGGER item_url_alias_adopt
+    AFTER INSERT ON item
+    FOR EACH ROW EXECUTE FUNCTION item_url_alias_adopt();

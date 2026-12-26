@@ -94,11 +94,7 @@ pub fn taken(error: &anyhow::Error) -> bool {
 /// `error`, or the `unique` refusal of `url_alias` naming `alias` when that
 /// is what it is.
 fn or_refused(error: anyhow::Error, alias: &str) -> anyhow::Error {
-    if taken(&error) {
-        refused(alias)
-    } else {
-        error
-    }
+    if taken(&error) { refused(alias) } else { error }
 }
 
 /// The item a write is for, as its locked row has it.
@@ -173,13 +169,27 @@ async fn row_on(
     .context("failed to read the item's address")
 }
 
+/// Whether a stored address is the one asked for (`asked` is normalized,
+/// `stored` may predate that): a form sent back as it was shown changes
+/// nothing, even an address stored in a form it would not be written in now.
+fn same(stored: &str, asked: &str) -> bool {
+    stored == asked || crate::services::url_alias::normalize_path(stored) == asked
+}
+
 /// Give the item `alias` on `stage`: its newest row there changed in
 /// place (another of its rows there at `alias` goes first), or a new row.
-async fn put_on(conn: &mut PgConnection, holder: Holder<'_>, stage: Uuid, alias: &str) -> Result<()> {
+/// Returns the address the row holds: the stored one when it is `alias`
+/// already.
+async fn put_on(
+    conn: &mut PgConnection,
+    holder: Holder<'_>,
+    stage: Uuid,
+    alias: &str,
+) -> Result<String> {
     let now = chrono::Utc::now().timestamp();
     let current = row_on(conn, holder, stage).await?;
-    if current.as_ref().is_some_and(|(_, a)| a == alias) {
-        return Ok(());
+    if let Some((_, stored)) = current.as_ref().filter(|(_, a)| same(a, alias)) {
+        return Ok(stored.clone());
     }
     // An extra address of the item that is the one asked for becomes it.
     sqlx::query(
@@ -226,13 +236,12 @@ async fn put_on(conn: &mut PgConnection, holder: Holder<'_>, stage: Uuid, alias:
     written
         .map_err(anyhow::Error::from)
         .map_err(|e| or_refused(e, alias))?;
-    Ok(())
+    Ok(alias.to_string())
 }
 
 /// A save of the item row at `alias`.
 async fn set_row(conn: &mut PgConnection, holder: Holder<'_>, alias: &str) -> Result<String> {
-    put_on(conn, holder, holder.row_stage, alias).await?;
-    Ok(alias.to_string())
+    put_on(conn, holder, holder.row_stage, alias).await
 }
 
 /// A save in `stage` at `alias`: the stage's row, and Live's hidden in the
@@ -246,18 +255,19 @@ async fn set_pending(
 ) -> Result<String> {
     let live = row_on(conn, holder, holder.row_stage).await?;
     match live {
-        Some((id, live_alias)) if live_alias == alias => {
+        Some((id, live_alias)) if same(&live_alias, alias) => {
             clear_on(conn, holder, stage).await?;
             drop_deletion(conn, stage, id).await?;
+            Ok(live_alias)
         }
         live => {
-            put_on(conn, holder, stage, alias).await?;
+            let written = put_on(conn, holder, stage, alias).await?;
             if let Some((id, _)) = live {
                 record_deletion(conn, holder, stage, id).await?;
             }
+            Ok(written)
         }
     }
-    Ok(alias.to_string())
 }
 
 /// Remove the item's rows on `stage` in its language.
@@ -323,7 +333,10 @@ async fn auto(conn: &mut PgConnection, holder: Holder<'_>, base: &str) -> Result
     let mut candidates: Vec<String> = Vec::with_capacity(AUTO_SUFFIXES + 1);
     candidates.push(base.to_string());
     candidates.extend((1..AUTO_SUFFIXES).map(|n| format!("{base}-{n}")));
-    candidates.push(format!("{base}-{}", &Uuid::now_v7().simple().to_string()[24..]));
+    candidates.push(format!(
+        "{base}-{}",
+        &Uuid::now_v7().simple().to_string()[24..]
+    ));
     let held: Vec<String> = sqlx::query_scalar(
         "SELECT a.alias FROM url_alias a JOIN item i ON i.id = $2 \
          WHERE a.alias = ANY($1) AND a.tenant_id = i.tenant_id \
@@ -342,7 +355,7 @@ async fn auto(conn: &mut PgConnection, holder: Holder<'_>, base: &str) -> Result
             .await
             .context("failed to start the automatic address's savepoint")?;
         match put_on(conn, holder, holder.row_stage, candidate).await {
-            Ok(()) => {
+            Ok(_) => {
                 sqlx::query("RELEASE SAVEPOINT item_alias_auto")
                     .execute(&mut *conn)
                     .await
