@@ -170,7 +170,18 @@ fn tied_rows_appear_on_exactly_one_page() {
         // drafts reach the access pass as candidates and are denied there.
         let member = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
 
-        for (who, viewer) in [("anonymous", anonymous), ("member", member)] {
+        // A visitor's page is counted by SQL. One whose role opens any draft
+        // keeps the scan.
+        let mut wider = anonymous.clone();
+        wider
+            .permissions
+            .push("view any something_else".to_string());
+
+        for (who, viewer) in [
+            ("anonymous", anonymous),
+            ("anonymous with a type grant", wider),
+            ("member", member),
+        ] {
             for per_page in [7, 10, 1] {
                 let (seen, totals) = walk(app, &marker, viewer.clone(), per_page).await;
                 let distinct: HashSet<&String> = seen.iter().collect();
