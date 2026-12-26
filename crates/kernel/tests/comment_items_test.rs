@@ -1178,6 +1178,43 @@ fn a_plugin_gets_todays_taps_with_todays_json() {
             1,
             "its host does, so the fixture hears them"
         );
+
+        // A plugin is asked about a comment item exactly what the comment
+        // service asks it about a comment.
+        app.state.init_comments_service();
+        let asker = holder(Uuid::now_v7(), &["access content"]);
+        let still = post(app, h, None, "asked about").await;
+        forget_variable(app, format!("c.{}", still.comment.id.simple()));
+        let asked = format!("a.{}", still.comment.id.simple());
+        forget_variable(app, asked.clone());
+        SiteConfig::set(&app.db, &variable(&asked), json!([]))
+            .await
+            .unwrap();
+        let item = app
+            .state
+            .items()
+            .load(still.comment.id)
+            .await
+            .unwrap()
+            .unwrap();
+        for operation in ["edit", "delete"] {
+            let _ = app
+                .state
+                .items()
+                .check_access(&item, operation, &asker)
+                .await;
+            let _ = app
+                .state
+                .comments()
+                .check_access(&still.comment, operation, &asker)
+                .await;
+        }
+        let asked = recorded(app, &asked).await;
+        assert_eq!(asked.len(), 4, "{asked:?}");
+        assert_eq!(asked[0], asked[1]);
+        assert_eq!(asked[2], asked[3]);
+        assert_eq!(asked[0]["operation"], "edit");
+        assert_eq!(asked[0]["item_id"], json!(h));
     });
 }
 
@@ -1229,7 +1266,9 @@ fn the_access_rule_is_todays() {
         }
         viewers.push(("the author, no grant".to_string(), holder(author, &[])));
 
-        let mut compared = 0;
+        // Each comment is asked about in a task of its own.
+        let viewers = std::sync::Arc::new(viewers);
+        let mut asked = tokio::task::JoinSet::new();
         for vote in [None, Some("Grant"), Some("GrantUnpublished"), Some("Deny")] {
             for host_status in [1, 0] {
                 let h = host_of(app, &item_type, host_status).await;
@@ -1247,9 +1286,7 @@ fn the_access_rule_is_todays() {
                 let host_item = items.load(h).await.unwrap().unwrap();
                 for (author_id, status) in [(author, 1), (author, 2), (Uuid::nil(), 3)] {
                     let id = post(app, h, None, "asked about").await.comment.id;
-                    for prefix in ["a", "c"] {
-                        forget_variable(app, format!("{prefix}.{}", id.simple()));
-                    }
+                    forget_variable(app, format!("c.{}", id.simple()));
                     sqlx::query("UPDATE item SET author_id = $2, status = $3 WHERE id = $1")
                         .bind(id)
                         .bind(author_id)
@@ -1261,7 +1298,10 @@ fn the_access_rule_is_todays() {
                     let item = items.load(id).await.unwrap().unwrap();
                     let old = items.comment(id).await.unwrap().unwrap().comment;
                     assert_eq!((old.author_id, old.status), (author_id, status as i16));
-                    for (who, viewer) in &viewers {
+                    let (viewers, host_item) = (viewers.clone(), host_item.clone());
+                    asked.spawn(async move {
+                    let mut compared = 0;
+                    for (who, viewer) in viewers.iter() {
                         let case = format!(
                             "{who} on a comment of status {status}, host {host_status}, {vote:?}"
                         );
@@ -1292,8 +1332,14 @@ fn the_access_rule_is_todays() {
                         );
                         compared += 1;
                     }
+                    compared
+                    });
                 }
             }
+        }
+        let mut compared = 0;
+        while let Some(answers) = asked.join_next().await {
+            compared += answers.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
         }
         assert!(compared > 3000, "{compared} answers compared");
     });

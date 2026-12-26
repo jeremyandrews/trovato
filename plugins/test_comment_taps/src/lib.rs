@@ -6,7 +6,8 @@
 //!   `site_config` key holds 64 characters).
 //! - `tap_item_insert`, `_update` and `_delete` append the same to `i.<id>`,
 //!   so a test can show that a comment item calls none of them.
-//! - `tap_comment_access` records its input in `a.<comment id>` and answers
+//! - `tap_comment_access` appends its input to `a.<comment id>` when a test has
+//!   made that variable an array, and answers
 //!   what the variable `v.<item id>` holds, the item being the one commented
 //!   on: `Grant`, `GrantUnpublished` or `Deny`; Neutral otherwise.
 
@@ -73,7 +74,10 @@ pub fn tap_item_delete(item: Value) -> Value {
 
 #[plugin_tap]
 pub fn tap_comment_access(input: Value) -> AccessResult {
-    append(&key("a", &input["comment_id"]), input.clone());
+    let asked = key("a", &input["comment_id"]);
+    if host::variables_get(&asked, "").is_ok_and(|v| v.starts_with('[')) {
+        append(&asked, input.clone());
+    }
     match host::variables_get(&key("v", &input["item_id"]), "")
         .unwrap_or_default()
         .as_str()
