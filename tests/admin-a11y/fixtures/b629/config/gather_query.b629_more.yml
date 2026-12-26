@@ -1,0 +1,47 @@
+query_id: b629_more
+label: Days out, one at a time
+description: Three towns, each with the drive to it from the house.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: b629_place
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 1
+  pager:
+    enabled: true
+    show_count: false
+    style: full
+  spread:
+    name: map
+    settings:
+      place_field: field_lat
+      longitude_field: field_lon
+      route_field: field_route
+      route_minutes_field: field_drive
+      route_distance_field: field_km
+      origin_latitude: 43.4703
+      origin_longitude: 11.0436
+      origin_label: Casa Ulivo
+  wrapper:
+    pager: load_more
+  row:
+    lens: summary
+plugin: core

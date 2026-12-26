@@ -38,6 +38,40 @@ pub fn draw_lens(node: &mut LensNode, theme: &ThemeEngine) {
             }
         }
     }
+    node.layout_html = plugin_layout(node, theme);
+}
+
+/// A plugin layout's drawing of `node`'s regions: its template, given the
+/// lens with each field's and group's markup as a slot, its output cleaned
+/// with the display policy and the slots put back ([`super::walls`]).
+/// `None` for a kernel layout, and for a plugin layout whose template
+/// fails (logged), which then draws as the kernel's region wrappers.
+fn plugin_layout(node: &LensNode, theme: &ThemeEngine) -> Option<String> {
+    let layout = node.layout.plugin_layout()?;
+    let mut slots = super::walls::Slots::new();
+    let mut slotted = node.clone();
+    for region in &mut slotted.regions {
+        for part in &mut region.items {
+            match part {
+                Part::Field { field } => field.html = slots.slot(std::mem::take(&mut field.html)),
+                Part::Group { group } => {
+                    group.html = slots.slot(std::mem::take(&mut group.html));
+                    for field in &mut group.fields {
+                        field.html = String::new();
+                    }
+                }
+            }
+        }
+    }
+    let mut context = tera::Context::new();
+    context.insert("display", &serde_json::json!({ "lens": slotted }));
+    match theme.tera().render(layout.template(), &context) {
+        Ok(html) => Some(slots.clean(&html)),
+        Err(e) => {
+            tracing::warn!(layout = %layout.name(), error = ?e, "lens layout template failed; drawn as the kernel's regions");
+            None
+        }
+    }
 }
 
 /// Draw one field through its look.
@@ -135,6 +169,13 @@ pub fn template_look(field: &FieldNode, tera: &tera::Tera) -> String {
             // Tera's escaper writes `/` as `&#x2F;`, which HTML reads as
             // `/`; a slash needs no escape, so links print as they read. A
             // stored `&#x2F;` was escaped to `&amp;#x2F;` and is untouched.
+            // A plugin's look passes the display policy as well: its
+            // template is linted at load, and this is the second wall
+            // (`docs/design/display.md`, section 8).
+            Ok(html) if look.plugin().is_some() => Some(crate::content::FilterPipeline::sanitize(
+                crate::content::Policy::Display,
+                html.trim(),
+            )),
             Ok(html) => Some(html.trim().replace("&#x2F;", "/")),
             Err(e) => {
                 tracing::warn!(look = %field.look, field = %field.field, error = ?e, "look template failed; value left out");

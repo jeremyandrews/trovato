@@ -1,0 +1,13 @@
+{#- The `badge` lens layout of trovato_display_example: the `badge` region
+    beside the `body` region. `display.lens.regions` are the lens's regions
+    in order, each with its fields and groups already drawn by their looks.
+-#}
+<div class="lens-layout-badge">
+{%- for region in display.lens.regions -%}
+<div class="lens-layout-badge__{{ region.name }}">
+{%- for part in region.items -%}
+{%- if part.kind == "group" -%}{{ part.group.html | safe }}{%- else -%}{{ part.field.html | safe }}{%- endif -%}{# SAFE: the plan's drawn fields and groups (their looks, text through its format) #}
+{%- endfor -%}
+</div>
+{%- endfor -%}
+</div>

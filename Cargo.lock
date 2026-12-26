@@ -6390,6 +6390,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_display_refusals"
+version = "0.108.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_doc_convert"
 version = "0.108.0"
 dependencies = [
@@ -7625,6 +7634,15 @@ dependencies = [
 
 [[package]]
 name = "trovato_content_translation"
+version = "0.108.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "trovato_display_example"
 version = "0.108.0"
 dependencies = [
  "serde",

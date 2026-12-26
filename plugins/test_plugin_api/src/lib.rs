@@ -323,6 +323,52 @@ const PLACES: &[(&str, f64, f64)] = &[
     ("Volterra", 43.4022, 10.8609),
 ];
 
+/// A start for the drives of the pages with `?routes`, as the region's
+/// attributes (B629, `docs/design/display.md`, "Driving routes").
+const START: &str = " data-origin-latitude=\"43.4703\" data-origin-longitude=\"11.0436\" \
+     data-origin-label=\"The house\"";
+
+/// The stored route to the `n`th place, as its element's attributes, and its
+/// time in words. The first place has none; the second's is written latitude
+/// first, which puts its points out of range, so it is not drawn.
+fn drive(n: usize) -> (String, &'static str) {
+    let (line, minutes, distance, time) = match n {
+        1 => (
+            "[[35.68,139.76],[35.7,139.8]]",
+            12,
+            "",
+            "About 12 min by car",
+        ),
+        2 => (
+            "[[11.0436,43.4703],[11.12,43.44],[11.17,43.40],[11.2235,43.3896]]",
+            70,
+            " data-route-distance=\"28\"",
+            "About 1 h 10 min by car, 28 km",
+        ),
+        3 => (
+            "[[11.0436,43.4703],[10.99,43.42],[10.92,43.41],[10.8609,43.4022]]",
+            45,
+            "",
+            "About 45 min by car",
+        ),
+        _ => return (String::new(), ""),
+    };
+    let route = escape(&format!(
+        "{{\"type\":\"LineString\",\"coordinates\":{line}}}"
+    ));
+    let data = format!(" data-route=\"{route}\" data-route-minutes=\"{minutes}\"{distance}");
+    (data, time)
+}
+
+/// `class` around a place's time in words, when it has one.
+fn time_markup(time: &str, class: &str) -> String {
+    if time.is_empty() {
+        String::new()
+    } else {
+        format!("<span class=\"{class}\">{time}</span>")
+    }
+}
+
 /// Escape text for HTML, as a plugin writing the map markup must.
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -334,15 +380,17 @@ fn escape(text: &str) -> String {
 
 /// The map of four places at `height`, each with its "open in maps" menu, written to
 /// the kernel's markup contract (B627, `docs/design/display.md`, "Maps"). It
-/// names no tile server: it cannot.
-fn map_markup(height: &str) -> String {
+/// names no tile server: it cannot. With `routes`, a start and stored routes.
+fn map_markup(height: &str, routes: bool) -> String {
     let mut places = String::new();
     for (n, (name, lat, lon)) in PLACES.iter().enumerate() {
         let name = escape(name);
         let number = n + 1;
+        let (route, time) = if routes { drive(n) } else { Default::default() };
+        let time = time_markup(time, "map__time");
         places.push_str(&format!(
-            "<li class=\"map__place\" data-lat=\"{lat}\" data-lon=\"{lon}\" data-number=\"{number}\">\
-             <span class=\"map__name\">{name}</span>\
+            "<li class=\"map__place\" data-lat=\"{lat}\" data-lon=\"{lon}\" data-number=\"{number}\"{route}>\
+             <span class=\"map__name\">{name}</span>{time}\
              <details class=\"look-maps\" data-behaviour=\"open_in_maps\">\
              <summary class=\"look-maps__button\"><span class=\"look-maps__label\">{name}</span></summary>\
              <div class=\"look-maps__menu\"><ul class=\"look-maps__links\">\
@@ -355,25 +403,28 @@ fn map_markup(height: &str) -> String {
              </ul></div></details></li>"
         ));
     }
+    let start = if routes { START } else { "" };
     format!(
         "<div class=\"map map--{height}\" data-behaviour=\"map\" role=\"region\" \
-         aria-label=\"Map: places to visit\"><ol class=\"map__places\">{places}</ol></div>"
+         aria-label=\"Map: places to visit\"{start}><ol class=\"map__places\">{places}</ol></div>"
     )
 }
 
 /// The same four places as cards tied to a map, and a fifth card with no
 /// place, written to the kernel's markup contract (B628,
 /// `docs/design/display.md`, "A list with its map", whose example this is).
-fn map_cards_markup() -> String {
+fn map_cards_markup(routes: bool) -> String {
     let mut cards = String::new();
     for (n, (name, lat, lon)) in PLACES.iter().enumerate() {
         let name = escape(name);
         let number = n + 1;
+        let (route, time) = if routes { drive(n) } else { Default::default() };
+        let time = time_markup(time, "map-list__time");
         cards.push_str(&format!(
             "<li class=\"map-list__card\" data-map-card data-number=\"{number}\" \
-             data-name=\"{name}\" data-lat=\"{lat}\" data-lon=\"{lon}\">\
+             data-name=\"{name}\" data-lat=\"{lat}\" data-lon=\"{lon}\"{route}>\
              <span class=\"map-list__number\">{number}</span>\
-             <div class=\"map-list__body\"><h2>{name}</h2>\
+             <div class=\"map-list__body\"><h2>{name}</h2>{time}\
              <div class=\"map-list__actions\">\
              <button type=\"button\" class=\"map-list__show\" data-map-show hidden>Show on map\
              <span class=\"visually-hidden\">: {name}</span></button>\
@@ -388,10 +439,11 @@ fn map_cards_markup() -> String {
         ));
     }
     let number = PLACES.len() + 1;
+    let start = if routes { START } else { "" };
     format!(
         "<div class=\"map-lists\"><div class=\"map-list\" data-map-list>\
          <div class=\"map map--large map-list__map\" data-behaviour=\"map\" role=\"region\" \
-         aria-label=\"Map: places to visit\" hidden></div>\
+         aria-label=\"Map: places to visit\"{start} hidden></div>\
          <ol class=\"map-list__cards\" role=\"list\">{cards}\
          <li class=\"map-list__card\" data-map-card data-number=\"{number}\">\
          <span class=\"map-list__number\">{number}</span>\
@@ -411,19 +463,21 @@ const NOT_A_MAP: &str = "<!-- <div data-behaviour=\"map\"></div> -->\
 /// `?missing` the same page answers 404; with `?not-a-map` it holds only
 /// [`NOT_A_MAP`]; with `?far` the map comes after many paragraphs, well
 /// below the window; with `?small` it is drawn at the small height; with
-/// `?cards` the places are cards tied to the map ([`map_cards_markup`]).
+/// `?cards` the places are cards tied to the map ([`map_cards_markup`]); with
+/// `?routes` either has a start and stored routes ([`drive`]).
 fn show_map(request: &ApiRequest) -> ApiResponse {
     let height = if request.query.contains_key("small") {
         "small"
     } else {
         "large"
     };
+    let routes = request.query.contains_key("routes");
     let map = if request.query.contains_key("not-a-map") {
         NOT_A_MAP.to_string()
     } else if request.query.contains_key("cards") {
-        map_cards_markup()
+        map_cards_markup(routes)
     } else {
-        map_markup(height)
+        map_markup(height, routes)
     };
     let far = if request.query.contains_key("far") {
         (1..=80)
@@ -464,7 +518,7 @@ fn show_admin_dashboard(request: &ApiRequest) -> ApiResponse {
     // With `?map`, the map markup of `/tpa/map` (B627): an admin page
     // draws no page behaviours, so it stays a list and loads no tiles.
     if request.query.contains_key("map") {
-        body.push_str(&map_markup("large"));
+        body.push_str(&map_markup("large", false));
     }
     ApiResponse::themed("TPA Dashboard", &body)
 }

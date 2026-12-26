@@ -2508,7 +2508,10 @@ mod tests {
             );
             assert_eq!(
                 list(&context, "page_stylesheets"),
-                ["/static/vendor/leaflet/leaflet.css?v=1"]
+                [
+                    "/static/vendor/leaflet/leaflet.css?v=1",
+                    "/static/css/map.css?v=1"
+                ]
             );
             let written = context.get("map_tiles").unwrap();
             assert_eq!(

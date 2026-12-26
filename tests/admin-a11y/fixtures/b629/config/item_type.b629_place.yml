@@ -1,0 +1,40 @@
+type: b629_place
+label: Place with a drive
+description: A place with its coordinates and the stored driving route to it (the B629 fixtures).
+has_title: true
+title_label: Name
+plugin: core
+settings:
+  fields:
+  - cardinality: 1
+    field_name: field_lat
+    field_type: Float
+    label: Latitude
+    required: false
+  - cardinality: 1
+    field_name: field_lon
+    field_type: Float
+    label: Longitude
+    required: false
+  - cardinality: 1
+    field_name: field_note
+    field_type:
+      Text:
+        max_length: 200
+    label: Note
+    required: false
+  - cardinality: 1
+    field_name: field_route
+    field_type: TextLong
+    label: Route
+    required: false
+  - cardinality: 1
+    field_name: field_drive
+    field_type: Integer
+    label: Minutes by car
+    required: false
+  - cardinality: 1
+    field_name: field_km
+    field_type: Float
+    label: Kilometres
+    required: false
