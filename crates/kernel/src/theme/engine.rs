@@ -1156,6 +1156,43 @@ pub struct ThemeEngine {
     /// The enabled plugins' template directories, by plugin name: on the
     /// search path like any other, but held to [`plugin_may_ship`] (B364).
     plugin_templates: Vec<(String, PathBuf)>,
+    /// The themes whose page template draws the menus itself
+    /// ([`draws_menus_itself`]).
+    own_menus: std::collections::HashSet<String>,
+}
+
+/// What a page template reads to know a tile draws the account links: one that
+/// names it leaves every standard menu to its tile when there is one
+/// (`services::standard_menus`).
+const READS_MENU_TILES: &str = "account_in_tiles";
+
+/// Whether a page template found along `dirs`, the last one of a name being
+/// the one in use, draws the menus itself whatever tiles there are: it neither
+/// reads [`READS_MENU_TILES`] nor extends a page template that may.
+fn draws_menus_itself(dirs: &[PathBuf]) -> bool {
+    let mut pages: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let front = name == "page.html"
+                || (name.starts_with("page--")
+                    && !name.starts_with("page--admin")
+                    && name.ends_with(".html"));
+            if front {
+                pages.insert(name.to_string(), path);
+            }
+        }
+    }
+    pages.values().any(|path| {
+        std::fs::read_to_string(path).is_ok_and(|source| {
+            !source.contains(READS_MENU_TILES) && !source.contains("{% extends \"page")
+        })
+    })
 }
 
 impl ThemeEngine {
@@ -1302,6 +1339,10 @@ impl ThemeEngine {
             render_consumer: RenderTreeConsumer::new(),
             components: Arc::new(Default::default()),
             plugin_templates: plugin_templates.to_vec(),
+            own_menus: draws_menus_itself(template_dirs)
+                .then(|| super::registry::STOCK.to_string())
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -1368,6 +1409,7 @@ impl ThemeEngine {
             render_consumer: RenderTreeConsumer::new(),
             components: Arc::new(Default::default()),
             plugin_templates: Vec::new(),
+            own_menus: Default::default(),
         })
     }
 
@@ -1843,6 +1885,21 @@ impl ThemeEngine {
             .unwrap_or_default()
     }
 
+    /// Whether the page template of the theme named `machine_name` draws the
+    /// main, footer and account menus itself, whatever tiles there are: one
+    /// written before there were tiles for them, or that chooses to. The
+    /// tiles for those menus then stand aside
+    /// (`services::standard_menus::settle`).
+    pub fn theme_draws_its_own_menus(&self, machine_name: &str) -> bool {
+        self.own_menus.contains(machine_name)
+    }
+
+    /// [`Self::theme_draws_its_own_menus`] for the theme this request renders
+    /// with.
+    pub fn draws_its_own_menus(&self) -> bool {
+        self.theme_draws_its_own_menus(&self.current_theme_name())
+    }
+
     /// The stock theme's Tera instance, whatever theme is active.
     pub fn stock_tera(&self) -> &Tera {
         &self.tera
@@ -2142,6 +2199,9 @@ impl ThemeEngine {
             dirs.extend(info.chain_templates_dirs());
             match Self::build_tera(&dirs, &self.plugin_templates, locale.clone()) {
                 Ok(mut tera) => {
+                    if draws_menus_itself(&dirs) {
+                        self.own_menus.insert(info.machine_name.clone());
+                    }
                     Self::register_theme_name(&mut tera, &info.machine_name);
                     self.versions.write().add_own(
                         &format!("/static/themes/{}", info.machine_name),

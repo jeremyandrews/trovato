@@ -1285,6 +1285,7 @@ async fn content_region(
     let roles = crate::services::tile::viewer_roles(page.viewer);
     let page_root = crate::content::page_builder::page_root_defaults(state.theme().components());
     let menus = Default::default();
+    let standard_menus = Default::default();
     let loaded = tiles.insert(crate::services::tile::PageTiles {
         active,
         ..Default::default()
@@ -1296,6 +1297,7 @@ async fn content_region(
         language: page.language,
         roles: &roles,
         menus_by_name: &menus,
+        standard_menus: &standard_menus,
         page_root: &page_root,
         current_path: page.requested_path,
         translations: None,

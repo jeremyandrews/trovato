@@ -469,16 +469,62 @@ pub async fn inject_site_context_with_sections(
         .unwrap_or(path)
         .to_string();
     //
-    // A hosted site's main menu is drawn by the tile it was given
-    // (`services::site_menu`), so the header is told of none and the visitor
-    // sees it once; `menus_by_name` still has it, for the tile and for the
-    // sticky bar's panel.
+    // A menu a tile draws (`services::standard_menus`) is left out of what the
+    // template draws, so the visitor sees it once; `menus_by_name` still has
+    // it, for the tile and for the sticky bar's panel. The page's one read of
+    // its tiles is made here, since a tile of the owner's own may be the one.
+    let page_tiles = match tiles {
+        Some(tiles) => tiles,
+        None => crate::services::tile::PageTiles {
+            active: state.tiles().active().await.unwrap_or_default(),
+            ..Default::default()
+        },
+    };
+    let user_roles = crate::services::tile::viewer_roles(viewer);
+
+    // The item this page shows (B186), when it shows one: the item route sets
+    // `item` in the context before calling this, the same way it sets
+    // `available_translations` above. Read back the same way, so a
+    // `gather_query` tile can filter out, or filter by a field of, the item
+    // it is rendered beside, and an `item_types` visibility rule has
+    // something to compare against.
+    let current_item: Option<crate::models::Item> = context
+        .get("item")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+
+    // The theme's regions decide which tiles are drawn.
+    let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+    let theme_regions = state.theme().front_regions(tenant);
+    // The `sticky_bar` region is drawn only inside the bar (templates/
+    // page.html, and a theme's own copy of its block), so with the bar off
+    // its tiles are not rendered at all: a section menu placed there anchors
+    // no headings and loads no module on a page that cannot show it.
+    let sticky_bar = state.theme().current_settings().sticky_bar;
+    let drawn_regions: Vec<crate::theme::regions::Region> = theme_regions
+        .iter()
+        .filter(|region| sticky_bar || region.name != "sticky_bar")
+        .cloned()
+        .collect();
     let mut site_menus =
         crate::menu::navigation::site_menus(state, viewer, &active_language, &requested_path).await;
-    if crate::services::site_menu::drawn_by_tile(state, &all_config) {
-        site_menus.main_menu_owned = false;
-        site_menus.main_menu.clear();
-    }
+    let drawn_menus = crate::services::standard_menus::settle(
+        state,
+        &all_config,
+        &page_tiles.active,
+        &mut site_menus,
+        |tile| {
+            drawn_regions
+                .iter()
+                .any(|region| region.name == tile.region)
+                && tile.is_visible(
+                    path,
+                    &user_roles,
+                    viewer.authenticated,
+                    current_item.as_ref().map(|item| item.item_type.as_str()),
+                )
+        },
+    );
+    context.insert("account_in_tiles", &drawn_menus.account);
     context.insert("main_menu_owned", &site_menus.main_menu_owned);
     context.insert("main_menu", &site_menus.main_menu);
     context.insert("footer_menu", &site_menus.footer_menu);
@@ -541,7 +587,6 @@ pub async fn inject_site_context_with_sections(
         context.insert("stage_preview", &banner);
     }
 
-    let user_roles = crate::services::tile::viewer_roles(viewer);
     // Whether to show the "Admin" link, so it asks the question `/admin` itself
     // asks — `require_permission(.., "access administration pages")` — rather
     // than whether the viewer is a site administrator. A role that cannot enter
@@ -625,16 +670,6 @@ pub async fn inject_site_context_with_sections(
         .get("available_translations")
         .and_then(|value| serde_json::from_value(value.clone()).ok());
 
-    // The item this page shows (B186), when it shows one: the item route sets
-    // `item` in the context before calling this, the same way it sets
-    // `available_translations` above. Read back the same way, so a
-    // `gather_query` tile can filter out, or filter by a field of, the item
-    // it is rendered beside, and an `item_types` visibility rule has
-    // something to compare against.
-    let current_item: Option<crate::models::Item> = context
-        .get("item")
-        .and_then(|value| serde_json::from_value(value.clone()).ok());
-
     // The `h2` and `h3` of the item route's rendered body, read back the
     // same way, for an "On this page" tile.
     let headings: Option<Vec<crate::content::headings::Heading>> = context
@@ -656,13 +691,7 @@ pub async fn inject_site_context_with_sections(
         active,
         drawn,
         assets: tile_assets,
-    } = match tiles {
-        Some(tiles) => tiles,
-        None => crate::services::tile::PageTiles {
-            active: state.tiles().active().await.unwrap_or_default(),
-            ..Default::default()
-        },
-    };
+    } = page_tiles;
     let tile_render = crate::services::tile::TileRenderContext {
         state,
         session,
@@ -670,6 +699,7 @@ pub async fn inject_site_context_with_sections(
         language: &active_language,
         roles: &user_roles,
         menus_by_name: &site_menus.menus_by_name,
+        standard_menus: &drawn_menus,
         page_root: &page_root,
         current_path: &requested_path,
         translations: translations.as_deref(),
@@ -680,22 +710,9 @@ pub async fn inject_site_context_with_sections(
         assets: &tile_assets,
         visitor_chat,
     };
-    // One statement loads every tile of the page; the theme's regions decide
-    // which are drawn. `regions` maps a region's machine name to its HTML,
-    // leaving out a region with nothing to show; `region_list` is the
-    // theme's regions in order, for a template that wants their labels.
-    let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
-    let theme_regions = state.theme().front_regions(tenant);
-    // The `sticky_bar` region is drawn only inside the bar (templates/
-    // page.html, and a theme's own copy of its block), so with the bar off
-    // its tiles are not rendered at all: a section menu placed there anchors
-    // no headings and loads no module on a page that cannot show it.
-    let sticky_bar = state.theme().current_settings().sticky_bar;
-    let drawn_regions: Vec<crate::theme::regions::Region> = theme_regions
-        .iter()
-        .filter(|region| sticky_bar || region.name != "sticky_bar")
-        .cloned()
-        .collect();
+    // `regions` maps a region's machine name to its HTML, leaving out a region
+    // with nothing to show; `region_list` is the theme's regions in order, for a
+    // template that wants their labels.
     let rendered = state
         .tiles()
         .render_regions(&drawn_regions, &active, &drawn, path, &tile_render)
@@ -779,12 +796,13 @@ fn merge_assets_with(
     tiles: Option<&crate::display::map::MapTiles>,
     versioned: &dyn Fn(&str) -> String,
 ) {
-    use crate::display::behaviour::{Behaviour, MAP_LEAFLET, MAP_SCRIPT};
+    use crate::display::behaviour::{Behaviour, LIGHTBOX_SCRIPT, MAP_LEAFLET, MAP_SCRIPT};
     if stylesheets.is_empty() && scripts.is_empty() {
         return;
     }
     // A module address, its version `?v=…` aside, that is the map's.
-    let is_map = |address: &String| address.split('?').next() == Some(MAP_SCRIPT.as_str());
+    let is_module = |address: &String, module: &str| address.split('?').next() == Some(module);
+    let is_map = |address: &String| is_module(address, &MAP_SCRIPT);
     let current = |context: &mut tera::Context, key: &str| -> Vec<String> {
         context
             .remove(key)
@@ -806,6 +824,12 @@ fn merge_assets_with(
     }
     for item in stylesheets {
         add(&mut sheets, item);
+    }
+    if modules.iter().any(|m| is_module(m, &LIGHTBOX_SCRIPT)) {
+        let used = [Behaviour::Lightbox].into_iter().collect();
+        for item in crate::display::behaviour::stylesheets(&used) {
+            add(&mut sheets, &item);
+        }
     }
     if modules.iter().any(is_map) {
         match tiles {
@@ -2846,7 +2870,10 @@ mod tests {
                 list(&context, "display_behaviours"),
                 ["/static/js/behaviours/lightbox.js?v=1"]
             );
-            assert!(context.get("page_stylesheets").is_none());
+            assert_eq!(
+                list(&context, "page_stylesheets"),
+                ["/static/css/lightbox.css?v=1"]
+            );
             assert!(context.get("map_tiles").is_none());
             axum::response::Response::new(axum::body::Body::empty())
         })
