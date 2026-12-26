@@ -32,7 +32,7 @@ use trovato_kernel::config_storage::{
 /// kernel's migrations leave and nothing else, used by this test alone and then
 /// dropped. No test here is about running the migrations, so none runs them
 /// itself. The value inside is `trovato_test_utils::ScratchDb`, handed over in
-/// `Drop` rather than on the last line of the test body — this file used to
+/// `Drop` rather than on the last line of the test body; this file used to
 /// leave one behind on the server for every test that failed part way.
 ///
 /// The test closes its connections as it ends and the database is dropped as
