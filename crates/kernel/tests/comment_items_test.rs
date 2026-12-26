@@ -1190,6 +1190,8 @@ fn the_access_rule_is_todays() {
     run_test(async {
         DEFAULT_STATUS.hold_shared().await;
         let app = recording_app().await;
+        // The service the comment routes ask, which the comments plugin starts.
+        app.state.init_comments_service();
         let items = app.state.items();
         let author = account(app).await;
         let item_type = host_type(app, "open").await;
@@ -1727,5 +1729,161 @@ fn the_lock_cost_of_twenty_concurrent_comments() {
         };
         println!("wait: {}", figures(times.iter().map(|t| t.0).collect()));
         println!("hold: {}", figures(times.iter().map(|t| t.1).collect()));
+    });
+}
+
+// =============================================================================
+// The other writers
+// =============================================================================
+
+/// Config import cannot name a comment's host, so it writes no comment: not a
+/// new one, and not over a stored one.
+#[test]
+fn a_config_item_is_no_comment() {
+    use trovato_kernel::config_storage::{ConfigEntity, ConfigItem, ConfigStorage};
+    run_test(async {
+        let app = shared_app().await;
+        DEFAULT_STATUS.hold_shared().await;
+        let h = host(app).await;
+        let stored = post(app, h, None, "stored").await;
+        let host_type = app.state.items().load(h).await.unwrap().unwrap().item_type;
+        let storage = trovato_kernel::config_storage::DirectConfigStorage::new(app.db.clone());
+        for (id, item_type) in [
+            (Uuid::now_v7(), "comment"),
+            (stored.comment.id, "comment"),
+            (stored.comment.id, host_type.as_str()),
+        ] {
+            let item = ConfigItem {
+                id,
+                item_type: item_type.to_string(),
+                title: "imported".to_string(),
+                language: "en".to_string(),
+                status: 1,
+                fields: json!({}),
+                promote: false,
+                sticky: false,
+                created: 0,
+                changed: 0,
+                comment_mode: None,
+            };
+            assert!(
+                storage.save(&ConfigEntity::Item(item)).await.is_err(),
+                "{item_type} over {id}"
+            );
+        }
+        let kept = app.state.items().comment(stored.comment.id).await.unwrap();
+        assert_eq!(kept.expect("kept").comment.body, "stored");
+        assert_eq!(counts(app, h).await, (1, 1));
+        let exported = storage.list("item", None).await.expect("list the items");
+        let id = stored.comment.id;
+        assert!(
+            !exported
+                .iter()
+                .any(|e| matches!(e, ConfigEntity::Item(i) if i.id == id)),
+            "an export has the comment"
+        );
+    });
+}
+
+/// Deleting the host takes its comments and their counts, and erasing an
+/// account takes its comment items and counts their hosts again.
+#[test]
+fn the_counts_follow_a_deleted_host_and_an_erased_account() {
+    run_test(async {
+        let app = shared_app().await;
+        DEFAULT_STATUS.hold_shared().await;
+        let poster = account(app).await;
+        let h = host(app).await;
+        let items = app.state.items();
+        let mine = items
+            .create_comment(
+                said(h, None, "mine"),
+                &holder(poster, &["access content", "post comments"]),
+            )
+            .await
+            .expect("post");
+        post(app, h, Some(mine.comment.id), "an answer").await;
+        post(app, h, None, "another").await;
+        assert_eq!(counts(app, h).await, (3, 3));
+
+        assert!(
+            Box::pin(trovato_kernel::models::User::delete(&app.db, poster))
+                .await
+                .expect("erase the account")
+        );
+        assert!(items.comment(mine.comment.id).await.unwrap().is_none());
+        // The answer is still stored, under a comment that is gone: unseen.
+        assert_eq!(counts(app, h).await, (1, 2));
+        assert_eq!(
+            bodies(app, h, ThreadOrder::OldestFirst, 10).await,
+            ["another"]
+        );
+
+        assert!(items.delete(h, &admin()).await.expect("delete the host"));
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM item WHERE host_id = $1) \
+             + (SELECT count(*) FROM item_aggregate WHERE name = 'comments' AND key = $1::text)",
+        )
+        .bind(h)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "the comments and their counts go with the host");
+    });
+}
+
+/// `trovato aggregates rebuild comments` puts back every wrong count and
+/// removes one of an item that is gone.
+#[test]
+fn a_rebuild_counts_every_host_again() {
+    run_test(async {
+        let app = shared_app().await;
+        DEFAULT_STATUS.hold_shared().await;
+        let (counted, forgotten, empty) = (host(app).await, host(app).await, host(app).await);
+        let gone = Uuid::now_v7();
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_aggregate WHERE name = 'comments' AND key = $1")
+                .bind(gone.to_string())
+                .execute(&db)
+                .await
+                .expect("remove the orphan");
+        });
+        for h in [counted, forgotten] {
+            let root = post(app, h, None, "root").await;
+            let hidden = post(app, h, Some(root.comment.id), "hidden").await;
+            set_status(app, hidden.comment.id, 0).await;
+        }
+        for sql in [
+            "UPDATE item_aggregate SET value = 40 WHERE name = 'comments' AND key = $1::text",
+            "DELETE FROM item_aggregate WHERE name = 'comments' AND key = $2::text",
+            "INSERT INTO item_aggregate (name, key, scope, value) \
+             VALUES ('comments', $3::text, 'all', 7), ('comments', $4::text, 'all', 7)",
+        ] {
+            // Every statement is given the four hosts, whichever it names.
+            let sql = format!("WITH h AS (SELECT $1::uuid, $2::uuid, $3::uuid, $4::uuid) {sql}");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(counted)
+                .bind(forgotten)
+                .bind(empty)
+                .bind(gone)
+                .execute(&app.db)
+                .await
+                .expect("break the counts");
+        }
+        aggregate::rebuild(&app.db, Some(aggregate::COMMENTS), None)
+            .await
+            .expect("rebuild");
+        assert_eq!(counts(app, counted).await, (1, 2));
+        assert_eq!(counts(app, forgotten).await, (1, 2));
+        assert_eq!(counts(app, empty).await, (0, 0));
+        let orphans: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_aggregate WHERE name = 'comments' AND key = $1",
+        )
+        .bind(gone.to_string())
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(orphans, 0);
     });
 }
