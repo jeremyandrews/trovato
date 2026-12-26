@@ -895,11 +895,11 @@ whose GitHub Actions check trovato.site, a sample site, the admin sign-in page
 and `/health/ready` every 5 minutes, records incidents as GitHub issues, and
 publishes a static status page on GitHub Pages. **$0.** It runs on GitHub's
 infrastructure (Azure and GitHub's Pages CDN), so it stays up when AWS or
-Cloudflare's proxy is down. It is published at
-`https://trovato-status.github.io/` (or the organization's Pages address) and
-at `status.trovato.site` through a **DNS-only** (not proxied) Cloudflare record;
-the GitHub Pages address is the one printed in the on call guide and the
-customer notice, for the day Cloudflare's DNS itself is the problem. Chosen
+Cloudflare's proxy is down. It is published at `status.trovato.site` through a
+**DNS-only** (not proxied) Cloudflare record. GitHub redirects the Pages address
+`https://trovato-status.github.io/` to that name, so the on call guide gives the
+repository, `https://github.com/trovato-status/trovato-status.github.io`, whose first
+page has the same table, for the day Cloudflare's DNS itself is the problem. Chosen
 over Better Stack (its status pages run on AWS) and Instatus or UptimeRobot
 (hosting not stated) because it is free, lives in git, and its hosting is known
 to be outside both.
