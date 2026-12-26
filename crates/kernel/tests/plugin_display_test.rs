@@ -551,6 +551,7 @@ async fn gather(app: &TestApp, name: &str, team: &str, layout: serde_json::Value
                 .unwrap(),
             ],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
