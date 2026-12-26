@@ -2464,9 +2464,10 @@ impl GatherService {
             .collect();
         ids.sort();
         ids.dedup();
+        let shown: Vec<Uuid> = wanted.iter().map(|(_, id, _)| *id).collect();
         let storage = files.storage();
         let found = match items
-            .files_for_rows(&ids, |uri| storage.public_url(uri))
+            .files_for_rows(&ids, &shown, |uri| storage.public_url(uri))
             .await
         {
             Ok(found) => found,
