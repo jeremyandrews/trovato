@@ -152,9 +152,9 @@ Reload the front page in the private window.
 
 ### 5.5 Menus
 
-`[UI]` Open **Structure > Menus** (`/admin/structure/menus`), then click **Edit links in main**.
+`[UI]` Open **Structure > Menus** (`/admin/structure/menus`), then click **Edit links in Main navigation**.
 
-**Verify:** `main` has 5 links and `footer` has 5. Under them, "Plugin-registered navigation" lists plugin entries, read-only. The main menu:
+**Verify:** Main navigation has 5 links and Footer has 5. Under them, "Plugin-registered navigation" lists plugin entries, read-only. The main menu:
 
 | Title | Path | Weight |
 | :- | :- | :- |

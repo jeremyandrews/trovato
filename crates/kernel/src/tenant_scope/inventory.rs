@@ -656,6 +656,16 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "menu",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            per_site: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "menu_link",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1280,6 +1290,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "lens_config",
     "locale_string",
     "mail_outbox",
+    "menu",
     "menu_link",
     "message_outbox",
     "not_found_log",
@@ -1714,9 +1725,10 @@ mod tests {
         // part 15) is a both table, and so is `site_static_file` (BG85h);
         // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
         // beside `image_style`, and so are the three OAuth tables beside
-        // `oauth_client` (B419g); `write_probe` is an operator
+        // `oauth_client` (B419g); `menu` (BG100) is one
+        // beside `menu_link`; `write_probe` is an operator
         // table.
-        assert_eq!(count(TableKind::Site), 91);
+        assert_eq!(count(TableKind::Site), 92);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);

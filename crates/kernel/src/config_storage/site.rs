@@ -160,6 +160,12 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
              JOIN item i ON i.id::text = split_part(k, '.', 1)"
         }
         entity_types::TILE => "SELECT id::text, tenant_id FROM tile WHERE id::text = ANY($1)",
+        entity_types::MENU => {
+            return Some((
+                "SELECT name::text, tenant_id FROM menu WHERE name = ANY($1)",
+                true,
+            ));
+        }
         entity_types::MENU_LINK => {
             "SELECT id::text, tenant_id FROM menu_link WHERE id::text = ANY($1)"
         }

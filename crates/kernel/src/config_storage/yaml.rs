@@ -54,7 +54,7 @@ use super::{
 use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
 use crate::models::tile::Tile;
-use crate::models::{Category, ItemType, Language, MenuLink, Role, Stage, Tag, UrlAlias};
+use crate::models::{Category, ItemType, Language, Menu, MenuLink, Role, Stage, Tag, UrlAlias};
 use trovato_sdk::types::FieldDefinition;
 
 /// Entity type ordering used for both validation and dependency-ordered import.
@@ -99,6 +99,9 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // After ITEM: a translation names the item it translates, so a config set
     // that ships both imports in one pass.
     entity_types::ITEM_TRANSLATION,
+    // Before TILE and MENU_LINK: a link with no menu here is given one, whose
+    // label would then be a guess at the file's.
+    entity_types::MENU,
     entity_types::TILE,
     entity_types::MENU_LINK,
 ];
@@ -373,6 +376,7 @@ fn serialize_entity(entity: &ConfigEntity, warnings: &mut Vec<String>) -> Option
         }
         ConfigEntity::Stage(s) => serde_yml::to_string(s),
         ConfigEntity::Tile(t) => serde_yml::to_string(t),
+        ConfigEntity::Menu(m) => serde_yml::to_string(m),
         ConfigEntity::MenuLink(m) => serde_yml::to_string(m),
         ConfigEntity::TextFormat(f) => serde_yml::to_string(f),
         ConfigEntity::Lens(l) => serde_yml::to_string(l),
@@ -3923,8 +3927,27 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 serde_yml::from_str(content).context("invalid vote_kind YAML")?;
             Ok(ParsedFile::plain(ConfigEntity::VoteKind(kind)))
         }
+        entity_types::MENU => {
+            let menu: Menu = serde_yml::from_str(content).context("invalid menu YAML")?;
+            // What the table takes, asked before anything is written.
+            use crate::services::menu_edit::{LABEL_MAX, NAME_MAX};
+            let fits =
+                |text: &str, max: usize| !text.trim().is_empty() && text.chars().count() <= max;
+            if !fits(&menu.name, NAME_MAX) || !fits(&menu.label, LABEL_MAX) || menu.max_depth < 1 {
+                anyhow::bail!(
+                    "a menu needs a name of at most {NAME_MAX} characters, a label of at most \
+                     {LABEL_MAX} and a max_depth of at least 1"
+                );
+            }
+            Ok(ParsedFile::plain(ConfigEntity::Menu(menu)))
+        }
         entity_types::MENU_LINK => {
-            let link: MenuLink = serde_yml::from_str(content).context("invalid menu_link YAML")?;
+            let mut link: MenuLink =
+                serde_yml::from_str(content).context("invalid menu_link YAML")?;
+            // The rule the menu screens and tools have, so no file stores an
+            // address they would refuse.
+            link.path = crate::menu::link_path::validate(&link.path)
+                .map_err(|why| anyhow::anyhow!("menu link '{}': {why}", link.title))?;
             Ok(ParsedFile::plain(ConfigEntity::MenuLink(link)))
         }
         entity_types::TEXT_FORMAT => {
@@ -4447,6 +4470,7 @@ mod tests {
             entity_types::ROLE,
             entity_types::STAGE,
             entity_types::TILE,
+            entity_types::MENU,
             entity_types::MENU_LINK,
             entity_types::TEXT_FORMAT,
             entity_types::LENS,

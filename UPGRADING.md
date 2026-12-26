@@ -7,6 +7,44 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Menus are records, with a permission of their own
+
+**Who this affects:** every site. Pages look the same as before.
+
+**What changed:**
+
+- Each menu in use has a row in the new `menu` table, made by the upgrade. No
+  link is changed.
+- On a single site and on a network's own site, **Structure > Menus**, the menu
+  tools and the item form's menu settings take `administer menus`, no longer
+  `administer site`. The upgrade gives it to every role there that holds
+  `administer site`. A hosted site keeps `administer site menus`.
+- A config import refuses a menu link whose path the menu form would refuse:
+  one that is neither a path beginning with `/` nor a whole `http`, `https` or
+  `mailto` address.
+
+**What to do:** if you load roles from a config set you keep in files, add
+`administer menus` to each role in it that has `administer site`. Loading the
+old file takes the new permission away again.
+
+**How to find out whether that is you:** `grep -l "administer site$" role.*.yml`
+in the config directory. This lists the links an export of today could not load
+again:
+
+```sql
+SELECT id, menu_name, path FROM menu_link
+WHERE path !~* '^(/([^/]|$)|https?://[^/?#]|mailto:[^@?]+@[^?])'
+   OR path ~ '[[:space:][:cntrl:]\\]'
+   OR path ~* '(^|[/?#])(\.|%2e)(\.|%2e)([/?#]|$)';
+```
+
+Give each one an address the form takes, or delete it.
+
+A menu with the machine name `add` keeps working, but its list of links can no
+longer be opened, because that address now adds a menu. If a plugin of your own
+made a table named `menu`, rename it before the upgrade: the kernel makes one of
+that name.
+
 ## Every hosted site has its own main menu
 
 **Who this affects:** a network that hosts sites (`TENANT_RESOLUTION_METHOD=host`).

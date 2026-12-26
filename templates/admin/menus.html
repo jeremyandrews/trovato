@@ -6,8 +6,12 @@
 
 {% block page_title %}{{ t(s="Menus") }}{% endblock page_title %}
 
+{% block page_intro %}<p class="page-intro">{{ t(s="A menu is a set of links with a name. To show one on the site, place a tile of the type Menu in a region and choose the menu.") }}</p>{% endblock page_intro %}
+{% block page_actions %}
+{{ list::add_link(url="/admin/structure/menus/add", label=t(s="Add menu")) }}
+{% endblock page_actions %}
+
 {% block content %}
-<p>{{ t(s="A menu is a set of links. {main} and {footer} are the two this theme renders; a menu under any other name is stored and listed here, but nothing displays it until a template asks for it.", main="main", footer="footer") }}</p>
 
 <div class="admin-card">
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
@@ -25,7 +29,6 @@
                     {{ list::sort_th(label=t(s="Menu"), key="name", list=list) }}
                     {{ list::sort_th(label=t(s="Links"), key="links", list=list) }}
                     <th scope="col">{{ t(s="Editable here") }}</th>
-                    <th scope="col">{{ t(s="Rendered by the theme") }}</th>
                     <th scope="col" class="operations">{{ t(s="Operations") }}</th>
                 </tr>
             </thead>
@@ -33,13 +36,14 @@
                 {% for menu in menus %}
                 <tr>
                     {% if menu.name is matching("^[a-z0-9_-]+$") %}{% set key = menu.name %}{% else %}{% set key = "pos." ~ loop.index %}{% endif %}
-                    <th scope="row"><a id="row-{{ key }}" href="/admin/structure/menus/{{ menu.name }}">{{ menu.name }}</a></th>
+                    <th scope="row"><a id="row-{{ key }}" href="/admin/structure/menus/{{ menu.name }}">{{ menu.label }}</a><br><code>{{ menu.name }}</code>{% if menu.description %}<br>{{ menu.description }}{% endif %}</th>
                     <td>{{ menu.links }}</td>
                     <td>{{ menu.editable }}</td>
-                    <td>{% if menu.rendered %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
                     <td class="operations">
                         {{ list::row_action(href="/admin/structure/menus/" ~ menu.name, text=t(s="Edit links", ctx="row action"), id="act-links-" ~ key, row_id="row-" ~ key) }}
                         {{ list::row_action(href="/admin/structure/menus/" ~ menu.name ~ "/add", text=t(s="Add link", ctx="row action"), id="act-add-link-" ~ key, row_id="row-" ~ key) }}
+                        {{ list::row_action(href="/admin/structure/menus/" ~ menu.name ~ "/edit", text=t(s="Edit menu", ctx="row action"), id="act-edit-" ~ key, row_id="row-" ~ key) }}
+                        {% if menu.deletable %}{{ list::delete_link(href="/admin/structure/menus/" ~ menu.name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ key, row_id="row-" ~ key) }}{% endif %}
                     </td>
                 </tr>
                 {% endfor %}

@@ -365,7 +365,11 @@ impl Table {
                 "INSERT INTO url_alias SELECT * FROM jsonb_populate_record(NULL::url_alias, $1)"
             }
             Table::MenuLink => {
-                "INSERT INTO menu_link SELECT * FROM jsonb_populate_record(NULL::menu_link, $1)"
+                // What was on Live goes back as it was, even an address no new
+                // link may have (the `menu_link_menu` trigger).
+                "INSERT INTO menu_link SELECT r.* FROM \
+                 set_config('trovato.restoring_menu_link', 'on', TRUE), \
+                 jsonb_populate_record(NULL::menu_link, $1) r"
             }
         }
     }

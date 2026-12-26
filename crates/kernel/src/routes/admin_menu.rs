@@ -1,35 +1,25 @@
-//! Admin routes for menu link management.
+//! Admin routes for menus and their links.
 //!
-//! A site's navigation lives in `menu_link` rows, which the render layer reads
-//! per request (`routes/helpers::inject_site_context`). Until these routes
-//! existed the only way to write one was `trovato config import`, which meant
-//! editing YAML and running a CLI to change a link in a navigation bar. That
-//! fails the standard 1.0 is held to: a site should be configurable through the
-//! interface.
+//! A menu is a [`Menu`] record and its links are `menu_link` rows. These
+//! screens list the menus, add, change and delete one, and do the same for the
+//! links in it. What they check and write is [`crate::services::menu_edit`],
+//! reached through the menu tools ([`crate::tools::menu_ops`]).
 //!
-//! ## What this screen owns, and what it does not
+//! ## What these screens own, and what they do not
 //!
-//! It edits `menu_link` rows and nothing else. Plugin-registered navigation
-//! (`tap_menu`) is not rows at all — it lives in the in-memory
-//! [`MenuRegistry`](crate::menu::MenuRegistry), rebuilt from the plugins at
-//! startup — so it is listed read-only, attributed to its plugin, with no edit
-//! or delete affordance. A `menu_link` row that some plugin inserted and stamped
-//! with its own name is treated the same way: shown, labelled, not editable
-//! here. `core` is what this form writes and what it will edit.
+//! Plugin-registered navigation (`tap_menu`) is not rows at all: it lives in
+//! the in-memory [`MenuRegistry`](crate::menu::MenuRegistry), rebuilt from the
+//! plugins at startup. It is listed read-only, attributed to its plugin, with
+//! no edit or delete affordance. A `menu_link` row that some plugin inserted
+//! and stamped with its own name is treated the same way: shown, labelled, not
+//! editable here. `core` is what this form writes and what it will edit.
 //!
 //! ## Whose menus
 //!
 //! The menus of where the request is, for whoever holds
 //! [`permission_here`]: a hosted site's own on the site's own host (its owner,
 //! with `administer site menus`), and the network's or the single site's with
-//! `administer site`. A link or a menu of anywhere else is not found.
-//!
-//! ## No cache to invalidate
-//!
-//! An edit is visible on the next request without a restart, and that needs no
-//! plumbing: `inject_site_context` queries `menu_link` for every render rather
-//! than reading a registry built at startup. The startup-built registry holds
-//! the plugin-registered half, which this screen does not touch.
+//! `administer menus`. A link or a menu of anywhere else is not found.
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -42,19 +32,35 @@ use uuid::Uuid;
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{CreateMenuLink, MenuLink, UpdateMenuLink, User};
+use crate::models::{Menu, MenuLink, User};
 use crate::plugin::site_plugins::{self, SitePolicy};
+use crate::services::menu_edit::{self, CORE_PLUGIN, LinkFields, MenuError, MenuFields};
 use crate::services::people::site;
 use crate::services::site_menu::permission_here;
+use crate::services::tile_edit::Problem;
 use crate::state::AppState;
+use crate::tools::ToolError;
+use crate::tools::menu_ops::{
+    MENU_CREATE, MENU_DELETE, MENU_LINK_CREATE, MENU_LINK_DELETE, MENU_LINK_UPDATE, MENU_UPDATE,
+};
 
 use super::admin_form;
 use super::admin_list::{ListQuery, page_of, sort_rows};
 use super::helpers::{
     render_admin_template, render_not_found, render_server_error, require_permission,
 };
+use super::web_tool;
 
-/// The id of the add and edit form.
+/// Where the menus are listed.
+const BASE: &str = "/admin/structure/menus";
+
+/// The id of the add and edit form of a menu.
+const MENU_FORM_ID: &str = "menu_form";
+
+/// The id of the form that confirms a menu's deletion.
+const MENU_DELETE_FORM_ID: &str = "menu_delete_form";
+
+/// The id of the add and edit form of a link.
 const LINK_FORM_ID: &str = "menu_link_form";
 
 /// The id of the form that confirms a link's deletion.
@@ -63,20 +69,6 @@ const DELETE_FORM_ID: &str = "menu_link_delete_form";
 /// The menu listing's sortable columns. The list is sorted in memory, so the
 /// second value is only the key's name.
 const MENU_SORTS: &[(&str, &str)] = &[("name", "name"), ("links", "links")];
-
-/// The plugin name a link this form owns carries.
-///
-/// `menu_link.plugin` defaults to `'core'`, and a row wearing anything else was
-/// put there by a plugin, so this form shows it and leaves it alone.
-const CORE_PLUGIN: &str = "core";
-
-/// Menus the theme renders, so they are offered even when empty.
-///
-/// `templates/page.html` reads exactly these two context variables (`main_menu`,
-/// `footer_menu`). A site can hold links under any other name and this screen
-/// will list that menu, but it cannot invent a place for the theme to render it,
-/// so these two are the ones it always offers.
-pub(crate) const THEME_MENUS: [&str; 2] = ["main", "footer"];
 
 /// How deep the indented tree renders before it stops descending.
 ///
@@ -157,11 +149,13 @@ fn parse_weight(raw: &str, fallback: i32) -> Result<i32, String> {
 #[derive(Debug, Clone, Serialize)]
 struct MenuSummary {
     name: String,
+    label: String,
+    description: String,
     links: usize,
     /// Links this form can edit, i.e. those owned by `core`.
     editable: usize,
-    /// Whether the theme renders this menu.
-    rendered: bool,
+    /// Whether the menu can be deleted at all: false for one every site has.
+    deletable: bool,
 }
 
 /// One row of the indented tree.
@@ -197,71 +191,6 @@ struct PluginEntry {
     plugin: String,
     parent: Option<String>,
     weight: i32,
-}
-
-// =============================================================================
-// Path validation
-// =============================================================================
-
-/// Reject anything that is not a local absolute path.
-///
-/// A menu link's path is emitted into an `href`, so an off-site or scheme-bearing
-/// value turns a site's own navigation into an outbound link or worse. The rule
-/// is deliberately narrow: one leading slash, no scheme, no protocol-relative
-/// `//host`, no traversal, no control characters or whitespace.
-///
-/// What this does **not** do is check that the path resolves. The kernel's router
-/// is an axum `Router`, which cannot be enumerated, and half the paths a site
-/// wants in a menu are content aliases created after the link is. A path that
-/// resolves to nothing is a 404 when someone clicks it, which is a thing a form
-/// cannot know at save time and should not pretend to.
-fn validate_path(path: &str) -> Result<String, String> {
-    let path = path.trim();
-
-    if path.is_empty() {
-        return Err("Path is required.".to_string());
-    }
-    // Scheme and protocol-relative first, so `https://example.com/` is reported as
-    // the off-site URL it is rather than as a missing leading slash. Both fail
-    // either way; only the message differs, and the message is the whole point of
-    // rejecting at the form instead of at the database.
-    if path.contains("://") {
-        return Err("Path must be local, not a full URL.".to_string());
-    }
-    if path.starts_with("//") {
-        return Err(
-            "Path must not begin with '//': that is a protocol-relative URL pointing off site."
-                .to_string(),
-        );
-    }
-    if !path.starts_with('/') {
-        return Err(
-            "Path must be a local absolute path beginning with '/', for example /about."
-                .to_string(),
-        );
-    }
-    if path.split('/').any(|segment| segment == "..") {
-        return Err("Path must not contain '..'.".to_string());
-    }
-    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("Path must not contain whitespace or control characters.".to_string());
-    }
-    if path.len() > 512 {
-        return Err("Path must be 512 characters or fewer.".to_string());
-    }
-
-    Ok(path.to_string())
-}
-
-/// Parse the submitted parent field: absent or empty means top level.
-fn parse_parent(raw: Option<&str>) -> Result<Option<Uuid>, String> {
-    match raw.map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(value) => value
-            .parse::<Uuid>()
-            .map(Some)
-            .map_err(|_| "Parent is not a valid menu link.".to_string()),
-    }
 }
 
 // =============================================================================
@@ -410,38 +339,6 @@ pub(crate) fn descendants_of(links: &[MenuLink], id: Uuid) -> std::collections::
     found
 }
 
-/// Whether making `candidate` the parent of `link_id` would create a cycle.
-///
-/// Walks up from the candidate. Reaching `link_id` means the candidate is a
-/// descendant, so the link would become its own ancestor.
-async fn would_cycle(
-    state: &AppState,
-    link_id: Uuid,
-    candidate: Uuid,
-) -> Result<bool, anyhow::Error> {
-    if candidate == link_id {
-        return Ok(true);
-    }
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(link_id);
-    let mut cursor = Some(candidate);
-    while let Some(current) = cursor {
-        if !seen.insert(current) {
-            // A cycle that already existed. Refusing the edit is right either
-            // way, and it is not this request's to repair.
-            return Ok(true);
-        }
-        let Some(row) = MenuLink::find_by_id(state.db(), current).await? else {
-            return Ok(false);
-        };
-        if row.parent_id == Some(link_id) {
-            return Ok(true);
-        }
-        cursor = row.parent_id;
-    }
-    Ok(false)
-}
-
 /// Load a menu's links on the Live stage, ordered by weight then title.
 async fn menu_links(state: &AppState, menu_name: &str) -> Result<Vec<MenuLink>, anyhow::Error> {
     MenuLink::find_by_menu_and_stage(state.db(), menu_name, LIVE_STAGE_ID).await
@@ -475,28 +372,71 @@ fn plugin_entries(state: &AppState) -> Vec<PluginEntry> {
     entries
 }
 
+/// Failing to read the menus, as a page.
+fn unread(e: &anyhow::Error) -> Response {
+    tracing::error!(error = %e, "failed to read the menus");
+    render_server_error("Failed to load menus.")
+}
+
 /// The person asking, when they may edit the menus here and there is a menu
-/// called `menu_name` for them to edit.
+/// called `name` for them to put links in, and that menu.
 ///
-/// On a site's own host a menu is one the site has, or one the theme draws:
-/// any other name answers as nothing there, whichever site has it. Elsewhere
-/// any name does, which is how the network's administrator starts a new menu.
+/// On a site's own host a menu is one the site has: any other name answers as
+/// nothing there, whichever site has it. Elsewhere a name no menu has will do
+/// when a menu could have it (`menu_edit::takes_links`).
 async fn require_menu(
     state: &AppState,
     session: &Session,
-    menu_name: &str,
-) -> Result<User, Response> {
+    name: &str,
+) -> Result<(User, Menu), Response> {
     let user = require_permission(state, session, permission_here()).await?;
-    if site().is_none() {
-        return Ok(user);
+    match Menu::find(state.db(), name).await {
+        Ok(Some(menu)) => Ok((user, menu)),
+        Ok(None) => match menu_edit::takes_links(state.db(), name).await {
+            Ok(true) => Ok((user, Menu::named(name, name))),
+            Ok(false) => Err(render_not_found()),
+            Err(e) => Err(unread(&e)),
+        },
+        Err(e) => Err(unread(&e)),
     }
-    match crate::services::tile_edit::menus(state).await {
-        Ok(menus) if menus.iter().any(|menu| menu == menu_name) => Ok(user),
-        Ok(_) => Err(render_not_found()),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to list the site's menus");
-            Err(render_server_error("Failed to load menus."))
-        }
+}
+
+/// `problems` as the form's errors, in the viewer's admin language.
+async fn as_errors(state: &AppState, user: &User, problems: Vec<Problem>) -> Vec<ValidationError> {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, BASE).await;
+    let locale = state.locale().map(|l| &**l);
+    problems
+        .into_iter()
+        .map(|problem| {
+            ValidationError::field(problem.field, problem.message.text(locale, &text.lang))
+        })
+        .collect()
+}
+
+/// `errors` in the order the form shows its `fields`.
+fn in_order(mut errors: Vec<ValidationError>, fields: &[&str]) -> Vec<ValidationError> {
+    errors.sort_by_key(|error| {
+        fields
+            .iter()
+            .position(|field| error.field.as_deref() == Some(*field))
+    });
+    errors
+}
+
+/// A write the form's own check let through and the tool did not run: the
+/// errors to show the form again with, or the page to answer with.
+// The refusal is the page's own response; boxing it would only be unboxed by
+// the handler that returns it.
+#[allow(clippy::result_large_err)]
+fn unsaved(error: &ToolError, what: &'static str) -> Result<Vec<ValidationError>, Response> {
+    match error {
+        ToolError::NotFound { .. } => Err(render_not_found()),
+        ToolError::Conflict { message, .. } => Ok(vec![ValidationError::form(message.clone())]),
+        _ => web_tool::form_errors(error).ok_or_else(|| {
+            tracing::error!(error = %error, "{what}");
+            web_tool::failure(error, what)
+        }),
     }
 }
 
@@ -517,7 +457,7 @@ async fn list_menus(
         Err(redirect) => return redirect,
     };
 
-    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(
+    let counts: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(
         crate::services::site_menu::without_seeded_links(&crate::tenant_scope::scoped_sql(
             "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
              FROM menu_link WHERE stage_id = $2 /*TENANT*//*SEEDED*/ \
@@ -530,43 +470,47 @@ async fn list_menus(
     .await
     {
         Ok(rows) => rows,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to list menus");
-            return render_server_error("Failed to load menus.");
-        }
+        Err(e) => return unread(&e.into()),
+    };
+    let counted = |name: &str| {
+        counts
+            .iter()
+            .find(|(menu, ..)| menu == name)
+            .map_or((0, 0), |(_, total, editable)| {
+                (
+                    usize::try_from(*total).unwrap_or(0),
+                    usize::try_from(*editable).unwrap_or(0),
+                )
+            })
     };
 
-    let mut menus: Vec<MenuSummary> = rows
-        .into_iter()
-        .map(|(name, total, editable)| MenuSummary {
-            rendered: THEME_MENUS.contains(&name.as_str()),
-            name,
-            links: usize::try_from(total).unwrap_or(0),
-            editable: usize::try_from(editable).unwrap_or(0),
-        })
-        .collect();
-
-    // The two menus the theme renders are always offered, empty or not.
-    for name in THEME_MENUS {
-        if !menus.iter().any(|m| m.name == name) {
-            menus.push(MenuSummary {
-                name: name.to_string(),
-                links: 0,
-                editable: 0,
-                rendered: true,
-            });
-        }
-    }
+    let mut menus: Vec<MenuSummary> = match Menu::list(state.db()).await {
+        Ok(menus) => menus
+            .into_iter()
+            .map(|menu| {
+                let (links, editable) = counted(&menu.name);
+                MenuSummary {
+                    links,
+                    editable,
+                    deletable: !crate::models::menu::is_standard(&menu.name),
+                    name: menu.name,
+                    label: menu.label,
+                    description: menu.description,
+                }
+            })
+            .collect(),
+        Err(e) => return unread(&e),
+    };
     // A short list held in memory: filtered, sorted and paged here.
     let query = ListQuery::from_params(&params);
     let sort = query.sort(MENU_SORTS, ("name", false));
-    menus.retain(|m| query.matches(&[&m.name]));
+    menus.retain(|m| query.matches(&[&m.name, &m.label]));
     menus.sort_by(|a, b| a.name.cmp(&b.name));
     sort_rows(
         &mut menus,
         &sort,
         &[
-            ("name", |m: &MenuSummary| m.name.clone()),
+            ("name", |m: &MenuSummary| m.label.to_lowercase()),
             ("links", |m: &MenuSummary| format!("{:020}", m.links)),
         ],
     );
@@ -579,7 +523,7 @@ async fn list_menus(
         &session,
         &user,
         &list,
-        "/admin/structure/menus",
+        BASE,
         "Filter menus",
         "Menu name contains",
         Vec::new(),
@@ -594,7 +538,7 @@ async fn list_menus(
     context.insert("list", &list);
     context.insert("menus", &menus);
     context.insert("plugin_entries", &plugin_entries(&state));
-    context.insert("path", "/admin/structure/menus");
+    context.insert("path", BASE);
 
     render_admin_template(
         &state,
@@ -603,6 +547,351 @@ async fn list_menus(
         context,
     )
     .await
+}
+
+/// What the form of a menu shows in its fields.
+#[derive(Debug, Clone, Default)]
+struct MenuValues {
+    label: String,
+    machine_name: String,
+    description: String,
+}
+
+impl MenuValues {
+    fn of(menu: &Menu) -> Self {
+        Self {
+            label: menu.label.clone(),
+            machine_name: menu.name.clone(),
+            description: menu.description.clone(),
+        }
+    }
+
+    fn posted(posted: &PostedForm) -> Self {
+        let value = |name: &str| posted.get(name).unwrap_or_default().to_string();
+        Self {
+            label: value("label"),
+            machine_name: value("machine_name").trim().to_string(),
+            description: value("description"),
+        }
+    }
+
+    fn fields(&self) -> MenuFields {
+        MenuFields {
+            label: Some(self.label.clone()),
+            description: Some(self.description.clone()),
+        }
+    }
+}
+
+/// Render the form of a menu: `editing`, or a new one.
+async fn render_menu_form(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    editing: Option<&Menu>,
+    values: &MenuValues,
+    errors: &[ValidationError],
+) -> Response {
+    let action = match editing {
+        Some(menu) => format!("{BASE}/{}/edit", menu.name),
+        None => format!("{BASE}/add"),
+    };
+    let back = match editing {
+        Some(menu) => format!("{BASE}/{}", menu.name),
+        None => BASE.to_string(),
+    };
+    let mut machine_name = FormElement::textfield()
+        .title("Machine name")
+        .description(if editing.is_some() {
+            "What links, tiles and exports call this menu. It never changes."
+        } else {
+            "What links, tiles and exports will call this menu: lowercase letters, numbers and \
+             underscores. It cannot be changed later."
+        })
+        .default_value(values.machine_name.clone())
+        .attribute("spellcheck", "false")
+        .attribute("autocapitalize", "none")
+        .attribute("maxlength", "64")
+        .weight(1);
+    machine_name = if editing.is_some() {
+        machine_name.disabled()
+    } else {
+        machine_name.required()
+    };
+    let form = crate::form::Form::new(MENU_FORM_ID)
+        .action(&action)
+        .element(
+            "label",
+            FormElement::textfield()
+                .title("Label")
+                .description("What people call this menu, such as Opening hours.")
+                .default_value(values.label.clone())
+                .attribute("maxlength", "255")
+                .required()
+                .weight(0),
+        )
+        .element("machine_name", machine_name)
+        .element(
+            "description",
+            FormElement::textarea(3)
+                .title("Description")
+                .description("What the menu is for. Only the people who edit menus see it.")
+                .default_value(values.description.clone())
+                .weight(2),
+        )
+        .element(
+            "op",
+            FormElement::submit(if editing.is_some() {
+                "Save changes"
+            } else {
+                "Create menu"
+            })
+            .suffix(cancel_link(state, user, &back).await)
+            .weight(10),
+        );
+    let form_html = match admin_form::render(state, session, user, form, errors).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("editing", &editing.is_some());
+    context.insert("label", &editing.map(|menu| menu.label.as_str()));
+    context.insert("form", &form_html);
+    context.insert("path", &action);
+    render_admin_template(
+        state,
+        &super::helpers::user_context_for(state, user).await,
+        "admin/menu-form.html",
+        context,
+    )
+    .await
+}
+
+/// The form that adds a menu.
+///
+/// GET /admin/structure/menus/add
+async fn add_menu_form(State(state): State<AppState>, session: Session) -> Response {
+    let user = match require_permission(&state, &session, permission_here()).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    render_menu_form(&state, &session, &user, None, &MenuValues::default(), &[]).await
+}
+
+/// Save the form of a menu: `editing`, or a new one.
+async fn save_menu(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    editing: Option<&Menu>,
+    posted: &PostedForm,
+) -> Response {
+    const FIELDS: [&str; 3] = ["label", "machine_name", "description"];
+    let mut values = MenuValues::posted(posted);
+    if let Some(menu) = editing {
+        // The name is shown and never changes, whatever was posted.
+        values.machine_name.clone_from(&menu.name);
+    }
+    let fields = values.fields();
+    let problems = match editing {
+        Some(_) => Ok(menu_edit::update_menu_problems(&fields)),
+        None => menu_edit::create_menu_problems(state.db(), &values.machine_name, &fields).await,
+    };
+    let errors = match problems {
+        Ok(problems) => in_order(as_errors(state, user, problems).await, &FIELDS),
+        Err(e) => return unread(&e),
+    };
+    let form_state =
+        match admin_form::check(state, session, user, posted, MENU_FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                return render_menu_form(state, session, user, editing, &values, &errors).await;
+            }
+            Err(Err(response)) => return response,
+        };
+    let mut input = serde_json::json!(fields);
+    input["name"] = serde_json::json!(values.machine_name);
+    let tool = if editing.is_some() {
+        MENU_UPDATE
+    } else {
+        MENU_CREATE
+    };
+    match web_tool::run(state, user.id, tool, input).await {
+        Ok(_) => {
+            admin_form::submitted(state, user, &form_state, posted).await;
+            Redirect::to(&format!("{BASE}/{}", values.machine_name)).into_response()
+        }
+        Err(error) => match unsaved(&error, "Failed to save the menu.") {
+            Ok(errors) => render_menu_form(state, session, user, editing, &values, &errors).await,
+            Err(response) => response,
+        },
+    }
+}
+
+/// Add a menu.
+///
+/// POST /admin/structure/menus/add
+async fn add_menu_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let user = match require_permission(&state, &session, permission_here()).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    save_menu(&state, &session, &user, None, &PostedForm(pairs)).await
+}
+
+/// The person asking, when they may edit the menus here, and the menu `name`
+/// when there is one.
+async fn require_stored_menu(
+    state: &AppState,
+    session: &Session,
+    name: &str,
+) -> Result<(User, Menu), Response> {
+    let user = require_permission(state, session, permission_here()).await?;
+    match Menu::find(state.db(), name).await {
+        Ok(Some(menu)) => Ok((user, menu)),
+        Ok(None) => Err(render_not_found()),
+        Err(e) => Err(unread(&e)),
+    }
+}
+
+/// The form that changes a menu's label and description.
+///
+/// GET /admin/structure/menus/{menu}/edit
+async fn edit_menu_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(name): Path<String>,
+) -> Response {
+    let (user, menu) = match require_stored_menu(&state, &session, &name).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let values = MenuValues::of(&menu);
+    render_menu_form(&state, &session, &user, Some(&menu), &values, &[]).await
+}
+
+/// Change a menu's label and description.
+///
+/// POST /admin/structure/menus/{menu}/edit
+async fn edit_menu_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(name): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let (user, menu) = match require_stored_menu(&state, &session, &name).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    save_menu(&state, &session, &user, Some(&menu), &PostedForm(pairs)).await
+}
+
+/// Ask before deleting a menu, or say why it cannot be deleted.
+async fn render_menu_delete(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    name: &str,
+    refused: Option<String>,
+) -> Response {
+    let (menu, refusal) = match menu_edit::delete_menu_refusal(state.db(), name).await {
+        Ok(found) => found,
+        Err(MenuError::Failed(e)) => return unread(&e),
+        Err(_) => return render_not_found(),
+    };
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let refusal = match refusal {
+        Some(message) => {
+            let text = super::admin_nav::AdminText::for_page(state, &viewer, BASE).await;
+            Some(message.text(state.locale().map(|l| &**l), &text.lang))
+        }
+        None => refused,
+    };
+    let action = format!("{BASE}/{name}/delete");
+    let mut context = tera::Context::new();
+    if refusal.is_none() {
+        let form = crate::form::Form::new(MENU_DELETE_FORM_ID)
+            .action(&action)
+            .element(
+                "op",
+                FormElement::submit("Delete")
+                    .attribute("class", "button--danger")
+                    .weight(10),
+            );
+        match admin_form::render(state, session, user, form, &[]).await {
+            Ok(html) => context.insert("form", &html),
+            Err(response) => return response,
+        }
+    }
+    context.insert("menu", &menu);
+    context.insert("refusal", &refusal);
+    context.insert("path", &action);
+    render_admin_template(state, &viewer, "admin/menu-delete.html", context).await
+}
+
+/// Ask before deleting a menu.
+///
+/// GET /admin/structure/menus/{menu}/delete
+async fn delete_menu_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(name): Path<String>,
+) -> Response {
+    let (user, _) = match require_stored_menu(&state, &session, &name).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    render_menu_delete(&state, &session, &user, &name, None).await
+}
+
+/// Delete a menu that has no link and that no tile shows.
+///
+/// POST /admin/structure/menus/{menu}/delete
+async fn delete_menu(
+    State(state): State<AppState>,
+    session: Session,
+    Path(name): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let (user, _) = match require_stored_menu(&state, &session, &name).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let form_state = match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        MENU_DELETE_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
+    let input = serde_json::json!({ "name": name });
+    match web_tool::run(&state, user.id, MENU_DELETE, input).await {
+        Ok(_) => {
+            admin_form::submitted(&state, &user, &form_state, &posted).await;
+            Redirect::to(BASE).into_response()
+        }
+        // A link or a tile came after the page asked.
+        Err(ToolError::Conflict { message, .. }) => {
+            render_menu_delete(&state, &session, &user, &name, Some(message)).await
+        }
+        Err(ToolError::NotFound { .. }) => render_not_found(),
+        Err(error) => {
+            tracing::error!(error = %error, "failed to delete a menu");
+            web_tool::failure(&error, "Failed to delete the menu.")
+        }
+    }
 }
 
 /// List one menu's links as an indented tree.
@@ -614,8 +903,8 @@ async fn show_menu(
     Path(menu_name): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let user = match require_menu(&state, &session, &menu_name).await {
-        Ok(user) => user,
+    let (user, menu) = match require_menu(&state, &session, &menu_name).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -657,7 +946,7 @@ async fn show_menu(
     let mut context = tera::Context::new();
     forms.insert_into(&mut context);
     context.insert("list", &list);
-    context.insert("menu_name", &menu_name);
+    context.insert("menu", &menu);
     context.insert("rows", &rows);
     context.insert("path", &action);
 
@@ -711,9 +1000,9 @@ fn link_form(
             FormElement::textfield()
                 .title("Path")
                 .description(
-                    "A local absolute path, beginning with /. External URLs are not accepted. \
-                     A path that does not resolve is saved and returns 404 when followed, so \
-                     check it.",
+                    "A path of this site beginning with /, such as /about, or a whole address \
+                     beginning with https://, http:// or mailto:. A path that does not resolve \
+                     is saved and returns 404 when followed, so check it.",
                 )
                 .default_value(values.path.clone())
                 .attribute("spellcheck", "false")
@@ -769,11 +1058,12 @@ async fn render_form(
     state: &AppState,
     session: &Session,
     user: &User,
-    menu_name: &str,
+    menu: &Menu,
     link_id: Option<Uuid>,
     values: &LinkValues,
     errors: &[ValidationError],
 ) -> Response {
+    let menu_name = menu.name.as_str();
     let links = match menu_links(state, menu_name).await {
         Ok(links) => links,
         Err(e) => {
@@ -798,7 +1088,7 @@ async fn render_form(
     };
 
     let mut context = tera::Context::new();
-    context.insert("menu_name", &menu_name);
+    context.insert("menu", &menu);
     context.insert("editing", &link_id.is_some());
     context.insert("form", &form_html);
     context.insert("path", &action);
@@ -820,15 +1110,15 @@ async fn add_link_form(
     session: Session,
     Path(menu_name): Path<String>,
 ) -> Response {
-    let user = match require_menu(&state, &session, &menu_name).await {
-        Ok(user) => user,
+    let (user, menu) = match require_menu(&state, &session, &menu_name).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     render_form(
         &state,
         &session,
         &user,
-        &menu_name,
+        &menu,
         None,
         &LinkValues::blank(),
         &[],
@@ -836,76 +1126,67 @@ async fn add_link_form(
     .await
 }
 
-/// The submitted title, path, parent and weight, checked: the parts both the
-/// add and the edit submission share. `link_id` is the edited link, whose
-/// parent must not be one of its own descendants; `fallback_weight` is the
-/// weight a blank field means.
-async fn read_link(
+/// Save the form of a link in `menu_name`: `editing`, or a new one.
+async fn save_link(
     state: &AppState,
-    menu_name: &str,
-    link_id: Option<Uuid>,
-    values: &LinkValues,
-    fallback_weight: i32,
-) -> (Vec<ValidationError>, String, String, Option<Uuid>, i32) {
+    session: &Session,
+    user: &User,
+    menu: &Menu,
+    editing: Option<&MenuLink>,
+    posted: &PostedForm,
+) -> Response {
+    const FIELDS: [&str; 5] = ["title", "path", "parent_id", "weight", "hidden"];
+    let values = LinkValues::posted(posted);
+    let link_id = editing.map(|link| link.id);
     let mut errors = Vec::new();
-    let title = values.title.trim().to_string();
-    if title.is_empty() {
-        errors.push(ValidationError::field("title", "Title is required."));
-    }
-    let path = match validate_path(&values.path) {
-        Ok(path) => path,
+    let weight = match parse_weight(&values.weight, editing.map_or(0, |link| link.weight)) {
+        Ok(weight) => Some(weight),
         Err(e) => {
-            errors.push(ValidationError::field("path", e));
-            String::new()
-        }
-    };
-    let parent_id = match parse_parent(Some(&values.parent_id)) {
-        Ok(parent) => parent,
-        Err(e) => {
-            errors.push(ValidationError::field("parent_id", e));
+            errors.push(ValidationError::field("weight", e));
             None
         }
     };
-    let weight = match parse_weight(&values.weight, fallback_weight) {
-        Ok(weight) => weight,
-        Err(e) => {
-            errors.push(ValidationError::field("weight", e));
-            fallback_weight
+    let fields = LinkFields {
+        title: Some(values.title.clone()),
+        path: Some(values.path.clone()),
+        parent_id: Some(values.parent_id.clone()),
+        weight,
+        hidden: Some(values.hidden),
+    };
+    match menu_edit::link_problems(state.db(), &menu.name, editing, &fields).await {
+        Ok(problems) => errors.extend(as_errors(state, user, problems).await),
+        Err(e) => return unread(&e),
+    }
+    let errors = in_order(errors, &FIELDS);
+    let form_state =
+        match admin_form::check(state, session, user, posted, LINK_FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                return render_form(state, session, user, menu, link_id, &values, &errors).await;
+            }
+            Err(Err(response)) => return response,
+        };
+    let mut input = serde_json::json!(fields);
+    let tool = match link_id {
+        Some(id) => {
+            input["id"] = serde_json::json!(id);
+            MENU_LINK_UPDATE
+        }
+        None => {
+            input["menu_name"] = serde_json::json!(menu.name);
+            MENU_LINK_CREATE
         }
     };
-
-    // A parent has to be a link in this menu; anything else would render as a
-    // root anyway and would be a silent lie about the tree.
-    if let Some(parent) = parent_id {
-        match MenuLink::find_by_id(state.db(), parent).await {
-            Ok(Some(row)) if row.menu_name == menu_name => {}
-            Ok(_) => errors.push(ValidationError::field(
-                "parent_id",
-                "Parent must be a link in this menu.",
-            )),
-            Err(e) => {
-                tracing::error!(error = %e, "failed to verify menu link parent");
-                errors.push(ValidationError::form("Failed to verify the parent link."));
-            }
+    match web_tool::run(state, user.id, tool, input).await {
+        Ok(_) => {
+            admin_form::submitted(state, user, &form_state, posted).await;
+            Redirect::to(&format!("{BASE}/{}", menu.name)).into_response()
         }
-
-        if let Some(link_id) = link_id {
-            match would_cycle(state, link_id, parent).await {
-                Ok(true) => errors.push(ValidationError::field(
-                    "parent_id",
-                    "A link cannot be its own ancestor. Choose a parent that is not below this \
-                     link.",
-                )),
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to check the menu link parent chain");
-                    errors.push(ValidationError::form("Failed to check the parent chain."));
-                }
-            }
-        }
+        Err(error) => match unsaved(&error, "Failed to save the menu link.") {
+            Ok(errors) => render_form(state, session, user, menu, link_id, &values, &errors).await,
+            Err(response) => response,
+        },
     }
-
-    (errors, title, path, parent_id, weight)
 }
 
 /// Add-link submit.
@@ -917,66 +1198,18 @@ async fn add_link_submit(
     Path(menu_name): Path<String>,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    let posted = PostedForm(pairs);
-    let user = match require_menu(&state, &session, &menu_name).await {
-        Ok(user) => user,
+    let (user, menu) = match require_menu(&state, &session, &menu_name).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
-
-    let values = LinkValues::posted(&posted);
-    let (errors, title, path, parent_id, weight) =
-        read_link(&state, &menu_name, None, &values, 0).await;
-    let form_state = match admin_form::check(&state, &session, &user, &posted, LINK_FORM_ID, errors)
-        .await
-    {
-        Ok(form_state) => form_state,
-        Err(Ok(errors)) => {
-            return render_form(&state, &session, &user, &menu_name, None, &values, &errors).await;
-        }
-        Err(Err(response)) => return response,
-    };
-
-    let input = CreateMenuLink {
-        menu_name: Some(menu_name.clone()),
-        path,
-        title,
-        parent_id,
-        weight: Some(weight),
-        hidden: Some(values.hidden),
-        plugin: Some(CORE_PLUGIN.to_string()),
-        stage_id: Some(LIVE_STAGE_ID),
-    };
-
-    match state.menu_links().create(input).await {
-        Ok(link) => {
-            admin_form::submitted(&state, &user, &form_state, &posted).await;
-            tracing::info!(link_id = %link.id, menu = %menu_name, "menu link created");
-            Redirect::to(&format!("/admin/structure/menus/{menu_name}")).into_response()
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to create menu link");
-            render_form(
-                &state,
-                &session,
-                &user,
-                &menu_name,
-                None,
-                &values,
-                &[ValidationError::field(
-                    "path",
-                    "Failed to create the link. A link with this path may already exist in this \
-                     menu.",
-                )],
-            )
-            .await
-        }
-    }
+    save_link(&state, &session, &user, &menu, None, &PostedForm(pairs)).await
 }
 
-/// Load the link `link_id`, refusing one that does not exist or that a plugin
-/// owns.
-async fn editable_link(state: &AppState, link_id: Uuid) -> Result<MenuLink, Response> {
+/// Load the link `link_id` of `menu`, refusing one that is not in it or that a
+/// plugin owns.
+async fn editable_link(state: &AppState, menu: &Menu, link_id: Uuid) -> Result<MenuLink, Response> {
     match MenuLink::find_by_id(state.db(), link_id).await {
+        Ok(Some(link)) if link.menu_name != menu.name => Err(render_not_found()),
         Ok(Some(link)) if link.plugin == CORE_PLUGIN => Ok(link),
         Ok(Some(link)) => Err(plugin_owned_response(&link.plugin)),
         Ok(None) => Err(render_not_found()),
@@ -995,24 +1228,16 @@ async fn edit_link_form(
     session: Session,
     Path((menu_name, link_id)): Path<(String, Uuid)>,
 ) -> Response {
-    let user = match require_menu(&state, &session, &menu_name).await {
-        Ok(user) => user,
+    let (user, menu) = match require_menu(&state, &session, &menu_name).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
-    let link = match editable_link(&state, link_id).await {
+    let link = match editable_link(&state, &menu, link_id).await {
         Ok(link) => link,
         Err(response) => return response,
     };
-    render_form(
-        &state,
-        &session,
-        &user,
-        &menu_name,
-        Some(link_id),
-        &LinkValues::of(&link),
-        &[],
-    )
-    .await
+    let values = LinkValues::of(&link);
+    render_form(&state, &session, &user, &menu, Some(link_id), &values, &[]).await
 }
 
 /// Edit-link submit.
@@ -1024,75 +1249,16 @@ async fn edit_link_submit(
     Path((menu_name, link_id)): Path<(String, Uuid)>,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    let posted = PostedForm(pairs);
-    let user = match require_menu(&state, &session, &menu_name).await {
-        Ok(user) => user,
+    let (user, menu) = match require_menu(&state, &session, &menu_name).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
-    let existing = match editable_link(&state, link_id).await {
+    let link = match editable_link(&state, &menu, link_id).await {
         Ok(link) => link,
         Err(response) => return response,
     };
-
-    let values = LinkValues::posted(&posted);
-    let (errors, title, path, parent_id, weight) =
-        read_link(&state, &menu_name, Some(link_id), &values, existing.weight).await;
-    let form_state =
-        match admin_form::check(&state, &session, &user, &posted, LINK_FORM_ID, errors).await {
-            Ok(form_state) => form_state,
-            Err(Ok(errors)) => {
-                return render_form(
-                    &state,
-                    &session,
-                    &user,
-                    &menu_name,
-                    Some(link_id),
-                    &values,
-                    &errors,
-                )
-                .await;
-            }
-            Err(Err(response)) => return response,
-        };
-
-    let input = UpdateMenuLink {
-        menu_name: None,
-        path: Some(path),
-        title: Some(title),
-        // The outer Some means "change it"; the inner value may be None, which
-        // is how a link is moved back to the top level.
-        parent_id: Some(parent_id),
-        weight: Some(weight),
-        hidden: Some(values.hidden),
-        plugin: None,
-        stage_id: None,
-    };
-
-    match state.menu_links().update(link_id, input).await {
-        Ok(Some(_)) => {
-            admin_form::submitted(&state, &user, &form_state, &posted).await;
-            tracing::info!(link_id = %link_id, menu = %menu_name, "menu link updated");
-            Redirect::to(&format!("/admin/structure/menus/{menu_name}")).into_response()
-        }
-        Ok(None) => render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to update menu link");
-            render_form(
-                &state,
-                &session,
-                &user,
-                &menu_name,
-                Some(link_id),
-                &values,
-                &[ValidationError::field(
-                    "path",
-                    "Failed to save the link. A link with this path may already exist in this \
-                     menu.",
-                )],
-            )
-            .await
-        }
-    }
+    let posted = PostedForm(pairs);
+    save_link(&state, &session, &user, &menu, Some(&link), &posted).await
 }
 
 /// The form that confirms a link's deletion: one button.
@@ -1117,11 +1283,11 @@ async fn delete_link_form(
     session: Session,
     Path((menu_name, link_id)): Path<(String, Uuid)>,
 ) -> Response {
-    let user = match require_menu(&state, &session, &menu_name).await {
-        Ok(user) => user,
+    let (user, menu) = match require_menu(&state, &session, &menu_name).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
-    let link = match editable_link(&state, link_id).await {
+    let link = match editable_link(&state, &menu, link_id).await {
         Ok(link) => link,
         Err(response) => return response,
     };
@@ -1151,7 +1317,7 @@ async fn delete_link_form(
 
     let path = format!("/admin/structure/menus/{menu_name}/{link_id}/delete");
     let mut context = tera::Context::new();
-    context.insert("menu_name", &menu_name);
+    context.insert("menu", &menu);
     context.insert("title", &link.title);
     context.insert("children", &children);
     context.insert("form", &form_html);
@@ -1175,13 +1341,13 @@ async fn delete_link(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_menu(&state, &session, &menu_name).await {
-        Ok(user) => user,
+    let (user, menu) = match require_menu(&state, &session, &menu_name).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     // A plugin-owned link is refused before the form is checked: it has no
     // confirmation page to have built one.
-    if let Err(response) = editable_link(&state, link_id).await {
+    if let Err(response) = editable_link(&state, &menu, link_id).await {
         return response;
     }
     let form_state =
@@ -1196,16 +1362,23 @@ async fn delete_link(
     // letting the foreign key's ON DELETE SET NULL turn a nested branch into a
     // row of top-level links, in the delete's own transaction. The listing
     // warns which of the two happens, and this is the one it promises.
-    match state.menu_links().delete(link_id).await {
-        Ok(true) => {
+    match web_tool::run(
+        &state,
+        user.id,
+        MENU_LINK_DELETE,
+        serde_json::json!({ "id": link_id }),
+    )
+    .await
+    {
+        Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(link_id = %link_id, menu = %menu_name, "menu link deleted");
             Redirect::to(&format!("/admin/structure/menus/{menu_name}")).into_response()
         }
-        Ok(false) => render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to delete menu link");
-            render_server_error("Failed to delete the menu link.")
+        Err(ToolError::NotFound { .. }) => render_not_found(),
+        Err(error) => {
+            tracing::error!(error = %error, "failed to delete menu link");
+            web_tool::failure(&error, "Failed to delete the menu link.")
         }
     }
 }
@@ -1231,7 +1404,19 @@ fn plugin_owned_response(plugin: &str) -> Response {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/admin/structure/menus", get(list_menus))
+        .route(
+            "/admin/structure/menus/add",
+            get(add_menu_form).post(add_menu_submit),
+        )
         .route("/admin/structure/menus/{menu}", get(show_menu))
+        .route(
+            "/admin/structure/menus/{menu}/edit",
+            get(edit_menu_form).post(edit_menu_submit),
+        )
+        .route(
+            "/admin/structure/menus/{menu}/delete",
+            get(delete_menu_form).post(delete_menu),
+        )
         .route(
             "/admin/structure/menus/{menu}/add",
             get(add_link_form).post(add_link_submit),
@@ -1265,44 +1450,6 @@ mod tests {
             created: 0,
             changed: 0,
         }
-    }
-
-    #[test]
-    fn a_local_absolute_path_is_accepted_and_trimmed() {
-        assert_eq!(validate_path("  /about  ").unwrap(), "/about");
-        assert_eq!(validate_path("/").unwrap(), "/");
-    }
-
-    #[test]
-    fn an_off_site_or_relative_path_is_rejected_with_the_reason_that_fits() {
-        // The message matters, not just the refusal: it is the only thing the
-        // person filling in the form has to go on.
-        for (bad, expected) in [
-            ("https://example.com/", "not a full URL"),
-            ("//example.com/", "protocol-relative"),
-            ("about", "absolute path"),
-            ("javascript:alert(1)", "absolute path"),
-            ("/a/../../etc/passwd", "must not contain"),
-            ("/a b", "whitespace"),
-            ("", "required"),
-            ("   ", "required"),
-        ] {
-            let Err(error) = validate_path(bad) else {
-                panic!("{bad:?} must not be accepted as a menu path");
-            };
-            assert!(
-                error.contains(expected),
-                "{bad:?} should be refused for {expected:?}, got: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_empty_parent_field_means_top_level() {
-        assert_eq!(parse_parent(None).unwrap(), None);
-        assert_eq!(parse_parent(Some("")).unwrap(), None);
-        assert_eq!(parse_parent(Some("  ")).unwrap(), None);
-        assert!(parse_parent(Some("not-a-uuid")).is_err());
     }
 
     #[test]

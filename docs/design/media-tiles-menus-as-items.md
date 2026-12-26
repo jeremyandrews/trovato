@@ -799,11 +799,13 @@ needs it.
 
 ### Shape
 
-- **A menu is config**: a new narrow `menu` table, `(tenant_id, name)` key,
-  `label`, `description`, `max_depth` (default 9), `link_types` (the link types
-  its links may be), exported as `menu.<name>.yml`. The move creates one row
-  per distinct `menu_name` today, and the item form offers the menus that
-  name its type in `settings.menus` instead of the hard coded `ITEM_MENUS`.
+- **A menu is config** (built by BG100, see [menus.md](menus.md)): a narrow
+  `menu` table, `(tenant_id, name)` key, `label`, `description`, `max_depth`
+  (default 9), `link_types` (the link types its links may be), `settings`,
+  exported as `menu.<name>.yml`. Every distinct `menu_name` has a row, a
+  trigger on `menu_link` makes a missing one, and the item form offers the
+  menus its type names in `settings.menus`. Nothing reads `max_depth` or
+  `link_types` yet.
 - **An editor made link is an item** of a type of kind `menu_link` (kind 7).
   The default link type `menu_link` has: title (the link text), `link` (a
   `Link` field: an item target, an internal path or an external URL),
@@ -1705,7 +1707,12 @@ store), BG11u (stages for non content kinds).
 ### Menu links
 
 18. **Menus as config and the menu link kind (BG15s).**
-    Scope: the `menu` table and `menu.*.yml`; kind 7, `item.menu_name` and
+    Built by BG100 ([menus.md](menus.md)): the `menu` table and `menu.*.yml`,
+    the refusal to delete a menu in use, and the item form's menus from
+    `settings.menus`. This part uses that table and never makes another. When
+    the links leave `menu_link`, so must the trigger that makes a missing
+    menu's record, and `services::menu_edit`, which counts links there.
+    Scope: kind 7, `item.menu_name` and
     its partial index; the default link type; `Link` values with
     `target_item`, mapped into `item_reference` by `apply_row_effects` (moved
     here from BG15b); `ItemService` for kind 7 without the parent checks (BG15t);
@@ -1714,11 +1721,13 @@ store), BG11u (stages for non content kinds).
     Migration: additive.
     Tests first: `crates/kernel/tests/menu_link_items_test.rs`: a link to an
     item renders the item's alias and the new alias after it changes; a menu
-    delete is refused while it has links; links are absent from BG11f's
+    delete is refused while it has link items too; links are absent from BG11f's
     listings; `EXPLAIN` of the menu load. Fails on `main`: no kind 7.
     Waits on: BG15b, BG11b, BG11f, BG11g. Unblocks: BG15t.
 
 19. **Serialized parent changes (BG15t).**
+    The cycle check exists, unlocked, in `services::menu_edit`, for the menu
+    screens and the tools.
     Scope: the menu row lock, the cycle and depth checks and the 10,000 bound
     in `apply_row_effects`, for every writer.
     Migration: none.
@@ -1753,9 +1762,11 @@ store), BG11u (stages for non content kinds).
     Waits on: BG15t. Unblocks: BG15v.
 
 21. **Menu admin, item form and deletion (BG15v).**
-    Scope: the menu admin and the item form's menu settings on link items
-    (menus offered from the type's `settings.menus`), the old menu admin
-    paths answering 301 to the new ones; deleting an item deletes
+    BG100 made the screens that add, change and delete a menu, moved every menu
+    write onto the tool invoker (`tools::menu_ops`) and offers the menus of the
+    type's `settings.menus`.
+    Scope: those screens and tools and the item form's menu settings on link
+    items, at the same paths; deleting an item deletes
     the links that target it, children promoted; config import of old
     `menu_link.*.yml`; code link overrides in `menu.settings.overrides`.
     Migration: none.

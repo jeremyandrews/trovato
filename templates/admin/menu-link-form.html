@@ -1,7 +1,7 @@
 {% extends "page--admin.html" %}
 
-{% block page_title %}{% if editing %}{{ t(s="Edit link in menu “{menu}”", menu=menu_name) }}{% else %}{{ t(s="Add link in menu “{menu}”", menu=menu_name) }}{% endif %}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="A menu link points at a page on this site. Where it sits in the menu is set by its parent and its weight.") }}</p>{% endblock page_intro %}
+{% block page_title %}{% if editing %}{{ t(s="Edit link in menu “{menu}”", menu=menu.label) }}{% else %}{{ t(s="Add link in menu “{menu}”", menu=menu.label) }}{% endif %}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="A menu link leads to a page of this site or to an address off it. Where it sits in the menu is set by its parent and its weight.") }}</p>{% endblock page_intro %}
 
 {% block content %}
 <div class="admin-card">
