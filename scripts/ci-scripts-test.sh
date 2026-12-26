@@ -26,15 +26,20 @@
 # (scripts/advisory-pin-pr.sh), against a stand-in `gh`. Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds only the
-# image guard's small binary (crates/ci-tools); it runs in seconds.
+# image guard's small binary (crates/ci-tools).
 #
 #   ./scripts/ci-scripts-test.sh
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/case-groups.sh
+. "$ROOT/scripts/case-groups.sh"
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
 FAILS=0
+trap finish EXIT
+# bash 3.2 runs no EXIT trap when a signal ends it.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
@@ -55,12 +60,18 @@ expect "Lean rejects zero generated cases" 1 env REQUESTED_CASES=0 python3 "$ROO
 expect "Lean accepts the CI case count" 0 env REQUESTED_CASES=20000 python3 "$ROOT/scripts/lean-case-count.py"
 has "Lean passes the requested count to proptest" "$WORK/out" "PROPTEST_CASES=20000"
 
+# before <file> <first> <second>: both lines are there, the first earlier.
+before() {
+  awk -v a="$2" -v b="$3" '$0 == a && !x { x = NR } $0 == b && !y { y = NR } END { exit !(x && y && x < y) }' "$1"
+}
+
 timings() { # timings <MINE> <input>, writing $WORK/targets and $WORK/tests
   rm -f "$WORK/targets" "$WORK/tests"
   MINE="$1" awk -v targets="$WORK/targets" -v tests="$WORK/tests" \
     -f "$ROOT/scripts/ci-test-timings.awk" < "$2" > /dev/null
 }
 
+budget_cases() {
 # ── ci-test-timings.awk ──────────────────────────────────────────────────────
 
 cat > "$WORK/cargo.out" <<'EOF'
@@ -898,7 +909,9 @@ expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
 expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+}
 
+recipe_cases() {
 # ── ci-check-docker-recipe.sh (B219b) ────────────────────────────────────────
 
 # The repository's Dockerfile, and the planner stage it had before, whose
@@ -919,7 +932,9 @@ expect "recipe: a planner that deletes those names from every table fails" 1 rec
 if grep -q "what add_feature does" "$WORK/out"; then pass "recipe: and the feature it lost is named"; else fail "recipe: and the feature it lost is named"; sed 's/^/     /' "$WORK/out"; fi
 expect "recipe: a recipe that never changes fails" 1 recipe_with 'true cargo chef prepare; echo x > recipe.json'
 expect "recipe: a Dockerfile with no planner stage fails" 1 "$ROOT/scripts/ci-check-docker-recipe.sh" /dev/null
+}
 
+deploy_cases() {
 # ── deploy/aws/scripts/rotate-smtp-key.sh (BG16b) ───────────────────────────
 # Run against stand-ins for aws and kubectl that keep the SMTP user's keys
 # (oldest first) and the mail secret in files, and log what was deleted.
@@ -971,10 +986,6 @@ chmod +x "$WORK/rot/bin/aws" "$WORK/rot/bin/kubectl" "$WORK/rot/bin/sleep"
 
 # smtp <key> <region>: lib.sh's smtp_password.
 smtp() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && smtp_password "$1" "$2" ); }
-# before <file> <first> <second>: both lines are there, the first earlier.
-before() {
-  awk -v a="$2" -v b="$3" '$0 == a && !x { x = NR } $0 == b && !y { y = NR } END { exit !(x && y && x < y) }' "$1"
-}
 
 # rotate <keys oldest first> <key in the secret>: one run; the state is left
 # in $WORK/rot/state (keys, secret, log).
@@ -1709,7 +1720,19 @@ cov_report_once() { REPORT=once cov 3 0 0; }
 cov_report_corrupt() { REPORT=corrupt cov 3 0 0; }
 expect "coverage: a report that passes once a corrupt profile is dropped passes" 0 cov_report_once
 expect "coverage: a report that fails again fails, whatever lcov.info it leaves" 1 cov_report_corrupt
+}
 
+# watchdog_stopped <dir>: the watchdog cases leave processes behind on purpose
+# and end them after each case. A run cut short between the two ends them here:
+# each is a `sleep` whose pid is in a file.
+watchdog_stopped() {
+  local p
+  for p in $(cat "$1"/wd/*.pid 2> /dev/null); do
+    case "$(ps -o args= -p "$p" 2> /dev/null)" in ("sleep 6"*) kill -KILL "$p" 2> /dev/null || true ;; esac
+  done
+}
+
+watchdog_cases() {
 # ── ci-watchdog.sh (B575f) ──────────────────────────────────────────────────
 # The Coverage step's wrapper: passes the command's output and exit status
 # through, notes each target's start and end, stops a command still running
@@ -1823,7 +1846,9 @@ cov_limits=$(awk '/^  coverage:/ { inc = 1; next } inc && /^  [a-z]/ { inc = 0 }
 set -- $cov_limits
 if [ "$#" = 2 ] && [ "$1" = "$2" ] && [ "$1" != 0 ]; then pass "watchdog: the Coverage job's limit matches timeout-minutes"
 else fail "watchdog: the Coverage job's limit matches timeout-minutes ($cov_limits)"; fi
+}
 
+local_script_cases() {
 # ── the Test job's step conditions (B371) ───────────────────────────────────
 # From the unpacking of the prebuilt tests on (the plugin build, before
 # B219), no step of the Test job may take the default `success()`
@@ -2432,7 +2457,9 @@ temp_case "temp guard: rand_bytes(0) in the default directory fails" 1 'let d = 
 temp_case "temp guard: a Uuid in a block comment fails" 1 'let d = std::env::temp_dir().join("fixed"); /* Uuid::now_v7() */'
 temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::temp_dir().join("fixed"); */'
 temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
+}
 
+ci_tools_cases() {
 # ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
 # The cases are also the crate's unit tests (crates/ci-tools); here they run
 # through the binary, end to end. Built once, here, through
@@ -2868,6 +2895,93 @@ sf_commit docs/note.md "a note"
 expect "shared files: no shared file changed exits 0" 0 sf_run docs-only /no/such/ci-check-shared-files
 expect "shared files: no shared file changed, nothing built or run" 0 grep -q 'no shared file changed' "$WORK/sf.out"
 expect "shared files: no shared file changed, no skip line" 1 grep -q 'shared files check .* skipped' "$WORK/sf.out"
+}
+
+last_cases() {
+# ── case-groups.sh (B575bc) ─────────────────────────────────────────────────
+# The runner of this script's own groups, driven by a small one: a failed case
+# and a group cut short fail the run, a group that hangs holds back no other's
+# output, and a run that is stopped leaves no process and no directory.
+
+mkdir -p "$WORK/groups"
+cat > "$WORK/groups/run" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+. "$ROOT/scripts/case-groups.sh"
+WORK="$G/work" FAILS=0
+mkdir "$WORK"
+trap finish EXIT
+trap 'exit 143' TERM
+fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
+good_cases() { echo "ok   good: a case"; }
+bad_cases() { fail "bad: one"; echo "     its own output"; fail "bad: two"; }
+short_cases() { echo "ok   short: its first case"; false; echo "ok   short: never"; }
+# A child in the group's tree, one in a process group of its own, both deaf to
+# TERM, and one whose parent has ended.
+hang_cases() {
+  (trap '' TERM; exec sleep 621) & echo $! > "$G/child.pid"
+  set -m; (trap '' TERM; exec sleep 622) & echo $! > "$G/own.pid"; set +m
+  bash -c 'sleep 623 > /dev/null 2>&1 & echo $! > "$0/left.pid"' "$G"
+  echo "ok   hang: its first case"
+  sleep 624 & echo $! > "$G/shell.pid"
+  : > "$G/hangs"
+  wait
+}
+hang_stopped() { kill -KILL "$(cat "$G/left.pid")"; }
+for group in $1; do in_background "$group"; done
+if [ -n "${REST_FAILS:-}" ]; then while [ ! -e "$G/hangs" ]; do sleep 1; done; false; fi
+collect
+echo "$FAILS failed"
+[ "$FAILS" = 0 ]
+STUB
+chmod +x "$WORK/groups/run"
+groups_run() { # groups_run <groups>: its output in groups/log, its status
+  rm -rf "$WORK/groups/state" && mkdir "$WORK/groups/state"
+  G="$WORK/groups/state" ROOT="$ROOT" "$WORK/groups/run" "$1" > "$WORK/groups/log" 2>&1
+}
+# groups_wait <what to run until it passes>: at most 20 s, far above its need.
+groups_wait() {
+  local n=0
+  while ! "$@"; do n=$((n + 1)); [ "$n" -lt 20 ] || return 1; sleep 1; done
+}
+groups_ended() { # no process the hanging group started still runs
+  local p
+  for p in child own left shell; do
+    [ -s "$WORK/groups/state/$p.pid" ] || return 1
+    if kill -0 "$(cat "$WORK/groups/state/$p.pid")" 2> /dev/null; then return 1; fi
+  done
+}
+# groups_clean: ends what a failed check above found still running.
+groups_clean() {
+  local p
+  for p in "$WORK/groups/state"/*.pid; do kill -KILL "$(cat "$p")" 2> /dev/null || true; done
+}
+expect "groups: every group passing passes" 0 groups_run "good"
+has "groups: its cases are printed" "$WORK/groups/log" "ok   good: a case"
+expect "groups: a failed case beside a passing group fails the run" 1 groups_run "good bad"
+has "groups: it is named" "$WORK/groups/log" "FAIL bad: one"
+has "groups: with its own output" "$WORK/groups/log" "     its own output"
+has "groups: every failure is counted" "$WORK/groups/log" "2 failed"
+expect "groups: a group that stops part way fails the run" 1 groups_run "short good"
+has "groups: what it printed is shown" "$WORK/groups/log" "ok   short: its first case"
+has "groups: and it is named" "$WORK/groups/log" "FAIL short cases: the group stopped before its last case"
+expect "groups: the rest stopping at an error fails the run" 1 env REST_FAILS=1 bash -c \
+  'rm -rf "$1" && mkdir "$1" && G="$1" ROOT="$2" "$0" hang > "$3" 2>&1' "$WORK/groups/run" "$WORK/groups/state" "$ROOT" "$WORK/groups/log"
+has "groups: what a group still running had printed is shown" "$WORK/groups/log" "ok   hang: its first case"
+expect "groups: and all it started has ended" 0 groups_wait groups_ended
+groups_clean
+# The hanging group is started first, so its output would be the first waited for.
+rm -rf "$WORK/groups/state" && mkdir "$WORK/groups/state"
+G="$WORK/groups/state" ROOT="$ROOT" "$WORK/groups/run" "hang bad" > "$WORK/groups/log" 2>&1 & groups_pid=$!
+expect "groups: a failed group is printed while another hangs" 0 groups_wait grep -qx "FAIL bad: two" "$WORK/groups/log"
+expect "groups: and the one that hangs is named" 0 groups_wait grep -qx "     (waiting for: hang)" "$WORK/groups/log"
+expect "groups: with the hanging group still running" 0 groups_wait test -e "$WORK/groups/state/hangs"
+kill -TERM "$groups_pid"
+rc=0; wait "$groups_pid" 2> /dev/null || rc=$?
+if [ "$rc" = 143 ]; then pass "groups: a run told to stop ends with that status"; else fail "groups: a run told to stop ends with that status (exit $rc)"; sed 's/^/     /' "$WORK/groups/log"; fi
+expect "groups: and all that its groups started has ended" 0 groups_wait groups_ended
+groups_clean
+expect "groups: and its directory is gone" 1 test -e "$WORK/groups/state/work"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
@@ -3452,6 +3566,27 @@ if grep -qxF findings "$PINWT/pr-body.md"; then pass "pin pr: the findings are i
 gh_state pr-fail-off; pin_checkout pr-fail-off; echo "$OWN_PR" > "$GHS/prs"
 expect "pin pr: a failing pin with auto merge already off" 0 pinpr publish "$PIN_NEW" 1
 not_logged "pin pr: does not touch merging" "pr merge"
+}
+
+# ── the run ──────────────────────────────────────────────────────────────────
+
+# On a machine without the pinned toolchain the first cargo command installs
+# it, and rustup cannot do that twice at a time.
+(cd "$ROOT" && cargo --version) > /dev/null
+# Three groups run beside the rest, which is most of what this script takes: the
+# watchdog (nearly all of it waiting), the recipe check and what needs the CI
+# tools built.
+in_background watchdog
+in_background recipe
+in_background ci_tools
+budget_cases
+report_ended
+deploy_cases
+report_ended
+local_script_cases
+report_ended
+last_cases
+collect
 
 echo
 if [ "$FAILS" -ne 0 ]; then

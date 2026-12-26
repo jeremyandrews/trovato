@@ -1,0 +1,32 @@
+type: b628_place
+label: Place to visit
+description: A place with its coordinates and its town (the B628 list and map fixtures).
+has_title: true
+title_label: Name
+plugin: core
+settings:
+  fields:
+  - cardinality: 1
+    field_name: field_lat
+    field_type: Float
+    label: Latitude
+    required: false
+  - cardinality: 1
+    field_name: field_lon
+    field_type: Float
+    label: Longitude
+    required: false
+  - cardinality: 1
+    field_name: field_town
+    field_type:
+      Text:
+        max_length: 200
+    label: Town
+    required: false
+  - cardinality: 1
+    field_name: field_note
+    field_type:
+      Text:
+        max_length: 200
+    label: Note
+    required: false

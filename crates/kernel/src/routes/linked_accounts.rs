@@ -128,7 +128,11 @@ pub(super) async fn change(
                     &crate::routes::item_form::tap_state(&state, &viewer),
                 )
                 .await;
-            Redirect::to(&path).into_response()
+            if action == "link" {
+                continue_to(&path)
+            } else {
+                Redirect::to(&path).into_response()
+            }
         }
         Err(_) if action == "unlink" => {
             state
@@ -204,4 +208,24 @@ async fn unlink(state: &AppState, user: Uuid, choice: &str) -> Result<()> {
     ensure!(removed.rows_affected() == 1, "missing link");
     tx.commit().await?;
     Ok(())
+}
+
+/// The answer to "Link provider": a page that sends the browser on to the
+/// provider's sign in address `url`.
+///
+/// Not a redirect: a browser holds the redirect that answers a form post to
+/// the policy's `form-action 'self'` (B364), and the provider's address is
+/// known only once its discovery document is read, after the linked accounts
+/// page was served, so that page cannot name it. A page is not held to
+/// `form-action`: this one moves on at once with a refresh, and shows a link
+/// for a browser that does not follow one.
+fn continue_to(url: &str) -> Response {
+    let url = tera::escape_html(url);
+    Html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={url}\">\
+         <title>Continue to the provider</title></head>\
+         <body><p><a href=\"{url}\">Continue to the provider</a></p></body></html>"
+    ))
+    .into_response()
 }

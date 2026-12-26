@@ -1,0 +1,42 @@
+query_id: b628_flat
+label: Every place
+description: The same places a few at a time, in one list.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: b628_place
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 5
+  pager:
+    enabled: true
+    show_count: false
+    style: full
+  spread:
+    name: map
+    settings:
+      place_field: field_lat
+      longitude_field: field_lon
+  wrapper:
+    pager: load_more
+    summary: true
+  row:
+    lens: summary
+plugin: core

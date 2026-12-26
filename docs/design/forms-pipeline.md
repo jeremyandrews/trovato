@@ -121,6 +121,12 @@ second copy of 330 KB of Apache 2.0 code enters the repository with its licence
 notices and update chore. Vendoring would let `cdn.jsdelivr.net` leave the CSP
 later, which is BL-68's business, not this one's.
 
+B364 vendored them. An allowed CDN origin is an open door: jsDelivr serves any
+file of any npm package, so any HTML injection could load a script from it.
+The eight files now live under `static/js/vendor/editorjs/` with their
+versions and licences, keep their `sha384` hashes, and `script-src` names only
+`'self'`.
+
 ## Text format host call (WIT)
 
 ```wit
