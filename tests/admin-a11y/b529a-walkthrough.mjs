@@ -12,10 +12,11 @@
 //
 // Needs ADMIN_A11Y_BASE, ADMIN_A11Y_PASSWORD (gen_admin's), STAY_BASE,
 // STAY_PASSWORD (stella's), and TROVATO, the binary, for the one step an
-// operator takes: letting the owner role translate, add pages of the site's own type and use its
-// text format, which it may not at first. The site needs Italian. Set
-// BEFORE=1 for a site without the editor. It deletes what it makes, but for the
-// page type, which no page of the administration deletes: run it on a site
+// operator takes: letting the owner role translate, add pages of the site's own
+// type and use its text format, which it may not at first. The site needs
+// Italian. Set BEFORE=1 for a site without the editor. It deletes what it
+// makes, but for the page type, which no page of the administration deletes:
+// run it on a site
 // that is thrown away.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
