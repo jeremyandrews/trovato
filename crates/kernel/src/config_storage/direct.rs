@@ -1764,27 +1764,12 @@ impl DirectConfigStorage {
         held_elsewhere(saved, "item", &item.id.to_string())?;
         // A version of every item the import creates or changes, and none of
         // one it leaves as it was. By the `system` account of the item's own
-        // site, which is not always the import's. Never dated before the
-        // version it replaces, which would then pass for a draft ahead of it.
+        // site, which is not always the import's. A draft ahead of the current
+        // version, which only an item of a type that is no longer moderated can
+        // have here, stays ahead.
         if changes {
-            sqlx::query(
-                "WITH revision AS (INSERT INTO item_revision (id, item_id, author_id, title, \
-                 status, fields, created, log, moderation_state, tenant_id, retention_days) \
-                 SELECT $2, i.id, COALESCE((SELECT s.id FROM users s \
-                     WHERE s.tenant_id = i.tenant_id AND s.service_kind = 'system'), i.author_id), \
-                 i.title, i.status, i.fields, GREATEST($3, c.created), 'Config import', $4, \
-                 i.tenant_id, i.retention_days \
-                 FROM item i LEFT JOIN item_revision c ON c.id = i.current_revision_id \
-                 WHERE i.id = $1 RETURNING id) \
-                 UPDATE item SET current_revision_id = (SELECT id FROM revision) WHERE id = $1",
-            )
-            .bind(item.id)
-            .bind(Uuid::now_v7())
-            .bind(chrono::Utc::now().timestamp())
-            .bind(&state)
-            .execute(&mut *tx)
-            .await
-            .context("failed to write the imported item's version")?;
+            crate::models::Item::record_words(&mut tx, item.id, "Config import", state.as_deref())
+                .await?;
         }
 
         let refs =

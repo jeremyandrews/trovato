@@ -1301,6 +1301,28 @@ impl Item {
         Ok(kept > 0)
     }
 
+    /// Record what the row of item `id` holds as a version in `state`, and
+    /// make it current, whether or not a version holds those words: the last
+    /// step of a write that changed the row. It sorts as
+    /// [`Self::keep_words`]'s does.
+    pub(crate) async fn record_words(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        log: &str,
+        state: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("SELECT keep_item_words(ARRAY[$1], ARRAY[$2], $3, $4, TRUE, $5)")
+            .bind(id)
+            .bind(Uuid::now_v7())
+            .bind(chrono::Utc::now().timestamp())
+            .bind(log)
+            .bind(state)
+            .execute(conn)
+            .await
+            .context("failed to write the item's version")?;
+        Ok(())
+    }
+
     /// The latest revision of this item, for a write that says what the item is
     /// and starts from no draft: an import's.
     ///

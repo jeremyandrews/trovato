@@ -216,6 +216,25 @@ async fn each_item_whose_words_have_no_version_gets_one() {
     .await
     .unwrap();
     let after_publish = version(pool, staged, "Draft", THEN + 30, "draft", false).await;
+    // Two items one publish made current, by a server whose clock was ahead:
+    // they share the publish's order, and its time is still to come.
+    let publish = Uuid::from_u128(u128::MAX - 0xffff);
+    let mut together = Vec::new();
+    for _ in 0..2 {
+        let id = item(pool, "Imported").await;
+        let revision = version(pool, id, "From a stage", THEN, "published", true).await;
+        sqlx::query(
+            "INSERT INTO stage_published_revision (revision_id, item_id, published_at, publish_order) \
+             VALUES ($1, $2, 4000000000, $3)",
+        )
+        .bind(revision)
+        .bind(id)
+        .bind(publish)
+        .execute(pool)
+        .await
+        .unwrap();
+        together.push(id);
+    }
 
     let was = counts(pool).await;
     let rows_before = rows(pool).await;
@@ -223,7 +242,16 @@ async fn each_item_whose_words_have_no_version_gets_one() {
     trovato_kernel::db::run_migrations(pool).await.unwrap();
 
     let mut wanted = was.clone();
-    for repaired in [bare, differs, both, only_draft, future, staged] {
+    for repaired in [
+        bare,
+        differs,
+        both,
+        only_draft,
+        future,
+        staged,
+        together[0],
+        together[1],
+    ] {
         *wanted.get_mut(&repaired).unwrap() += 1;
     }
     let now = counts(pool).await;
@@ -234,6 +262,8 @@ async fn each_item_whose_words_have_no_version_gets_one() {
         (bare, "Never kept"),
         (differs, "Imported"),
         (future, "Imported"),
+        (together[0], "Imported"),
+        (together[1], "Imported"),
     ] {
         let (current, latest) = standing(pool, id).await;
         assert_eq!(current, title);
@@ -262,6 +292,18 @@ async fn each_item_whose_words_have_no_version_gets_one() {
             .unwrap()
     );
     assert_eq!(standing(pool, both).await.1, first_draft);
+    // And with none left, the version they were ahead of, made in the same
+    // second as the first of them, does not pass for one.
+    assert!(
+        Item::delete_revision(pool, both, first_draft)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        standing(pool, both).await.1,
+        current_id(pool, both).await,
+        "no draft appears"
+    );
 
     // Dated by the migration, saying what it is, in the state the item was in.
     let (created, log, state, days, author): (i64, String, Option<String>, Option<i32>, Uuid) =

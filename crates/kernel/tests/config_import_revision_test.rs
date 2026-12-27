@@ -722,3 +722,121 @@ async fn a_media_item_keeps_its_words_when_an_import_describes_its_file() {
     let latest = Item::latest_revision(pool, media).await.unwrap().unwrap();
     assert_eq!(latest.id, draft, "the draft still waits");
 }
+
+/// An item of a type that is no longer moderated may have a draft left. The
+/// import is not refused, and the draft is where it was if the type is
+/// moderated again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_left_when_moderation_was_turned_off_is_not_hidden() {
+    let site = Site::new("bg167a_unmoderated").await;
+    let state = site.state().await;
+    let item = site.page(&state, MODERATED, "Published").await;
+    state
+        .items()
+        .update_moderated(item.id, retitle("The draft"), Some("draft"), &site.admin())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE item_type SET settings = settings || '{\"moderation\": false}' WHERE type = $1",
+    )
+    .bind(MODERATED)
+    .execute(site.pool())
+    .await
+    .unwrap();
+
+    for title in ["Imported", "Imported again"] {
+        let file = File {
+            item_type: MODERATED,
+            ..article(item.id, title)
+        };
+        site.import(&file).await.unwrap();
+        let versions = site.versions(item.id).await;
+        assert_eq!(current(&versions).title, title);
+        let latest = Item::latest_revision(site.pool(), item.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.title, "The draft", "after {title}");
+    }
+    assert_eq!(
+        words(&site.versions(item.id).await),
+        ["Published", "Imported", "Imported again", "The draft"]
+    );
+}
+
+/// A version may be dated in the future, by an import of another site's
+/// history. The words it holds do not pass for a draft of what replaced them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_over_a_version_dated_in_the_future_is_the_latest() {
+    let site = Site::new("bg167a_future").await;
+    let id = Uuid::now_v7();
+    let file = |title| File {
+        item_type: MODERATED,
+        ..article(id, title)
+    };
+    site.import(&file("First")).await.unwrap();
+    sqlx::query(
+        "WITH r AS (INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                                               created, moderation_state) \
+             SELECT 'ffffffff-ffff-4fff-bfff-ffff00000001', id, author_id, title, status, fields, \
+                    4000000000, 'published' FROM item WHERE id = $1 RETURNING id) \
+         UPDATE item SET current_revision_id = (SELECT id FROM r) WHERE id = $1",
+    )
+    .bind(id)
+    .execute(site.pool())
+    .await
+    .unwrap();
+
+    // The second would be refused if the first had left a draft waiting.
+    for title in ["Imported", "Imported again"] {
+        site.import(&file(title)).await.unwrap();
+        let latest = Item::latest_revision(site.pool(), id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.title, title);
+        assert_eq!(current(&site.versions(id).await).title, title);
+    }
+}
+
+/// An item a stage deleted before the repair ran comes back with a version of
+/// its words, so the next save does not lose them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_brings_words_without_a_version_back_with_one() {
+    let site = Site::new("bg167a_undo").await;
+    let state = site.state().await;
+    let item = site.page(&state, ARTICLE, "First").await;
+    site.overwrite(item.id, "Left by an old import").await;
+    let stage = stage(site.pool()).await;
+    sqlx::query(
+        "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+         VALUES ($1, 'item', $2::text, $3)",
+    )
+    .bind(stage)
+    .bind(item.id)
+    .bind(chrono::Utc::now().timestamp() + 60)
+    .execute(site.pool())
+    .await
+    .unwrap();
+    state
+        .stage()
+        .publish_with_resolution(stage, ConflictResolution::OverwriteAll)
+        .await
+        .unwrap();
+    assert!(site.versions(item.id).await.is_empty(), "deleted");
+    site.repair().await;
+
+    let publish: Uuid = sqlx::query_scalar("SELECT id FROM stage_publish WHERE stage_id = $1")
+        .bind(stage)
+        .fetch_one(site.pool())
+        .await
+        .unwrap();
+    state
+        .stage()
+        .prepare_undo(publish, &site.admin())
+        .await
+        .unwrap();
+    let versions = site.versions(item.id).await;
+    assert_eq!(words(&versions), ["First", "Left by an old import"]);
+    assert_eq!(current(&versions).title, "Left by an old import");
+}

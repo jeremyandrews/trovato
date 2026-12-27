@@ -22,31 +22,37 @@
 -- wrote the words. It keeps the moderation state of the version it replaces,
 -- which is the state the item was in.
 --
+-- With `p_always` a version is written whether or not the words have one, in the
+-- state `p_state`: a config import's, of an item it created or changed.
+--
 -- **Where it sorts.** The kernel reads the item's latest version, by date and
 -- then by id, as the draft that waits when it is not the current one
 -- (`Item::latest_revision`). So:
 --   * versions that are ahead of the current one stay ahead: the new one is
 --     dated before the first of them, whatever `p_at` is;
---   * with none ahead, the new one is the latest. A current version dated at
---     or after `p_at` would otherwise pass for a draft, so it is dated after
---     that one.
+--   * it always sorts after the current one, which would otherwise pass for a
+--     draft. When that one is dated at or after the date it would get, it
+--     takes the same date and an id just above.
 -- A version that a stage published counts from when it was published.
 CREATE OR REPLACE FUNCTION keep_item_words(
-    p_items UUID[], p_revisions UUID[], p_at BIGINT, p_log TEXT
+    p_items UUID[], p_revisions UUID[], p_at BIGINT, p_log TEXT,
+    p_always BOOLEAN DEFAULT FALSE, p_state TEXT DEFAULT NULL
 ) RETURNS BIGINT LANGUAGE plpgsql AS $$
 DECLARE
     kept BIGINT;
 BEGIN
     WITH unkept AS MATERIALIZED (
         SELECT i.id, n.revision, i.author_id, i.title, i.status, i.fields, i.tenant_id,
-               i.retention_days, c.moderation_state,
+               i.retention_days,
+               CASE WHEN p_always THEN p_state ELSE c.moderation_state END AS moderation_state,
                COALESCE(p.published_at, c.created) AS at, COALESCE(p.publish_order, c.id) AS ord
         FROM unnest(p_items, p_revisions) AS n(item, revision)
         JOIN item i ON i.id = n.item
         LEFT JOIN item_revision c ON c.id = i.current_revision_id
         LEFT JOIN stage_published_revision p ON p.revision_id = c.id
-        WHERE c.id IS NULL OR c.title IS DISTINCT FROM i.title OR c.fields IS DISTINCT FROM i.fields
-    ), placed AS (
+        WHERE p_always OR c.id IS NULL OR c.title IS DISTINCT FROM i.title
+           OR c.fields IS DISTINCT FROM i.fields
+    ), beside AS (
         SELECT u.*, (
             SELECT min(h.at) FROM (
                 SELECT r.created AS at, r.id AS ord FROM item_revision r
@@ -57,19 +63,31 @@ BEGIN
             ) h WHERE u.at IS NULL OR (h.at, h.ord) > (u.at, u.ord)
         ) AS ahead
         FROM unkept u
+    ), placed AS (
+        SELECT b.*, COALESCE((d.at, b.revision) <= (b.at, b.ord), FALSE) AS follows, d.at AS dated
+        FROM beside b
+        CROSS JOIN LATERAL (SELECT LEAST(p_at, b.ahead - 1) AS at) d
     ), made AS (
         INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log,
                                    moderation_state, tenant_id, retention_days)
-        SELECT p.revision, p.id,
+        SELECT CASE WHEN p.follows
+                    -- An id just above it: its last 8 digits, which are random,
+                    -- become larger ones. Not simply the next id, because the
+                    -- items one publish made current share its `ord`.
+                    THEN (left(p.ord::text, 28) || lpad(to_hex(
+                        (l.digits + 1 + floor(random() * (4294967295 - l.digits))::bigint)
+                        & 4294967295), 8, '0'))::uuid
+                    ELSE p.revision END,
+               p.id,
                COALESCE((SELECT s.id FROM users s
                          WHERE s.tenant_id = p.tenant_id AND s.service_kind = 'system'),
                         p.author_id),
                p.title, p.status, p.fields,
-               CASE WHEN p.ahead IS NOT NULL THEN LEAST(p_at, p.ahead - 1)
-                    WHEN (p.at, p.ord) >= (p_at, p.revision) THEN p.at + 1
-                    ELSE p_at END,
+               CASE WHEN p.follows THEN p.at ELSE p.dated END,
                p_log, p.moderation_state, p.tenant_id, p.retention_days
         FROM placed p
+        CROSS JOIN LATERAL (
+            SELECT ('x' || right(p.ord::text, 8))::bit(32)::bigint AS digits) l
         RETURNING id, item_id
     )
     UPDATE item i SET current_revision_id = made.id FROM made WHERE i.id = made.item_id;
