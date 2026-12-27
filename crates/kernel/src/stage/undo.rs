@@ -872,6 +872,14 @@ async fn restore_item_row(
         .await
         .context("failed to put a deleted item's publish history back")?;
     }
+    // A publish of an earlier release may have deleted an item whose words no
+    // version held: they have one from here on.
+    crate::models::Item::keep_words(
+        conn,
+        id,
+        "These words had no version. Recorded when the item was put back.",
+    )
+    .await?;
     // What the row holds gives its files their media items, claims its unique
     // values and writes its
     // references, on the undo stage, as a new item made there does.

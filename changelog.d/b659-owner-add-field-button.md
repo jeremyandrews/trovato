@@ -1,0 +1,1 @@
+The scripted "Add field" button asks what its form asks, so a hosted site's owner can add fields to the site's own content types with it. A site's Permissions page no longer shows the owner without a permission of a content type added while the page loads, and a site made while a content type is deleted keeps no grant for that type.
