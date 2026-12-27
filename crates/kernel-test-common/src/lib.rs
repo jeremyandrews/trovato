@@ -2007,8 +2007,8 @@ pub fn sitemap_chunk_paths(index: &str) -> Vec<String> {
 /// production size on the default site, which every test shares, the list a
 /// request left there before the caller's items existed hides them (B575bq).
 /// A chunk size no other caller uses gives this call a list of its own, walked
-/// when it first asks, after its items exist. The list is removed when the
-/// test ends.
+/// when it first asks, after its items exist. The list is removed from
+/// `REDIS_URL`, where the shared app caches, when the test ends.
 ///
 /// # Panics
 ///
