@@ -7,7 +7,9 @@
 //! same audited write the `trovato ai` command uses, so a change made here
 //! leaves the same `system_log` entry. What the operator setting turns off
 //! cannot be turned on here; the page says so and offers no switch for it,
-//! and a crafted request is refused with `409 Conflict`.
+//! and a crafted request is refused with `409 Conflict`. On a hosted site's
+//! own host the page changes that site's own switch, and the network's stands
+//! above it in the same way.
 //!
 //! Turning all AI off takes two steps, a reason and then a confirmation,
 //! each a plain form post, so it works without JavaScript. A feature turns
@@ -28,7 +30,7 @@ use super::helpers::{render_admin_template, render_error, require_permission, us
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::User;
-use crate::services::ai_switch::{AiFeature, SwitchConfig, parse_site};
+use crate::services::ai_switch::{AiFeature, SitePolicy};
 use crate::state::AppState;
 
 /// The permission the page and every change on it ask for.
@@ -81,30 +83,37 @@ fn read_reason(posted: &PostedForm) -> Result<String, Vec<ValidationError>> {
     }
 }
 
-/// A `409 Conflict` page for a change the operator setting decides.
-fn operator_conflict() -> Response {
-    let mut response = render_error(OPERATOR_REFUSAL);
+/// A `409 Conflict` page saying why a change is not this site's to make.
+fn conflict(why: &str) -> Response {
+    let mut response = render_error(why);
     *response.status_mut() = StatusCode::CONFLICT;
     response
 }
 
-/// The stored site setting, and the restrictions in force worded for a
-/// viewer in `tz`, read once.
-async fn read_site(
-    state: &AppState,
-    tz: chrono_tz::Tz,
-) -> (Option<SwitchConfig>, Vec<AiNoticeView>) {
-    let value = crate::models::SiteConfig::get(state.db(), "ai_switch")
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "could not read the AI switch");
-            Some(serde_json::Value::Null)
-        });
-    let (_, notices) = state.ai_providers().switch_view(value.as_ref());
-    (
-        parse_site(value.as_ref()),
-        notices.iter().map(|n| AiNoticeView::new(n, tz)).collect(),
-    )
+/// The refusal for a change the network's switch decides, on a hosted site.
+const NETWORK_REFUSAL: &str =
+    "The network has turned this AI off, so it cannot be turned on or off here.";
+
+/// A `409 Conflict` page when a setting above this site's own decides
+/// `feature` (all AI for `None`): the operator's, or on a hosted site the
+/// network's. `None` when it is this site's to change.
+async fn decided_above(state: &AppState, feature: Option<AiFeature>) -> Option<Response> {
+    if state.ai_providers().operator_covers(feature) {
+        return Some(conflict(OPERATOR_REFUSAL));
+    }
+    let policy = state.ai_providers().switch_policy().await?;
+    policy
+        .network_covers(feature)
+        .then(|| conflict(NETWORK_REFUSAL))
+}
+
+/// The stored settings, and the restrictions in force worded for a viewer in
+/// `tz`, read once.
+async fn read_site(state: &AppState, tz: chrono_tz::Tz) -> (Option<SitePolicy>, Vec<AiNoticeView>) {
+    let policy = state.ai_providers().switch_policy().await;
+    let (_, notices) = state.ai_providers().switch_view(policy.as_ref());
+    let notices = notices.iter().map(|n| AiNoticeView::new(n, tz)).collect();
+    (policy, notices)
 }
 
 /// One feature's row on the page.
@@ -113,8 +122,8 @@ struct FeatureRow {
     name: &'static str,
     label: &'static str,
     description: &'static str,
-    /// `on`, `off`, `operator` (off by `TROVATO_AI`), `all_off` (on, but
-    /// all AI is off) or `unknown` (the site setting cannot be read).
+    /// `on`, `off`, `operator` (off by `TROVATO_AI`), `network` (off by the
+    /// network, on a hosted site), `all_off` (on, but all AI is off) or `unknown` (the site setting cannot be read).
     state: &'static str,
     /// The form that changes it; empty when nothing here can.
     form: String,
@@ -180,9 +189,12 @@ async fn recent_changes(state: &AppState, tz: chrono_tz::Tz) -> Option<Vec<Audit
     let rows: Vec<AuditRow> = match sqlx::query_as(
         "SELECT created, context FROM system_log \
          WHERE level = 'warn' AND log_type = 'ai_switch' \
+         AND context->>'site' IS NOT DISTINCT FROM $2 \
          ORDER BY created DESC, id DESC LIMIT $1",
     )
     .bind(RECENT)
+    // Only this site's own changes; the network's name no site.
+    .bind(crate::tenant_scope::job_tenant().map(|site| site.to_string()))
     .fetch_all(state.db())
     .await
     {
@@ -273,7 +285,9 @@ async fn render_page(
     let viewer = user_context_for(state, user).await;
     let text = AdminText::for_page(state, &viewer, PATH).await;
     let tz = crate::i18n::timezone_named(user.timezone.as_deref());
-    let (site, notices) = read_site(state, tz).await;
+    let (policy, notices) = read_site(state, tz).await;
+    let network_covers = |feature| policy.as_ref().is_some_and(|p| p.network_covers(feature));
+    let site = policy.as_ref().map(|p| &p.own);
     let ai = state.ai_providers();
     let operator_all = ai.operator_covers(None);
     let errors_for = |id: &str| -> (&[ValidationError], &str) {
@@ -286,13 +300,17 @@ async fn render_page(
     let mut context = tera::Context::new();
     context.insert("path", PATH);
     context.insert("operator_all", &operator_all);
+    let network_all = network_covers(None);
+    context.insert("network_all", &network_all);
+    // The log report is the whole network's, so a hosted site's page does not
+    // lead there.
+    context.insert("log_here", &crate::tenant_scope::job_tenant().is_none());
     context.insert("notices", &notices);
-    let emergency = site.as_ref().is_some_and(|s| s.emergency_off);
+    let emergency = site.is_some_and(|s| s.emergency_off);
     context.insert("emergency", &emergency);
     context.insert(
         "stored_reason",
         &site
-            .as_ref()
             .filter(|s| s.emergency_off)
             .map(|s| s.emergency_meta().reason)
             .unwrap_or_default(),
@@ -302,7 +320,7 @@ async fn render_page(
     let unknown = site.is_none();
     context.insert("unknown", &unknown);
 
-    if !operator_all && !unknown {
+    if !operator_all && !network_all && !unknown {
         let (form, form_id) = if emergency {
             (
                 crate::form::Form::new(ON_FORM)
@@ -323,13 +341,13 @@ async fn render_page(
 
     let mut features = Vec::new();
     for feature in AiFeature::ALL {
-        let site_off = site
-            .as_ref()
-            .is_some_and(|s| s.features_off.contains(&feature));
+        let site_off = site.is_some_and(|s| s.features_off.contains(&feature));
         let (state_word, form) = if ai.operator_covers(Some(feature)) {
             ("operator", None)
         } else if unknown {
             ("unknown", None)
+        } else if network_covers(Some(feature)) {
+            ("network", None)
         } else if site_off {
             ("off", Some(feature_form(feature, false, "")))
         } else {
@@ -373,6 +391,11 @@ async fn page(State(state): State<AppState>, session: Session) -> Response {
         Ok(user) => user,
         Err(response) => return response,
     };
+    if let Some(page) =
+        super::admin_ai_provider::no_provider_page(&state, &user, "AI on and off", PATH).await
+    {
+        return page;
+    }
     render_page(&state, &session, &user, None).await
 }
 
@@ -387,8 +410,8 @@ async fn off(
         Ok(user) => user,
         Err(response) => return response,
     };
-    if state.ai_providers().operator_covers(None) {
-        return operator_conflict();
+    if let Some(conflict) = decided_above(&state, None).await {
+        return conflict;
     }
     let parsed = read_reason(&posted);
     let errors = parsed.as_ref().err().cloned().unwrap_or_default();
@@ -464,8 +487,8 @@ async fn confirm(
         Ok(user) => user,
         Err(response) => return response,
     };
-    if state.ai_providers().operator_covers(None) {
-        return operator_conflict();
+    if let Some(conflict) = decided_above(&state, None).await {
+        return conflict;
     }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, CONFIRM_FORM, Vec::new()).await {
@@ -516,8 +539,8 @@ async fn on(
         Ok(user) => user,
         Err(response) => return response,
     };
-    if state.ai_providers().operator_covers(None) {
-        return operator_conflict();
+    if let Some(conflict) = decided_above(&state, None).await {
+        return conflict;
     }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ON_FORM, Vec::new()).await {
@@ -558,8 +581,8 @@ async fn feature(
         "on" => false,
         _ => return super::helpers::render_not_found(),
     };
-    if state.ai_providers().operator_covers(Some(feature)) {
-        return operator_conflict();
+    if let Some(conflict) = decided_above(&state, Some(feature)).await {
+        return conflict;
     }
     let form_id = feature_form_id(feature, off);
     let parsed = if off {

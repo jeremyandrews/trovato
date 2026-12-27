@@ -303,13 +303,12 @@ pub fn content_types(state: &AppState) -> Vec<(String, String)> {
 }
 
 /// The tile types that can be chosen here, by name and English label: chat
-/// only while visitor chat is allowed.
+/// only while visitor chat is allowed and, on a hosted site, has a provider.
 pub async fn tile_types(state: &AppState) -> Vec<(&'static str, &'static str)> {
     let chat = state
         .ai_providers()
-        .ai_allowed(AiFeature::VisitorChat)
-        .await
-        .is_ok();
+        .ai_offered(AiFeature::VisitorChat)
+        .await;
     TILE_TYPES
         .into_iter()
         .filter(|(name, _)| chat || *name != CHAT)
