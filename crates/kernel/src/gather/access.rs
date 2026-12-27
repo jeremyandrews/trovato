@@ -256,18 +256,57 @@ pub(crate) fn votes_count(viewer: &UserContext, published_only: bool) -> bool {
         )
 }
 
+/// The kinds a gather lists beside or in place of content that have a rule of
+/// their own, which its SQL cannot always decide exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ListedKinds {
+    /// Media items (BG15 part 4).
+    pub(crate) media: bool,
+    /// Menu link items (BG15 part 18).
+    pub(crate) links: bool,
+}
+
+impl ListedKinds {
+    /// The kinds `definition` lists, read from its `kinds` names.
+    pub(crate) fn of(definition: &crate::gather::types::QueryDefinition) -> Self {
+        let lists = |kind: &str| definition.kinds.iter().any(|k| k == kind);
+        Self {
+            media: lists(crate::content::kind::MEDIA_KIND),
+            links: lists(crate::content::kind::MENU_LINK_KIND),
+        }
+    }
+
+    /// Whether the SQL rule admits every row of these kinds the item check
+    /// allows `viewer`: they see every media item, and they may change the
+    /// site's menus.
+    fn exact_for(self, viewer: &UserContext) -> bool {
+        if self == Self::default() {
+            return true;
+        }
+        let facts = ViewerFacts::of(viewer);
+        (!self.media || crate::access::media::sees_all_media(&facts))
+            && (!self.links
+                || crate::access::decide::has_permission(
+                    &facts,
+                    crate::services::site_menu::permission_here(),
+                ))
+    }
+}
+
 impl PagePath {
     /// The path for `viewer` reading `stages`, where `plugins_vote` says
     /// whether an active plugin implements `tap_item_access`,
     /// `published_only` whether the scan reads published content alone for
     /// this viewer (then a plugin's vote may not count: [`votes_count`]),
     /// `known` holds the stages that exist (not needed to read Live alone), and
-    /// `lists_media` whether the gather lists media items. The media rule's
+    /// `lists` which kinds with a rule of their own it lists. The media rule's
     /// "used by an item the viewer may view" is exact in SQL only for a
     /// source on Live in no group ([`crate::access::sql::used_by_viewable_sql`]);
     /// the item check also counts a source a group or another stage opens, so
     /// a media listing is read by the scan unless the viewer sees every media
-    /// item, where the media part is the kind alone.
+    /// item, where the media part is the kind alone. A listing of menu links is
+    /// likewise read by the scan unless the viewer may change the site's menus
+    /// ([`crate::access::sql::SiteRule::link_sql`]).
     ///
     /// The gather's item type cannot narrow `plugins_vote`: a manifest's
     /// `[access]` table names the fields a plugin reads per type, not the
@@ -276,7 +315,7 @@ impl PagePath {
         plugins_vote: bool,
         published_only: bool,
         stage_aware: bool,
-        lists_media: bool,
+        lists: ListedKinds,
         viewer: &UserContext,
         stages: &[Uuid],
         known: &[Stage],
@@ -287,7 +326,7 @@ impl PagePath {
         if viewer.is_admin() {
             return Self::Sql(None);
         }
-        if lists_media && !crate::access::media::sees_all_media(&ViewerFacts::of(viewer)) {
+        if !lists.exact_for(viewer) {
             return Self::Scan;
         }
         if !stage_aware {
@@ -645,7 +684,15 @@ mod tests {
 
     /// The path of a read of `stages` as `viewer`, where `known` exist.
     fn path(viewer: &UserContext, stages: &[Uuid], known: &[Stage]) -> PagePath {
-        PagePath::choose(false, false, true, false, viewer, stages, known)
+        PagePath::choose(
+            false,
+            false,
+            true,
+            ListedKinds::default(),
+            viewer,
+            stages,
+            known,
+        )
     }
 
     fn stage(visibility: StageVisibility) -> Stage {
@@ -673,7 +720,15 @@ mod tests {
         stages: &[Uuid],
         known: &[Stage],
     ) -> PagePath {
-        PagePath::choose(true, published_only, true, false, viewer, stages, known)
+        PagePath::choose(
+            true,
+            published_only,
+            true,
+            ListedKinds::default(),
+            viewer,
+            stages,
+            known,
+        )
     }
 
     /// The anonymous visitor who holds `access content`.
@@ -723,13 +778,16 @@ mod tests {
             voted(&visitor(), true, &open, &known),
             PagePath::Sql(Some(_))
         ));
-        for (stage_aware, lists_media) in [(false, false), (true, true)] {
+        for (stage_aware, media) in [(false, false), (true, true)] {
             assert_eq!(
                 PagePath::choose(
                     true,
                     true,
                     stage_aware,
-                    lists_media,
+                    ListedKinds {
+                        media,
+                        links: false
+                    },
                     &visitor(),
                     &[LIVE_STAGE_ID],
                     &[]
@@ -784,10 +842,43 @@ mod tests {
         let missing = [Uuid::now_v7(), LIVE_STAGE_ID];
         assert_eq!(path(&reader(), &missing, &[]), PagePath::Scan);
         assert_eq!(
-            PagePath::choose(false, false, false, false, &reader(), &[LIVE_STAGE_ID], &[]),
+            PagePath::choose(
+                false,
+                false,
+                false,
+                ListedKinds::default(),
+                &reader(),
+                &[LIVE_STAGE_ID],
+                &[]
+            ),
             PagePath::Scan,
             "a read of every stage names none"
         );
+    }
+
+    /// A gather that lists menu links is exact in SQL only for the people who may
+    /// change the site's menus: a link to a path, or to an item a group opens, is
+    /// the item check's to decide.
+    #[test]
+    fn a_link_listing_is_scanned_unless_the_viewer_edits_menus() {
+        let links = |viewer: &UserContext| {
+            let lists = ListedKinds {
+                media: false,
+                links: true,
+            };
+            PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
+        };
+        assert_eq!(links(&reader()), PagePath::Scan);
+        assert_eq!(links(&UserContext::anonymous()), PagePath::Scan);
+        let editor = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec![crate::services::site_menu::permission_here().to_string()],
+        );
+        let PagePath::Sql(Some(rule)) = links(&editor) else {
+            panic!("a menu editor's links are read by SQL");
+        };
+        assert_eq!(rule.link_sql(), Some(("item.kind = 7", false)));
+        assert!(!rule.as_sql().contains("item.kind = 7"), "{rule:?}");
     }
 
     /// A gather that lists media is exact in SQL only for a viewer who sees
@@ -796,7 +887,11 @@ mod tests {
     #[test]
     fn a_media_listing_is_scanned_unless_the_viewer_sees_all_media() {
         let media = |viewer: &UserContext| {
-            PagePath::choose(false, false, true, true, viewer, &[LIVE_STAGE_ID], &[])
+            let lists = ListedKinds {
+                media: true,
+                links: false,
+            };
+            PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
         };
         assert_eq!(media(&reader()), PagePath::Scan);
         assert_eq!(media(&UserContext::anonymous()), PagePath::Scan);

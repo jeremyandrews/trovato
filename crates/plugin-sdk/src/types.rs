@@ -286,6 +286,12 @@ pub enum FieldType {
     /// either an absolute `http`/`https` URL with a host, or a local path
     /// (`/item/<uuid>` included).
     ///
+    /// Since 0.108 a value may name an item in place of an address:
+    /// `{"target_item": "<uuid>"}`, with the same `title` and `new_tab`. The
+    /// kernel prints that item's address as it is now, in the language of the
+    /// page, and prints nothing to a viewer who may not see the item. A value
+    /// with both, or that names no item of the site, is refused.
+    ///
     /// Added in the next release. Additive: a plugin that matches on
     /// `FieldType` needs a `_` arm or this one.
     Link,

@@ -255,7 +255,7 @@ async fn validate_scope_id(
             let Ok(uuid) = Uuid::parse_str(&id) else {
                 return Err(());
             };
-            match state.items().load(uuid).await {
+            match state.items().load_shown(uuid).await {
                 Ok(Some(item))
                     if scope.scope.item_types.contains(&item.item_type)
                         && state
