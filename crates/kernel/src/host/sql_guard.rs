@@ -38,7 +38,7 @@
 //! sees it, so every such place that is known is refused rather than judged:
 //! text the parser leaves over, a reserved word it takes for a name
 //! (`RESERVED`), and strings, quoted names and comments that the two end in
-//! different places ([`super::sql_text`]).
+//! different places (`sql_text`).
 
 use std::ops::ControlFlow;
 
