@@ -7,6 +7,38 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A menu link's parent is checked wherever a link is written
+
+**Who this affects:** sites with a config set, a script or a plugin that writes
+`menu_link.parent_id` itself. The menu screens and the item form already refused
+most of this.
+
+**What changed:** the database refuses a menu link that would be its own
+ancestor, and one whose parent is on a stage that is neither Live nor the
+link's own. A config import that would store either fails, names the file and
+writes none of its links.
+
+**How to find out before you upgrade:** this lists the links already stored that
+way. Nothing changes them for you, and they can still be edited:
+
+```sql
+WITH RECURSIVE above AS (
+    SELECT id, parent_id AS at FROM menu_link WHERE parent_id IS NOT NULL
+    UNION
+    SELECT a.id, m.parent_id FROM above a JOIN menu_link m ON m.id = a.at
+    WHERE m.parent_id IS NOT NULL
+)
+SELECT id, 'is its own ancestor' AS why FROM above WHERE at = id
+UNION ALL
+SELECT c.id, 'its parent is on another stage' FROM menu_link c
+JOIN menu_link p ON p.id = c.parent_id
+WHERE p.stage_id NOT IN (c.stage_id, '0193a5a0-0000-7000-8000-000000000001');
+```
+
+**What to do:** when it lists nothing, nothing. Otherwise open the link in
+`/admin/structure/menus` and choose another parent, or none. Until then a
+publish holds back a staged link of such a tree and says why.
+
 ## The main menu is a bar, and six menus have tiles
 
 **Who this affects:** every site. The one change to a page you will see without

@@ -110,12 +110,8 @@ async function main() {
   await page.locator('div.stage-decision', { hasText: 'Spring sale landing page' }).first().locator('input[value=overwrite]').check();
   await press(page, 'Undo publish');
   await axe(page, 'undo with Overwrite for the page');
-  await shot(page, '02-undo-review-page-kept');
-  console.log(page.url());
-  if (await page.getByRole('button', { name: 'Undo publish', exact: true }).count()) await press(page, 'Undo publish');
-  await axe(page, 'undo result');
-  await shot(page, '03-undo-result');
-  await live(browser, '04-live-after-undo');
+  await shot(page, '02-undo-result-page-kept');
+  await live(browser, '03-live-after-undo');
 
   await browser.close();
 }

@@ -201,11 +201,12 @@ conflict. That covers an item edited on Live, an alias or menu link edited in
 place, and an alias or menu link added to an item the undo would remove.
 *Skip*, the default, keeps what Live has now; *Overwrite* puts back what was
 there before the publish and says what is lost. A later edit is never thrown
-away unless you choose Overwrite for it. An alias or menu link you skip keeps
-its page as well, so a page the publish made stays on Live until you choose
-Overwrite for both:
+away unless you choose Overwrite for it. A page and the aliases and menu links
+that lead to it stay together: an alias or menu link you skip keeps its page,
+and a page you skip keeps all of them. A page the publish made goes only when
+you choose Overwrite for everything asked about it:
 
-![Overwrite chosen for the page, Skip for its edited alias](screenshots/b400f/02-undo-review-page-kept.png)
+![The undo asks about a page and its alias, edited on Live since](screenshots/b400f/01-undo-confirm-alias-edited.png)
 
 ![The undo, with a later Live edit to decide](screenshots/B432/03-undo-confirm-conflict.png)
 

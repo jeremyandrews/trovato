@@ -265,8 +265,10 @@ code that only follows it.
   publish (`MissingTarget`): an item on another stage, an item that does not
   exist, or a staged item that is skipped. It is never moved, whatever the
   resolution, and stays on its stage. So does a staged menu link whose
-  staged parent stays on the stage: a child never reaches Live under a
-  parent that is not there. A path is read as an item reference in each form
+  parent will not be on Live, reported with the parent link as its target
+  (`menu_link:{id}`): a child never reaches Live under a parent that is not
+  there. The parent may be one that stays on the stage, one on another stage,
+  or, in data from before B400f, part of a loop. A path is read as an item reference in each form
   the item route accepts and the kernel could have written: `/item/` and the
   UUID hyphenated or simple, all lower case or all upper case.
 
@@ -292,13 +294,18 @@ code that only follows it.
   skipped: its pending revision, its staged aliases and menu links and the
   links under those stay on the stage, and everything that leads to it on Live
   stays there. "Leads to" is what the item's deletion would have removed: an
-  alias to it, a menu link to it, or a menu link to one of its aliases. In the
-  last case the stage's own deletion of that alias is held too, since the kept
-  link goes through it. The rule reads the recorded deletion of the item, so it
+  alias to it, a menu link to it, or a menu link to one of its aliases. The rule reads the recorded deletion of the item, so it
   is the same whether that deletion was by revision or by time, and whether the
-  item was itself overwritten, skipped or not in conflict. A deletion the stage
-  recorded of another alias or menu link of the item is a request of its own
-  and runs, unless that row is skipped.
+  item was itself overwritten, skipped or not in conflict.
+- **A skipped deletion keeps the item whole** (B400f). An undo of a publish
+  that made a page records the deletion of the page, of its alias and of its
+  menu link, each on its own. Skipping the page used to leave the other two
+  running, so the page stayed without its address. Now every alias and menu
+  link an item's deletion would have taken stays while the item does, the ones
+  the stage deletes in records of their own among them and whatever was chosen
+  for those, and the review says which page each stays with
+  (`depends_on_skipped`). A row whose item the stage only edits is not one of
+  these: its deletion is a change of its own.
 - **Overwrite** publishes the entity: the last publish wins. Since B429 a
   `PerEntity` resolution that does not name a conflicted entity skips it
   (section 10); before, it overwrote it.
@@ -318,6 +325,33 @@ recorded, rather than being dropped unapplied. References from other stages are 
 stages: when one is published, its reference to the deleted item is held
 back as a missing target.
 
+**Menu parents, at every write** (B400f). A menu is a tree, and a link's parent
+is on Live or on the link's own stage, so a Live link's parent is on Live.
+Both rules are kept in the database, below every writer, by the deferred
+constraint trigger `menu_link_parent` (migration
+`20261231172212_menu_link_parent_rule`): what a transaction commits is checked,
+not what it passes through. A commit that hangs a link takes one advisory lock
+before it looks, so two saves that are each allowed by what they read cannot
+store a loop between them. What each writer does first is for the person:
+
+- the menu form, the item form and the menu tools refuse the parent at its
+  field (`menu_edit::check_link`, `item_form::save_menu_link`), and say the same
+  of a save the trigger refused;
+- a config import checks the tree the import leaves, following a chain out of
+  the files through the stored links, names the file, and saves the links of a
+  set in one transaction (`validate_menu_link_parents`, `save_menu_links`);
+- a publish holds back a link whose parent will not be on Live;
+- an undo puts a link back under its parent only when that is on Live or on the
+  undo's stage, else under the nearest link above it that is, else at the top
+  (`undo::nearest_parent`);
+- an item moved to another stage takes its link along and leaves the links
+  around it, so that link, and a link left behind under it, hang under their
+  nearest ancestor where they may, else at the top (`MenuLink::rehang_in`).
+
+Nothing stored is changed. A loop or a parent on another stage from before
+stays as it is, its links can be edited, and a write that moves one of them has
+to end where the rule allows.
+
 **Order.** Steps run config, categories, items, dependents. Within items:
 moves, then deletes. Within dependents: deletes, then alias moves, then menu
 link moves (parents before children), then discarded records, so a moved
@@ -333,7 +367,10 @@ over random snapshots and resolutions; run at 10,000 cases each):
 3. a skipped entity and its dependents appear in no step, a skipped Live
    alias or menu link included, whatever deletes it; what a skipped Live row
    leads to stays on Live, and an item deletion is held for that reason only
-   when a skipped row needs it (B400f);
+   when a skipped row needs it; an item that stays though the stage deletes it
+   keeps every alias and menu link its deletion would have taken; and a staged
+   menu link moves only under a parent on Live, and one that stays is skipped,
+   depends on something skipped or is reported (B400f);
 4. every entity touched by another stage or changed on Live after staging
    is reported (checked against an independent oracle);
 5. every step names an entity of the stage: a staged row, a deletion it
@@ -774,7 +811,9 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   for, is refused with a sentence before anything is written. The review of
   that stage is the ordinary review: a Live save since the publish is a
   `live_modified` conflict, Skip by default. A link whose parent is restored
-  after it is put under that parent once the parent is back. The stage is
+  after it is put under that parent once the parent is back, and one whose
+  parent is on another stage hangs under the nearest link above that it may
+  (section 9). The stage is
   built with a digest of what it holds (`stage_publish.undo_stage_digest`);
   until its undo, a direct publish of it and a discard from it are refused,
   and the undo is refused when the digest no longer matches.
