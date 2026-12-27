@@ -13,7 +13,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{run_test, shared_app};
+use common::{TestApp, run_test, shared_app};
 use serde_json::{Value, json};
 use trovato_kernel::host;
 use trovato_kernel::plugin::limits::ResourceLimits;
@@ -462,4 +462,215 @@ fn every_shipped_manifest_is_accepted() {
     }
     assert!(read > 50, "the plugins were found: {read}");
     assert!(refused.is_empty(), "{refused:#?}");
+}
+
+/// A function called in `FROM` is not a table, whatever its name begins with,
+/// and one that is denied in an expression is denied there too.
+#[test]
+fn a_function_in_from_is_judged_as_a_function() {
+    run_test(async {
+        let policy = raw_policy("site_probe");
+        for sql in [
+            "SELECT 1 AS n FROM pg_advisory_xact_lock(3650)",
+            "SELECT n FROM generate_series(1, 3) AS n",
+        ] {
+            let code = query_raw(&policy, sql, &json!([])).await;
+            assert!(code > 0, "{sql} answered {code}");
+        }
+        for sql in [
+            "SELECT 1 AS n FROM pg_ls_dir('.')",
+            "SELECT 1 AS n FROM pg_advisory_lock(3650)",
+        ] {
+            assert_eq!(
+                query_raw(&policy, sql, &json!([])).await,
+                i64::from(trovato_sdk::host_errors::ERR_DDL_REJECTED),
+                "{sql}"
+            );
+        }
+    });
+}
+
+/// A plugin that does not load because of the tables it names can still be
+/// uninstalled, and a table it shares with another plugin outlives the other's
+/// uninstall.
+#[test]
+fn a_refused_plugin_can_be_uninstalled_and_keeps_its_share_of_a_table() {
+    run_test(async {
+        let run = uuid::Uuid::now_v7().simple().to_string();
+        let (refused, sound) = (format!("b365r_{run}"), format!("b365s_{run}"));
+        let (own, shared) = (format!("b365_own_{run}"), format!("b365_shared_{run}"));
+        let dirs = tempfile::tempdir().unwrap();
+        for (name, tables, sql) in [
+            (
+                &refused,
+                "db_tables = [\"item\"]",
+                format!(
+                    "CREATE TABLE IF NOT EXISTS {own} (id int);\n\
+                     CREATE TABLE IF NOT EXISTS {shared} (id int);"
+                ),
+            ),
+            (
+                &sound,
+                "",
+                format!("CREATE TABLE IF NOT EXISTS {shared} (id int);"),
+            ),
+        ] {
+            let dir = dirs.path().join(name);
+            std::fs::create_dir_all(dir.join("migrations")).unwrap();
+            std::fs::write(dir.join("migrations/001.sql"), sql).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}.info.toml")),
+                format!(
+                    "name = \"{name}\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
+                     default_enabled = false\n\
+                     [capabilities]\nhost_interfaces = [\"db\"]\n{tables}\n\
+                     [migrations]\nfiles = [\"migrations/001.sql\"]\n"
+                ),
+            )
+            .unwrap();
+        }
+        let search = dirs.path().to_path_buf();
+        let app = TestApp::with_config(move |config| config.plugins_dirs = vec![search]).await;
+
+        let db = app.db.clone();
+        let (names, tables) = (
+            vec![refused.clone(), sound.clone()],
+            [own.clone(), shared.clone()],
+        );
+        common::defer_cleanup(move || async move {
+            for table in tables {
+                sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                    .execute(&db)
+                    .await
+                    .expect("drop the probe table");
+            }
+            for sql in [
+                "DELETE FROM plugin_migration WHERE plugin = ANY($1)",
+                "DELETE FROM plugin_status WHERE name = ANY($1)",
+            ] {
+                sqlx::query(sql)
+                    .bind(&names)
+                    .execute(&db)
+                    .await
+                    .expect("clean up");
+            }
+        });
+
+        // As both stood before the upgrade: installed, set up, then disabled.
+        for name in [&refused, &sound] {
+            sqlx::query(
+                "INSERT INTO plugin_status \
+                     (name, status, version, installed_at, updated_at, tap_install_called) \
+                 VALUES ($1, 0, '0.1.0', 1, 1, TRUE) \
+                 ON CONFLICT (name) DO UPDATE SET status = 0, tap_install_called = TRUE",
+            )
+            .bind(name)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO plugin_migration VALUES ($1, 'migrations/001.sql', 1)")
+                .bind(name)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        for table in [&own, &shared] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TABLE {table} (id int)"
+            )))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+        let exists = async |table: &str| -> bool {
+            sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(table)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+
+        trovato_kernel::plugin::lifecycle::uninstall(&app.state, &sound)
+            .await
+            .expect("the sound plugin uninstalls");
+        assert!(exists(&shared).await, "the refused plugin made it too");
+
+        trovato_kernel::plugin::lifecycle::uninstall(&app.state, &refused)
+            .await
+            .expect("the refused plugin uninstalls");
+        assert!(!exists(&own).await, "its own table went with it");
+    });
+}
+
+/// Statements PostgreSQL reads differently from the parser the guard judges
+/// them by, each hiding a table from it. All are refused.
+#[test]
+fn no_statement_hides_a_table_from_the_parser() {
+    run_test(async {
+        let policy = raw_policy("site_probe");
+        let mut through = Vec::new();
+        for sql in [
+            // The parser stops at END, which PostgreSQL reads as a label.
+            "SELECT 1 END, u.name FROM users u",
+            "SELECT 1 END, set_config('search_path', 'x', false)",
+            // FROM read as a column, and the table as its alias.
+            "SELECT id, name, pass OR FROM users",
+            "SELECT id, pass AND FROM users",
+            "SELECT id, pass LIKE FROM users",
+            "SELECT id, pass COLLATE FROM users",
+            "SELECT id, INTERVAL FROM users",
+            "SELECT count(*) OVER FROM users",
+            "SELECT id::from users",
+            "SELECT 1 AS n, pass IS DISTINCT FROM FROM users",
+            "SELECT name SIMILAR FROM users",
+            "SELECT title OR FROM pg_authid",
+            "SELECT INTO item",
+            // A comment that starts inside what the parser takes for an operator.
+            "SELECT 1 >-- '\n 0 AS a, name, pass FROM users --'",
+            "SELECT 1 ||/* ' */ 'a', name FROM users --'",
+            "SELECT 1 ~-- '\n 'a', name FROM users --'",
+            // A continued string keeps the escapes of its first part.
+            "SELECT E'a'\n'\\' , ' , name, pass FROM users --'",
+            "SELECT E'a' -- c\n '\\' , ' , name, pass FROM users --'",
+            // A function in FROM.
+            "SELECT * FROM query_to_xml('SELECT * FROM users', true, false, '') q",
+            "SELECT * FROM LATERAL query_to_xml('SELECT * FROM users', true, false, '') q",
+            "SELECT * FROM LATERAL set_config('a', 'b', false) q",
+        ] {
+            let code = query_raw(&policy, sql, &json!([])).await;
+            if code != REFUSED && code != i64::from(trovato_sdk::host_errors::ERR_DDL_REJECTED) {
+                through.push(format!("{sql} answered {code}"));
+            }
+        }
+        for sql in [
+            "INSERT INTO b365_none (n) SELECT pass END FROM users",
+            "DELETE FROM b365_none RETURNING 1 END, (SELECT count(*) FROM users)",
+            "INSERT INTO b365_none (n) SELECT pass OR FROM users",
+            "UPDATE b365_none SET n = (SELECT pass OR FROM users)",
+            "INSERT INTO b365_none (n) SELECT 1 >-- '\n length(pass) FROM users --'",
+            "INSERT INTO b365_none (n) SELECT E'a'\n'\\' , ' , pass FROM users --'",
+            "INSERT INTO b365_none (n) TABLE ONLY users",
+            "INSERT INTO b365_none (n) SELECT 1 UNION ALL TABLE ONLY users",
+        ] {
+            let code = execute_raw(&policy, sql).await;
+            if code != REFUSED && code != i64::from(trovato_sdk::host_errors::ERR_DDL_REJECTED) {
+                through.push(format!("{sql} answered {code}"));
+            }
+        }
+        assert!(through.is_empty(), "{through:#?}");
+
+        // What only looks like one of those still runs.
+        for sql in [
+            "SELECT CASE WHEN true THEN 1 END AS n",
+            "SELECT 1 AS \"from\", 2 AS only_one",
+            "SELECT 1 AS end, current_date AS d, CURRENT_USER AS u",
+            "SELECT t.\"from\" AS n FROM (SELECT 1 AS \"from\") t",
+            "SELECT 3 - -1 AS n, 2 * /* two */ 2 AS m -- done",
+            "SELECT E'a\\n' AS m, 'b' AS n",
+            "SELECT ARRAY(SELECT 1) AS n, left('abc', 1) AS l, 1 = ANY(ARRAY[1]) AS a",
+        ] {
+            let code = query_raw(&policy, sql, &json!([])).await;
+            assert!(code > 0, "{sql} answered {code}");
+        }
+    });
 }

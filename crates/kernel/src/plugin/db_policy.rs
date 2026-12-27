@@ -313,9 +313,9 @@ pub(crate) const EXCEPTIONS: &[(&str, &str, TableAccess)] = &[
     // reads its endpoint rows to sign a delivery. Structured calls only.
     ("trovato_webhooks", "webhook", TableAccess::Write),
     // The Ritrovo conference importer, built by `scripts/ci-build-plugins.sh`
-    // from its own repository at a pinned commit. It upserts conferences on a
-    // unique index of a field, merging the topics in SQL, and reads the topics'
-    // tags and the length of its own queue.
+    // from its own repository at a pinned commit. It finds conferences by a
+    // field that names their source and merges topics into them in SQL, and
+    // reads the topics' tags and the length of its own queue.
     ("ritrovo_importer", "item", TableAccess::Write),
     ("ritrovo_importer", "category_tag", TableAccess::Read),
     ("ritrovo_importer", "plugin_queue", TableAccess::Read),
@@ -389,6 +389,13 @@ pub(crate) fn refuse_closed_declarations(info: &PluginInfo) -> anyhow::Result<()
             }
         }
     }
+    // A table is made per site by the kernel's own DDL, so it must be the
+    // plugin's own: an exception does not cover it.
+    if let Some(caps) = &info.capabilities {
+        for table in caps.site_tables.iter().filter(|t| closed_by_default(t)) {
+            refuse(table, "site_tables", whose(table))?;
+        }
+    }
     for table in &info.config.tables {
         if (is_kernel_table(table) || is_reserved_name(table))
             && exception(&info.name, table) != Some(TableAccess::Write)
@@ -397,12 +404,6 @@ pub(crate) fn refuse_closed_declarations(info: &PluginInfo) -> anyhow::Result<()
         }
     }
     Ok(())
-}
-
-/// Whether `table` can never be declared per site: a table is made per site by
-/// the kernel's own DDL, so it must be a plugin's.
-pub(crate) fn never_a_plugins_own(table: &str) -> bool {
-    closed_by_default(table)
 }
 
 /// Is this table off limits to every plugin?

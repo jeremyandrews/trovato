@@ -508,7 +508,7 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
     if applied.is_empty() && !status::tap_install_called(pool, plugin).await? {
         return Ok(Outcome::default());
     }
-    let discovered = PluginRuntime::discover_plugins(state.plugins_dirs()).await;
+    let discovered = PluginRuntime::discover_to_uninstall(state.plugins_dirs()).await;
     let found = discovered.get(plugin);
     let tables = owned_tables(plugin, found, &discovered, &applied).await?;
 

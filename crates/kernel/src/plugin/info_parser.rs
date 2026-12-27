@@ -933,8 +933,25 @@ impl PluginInfo {
         Self::parse_str(&content, path)
     }
 
+    /// [`Self::parse`] for an uninstall, which accepts a manifest refused only
+    /// for naming a table closed to plugins: such a plugin does not load, but
+    /// an administrator can still remove it and the tables it made.
+    pub(crate) fn parse_to_uninstall(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read plugin info file: {}", path.display()))?;
+        Self::parse_any_tables(&content, path)
+    }
+
     /// Parse plugin info from a TOML string.
     pub fn parse_str(content: &str, path: &Path) -> Result<Self> {
+        let info = Self::parse_any_tables(content, path)?;
+        // The kernel's tables are closed to plugins (B365).
+        crate::plugin::db_policy::refuse_closed_declarations(&info)?;
+        Ok(info)
+    }
+
+    /// [`Self::parse_str`] without the check of the tables it declares.
+    fn parse_any_tables(content: &str, path: &Path) -> Result<Self> {
         let mut info: PluginInfo = toml::from_str(content).with_context(|| {
             // The name the file declares, so a refused setting says whose it is.
             let plugin = content
@@ -1039,7 +1056,7 @@ impl PluginInfo {
                     );
                 }
                 if crate::tenant_scope::is_kernel_scoped_table(table)
-                    || crate::plugin::db_policy::never_a_plugins_own(table)
+                    || crate::plugin::db_policy::is_protected_table(table)
                 {
                     anyhow::bail!(
                         "plugin '{}' declares '{table}' in site_tables, which is a kernel \
@@ -1049,9 +1066,6 @@ impl PluginInfo {
                 }
             }
         }
-
-        // The kernel's tables are closed to plugins (B365).
-        crate::plugin::db_policy::refuse_closed_declarations(self)?;
 
         // Provider slots (B315): an offered slot must exist, the plugin must
         // implement the slot's tap, and must not declare a host interface the

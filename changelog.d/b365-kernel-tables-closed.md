@@ -4,4 +4,4 @@
 
 The plugin listing at `/admin/plugins` shows the tables each plugin declares beside its raw SQL mark.
 
-Raw SQL that says `ONLY` before a table's name is refused. The parser took the word for the table and never saw the real one, so `FROM ONLY users` passed the check that refuses `FROM users`.
+**Security:** raw SQL could read the tables it is refused, `users` and its password hashes included, by naming them where the kernel's parser and PostgreSQL read a statement differently (`FROM ONLY users`, `SELECT 1 END, name FROM users`, `SELECT pass OR FROM users` and others). Only a plugin holding `raw_sql` could do it. Those shapes are now refused, and so is a denied function called in `FROM`.

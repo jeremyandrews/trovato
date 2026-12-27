@@ -30,6 +30,15 @@
 //! PostgreSQL's rules for where a CTE's name is visible, so a CTE called
 //! `item` neither trips the check nor hides a real `item` beside it.
 
+//!
+//! # Where the parser and PostgreSQL disagree
+//!
+//! The verdict is on the parser's tree, and PostgreSQL runs the text. Where the
+//! two read a statement differently, a table can stand where this module never
+//! sees it, so every such place that is known is refused rather than judged:
+//! text the parser leaves over, a reserved word it takes for a name
+//! ([`RESERVED`]), and tokens the two split differently ([`check_tokens`]).
+
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
@@ -38,6 +47,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::plugin::DbPolicy;
 use crate::plugin::db_policy::{TableAccess, is_protected_table};
@@ -65,9 +75,9 @@ pub enum RawSqlReject {
     /// The statement reads or writes a kernel table, or a name the server
     /// keeps for itself, that is closed to the calling plugin.
     ClosedTable(String, TableAccess),
-    /// The statement says `ONLY`, which hides the table it names from the
-    /// parser.
-    Only,
+    /// The statement has a shape the parser reads differently from PostgreSQL,
+    /// so what it names cannot be known.
+    Ambiguous(String),
     /// The statement calls a function on the denylist.
     DeniedFunction(String),
 }
@@ -93,20 +103,185 @@ impl std::fmt::Display for RawSqlReject {
                     "raw SQL {access} the kernel table {t}, which is closed to this plugin"
                 )
             }
-            Self::Only => f.write_str("raw SQL may not name a table with ONLY"),
+            Self::Ambiguous(what) => write!(f, "raw SQL may not use {what}"),
             Self::DeniedFunction(n) => write!(f, "raw SQL calls the denied function {n}"),
         }
     }
 }
 
-/// Parse to exactly one statement, or say why not.
-fn parse_one(sql: &str) -> Result<Statement, RawSqlReject> {
-    let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
-        .map_err(|e| RawSqlReject::Unparseable(e.to_string()))?;
-    if statements.len() != 1 {
-        return Err(RawSqlReject::NotOneStatement);
+/// The words PostgreSQL reserves, which name no column, function or table unless
+/// they are quoted, less the ones that are values or calls of their own
+/// (`current_date`, `default`, `null`, `user`) and `array`.
+///
+/// The parser takes some of them for a name: in `SELECT pass OR FROM users`,
+/// which PostgreSQL reads as a column labelled `or` of the table `users`, it
+/// sees `pass OR "from"` with the alias `users`, and no table at all. Sorted.
+const RESERVED: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "binary",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "fetch",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "group",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "intersect",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "lateral",
+    "leading",
+    "left",
+    "like",
+    "limit",
+    "natural",
+    "not",
+    "notnull",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "outer",
+    "overlaps",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "right",
+    "select",
+    "similar",
+    "some",
+    "symmetric",
+    "table",
+    "tablesample",
+    "then",
+    "to",
+    "trailing",
+    "union",
+    "unique",
+    "using",
+    "variadic",
+    "verbose",
+    "when",
+    "where",
+    "window",
+    "with",
+];
+
+/// The reserved words PostgreSQL also lets a function be called.
+const RESERVED_FUNCTIONS: &[&str] = &["left", "right"];
+
+/// The reserved words that come before a table. One of these without quotes is
+/// refused wherever the parser took it for a name, a label after `AS`
+/// included: a table is named behind it, or the author can quote it.
+const INTRODUCES_A_TABLE: &[&str] = &["from", "into", "join", "only", "table", "using"];
+
+/// The word, when `ident` is a reserved one without quotes.
+fn reserved(ident: &Ident) -> Option<String> {
+    let word = ident.value.to_ascii_lowercase();
+    (ident.quote_style.is_none() && RESERVED.binary_search(&word.as_str()).is_ok()).then_some(word)
+}
+
+/// Refuse `word` standing where only a name can.
+fn not_a_name(word: &str) -> ControlFlow<RawSqlReject> {
+    ControlFlow::Break(RawSqlReject::Ambiguous(format!(
+        "the reserved word {} as a name; quote it if it is one",
+        word.to_ascii_uppercase()
+    )))
+}
+
+/// Refuse the two places where the parser's tokens are not PostgreSQL's, each
+/// of which can turn the rest of a statement into a string only one of them
+/// sees.
+///
+/// - PostgreSQL ends an operator where a comment begins, in `1 >-- '`; the
+///   parser takes the dashes into the operator and opens a string at the quote.
+/// - A string on the next line continues the one before it. After `E'a'`
+///   PostgreSQL reads it with backslash escapes and the parser without.
+fn check_tokens(tokens: &[TokenWithSpan]) -> Result<(), RawSqlReject> {
+    let is_operator = |text: &str| text.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c));
+    let mut operator = String::new();
+    let mut after_escaped = false;
+    for token in tokens {
+        if let Token::Whitespace(_) = token.token {
+            operator.clear();
+            continue;
+        }
+        if after_escaped && matches!(token.token, Token::SingleQuotedString(_)) {
+            return Err(RawSqlReject::Ambiguous(
+                "a string that continues an E'' string".to_string(),
+            ));
+        }
+        after_escaped = matches!(token.token, Token::EscapedStringLiteral(_));
+        let text = token.token.to_string();
+        if is_operator(&text) {
+            operator.push_str(&text);
+            if operator.contains("--") || operator.contains("/*") {
+                return Err(RawSqlReject::Ambiguous(
+                    "a comment directly after an operator; put a space before it".to_string(),
+                ));
+            }
+        } else {
+            operator.clear();
+        }
     }
-    Ok(statements.remove(0))
+    Ok(())
+}
+
+/// Parse to exactly one statement, or say why not.
+///
+/// Not `Parser::parse_sql`, which stops without an error at the word `END`:
+/// PostgreSQL reads `SELECT 1 END, name FROM users` to its end, so this does.
+fn parse_one(sql: &str) -> Result<Statement, RawSqlReject> {
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| RawSqlReject::Unparseable(e.to_string()))?;
+    check_tokens(&tokens)?;
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
+    let statement = parser
+        .parse_statement()
+        .map_err(|e| RawSqlReject::Unparseable(e.to_string()))?;
+    while parser.consume_token(&Token::SemiColon) {}
+    match parser.peek_token().token {
+        Token::EOF => Ok(statement),
+        _ => Err(RawSqlReject::NotOneStatement),
+    }
 }
 
 /// What `query-raw` will carry: one read, with no write anywhere inside it,
@@ -193,6 +368,7 @@ fn walk(
         targets,
         policy,
         ctes: Vec::new(),
+        function: None,
     };
     match statement.visit(&mut guard) {
         ControlFlow::Continue(()) => Ok(()),
@@ -211,6 +387,9 @@ struct Guard<'a> {
     policy: &'a DbPolicy,
     /// One entry for each query the walk is inside, outermost first.
     ctes: Vec<Ctes>,
+    /// The name, in the statement itself, of the function the walk last found
+    /// called where a table can stand (`FROM generate_series(1, 3)`).
+    function: Option<*const ObjectName>,
 }
 
 /// The CTEs of one query, and which of them can be named at this point of the
@@ -270,26 +449,21 @@ impl Guard<'_> {
         }
         ControlFlow::Continue(())
     }
+}
 
-    /// The `TABLE name` commands in `body`, which the walk does not report as
-    /// relations. The parser drops the quoting of the name, so it cannot be
-    /// matched with a CTE and is always taken for a table.
-    fn check_table_commands(&self, body: &SetExpr) -> ControlFlow<RawSqlReject> {
-        match body {
-            SetExpr::Table(table) => {
-                let name = table.table_name.clone().unwrap_or_default();
-                let spelled = match &table.schema_name {
-                    Some(schema) => format!("{schema}.{name}"),
-                    None => name.clone(),
-                };
-                self.check(name.to_ascii_lowercase(), &spelled, TableAccess::Read)
-            }
-            SetExpr::SetOperation { left, right, .. } => {
-                self.check_table_commands(left)?;
-                self.check_table_commands(right)
-            }
-            _ => ControlFlow::Continue(()),
+/// Refuse a `TABLE name` command in `body`: the parser takes the two tokens
+/// after the name with it and drops them, so what it says of the rest cannot
+/// be relied on.
+fn refuse_table_commands(body: &SetExpr) -> ControlFlow<RawSqlReject> {
+    match body {
+        SetExpr::Table(_) => ControlFlow::Break(RawSqlReject::Ambiguous(
+            "the TABLE command; write SELECT * FROM".to_string(),
+        )),
+        SetExpr::SetOperation { left, right, .. } => {
+            refuse_table_commands(left)?;
+            refuse_table_commands(right)
         }
+        _ => ControlFlow::Continue(()),
     }
 }
 
@@ -344,7 +518,26 @@ impl Visitor for Guard<'_> {
             }
         }
         self.ctes.push(own);
-        self.check_table_commands(&query.body)
+        refuse_table_commands(&query.body)
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } = factor
+        {
+            self.function = Some(std::ptr::from_ref(name));
+        }
+        // `FROM LATERAL f()`, whose name the walk does not report.
+        if let TableFactor::Function { name, .. } = factor
+            && let Some(name) = last_ident(name)
+            && is_denied_function(&name)
+        {
+            return ControlFlow::Break(RawSqlReject::DeniedFunction(name));
+        }
+        ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
@@ -366,20 +559,28 @@ impl Visitor for Guard<'_> {
     }
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-        // `ONLY` is PostgreSQL's keyword for a table without the ones that
-        // inherit from it. The parser takes it for the table's name, and the
-        // table for its alias, so the table that is read would go unnamed. The
-        // word is reserved: no relation is called that without quotes.
+        // `FROM ONLY users` is the table `users`, less the tables that inherit
+        // from it. The parser takes `ONLY` for the name and `users` for its
+        // alias.
         if let [part] = relation.0.as_slice()
-            && let Some(ident) = part.as_ident()
-            && ident.quote_style.is_none()
-            && ident.value.eq_ignore_ascii_case("only")
+            && let Some(word) = part.as_ident().and_then(reserved)
         {
-            return ControlFlow::Break(RawSqlReject::Only);
+            return not_a_name(&word);
         }
         let Some(name) = last_ident(relation) else {
             return ControlFlow::Continue(());
         };
+        // A function called in `FROM` is judged as one, not as a table.
+        if self
+            .function
+            .is_some_and(|called| std::ptr::eq(called, relation))
+        {
+            return if is_denied_function(&name) {
+                ControlFlow::Break(RawSqlReject::DeniedFunction(name))
+            } else {
+                ControlFlow::Continue(())
+            };
+        }
         let written = self.targets.iter().any(|t| std::ptr::eq(*t, relation));
         if !written && self.is_cte(relation) {
             return ControlFlow::Continue(());
@@ -392,7 +593,31 @@ impl Visitor for Guard<'_> {
         self.check(name, &relation.to_string(), access)
     }
 
+    fn pre_visit_ident(&mut self, ident: &Ident) -> ControlFlow<Self::Break> {
+        match reserved(ident) {
+            Some(word) if INTRODUCES_A_TABLE.contains(&word.as_str()) => not_a_name(&word),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        // A name before a dot is as reserved as one alone; after the dot it is
+        // not, and neither is a label after `AS`.
+        let first = match expr {
+            Expr::Identifier(ident) => Some(ident),
+            Expr::CompoundIdentifier(parts) => parts.first(),
+            _ => None,
+        };
+        if let Some(word) = first.and_then(reserved) {
+            return not_a_name(&word);
+        }
+        if let Expr::Function(function) = expr
+            && let [part] = function.name.0.as_slice()
+            && let Some(word) = part.as_ident().and_then(reserved)
+            && !RESERVED_FUNCTIONS.contains(&word.as_str())
+        {
+            return not_a_name(&word);
+        }
         if let Expr::Function(function) = expr
             && let Some(name) = last_ident(&function.name)
             && is_denied_function(&name)
@@ -458,4 +683,14 @@ fn is_denied_function(name: &str) -> bool {
             | "pg_reload_conf"
             | "pg_rotate_logfile"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reserved_words_are_sorted() {
+        assert!(RESERVED.is_sorted(), "binary_search needs them so");
+    }
 }

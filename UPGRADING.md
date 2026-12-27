@@ -11,8 +11,8 @@ is you **before** you upgrade.
 
 **Who this affects:** a site that runs a plugin of its own, or one from another
 repository, that reads or writes a kernel table such as `item`, `url_alias` or
-`plugin_queue`. The plugins shipped with Trovato and the Ritrovo importer keep
-working. There is no downtime and no data changes.
+`plugin_queue`. The plugins shipped with Trovato and the Ritrovo importer are
+not affected. There is no downtime and no data changes.
 
 **What changed:** a plugin could name most kernel tables in `db_tables`, and raw
 SQL could reach every table outside a short protected list. Now every kernel
@@ -24,6 +24,13 @@ table is refused, to read as well as to write:
 - Raw SQL that names a kernel table, a `pg_` table or `information_schema` is
   refused with -16 (`ERR_TABLE_NOT_DECLARED`), and the log line
   `plugin raw SQL rejected` names the plugin and the statement.
+- A few SQL shapes the kernel's parser cannot follow are refused with -11
+  (`ERR_DDL_REJECTED`), for the plugin's own tables too: `ONLY` before a table's
+  name, the `TABLE name` command, a reserved word as a name or label without
+  quotes or `AS`, a comment directly after an operator, and a string that
+  continues an `E''` string.
+- A refused plugin can still be disabled and uninstalled. Until its manifest is
+  corrected, `trovato config export` leaves out its `[config] tables`.
 
 **Find out before you upgrade.** List the plugins that declare tables or hold
 raw SQL, where `plugins` is each directory in your `PLUGINS_DIR`:
