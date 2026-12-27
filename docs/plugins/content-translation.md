@@ -39,7 +39,8 @@ An import is refused what the screen is refused: a translation of a comment,
 one into the item's own language, one without a title, and fields that are not
 given by name. `--dry-run` names such a file too, and nothing of the set is
 written. A file for an item that is not there, or in a language the site does
-not have, is refused by itself. Every translation an import changes is announced
+not have, is refused by itself. A file that says exactly what is stored is never
+refused and writes nothing. Every translation an import changes is announced
 to the plugins (`tap_item_update`), as a save on the screen is; one it leaves as
 it was is not.
 

@@ -2174,7 +2174,7 @@ async fn validate_references(
             .retain_plugins(|plugin| enabled.get(plugin).copied().unwrap_or(true)),
         Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
     };
-    validate_item_translations(pool, parsed, failures).await;
+    validate_item_translations(storage, pool, parsed, failures).await;
     validate_item_type_fields(parsed, &kinds, failures);
     validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
@@ -2191,8 +2191,10 @@ async fn validate_references(
 /// An item that is not there and a language the site does not have are left to
 /// the write, which refuses that one file. Deleting an item leaves its
 /// translations behind, so the export of an ordinary site holds such files, and
-/// they must not keep the rest of the set out.
+/// they must not keep the rest of the set out. Nor is a file refused that is
+/// what is stored: the write leaves it alone ([`super::same_words`]).
 async fn validate_item_translations(
+    storage: &dyn ConfigStorage,
     pool: &PgPool,
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     failures: &mut Vec<ConfigImportFailure>,
@@ -2250,10 +2252,18 @@ async fn validate_item_translations(
         let original = originals.get(&t.item_id);
         match refusal(original, true, &t.language, &t.title, &t.fields) {
             None | Some(TranslationRefused::NoItem) => {}
-            Some(refused) => failures.push(ConfigImportFailure {
-                filename: filename.to_string(),
-                error: super::translation_refusal(t, refused),
-            }),
+            Some(refused) => {
+                let id = format!("{}.{}", t.item_id, t.language);
+                let error = match storage.load(entity_types::ITEM_TRANSLATION, &id).await {
+                    Ok(stored) if super::same_words(stored.as_ref(), t) => continue,
+                    Ok(_) => super::translation_refusal(t, refused),
+                    Err(e) => format!("failed to read the stored translation: {e:#}"),
+                };
+                failures.push(ConfigImportFailure {
+                    filename: filename.to_string(),
+                    error,
+                });
+            }
         }
     }
 }

@@ -189,6 +189,17 @@ pub struct ConfigItem {
     pub comment_mode: Option<String>,
 }
 
+/// Whether `stored` holds the words of the file `translation`, so that writing
+/// it would change nothing. Such a file is never refused: older code stored
+/// translations that are refused today, and a site's own export holds them.
+pub(crate) fn same_words(
+    stored: Option<&ConfigEntity>,
+    translation: &ConfigItemTranslation,
+) -> bool {
+    matches!(stored, Some(ConfigEntity::ItemTranslation(s))
+        if s.title == translation.title && s.fields == translation.fields)
+}
+
 /// Why a file's translation is refused, naming what it names: the text for
 /// [`crate::content::TranslationRefused`] of a config file.
 pub(crate) fn translation_refusal(

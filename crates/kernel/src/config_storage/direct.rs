@@ -1553,8 +1553,14 @@ impl DirectConfigStorage {
     }
 
     /// Replace one language's words with the file's, which is the complete
-    /// statement of that translation, as every config file is.
+    /// statement of that translation, as every config file is. A file that is
+    /// what is stored writes nothing ([`super::same_words`]).
     async fn save_item_translation(&self, translation: &ConfigItemTranslation) -> Result<()> {
+        let id = format!("{}.{}", translation.item_id, translation.language);
+        let stored = self.load_item_translation(&id).await?;
+        if super::same_words(stored.as_ref(), translation) {
+            return Ok(());
+        }
         let write = TranslationWrite {
             item_id: translation.item_id,
             language: &translation.language,

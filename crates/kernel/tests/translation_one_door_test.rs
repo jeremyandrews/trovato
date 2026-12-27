@@ -312,6 +312,65 @@ async fn an_import_is_refused_a_translation_without_a_title() {
     );
 }
 
+/// Older code left rows the screen refuses today: into the language the item
+/// has by now, or without a title. Such a site's own export goes back in: a
+/// file that is what is stored writes nothing, so nothing is refused, and no
+/// plugin is told. A file that says something else is refused as ever.
+#[tokio::test]
+async fn an_import_of_a_sites_own_export_leaves_an_old_translation_alone() {
+    let site = Site::new("door_old").await;
+    let (item, untitled) = (Uuid::now_v7(), Uuid::now_v7());
+    site.import(&[page(item, "Farmhouse", "en"), page(untitled, "Barn", "en")])
+        .await
+        .unwrap();
+    site.put_row(item, "it", "Casale").await;
+    site.put_row(untitled, "it", "").await;
+    // The item is Italian from here on, and so is its translation.
+    site.import(&[page(item, "Casale", "it")]).await.unwrap();
+    let rows = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT to_jsonb(t)::text FROM item_translation t ORDER BY item_id")
+            .fetch_all(site.pool())
+            .await
+            .unwrap()
+    };
+    let (before, told) = (rows().await, site.updates(item).await.len());
+    assert_eq!(before.len(), 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = site.storage().await;
+    trovato_kernel::config_storage::yaml::export_config(&storage, site.pool(), dir.path(), false)
+        .await
+        .unwrap();
+    assert!(
+        dir.path()
+            .join(format!("item_translation.{item}.it.yml"))
+            .exists()
+    );
+    for dry_run in [true, false] {
+        import_config(&storage, site.pool(), dir.path(), dry_run)
+            .await
+            .unwrap();
+    }
+    import_changed_config(&storage, site.pool(), dir.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(rows().await, before, "not one column moved");
+    assert_eq!(site.updates(item).await.len(), told);
+    assert!(site.updates(untitled).await.is_empty());
+
+    let refused = site
+        .import(&[translation(item, "it", "Casale", "altro")])
+        .await
+        .expect_err("refused");
+    assert!(refused.contains("own language"), "{refused}");
+    let refused = site
+        .import(&[translation(untitled, "it", "", "altro")])
+        .await
+        .expect_err("refused");
+    assert!(refused.contains("needs a title"), "{refused}");
+    assert_eq!(rows().await, before);
+}
+
 /// `tap_item_update` fires with the original once for each translation the
 /// import wrote anew or changed, after it is stored, and not for one it left
 /// as it was.

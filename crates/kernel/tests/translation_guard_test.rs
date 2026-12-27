@@ -8,6 +8,11 @@
 //!   a translation is neither. A statement says which it means with
 //!   `content::kind::standalone_predicate()` or `not_comment_predicate()`.
 //!
+//! What the second one leaves out: `if item.kind == COMMENT_CODE { continue }`
+//! and a `match` with an arm for comments say "not a comment" of the rest, but
+//! so does every right use that treats a comment by itself. A reviewer reads
+//! those.
+//!
 //! **Failed here?** Write the translation through `ItemService::translate` (or
 //! `write_translation` inside a transaction), or use the predicate. A use that
 //! is right as it is goes on the list for its rule below, with its reason.
@@ -103,6 +108,16 @@ const NAMED: &[(&str, &str, &str)] = &[
 
 /// "Not a comment" by hand, where that is right.
 const BY_HAND: &[(&str, &str, &str)] = &[
+    (
+        "crates/kernel/src/content/kind.rs",
+        "stands_alone",
+        "the predicate, of a loaded row",
+    ),
+    (
+        "crates/kernel/src/content/kind.rs",
+        "status_of_item",
+        "statuses 2 and 3 are a comment's alone",
+    ),
     (
         "crates/kernel/src/content/kind.rs",
         "standalone_predicate",
@@ -522,12 +537,8 @@ fn rust_not_a_comment(unit: &Unit) -> bool {
         // `item.kind`.
         let right: Vec<&Tok> = toks[i + 2..]
             .iter()
-            .take_while(|t| {
-                matches!(
-                    t,
-                    Tok::Ident(_) | Tok::Lit(_) | Tok::Punct(':' | '.' | '*' | '&')
-                )
-            })
+            .skip_while(|t| matches!(t, Tok::Punct('*' | '&')))
+            .take_while(|t| matches!(t, Tok::Ident(_) | Tok::Lit(_) | Tok::Punct(':' | '.')))
             .collect();
         let left = i.checked_sub(1).and_then(|l| toks.get(l));
         if (column(left) && one(right.last().copied()))
@@ -536,7 +547,63 @@ fn rust_not_a_comment(unit: &Unit) -> bool {
             return true;
         }
     }
-    false
+    (0..toks.len()).any(|i| negated_match(&toks[i..], &one) || negated_equal(&toks[i..], &one))
+}
+
+/// What a group holds, its tokens after the `Open` at the start of `toks`.
+fn inside(toks: &[Tok]) -> Option<&[Tok]> {
+    let mut depth = 0;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return (i > 0).then(|| &toks[1..i]);
+        }
+    }
+    None
+}
+
+/// `!matches!(item.kind, COMMENT_CODE | ..)` at the start of `toks`.
+fn negated_match(toks: &[Tok], one: &impl Fn(Option<&Tok>) -> bool) -> bool {
+    let [
+        Tok::Punct('!'),
+        Tok::Ident(name),
+        Tok::Punct('!'),
+        group @ ..,
+    ] = toks
+    else {
+        return false;
+    };
+    let Some(group) = (name == "matches").then(|| inside(group)).flatten() else {
+        return false;
+    };
+    let Some(comma) = group.iter().position(|t| *t == Tok::Punct(',')) else {
+        return false;
+    };
+    matches!(group[..comma].last(), Some(Tok::Ident(k)) if k == "kind")
+        && group[comma + 1..].iter().any(|t| one(Some(t)))
+}
+
+/// `!(item.kind == COMMENT_CODE)` at the start of `toks`, either way round.
+fn negated_equal(toks: &[Tok], one: &impl Fn(Option<&Tok>) -> bool) -> bool {
+    let [Tok::Punct('!'), group @ ..] = toks else {
+        return false;
+    };
+    let Some(group) = inside(group) else {
+        return false;
+    };
+    let Some(equal) = group
+        .windows(2)
+        .position(|pair| pair == [Tok::Punct('='), Tok::Punct('=')])
+    else {
+        return false;
+    };
+    let kind = |t: Option<&Tok>| matches!(t, Some(Tok::Ident(k)) if k == "kind");
+    let (left, right) = (group[..equal].last(), group.last());
+    (kind(left) && one(right)) || (one(left) && kind(right))
 }
 
 fn by_hand_violation(unit: &Unit) -> bool {
@@ -815,6 +882,13 @@ fn a_planted_not_a_comment_is_caught() {
         r#"items.retain(|item| item.kind != crate::content::kind::COMMENT_CODE)"#,
         r#"items.retain(|item| COMMENT_CODE != item.kind)"#,
         r#"items.retain(|item| item.kind != 1)"#,
+        r#"if item.kind != COMMENT_CODE && item.status == 1 { read() }"#,
+        r#"if *kind != *COMMENT_CODE { read() }"#,
+        r#"items.retain(|item| !matches!(item.kind, COMMENT_CODE))"#,
+        "items.retain(|item| !matches!(\n    item.kind,\n    kind::COMMENT_CODE | 8\n))",
+        r#"items.retain(|item| !matches!(item.kind, 1 | 8))"#,
+        r#"items.retain(|item| !(item.kind == COMMENT_CODE))"#,
+        r#"items.retain(|item| !(COMMENT_CODE == item.kind))"#,
     ] {
         assert!(caught(body, by_hand_violation), "not caught: {body}");
     }
@@ -830,6 +904,10 @@ fn a_planted_not_a_comment_is_caught() {
         r#"q(&format!("SELECT 1 FROM item WHERE {}", standalone_predicate()))"#,
         r#"items.retain(|item| item.kind != MEDIA_CODE && item.status != 1)"#,
         r#"s.and_where(Expr::col(Item::Status).ne(1))"#,
+        r#"items.retain(|item| matches!(item.kind, COMMENT_CODE))"#,
+        r#"items.retain(|item| !matches!(item.kind, MEDIA_CODE))"#,
+        r#"items.retain(|item| !matches!(item.status, 1 | 2))"#,
+        r#"if item.kind == COMMENT_CODE { continue }"#,
         "// kind <> 1\nread()",
     ] {
         assert!(!caught(body, by_hand_violation), "wrongly caught: {body}");

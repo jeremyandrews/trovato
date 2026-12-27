@@ -8,7 +8,10 @@ stores or shows changes, with one exception, the config import.
 refused what the translate screen is refused: a translation of a comment, one
 into the item's own language, one without a title, and fields that are not given
 by name. `--dry-run` names the file, and nothing of the set is written until it is
-corrected or removed.
+corrected or removed. A file that says exactly what is stored is not refused and
+writes nothing, so a site's own export still goes back in. A file with a title
+and no `fields` now stores an empty object; it stored a JSON null, which a
+listing in that language could not merge with the original's fields.
 
 A config import that changes a translation, or removes one, now fires
 `tap_item_update`, as the screen does, and does not for a translation it leaves
