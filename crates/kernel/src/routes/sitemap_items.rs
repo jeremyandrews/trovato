@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 
 use axum::response::{IntoResponse, Response};
-use sea_query::{Alias, Expr, Order, PostgresQueryBuilder, Query, SelectStatement};
+use sea_query::{Alias, Expr, Order, PostgresQueryBuilder, Query, SelectStatement, SimpleExpr};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -131,7 +131,10 @@ fn candidates(exclusions: &Exclusions) -> SelectStatement {
         .and_where(col("tenant_id").eq(tenant))
         .and_where(col("stage_id").eq(LIVE_STAGE_ID))
         .and_where(col("status").eq(1))
-        .and_where(Expr::cust(crate::content::kind::listable_predicate()));
+        // A literal in the statement, as `kind::listable_predicate` writes it.
+        .and_where(col("kind").eq(SimpleExpr::Constant(
+            crate::content::kind::CONTENT_CODE.into(),
+        )));
     if !exclusions.types.is_empty() {
         query.and_where(col("type").is_not_in(exclusions.types.iter().cloned()));
     }

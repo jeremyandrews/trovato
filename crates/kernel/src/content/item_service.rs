@@ -2900,10 +2900,20 @@ impl ItemService {
         user: &UserContext,
         stage: Option<Uuid>,
     ) -> Result<Option<(Item, Vec<String>)>> {
-        let Some(mut item) = self.load_in_stage(id, stage).await? else {
-            return Ok(None);
-        };
+        match self.load_in_stage(id, stage).await? {
+            Some(item) => self.view_loaded(item, user).await,
+            None => Ok(None),
+        }
+    }
 
+    /// The rest of [`Self::load_for_view_in`] for an item the caller has just
+    /// read: the access check, the field filter and `tap_item_view`. `None`
+    /// when `user` may not see it.
+    pub(crate) async fn view_loaded(
+        &self,
+        mut item: Item,
+        user: &UserContext,
+    ) -> Result<Option<(Item, Vec<String>)>> {
         // Check access
         if !self.check_access(&item, "view", user).await? {
             return Ok(None); // Return None for access denied (shows as 404)
@@ -6200,9 +6210,20 @@ impl ItemService {
         operation: &str,
         stage: Option<Uuid>,
     ) -> Result<Option<Item>> {
-        let Some(mut item) = self.load_in_stage(id, stage).await? else {
-            return Ok(None);
-        };
+        match self.load_in_stage(id, stage).await? {
+            Some(item) => self.filter_loaded(item, user, operation).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The rest of [`Self::load_for_view_filtered_in`] for an item the caller
+    /// has just read: the access check and the field filter.
+    pub(crate) async fn filter_loaded(
+        &self,
+        mut item: Item,
+        user: &UserContext,
+        operation: &str,
+    ) -> Result<Option<Item>> {
         if !self.check_access(&item, operation, user).await? {
             return Ok(None);
         }

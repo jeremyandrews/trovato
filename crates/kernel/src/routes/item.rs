@@ -645,19 +645,6 @@ async fn view_item(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
-    // The item as cached, which the view load below reads again from there.
-    if let Ok(Some(item)) = state.items().load(id).await
-        && item.kind != crate::content::kind::CONTENT_CODE
-    {
-        return match own_address(&state, &user, &item, ItemAddress::Page).await {
-            Some(address) => Ok(moved_to(address)),
-            None => Err(AppError::with_status(
-                StatusCode::NOT_FOUND,
-                "Item not found",
-            )),
-        };
-    }
-
     // The stage the link names, else the session's, for a holder of `use
     // stages`: its pending revision of the item is what the page shows
     // (B441). A link naming Live (or a value that is no stage id) is Live.
@@ -669,8 +656,23 @@ async fn view_item(
         None => super::helpers::viewer_stage(&state, &user, &session).await,
     };
 
-    // Load item with view tap invocation
-    let (mut item, render_outputs) = match state.items().load_for_view_in(id, &user, stage).await {
+    // Load the item, then its view tap. One of another kind goes no further
+    // than its own address, so no plugin hears of a view that is not there.
+    let viewed = match state.items().load_in_stage(id, stage).await {
+        Ok(Some(item)) if item.kind != crate::content::kind::CONTENT_CODE => {
+            return match own_address(&state, &user, &item, ItemAddress::Page).await {
+                Some(address) => Ok(moved_to(address)),
+                None => Err(AppError::with_status(
+                    StatusCode::NOT_FOUND,
+                    "Item not found",
+                )),
+            };
+        }
+        Ok(Some(item)) => state.items().view_loaded(item, &user).await,
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let (mut item, render_outputs) = match viewed {
         Ok(Some(data)) => data,
         Ok(None) => {
             return Err(AppError::with_status(
@@ -3406,8 +3408,14 @@ async fn get_item_api(
     // item-level access (absent ⇒ 404) and drops fields this viewer may not see.
     let user = get_user_context(&session, &state).await;
     require_access_content(&user)?;
-    if let Ok(Some(item)) = state.items().load(id).await
-        && item.kind != crate::content::kind::CONTENT_CODE
+    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
+    let item = state
+        .items()
+        .load_in_stage(id, stage)
+        .await
+        .map_err(|e| AppError::internal_ctx(e, "load item"))?
+        .ok_or_else(|| AppError::not_found_id("item", id))?;
+    if item.kind != crate::content::kind::CONTENT_CODE
         && item.kind != crate::content::kind::MEDIA_CODE
     {
         return match own_address(&state, &user, &item, ItemAddress::Json).await {
@@ -3415,10 +3423,9 @@ async fn get_item_api(
             None => Err(AppError::not_found_id("item", id)),
         };
     }
-    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
     let item = state
         .items()
-        .load_for_view_filtered_in(id, &user, "view", stage)
+        .filter_loaded(item, &user, "view")
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;

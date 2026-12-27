@@ -1389,9 +1389,8 @@ async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
 
 /// The permissions of an author who also browses media, so an item of kind
 /// media left out of a listing was left out by its kind, not by access.
-const AUTHOR: [&str; 7] = [
+const AUTHOR: [&str; 6] = [
     "access content",
-    "create content",
     "edit own content",
     "view any content",
     "edit any content",
