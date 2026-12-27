@@ -165,7 +165,7 @@ fn base_alias(pattern: &str, item: &Item) -> Option<String> {
     base_alias_for(pattern, &item.title, &item.item_type, item.created)
 }
 
-/// [`base_alias`] of an item not yet written: its `title`, `item_type` and
+/// The alias an item not yet written expands to: its `title`, `item_type` and
 /// `created` time. `None` too when the expansion holds a sequence an alias
 /// may not ([`generate_unique_alias`]).
 pub fn base_alias_for(pattern: &str, title: &str, item_type: &str, created: i64) -> Option<String> {

@@ -4,7 +4,7 @@
 //! The address is the item's `url_alias` row in its own language on the
 //! stage the save is made on, and the revision records it
 //! (`item_revision.alias`: the empty string for none, NULL only on revisions
-//! saved before it was recorded). [`write`] runs in the save's own
+//! saved before it was recorded). [`write()`] runs in the save's own
 //! transaction, after the item row is written and before its revision is
 //! inserted, beside [`crate::content::item_write::apply_row_effects`]:
 //! revisions are immutable, so the value they record is known before the
