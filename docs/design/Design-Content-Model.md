@@ -73,6 +73,7 @@ them with the type.
 | `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media. A copy of its type's kind, set by a database trigger. |
 | `host_id` | UUID | A comment's host: the item it is on. References `item(id)` and goes with it. NULL for every other kind. |
 | `thread` | TEXT | A comment's place in its host's thread: one segment per level joined by `.`, so that keys sort into thread order. NULL for every other kind. |
+| `category_id` | VARCHAR(32) | A tag's category. References `category(id)`, and goes with it. NULL for every other kind, which a check constraint keeps. |
 
 ### Item kinds
 
@@ -127,6 +128,33 @@ moderation screen, mail and votes. `comment`, the name of the table comments
 were in, is a view with its columns that refuses every write. The search vector
 of an item holds the words of the comments a visitor of it sees. See part 9 of
 [everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
+
+### Tag items
+
+A category tag can be stored as an item of the kernel's type `tag` (kind
+`tag`, code 2) in its category (`item.category_id`; a category names its tag
+type in `category.tag_type`, `tag` by default): its title is the label, its
+fields are `description`, `weight`, `slug` and `parent` (the tags of the same
+category it is under). `ItemService::create_tag`, `update_tag`, `delete_tag`,
+`tag_by_slug`, `tags_in_order`, `tags_by_prefix`, `tag_children` and
+`tag_and_descendant_ids` (`crate::content::tag_kind`) are its operations. A
+generic create refuses the type, because a tag needs its category; a generic
+edit or delete of a tag item is the tag's. The site still reads and writes the
+tags of `category_tag`; the tags move to items in part 13 of
+[everything-is-an-item.md](everything-is-an-item.md#tags-as-items).
+
+`item_tag_parent` holds one row per tag and parent, an index of the `parent`
+field written by every writer of an item row in the write's own transaction
+(`content::item_write::apply_row_effects`), so an import follows the same rules
+as the service: a parent is a tag of the same category on the same site, a
+flat category takes none and one of `hierarchy` 1 at most one, and no change
+makes a tag its own ancestor. A write that changes a tag's parents first locks
+its category's row, then reads the tree. A slug is unique in its category on
+its site (`idx_item_tag_slug`), refused as the `unique` code of the `slug`
+field. Deleting a tag leaves its children, without it as a parent, and the
+items holding it, as a delete of a `category_tag` row does. Tag items are Live
+only, are in no listing, and fire the category tag taps with today's payload,
+never the item taps.
 
 ### Media items
 
@@ -577,9 +605,22 @@ is the answer:
    allows), then `administer comments`, `edit any comment` or `delete any
    comment`, `edit own comments` or `delete own comments` for its signed in
    author, and `post comments` to create one. The SQL forms of the rule admit
-   no comment row, since nothing lists comment items yet. No
-   other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
-   each kind's own part replaces the deny with its rule.
+   no comment row, since nothing lists comment items yet. A tag item (kind
+   `tag`, code 2) is decided by the tag rule (BG11 part 12,
+   `crate::access::tag`), today's category rule, after the same two stage
+   denials: a published tag of a site wide category is seen by anyone; a tag
+   of a category a plugin owns with `administer categories`, the permission
+   the owner's declaration names, or the owner plugin's grant
+   (`tap_vocabulary_owner_access`, `view`); an unpublished tag, which only an
+   import can store, with `administer categories` alone. To create, edit or
+   delete one, `administer categories`; otherwise, on a site wide category,
+   the operation's term permission (`create category terms`, `edit category
+   terms`, `delete category terms`), and on an owned one, for a signed in
+   viewer, the owner plugin's answer (`administer terms`: a Deny denies, a
+   Grant allows) or the owner's declared permission. The SQL forms of the rule
+   admit no tag row either. No other kind has its rule yet, so each is denied
+   (`AccessStep::KindDeny`); each kind's own part replaces the deny with its
+   rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an
    Internal stage is denied to the anonymous visitor.
 3. **Groups.** An item a group type governs for the operation (it is in a
