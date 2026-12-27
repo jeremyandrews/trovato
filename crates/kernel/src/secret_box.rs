@@ -64,6 +64,15 @@ impl SecretBox {
         key
     }
 
+    /// A name for this master key, stored beside a sealed value so a later
+    /// reader can say "sealed under another `ENCRYPTION_KEY`".
+    ///
+    /// 64 bits of a value derived under a purpose of its own: it says nothing
+    /// about the master key or about any key derived for another purpose.
+    pub fn key_id(&self) -> String {
+        hex::encode(&self.derive_key("secret_box.key_id")[..8])
+    }
+
     /// Encrypt `plaintext` under the key derived for `purpose`, binding
     /// `aad` (associated data, e.g. the owning user id) into the ciphertext.
     ///
@@ -162,6 +171,15 @@ mod tests {
         let sb2 = SecretBox::new(key(2));
         let sealed = sb1.seal("totp.secret", b"user-123", b"hello secret");
         assert!(sb2.open("totp.secret", b"user-123", &sealed).is_err());
+    }
+
+    #[test]
+    fn the_key_id_names_the_key_and_is_not_part_of_it() {
+        let id = SecretBox::new(key(1)).key_id();
+        assert_eq!(id, SecretBox::new(key(1)).key_id());
+        assert_ne!(id, SecretBox::new(key(2)).key_id());
+        assert_eq!(id.len(), 16);
+        assert!(!hex::encode(key(1)).contains(&id));
     }
 
     #[test]

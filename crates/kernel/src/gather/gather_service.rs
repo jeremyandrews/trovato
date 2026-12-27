@@ -5417,6 +5417,7 @@ impl GatherService {
 /// refused as well (see [`is_denied_gather_table`]).
 pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "account_audit_key",
+    "ai_provider_key",
     "pending_file_erasure",
     "users",
     "user_roles",
