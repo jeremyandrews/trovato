@@ -242,6 +242,8 @@ pub(crate) async fn write(
 ) -> Result<()> {
     let (fields, targets): (Vec<&str>, Vec<Uuid>) =
         held.named.iter().map(|(f, id)| (f.as_str(), *id)).unzip();
+    // An embedded path names a file by its storage key or, for a file under
+    // its site's prefix, by its public path (`/files/{path}`, hosted tenancy S16).
     let (embedded_in, uris): (Vec<&str>, Vec<&str>) = held
         .embedded
         .iter()
@@ -269,7 +271,9 @@ pub(crate) async fn write(
                  UNION ALL \
                  SELECT e.field, f.media_id \
                  FROM unnest($7::text[], $8::text[]) AS e(field, uri) \
-                 JOIN file_managed f ON f.uri = e.uri AND f.tenant_id = s.tenant_id \
+                 JOIN file_managed f ON (f.uri = e.uri \
+                     OR f.public_path = '/files/' || substr(e.uri, 9)) \
+                     AND f.tenant_id = s.tenant_id \
              ) AS w(field, target_id) \
              JOIN item t ON t.id = w.target_id AND t.tenant_id = s.tenant_id \
              WHERE t.id <> s.id), \
@@ -536,15 +540,25 @@ pub(crate) async fn rewrite(
 /// also owns the files of its earlier revisions). As `file_refs` reads them: the
 /// id in any form a uuid is written in, and the whole of the path after
 /// `local://` or `/files/`, so a path another one begins with, or ends with, is
-/// not named by it. Constant SQL.
+/// not named by it. The path is the file's storage key or, for a file a site
+/// serves at another address, its public path (hosted tenancy S16). Constant
+/// SQL.
 pub(crate) fn names_file(item: &str, file: &str) -> String {
-    let path = format!("substr({file}.uri, length('local://') + 1)");
+    let named_at = |path: &str| {
+        format!(
+            "CASE WHEN strpos({item}.fields::text, {path}) > 0 \
+                  AND {path} ~ '^[A-Za-z0-9/_.~-]+$' \
+              THEN {item}.fields::text ~ ('(local://|/files/)' || replace({path}, '.', '\\.') \
+                                          || '([^A-Za-z0-9/_.~-]|$)') \
+              ELSE FALSE END"
+        )
+    };
+    let key = named_at(&format!("substr({file}.uri, length('local://') + 1)"));
+    let public = named_at(&format!(
+        "substr({file}.public_path, length('/files/') + 1)"
+    ));
     format!(
-        "({by_id} OR CASE WHEN strpos({item}.fields::text, {path}) > 0 \
-              AND {path} ~ '^[A-Za-z0-9/_.~-]+$' \
-          THEN {item}.fields::text ~ ('(local://|/files/)' || replace({path}, '.', '\\.') \
-                                      || '([^A-Za-z0-9/_.~-]|$)') \
-          ELSE FALSE END)",
+        "({by_id} OR {key} OR ({file}.public_path IS NOT NULL AND {public}))",
         by_id = crate::access::files::names_uuid(&format!("{item}.fields"), &format!("{file}.id")),
     )
 }

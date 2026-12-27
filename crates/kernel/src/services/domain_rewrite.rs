@@ -39,9 +39,9 @@ const TARGETS: &[Target] = &[
         table: "comment",
         column: "body",
         optional: false,
-        count: "SELECT COUNT(*) FROM comment WHERE body ~* $1",
-        examples: "SELECT substring(body FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM comment WHERE body ~* $1 ORDER BY id LIMIT $2",
-        update: "UPDATE comment SET body = regexp_replace(body, $1, $2, 'gi') WHERE body ~* $1",
+        count: crate::models::comment::LINK_COUNT_SQL,
+        examples: crate::models::comment::LINK_EXAMPLES_SQL,
+        update: crate::models::comment::LINK_UPDATE_SQL,
     },
     Target {
         table: "menu_link",

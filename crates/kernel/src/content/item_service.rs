@@ -725,6 +725,10 @@ pub enum FileAccess {
         /// cache may keep. Decided with the access, so what a response says of
         /// caching is true of the request that was let through.
         theme_image: bool,
+        /// `file_managed.uri`: the storage key the bytes are read from, which
+        /// differs from the request's path for a file found by its public
+        /// path ([`ItemService::file_access_at`]).
+        uri: String,
     },
     /// A managed file the viewer may not fetch: answer as if it were absent.
     Denied,
@@ -737,6 +741,9 @@ struct ManagedFile {
     id: Uuid,
     owner_id: Uuid,
     uri: String,
+    /// The `/files/...` address it is served at when that is not its storage
+    /// key (hosted tenancy S16).
+    public_path: Option<String>,
     filename: String,
     filemime: String,
     filesize: i64,
@@ -800,8 +807,9 @@ impl ManagedFile {
     }
 }
 
-/// The [`ManagedFile`] of every managed file whose URI is in `$1` or whose
-/// id is in `$2`; `$3` is the item being saved, or NULL.
+/// The [`ManagedFile`] of every managed file whose URI is in `$1`, whose id is
+/// in `$2`, or that site `$5` serves at a public path in `$4` (hosted
+/// tenancy S16); `$3` is the item being saved, or NULL.
 ///
 /// An item that uses the file, attached or in its text, has an
 /// `item_reference` row to the owner. A row to the owner does not say the item holds this file (it
@@ -813,7 +821,7 @@ static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
     let live = crate::models::stage::LIVE_STAGE_ID;
     let alt = crate::content::media::alt_sql("m");
     format!(
-        "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, {alt} AS alt, f.width, f.height, f.tenant_id, \
+        "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, {alt} AS alt, f.width, f.height, f.tenant_id, \
      f.media_id, f.media_stage_id, m.author_id AS media_author, \
      f.media_stage_id IS NULL OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
@@ -823,7 +831,8 @@ static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
      COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
           THEN {public} END, FALSE) AS public \
      FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
-     WHERE f.uri = ANY($1) OR f.id = ANY($2)"
+     WHERE f.uri = ANY($1) OR f.id = ANY($2) \
+        OR (f.public_path = ANY($4) AND f.tenant_id = $5)"
     )
 });
 
@@ -2988,13 +2997,49 @@ impl ItemService {
         stage: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
+        self.update_checked(id, input, moderation_state, stage, None, user)
+            .await
+    }
+
+    /// [`Self::update`], only while the item is at revision `expected`: its
+    /// current revision, with no draft ahead of it. For a save decided on what
+    /// the item said some time ago, such as a classifier's verdict: the
+    /// comparison is made under the lock of the item's row, so nothing is
+    /// written between it and the save.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::models::item::RevisionChanged`], with nothing written, when
+    /// another save came first; else as [`Self::update`].
+    pub async fn update_expecting(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        expected: Uuid,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_checked(id, input, None, None, Some(expected), user)
+            .await
+    }
+
+    /// Every update: [`Self::update_moderated_in`] and
+    /// [`Self::update_expecting`].
+    async fn update_checked(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        stage: Option<Uuid>,
+        expected: Option<Uuid>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
         // A comment is saved by its own rule, with its own taps.
         if self
             .load(id)
             .await?
             .is_some_and(|item| item.kind == crate::content::kind::COMMENT_CODE)
         {
-            return Box::pin(self.update_comment_item(id, input, stage, user)).await;
+            return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
         }
         Self::gate_status(input.status)?;
         let mut attempt = 1;
@@ -3005,6 +3050,7 @@ impl ItemService {
                 input.clone(),
                 moderation_state,
                 stage,
+                expected,
                 user,
                 &mut presaved,
             ))
@@ -3029,12 +3075,14 @@ impl ItemService {
     ///
     /// Besides a refusal, [`MovedSinceRead`], with nothing written, when the
     /// item was moved after this attempt read it.
+    #[allow(clippy::too_many_arguments)] // One attempt's every input; a struct would only rename them.
     async fn update_once(
         &self,
         id: Uuid,
         mut input: UpdateItem,
         moderation_state: Option<&str>,
         stage: Option<Uuid>,
+        expected: Option<Uuid>,
         user: &UserContext,
         presaved: &mut Option<(String, Vec<TapResult>)>,
     ) -> Result<Option<Item>> {
@@ -3043,10 +3091,27 @@ impl ItemService {
         let Some(mut existing) = self.load(id).await? else {
             return Ok(None);
         };
+        // The loaded copy may be the cache's, and older than the revision the
+        // caller read: the save, and what presave taps are given, is built
+        // from this copy, so it must be the expected revision itself.
+        let is_expected =
+            |item: &Item| expected.is_none_or(|e| item.current_revision_id == Some(e));
+        if !is_expected(&existing) {
+            self.inner.cache.invalidate(&id);
+            match self.load(id).await? {
+                Some(item) => existing = item,
+                None => return Ok(None),
+            }
+        }
 
         // Check access
         if !self.check_access(&existing, "edit", user).await? {
             anyhow::bail!("access denied");
+        }
+        // Refused here before any presave tap runs, which may call a paid
+        // service; one that comes later is refused under the row's lock.
+        if !is_expected(&existing) {
+            return Err(crate::models::item::RevisionChanged.into());
         }
 
         // A stage change is a move, decided by the workflow (the edit access
@@ -3390,6 +3455,7 @@ impl ItemService {
                 &state,
                 decided_on.as_ref(),
                 locked.as_ref(),
+                expected,
             )
             .await?;
             info!(item_id = %id, revision_id = %revision_id, "a forward revision was saved ahead of the published revision");
@@ -3411,6 +3477,7 @@ impl ItemService {
             decided_on.as_ref(),
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
+            expected,
         )
         .await?;
 
@@ -3694,13 +3761,21 @@ impl ItemService {
         // A file of another site is a file that does not exist here: it is
         // neither refused nor attached (`media::adopt_files` skips it),
         // so a write answers the same whichever site owns the file.
+        // A text names a site's file by its public path as well as by its
+        // storage key, as `sync_item_file_references` reads it, so a file
+        // named either way is decided here.
+        let addresses = file_refs::public_addresses(&refs.uris);
+        let stored_addresses = stored.map(|(_, refs)| file_refs::public_addresses(&refs.uris));
         let has = |f: &ManagedFile| {
             f.held
                 || stored
                     .is_some_and(|(_, refs)| refs.ids.contains(&f.id) || refs.uris.contains(&f.uri))
+                || f.public_path
+                    .as_ref()
+                    .is_some_and(|p| stored_addresses.as_ref().is_some_and(|a| a.contains(p)))
         };
         let new: Vec<ManagedFile> = self
-            .managed_files(&refs.uris, &refs.ids, stored.map(|(id, _)| id))
+            .managed_files(&refs.uris, &refs.ids, &addresses, stored.map(|(id, _)| id))
             .await?
             .into_iter()
             .filter(|f| crate::tenant_scope::admits(f.tenant_id) && !has(f))
@@ -3716,18 +3791,23 @@ impl ItemService {
         Ok(())
     }
 
-    /// The managed files named by `uris` or `ids`, each with its owner and what
-    /// `saving`, the item being saved, already has, in one query.
+    /// The managed files named by `uris` or `ids`, or that the request's site
+    /// serves at one of `addresses` (`/files/...` public paths), each with its
+    /// owner and what `saving`, the item being saved, already has, in one
+    /// query.
     async fn managed_files(
         &self,
         uris: &[String],
         ids: &[Uuid],
+        addresses: &[String],
         saving: Option<Uuid>,
     ) -> Result<Vec<ManagedFile>> {
         Ok(sqlx::query_as(AssertSqlSafe(MANAGED_FILES_SQL.as_str()))
             .bind(uris)
             .bind(ids)
             .bind(saving)
+            .bind(addresses)
+            .bind(crate::tenant_scope::tenant())
             .fetch_all(&self.inner.pool)
             .await?)
     }
@@ -3884,8 +3964,44 @@ impl ItemService {
     /// request's site wears to anyone, unless it waits on a stage, and any
     /// other file as `servable_files` decides. See [`FileAccess`].
     pub async fn file_access(&self, uri: &str, viewer: &UserContext) -> Result<FileAccess> {
-        let managed = self.managed_files(&[uri.to_string()], &[], None).await?;
-        let Some(file) = managed.into_iter().next() else {
+        let managed = self
+            .managed_files(&[uri.to_string()], &[], &[], None)
+            .await?;
+        self.access_to(managed.into_iter().next(), viewer).await
+    }
+
+    /// [`Self::file_access`] for the file a `/files/{path}` request names: the
+    /// file stored at `local://{path}`, or the request's site's file served at
+    /// `/files/{path}` (`file_managed.public_path`, hosted tenancy S16), the
+    /// second first. One statement either way, so a request costs what it
+    /// did. [`FileAccess::Allowed`] carries the storage key to read.
+    pub async fn file_access_at(&self, path: &str, viewer: &UserContext) -> Result<FileAccess> {
+        let address = crate::file::prefix::public_path_of(path);
+        let mut files = self
+            .managed_files(
+                &[format!("local://{path}")],
+                &[],
+                std::slice::from_ref(&address),
+                None,
+            )
+            .await?;
+        // The site's own file at that address answers before any file whose
+        // storage key it is.
+        let at = files
+            .iter()
+            .position(|f| f.public_path.as_deref() == Some(address.as_str()))
+            .unwrap_or(0);
+        let file = (at < files.len()).then(|| files.swap_remove(at));
+        self.access_to(file, viewer).await
+    }
+
+    /// Whether `viewer` may be streamed `file`: see [`FileAccess`].
+    async fn access_to(
+        &self,
+        file: Option<ManagedFile>,
+        viewer: &UserContext,
+    ) -> Result<FileAccess> {
+        let Some(file) = file else {
             // Not a managed file — no ownership/reference model to enforce.
             return Ok(FileAccess::Unmanaged);
         };
@@ -3900,6 +4016,7 @@ impl ItemService {
             FileAccess::Allowed {
                 filemime: file.filemime,
                 theme_image,
+                uri: file.uri,
             }
         } else {
             FileAccess::Denied
@@ -3935,7 +4052,7 @@ impl ItemService {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let files = self.managed_files(&[], ids, None).await?;
+        let files = self.managed_files(&[], ids, &[], None).await?;
         let servable = self.servable_files(&files, viewer).await?;
         Ok(files
             .iter()
@@ -3967,8 +4084,8 @@ impl ItemService {
         let found: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
             // The rows' references are read once and matched to the files, not
             // looked for again under each file.
-            "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, {alt} AS alt, \
-             f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
+            "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, \
+             {alt} AS alt, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
              NULL::uuid AS media_author, TRUE AS stage_exists, FALSE AS used, FALSE AS public, \
              FALSE AS held, \
              COALESCE(o.items, '{{}}') AS referenced_by \

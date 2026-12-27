@@ -1,0 +1,3 @@
+A plugin's `save-item` can say which revision of the item it was decided on: `expected_revision_id`, the `current_revision_id` that `get-item` returned. The save is written only while that is still the item's latest revision, compared under the lock the save itself takes, and is otherwise refused with the new `ERR_ITEM_CHANGED` (-69) and nothing written. A plugin whose decision takes time, such as a classifier's verdict from a queue job, had no way to save it without a moment in which it could overwrite somebody's edit.
+
+`trovato aggregates rebuild` no longer fails when a comment, a tagged item or an item with comments is deleted while it counts. It made a count's row and then locked it, and a row deleted between the two left it nothing to lock.

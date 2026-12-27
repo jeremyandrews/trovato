@@ -444,6 +444,26 @@ addresses only, after the install's `STATIC_DIR`, whose file wins a path both
 have. Stylesheets, scripts and fonts are refused; they belong to a theme.
 Deleting a site removes its static files.
 
+### A site's files
+
+Every file a site writes is kept in the file store under the site's prefix, its
+id in simple form (`{UPLOADS_DIR}/{site}/...`, or `{S3_PREFIX}/{site}/...` in a
+bucket), so moving a site copies one prefix. Uploads have always been there.
+An import's `file` record is too: copy the site's files to
+`{site}/{path}` before `trovato import --site`, where `path` is the record's
+own. The file is stored as `local://{site}/{path}` and still served at
+`/files/{path}`, the address the imported content names, on that site's
+addresses only, so two sites may each serve `/files/kt/logo.png`. Image
+derivatives of a site's files are made under `{site}/styles/`. `trovato config
+export --site` writes each file's storage URI and address, and `config import
+--site` keeps them for a file it creates, under the importing site's prefix.
+
+**Upgrading.** Files already stored outside their site's prefix (files a
+site's import placed before this release, like `kt/...`) stay where they are
+and keep answering at their address on their own site. A later release adds
+`trovato files relocate --site` to move them. Derivatives made before are not
+moved; each is made again at its new place the next time it is asked for.
+
 ## Settings
 
 | Setting | What it does |
@@ -453,6 +473,7 @@ Deleting a site removes its static files.
 | `NETWORK_HOST` | The one hostname that always serves the default tenant: network administration, signup, incoming webhooks. Exempt from the `tenant_domain` lookup entirely. |
 | `DOMAIN_CHECK_SECRET` | Bearer token for `GET /_tenant/domain-allowed` (below) from anywhere. With or without it, a loopback caller that sends no forwarding header is answered too, the same rule `/metrics` uses. |
 | `TRUSTED_PROXIES` | Must name the reverse proxy's address. Unset, every `X-Forwarded-For` is ignored and every request appears to come from the proxy's one IP, which collapses every per-IP rate limit onto one bucket, for every site at once. |
+| `SERVE_UNMANAGED_FILES` | Whether `/files/` serves a stored path that has no `file_managed` row (on by default). In `host` mode such a path answers on `NETWORK_HOST` only: a site's own host serves only files registered to that site, and answers `404` for anything else, even under its own prefix. Set it `false` once every file is registered, and no host serves an unregistered path. |
 
 ## TLS: two cases
 

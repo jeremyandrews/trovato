@@ -853,3 +853,32 @@ fn an_import_records_the_state_it_moves_an_item_to() {
         }
     });
 }
+
+/// A save decided on the published revision is refused when a draft is ahead
+/// of it, which it would otherwise build on and publish unread (BG11p9).
+#[test]
+fn a_save_expecting_the_published_revision_does_not_take_a_draft_with_it() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_types(app).await;
+        let editor = real(app, "b158_expecting", EDITOR).await;
+        let item = create(app, "Published text", &editor, Some("published"))
+            .await
+            .expect("publish it");
+        let judged = item.current_revision_id.expect("a revision");
+        let items = app.state.items();
+        moderate(app, item.id, &editor, Some("Draft text"), Some("draft"))
+            .await
+            .expect("save a draft ahead of it");
+
+        let refused = items
+            .update_expecting(item.id, edit(None), judged, &editor)
+            .await
+            .expect_err("a draft is ahead");
+        assert!(
+            refused.is::<trovato_kernel::models::item::RevisionChanged>(),
+            "{refused:#}"
+        );
+        assert_eq!(row(app, item.id).await, ("Published text".to_string(), 1));
+    });
+}

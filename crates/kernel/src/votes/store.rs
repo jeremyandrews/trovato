@@ -88,17 +88,16 @@ pub async fn apply(
         .and_then(|(c,)| serde_json::from_value::<VoteKind>(c).ok())
         .ok_or(Gone("Vote kind not found"))?
         .prior();
-    let parent = match target_type {
-        "item" => "SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE",
-        "comment" => "SELECT 1 FROM comment WHERE id = $1 FOR KEY SHARE",
-        _ => return Err(Gone("Target not found").into()),
+    let held = match target_type {
+        "item" => sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE")
+            .bind(target_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some(),
+        "comment" => crate::models::Comment::hold(&mut tx, target_id).await?,
+        _ => false,
     };
-    if sqlx::query(parent)
-        .bind(target_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_none()
-    {
+    if !held {
         return Err(Gone("Target not found").into());
     }
     if ballot.is_some()
