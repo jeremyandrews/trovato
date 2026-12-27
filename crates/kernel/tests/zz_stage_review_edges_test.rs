@@ -659,7 +659,13 @@ fn discarding_a_staged_menu_link_with_a_live_child_is_refused() {
         let app = shared_app().await;
         let stage = create_stage(&app.db, "b429child").await;
         let parent = insert_link(&app.db, stage, "/b429-edge-parent", None).await;
-        let child = insert_link(&app.db, LIVE_STAGE_ID, "/b429-edge-child", None).await;
+        let child = insert_link(
+            &app.db,
+            LIVE_STAGE_ID,
+            &format!("/b429-edge-child-{}", Uuid::now_v7().simple()),
+            None,
+        )
+        .await;
         let mut tx = app.db.begin().await.unwrap();
         sqlx::query("SET LOCAL session_replication_role = replica")
             .execute(&mut *tx)
