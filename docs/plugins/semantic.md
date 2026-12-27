@@ -31,6 +31,9 @@ Use it after changing the embedding model, or after failures.
 A gather uses it through the `semantic_similarity` filter. The rows it lists
 still pass item access, so it never shows an item the viewer may not see.
 
+Only content is embedded: pages and the other types a person writes, never media
+items, comments, tags or form submissions.
+
 What is sent: each item's title and the text of its fields, with markup
 removed, up to 24,000 characters, from the queue in the background, never
 while the save waits.
