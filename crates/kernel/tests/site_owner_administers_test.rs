@@ -1434,6 +1434,139 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
     });
 }
 
+/// A network type made and deleted again while a site is being made leaves the
+/// new site's roles no grant either: the type was not there when the making
+/// began, so nothing but the delete's own wait for the site covers it (B660).
+#[test]
+fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
+    run_test(async {
+        let app = app();
+        let a = seed_site("b660q").await;
+        let machine = format!("b660r-{}", suffix());
+
+        // The type, and the new site's machine name, on a transaction of their
+        // own: the making stops at the name after it has locked the types it can
+        // see, which this one is not among. The type goes in first, before
+        // anything waits, so it queues behind no other test's lock.
+        let network = format!("b660_brief_{}", suffix());
+        let kind = network.clone();
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(&kind)
+                .execute(&app.db)
+                .await
+                .expect("remove the network type");
+        });
+        let holding = Uuid::new_v4();
+        remove_site_on_exit(holding);
+        let mut held_machine = app.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, 'B660 brief', '', TRUE, 'Title', 'core', '{\"fields\": []}')",
+        )
+        .bind(&network)
+        .execute(&mut *held_machine)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tenant (id, name, machine_name, status, created) \
+             VALUES ($1, 'b660r', $2, TRUE, 0)",
+        )
+        .bind(holding)
+        .bind(&machine)
+        .execute(&mut *held_machine)
+        .await
+        .unwrap();
+        // The host name, held apart: the making stops there again, once its
+        // `system` role is granted and before it commits.
+        let mut held_host = app.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
+             VALUES (gen_random_uuid(), $1, $2, FALSE, 0)",
+        )
+        .bind(a.tenant)
+        .bind(format!("{machine}.{BASE_DOMAIN}"))
+        .execute(&mut *held_host)
+        .await
+        .unwrap();
+        let backend = "SELECT pg_backend_pid()";
+        let machine_holder: i32 = sqlx::query_scalar(backend)
+            .fetch_one(&mut *held_machine)
+            .await
+            .unwrap();
+        let host_holder: i32 = sqlx::query_scalar(backend)
+            .fetch_one(&mut *held_host)
+            .await
+            .unwrap();
+        let blocked_by = async |pid: i32| -> Option<i32> {
+            sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+            )
+            .bind(pid)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap()
+        };
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(20));
+
+        let (db, name) = (app.db.clone(), machine.clone());
+        let making = tokio::spawn(async move {
+            tenant_service::create_site_with_new_owner(
+                &db,
+                "b660r",
+                &name,
+                "owner",
+                &format!("owner-{name}@{BASE_DOMAIN}"),
+                Some(BASE_DOMAIN),
+                Some(NETWORK_HOST),
+                None,
+            )
+            .await
+        });
+        while blocked_by(machine_holder).await.is_none() {
+            assert!(!making.is_finished(), "the site waits for its machine name");
+            pause().await;
+        }
+        // One commit frees the name and shows the type, so the making goes on to
+        // grant a type it never locked.
+        sqlx::query("UPDATE tenant SET machine_name = $2 WHERE id = $1")
+            .bind(holding)
+            .bind(format!("{machine}-held"))
+            .execute(&mut *held_machine)
+            .await
+            .unwrap();
+        held_machine.commit().await.unwrap();
+        let maker = loop {
+            if let Some(pid) = blocked_by(host_holder).await {
+                break pid;
+            }
+            assert!(!making.is_finished(), "the site waits for its host name");
+            pause().await;
+        };
+
+        let (db, kind) = (app.db.clone(), network.clone());
+        let deleting =
+            tokio::spawn(async move { trovato_kernel::models::ItemType::delete(&db, &kind).await });
+        while !deleting.is_finished() && blocked_by(maker).await.is_none() {
+            pause().await;
+        }
+        held_host.rollback().await.unwrap();
+        let created = making.await.unwrap().expect("the site is made");
+        remove_site_on_exit(created.tenant.id);
+        assert!(deleting.await.unwrap().unwrap(), "the type was deleted");
+
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT r.machine_name FROM role_permissions p JOIN roles r ON r.id = p.role_id \
+             WHERE p.permission = $1",
+        )
+        .bind(format!("create {network} content"))
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert!(left.is_empty(), "grants for a type that is gone: {left:?}");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // A standalone install
 // ---------------------------------------------------------------------------
