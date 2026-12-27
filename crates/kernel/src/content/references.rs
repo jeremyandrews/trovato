@@ -92,7 +92,11 @@ pub(crate) fn references_in(
             ids.extend(crate::content::file_refs::file_field_ids(value));
         } else if matches!(definition.field_type, FieldType::Link) {
             // Its `value` and `target_id`, if any, are no part of a link.
-            ids.extend(value.and_then(crate::content::field_value::link_target));
+            ids.extend(
+                crate::content::field_value::form_values(value)
+                    .into_iter()
+                    .filter_map(crate::content::field_value::link_target),
+            );
         } else if let Some(value) = value {
             ids_in(value, &mut ids);
         }
@@ -120,6 +124,14 @@ pub(crate) fn ids_in(value: &Value, out: &mut BTreeSet<Uuid>) {
         }
         _ => {}
     }
+}
+
+/// Whether the reference row `reference` is not by a `Link` of its source, the
+/// `item` row `source` (names written in code): constant SQL. A page that links
+/// to a media item shows nothing of it, so the link is no use of it, and opens
+/// it to nobody: it would open the very item it is hidden with.
+pub(crate) fn not_by_link(source: &str, reference: &str) -> String {
+    format!("({source}.fields -> {reference}.field -> 'target_item') IS NULL")
 }
 
 /// The longest field name a row holds (`item_reference.field`). A declared

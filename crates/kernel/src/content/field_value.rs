@@ -486,6 +486,9 @@ pub fn canonicalize_field_values(
             }
         } else if matches!(field.field_type, FieldType::Link) {
             canonicalize_link_value(value);
+            if field.cardinality == 1 {
+                unwrap_item_link(value);
+            }
         } else if matches!(field.field_type, FieldType::DateTime) {
             canonicalize_datetime_value(value);
         } else {
@@ -534,6 +537,18 @@ fn canonicalize_link_value(value: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// Store a list of one link to an item, in a field of one value, as that link:
+/// the shape everything that follows it reads, SQL included. A list of one
+/// address stays the list it has always been.
+fn unwrap_item_link(value: &mut Value) {
+    if let Value::Array(values) = value
+        && let [one] = values.as_mut_slice()
+        && link_target(one).is_some()
+    {
+        *value = one.take();
     }
 }
 

@@ -815,13 +815,15 @@ static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
     let public = crate::aggregate::media_uses::has_public_use("f.media_id");
     let live = crate::models::stage::LIVE_STAGE_ID;
     let alt = crate::content::media::alt_sql("m");
+    let by_value = crate::content::references::not_by_link("s", "r");
     format!(
         "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, {alt} AS alt, f.width, f.height, f.tenant_id, \
      f.media_id, f.media_stage_id, m.author_id AS media_author, \
      f.media_stage_id IS NULL OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
          WHERE sc.tag_id = f.media_stage_id) AS stage_exists, \
-     EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id) AS used, \
+     EXISTS (SELECT 1 FROM item_reference r JOIN item s ON s.id = r.source_id \
+         WHERE r.target_id = f.media_id AND {by_value}) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
      COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
           THEN {public} END, FALSE) AS public \
@@ -2223,6 +2225,10 @@ impl ItemService {
     /// revert made it. A failure is logged and does not fail the write, which
     /// has already committed.
     async fn write_alias(&self, item: &Item, created: bool) {
+        // A menu link has no page, so an address of its own would lead nowhere.
+        if item.kind == crate::content::kind::MENU_LINK_CODE {
+            return;
+        }
         let result = if created {
             crate::services::pathauto::auto_alias_item(&self.inner.pool, item).await
         } else {
@@ -2862,7 +2868,8 @@ impl ItemService {
     /// Menus render on every page, so this is one query for a whole menu rather
     /// than two per link.
     ///
-    /// Holds only the items that have a translation in `language`.
+    /// Holds only the items of the request's site that have a translation in
+    /// `language`: an id may come from a path somebody typed.
     pub async fn translated_titles_for(
         &self,
         item_ids: &[Uuid],
@@ -2872,12 +2879,13 @@ impl ItemService {
             return Ok(HashMap::new());
         }
 
-        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT t.item_id, t.title, i.title \
              FROM item_translation t \
              JOIN item i ON i.id = t.item_id \
-             WHERE t.item_id = ANY($1) AND t.language = $2",
-        )
+             WHERE t.item_id = ANY($1) AND t.language = $2{}",
+            crate::tenant_scope::sql_filter("i.tenant_id")
+        )))
         .bind(item_ids)
         .bind(language)
         .fetch_all(&self.inner.pool)
@@ -4702,58 +4710,135 @@ impl ItemService {
     }
 
     /// The media rule's fact "used by an item the viewer may view"
-    /// ([`crate::access::ItemFacts::used_by_viewable`], BG15 part 4): whether
-    /// a content item of the media item's own site, whose own row's values
-    /// use it (an `item_reference` row on the source's stage), is one `user`
-    /// may view, by the item check. Read in pages of sources, stopping at the
-    /// first page with a visible one. Each page is one statement that reads
-    /// the reference rows and the source rows together, so a source is
-    /// decided as it was when it used the media item, and one batch of item
-    /// checks ([`Self::access_batch`]: the group facts and stages read once
-    /// for the page). A page that cannot be read counts as no visible source.
-    async fn media_used_by_viewable(&self, media: &Item, user: &UserContext) -> bool {
-        const PAGE: i64 = 100;
-        let mut after = Uuid::nil();
-        loop {
-            let sources: Vec<Item> = match sqlx::query_as::<_, Item>(
-                "SELECT DISTINCT ON (s.id) s.id, s.current_revision_id, s.type, s.title, \
+    /// ([`crate::access::ItemFacts::used_by_viewable`], BG15 part 4), for each
+    /// of the media items `media`: those of them that a content item of their
+    /// own site, whose own row's values use them (an `item_reference` row on the
+    /// source's stage), shows `user`, by the item check. A `Link` to a media
+    /// item is no use of it ([`crate::content::references::not_by_link`]).
+    ///
+    /// Read in pages of sources, each page for every media item not decided
+    /// yet, so the statements do not grow with `media`. Each page is one
+    /// statement that reads the reference rows and the source rows together, so
+    /// a source is decided as it was when it used the media item, and one batch
+    /// of item checks ([`Self::access_batch`]: the group facts and stages read
+    /// once for the page). A page that cannot be read counts as no visible
+    /// source.
+    async fn media_used_by_viewable(&self, media: &[Uuid], user: &UserContext) -> HashSet<Uuid> {
+        // Sources read of one media item at a time, and of all of them, about.
+        const PAGE: usize = 100;
+        const ROWS: usize = 1_000;
+        const LEAST: usize = 4;
+        #[derive(sqlx::FromRow)]
+        struct Use {
+            used: Uuid,
+            #[sqlx(flatten)]
+            source: Item,
+        }
+        let mut found = HashSet::new();
+        // Each media item not decided yet, and the last source read of it.
+        let mut left: Vec<(Uuid, Uuid)> = media.iter().map(|id| (*id, Uuid::nil())).collect();
+        while !left.is_empty() {
+            let page = (ROWS / left.len()).clamp(LEAST, PAGE);
+            let (ids, after): (Vec<Uuid>, Vec<Uuid>) = left.iter().copied().unzip();
+            let uses: Vec<Use> = match sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT m.used, s.* FROM unnest($1::uuid[], $2::uuid[]) AS m(used, after) \
+                 JOIN item t ON t.id = m.used \
+                 CROSS JOIN LATERAL ( \
+                 SELECT DISTINCT ON (s.id) s.id, s.current_revision_id, s.type, s.title, \
                  s.author_id, s.status, s.created, s.changed, s.promote, s.sticky, s.fields, \
                  s.stage_id, s.language, s.item_group_id, s.retention_days, s.comment_mode, \
                  s.kind \
                  FROM item_reference r \
-                 JOIN item t ON t.id = r.target_id \
                  JOIN item s ON s.id = r.source_id AND s.stage_id = r.stage_id \
-                 WHERE r.target_id = $1 AND r.tenant_id = t.tenant_id \
-                   AND s.tenant_id = t.tenant_id AND s.kind = 0 AND r.source_id > $2 \
-                 ORDER BY s.id LIMIT $3",
-            )
-            .bind(media.id)
-            .bind(after)
-            .bind(PAGE)
+                 WHERE r.target_id = m.used AND r.tenant_id = t.tenant_id \
+                   AND s.tenant_id = t.tenant_id AND s.kind = 0 AND r.source_id > m.after \
+                   AND {} \
+                 ORDER BY s.id LIMIT $3) s",
+                crate::content::references::not_by_link("s", "r")
+            )))
+            .bind(&ids)
+            .bind(&after)
+            .bind(i64::try_from(page).unwrap_or(i64::MAX))
             .fetch_all(&self.inner.pool)
             .await
             {
-                Ok(rows) => rows,
+                Ok(uses) => uses,
                 Err(e) => {
-                    warn!(item_id = %media.id, error = %e, "media usage could not be read; denying");
-                    return false;
+                    warn!(error = %e, "media usage could not be read; denying");
+                    return found;
                 }
             };
-            // A source is content, so these checks never come back here.
-            if Box::pin(self.access_batch(&sources, "view", user))
-                .await
-                .into_iter()
-                .any(|allowed| allowed)
-            {
-                return true;
-            }
-            match sources.last() {
-                Some(last) if i64::try_from(sources.len()).is_ok_and(|n| n == PAGE) => {
-                    after = last.id;
+            let mut read: HashMap<Uuid, (usize, Uuid)> = HashMap::new();
+            let mut of_source: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+            let mut sources: Vec<Item> = Vec::new();
+            for Use { used, source } in uses {
+                let (rows, last) = read.entry(used).or_insert((0, Uuid::nil()));
+                *rows += 1;
+                *last = source.id.max(*last);
+                let uses = of_source.entry(source.id).or_default();
+                if uses.is_empty() {
+                    sources.push(source);
                 }
-                _ => return false,
+                uses.push(used);
+            }
+            // A source is content, so these checks never come back here.
+            let allowed = Box::pin(self.access_batch(&sources, "view", user)).await;
+            for (source, allowed) in sources.iter().zip(allowed) {
+                if allowed && let Some(uses) = of_source.get(&source.id) {
+                    found.extend(uses);
+                }
+            }
+            left = read
+                .into_iter()
+                .filter(|(id, (rows, _))| *rows == page && !found.contains(id))
+                .map(|(id, (_, last))| (id, last))
+                .collect();
+        }
+        found
+    }
+
+    /// [`Self::media_used_by_viewable`] for the media items of a batch whose
+    /// view turns on it. `None` when no more than one's does, which its own
+    /// check then reads.
+    async fn media_used_prefetch(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Option<HashSet<Uuid>> {
+        use crate::access::{
+            AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
+        };
+        if operation != "view" {
+            return None;
+        }
+        let mut facts: Option<AccessFacts> = None;
+        let mut media = Vec::new();
+        for item in items {
+            if item.kind != crate::content::kind::MEDIA_CODE {
+                continue;
+            }
+            let facts = facts.get_or_insert_with(|| AccessFacts {
+                operation: operation.to_string(),
+                viewer: ViewerFacts::of(user),
+                item: ItemFacts::of(item),
+                stage: StageFacts::live(),
+                groups: GroupAccessFacts::none(),
+                plugins: Vec::new(),
+            });
+            facts.item = ItemFacts::of(item);
+            if decide::step_bypass(facts).is_none()
+                && !crate::access::media::step_media(facts).allowed
+            {
+                media.push(item.id);
             }
         }
+        media.sort_unstable();
+        media.dedup();
+        if media.len() < 2 {
+            return None;
+        }
+        Some(self.media_used_by_viewable(&media, user).await)
     }
 
     /// [`Self::check_access`] with the group facts of the batch `item` came
@@ -4777,7 +4862,7 @@ impl ItemService {
         groups: Option<&GroupPrefetch>,
     ) -> Result<bool> {
         let facts = self
-            .gather_access_facts(item, operation, user, groups, None)
+            .gather_access_facts(item, operation, user, groups, None, None)
             .await?;
         Ok(crate::access::decide_item_access(&facts).allowed)
     }
@@ -4798,7 +4883,7 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<crate::access::AccessFacts> {
-        self.gather_access_facts(item, operation, user, None, None)
+        self.gather_access_facts(item, operation, user, None, None, None)
             .await
     }
 
@@ -4818,11 +4903,19 @@ impl ItemService {
             .group_prefetch_of(&mut conn, &refs, operation, user)
             .await;
         drop(conn);
+        let used = self.media_used_prefetch(items, operation, user).await;
         let mut all = Vec::with_capacity(items.len());
         for item in items {
             all.push(
-                self.gather_access_facts(item, operation, user, Some(&groups), Some(&stages))
-                    .await?,
+                self.gather_access_facts(
+                    item,
+                    operation,
+                    user,
+                    Some(&groups),
+                    Some(&stages),
+                    used.as_ref(),
+                )
+                .await?,
             );
         }
         Ok(all)
@@ -4835,6 +4928,7 @@ impl ItemService {
         user: &UserContext,
         groups: Option<&GroupPrefetch>,
         stages: Option<&StageView>,
+        media_used: Option<&HashSet<Uuid>>,
     ) -> Result<crate::access::AccessFacts> {
         use crate::access::{
             AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
@@ -4902,7 +4996,13 @@ impl ItemService {
         }
         if media {
             if operation == "view" && !crate::access::media::step_media(&facts).allowed {
-                facts.item.used_by_viewable = self.media_used_by_viewable(item, user).await;
+                facts.item.used_by_viewable = match media_used {
+                    Some(used) => used.contains(&item.id),
+                    None => {
+                        let used = self.media_used_by_viewable(&[item.id], user).await;
+                        used.contains(&item.id)
+                    }
+                };
             }
             return Ok(facts);
         }
@@ -6353,7 +6453,9 @@ impl ItemService {
     /// decision [`Self::check_access`] makes, with the facts that cost reads
     /// read once for the batch. The stages are read once when more than one
     /// item is off Live (one item off Live reads its own stage, as a single
-    /// check does), and the group facts of every item in at most one query.
+    /// check does), the group facts of every item in at most one query,
+    /// and which media items are used by an item `user` may view a page of uses
+    /// at a time for all of them.
     /// A decision that cannot be made denies, as `check_access`'s callers do.
     pub async fn access_batch(
         &self,
@@ -6391,10 +6493,18 @@ impl ItemService {
                 GroupPrefetch::Failed
             }
         };
+        let used = self.media_used_prefetch(items, operation, user).await;
         let mut allowed = Vec::with_capacity(items.len());
         for item in items {
             let decision = self
-                .gather_access_facts(item, operation, user, Some(&groups), stages.as_deref())
+                .gather_access_facts(
+                    item,
+                    operation,
+                    user,
+                    Some(&groups),
+                    stages.as_deref(),
+                    used.as_ref(),
+                )
                 .await
                 .map(|facts| crate::access::decide_item_access(&facts).allowed);
             allowed.push(decision.unwrap_or_else(|e| {

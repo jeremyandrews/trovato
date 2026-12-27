@@ -8,24 +8,29 @@
 //! know one shape of link only.
 //!
 //! A link to an item the viewer may not view, or to none, is taken out of the
-//! fields: nothing of it is drawn, not its own text either.
+//! fields: nothing of it is drawn, not its own text either. The JSON API shows an
+//! item's fields the same way ([`settle_items`]); a tool, whose caller may write
+//! back what it reads, and a gather, whose rows a listing settles when it draws
+//! them, get the values that are left as they are stored ([`drop_hidden`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
+use crate::content::ItemService;
 use crate::content::field_value::link_target;
-use crate::models::UrlAlias;
 use crate::models::stage::LIVE_STAGE_ID;
+use crate::models::{Item, UrlAlias};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
 /// An item a link leads to.
 #[derive(Debug)]
 struct Target {
-    /// Where it is, in the page's language.
+    /// Where it is in the page's language, behind that language's prefix, as
+    /// every other address the front end draws.
     address: String,
     /// What it is called there: the text of a link without one of its own.
     title: String,
@@ -51,6 +56,124 @@ fn link_fields(definitions: &[FieldDefinition]) -> impl Iterator<Item = &str> {
         .iter()
         .filter(|d| matches!(d.field_type, FieldType::Link))
         .map(|d| d.field_name.as_str())
+}
+
+/// The fields of each of `items` with every link to an item settled for
+/// `viewer`, in one batch for all of them.
+pub(crate) async fn settle_items(
+    state: &AppState,
+    viewer: &UserContext,
+    items: &mut [Item],
+    language: &str,
+) {
+    let types = state.content_types();
+    let definitions: Vec<Vec<FieldDefinition>> = items
+        .iter()
+        .map(|item| {
+            types
+                .get(&item.item_type)
+                .map_or_else(Vec::new, |t| t.fields)
+        })
+        .collect();
+    let mut ids = BTreeSet::new();
+    for (item, definitions) in items.iter().zip(&definitions) {
+        named(&item.fields, definitions, &mut ids);
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let targets = LinkTargets::load(state, viewer, &ids, language).await;
+    for (item, definitions) in items.iter_mut().zip(&definitions) {
+        targets.settle(&mut item.fields, definitions);
+    }
+}
+
+/// Take out of the fields of `item` every link to an item `viewer` may not
+/// view, or to none, and leave the rest as they are stored.
+pub(crate) async fn without_hidden(state: &AppState, viewer: &UserContext, item: &mut Item) {
+    let Some(definitions) = state.content_types().get(&item.item_type).map(|t| t.fields) else {
+        return;
+    };
+    let mut ids = BTreeSet::new();
+    named(&item.fields, &definitions, &mut ids);
+    if ids.is_empty() {
+        return;
+    }
+    let shown = viewable(state.items(), viewer, &ids).await;
+    drop_hidden(&mut item.fields, &definitions, &shown);
+}
+
+/// Which of the items `ids` `viewer` may view, in a fixed number of statements.
+/// None when they cannot be read.
+pub(crate) async fn viewable(
+    items: &ItemService,
+    viewer: &UserContext,
+    ids: &BTreeSet<Uuid>,
+) -> HashSet<Uuid> {
+    shown_items(items, viewer, ids)
+        .await
+        .into_iter()
+        .map(|item| item.id)
+        .collect()
+}
+
+/// Take out of `fields` every link to an item that is not in `shown`.
+pub(crate) fn drop_hidden(
+    fields: &mut Value,
+    definitions: &[FieldDefinition],
+    shown: &HashSet<Uuid>,
+) {
+    each_link(fields, definitions, |value| {
+        link_target(value).is_none_or(|id| shown.contains(&id))
+    });
+}
+
+/// The items `ids` that `viewer` may view.
+async fn shown_items(items: &ItemService, viewer: &UserContext, ids: &BTreeSet<Uuid>) -> Vec<Item> {
+    // The page is drawn again when one of them changes, one that is not shown
+    // now included.
+    for id in ids {
+        crate::edge_cache::tags::record_item(*id);
+    }
+    let ids: Vec<Uuid> = ids.iter().copied().collect();
+    let found = match items.load_many(&ids).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load the items links name");
+            return Vec::new();
+        }
+    };
+    let allowed = items.access_batch(&found, "view", viewer).await;
+    found
+        .into_iter()
+        .zip(allowed)
+        .filter_map(|(item, allowed)| allowed.then_some(item))
+        .collect()
+}
+
+/// Give each value of the `Link` fields of `fields` to `keep`, and take out
+/// those it says no to.
+fn each_link(
+    fields: &mut Value,
+    definitions: &[FieldDefinition],
+    keep: impl Fn(&mut Value) -> bool,
+) {
+    let Some(fields) = fields.as_object_mut() else {
+        return;
+    };
+    for name in link_fields(definitions) {
+        let kept = match fields.get_mut(name) {
+            Some(Value::Array(values)) if !values.is_empty() => {
+                values.retain_mut(&keep);
+                !values.is_empty()
+            }
+            Some(Value::Array(_)) | None => continue,
+            Some(value) => keep(value),
+        };
+        if !kept {
+            fields.remove(name);
+        }
+    }
 }
 
 /// `fields` with every link to an item settled for `viewer`, `None` when they
@@ -89,25 +212,7 @@ impl LinkTargets {
         if ids.is_empty() {
             return Self::default();
         }
-        // The page is drawn again when one of them changes, one that is not
-        // shown now included.
-        for id in ids {
-            crate::edge_cache::tags::record_item(*id);
-        }
-        let ids: Vec<Uuid> = ids.iter().copied().collect();
-        let items = match state.items().load_many(&ids).await {
-            Ok(items) => items,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to load the items links name");
-                return Self::default();
-            }
-        };
-        let allowed = state.items().access_batch(&items, "view", viewer).await;
-        let shown: Vec<_> = items
-            .into_iter()
-            .zip(allowed)
-            .filter_map(|(item, allowed)| allowed.then_some(item))
-            .collect();
+        let shown = shown_items(state.items(), viewer, ids).await;
         if shown.is_empty() {
             return Self::default();
         }
@@ -135,6 +240,7 @@ impl LinkTargets {
                     HashMap::new()
                 });
         }
+        let prefix = state.languages().prefix(language);
         Self(
             shown
                 .into_iter()
@@ -146,6 +252,7 @@ impl LinkTargets {
                         .filter(|title| !title.is_empty())
                         .unwrap_or(item.title);
                     let address = aliases.remove(&source).unwrap_or(source);
+                    let address = format!("{prefix}{address}");
                     (item.id, Target { address, title })
                 })
                 .collect(),
@@ -155,22 +262,7 @@ impl LinkTargets {
     /// Give each link of `fields` to an item its address, and a text when it has
     /// none, and take out each link to an item that is not shown.
     pub(crate) fn settle(&self, fields: &mut Value, definitions: &[FieldDefinition]) {
-        let Some(fields) = fields.as_object_mut() else {
-            return;
-        };
-        for name in link_fields(definitions) {
-            let keep = match fields.get_mut(name) {
-                Some(Value::Array(values)) => {
-                    values.retain_mut(|value| self.settle_one(value));
-                    !values.is_empty()
-                }
-                Some(value) => self.settle_one(value),
-                None => continue,
-            };
-            if !keep {
-                fields.remove(name);
-            }
-        }
+        each_link(fields, definitions, |value| self.settle_one(value));
     }
 
     /// Settle one value, saying whether there is still a link to draw.

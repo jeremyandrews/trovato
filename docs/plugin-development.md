@@ -955,12 +955,24 @@ What a plugin sees of it:
 - `item.fields` in a tap payload and in `get-item` holds the value as it is
   stored, with `target_item`. A plugin that reads `uri` finds none in such a
   value, and treats it as it treats an empty one.
-- A template and a gather row get the value with its `uri` filled in, and no
-  value when the viewer may not see the item.
+- The title in that value is for the people who may see the item. Ask `get-item`
+  for the item before printing either.
+- A template that draws an item, and a listing that draws its rows with a
+  display, get the value with its `uri` filled in, and no value when the viewer
+  may not see the item. The raw rows of a gather (its JSON, and a query a plugin
+  runs) have no value then either, and hold any other as it is stored, with
+  `target_item`.
+- The JSON API answers with the `uri` filled in, and leaves the field out when
+  the caller may not see the item. The tools leave it out too, and give the
+  others as they are stored, so that a caller can write back what it read.
 - `save-item` accepts it wherever it accepts a `uri`. A value with both keys, or
   naming an item that is not on the site, is refused with an error for the field.
 - The item is in the item reference index, as the target of a `Reference` field
-  is.
+  is. A link to a media item does not count as showing it: the media item stays
+  as visible as it was.
+- Search does not index the title of such a link, because one index serves
+  every visitor. The title of a link with a `uri` is indexed as before.
+- A list holding one such link is stored as the link.
 
 This is an addition: every value with a `uri` works as before.
 

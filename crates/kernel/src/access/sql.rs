@@ -424,7 +424,7 @@ fn link_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(Stri
 
 /// "Used by an item the viewer may view" over the `item` row (a media row):
 /// a content item of the row's own site, on Live and in no group, whose Live
-/// values use it (an `item_reference` row) and which the content rule admits
+/// values use it (an `item_reference` row, not by a `Link`) and which the content rule admits
 /// to the viewer. `None` when the content rule admits no source. The item
 /// check also counts a source a group or a stage other than Live opens to the
 /// viewer ([`super::ItemFacts::used_by_viewable`]); this one leaves those to
@@ -445,7 +445,8 @@ pub fn used_by_viewable_sql(viewer: &ViewerFacts, author_param: &str) -> Option<
              AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = src.type) \
              AND NOT EXISTS (SELECT 1 FROM group_relationship gc WHERE gc.target_type = 'item' \
              AND gc.target_id = src.id AND gc.kind = 'content') \
-             AND {source_rule})"
+             AND {by_value} AND {source_rule})",
+            by_value = crate::content::references::not_by_link("src", "r"),
         ),
         reads_author,
     ))

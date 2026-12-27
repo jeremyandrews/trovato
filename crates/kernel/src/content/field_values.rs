@@ -416,7 +416,9 @@ pub async fn check_link_targets(
 /// item stored on its own by a config storage, and a translation. A field of
 /// addresses alone is left as it is, whatever it holds, as these writes always
 /// left it: it is judged when it is shown. `previous` and `known` are as for
-/// [`check_field_values`] and [`check_link_targets`].
+/// [`check_field_values`] and [`check_link_targets`]. Returns the links that
+/// passed as `known` alone, not looked up: the caller checks them once the items
+/// are there.
 ///
 /// # Errors
 ///
@@ -427,7 +429,7 @@ pub async fn check_links(
     definitions: &[FieldDefinition],
     previous: Option<&Value>,
     known: &std::collections::HashSet<Uuid>,
-) -> Result<()> {
+) -> Result<Vec<LinkTarget>> {
     let links: Vec<FieldDefinition> = definitions
         .iter()
         .filter(|d| matches!(d.field_type, FieldType::Link))
@@ -443,7 +445,7 @@ pub async fn check_links(
         .cloned()
         .collect();
     if links.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let kinds = FieldKinds::default();
     crate::content::field_value::canonicalize_field_values(fields, &links, previous, &kinds);
@@ -451,7 +453,10 @@ pub async fn check_links(
     let targets = link_targets(fields, &links, previous);
     errors.extend(check_link_targets(conn, &targets, known).await?);
     if errors.is_empty() {
-        Ok(())
+        Ok(targets
+            .into_iter()
+            .filter(|t| known.contains(&t.item))
+            .collect())
     } else {
         Err(InvalidFieldValues(errors).into())
     }

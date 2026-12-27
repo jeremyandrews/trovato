@@ -3306,12 +3306,19 @@ async fn get_item_api(
     let user = get_user_context(&session, &state).await;
     require_access_content(&user)?;
     let stage = super::helpers::viewer_stage(&state, &user, &session).await;
-    let item = state
+    let mut item = state
         .items()
         .load_for_view_filtered_in(id, &user, "view", stage)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;
+    crate::display::link_targets::settle_items(
+        &state,
+        &user,
+        std::slice::from_mut(&mut item),
+        &state.default_language(),
+    )
+    .await;
 
     // Check if we should include author
     let include_author = query
@@ -3399,10 +3406,17 @@ async fn list_items_api(
     // (accurate access-aware totals for those are the gather over-fetch
     // layer's concern, Story 3.4).
     let page_len = items.len();
-    let items = state
+    let mut items = state
         .items()
         .filter_page_for_view(items, &user, "view", page_len)
         .await;
+    crate::display::link_targets::settle_items(
+        &state,
+        &user,
+        &mut items,
+        &state.default_language(),
+    )
+    .await;
 
     // Optionally load authors
     let mut author_cache: std::collections::HashMap<Uuid, AuthorResponse> =

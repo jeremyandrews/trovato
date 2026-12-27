@@ -280,6 +280,9 @@ impl ListedKinds {
     /// allows `viewer`: they see every media item, and they may change the
     /// site's menus.
     fn exact_for(self, viewer: &UserContext) -> bool {
+        if self == Self::default() {
+            return true;
+        }
         let facts = ViewerFacts::of(viewer);
         (!self.media || crate::access::media::sees_all_media(&facts))
             && (!self.links

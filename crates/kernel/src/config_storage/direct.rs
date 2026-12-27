@@ -26,6 +26,16 @@ use crate::models::{
     UpdateTag, UrlAlias,
 };
 
+/// What [`DirectConfigStorage`] knows of the items an import is saving.
+#[derive(Default)]
+struct ComingItems {
+    /// All of them. Behind an `Arc`, so each save reads them without a copy.
+    ids: Arc<std::collections::HashSet<Uuid>>,
+    /// The links stored so far to one of them that was not looked up, each with
+    /// the item it is in.
+    unchecked: Vec<(Uuid, crate::content::field_values::LinkTarget)>,
+}
+
 /// Direct database implementation of ConfigStorage.
 ///
 /// This implementation executes SQL directly against the database.
@@ -56,7 +66,7 @@ pub struct DirectConfigStorage {
     /// The items the import running now brings, which their links may name before
     /// they are stored. Of one import, which forgets its own when it ends
     /// (`forget_items`). Shared by every clone.
-    coming_items: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+    coming_items: Arc<std::sync::Mutex<ComingItems>>,
     /// Where the themes are, for what each one offers. Without them only the
     /// stock theme's settings are checked against its options.
     themes_dirs: Vec<std::path::PathBuf>,
@@ -211,6 +221,13 @@ pub(super) async fn item_refusal(
 }
 
 impl DirectConfigStorage {
+    /// What the import running now brings.
+    fn coming(&self) -> std::sync::MutexGuard<'_, ComingItems> {
+        self.coming_items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Create a new DirectConfigStorage with a database connection pool.
     pub fn new(pool: PgPool) -> Self {
         Self {
@@ -1725,12 +1742,8 @@ impl DirectConfigStorage {
             .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
         let (definitions, _, _, _) =
             crate::content::file_refs::load_type_checks(&mut tx, written_type).await?;
-        let coming = self
-            .coming_items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        crate::content::field_values::check_links(
+        let coming = Arc::clone(&self.coming().ids);
+        let unchecked = crate::content::field_values::check_links(
             &mut tx,
             &mut fields,
             &definitions,
@@ -1887,6 +1900,11 @@ impl DirectConfigStorage {
         )
         .await?;
         tx.commit().await.context("failed to commit item import")?;
+        if !unchecked.is_empty() {
+            self.coming()
+                .unchecked
+                .extend(unchecked.into_iter().map(|link| (item.id, link)));
+        }
 
         // The alias the item's type pattern gives it, as every other item write
         // does. Aliases import before items, so an item the set brings an alias
@@ -2671,17 +2689,36 @@ impl ConfigStorage for DirectConfigStorage {
     }
 
     fn expect_items(&self, items: &[Uuid]) {
-        self.coming_items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(items);
+        Arc::make_mut(&mut self.coming().ids).extend(items);
+    }
+
+    async fn missing_links(
+        &self,
+        items: &[Uuid],
+    ) -> Result<Vec<(Uuid, crate::content::field_values::LinkTarget)>> {
+        let items: std::collections::HashSet<&Uuid> = items.iter().collect();
+        let mut links: Vec<(Uuid, crate::content::field_values::LinkTarget)> = self
+            .coming()
+            .unchecked
+            .iter()
+            .filter(|(item, _)| items.contains(item))
+            .cloned()
+            .collect();
+        if links.is_empty() {
+            return Ok(links);
+        }
+        let targets: Vec<Uuid> = links.iter().map(|(_, link)| link.item).collect();
+        let mut conn = self.pool.acquire().await?;
+        let there = crate::content::field_values::linkable_items(&mut conn, &targets).await?;
+        links.retain(|(_, link)| !there.contains(&link.item));
+        Ok(links)
     }
 
     fn forget_items(&self, items: &[Uuid]) {
-        self.coming_items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|id| !items.contains(id));
+        let items: std::collections::HashSet<&Uuid> = items.iter().collect();
+        let mut coming = self.coming();
+        Arc::make_mut(&mut coming.ids).retain(|id| !items.contains(id));
+        coming.unchecked.retain(|(item, _)| !items.contains(item));
     }
 
     async fn prepare_taps(&self) -> Result<()> {

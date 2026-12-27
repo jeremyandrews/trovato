@@ -626,9 +626,9 @@ pub(super) fn build_tree<R: Requested + ?Sized>(
     root: Option<&str>,
     requested: &R,
 ) -> Vec<MenuTreeLink> {
-    fn level<R: Requested + ?Sized>(
-        nodes: &[TreeNode],
-        parent: Option<&str>,
+    fn level<'a, R: Requested + ?Sized>(
+        under: &HashMap<Option<&'a str>, Vec<&'a TreeNode>>,
+        parent: Option<&'a str>,
         requested: &R,
         depth: usize,
     ) -> Vec<MenuTreeLink> {
@@ -636,18 +636,24 @@ pub(super) fn build_tree<R: Requested + ?Sized>(
         if depth > MAX_DEPTH {
             return Vec::new();
         }
-        nodes
-            .iter()
-            .filter(|node| node.parent.as_deref() == parent)
+        under
+            .get(&parent)
+            .into_iter()
+            .flatten()
             .map(|node| MenuTreeLink {
                 title: node.title.clone(),
                 path: node.path.clone(),
                 active: requested.is_active(&node.path),
-                children: level(nodes, Some(&node.key), requested, depth + 1),
+                children: level(under, Some(&node.key), requested, depth + 1),
             })
             .collect()
     }
-    level(nodes, root, requested, 0)
+    // Grouped once, so a menu costs what it holds and not its square.
+    let mut under: HashMap<Option<&str>, Vec<&TreeNode>> = HashMap::new();
+    for node in nodes {
+        under.entry(node.parent.as_deref()).or_default().push(node);
+    }
+    level(&under, root, requested, 0)
 }
 
 /// Config links as trees, one per menu name, leaving out hidden links and

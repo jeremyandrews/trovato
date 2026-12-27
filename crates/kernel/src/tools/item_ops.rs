@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::builtin::{ItemOut, internal, item_error};
+use super::builtin::{ItemOut, as_shown, internal, item_error};
 use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
@@ -81,10 +81,7 @@ async fn set_status(ctx: &ToolContext, id: Uuid, status: i16) -> Result<ItemOut,
         .await
         .map_err(|e| item_error(e, id))?
         .ok_or_else(|| item_not_found(id))?;
-    ctx.state
-        .items()
-        .filter_item_fields(&mut item, &ctx.user, "view")
-        .await;
+    as_shown(ctx, &mut item).await;
     out(&item)
 }
 
@@ -173,10 +170,7 @@ fn item_revert() -> Tool {
                 .revert_to_revision(input.id, input.revision_id, &ctx.user)
                 .await
                 .map_err(|e| revert_error(e, input.id))?;
-            ctx.state
-                .items()
-                .filter_item_fields(&mut item, &ctx.user, "view")
-                .await;
+            as_shown(&ctx, &mut item).await;
             out(&item)
         },
     )
@@ -312,10 +306,7 @@ fn item_clone() -> Tool {
                         item_error(e, input.id)
                     }
                 })?;
-            ctx.state
-                .items()
-                .filter_item_fields(&mut item, &ctx.user, "view")
-                .await;
+            as_shown(&ctx, &mut item).await;
             out(&item)
         },
     )

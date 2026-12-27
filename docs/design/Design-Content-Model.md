@@ -437,7 +437,9 @@ deletes its rows. It is a lookup index, rebuildable from the fields, never a
 second source of truth (`content::references`). Its rows come
 from `RecordReference` fields, and from `File` fields and `/files/` paths
 embedded in any text (through the media item that owns the file); `Media` and
-A `Link` value that names an item (`target_item`) is indexed too.
+A `Link` value that names an item (`target_item`) is indexed too. Its row
+does not open a media item to the people who see the page, as the row of a
+`File` field does: a link shows nothing of what it leads to.
 
 **What a row means.** A reference value is a uuid string, `{"target_id": …}`
 or `{"value": …}`, or a list of those; each names one target. A row is

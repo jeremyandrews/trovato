@@ -2334,6 +2334,7 @@ impl GatherService {
                     self.resolve_row_authors(&mut rows, &row_items, &viewer)
                         .await;
                     self.resolve_row_files(&mut rows, &row_items, &viewer).await;
+                    self.drop_hidden_links(&mut rows, &row_items, &viewer).await;
                 }
                 Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
                     self.resolve_term_row_urls(&mut rows, &term_projection, stage_ids, context)
@@ -2588,6 +2589,65 @@ impl GatherService {
                 && !object.contains_key("files")
             {
                 object.insert("files".to_string(), serde_json::Value::Object(by_field));
+            }
+        }
+    }
+
+    /// Take out of each row the links to items `viewer` may not view: the
+    /// `Link` values of its own item's type in `fields`, and a column that is
+    /// such a value on its own, which is its JSON as text whatever the gather
+    /// calls it. The others stay
+    /// as they are stored; whatever draws the row gives them their address
+    /// ([`crate::display::link_targets`]). No statement when no row has one.
+    async fn drop_hidden_links(
+        &self,
+        rows: &mut [serde_json::Value],
+        row_items: &[access::RowItem],
+        viewer: &UserContext,
+    ) {
+        use crate::display::link_targets;
+
+        let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
+            return;
+        };
+        let mut link_fields: HashMap<&str, Vec<trovato_sdk::types::FieldDefinition>> =
+            HashMap::new();
+        let mut named = std::collections::BTreeSet::new();
+        for (row, item) in rows.iter().zip(row_items) {
+            if !link_fields.contains_key(item.item_type.as_str()) {
+                let mut fields = types
+                    .get_or_load(&item.item_type)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|def| def.fields)
+                    .unwrap_or_default();
+                fields.retain(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link));
+                link_fields.insert(&item.item_type, fields);
+            }
+            let fields = &link_fields[item.item_type.as_str()];
+            if !fields.is_empty()
+                && let Some(columns) = row.as_object()
+            {
+                named.extend(columns.values().filter_map(link_column));
+            }
+            if let Some(whole) = row.get("fields") {
+                link_targets::named(whole, fields, &mut named);
+            }
+        }
+        if named.is_empty() {
+            return;
+        }
+        let shown = link_targets::viewable(items, viewer, &named).await;
+        for (row, item) in rows.iter_mut().zip(row_items) {
+            let fields = &link_fields[item.item_type.as_str()];
+            if !fields.is_empty()
+                && let Some(columns) = row.as_object_mut()
+            {
+                columns.retain(|_, value| link_column(value).is_none_or(|id| shown.contains(&id)));
+            }
+            if let Some(whole) = row.get_mut("fields") {
+                link_targets::drop_hidden(whole, fields, &shown);
             }
         }
     }
@@ -5840,6 +5900,16 @@ fn json_value_to_string(v: &serde_json::Value) -> Option<String> {
         serde_json::Value::Null => None,
         other => Some(other.to_string()),
     }
+}
+
+/// The item a column of a row names that is one `Link` value on its own, the
+/// value's JSON as text.
+fn link_column(value: &serde_json::Value) -> Option<Uuid> {
+    let text = value.as_str()?;
+    if !text.contains("\"target_item\"") {
+        return None;
+    }
+    crate::content::field_value::link_target(&serde_json::from_str(text).ok()?)
 }
 
 /// The `id` of a gather row, as a string, when it has one.

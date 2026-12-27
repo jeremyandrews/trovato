@@ -21,9 +21,9 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex, Once};
 
 use axum::body::to_bytes;
-use axum::http::StatusCode;
+use axum::http::{Request, StatusCode, header};
 use common::own_site::{OwnSite, host_app, own_site};
-use common::{TestApp, defer_cleanup, run_test};
+use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::config_storage::yaml as config_yaml;
@@ -40,7 +40,11 @@ use trovato_kernel::models::{CreateItem, Item, UpdateItem};
 use trovato_kernel::services::menu_edit::{self, MenuError};
 use trovato_kernel::services::site_menu;
 use trovato_kernel::tap::UserContext;
+use trovato_kernel::tools::{self, Channel, Mode, Principal};
 use uuid::Uuid;
+
+/// The patterns addresses are made by, which the network has one set of.
+static PATHAUTO: common::SiteLock = common::SiteLock::new("pathauto_patterns");
 
 /// The end of the migration's file name; its number may change on a merge.
 const MIGRATION: &str = "_menu_link_items.sql";
@@ -102,11 +106,12 @@ struct Site {
 async fn site(label: &str) -> Site {
     let app = host_app();
     let own = own_site(label).await;
-    let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE tenant_id = $1 LIMIT 1")
-        .bind(own.tenant)
-        .fetch_one(&app.db)
-        .await
-        .expect("the site's owner");
+    let owner: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE tenant_id = $1 AND name = 'owner'")
+            .bind(own.tenant)
+            .fetch_one(&app.db)
+            .await
+            .expect("the site's owner");
     let post = post_type(app).await;
     Site { own, owner, post }
 }
@@ -233,6 +238,40 @@ impl Site {
         let (status, html) = self.page(&format!("/item/{id}")).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         html
+    }
+
+    /// A page of the site as its owner gets it, signed in.
+    async fn owners_page(&self, path: &str) -> String {
+        const PASSWORD: &str = "test-password-123";
+        let app = host_app();
+        trovato_kernel::models::User::update_password(&app.db, self.owner, PASSWORD)
+            .await
+            .expect("set the owner's password");
+        let ip = common::test_ip_for(&Uuid::now_v7().to_string());
+        let request = |builder: axum::http::request::Builder, body: String| {
+            builder
+                .header(header::HOST, &self.own.host)
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", &ip)
+                .body(axum::body::Body::from(body))
+                .expect("a request")
+        };
+        let signed_in = app
+            .request(request(
+                Request::post("/user/login/json"),
+                json!({ "username": "owner", "password": PASSWORD }).to_string(),
+            ))
+            .await;
+        assert_eq!(signed_in.status(), StatusCode::OK, "sign the owner in");
+        let cookies = extract_cookies(&signed_in);
+        let response = app
+            .request_with_cookies(request(Request::get(path), String::new()), &cookies)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("read the page");
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Make an empty menu of the site.
@@ -400,8 +439,358 @@ fn a_link_field_that_names_an_item_prints_its_current_address() {
         site.alias(target.id, "it", &italian).await;
         let (status, html) = site.page(&format!("/it/item/{}", titled.id)).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(html.contains(&format!("href=\"{italian}\"")), "{html}");
+        let address = format!("/it{italian}");
+        assert!(html.contains(&format!("href=\"{address}\"")), "{html}");
         assert!(!html.contains(&second), "{html}");
+        // Followed as it is written, by a visitor nothing is known of.
+        let (status, html) = site.page(&address).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("<html lang=\"it\""), "{html}");
+        assert!(html.contains("The target of it"), "{html}");
+
+        // And one that has no address in the language.
+        let plain = site.post("Plain", 1, json!({})).await.expect("a target");
+        let third = format!("/third-{tag}");
+        site.alias(plain.id, "en", &third).await;
+        let post = site
+            .post("Third", 1, json!({ "field_link": to_item(plain.id) }))
+            .await
+            .expect("a post with a link");
+        let (_, html) = site.page(&format!("/it/item/{}", post.id)).await;
+        let address = format!("/it{third}");
+        assert!(html.contains(&format!("href=\"{address}\"")), "{html}");
+        let (status, html) = site.page(&address).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("<html lang=\"it\""), "{html}");
+    });
+}
+
+/// The JSON API and the tools that read an item show no link to an item the
+/// viewer may not see, and the API gives one they may its address.
+#[test]
+fn the_api_and_the_tools_show_no_link_to_a_hidden_item() {
+    run_test(async {
+        let site = site("bg15s-api").await;
+        let target = site.post("Target", 0, json!({})).await.expect("a draft");
+        let address = format!("/api-{}", suffix());
+        site.alias(target.id, "en", &address).await;
+        let link = json!({ "target_item": target.id, "title": "Follow me" });
+        let post = site
+            .post("Points", 1, json!({ "field_link": link }))
+            .await
+            .expect("a post with a link");
+        let paths = [
+            format!("/api/v1/item/{}", post.id),
+            format!("/api/v1/items?type={}", site.post),
+        ];
+        for path in &paths {
+            let (status, body) = site.page(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert!(body.contains(&post.id.to_string()), "{path}: {body}");
+            assert!(!body.contains(&target.id.to_string()), "{path}: {body}");
+            assert!(!body.contains("Follow me"), "{path}: {body}");
+        }
+        // The rows a gather answers with, as its JSON has them: the link of each
+        // item, the whole `fields` or the field on its own.
+        let gathered = async || {
+            let mut links = Vec::new();
+            for columns in [json!([]), json!([{ "field_name": "fields.field_link" }])] {
+                let definition = json!({
+                    "base_table": "item", "item_type": site.post, "fields": columns,
+                    "sorts": [{ "field": "title", "direction": "desc" }],
+                });
+                let result = site
+                    .own
+                    .within(host_app().state.gather().execute_definition(
+                        &serde_json::from_value(definition).expect("a gather"),
+                        &Default::default(),
+                        1,
+                        Default::default(),
+                        LIVE_STAGE_ID,
+                        &trovato_kernel::gather::QueryContext {
+                            viewer: Some(visitor()),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .expect("run the gather");
+                let rows: Vec<Value> = result
+                    .items
+                    .iter()
+                    .map(|row| {
+                        let whole = row.pointer("/fields/field_link").cloned();
+                        // On its own a field is its JSON as text.
+                        let own = row.get("field_link").and_then(Value::as_str);
+                        let own = own.map(|text| serde_json::from_str(text).expect("JSON"));
+                        whole.or(own).unwrap_or_default()
+                    })
+                    .collect();
+                if !links.is_empty() {
+                    assert_eq!(links, rows, "{columns}");
+                }
+                links = rows;
+            }
+            links
+        };
+        assert_eq!(gathered().await, [json!(null)]);
+        let got = async || {
+            site.own
+                .within(tools::invoke(
+                    &host_app().state,
+                    &Principal::session(site.owner),
+                    Channel::Api,
+                    "item_get",
+                    json!({ "id": post.id }),
+                    Mode::Execute,
+                ))
+                .await
+                .expect("item_get")
+                .into_value()
+        };
+
+        site.set_status(target.id, 1).await;
+        for path in &paths {
+            let (_, body) = site.page(path).await;
+            let body: Value = serde_json::from_str(&body).expect("JSON");
+            let listed = body["data"].as_array().or(body["items"].as_array());
+            let item = listed.map_or(&body, |items| {
+                let item = items.iter().find(|item| item["id"] == json!(post.id));
+                item.expect("the post")
+            });
+            assert_eq!(
+                item["fields"]["field_link"],
+                json!({ "uri": address, "title": "Follow me" }),
+                "{path}"
+            );
+        }
+        assert_eq!(gathered().await, [json!(null), link.clone()], "a shown one");
+        // A tool's caller may write it back, so it is as it is stored.
+        assert_eq!(got().await["fields"]["field_link"], link);
+
+        site.own
+            .within(
+                host_app()
+                    .state
+                    .items()
+                    .delete(target.id, &admin(site.owner)),
+            )
+            .await
+            .expect("delete the target");
+        assert_eq!(got().await["fields"], json!({}));
+    });
+}
+
+/// No search index holds the text of a link to an item: one index serves every
+/// visitor, and the item may be hidden from some. The text of a link to an
+/// address is searched.
+#[test]
+fn the_text_of_a_link_to_an_item_is_not_searched() {
+    run_test(async {
+        let site = site("bg15s-words").await;
+        let app = host_app();
+        let hidden = site.post("Target", 0, json!({})).await.expect("a draft");
+        let (secret, plain) = (format!("zs{}", suffix()), format!("zp{}", suffix()));
+        let to_hidden = site
+            .post(
+                "Points",
+                1,
+                json!({ "field_link": { "target_item": hidden.id, "title": secret } }),
+            )
+            .await
+            .expect("a post with a link");
+        let to_address = site
+            .post(
+                "Leads",
+                1,
+                json!({ "field_link": { "uri": "/about", "title": plain } }),
+            )
+            .await
+            .expect("a post with an address");
+        let documents = site
+            .own
+            .within(async {
+                trovato_kernel::cron::indexable_documents(&app.db, app.state.items())
+                    .await
+                    .expect("the search index's documents")
+            })
+            .await;
+        let holding = |word: &str| {
+            documents
+                .iter()
+                .map(|document| format!("{document:?}"))
+                .filter(|document| document.contains(word))
+                .count()
+        };
+        assert_eq!((holding(&secret), holding(&plain)), (0, 1));
+        for (id, word, found) in [
+            (to_hidden.id, &secret, false),
+            (to_address.id, &plain, true),
+        ] {
+            let matches: bool = sqlx::query_scalar(
+                "SELECT search_vector @@ plainto_tsquery('english', $2) FROM item WHERE id = $1",
+            )
+            .bind(id)
+            .bind(word)
+            .fetch_one(&app.db)
+            .await
+            .expect("read the vector");
+            assert_eq!(matches, found, "{word}");
+        }
+    });
+}
+
+/// A media item of the test's own type, published, with a file.
+async fn media(site: &Site) -> (Item, Uuid) {
+    let app = host_app();
+    let media_type = format!("bg15s_media_{}", suffix());
+    let (pool, owned) = (app.db.clone(), media_type.clone());
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM file_managed WHERE media_id IN (SELECT id FROM item WHERE type = $1)",
+            "DELETE FROM item WHERE type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+        }
+    });
+    sqlx::query(
+        "INSERT INTO item_type (type, label, plugin, settings, kind) \
+         VALUES ($1, 'Media', 'core', '{\"fields\": []}', 'media')",
+    )
+    .bind(&media_type)
+    .execute(&app.db)
+    .await
+    .expect("a media type");
+    let mut input = site.post_input("A picture", 1, json!({}));
+    input.item_type = media_type;
+    // Somebody else's.
+    input.author_id = Uuid::nil();
+    let item = site
+        .own
+        .within(Item::create(&app.db, input))
+        .await
+        .expect("a media item");
+    let file = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+         created, changed, tenant_id, media_id) \
+         VALUES ($1, $2, 'a.png', $3, 'image/png', 1, 1, 0, 0, $4, $5)",
+    )
+    .bind(file)
+    .bind(Uuid::nil())
+    .bind(format!("local://bg15s/{file}.png"))
+    .bind(site.own.tenant)
+    .bind(item.id)
+    .execute(&app.db)
+    .await
+    .expect("its file");
+    (item, file)
+}
+
+/// A link to a media item is no use of it: whoever may write a page cannot open
+/// a picture of somebody else's by linking to it, neither the item nor its file,
+/// and the link itself stays hidden. A field that shows the picture opens both.
+#[test]
+fn a_link_to_a_media_item_opens_it_to_nobody() {
+    run_test(async {
+        let site = site("bg15s-media").await;
+        let app = host_app();
+        let (picture, file) = media(&site).await;
+        let post = site
+            .post(
+                "Points",
+                1,
+                json!({ "field_link": { "target_item": picture.id, "title": "Follow me" } }),
+            )
+            .await
+            .expect("a post with a link");
+        assert_eq!(
+            site.references(post.id).await,
+            [("field_link".to_string(), picture.id)]
+        );
+        // Whether a listing's rule, the check and the file's say `viewer` may
+        // see it.
+        let seen = async |viewer: &UserContext| {
+            let checked = site.may(&picture, "view", viewer).await;
+            site.own
+                .within(async {
+                    let facts = trovato_kernel::access::ViewerFacts::of(viewer);
+                    let rule =
+                        trovato_kernel::access::sql::site_rule_sql(&facts, "view", &[], "$2");
+                    let listed: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT {} FROM item WHERE id = $1 AND $2::uuid IS NOT DISTINCT FROM $2",
+                        rule.as_sql()
+                    )))
+                    .bind(picture.id)
+                    .bind(viewer.id)
+                    .fetch_one(&app.db)
+                    .await
+                    .expect("run the rule");
+                    let served = app
+                        .state
+                        .items()
+                        .servable_files_by_id(&[file], str::to_string, viewer)
+                        .await
+                        .expect("decide the file");
+                    (checked, listed, served.contains_key(&file))
+                })
+                .await
+        };
+        for viewer in [visitor(), editor(site.owner)] {
+            assert_eq!(seen(&viewer).await, (false, false, false));
+        }
+        assert!(!site.item_page(post.id).await.contains("Follow me"));
+
+        sqlx::query(
+            "INSERT INTO item_reference \
+             (target_id, source_id, field, stage_id, source_live_published, tenant_id) \
+             VALUES ($1, $2, 'field_image', $3, TRUE, $4)",
+        )
+        .bind(picture.id)
+        .bind(post.id)
+        .bind(LIVE_STAGE_ID)
+        .bind(site.own.tenant)
+        .execute(&app.db)
+        .await
+        .expect("a field that shows it");
+        for viewer in [visitor(), editor(site.owner)] {
+            assert_eq!(seen(&viewer).await, (true, true, true));
+        }
+        assert!(site.item_page(post.id).await.contains("Follow me"));
+    });
+}
+
+/// A list of one link to an item is that link, stored as one: in the index, in
+/// the menu and to the rule that hides it.
+#[test]
+fn a_list_of_one_link_to_an_item_is_stored_as_the_link() {
+    run_test(async {
+        let site = site("bg15s-one").await;
+        site.menu("side").await;
+        let target = site.post("Target", 1, json!({})).await.expect("a post");
+        let list = json!([to_item(target.id)]);
+        let post = site
+            .post("Post", 1, json!({ "field_link": list }))
+            .await
+            .expect("a post with a list of one");
+        let link = site
+            .link(new_link("side", "Link", list))
+            .await
+            .expect("a menu link with a list of one");
+        for (item, field) in [(&post, "field_link"), (&link, "link")] {
+            assert_eq!(item.fields[field], to_item(target.id));
+            assert_eq!(
+                site.references(item.id).await,
+                [(field.to_string(), target.id)]
+            );
+        }
+        let path = format!("/item/{}", target.id);
+        let tree = site.tree("side", "en", &visitor()).await;
+        assert_eq!(drawn(&tree), [("Link", path.as_str())]);
+        assert!(site.may(&link, "view", &visitor()).await);
+        site.set_status(target.id, 0).await;
+        assert!(site.tree("side", "en", &visitor()).await.is_empty());
+        assert!(!site.may(&link, "view", &visitor()).await);
     });
 }
 
@@ -664,6 +1053,60 @@ fn an_import_may_link_to_an_item_a_later_record_brings() {
     });
 }
 
+/// A config set may link to an item a later file holds. When that file fails,
+/// the item with the link is left without it, and the import says so for both.
+#[test]
+fn a_config_import_leaves_no_link_to_an_item_that_did_not_come() {
+    run_test(async {
+        let site = site("bg15s-set").await;
+        let app = host_app();
+        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+        let dir = tempfile::tempdir().expect("a directory");
+        let write = |id: Uuid, item_type: &str, fields: Value| {
+            let entity = json!({
+                "id": id, "type": item_type, "title": "Set", "status": 1, "fields": fields,
+            });
+            std::fs::write(
+                dir.path().join(format!("item.{id}.yml")),
+                entity.to_string(),
+            )
+            .expect("write the set");
+        };
+        let import = async || {
+            site.own
+                .within(async {
+                    let storage = DirectConfigStorage::new(app.db.clone());
+                    config_yaml::import_config(&storage, &app.db, dir.path(), false).await
+                })
+                .await
+        };
+        write(first, &site.post, json!({ "field_link": to_item(second) }));
+        // A menu link names no menu in a file, which only its save finds out.
+        write(second, MENU_LINK_TYPE, json!({ "link": { "uri": "/x" } }));
+        let told = format!("{:#}", import().await.expect_err("one file fails"));
+        for id in [first, second] {
+            assert!(told.contains(&format!("item.{id}.yml")), "{told}");
+        }
+        let stored: Vec<(Uuid, Value)> =
+            sqlx::query_as("SELECT id, fields FROM item WHERE type = $1")
+                .bind(&site.post)
+                .fetch_all(&app.db)
+                .await
+                .expect("read the items");
+        assert_eq!(stored, [(first, json!({}))], "no link to nothing");
+
+        // With the file put right the same set links them, each to the other.
+        write(second, &site.post, json!({ "field_link": to_item(first) }));
+        import().await.expect("the set is whole");
+        for (from, to) in [(first, second), (second, first)] {
+            assert_eq!(
+                site.references(from).await,
+                [("field_link".to_string(), to)]
+            );
+        }
+    });
+}
+
 /// The item a link names has its row in the reference index, which goes when
 /// the link names another, or an address.
 #[test]
@@ -749,6 +1192,162 @@ fn a_menu_link_follows_the_item_it_names() {
             .await
             .expect("read the menu");
         assert_eq!(kept.as_deref(), Some("side"));
+    });
+}
+
+/// The translated title of an item is read for the site it is on alone: a link
+/// may be a path somebody typed, with any id in it.
+#[test]
+fn a_translated_title_stays_on_its_site() {
+    run_test(async {
+        let site_a = site("bg15s-words-a").await;
+        let site_b = site("bg15s-words-b").await;
+        let app = host_app();
+        common::ensure_translation_table(app);
+        let post = site_a.post("Post", 1, json!({})).await.expect("a post");
+        site_a
+            .own
+            .within(app.state.items().save_translation(
+                post.id,
+                "it",
+                "Tradotto",
+                &json!({}),
+                &admin(site_a.owner),
+            ))
+            .await
+            .expect("translate it");
+        for (site, count) in [(&site_a, 1), (&site_b, 0)] {
+            let titles = site
+                .own
+                .within(app.state.items().translated_titles_for(&[post.id], "it"))
+                .await
+                .expect("read the titles");
+            assert_eq!(titles.len(), count);
+        }
+    });
+}
+
+/// A menu link has no page and gets no address, made or changed, whatever
+/// pattern its type is given.
+#[test]
+fn a_menu_link_gets_no_address() {
+    run_test(async {
+        PATHAUTO.hold().await;
+        let site = site("bg15s-noalias").await;
+        let app = host_app();
+        site.menu("side").await;
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query(
+                "UPDATE site_config SET value = value - 'menu_link' WHERE key = 'pathauto_patterns'",
+            )
+            .execute(&pool)
+            .await;
+        });
+        sqlx::query(
+            "INSERT INTO site_config (tenant_id, key, value) \
+             VALUES ($1, 'pathauto_patterns', '{\"menu_link\": \"links/[title]\"}') \
+             ON CONFLICT (tenant_id, key) DO UPDATE SET value = site_config.value || EXCLUDED.value",
+        )
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .execute(&app.db)
+        .await
+        .expect("set a pattern");
+        let link = site
+            .link(new_link("side", "Link", json!({ "uri": "/x" })))
+            .await
+            .expect("a link");
+        site.change(
+            link.id,
+            UpdateItem {
+                title: Some("Renamed".to_string()),
+                ..change()
+            },
+        )
+        .await
+        .expect("rename it");
+        let addresses: i64 = sqlx::query_scalar("SELECT count(*) FROM url_alias WHERE source = $1")
+            .bind(format!("/item/{}", link.id))
+            .fetch_one(&app.db)
+            .await
+            .expect("count its addresses");
+        assert_eq!(addresses, 0);
+    });
+}
+
+/// A menu draws a link for exactly the people the item check lets view it,
+/// while it is enabled: the two read the same facts by different statements.
+#[test]
+fn a_menu_draws_what_the_check_shows() {
+    run_test(async {
+        let site = site("bg15s-same").await;
+        site.menu("side").await;
+        let open = site.post("Open", 1, json!({})).await.expect("a post");
+        let draft = site.post("Draft", 0, json!({})).await.expect("a draft");
+        let gone = site.post("Gone", 1, json!({})).await.expect("a post");
+        let (picture, _) = media(&site).await;
+        let alias = format!("/same-{}", suffix());
+        site.alias(draft.id, "en", &alias).await;
+        let mut links = Vec::new();
+        for (at, value) in [
+            to_item(open.id),
+            to_item(draft.id),
+            to_item(gone.id),
+            to_item(picture.id),
+            json!({ "uri": "/path?a=b#c" }),
+            json!({ "uri": alias }),
+            json!({ "uri": format!("/item/{}", open.id) }),
+            json!({ "uri": "/admin/people" }),
+            json!({ "uri": "https://example.com/" }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for enabled in [true, false] {
+                let mut new = new_link("side", &format!("Link {at} {enabled}"), value.clone());
+                new.enabled = enabled;
+                links.push(site.link(new).await.expect("a link"));
+            }
+        }
+        site.own
+            .within(host_app().state.items().delete(gone.id, &admin(site.owner)))
+            .await
+            .expect("delete a target");
+        let mut hidden = 0;
+        for (who, user) in [
+            ("a visitor", visitor()),
+            ("nobody", UserContext::anonymous()),
+            ("an editor", editor(site.owner)),
+            (
+                "the author of drafts",
+                holder(
+                    site.owner,
+                    &["access content", "view own unpublished content"],
+                ),
+            ),
+            ("the owner", owner(&site)),
+        ] {
+            let mut drawn: Vec<String> = site
+                .tree("side", "en", &user)
+                .await
+                .into_iter()
+                .map(|link| link.title)
+                .collect();
+            drawn.sort();
+            let mut shown = Vec::new();
+            for link in links.iter().filter(|link| link.status == 1) {
+                // One whose item is gone is on its editors' screen, and leads
+                // nowhere, so it is drawn for nobody.
+                if site.may(link, "view", &user).await && link.fields["link"] != to_item(gone.id) {
+                    shown.push(link.title.clone());
+                } else {
+                    hidden += 1;
+                }
+            }
+            shown.sort();
+            assert_eq!(drawn, shown, "{who}");
+        }
+        assert!(hidden > 0, "something is hidden from somebody");
     });
 }
 
@@ -1216,32 +1815,49 @@ fn a_menu_link_is_in_no_listing() {
         let mut link = new_link("side", &format!("{word} link"), json!({ "uri": "/x" }));
         link.description = Some(format!("{word} description"));
         let link = site.link(link).await.expect("a menu link");
-        // As promoted as an item can be.
-        sqlx::query("UPDATE item SET promote = 1, sticky = 1 WHERE id = $1")
-            .bind(link.id)
+        // As promoted as an item can be, both of them.
+        sqlx::query("UPDATE item SET promote = 1, sticky = 1 WHERE id = ANY($1)")
+            .bind(vec![link.id, post.id])
             .execute(&app.db)
             .await
-            .expect("promote it");
+            .expect("promote them");
         assert_eq!((link.kind, link.status), (7, 1));
 
-        let (_, sitemap) = site.page("/sitemap.xml").await;
+        // Each list that is there has the post, so what it lacks it leaves out.
+        let (status, sitemap) = site.page("/sitemap.xml").await;
+        assert_eq!(status, StatusCode::OK);
         let mut paths = vec![
-            "/".to_string(),
-            "/rss.xml".to_string(),
-            "/sitemap.xml".to_string(),
-            format!("/search?q={word}"),
-            format!("/api/v1/search?q={word}"),
-            "/api/v1/items?per_page=100".to_string(),
-            "/api/v1/items?type=menu_link&per_page=100".to_string(),
-            "/api/v1/items/menu_link".to_string(),
+            ("/".to_string(), true),
+            (format!("/search?q={word}"), true),
+            (format!("/api/v1/search?q={word}"), true),
+            ("/api/v1/items?per_page=100".to_string(), true),
+            (
+                "/api/v1/items?type=menu_link&per_page=100".to_string(),
+                false,
+            ),
         ];
-        paths.extend(common::sitemap_chunk_paths(&sitemap));
-        for path in &paths {
-            let (_, body) = site.page(path).await;
+        let chunks = common::sitemap_chunk_paths(&sitemap);
+        assert!(!chunks.is_empty(), "{sitemap}");
+        paths.extend(chunks.into_iter().map(|path| (path, true)));
+        for (path, lists_posts) in &paths {
+            let (status, body) = site.page(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(
+                body.contains(&format!("{word} post")) || body.contains(&post.id.to_string()),
+                *lists_posts,
+                "{path}: {body}"
+            );
             assert!(!body.contains(&link.id.to_string()), "{path} names a link");
             assert!(!body.contains(&format!("{word} link")), "{path}: {body}");
             assert!(!body.contains(&format!("{word} description")), "{path}");
         }
+        let dashboard = site.owners_page("/admin").await;
+        assert!(
+            dashboard.contains("You have written 1 item; 0 not published."),
+            "{dashboard}"
+        );
+        assert!(dashboard.contains(&format!("{word} post")), "{dashboard}");
+        assert!(!dashboard.contains(&format!("{word} link")), "{dashboard}");
         for path in [
             format!("/item/{}", link.id),
             format!("/it/item/{}", link.id),
@@ -1256,6 +1872,27 @@ fn a_menu_link_is_in_no_listing() {
         site.own
             .within(async {
                 let items = app.state.items();
+                // What a feed, a tile and a listing page are made of.
+                let definition = serde_json::from_value(json!({ "base_table": "item" }))
+                    .expect("a gather of every item");
+                let gathered = app
+                    .state
+                    .gather()
+                    .execute_definition(
+                        &definition,
+                        &Default::default(),
+                        1,
+                        Default::default(),
+                        LIVE_STAGE_ID,
+                        &trovato_kernel::gather::QueryContext {
+                            viewer: Some(visitor()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("run a gather");
+                let gathered: Vec<&Value> = gathered.items.iter().map(|row| &row["id"]).collect();
+                assert_eq!(gathered, [&json!(post.id)]);
                 // The lists the screens and the API are made of.
                 let mut listed: Vec<Uuid> = Vec::new();
                 for status in [None, Some(1)] {
@@ -1641,8 +2278,81 @@ async fn fill(pool: &PgPool, tenant: Uuid, author: Uuid, menu: &str, count: i32,
     .expect("fill a menu");
 }
 
-/// A menu of 1,000 links is read by the statements a menu of 3 is: one for the
-/// links, one for the addresses, and what they read is one site's.
+/// Write `count` published items of `item_type`, by nobody, each used by `user`
+/// (a media item is seen by who sees a page it is on), and as many links in
+/// `menu`, one to each.
+async fn fill_with_targets(site: &Site, menu: &str, count: i32, item_type: &str, user: Uuid) {
+    sqlx::query(
+        "WITH targets AS ( \
+             INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
+                               fields, tenant_id) \
+             SELECT gen_random_uuid(), $1, 'Target ' || n, 1, $2, 0, 0, $3, '{}', $4 \
+             FROM generate_series(1, $6) n RETURNING id), \
+         uses AS ( \
+             INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                         source_live_published, tenant_id) \
+             SELECT id, $7, 'field_image', $3, TRUE, $4 FROM targets) \
+         INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
+                           fields, tenant_id, menu_name) \
+         SELECT gen_random_uuid(), 'menu_link', 'Link', 1, $2, 0, 0, $3, \
+                jsonb_build_object('link', jsonb_build_object('target_item', id::text)), $4, $5 \
+         FROM targets",
+    )
+    .bind(item_type)
+    .bind(Uuid::nil())
+    .bind(LIVE_STAGE_ID)
+    .bind(site.own.tenant)
+    .bind(menu)
+    .bind(count)
+    .bind(user)
+    .execute(&host_app().db)
+    .await
+    .expect("fill a menu");
+}
+
+/// A menu of 1,000 links is read and drawn by the statements a menu of 3 is,
+/// each link to an item of its own: one for the links, one for the addresses,
+/// and, for a viewer whose view of a media item turns on the pages it is on, one
+/// for those.
+#[test]
+fn a_menu_costs_the_same_statements_whatever_its_links_name() {
+    run_test(async {
+        let site = site("bg15s-each").await;
+        let state = &host_app().state;
+        let page = site.post("A page", 1, json!({})).await.expect("a post");
+        let (picture, _) = media(&site).await;
+        for (kind, item_type, statements) in
+            [("post", &site.post, 2), ("media", &picture.item_type, 3)]
+        {
+            let mut runs = Vec::new();
+            for count in [3, 1_000] {
+                let menu = format!("{kind}-{count}");
+                site.menu(&menu).await;
+                fill_with_targets(&site, &menu, count, item_type, page.id).await;
+                let count = usize::try_from(count).unwrap();
+                // Once uncounted, as below.
+                assert_eq!(site.tree(&menu, "en", &visitor()).await.len(), count);
+                let menu = menu.as_str();
+                let (tree, ran) = site
+                    .own
+                    .within(statements_of(async {
+                        let menus = item_links::load(state, &[menu], "en")
+                            .await
+                            .expect("load the menu");
+                        menus.tree(state, &visitor(), menu, "/").await
+                    }))
+                    .await;
+                assert_eq!(tree.len(), count);
+                runs.push(ran);
+            }
+            assert_eq!(runs[0].len(), statements, "{kind}: {:?}", runs[0]);
+            assert_eq!(runs[0], runs[1], "{kind}");
+        }
+    });
+}
+
+/// A menu of 1,000 links to one item is read by the statements a menu of 3 is:
+/// one for the links, one for the addresses, and what they read is one site's.
 #[test]
 fn a_menu_costs_the_same_statements_whatever_it_holds() {
     run_test(async {

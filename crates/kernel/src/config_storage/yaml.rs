@@ -1151,7 +1151,16 @@ async fn import_set(
             }
         }
 
+        // One that was not stored after all leaves no link to it behind.
+        let missing = storage.missing_links(&coming).await;
         storage.forget_items(&coming);
+        match missing {
+            Ok(missing) => drop_missing_links(storage, entities, missing, &mut failures).await,
+            Err(e) => failures.push(ConfigImportFailure {
+                filename: "(item links)".to_string(),
+                error: format!("failed to look up the items links name: {e:#}"),
+            }),
+        }
 
         // An item file may name an item a later file holds: with the group
         // saved, the items' references are written again.
@@ -1220,6 +1229,48 @@ async fn import_set(
     info!(total = result.total(), "Config import complete");
 
     Ok(result)
+}
+
+/// Save the items of `entities` again that have a link of `missing`, without
+/// it, and say so for each: a set may name an item a later file holds, and that
+/// file may fail.
+async fn drop_missing_links(
+    storage: &dyn ConfigStorage,
+    entities: &[ParsedEntity],
+    missing: Vec<(Uuid, crate::content::field_values::LinkTarget)>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let mut links: BTreeMap<Uuid, Vec<crate::content::field_values::LinkTarget>> = BTreeMap::new();
+    for (item, link) in missing {
+        links.entry(item).or_default().push(link);
+    }
+    if links.is_empty() {
+        return;
+    }
+    for pe in entities {
+        let ConfigEntity::Item(item) = &pe.entity else {
+            continue;
+        };
+        let Some(links) = links.get(&item.id) else {
+            continue;
+        };
+        let mut item = item.clone();
+        if let Some(fields) = item.fields.as_object_mut() {
+            for link in links {
+                fields.remove(&link.field);
+            }
+        }
+        let why: Vec<String> = links.iter().map(|link| link.refusal().message).collect();
+        let why = why.join(" ");
+        let error = match storage.save(&ConfigEntity::Item(item)).await {
+            Ok(()) => format!("saved without a link: {why}"),
+            Err(e) => format!("{why} The link could not be taken out: {e:#}"),
+        };
+        failures.push(ConfigImportFailure {
+            filename: pe.filename.clone(),
+            error,
+        });
+    }
 }
 
 /// Entity types keyed by a UUID that is unique across every site, so a second

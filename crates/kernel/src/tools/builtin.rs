@@ -83,6 +83,16 @@ impl JsonSchema for Obj {
 #[serde(transparent)]
 pub(super) struct ItemOut(pub(super) Value);
 
+/// Take out of `item`, just written, what the caller may not see: the fields
+/// kept from them and the links to items they may not view.
+pub(super) async fn as_shown(ctx: &ToolContext, item: &mut crate::models::Item) {
+    ctx.state
+        .items()
+        .filter_item_fields(item, &ctx.user, "view")
+        .await;
+    crate::display::link_targets::without_hidden(&ctx.state, &ctx.user, item).await;
+}
+
 impl JsonSchema for ItemOut {
     fn schema_name() -> Cow<'static, str> {
         "Item".into()
@@ -424,13 +434,14 @@ fn item_get() -> Tool {
         Effect::Read,
         ACCESS_CONTENT,
         |ctx: ToolContext, input: ItemIdInput| async move {
-            let item = ctx
+            let mut item = ctx
                 .state
                 .items()
                 .load_for_view_filtered(input.id, &ctx.user, "view")
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
+            crate::display::link_targets::without_hidden(&ctx.state, &ctx.user, &mut item).await;
             Ok::<_, ToolError>(ItemOut(
                 serde_json::to_value(&item).map_err(ToolError::internal)?,
             ))
@@ -562,10 +573,7 @@ fn item_create() -> Tool {
                     item = reloaded;
                 }
             }
-            ctx.state
-                .items()
-                .filter_item_fields(&mut item, &ctx.user, "view")
-                .await;
+            as_shown(&ctx, &mut item).await;
             Ok(ItemOut(
                 serde_json::to_value(&item).map_err(ToolError::internal)?,
             ))
@@ -759,10 +767,7 @@ fn item_update() -> Tool {
             {
                 item = reloaded;
             }
-            ctx.state
-                .items()
-                .filter_item_fields(&mut item, &ctx.user, "view")
-                .await;
+            as_shown(&ctx, &mut item).await;
             Ok(ItemOut(
                 serde_json::to_value(&item).map_err(ToolError::internal)?,
             ))
