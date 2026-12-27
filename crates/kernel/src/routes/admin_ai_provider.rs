@@ -232,10 +232,10 @@ fn key_field(text: &AdminText, key: &KeyRefDisplay) -> FormElement {
     match key {
         KeyRefDisplay::Stored(last_four) => field
             .prefix(status(if last_four.is_empty() {
-                text.html("A key is set.", &[])
+                text.html("An API key is set.", &[])
             } else {
                 text.html(
-                    "A key is set, ending in {last_four}.",
+                    "An API key is set, ending in {last_four}.",
                     &[("last_four", last_four)],
                 )
             }))
@@ -245,7 +245,7 @@ fn key_field(text: &AdminText, key: &KeyRefDisplay) -> FormElement {
             ),
         KeyRefDisplay::StoredUnusable => field
             .prefix(status(text.html(
-                "The stored key can no longer be read, so nothing is sent to this provider.",
+                "The stored API key can no longer be read, so nothing is sent to this provider.",
                 &[],
             )))
             .description("Enter the key again."),
