@@ -304,8 +304,12 @@ const EXTRA_TEST_LANGUAGES: &[(&str, &str, &str)] =
 /// another: there is no built-in default key.
 pub const TEST_CRON_KEY: &str = "test-cron-key";
 
-/// Applied once per test binary; see [`ensure_database_migrated`].
-static DATABASE_MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+/// The database URLs this binary has migrated; see [`ensure_database_migrated`].
+/// One entry per database, not one for the binary: a target that builds an app
+/// on a scratch database of its own and one on the shared database migrates
+/// each, whichever comes first.
+static DATABASE_MIGRATED: tokio::sync::Mutex<Vec<String>> =
+    tokio::sync::Mutex::const_new(Vec::new());
 
 /// Bring the test database up to date, before anything here reads a table.
 ///
@@ -321,23 +325,28 @@ static DATABASE_MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::con
 /// CI hid it by running `sqlx migrate run` before the test job, so the property
 /// nobody could check was the one a new contributor hits first.
 ///
-/// Idempotent and cheap to call: the `OnceCell` makes it one statement per test
-/// binary, and `MIGRATOR` takes its own advisory lock, so the binaries sharing a
+/// Idempotent and cheap to call: it runs once per database per test binary,
+/// and `MIGRATOR` takes its own advisory lock, so the binaries sharing a
 /// database cannot race each other.
 pub async fn ensure_database_migrated(database_url: &str) {
-    DATABASE_MIGRATED
-        .get_or_init(|| async {
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect(database_url)
-                .await
-                .unwrap_or_else(|e| panic!("connect to migrate the test database: {e}"));
-            trovato_kernel::db::run_migrations(&pool)
-                .await
-                .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
-            pool.close().await;
-        })
-        .await;
+    // Held across the migration, so two tests asking for one database wait
+    // for the first instead of reading a half migrated schema.
+    let mut migrated = DATABASE_MIGRATED.lock().await;
+    if migrated.iter().any(|url| url == database_url) {
+        return;
+    }
+    {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(database_url)
+            .await
+            .unwrap_or_else(|e| panic!("connect to migrate the test database: {e}"));
+        trovato_kernel::db::run_migrations(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
+        pool.close().await;
+    }
+    migrated.push(database_url.to_string());
 }
 
 /// Insert [`EXTRA_TEST_LANGUAGES`], idempotently, on a short-lived pool.

@@ -562,6 +562,10 @@ pub(crate) async fn import_from<R: BufRead>(
     // that could not be answered skips the delete rather than risking it:
     // unknown is treated as claimed, the direction that cannot expose bytes.
     for uri in std::mem::take(&mut run.file_bytes_to_remove) {
+        // The derivatives of the deleted file's bytes go whether or not
+        // another row has claimed its path: none of them shows what is (or
+        // will be) stored there.
+        state.files().remove_derivatives(&uri).await;
         let claimed: Result<Option<i32>, _> =
             sqlx::query_scalar("SELECT 1 FROM file_managed WHERE uri = $1")
                 .bind(&uri)
