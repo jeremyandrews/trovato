@@ -45,7 +45,7 @@ use uuid::Uuid;
 /// for their whole body instead, which made each one's reported time include
 /// the wait for every test before it.
 ///
-/// [`IsolatedRedis::claim`] takes one of databases 6 to 10 by a `SET NX` claim
+/// [`IsolatedRedis::claim`] takes one of databases 6 to 9 by a `SET NX` claim
 /// key in database 0, so two tests never share one, in one process (libtest)
 /// or in many (nextest). It empties the database when it takes and when it
 /// gives it back. While held it is also this thread's Redis: [`command`] and
@@ -86,10 +86,12 @@ fn redis_server_url(url: &str) -> String {
 }
 
 /// The databases this target claims. `test-all.sh` gives lane k database k and
-/// allows at most 5 lanes, and the scale and generation tests keep 11 to 15, so
-/// 6 to 10 belong to this target alone.
+/// allows at most 5 lanes, the scale and generation tests keep 11 to 15, and
+/// 10 is the quiet database (`common::own_site::QUIET_REDIS_DB`) that servers
+/// which must hear no cache generation bump read, so 6 to 9 belong to this
+/// target alone. CI runs four test threads, one claim each at most.
 const FIRST_DB: u32 = 6;
-const LAST_DB: u32 = 10;
+const LAST_DB: u32 = 9;
 
 impl IsolatedRedis {
     fn claim_key(index: u32) -> String {
