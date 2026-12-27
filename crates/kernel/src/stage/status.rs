@@ -291,6 +291,7 @@ fn status_of(item_ids: &[Uuid], rows: &[Row_], named: bool, now: i64) -> ItemSta
                 }
                 ConflictType::LiveModified { .. } => (ConflictCode::LiveModified, None),
                 ConflictType::MissingTarget { .. } => (ConflictCode::MissingTarget, None),
+                ConflictType::NeededBySkipped { .. } => (ConflictCode::NeededBySkipped, None),
             };
             codes.entry(id).or_default().push(entry);
         }

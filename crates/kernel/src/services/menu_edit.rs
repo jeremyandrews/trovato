@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::i18n::UiMessage;
 use crate::menu::link_path;
 use crate::models::menu::{MenuUses, is_standard};
+use crate::models::menu_link::{ParentProblem, may_hang_under};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateMenuLink, Menu, MenuLink, UpdateMenuLink};
 use crate::routes::helpers::{MACHINE_NAME_ERROR, is_valid_machine_name};
@@ -413,6 +414,21 @@ async fn would_cycle(pool: &PgPool, link_id: Uuid, candidate: Uuid) -> Result<bo
     Ok(false)
 }
 
+/// What a person is told of a parent the link may not have.
+fn parent_refused(why: ParentProblem) -> Problem {
+    problem(
+        "parent_id",
+        match why {
+            ParentProblem::Loop => UiMessage::new(
+                "A link cannot be its own ancestor. Choose a parent that is not below this link.",
+            ),
+            ParentProblem::OtherStage => {
+                UiMessage::new("Parent must be on Live or on the link's own stage.")
+            }
+        },
+    )
+}
+
 fn path_taken() -> Problem {
     problem(
         "path",
@@ -474,24 +490,24 @@ async fn check_link(
             if let Some(parent) = parent.filter(|_| parent != stored) {
                 // A parent has to be a link in this menu; anything else would
                 // draw the link at the top and say nothing.
-                let there = MenuLink::find_by_id(pool, parent)
+                let row = MenuLink::find_by_id(pool, parent)
                     .await?
-                    .is_some_and(|row| row.menu_name == menu_name);
-                if !there {
-                    problems.push(problem(
+                    .filter(|row| row.menu_name == menu_name);
+                match row {
+                    None => problems.push(problem(
                         "parent_id",
                         UiMessage::new("Parent must be a link in this menu."),
-                    ));
-                } else if let Some(link) = before
-                    && would_cycle(pool, link.id, parent).await?
-                {
-                    problems.push(problem(
-                        "parent_id",
-                        UiMessage::new(
-                            "A link cannot be its own ancestor. Choose a parent that is not \
-                             below this link.",
-                        ),
-                    ));
+                    )),
+                    Some(row) if !may_hang_under(stage, row.stage_id) => {
+                        problems.push(parent_refused(ParentProblem::OtherStage));
+                    }
+                    Some(_) => {
+                        if let Some(link) = before
+                            && would_cycle(pool, link.id, parent).await?
+                        {
+                            problems.push(parent_refused(ParentProblem::Loop));
+                        }
+                    }
                 }
             } else if parent.is_none() {
                 problems.push(problem(
@@ -528,8 +544,11 @@ pub async fn link_problems(
 }
 
 /// A failed write, told apart when what failed is that another save took the
-/// path.
+/// path, or moved the links above this one meanwhile.
 fn write_error(error: anyhow::Error) -> MenuError {
+    if let Some(why) = ParentProblem::of_error(&error) {
+        return MenuError::Invalid(vec![parent_refused(why)]);
+    }
     let taken = error.chain().any(|cause| {
         cause
             .downcast_ref::<sqlx::Error>()

@@ -717,6 +717,22 @@ pub trait ConfigStorage: Send + Sync {
     /// The entity type and ID are extracted from the entity itself.
     async fn save(&self, entity: &ConfigEntity) -> Result<()>;
 
+    /// Save the menu links of one import together, in the order given, and say
+    /// of each whether it was saved. Only the tree they leave counts, not one
+    /// they pass through on the way, so a storage with transactions saves them
+    /// in one.
+    ///
+    /// # Errors
+    ///
+    /// When the links as a whole cannot be stored; none of them is then.
+    async fn save_menu_links(&self, links: &[&crate::models::MenuLink]) -> Result<Vec<Result<()>>> {
+        let mut saved = Vec::with_capacity(links.len());
+        for link in links {
+            saved.push(self.save(&ConfigEntity::MenuLink((*link).clone())).await);
+        }
+        Ok(saved)
+    }
+
     /// Delete a config entity by type and ID.
     ///
     /// Returns `true` if an entity was deleted, `false` if it didn't exist.
