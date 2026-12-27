@@ -38,6 +38,27 @@ WHERE p.stage_id NOT IN (c.stage_id, '0193a5a0-0000-7000-8000-000000000001');
 **What to do:** when it lists nothing, nothing. Otherwise open the link in
 `/admin/structure/menus` and choose another parent, or none. Until then a
 publish holds back a staged link of such a tree and says why.
+## A hosted site's imported files are read from under its prefix
+
+**Who this affects:** a `host` mode install that loads a site's files with
+`trovato import --site`. A single site install, and the network's own imports,
+need nothing.
+
+**What changed:**
+
+- A site's `file` record is read from `{site id, simple}/{path}` in the file
+  store, not from `{path}`: copy a port's files under the site's prefix before
+  importing. The file is stored there and still served at `/files/{path}` on
+  that site.
+- A path with no `file_managed` row is served on `NETWORK_HOST` only, even with
+  `SERVE_UNMANAGED_FILES` on; a site's host answers `404` for it.
+- Files already stored outside their site's prefix stay where they are and keep
+  serving on their own site; a rerun of their records keeps their URI.
+
+**How to tell:** `SELECT tenant_id, count(*) FROM file_managed WHERE tenant_id <>
+'0193a5a0-0001-7000-8000-000000000001' AND uri NOT LIKE 'local://' ||
+replace(tenant_id::text, '-', '') || '/%' GROUP BY 1` lists the sites with
+files outside their prefix.
 
 ## The main menu is a bar, and six menus have tiles
 

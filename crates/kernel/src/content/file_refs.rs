@@ -294,6 +294,16 @@ pub(crate) async fn load_type_checks(
     Ok((definitions, type_rules, media, Some(kind)))
 }
 
+/// The `/files/...` addresses `uris` (the URIs a write names) are, as
+/// `file_managed.public_path` holds them: a text names a site's file by the
+/// address it is served at (hosted tenancy S16), and both the write's file
+/// check and the media items it adopts (`media::adopt_files`) match a file by it.
+pub(crate) fn public_addresses(uris: &[String]) -> Vec<String> {
+    uris.iter()
+        .map(|uri| crate::file::prefix::public_path_of(uri.strip_prefix("local://").unwrap_or(uri)))
+        .collect()
+}
+
 /// What `fields`, the values of an item of `item_type`, reference, with the
 /// type's field definitions read on `conn`: for a writer that has not already
 /// extracted them.

@@ -329,7 +329,7 @@ back as a missing target.
 is on Live or on the link's own stage, so a Live link's parent is on Live.
 Both rules are kept in the database, below every writer, by the deferred
 constraint trigger `menu_link_parent` (migration
-`20261231172212_menu_link_parent_rule`): what a transaction commits is checked,
+`20261231181923_menu_link_parent_rule`): what a transaction commits is checked,
 not what it passes through. A commit that hangs a link takes one advisory lock
 before it looks, so two saves that are each allowed by what they read cannot
 store a loop between them. What each writer does first is for the person:
