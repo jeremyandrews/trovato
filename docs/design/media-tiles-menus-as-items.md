@@ -1879,8 +1879,8 @@ store), BG11u (stages for non content kinds).
     Waits on: BG11e. Unblocks: BG15y, BG15z, per language aliases on the
     stage overlay.
     **Built.** Migrations:
-    `20261231172318_incompatible_item_revision_alias.sql` and the index
-    `20261231172713_url_alias_item_index.sql` (concurrent). Tests:
+    `20261231184634_incompatible_item_revision_alias.sql` and the index
+    `20261231191908_url_alias_item_index.sql` (concurrent). Tests:
     `crates/kernel/tests/stage_alias_test.rs` and, for the upgrade,
     `url_alias_revision_migration_test.rs`. As built:
     - The address is written by `content::item_alias::write` in the save's
