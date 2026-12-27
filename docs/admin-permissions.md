@@ -505,7 +505,8 @@ permission grid lists it. The format's edit form ticks roles for that
 permission. A non-administrator may change it only for a format whose permission
 they hold themselves, the grid's rule; otherwise the role boxes are shown
 disabled and the save leaves the grants as they were. `plain_text` needs no
-permission. The three built-in formats cannot be deleted and their filter
+permission. A name that would make the permission one of the kernel's (`ai`,
+`stages`) cannot be given to a new format. The three built-in formats cannot be deleted and their filter
 cannot be changed.
 
 ## AI
@@ -513,6 +514,14 @@ cannot be changed.
 | Route | Method | Permission |
 |---|---|---|
 | The AI provider, budget, chat and assistant screens, and AI on and off (`/admin/system/ai`) | GET, POST | `configure ai`, and `view ai usage` for usage reporting |
+
+On a hosted site's own host these screens show and change that site's AI alone:
+its providers and keys, budgets, chat, assistant and switch. `use ai`,
+`configure ai` and `view ai usage` are permissions of the site's own roles
+there. The site's administrators hold them, everybody else once the owner ticks
+them on the site's Permissions page, and no grant of the network's roles reaches
+a site. `use ai` lets a role spend the site's key; the chat, the writing
+assistant and the AI Assistant also ask for their own permission.
 
 ## Translation
 

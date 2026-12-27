@@ -43,7 +43,7 @@
 //! crosses between the chatbot and the Assistant: a chatbot persona never
 //! reaches an Assistant message, or the reverse.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -592,7 +592,8 @@ pub(crate) fn invalidate() {
 /// Reads and writes [`AiProfile`]. Held on `AppState`.
 pub struct AiProfileService {
     db: PgPool,
-    cache: Mutex<Option<(u64, Instant, Arc<AiProfile>)>>,
+    /// The profile of each site, by its tenant: one site's is never another's.
+    cache: Mutex<HashMap<uuid::Uuid, (u64, Instant, Arc<AiProfile>)>>,
 }
 
 impl std::fmt::Debug for AiProfileService {
@@ -606,7 +607,7 @@ impl AiProfileService {
     pub fn new(db: PgPool) -> Self {
         Self {
             db,
-            cache: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -630,20 +631,23 @@ impl AiProfileService {
         // Read the revision before the row: a write committed during the read
         // bumps it afterwards, so the next load reads again.
         let revision = REVISION.load(std::sync::atomic::Ordering::SeqCst);
-        if let Some((at_revision, at, profile)) = self.cache.lock().as_ref()
+        let site = crate::tenant_scope::write_tenant();
+        if let Some((at_revision, at, profile)) = self.cache.lock().get(&site)
             && *at_revision == revision
             && at.elapsed() < REFRESH
         {
             return Ok(Arc::clone(profile));
         }
-        let value = SiteConfig::get(&self.db, CONFIG_KEY)
+        let value = SiteConfig::get_own_here(&self.db, CONFIG_KEY)
             .await
             .context("failed to read ai_profile")?;
         let profile = Arc::new(match value {
             Some(value) => AiProfile::from_stored(value)?.0,
             None => AiProfile::default(),
         });
-        *self.cache.lock() = Some((revision, Instant::now(), Arc::clone(&profile)));
+        let mut cache = self.cache.lock();
+        cache.retain(|_, (_, at, _)| at.elapsed() < REFRESH);
+        cache.insert(site, (revision, Instant::now(), Arc::clone(&profile)));
         Ok(profile)
     }
 
@@ -663,8 +667,8 @@ impl AiProfileService {
             );
         }
         let value = serde_json::to_value(profile).context("failed to serialize ai_profile")?;
-        // `SiteConfig::set` bumps the revision (`bump_for_key`).
-        SiteConfig::set(&self.db, CONFIG_KEY, value)
+        // `SiteConfig::set_for_tenant` bumps the revision (`bump_for_key`).
+        SiteConfig::set_here(&self.db, CONFIG_KEY, value)
             .await
             .context("failed to save ai_profile")
     }

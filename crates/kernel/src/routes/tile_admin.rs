@@ -786,8 +786,7 @@ async fn tile_form(
                     "The chat widget will be rendered in this region. Its settings are on the AI chat page.",
                     &[],
                 );
-                // The AI chat page is the install's: no link where it does
-                // not exist (a site's host).
+                // No link where the AI chat page does not exist.
                 if super::admin_nav::path_exists_here(AI_CHAT_PATH) {
                     format!(
                         r#"{note} <a href="{AI_CHAT_PATH}">{}</a>"#,
