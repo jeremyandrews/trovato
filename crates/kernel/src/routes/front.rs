@@ -556,7 +556,7 @@ async fn render_promoted_listing(
     let signature = state.theme().current_signature();
     let comments: HashMap<Uuid, i64> = candidates
         .iter()
-        .map(|p| (p.item.id, i64::from(p.comment_count)))
+        .map(|p| (p.item.id, p.comment_count))
         .collect();
     let candidates = candidates.into_iter().map(|p| p.item).collect();
     let mut promoted = state

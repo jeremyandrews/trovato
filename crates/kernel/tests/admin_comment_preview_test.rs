@@ -111,7 +111,7 @@ fn a_comment_body_reads_as_text_on_the_admin_pages() {
         let pool = app.db.clone();
         defer_cleanup(move || async move {
             for statement in [
-                "DELETE FROM comment WHERE author_id = $1",
+                common::comments::REMOVE_BY,
                 "DELETE FROM user_roles WHERE user_id = $1",
                 "DELETE FROM users WHERE id = $1",
             ] {
@@ -142,7 +142,7 @@ fn a_comment_body_reads_as_text_on_the_admin_pages() {
             .id;
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+            let _ = sqlx::query(common::comments::REMOVE_ON)
                 .bind(item_id)
                 .execute(&pool)
                 .await;
@@ -213,7 +213,7 @@ fn the_list_names_and_previews_a_comment_by_its_text() {
         let pool = app.db.clone();
         defer_cleanup(move || async move {
             for statement in [
-                "DELETE FROM comment WHERE author_id = $1",
+                common::comments::REMOVE_BY,
                 "DELETE FROM user_roles WHERE user_id = $1",
                 "DELETE FROM users WHERE id = $1",
             ] {
@@ -244,7 +244,7 @@ fn the_list_names_and_previews_a_comment_by_its_text() {
             .id;
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+            let _ = sqlx::query(common::comments::REMOVE_ON)
                 .bind(item_id)
                 .execute(&pool)
                 .await;

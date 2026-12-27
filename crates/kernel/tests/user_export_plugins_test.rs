@@ -110,7 +110,7 @@ async fn user(app: &TestApp, label: &str) -> Uuid {
             "DELETE FROM audit_log WHERE user_id=$1",
             "DELETE FROM editing_lock WHERE user_id=$1",
             "DELETE FROM record_event WHERE author_id=$1",
-            "DELETE FROM comment WHERE author_id=$1",
+            common::comments::REMOVE_BY,
             "DELETE FROM item WHERE author_id=$1",
             "DELETE FROM file_managed WHERE owner_id=$1",
             "DELETE FROM users WHERE id=$1",
@@ -346,17 +346,14 @@ fn the_export_is_valid_against_its_schema_and_as2() {
         .await
         .unwrap();
         for (cid, parent) in [(comment, None), (reply, Some(comment))] {
-            sqlx::query(
-                "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, status, created, changed) \
-                 VALUES ($1, $2, $3, $4, 'Remark', 'plain_text', 1, 1700000200, 1700000200)",
-            )
-            .bind(cid)
-            .bind(item)
-            .bind(parent)
-            .bind(id)
-            .execute(&app.db)
-            .await
-            .unwrap();
+            common::comments::Seed {
+                id: cid,
+                parent,
+                created: 1700000200,
+                ..common::comments::Seed::new(item, id, "Remark")
+            }
+            .store(&app.db)
+            .await;
         }
         let export = export_of(&app, id).await;
 

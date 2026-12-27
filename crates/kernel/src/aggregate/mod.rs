@@ -60,6 +60,17 @@ pub const PUBLISHED: &str = "published";
 /// The name of the comment items on an item, keyed by the item's id.
 pub const COMMENTS: &str = "comments";
 
+/// How many comments a visitor of the item row named `item` sees: an expression
+/// for the select list or the order of a statement over items, which reads one
+/// row of the store by its primary key. `item` is an identifier of the
+/// caller's own, quoted where it has to be.
+pub fn comment_count_sql(item: &str) -> String {
+    format!(
+        "COALESCE((SELECT _n.value FROM item_aggregate _n WHERE _n.name = '{COMMENTS}' \
+         AND _n.key = {item}.id::text AND _n.scope = '{PUBLIC}'), 0)"
+    )
+}
+
 /// The scope of a count of what a visitor of the subject sees.
 pub const PUBLIC: &str = "public";
 

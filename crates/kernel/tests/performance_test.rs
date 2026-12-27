@@ -903,7 +903,8 @@ fn the_generated_site_is_what_was_asked_for() {
         );
         assert_eq!(
             count("SELECT count(*) FROM item_revision").await,
-            i64::try_from(options.items).unwrap()
+            // One of each post and one of each comment.
+            i64::try_from(options.items + options.comments).unwrap()
         );
         assert_eq!(
             count("SELECT count(*) FROM comment").await,
@@ -921,7 +922,9 @@ fn the_generated_site_is_what_was_asked_for() {
         // The comment count each post carries matches its comments.
         assert_eq!(
             count(
-                "SELECT count(*) FROM item i WHERE i.comment_count <> \
+                "SELECT count(*) FROM item i WHERE i.kind <> 1 AND \
+                 COALESCE((SELECT a.value FROM item_aggregate a WHERE a.name = 'comments' \
+                 AND a.key = i.id::text AND a.scope = 'all'), 0) <> \
                  (SELECT count(*) FROM comment c WHERE c.item_id = i.id)"
             )
             .await,
@@ -940,7 +943,8 @@ fn the_generated_site_is_what_was_asked_for() {
         assert_eq!(
             digest(
                 "SELECT md5(string_agg(concat_ws('|', id, current_revision_id, title, author_id, \
-                 status, created, changed, fields, comment_count), ',' ORDER BY id)) \
+                 status, created, changed, fields, (SELECT count(*) FROM comment c \
+                 WHERE c.item_id = item.id)), ',' ORDER BY id)) \
                  FROM item WHERE type = 'blog'"
             )
             .await,
@@ -949,7 +953,8 @@ fn the_generated_site_is_what_was_asked_for() {
         assert_eq!(
             digest(
                 "SELECT md5(string_agg(concat_ws('|', id, item_id, author_id, title, fields, \
-                 created), ',' ORDER BY id)) FROM item_revision"
+                 created), ',' ORDER BY id)) FROM item_revision \
+                 WHERE item_id IN (SELECT id FROM item WHERE kind <> 1)"
             )
             .await,
             REVISION_DIGEST
@@ -1175,9 +1180,13 @@ fn comment() {
                 .unwrap();
         assert_eq!(queued, 1, "the measured request queued the notification");
         // The generated site is counted by another test: leave it as it was.
-        sqlx::query("DELETE FROM comment WHERE id = $1::uuid")
-            .bind(comment["id"].as_str().unwrap())
-            .execute(&site.app.db)
+        site.app
+            .state
+            .comments()
+            .delete(
+                comment["id"].as_str().unwrap().parse().unwrap(),
+                &trovato_kernel::tap::UserContext::administrator(uuid::Uuid::nil(), Vec::new()),
+            )
             .await
             .unwrap();
         check(&visit);

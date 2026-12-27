@@ -12,12 +12,14 @@ use tower_sessions::Session;
 use uuid::Uuid;
 
 use crate::content::FilterPipeline;
-use crate::error::AppError;
-use crate::models::comment::{
-    NoSubjectOrBody, SUBJECT_MAX_CHARS, normalize_subject, require_subject_or_body,
-    subject_too_long,
+use crate::content::InvalidFieldValues;
+use crate::content::comment_kind::{
+    CommentNotice, CommentRefused, NewComment, ThreadCursor, ThreadOrder,
 };
-use crate::models::{Comment, CommentStatus, CreateComment, UpdateComment};
+use crate::content::comment_settings::{MAX_NUMBERED_PAGE, page_shown, pages_of};
+use crate::error::AppError;
+use crate::models::comment::normalize_subject;
+use crate::models::{Comment, CommentStatus, UpdateComment};
 use crate::pagination::{Page, PageParams};
 use crate::routes::helpers::{PageId, require_csrf_header, require_login_json, user_context_for};
 use crate::state::AppState;
@@ -42,27 +44,107 @@ fn render_body(format: &str, body: &str) -> String {
     }
 }
 
-/// The 400 a comment with neither a subject nor a body earns on the JSON API.
-fn no_subject_or_body(_: NoSubjectOrBody) -> AppError {
-    AppError::with_status(StatusCode::BAD_REQUEST, NoSubjectOrBody::MESSAGE)
+/// What a save refused that whoever is at a comment form can put right: the
+/// rules of the comment type, or a file the body names that they may not view.
+/// `None` for any other failure.
+pub(crate) fn form_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>> {
+    if let Some(denied) = e.downcast_ref::<crate::content::WriteDenied>() {
+        return Some(vec![crate::form::ValidationError::form(denied.to_string())]);
+    }
+    e.downcast_ref::<InvalidFieldValues>().map(field_errors)
 }
 
-/// Normalize and length-check a submitted subject, or the 400 it earns.
-///
-/// Shared by every route that accepts one (the JSON API here and the
-/// moderation form in [`super::admin`]), so the limit and the "empty means no
-/// subject" rule cannot drift between them.
-pub(crate) fn validate_subject(raw: Option<&str>) -> Result<Option<String>, AppError> {
-    let subject = normalize_subject(raw);
-    if let Some(ref s) = subject
-        && subject_too_long(s)
-    {
-        return Err(AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            format!("Comment subject cannot exceed {SUBJECT_MAX_CHARS} characters"),
-        ));
+/// What the rules of the comment type refused, as the errors of a comment
+/// form: the item's title is the form's Subject.
+pub(crate) fn field_errors(refused: &InvalidFieldValues) -> Vec<crate::form::ValidationError> {
+    use crate::form::ValidationError;
+    refused
+        .0
+        .iter()
+        .map(|v| {
+            if crate::content::constraints::is_form_level(v.code) {
+                return ValidationError::form(v.message.clone());
+            }
+            let element = match v.element.as_deref().unwrap_or(&v.field) {
+                "title" => "subject",
+                element => element,
+            };
+            ValidationError::field(element, v.message.clone())
+        })
+        .collect()
+}
+
+/// What the rules of the comment type refuse of a form's subject and body,
+/// before the form is checked as a whole: `comment` is the one an edit is of.
+/// A rule that cannot be asked is logged, and the save asks it again.
+pub(crate) async fn form_problems(
+    state: &AppState,
+    subject: Option<&str>,
+    body: &str,
+    comment: Option<Uuid>,
+) -> Vec<crate::form::ValidationError> {
+    match state.items().comment_problems(subject, body, comment).await {
+        Ok(refused) => refused.as_ref().map(field_errors).unwrap_or_default(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to check a comment against its type");
+            Vec::new()
+        }
     }
-    Ok(subject)
+}
+
+/// The JSON API's answer to a refused comment write: the comment's own
+/// refusals as they have always read, and what any item save answers for the
+/// rest, a 422 naming each value its type's rules refuse.
+fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
+    let Some(refused) = e.downcast_ref::<CommentRefused>() else {
+        return super::item::write_error(e, context);
+    };
+    let status = match refused {
+        CommentRefused::HostNotFound => StatusCode::NOT_FOUND,
+        CommentRefused::Closed => StatusCode::FORBIDDEN,
+        CommentRefused::Denied => {
+            return AppError::with_status(
+                StatusCode::FORBIDDEN,
+                "You do not have permission to post comments",
+            );
+        }
+        CommentRefused::ParentNotFound
+        | CommentRefused::ParentElsewhere
+        | CommentRefused::TooDeep
+        | CommentRefused::NoHost
+        | CommentRefused::Fixed
+        | CommentRefused::UnknownStatus => StatusCode::BAD_REQUEST,
+        CommentRefused::LiveOnly | CommentRefused::NoCommentType => StatusCode::CONFLICT,
+    };
+    AppError::with_status(status, refused.to_string())
+}
+
+/// `tap_form_validate` for a JSON request, with the values the form `form_id`
+/// posts: a plugin that refuses a comment on the form refuses it here too. Its
+/// first error is the 400's message, as on the item API.
+async fn validate_json(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    form_id: &str,
+    values: serde_json::Value,
+) -> Result<(), AppError> {
+    let values = values.as_object().cloned().unwrap_or_default();
+    let errors = state
+        .forms()
+        .validate_submission(
+            form_id,
+            &values,
+            None,
+            &super::item_form::tap_state(state, viewer),
+        )
+        .await;
+    match errors.into_iter().next() {
+        Some(first) => Err(AppError::with_status(
+            StatusCode::BAD_REQUEST,
+            first.message,
+        )),
+        None => Ok(()),
+    }
 }
 
 // =============================================================================
@@ -102,7 +184,7 @@ pub struct AuthorInfo {
 #[derive(Debug, Deserialize)]
 pub struct CreateCommentRequest {
     /// Left out, it is the empty string: a comment with a subject needs no
-    /// body ([`require_subject_or_body`]).
+    /// body, by the rule of the comment type.
     #[serde(default)]
     pub body: String,
     pub parent_id: Option<Uuid>,
@@ -244,8 +326,8 @@ fn build_comment_form(
                 .default_value(values.subject)
                 .weight(0),
         );
-    // Not required: a subject alone is a comment too
-    // ([`require_subject_or_body`], checked on submit).
+    // Not required: a subject alone is a comment too, by the rule of the
+    // comment type, checked on submit.
     let body = FormElement::textarea(if inline { 4 } else { 8 })
         .default_value(values.body)
         .weight(1);
@@ -357,14 +439,31 @@ async fn list_item_comments(
         .map(|s| s.split(',').any(|part| part.trim() == "author"))
         .unwrap_or(false);
 
-    // Get comments (threaded order)
-    let comments = state.comments().list_for_item(item_id).await.map_err(|e| {
-        tracing::error!(error = %e, "failed to list comments");
-        AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
-    })?;
-
-    // The window of the thread, in thread order.
-    let page = Page::slice(comments, paging.window(50, 100));
+    // The window of the thread, in thread order: where it starts is found by
+    // walking the keys before it, and only its own comments are read.
+    let failed = |e: anyhow::Error| AppError::internal_ctx(e, "list comments");
+    let window = paging.window(50, 100);
+    let comments = state.comments();
+    let total = comments.count(item_id).await.map_err(failed)?;
+    let skip = usize::try_from(window.offset).unwrap_or(usize::MAX);
+    let start = comments
+        .page_start(item_id, ThreadOrder::OldestFirst, skip)
+        .await
+        .map_err(failed)?;
+    let data = if skip > 0 && start.is_none() {
+        Vec::new()
+    } else {
+        let limit = usize::try_from(window.per_page).unwrap_or(1);
+        comments
+            .thread(item_id, ThreadOrder::OldestFirst, start.as_ref(), limit)
+            .await
+            .map_err(failed)?
+            .comments
+            .into_iter()
+            .map(|c| c.comment)
+            .collect()
+    };
+    let page = Page::new(data, u64::try_from(total).unwrap_or(0), window);
 
     // Build response with optional author info
     let mut comment_responses = Vec::with_capacity(page.data.len());
@@ -436,20 +535,15 @@ async fn create_comment(
     let checked = match &posted {
         Some(posted) => {
             let viewer = crate::routes::item::get_user_context(&session, &state).await;
-            // The comment needs a subject or a body; said on the form, beside
-            // whatever else the pipeline finds. A subject over its limit is
-            // reported by `create_comment_inner`, as before.
-            let rule = match validate_subject(submission.subject.as_deref()) {
-                Ok(subject)
-                    if require_subject_or_body(subject.as_deref(), &submission.body).is_err() =>
-                {
-                    vec![crate::form::ValidationError::field(
-                        "body",
-                        NoSubjectOrBody::MESSAGE,
-                    )]
-                }
-                _ => Vec::new(),
-            };
+            // What the comment type refuses, said on the form beside whatever
+            // else the pipeline finds.
+            let rule = form_problems(
+                &state,
+                submission.subject.as_deref(),
+                &submission.body,
+                None,
+            )
+            .await;
             let checked = super::admin_form::check_as(
                 &state,
                 &session,
@@ -572,31 +666,19 @@ async fn preview_page(
         subject: submission.subject.as_deref().unwrap_or_default(),
         body: &submission.body,
     };
-    let (preview, errors) = match validate_subject(submission.subject.as_deref()) {
-        Ok(subject) => (
-            Some(serde_json::json!({
-                "author_name": viewer.name(),
-                "created": chrono::Utc::now().timestamp(),
-                "subject": subject,
-                "body_html": render_body(NEW_COMMENT_FORMAT, &submission.body),
-            })),
-            Vec::new(),
-        ),
-        Err(refusal) => (
-            None,
-            vec![crate::form::ValidationError::field(
-                "subject",
-                refusal.public_message(),
-            )],
-        ),
-    };
+    let preview = Some(serde_json::json!({
+        "author_name": viewer.name(),
+        "created": chrono::Utc::now().timestamp(),
+        "subject": normalize_subject(submission.subject.as_deref()),
+        "body_html": render_body(NEW_COMMENT_FORMAT, &submission.body),
+    }));
     reply_page(
         state,
         session,
         item_id,
         submission.parent_id,
         values,
-        &errors,
+        &[],
         preview,
     )
     .await
@@ -656,93 +738,53 @@ async fn create_comment_inner(
 
     // Only an item effectively open: its own override if it has one
     // (B239), otherwise its type's. Closed shows the thread and takes
-    // nothing new; hidden shows nothing. The form is not offered on either,
-    // and this is what stops a post that does not come from it.
+    // nothing new; hidden shows nothing. The save asks again; asked here
+    // first, so that no plugin hears of a comment that could not be posted.
     if settings_for_item(state, &item).await.mode
         != crate::content::comment_settings::CommentMode::Open
     {
-        return Err(AppError::with_status(
-            StatusCode::FORBIDDEN,
-            "Comments are closed for this item",
+        return Err(write_error(
+            CommentRefused::Closed.into(),
+            "create a comment",
         ));
     }
 
-    // Verify parent comment exists if specified
-    if let Some(parent_id) = request.parent_id {
-        let parent = state.comments().load(parent_id).await.map_err(|e| {
-            tracing::error!(error = %e, "failed to load parent comment");
-            AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
-        })?;
-
-        let Some(parent) = parent else {
-            return Err(AppError::with_status(
-                StatusCode::BAD_REQUEST,
-                "Parent comment not found",
-            ));
-        };
-
-        // Verify parent is on the same item
-        if parent.item_id != item_id {
-            return Err(AppError::with_status(
-                StatusCode::BAD_REQUEST,
-                "Parent comment is on a different item",
-            ));
-        }
-    }
-
-    let subject = validate_subject(request.subject.as_deref())?;
-    require_subject_or_body(subject.as_deref(), &request.body).map_err(no_subject_or_body)?;
-
-    // Build UserContext with real permissions for access check
     // One loader, one context shape: the same one every read handler in this
     // module gets from `get_user_context`, reached from an already-loaded user.
     let user_ctx = user_context_for(state, &user).await;
-
-    // Check "post comments" permission
     if !user_ctx.can("post comments") {
-        return Err(AppError::with_status(
-            StatusCode::FORBIDDEN,
-            "You do not have permission to post comments",
+        return Err(write_error(
+            CommentRefused::Denied.into(),
+            "create a comment",
         ));
     }
+    // The form's plugins were asked with the form.
+    if !form_checked {
+        validate_json(
+            state,
+            &user_ctx,
+            "comment_form",
+            serde_json::json!({
+                "parent_id": request.parent_id,
+                "subject": request.subject.as_deref().unwrap_or_default(),
+                "body": request.body,
+            }),
+        )
+        .await?;
+    }
 
-    // The status a new comment gets: the site's default, unless this commenter is
-    // excused from the queue. Two ways to be excused. `skip comment approval` is
-    // the explicit grant — declared by `trovato_comments` and, before this, read by
-    // nothing. The trust ladder is the earned one: an author with enough approved
-    // comments skips the wait, while the classifier still runs and can take the
-    // comment down afterwards.
-    let default_status = CommentStatus::default_for_new_comments(state.db()).await;
-    let may_skip_approval = user_ctx.can("skip comment approval");
-
-    // Only asked when it can change the answer: a site that publishes immediately,
-    // or a commenter already excused, needs no count.
-    let (approved, threshold) = if default_status.awaits_review() && !may_skip_approval {
-        let threshold = CommentStatus::trust_threshold(state.db()).await;
-        let approved = if threshold.is_some() {
-            Comment::approved_count_for_author(state.db(), user_id)
-                .await
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        (approved, threshold)
-    } else {
-        (0, None)
-    };
-
-    let status =
-        CommentStatus::for_new_comment(default_status, may_skip_approval, approved, threshold);
-
-    // Create comment
-    let input = CreateComment {
-        item_id,
+    let failed = |e| write_error(e, "create a comment");
+    let status = state
+        .comments()
+        .status_of_new_comment(&user_ctx)
+        .await
+        .map_err(failed)?;
+    let input = NewComment {
+        host_id: item_id,
         parent_id: request.parent_id,
-        author_id: user_id,
-        subject,
-        body: request.body.clone(),
+        subject: request.subject,
+        body: Some(request.body),
         body_format: Some(NEW_COMMENT_FORMAT.to_string()),
-        status: Some(status.as_i16()),
     };
     // Get commenter info
     let commenter = state
@@ -766,25 +808,18 @@ async fn create_comment_inner(
     } else {
         None
     };
-    let created = match (state.email(), mail_ctx) {
-        (Some(email), Some(ctx)) => {
-            let tera = state.theme().tera();
-            state
-                .comments()
-                .create_with_mail(input, &user_ctx, email, |c| {
-                    comment_notification(tera, &ctx, c, None)
-                })
-                .await
-        }
-        _ => state.comments().create(input, &user_ctx).await,
+    let notice = match (state.email(), mail_ctx) {
+        (Some(email), Some(ctx)) => Some(CommentNotice {
+            email,
+            build: Box::new(move |_, c| comment_notification(state.theme().tera(), &ctx, c, None)),
+        }),
+        _ => None,
     };
-    let comment = created.map_err(|e| {
-        tracing::error!(error = %e, "failed to create comment");
-        AppError::with_status(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to create comment",
-        )
-    })?;
+    let comment = state
+        .comments()
+        .post(input, status, notice, &user_ctx)
+        .await
+        .map_err(failed)?;
 
     let body_html = render_comment_body(&comment);
 
@@ -835,8 +870,7 @@ async fn get_comment(
         _ => return Err(not_found()),
     }
 
-    // And the comment's own status. `Comment::list_for_item` filters on it, so
-    // the listing never showed a held, unpublished or spam comment; this
+    // And the comment's own status. A thread is read by it, so the listing never showed a held, unpublished or spam comment; this
     // endpoint returned one to anyone who could see the parent item, one id at
     // a time. The three exceptions are the ones that already exist elsewhere:
     // its author (who has to see what they posted while it waits), an
@@ -933,47 +967,31 @@ async fn update_comment(
         ));
     }
 
-    // `request.subject` is `None` when the JSON carried no `subject` key at
-    // all (leave it alone); `Some(raw)` is validated and becomes the new
-    // value, including `Some(None)` when `raw` was empty (clear it).
-    let subject = match request.subject.as_deref() {
-        None => None,
-        Some(raw) => Some(validate_subject(Some(raw))?),
-    };
-
-    // The comment as it would be saved, the stored value standing in for a
-    // key the request left out, still needs a subject or a body.
-    require_subject_or_body(
-        subject
-            .as_ref()
-            .map_or(existing.subject.as_deref(), Option::as_deref),
-        request.body.as_deref().unwrap_or(&existing.body),
-    )
-    .map_err(no_subject_or_body)?;
+    // The comment as the edit form would post it: a key the request leaves out
+    // stands at its stored value.
+    let mut values = serde_json::json!({
+        "subject": request.subject.as_deref().or(existing.subject.as_deref()).unwrap_or_default(),
+        "body": request.body.as_deref().unwrap_or(&existing.body),
+    });
+    if let Some(status) = request.status {
+        values["status"] = status.into();
+    }
+    validate_json(&state, &user_ctx, "comment_edit", values).await?;
 
     let input = UpdateComment {
         body: request.body,
         body_format: None,
         status: request.status,
-        subject,
+        // `None` when the JSON carried no `subject` key at all, which leaves it
+        // alone; an empty one clears it.
+        subject: request.subject.map(|raw| normalize_subject(Some(&raw))),
     };
 
     let comment = state
         .comments()
         .update(id, input, &user_ctx)
         .await
-        .map_err(|e| {
-            // Another edit, saved since the check above, emptied the field
-            // this one leaves out: the model refuses what would be stored.
-            if let Some(refusal) = e.downcast_ref::<NoSubjectOrBody>() {
-                return no_subject_or_body(*refusal);
-            }
-            tracing::error!(error = %e, "failed to update comment");
-            AppError::with_status(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to update comment",
-            )
-        })?
+        .map_err(|e| write_error(e, "update a comment"))?
         .ok_or_else(|| AppError::with_status(StatusCode::NOT_FOUND, "Comment not found"))?;
 
     let author = state
@@ -1050,6 +1068,8 @@ async fn delete_comment(
         ));
     }
 
+    validate_json(&state, &user_ctx, "comment_delete", serde_json::json!({})).await?;
+
     state.comments().delete(id, &user_ctx).await.map_err(|e| {
         tracing::error!(error = %e, "failed to delete comment");
         AppError::with_status(
@@ -1101,23 +1121,86 @@ pub(crate) async fn settings_for_item(
     settings
 }
 
-/// An item's published comments in the order its type shows them: threaded
-/// (each reply under its parent) or flat (by date), oldest or newest first.
-async fn ordered_thread(
-    comments: &crate::services::comment::CommentService,
-    item_id: Uuid,
-    settings: crate::content::comment_settings::CommentSettings,
-) -> anyhow::Result<Vec<Comment>> {
-    let mut thread = comments
-        .list_for_item_ordered(item_id, settings.newest_first)
-        .await?;
-    if !settings.threaded {
-        thread.sort_by_key(|c| (c.created, c.id));
-        if settings.newest_first {
-            thread.reverse();
+/// Where a page of a thread is read: `path`, with the cursor it starts at and
+/// its number, which only the pager reads.
+fn thread_address(path: &str, start: Option<&ThreadCursor>, number: Option<usize>) -> String {
+    let Some(start) = start else {
+        return path.to_string();
+    };
+    // A cursor is digits, lower case letters and `.`, `/`, `~`, `-`: nothing a
+    // query has to encode.
+    let address = with_query(path, "after", &start.to_param());
+    match number {
+        Some(number) => with_query(&address, "page", &number.to_string()),
+        None => address,
+    }
+}
+
+/// What an item page's address says of its thread.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ThreadPlace<'a> {
+    /// `?after=`: the cursor the page starts at.
+    pub after: Option<&'a str>,
+    /// `?page=`: the page's number. Beside a cursor it is what the pager
+    /// shows; alone it is an address of before the cursors, which
+    /// [`numbered_page`] answers.
+    pub page: Option<usize>,
+}
+
+/// Where `?page=N` alone goes: the address of that page by its cursor, for a
+/// permanent redirect. Page 200 is the last one found, and a larger number is
+/// the first page. `None` when the item's thread has no second page, where the
+/// parameter is some other list's on the page, or nobody's.
+///
+/// `query` is the request's query; what else it says is kept.
+pub(crate) async fn numbered_page(
+    state: &AppState,
+    item: &crate::models::Item,
+    path: &str,
+    place: ThreadPlace<'_>,
+    query: &str,
+) -> Option<String> {
+    let (None, Some(asked), Some(comments)) =
+        (place.after, place.page, state.comments_if_enabled())
+    else {
+        return None;
+    };
+    let settings = settings_for_item(state, item).await;
+    if settings.mode == crate::content::comment_settings::CommentMode::Hidden {
+        return None;
+    }
+    let found = async {
+        let pages = pages_of(comments.count(item.id).await?, settings.per_page);
+        if pages < 2 {
+            return anyhow::Ok(None);
+        }
+        let page = page_shown(asked, pages);
+        let skip = (page - 1) * settings.per_page;
+        let start = comments.page_start(item.id, settings.order(), skip).await?;
+        Ok(Some(start))
+    };
+    let start = match found.await {
+        Ok(found) => found?,
+        Err(e) => {
+            tracing::warn!(item_id = %item.id, error = %e, "failed to find a page of a comment thread");
+            return None;
+        }
+    };
+    let mut kept = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key != "page" && key != "after" {
+            kept.append_pair(&key, &value);
         }
     }
-    Ok(thread)
+    let kept = kept.finish();
+    let path = if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{kept}")
+    };
+    // The number as it was asked, which the pager holds to the thread's own: a
+    // longer list on the page may be at it.
+    Some(thread_address(&path, start.as_ref(), Some(asked)))
 }
 
 /// Add `key=value` to a path that may already carry a query string.
@@ -1127,7 +1210,7 @@ fn with_query(path: &str, key: &str, value: &str) -> String {
 }
 
 /// Where a comment is read: its item's address, on the page of the thread
-/// that holds it (`?page=N` from the second page on).
+/// that holds it (`?after=` and its cursor, from the second page on).
 ///
 /// For the redirect after a comment is posted or edited, so the writer lands
 /// on their comment and not on the first page of a long thread.
@@ -1140,17 +1223,22 @@ pub(crate) async fn comment_location(state: &AppState, comment: &Comment) -> Str
         return item_path;
     };
     let settings = settings_for_item(state, &item).await;
-    let page = ordered_thread(comments, item.id, settings)
+    match comments
+        .page_of(
+            comment,
+            settings.order(),
+            settings.per_page,
+            MAX_NUMBERED_PAGE,
+        )
         .await
-        .ok()
-        .and_then(|thread| thread.iter().position(|c| c.id == comment.id))
-        .map_or(1, |index| {
-            crate::content::comment_settings::page_of(index, settings.per_page)
-        });
-    if page > 1 {
-        with_query(&item_path, "page", &page.to_string())
-    } else {
-        item_path
+    {
+        Ok(Some(page)) => thread_address(&item_path, page.start.as_ref(), page.number),
+        // Not one a visitor sees: the start of the thread.
+        Ok(None) => item_path,
+        Err(e) => {
+            tracing::warn!(comment_id = %comment.id, error = %e, "failed to find a comment's page");
+            item_path
+        }
     }
 }
 
@@ -1163,8 +1251,10 @@ pub(crate) async fn comment_location(state: &AppState, comment: &Comment) -> Str
 ///
 /// The type's comment settings decide the rest: closed shows the thread and
 /// no form; the thread is threaded or flat, oldest or newest first, and paged
-/// at the type's count (50 unless it says otherwise) with `page` (1-based; a
-/// page past the end is the last page).
+/// at the type's count (50 unless it says otherwise), each page starting at the
+/// cursor its address carries. The pager numbers up to
+/// [`MAX_NUMBERED_PAGE`] pages; a longer thread has a link to the next page
+/// (`comment_next`) and to the first (`comment_first`).
 ///
 /// `elements/comments.html` existed before this and was rendered by nothing —
 /// the only comment template any route used was the admin one. It is resolved
@@ -1176,9 +1266,9 @@ pub(crate) async fn render_thread(
     viewer: &crate::tap::UserContext,
     current_path: &str,
     outcome: Option<&str>,
-    requested_page: Option<usize>,
+    place: ThreadPlace<'_>,
 ) -> String {
-    use crate::content::comment_settings::{CommentMode, page_window};
+    use crate::content::comment_settings::CommentMode;
 
     let Some(comments) = state.comments_if_enabled() else {
         return String::new();
@@ -1189,16 +1279,44 @@ pub(crate) async fn render_thread(
         return String::new();
     }
 
-    let thread = match ordered_thread(comments, item.id, settings).await {
-        Ok(thread) => thread,
+    let order = settings.order();
+    let after = place
+        .after
+        .and_then(|text| ThreadCursor::from_param(order, text));
+    let read = async {
+        let thread = comments
+            .thread(item.id, order, after.as_ref(), settings.per_page)
+            .await?;
+        // A thread with no comment at all, or a cursor past its end.
+        let total = match thread.total {
+            Some(total) => total,
+            None if after.is_none() => 0,
+            None => comments.count(item.id).await?,
+        };
+        anyhow::Ok((total, thread))
+    };
+    let (total, thread) = match read.await {
+        Ok(read) => read,
         Err(e) => {
             tracing::warn!(item_id = %item.id, error = %e, "failed to load comments for item page");
             return String::new();
         }
     };
-
-    let (page, pages, window) = page_window(thread.len(), settings.per_page, requested_page);
-    let shown = &thread[window];
+    let pages = pages_of(total, settings.per_page);
+    let page = match (&after, place.page) {
+        (None, _) => 1,
+        (Some(_), Some(page)) => page.clamp(1, pages),
+        // A cursor without a number is past the numbered pages.
+        (Some(_), None) => (MAX_NUMBERED_PAGE + 1).min(pages),
+    };
+    let numbered = pages <= MAX_NUMBERED_PAGE;
+    let next = thread.next.as_ref().filter(|_| !numbered).map(|next| {
+        let number = (place.page.is_some() || after.is_none()).then_some(page + 1);
+        thread_address(current_path, Some(next), number)
+    });
+    let first = (!numbered && after.is_some()).then(|| current_path.to_string());
+    let shown: Vec<Comment> = thread.comments.into_iter().map(|c| c.comment).collect();
+    let shown = shown.as_slice();
 
     // Author names, one cached lookup per distinct author on this page.
     // An author's name links to their account page when this viewer may read
@@ -1274,7 +1392,7 @@ pub(crate) async fn render_thread(
 
     let mut context = tera::Context::new();
     context.insert("comments", &rendered);
-    context.insert("total", &thread.len());
+    context.insert("total", &total);
     context.insert("item_id", &item.id);
     context.insert("comments_open", &open);
     context.insert("can_comment", &can_comment);
@@ -1284,6 +1402,8 @@ pub(crate) async fn render_thread(
     context.insert("comment_outcome", &outcome);
     context.insert("comment_page", &page);
     context.insert("comment_pages", &pages);
+    context.insert("comment_next", &next);
+    context.insert("comment_first", &first);
     if can_comment {
         // Built through the forms pipeline, only for a viewer who can post.
         // The form posts its own `_token`; the JS layer reads the meta tag in
@@ -1825,21 +1945,7 @@ async fn edit_submit(
     // The form always carries the field's full, current value rather than a
     // partial change, so an empty subject clears it.
     let subject_field = posted.get("subject").unwrap_or_default().to_string();
-    let mut errors = Vec::new();
-    let subject = validate_subject(Some(&subject_field));
-    match &subject {
-        Ok(subject) => {
-            if require_subject_or_body(subject.as_deref(), &body).is_err() {
-                errors.push(crate::form::ValidationError::field(
-                    "body",
-                    NoSubjectOrBody::MESSAGE,
-                ));
-            }
-        }
-        Err(_) => errors.push(crate::form::ValidationError::form(format!(
-            "Subject cannot exceed {SUBJECT_MAX_CHARS} characters."
-        ))),
-    }
+    let errors = form_problems(&state, Some(&subject_field), &body, Some(id)).await;
     let form_state = match super::admin_form::check_as(
         &state,
         &session,
@@ -1866,14 +1972,11 @@ async fn edit_submit(
             .await;
         }
     };
-    let Ok(subject) = subject else {
-        return crate::routes::helpers::render_server_error("Failed to update the comment");
-    };
     let input = UpdateComment {
-        body: Some(body),
+        body: Some(body.clone()),
         body_format: None,
         status: None,
-        subject: Some(subject),
+        subject: Some(normalize_subject(Some(&subject_field))),
     };
     match state.comments().update(id, input, &viewer).await {
         Ok(Some(updated)) => {
@@ -1897,6 +2000,20 @@ async fn edit_submit(
             .into_response()
         }
         Ok(None) => crate::routes::helpers::render_not_found(),
+        // Refused by the save: a file, or the comment changed since the check.
+        Err(e) if let Some(errors) = form_refusal(&e) => {
+            render_edit_page(
+                &state,
+                &session,
+                &viewer,
+                &comment,
+                &target,
+                &body,
+                &subject_field,
+                &errors,
+            )
+            .await
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to update comment");
             crate::routes::helpers::render_server_error("Failed to update the comment")

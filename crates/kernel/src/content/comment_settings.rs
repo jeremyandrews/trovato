@@ -10,6 +10,8 @@
 //! A type that says nothing is open, threaded, oldest first, 50 per page:
 //! what every type did before, except that the thread was never paged.
 
+use super::comment_kind::ThreadOrder;
+
 /// The type setting: `open`, `closed` or `hidden`.
 pub const MODE: &str = "comment_mode";
 /// The type setting: `threaded` or `flat`.
@@ -83,6 +85,15 @@ impl Default for CommentSettings {
 }
 
 impl CommentSettings {
+    /// The order these settings read a thread in.
+    pub fn order(self) -> ThreadOrder {
+        match (self.threaded, self.newest_first) {
+            (true, false) => ThreadOrder::OldestFirst,
+            (true, true) => ThreadOrder::NewestFirst,
+            (false, newest_first) => ThreadOrder::Flat { newest_first },
+        }
+    }
+
     /// The settings a type's `settings` hold.
     pub fn of(settings: Option<&serde_json::Value>) -> Self {
         let text = |key: &str| {
@@ -208,28 +219,31 @@ pub fn effective_mode(item_override: Option<&str>, type_mode: CommentMode) -> Co
     }
 }
 
-/// One page of a thread: which page is shown (1-based), how many there are,
-/// and the range of the thread it covers.
-///
-/// A page past the end is the last page, as Drupal's comment pager does, so
-/// a link to a page that a deletion emptied still shows the end of the
-/// thread rather than nothing.
-pub fn page_window(
-    total: usize,
-    per_page: usize,
-    requested: Option<usize>,
-) -> (usize, usize, std::ops::Range<usize>) {
-    let per_page = per_page.max(1);
-    let pages = total.div_ceil(per_page).max(1);
-    let page = requested.unwrap_or(1).clamp(1, pages);
-    let start = (page - 1) * per_page;
-    let end = (start + per_page).min(total);
-    (page, pages, start.min(total)..end)
+/// The last page of a thread `?page=N` still finds, and the most a thread is
+/// numbered to: a page is found by walking the keys before it, which this
+/// bounds. Past it a thread is read by cursor.
+pub const MAX_NUMBERED_PAGE: usize = 200;
+
+/// How many pages of `per_page` a thread of `total` comments has: at least one.
+pub fn pages_of(total: i64, per_page: usize) -> usize {
+    usize::try_from(total)
+        .unwrap_or(0)
+        .div_ceil(per_page.max(1))
+        .max(1)
 }
 
-/// The page (1-based) the comment at `index` in the thread is on.
-pub fn page_of(index: usize, per_page: usize) -> usize {
-    index / per_page.max(1) + 1
+/// The page a request for page `asked` of a thread of `pages` shows: the last
+/// for one past the end, as Drupal's comment pager does, so a link to a page
+/// that a deletion emptied still shows the end of the thread; and the first
+/// for one past [`MAX_NUMBERED_PAGE`].
+pub fn page_shown(asked: usize, pages: usize) -> usize {
+    if asked > MAX_NUMBERED_PAGE {
+        return 1;
+    }
+    match asked.clamp(1, pages.max(1)) {
+        page if page > MAX_NUMBERED_PAGE => 1,
+        page => page,
+    }
 }
 
 #[cfg(test)]
@@ -323,18 +337,17 @@ mod tests {
         );
     }
 
-    /// The groups discussion: 174 comments, 50 a page, is 50, 50, 50 and 24,
-    /// and a page past the end is the last page.
+    /// The groups discussion: 174 comments, 50 a page, is four pages, and a
+    /// page past the end is the last page, up to page 200.
     #[test]
     fn a_thread_of_174_pages_as_drupal_does() {
-        assert_eq!(page_window(174, 50, None), (1, 4, 0..50));
-        assert_eq!(page_window(174, 50, Some(2)), (2, 4, 50..100));
-        assert_eq!(page_window(174, 50, Some(4)), (4, 4, 150..174));
-        assert_eq!(page_window(174, 50, Some(10)), (4, 4, 150..174));
-        assert_eq!(page_window(174, 50, Some(0)), (1, 4, 0..50));
-        assert_eq!(page_window(0, 50, Some(3)), (1, 1, 0..0));
-        assert_eq!(page_of(0, 50), 1);
-        assert_eq!(page_of(49, 50), 1);
-        assert_eq!(page_of(50, 50), 2);
+        assert_eq!(pages_of(174, 50), 4);
+        assert_eq!(pages_of(150, 50), 3);
+        assert_eq!(pages_of(0, 50), 1);
+        for (asked, shown) in [(0, 1), (1, 1), (2, 2), (4, 4), (10, 4), (200, 4), (201, 1)] {
+            assert_eq!(page_shown(asked, 4), shown, "page {asked}");
+        }
+        assert_eq!(page_shown(200, 5_000), 200);
+        assert_eq!(page_shown(201, 5_000), 1);
     }
 }

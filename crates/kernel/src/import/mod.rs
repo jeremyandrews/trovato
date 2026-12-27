@@ -212,6 +212,10 @@ pub(crate) struct Run<'a> {
     /// found already gone. A later create or change naming one of these
     /// fails, for the same reason.
     deleted: HashSet<(&'static str, Uuid)>,
+    /// Items whose comments are not in the order of their dates, because this
+    /// run wrote one before a comment already there: put in order before the
+    /// commit ([`crate::content::comment_kind::order_thread`]).
+    pub(crate) threads_to_order: std::collections::BTreeSet<Uuid>,
     /// Storage URIs a `delete` record unregistered the `file_managed` row
     /// for, removed from storage once the transaction has committed (never
     /// before: storage deletion cannot be rolled back, and a `file_managed`
@@ -395,6 +399,7 @@ pub(crate) async fn import_from<R: BufRead>(
         role_grants: Vec::new(),
         touched: HashSet::new(),
         deleted: HashSet::new(),
+        threads_to_order: Default::default(),
         file_bytes_to_remove: Vec::new(),
         users_to_revoke_sessions: Vec::new(),
         skip_upload_limits: options.skip_upload_limits,
@@ -504,6 +509,9 @@ pub(crate) async fn import_from<R: BufRead>(
             .await
             .context("failed to end the import")?;
         return Ok(report);
+    }
+    for host in std::mem::take(&mut run.threads_to_order) {
+        crate::content::comment_kind::order_thread(&mut run.tx, host).await?;
     }
     // The run's security events go in its own transaction: an import whose
     // events cannot be written does not happen.
@@ -806,7 +814,10 @@ pub(crate) async fn refuse_other_site(run: &mut Run<'_>, table: SiteTable, id: U
             "SELECT tenant_id FROM item_revision WHERE id = $1",
             "revision",
         ),
-        SiteTable::Comment => ("SELECT tenant_id FROM comment WHERE id = $1", "comment"),
+        SiteTable::Comment => (
+            "SELECT tenant_id FROM item WHERE id = $1 AND kind = 1",
+            "comment",
+        ),
         SiteTable::Tile => ("SELECT tenant_id FROM tile WHERE id = $1", "tile"),
         SiteTable::File => ("SELECT tenant_id FROM file_managed WHERE id = $1", "file"),
         SiteTable::Alias => ("SELECT tenant_id FROM url_alias WHERE id = $1", "alias"),

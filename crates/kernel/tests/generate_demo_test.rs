@@ -56,7 +56,9 @@ async fn site(pool: &sqlx::PgPool, host: &str) -> Site {
            count(*) FILTER (WHERE i.sticky = 1), \
            (SELECT count(*) FROM category_tag t WHERE t.tenant_id = d.tenant_id), \
            COALESCE((SELECT max(c.depth) FROM comment c WHERE c.tenant_id = d.tenant_id), 0)::int, \
-           max(i.comment_count) \
+           COALESCE((SELECT max(a.value) FROM item_aggregate a JOIN item h ON h.id::text = a.key \
+             WHERE a.name = 'comments' AND a.scope = 'public' \
+             AND h.tenant_id = d.tenant_id), 0)::int \
          FROM tenant_domain d JOIN item i ON i.tenant_id = d.tenant_id \
          WHERE d.hostname = $1 AND i.type = $2 GROUP BY d.tenant_id",
     )

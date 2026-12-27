@@ -3514,16 +3514,13 @@ async fn seed_page_with_everything(pool: &PgPool, title: &str) -> Uuid {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, author_id, body, created, changed) \
-         VALUES ($1, $2, '00000000-0000-0000-0000-000000000000', 'a comment', $3, $3)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(id)
-    .bind(now)
-    .execute(pool)
-    .await
-    .unwrap();
+    common::comments::Seed {
+        format: "filtered_html",
+        created: now,
+        ..common::comments::Seed::new(id, Uuid::nil(), "a comment")
+    }
+    .store(pool)
+    .await;
     sqlx::query("INSERT INTO url_alias (source, alias, created) VALUES ($1, $2, $3)")
         .bind(format!("/item/{id}"))
         .bind(format!("/b413-{}", id.simple()))

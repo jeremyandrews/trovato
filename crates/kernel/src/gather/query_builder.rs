@@ -46,6 +46,10 @@ pub(crate) const KEYED_PAGE_MAX: u64 = 1000;
 /// The alias of the keys subquery in a keyed page; a name no base table takes.
 const KEYS_ALIAS: &str = "gather_keys";
 
+/// An item's number of comments a visitor sees: a column of every item gather
+/// that `item` does not have ([`GatherQueryBuilder::column_expr`]).
+const COMMENT_COUNT: &str = "comment_count";
+
 /// Query builder for Gather queries.
 pub struct GatherQueryBuilder {
     definition: QueryDefinition,
@@ -789,7 +793,7 @@ impl GatherQueryBuilder {
         let agg = &self.definition.aggregation;
         if agg.is_grouped() {
             for column in &agg.group_by {
-                query.column((Alias::new(&self.definition.base_table), Alias::new(column)));
+                self.select_column(query, &self.definition.base_table, column);
             }
             for aggregate in &agg.aggregates {
                 query.expr_as(self.aggregate_expr(aggregate), Alias::new(&aggregate.label));
@@ -799,6 +803,9 @@ impl GatherQueryBuilder {
         if self.definition.fields.is_empty() {
             // Select all from base table
             query.column((Alias::new(&self.definition.base_table), Asterisk));
+            if self.is_item_table() {
+                self.select_column(query, &self.definition.base_table, COMMENT_COUNT);
+            }
         } else {
             for field in &self.definition.fields {
                 let table = field
@@ -832,8 +839,7 @@ impl GatherQueryBuilder {
                         Alias::new(field.result_key()),
                     );
                 } else {
-                    // Regular column
-                    query.column((Alias::new(table), Alias::new(&field.field_name)));
+                    self.select_column(query, table, &field.field_name);
                 }
             }
         }
@@ -1152,7 +1158,7 @@ impl GatherQueryBuilder {
         {
             if !columns.contains(&column) {
                 columns.push(column);
-                probe.column((base.clone(), Alias::new(column)));
+                self.select_column(&mut probe, &self.definition.base_table, column);
             }
         }
         probe.and_where(
@@ -1355,7 +1361,7 @@ impl GatherQueryBuilder {
         let Some(field) = aggregate.field.as_deref() else {
             return Expr::col(Asterisk).count();
         };
-        let col = Expr::col((Alias::new(&self.definition.base_table), Alias::new(field)));
+        let col = Expr::expr(self.column_expr(&self.definition.base_table, field));
         match aggregate.function {
             AggregateFunction::Count => col.count(),
             AggregateFunction::Sum => col.sum(),
@@ -1373,11 +1379,7 @@ impl GatherQueryBuilder {
             query.distinct();
         }
         for column in &agg.group_by {
-            query.add_group_by([Expr::col((
-                Alias::new(&self.definition.base_table),
-                Alias::new(column),
-            ))
-            .into()]);
+            query.add_group_by([self.column_expr(&self.definition.base_table, column)]);
         }
         for condition in &agg.having {
             // The validator refuses any other shape; one reaching here
@@ -1893,8 +1895,37 @@ impl GatherQueryBuilder {
         if let Some(jsonb_path) = field.strip_prefix("fields.") {
             self.jsonb_extract_expr(table, jsonb_path)
         } else {
-            Expr::col((Alias::new(table), Alias::new(field))).into()
+            self.column_expr(table, field)
         }
+    }
+
+    /// The plain column `field` of `table`; [`COMMENT_COUNT`] of an item is
+    /// read where it is kept, since `item` has no such column.
+    fn column_expr(&self, table: &str, field: &str) -> SimpleExpr {
+        if field == COMMENT_COUNT && self.holds_items(table) && is_safe_identifier(table) {
+            return comment_count_of(table);
+        }
+        Expr::col((Alias::new(table), Alias::new(field))).into()
+    }
+
+    /// Select [`Self::column_expr`], under the column's own name.
+    fn select_column(&self, query: &mut SelectStatement, table: &str, field: &str) {
+        if field == COMMENT_COUNT && self.holds_items(table) {
+            query.expr_as(self.column_expr(table, field), Alias::new(field));
+        } else {
+            query.column((Alias::new(table), Alias::new(field)));
+        }
+    }
+
+    /// Whether `table`, the base table or a relationship's name, is `item`.
+    fn holds_items(&self, table: &str) -> bool {
+        if table == self.definition.base_table {
+            return self.is_item_table();
+        }
+        self.definition
+            .relationships
+            .iter()
+            .any(|r| r.name == table && r.target_table == "item")
     }
 
     /// Extract a value from a JSONB column, as text.
@@ -2295,13 +2326,9 @@ impl GatherQueryBuilder {
                     query.order_by_expr(expr, order);
                 }
             } else if let Some(nulls) = null_order {
-                query.order_by_with_nulls(
-                    (Alias::new(table), Alias::new(&sort.field)),
-                    order,
-                    nulls,
-                );
+                query.order_by_expr_with_nulls(self.column_expr(table, &sort.field), order, nulls);
             } else {
-                query.order_by((Alias::new(table), Alias::new(&sort.field)), order);
+                query.order_by_expr(self.column_expr(table, &sort.field), order);
             }
         }
 
@@ -2493,6 +2520,28 @@ impl CategoryHierarchyQuery {
     }
 }
 
+/// How many comments a visitor of a row of `items`, the item table under the
+/// name the statement gives it, sees: `aggregate::comment_count_sql`, as an
+/// expression.
+fn comment_count_of(items: &str) -> SimpleExpr {
+    let row = |column: &str| Expr::col((Alias::new("_n"), Alias::new(column)));
+    let count = Query::select()
+        .column((Alias::new("_n"), Alias::new("value")))
+        .from_as(Alias::new("item_aggregate"), Alias::new("_n"))
+        .and_where(row("name").eq(crate::aggregate::COMMENTS))
+        .and_where(
+            row("key")
+                .eq(Expr::col((Alias::new(items), Alias::new("id"))).cast_as(Alias::new("text"))),
+        )
+        .and_where(row("scope").eq(crate::aggregate::PUBLIC))
+        .take();
+    let count = SimpleExpr::SubQuery(
+        None,
+        Box::new(sea_query::SubQueryStatement::SelectStatement(count)),
+    );
+    Func::coalesce([count, Expr::value(0)]).into()
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2574,7 +2623,10 @@ mod tests {
             .build(1, 10);
         assert_eq!(
             sql,
-            "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+            "SELECT \"item\".*, COALESCE((SELECT \"_n\".\"value\" FROM \"item_aggregate\" AS \"_n\" WHERE \
+         \"_n\".\"name\" = 'comments' AND \"_n\".\"key\" = CAST(\"item\".\"id\" AS text) AND \
+         \"_n\".\"scope\" = 'public'), 0) AS \"comment_count\", \
+         \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
          \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
          \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \
              (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \

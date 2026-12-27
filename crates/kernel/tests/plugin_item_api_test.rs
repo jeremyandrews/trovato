@@ -1937,3 +1937,43 @@ async fn a_guarded_save_is_built_from_the_revision_it_names() {
         "no tap for a refused save: {late_taps:?}"
     );
 }
+
+/// A plugin's save of a comment is held to the comment type's rules, with the
+/// code and the message every other way in answers: neither a subject nor a
+/// body is refused and nothing is written.
+#[tokio::test]
+async fn save_item_holds_a_comment_to_its_types_rules() {
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    let items = items_for(&pool);
+    let host = seed_item(&pool, "page", Uuid::nil(), 1, json!({})).await;
+    let comment = common::comments::Seed::new(host, Uuid::nil(), "Something")
+        .store(&pool)
+        .await;
+    let save = |fields: serde_json::Value| {
+        let (pool, items) = (pool.clone(), Arc::clone(&items));
+        async move {
+            let body = json!({"id": comment, "fields": fields}).to_string();
+            run(&pool, admin(), &items, "save-item", &body, true, false)
+                .await
+                .code
+        }
+    };
+    let body = |text: &str| json!({"body": {"value": text, "format": "plain_text"}});
+    let empty = save(body(" ")).await;
+    let edited = save(body("Something else")).await;
+    let stored: String = sqlx::query_scalar("SELECT body FROM comment WHERE id = $1")
+        .bind(comment)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for sql in [
+        common::comments::REMOVE_ON,
+        "DELETE FROM item WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(host).execute(&pool).await.unwrap();
+    }
+    assert_eq!(empty, host_errors::ERR_ITEM_INVALID_FIELDS);
+    assert!(edited > 0, "{edited}");
+    assert_eq!(stored, "Something else");
+}
