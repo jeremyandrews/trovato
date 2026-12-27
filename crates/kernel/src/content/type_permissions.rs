@@ -22,9 +22,11 @@ pub struct DerivedPermission {
 /// Whether `name` is one of the site wide grants (`{op} any content`,
 /// `{op} own content`) that every content type shares. A type named `any`,
 /// `own` or `content` would derive such a name, and holding it would then
-/// reach every type, so it is never derived.
+/// reach every type, so it is never derived. `create` is not among them:
+/// creating is decided per type alone, so `create any content` is the grant of
+/// a type named `any` and reaches nothing else.
 fn is_site_wide(name: &str) -> bool {
-    ["view", "create", "edit", "delete", "clone"]
+    ["view", "edit", "delete", "clone"]
         .iter()
         .any(|op| name == format!("{op} any content") || name == format!("{op} own content"))
 }
@@ -64,6 +66,11 @@ pub fn for_type(type_name: &str, label: &str) -> Vec<DerivedPermission> {
         .filter(|(name, _)| !is_site_wide(name))
         .map(|(name, description)| DerivedPermission { name, description })
         .collect()
+}
+
+/// The permission that creates an item of `type_name`, a content type.
+pub fn create_permission(type_name: &str) -> String {
+    format!("create {type_name} content")
 }
 
 /// Just the names of [`for_type`].

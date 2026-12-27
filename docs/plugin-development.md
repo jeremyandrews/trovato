@@ -1545,9 +1545,9 @@ let moved = host::save_item(&json!({ "id": id, "stage": "curated" }))?;
 // it was decided on: refused with `ERR_ITEM_CHANGED`, nothing written, once
 // somebody has saved the item since, or while a draft is ahead of the published
 // revision, so decide again a few times at most. Never read again and then save
-// without it. It guards the revision: an item made by a config import has none
-// until its first save (then leave the key out), and a second config import or
-// a domain move rewrites an item without making one.
+// without it. It guards the revision: a save and a config import that changes
+// the item make one, and a domain move does too. SQL of your own that writes
+// `item` makes none, so nothing sees that change.
 let judged = item.current_revision_id;
 let verdict = host::save_item(&json!({ "id": id, "status": 1, "expected_revision_id": judged }))?;
 

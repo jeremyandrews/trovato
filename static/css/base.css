@@ -2067,6 +2067,64 @@ main.error-fallback {
     text-decoration: underline;
 }
 
+/* The edit bar of an item page (B657): the reader's own tools, so it takes
+   the theme's surface and text and stands apart from the page by its edge.
+   Every link is underlined but the page being read, which is bold under a
+   thicker rule: neither is said by colour alone. */
+.item-tasks {
+    padding-inline: 1rem;
+    background: var(--surface, #fff);
+    border-block-end: 1px solid var(--text-muted, #555);
+    color: var(--gray-900, #111);
+    font-size: 0.9375rem;
+    line-height: 1.5;
+}
+
+.item-tasks__list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.item-tasks__list li {
+    margin: 0;
+    padding: 0;
+}
+
+.item-tasks a {
+    display: block;
+    padding: 0.375rem 0.75rem;
+    border-block-end: 3px solid transparent;
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+}
+
+.item-tasks a:hover {
+    border-block-end-color: currentcolor;
+    color: inherit;
+}
+
+.item-tasks a:focus-visible {
+    outline: 2px solid currentcolor;
+    outline-offset: -2px;
+}
+
+.item-tasks a[aria-current="page"] {
+    border-block-end-color: currentcolor;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+@media print {
+    .item-tasks {
+        display: none;
+    }
+}
+
 /* The four regions the page has always had keep their own looks (the site
    header, the navigation band, the sidebar, the footer); these hooks are the
    generic region class, so a theme can restyle any region by one name. */

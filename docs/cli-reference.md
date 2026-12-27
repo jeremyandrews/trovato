@@ -910,6 +910,11 @@ site runs no plugin migrations and resolves no `env:` value.
   second time, reports no change.
 - Without `--site` both commands are as they always were.
 
+With or without `--site`, an import keeps what it replaces: every item it
+creates or changes gets a version in its history, by the `system` account with
+the log line `Config import`, and the words it replaced stay as the version
+before. An item its file leaves as it is gets none.
+
 The order to move a single site onto a hosted site is in
 [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md#loading-a-single-site-into-a-hosted-site).
 

@@ -542,8 +542,12 @@ fn proposal_get_shows_a_requester_only_their_own() {
     run_test(async {
         let app = shared_app().await;
         let a = actors(app).await;
-        let (other, _) =
-            common::user_holding(app, "prop_other", &["access content", "create content"]).await;
+        let (other, _) = common::user_holding(
+            app,
+            "prop_other",
+            &["access content", "create page content"],
+        )
+        .await;
         cleanup_for(app, other);
         let out = invoke(
             &app.state,
@@ -610,8 +614,12 @@ fn a_requester_reads_only_ids_of_what_another_person_applied() {
     run_test(async {
         let app = shared_app().await;
         let a = actors(app).await;
-        let (requester, _) =
-            common::user_holding(app, "prop_asker", &["access content", "create content"]).await;
+        let (requester, _) = common::user_holding(
+            app,
+            "prop_asker",
+            &["access content", "create page content"],
+        )
+        .await;
         cleanup_for(app, requester);
         let title = format!("outcome-{}", Uuid::now_v7().simple());
         let id = mcp_proposal(

@@ -93,8 +93,15 @@ fn says_the_same(stored: &Item, item: &ConfigItem) -> bool {
         && (mode.is_none() || stored.comment_mode.as_deref() == mode)
 }
 
-/// The moderation state saving `item` with `fields` over `stored` leaves, `None` when
-/// the item's type is not moderated or the file says what is stored.
+/// Whether saving `item` with `fields` changes the item: it is new, or what the
+/// file says is not what is stored. `fields` are the ones the save writes, a
+/// media item's metadata filled in.
+fn item_changes(stored: Option<&Item>, item: &ConfigItem, fields: &serde_json::Value) -> bool {
+    stored.is_none_or(|stored| !says_the_same(stored, item) || stored.fields != *fields)
+}
+
+/// The moderation state saving the changed `item` over `stored` leaves
+/// ([`item_changes`]), `None` when the item's type is not moderated.
 ///
 /// # Errors
 ///
@@ -105,12 +112,8 @@ fn says_the_same(stored: &Item, item: &ConfigItem) -> bool {
 async fn config_item_state(
     conn: &mut sqlx::PgConnection,
     item: &ConfigItem,
-    fields: &serde_json::Value,
     stored: Option<&Item>,
 ) -> Result<Option<String>> {
-    if stored.is_some_and(|stored| says_the_same(stored, item) && stored.fields == *fields) {
-        return Ok(None);
-    }
     // The upsert keeps a stored item's type.
     let item_type = stored.map_or(item.item_type.as_str(), |s| s.item_type.as_str());
     let Some(workflow) = crate::content::ItemService::load_workflow(conn, item_type).await? else {
@@ -1745,9 +1748,24 @@ impl DirectConfigStorage {
             )
             .await?;
         }
-        // A moderated item is moved by its type's workflow, whose decision a
-        // revision records, as every other write of one does.
-        let state = config_item_state(&mut tx, item, &fields, row.as_ref()).await?;
+        // A moderated item is moved by its type's workflow, whose decision the
+        // version below records, as every other write of one does. Decided on
+        // the versions as they are, before one is added.
+        let changes = item_changes(row.as_ref(), item, &fields);
+        let state = if changes {
+            config_item_state(&mut tx, item, row.as_ref()).await?
+        } else {
+            None
+        };
+        // The words about to be overwritten, when no version holds them.
+        if changes && row.is_some() {
+            crate::models::Item::keep_words(
+                &mut tx,
+                item.id,
+                "These words had no version. Recorded by a config import.",
+            )
+            .await?;
+        }
         let saved = sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1791,22 +1809,14 @@ impl DirectConfigStorage {
         .await
         .context("failed to save item")?;
         held_elsewhere(saved, "item", &item.id.to_string())?;
-        if let Some(state) = &state {
-            sqlx::query(
-                "WITH revision AS (INSERT INTO item_revision (id, item_id, author_id, title, \
-                 status, fields, created, log, moderation_state, tenant_id, retention_days) \
-                 SELECT $2, id, $3, title, status, fields, $4, 'Config import', $5, tenant_id, \
-                 retention_days FROM item WHERE id = $1 RETURNING id) \
-                 UPDATE item SET current_revision_id = $2 WHERE id = $1",
-            )
-            .bind(item.id)
-            .bind(Uuid::now_v7())
-            .bind(author)
-            .bind(chrono::Utc::now().timestamp())
-            .bind(state)
-            .execute(&mut *tx)
-            .await
-            .context("failed to record the item's moderation state")?;
+        // A version of every item the import creates or changes, and none of
+        // one it leaves as it was. By the `system` account of the item's own
+        // site, which is not always the import's. A draft ahead of the current
+        // version, which only an item of a type that is no longer moderated can
+        // have here, stays ahead.
+        if changes {
+            crate::models::Item::record_words(&mut tx, item.id, "Config import", state.as_deref())
+                .await?;
         }
 
         let refs =

@@ -25,7 +25,10 @@ use super::registry::{Registry, RegistryError};
 use crate::i18n::UiMessage;
 use crate::models::Role;
 use crate::models::role::well_known::{ANONYMOUS_ROLE_ID, AUTHENTICATED_ROLE_ID};
-use crate::models::role::{LastAdministrator, machine_name_from_label, site_role_may_hold};
+use crate::models::role::{
+    LastAdministrator, RetiredPermission, machine_name_from_label, refuse_retired,
+    site_role_may_hold,
+};
 use crate::services::audit::AuditActor;
 use crate::services::people::{ADMINISTER_SITE_MEMBERS, ADMINISTER_USERS, Authority, site};
 use crate::services::permission_grid::grid_permissions;
@@ -78,6 +81,9 @@ fn service_error(e: anyhow::Error) -> ToolError {
             RoleRefused::Permission(_) => ToolError::invalid("/roles", message),
             RoleRefused::Kept(_) => ToolError::invalid("/id", message),
         };
+    }
+    if let Some(retired) = e.downcast_ref::<RetiredPermission>() {
+        return ToolError::invalid("/roles", retired.to_string());
     }
     if let Some(last) = e.downcast_ref::<LastAdministrator>() {
         return ToolError::forbidden(last.to_string());
@@ -173,7 +179,19 @@ struct ListOutput {
 pub async fn list(state: &AppState) -> anyhow::Result<Vec<RoleOutput>> {
     let mut out = Vec::new();
     if let Some(site) = site() {
-        for found in site_roles::site_roles(state.db(), site, None).await? {
+        // What the owner role holds is every permission there is here, not
+        // what it lists.
+        let mut every: Vec<String> = grid_permissions(state)
+            .await
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        every.sort_unstable();
+        every.dedup();
+        for mut found in site_roles::site_roles(state.db(), site, None).await? {
+            if site_roles::holds_everything(&found.role.machine_name) {
+                found.permissions.clone_from(&every);
+            }
             out.push(RoleOutput {
                 id: found.role.id,
                 machine_name: found.role.machine_name,
@@ -614,6 +632,8 @@ async fn plan_grants(ctx: &ToolContext, input: PermissionsInput) -> Result<Grant
         found.push(find(&ctx.state, wanted.id).await?);
     }
     for (i, name) in input.within.iter().enumerate() {
+        refuse_retired(name)
+            .map_err(|e| ToolError::invalid(format!("/within/{i}"), e.to_string()))?;
         if let Some(site) = site
             && !site_role_may_hold(site, name)
         {
@@ -644,6 +664,7 @@ async fn plan_grants(ctx: &ToolContext, input: PermissionsInput) -> Result<Grant
         let (add, remove) = site_roles::grants_within(&permissions, &wanted.permissions, &within);
         if let Some(site) = site {
             site_roles::refuse_read_only(&role.machine_name).map_err(service_error)?;
+            site_roles::refuse_owner_grants(&role.machine_name).map_err(service_error)?;
             let add: Vec<&str> = add.iter().map(String::as_str).collect();
             let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
             site_roles::refuse_grants(site, &role.machine_name, &add, &remove)

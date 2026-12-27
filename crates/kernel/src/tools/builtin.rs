@@ -495,8 +495,8 @@ fn item_create() -> Tool {
         Effect::Write,
         ACCESS_CONTENT,
         |ctx: ToolContext, input: ItemCreateInput| async move {
-            // The type's own permission is as good as the site wide one, as the
-            // forms have always taken it. A media type is created by the media
+            // `create {type} content` alone, as the forms, the API and a
+            // plugin's own create ask. A media type is created by the media
             // rule's create alone.
             if !ctx.user.authenticated {
                 return Err(ToolError::Unauthenticated);
@@ -504,11 +504,14 @@ fn item_create() -> Tool {
             if !ctx
                 .state
                 .items()
-                .may_create_type(&input.content_type, &ctx.user, true)
+                .may_create_type(&input.content_type, &ctx.user)
                 .await
                 .map_err(ToolError::internal)?
             {
-                return Err(ToolError::forbidden("create content"));
+                return Err(ToolError::forbidden(format!(
+                    "create {} content",
+                    input.content_type
+                )));
             }
             check_title(&input.title)?;
             check_retention(input.retention_days, false)?;
@@ -575,13 +578,12 @@ fn item_create() -> Tool {
             .unwrap_or_default();
         // A media create permission passes here too; the tool itself then
         // decides by the type's kind (`ItemService::may_create_type`).
-        if user.can("create content")
-            || user.can(&format!("create {kind} content"))
+        if user.can(&format!("create {kind} content"))
             || crate::access::media::may_create_media(&crate::access::ViewerFacts::of(user))
         {
             Ok(())
         } else if user.authenticated {
-            Err(ToolError::forbidden("create content"))
+            Err(ToolError::forbidden(format!("create {kind} content")))
         } else {
             Err(ToolError::Unauthenticated)
         }

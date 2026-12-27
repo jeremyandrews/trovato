@@ -7,6 +7,105 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Every item's words have a version
+
+**Who this affects:** a site that imported items with `trovato config import`
+or the admin import screen, and any site with items that something wrote
+without a version. There is no downtime and nothing has to be done first.
+
+**What changed:** an import used to overwrite an item without keeping what it
+replaced, unless the item's type is moderated. It now writes a version for every
+item it creates or changes. The upgrade gives a version, once, to every item
+whose title or fields are not those of its current version, or that has no
+version. An old upgrade that rewrote field values, and a scheduled publication
+that cleared its date, left such items too. The new version holds the words
+that are on the page now, and its log line says that they had no version. Older
+versions stay. No page, address, date or author of an item changes.
+
+**What you may notice:**
+
+- An item's history has one more entry, dated the day of the upgrade. With a
+  draft waiting, it is dated just before the draft, which still waits.
+- A stage with a change to such an item reports a conflict when you publish it.
+  Live did change after the stage took its copy, and publishing would have
+  overwritten it without a word. Compare the two and choose.
+
+**Before you upgrade,** count the items it will reach:
+
+```sql
+SELECT count(*) FROM item i
+LEFT JOIN item_revision r ON r.id = i.current_revision_id
+WHERE r.id IS NULL OR r.title <> i.title OR r.fields IS DISTINCT FROM i.fields;
+```
+
+The site is served meanwhile. On a database of 200,000 items, 100,000 of which
+needed a version, it took 38 seconds. It works through 10,000 items at a time
+and commits each batch, so saving an item can wait a few seconds for its batch.
+If it is interrupted, start the upgrade again and it goes on where it stopped.
+
+**After you upgrade,** if a server of the old version ran a config import while
+the upgrade was running, or after it, give its items their versions with the
+command below. It is safe to run at any time, and does nothing when there is
+nothing to do.
+
+```sql
+CALL versions_for_item_words(10000);
+```
+
+## Site owners administer their site, and creating content is per type
+
+**Who this affects:** every install with a role that holds `create content`, and
+every network with hosted sites. No downtime, and the previous version can be
+put back.
+
+**What changed:**
+
+- `create content` no longer exists as a role's permission. Who may create an
+  item is decided for each content type, by `create {type} content` (for example
+  `create page content`), in the forms, the API, the MCP tools and plugins. The
+  permission of the same name that a group gives its members is another thing
+  and stays.
+- The `owner` role of every hosted site carries the every permission setting.
+- Deleting a content type takes its permissions from the roles that held them.
+
+**What each role gains and loses when this version migrates:**
+
+| Role | Gains | Loses |
+|---|---|---|
+| `owner` of a hosted site, whatever its label | everything on that site, now and for whatever is added later; nothing that is the network's | nothing |
+| any role of the network that holds `create content`, `system` among them | `create {type} content` for each of the network's content types | `create content` |
+| any role of a site that holds `create content`, `author` among them | the same, and for each of that site's own content types | `create content` |
+| an `anonymous` role that holds `create content` | nothing: a visitor who is not signed in could never create with it | `create content` |
+| every other role | nothing | nothing |
+
+Nobody loses access: a role could create an item of each of those types through
+the tools before. The item forms and the API already asked for the type's own
+permission, so a role that held `create content` alone can now create on them
+too. Look at who that is before you upgrade:
+
+```sql
+SELECT r.machine_name, r.tenant_id FROM roles r
+JOIN role_permissions p ON p.role_id = r.id WHERE p.permission = 'create content';
+```
+
+**What to do afterwards:**
+
+- Take away what a role should not create: untick `create {type} content` for
+  that role on the Permissions page.
+- A content type added from now on is created by administrators alone, on a
+  hosted site its owners, until somebody ticks its permission for another role.
+- In a configuration directory, replace `- create content` in every `role.*.yml`
+  with one line for each type the role may create. `trovato config import`
+  refuses a file that still names it, and says so.
+- A plugin of your own that asks for `create content`, in a route it declares or
+  with `current-user-has-permission`, must ask for `create {type} content`.
+  Until it does, only administrators pass that check.
+- A hosted site created by the previous version while the new one is rolling out
+  may still have `create content` on its roles and an owner without the setting.
+  Run the two statements of the migrations `site_owners_administer_their_site`
+  and `create_content_per_type` again if you created one then; they change
+  nothing on a site that has what it needs.
+
 ## AI provider keys can be stored encrypted
 
 **Who this affects:** nobody who does nothing. Providers that name an

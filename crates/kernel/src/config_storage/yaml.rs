@@ -3416,6 +3416,13 @@ async fn validate_role_permissions(
                 });
                 continue;
             }
+            if let Err(e) = crate::models::role::refuse_retired(permission) {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: e.to_string(),
+                });
+                continue;
+            }
             if known.contains(permission) {
                 continue;
             }

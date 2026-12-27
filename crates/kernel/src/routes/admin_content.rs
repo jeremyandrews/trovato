@@ -184,7 +184,7 @@ async fn list_content(
         tracing::warn!(error = %e, "failed to read the stage's versions for the content list");
     }
     let editor = viewer.can(EDIT_ANY_CONTENT);
-    let admitted = editor || viewer.can(ADMIN_PAGES);
+    let admitted = admits_to_edit_form(&viewer);
     let deleter = viewer.can("delete any content");
     let mut shown = Vec::with_capacity(items.len());
     let mut operations: std::collections::HashMap<String, serde_json::Value> =
@@ -709,19 +709,10 @@ async fn select_content_type(State(state): State<AppState>, session: Session) ->
 
     // Drupal's chooser opens to whoever may create some type and lists those
     // types: each link leads to `/admin/content/add/{type}`, which asks for
-    // `create {type} content`. `create content` still lists every type, as it
-    // did; nobody who may create nothing is let in.
-    let content_types: Vec<_> = state
-        .content_types()
-        .list_all()
-        .await
-        .into_iter()
-        .filter(|t| {
-            viewer.can("create content")
-                || viewer.can(&format!("create {} content", t.machine_name))
-        })
-        .collect();
-    if content_types.is_empty() && !viewer.can("create content") {
+    // the same (`ItemService::may_create_type`). Nobody who may create nothing
+    // is let in, but an administrator, who is told to add a type.
+    let content_types = state.content_types().creatable_by(&viewer);
+    if content_types.is_empty() && !viewer.is_admin() {
         return render_forbidden("You do not have permission to view this page.");
     }
 
@@ -738,6 +729,27 @@ async fn select_content_type(State(state): State<AppState>, session: Session) ->
     .await
 }
 
+/// The signed in user, when they may create an item of `type_name`: `create
+/// {type} content`, or for a media type the media rule's create.
+async fn require_creator(
+    state: &AppState,
+    session: &Session,
+    type_name: &str,
+) -> Result<crate::models::User, Response> {
+    let user = require_login(state, session).await?;
+    let viewer = admin_user_context(state, &user).await;
+    match state.items().may_create_type(type_name, &viewer).await {
+        Ok(true) => Ok(user),
+        Ok(false) => Err(render_forbidden(
+            "You do not have permission to view this page.",
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to decide who may create content");
+            Err(render_server_error("Failed to load the content type."))
+        }
+    }
+}
+
 /// Show add content form.
 ///
 /// GET /admin/content/add/{type}
@@ -746,15 +758,14 @@ async fn add_content_form(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    // The per-type permission `/item/add/{type}` already checks, so the two
-    // ways into the same form agree. Gating this on `is_admin` was what made a
-    // role holding a plugin's own content permissions unable to use the admin
-    // UI to create that plugin's content.
-    let user =
-        match require_permission(&state, &session, &format!("create {type_name} content")).await {
-            Ok(user) => user,
-            Err(redirect) => return redirect,
-        };
+    // What `/item/add/{type}` checks, so the two ways into the same form agree.
+    // Gating this on `is_admin` was what made a role holding a plugin's own
+    // content permissions unable to use the admin UI to create that plugin's
+    // content.
+    let user = match require_creator(&state, &session, &type_name).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
 
     let Some(content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
@@ -970,13 +981,11 @@ async fn add_content_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    // Same per-type permission the GET above checks, and the same one
-    // `/item/add/{type}` checks.
-    let user =
-        match require_permission(&state, &session, &format!("create {type_name} content")).await {
-            Ok(user) => user,
-            Err(redirect) => return redirect,
-        };
+    // The check the GET above makes.
+    let user = match require_creator(&state, &session, &type_name).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
 
     let Some(content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
@@ -1147,6 +1156,13 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
                 })
                 .collect()
         })
+}
+
+/// Whether the admin edit form lets `viewer` ask to edit an item at all: the
+/// permissions [`edit_gate`] requires before it asks about the item itself.
+/// Whoever may edit an item without them edits it at `/item/{id}/edit`.
+pub(crate) fn admits_to_edit_form(viewer: &crate::tap::UserContext) -> bool {
+    viewer.can(ADMIN_PAGES) || viewer.can(EDIT_ANY_CONTENT)
 }
 
 /// Who may edit item `id`, and the item as the route shows it: the admin

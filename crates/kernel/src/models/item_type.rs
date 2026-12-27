@@ -500,11 +500,20 @@ impl ItemType {
     /// Delete a content type: the request's site's own on a site's host (never
     /// a network type), the network's elsewhere.
     ///
-    /// A network type's field permissions leave every role in the same
-    /// transaction (B531).
+    /// The type's permissions leave the roles that held them in the same
+    /// transaction ([`crate::models::Role::revoke_type_permissions`]), so a
+    /// type made later under its name starts with no grant.
     pub async fn delete(pool: &PgPool, type_name: &str) -> Result<bool> {
+        let site = crate::tenant_scope::site_host_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
-        let result = match crate::tenant_scope::site_host_tenant() {
+        // The side of the lock a type's deletion takes before it touches a
+        // grant: a statement deleting sites waits for this, or this for it
+        // (`item_type_revoke_system_create`).
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 1)")
+            .execute(&mut *tx)
+            .await
+            .context("failed to lock the grants")?;
+        let result = match site {
             Some(site) => {
                 sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
                     .bind(site)
@@ -513,18 +522,14 @@ impl ItemType {
                     .await
             }
             None => {
-                let result = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                sqlx::query("DELETE FROM item_type WHERE type = $1")
                     .bind(type_name)
                     .execute(&mut *tx)
-                    .await;
-                if result.is_ok() {
-                    crate::models::Role::revoke_field_permissions(&mut *tx, type_name, None)
-                        .await?;
-                }
-                result
+                    .await
             }
         }
         .context("failed to delete item type")?;
+        crate::models::Role::revoke_type_permissions(&mut *tx, type_name, site).await?;
         tx.commit().await.context("failed to commit")?;
 
         Ok(result.rows_affected() > 0)

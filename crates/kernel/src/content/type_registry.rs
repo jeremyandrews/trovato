@@ -878,6 +878,25 @@ impl ContentTypeRegistry {
         all
     }
 
+    /// The types of [`Self::list`] `user` may create an item of, as
+    /// [`crate::content::ItemService::may_create_type`] decides it: what every
+    /// list that offers to add content shows.
+    pub fn creatable_by(&self, user: &crate::tap::UserContext) -> Vec<ContentTypeDefinition> {
+        let media = crate::access::media::may_create_media(&crate::access::ViewerFacts::of(user));
+        self.list()
+            .into_iter()
+            .filter(|t| {
+                if self.kind_of(&t.machine_name) == crate::content::kind::MEDIA_KIND {
+                    media
+                } else {
+                    user.can(&crate::content::type_permissions::create_permission(
+                        &t.machine_name,
+                    ))
+                }
+            })
+            .collect()
+    }
+
     /// List all content types (async version for API compatibility).
     pub async fn list_all(&self) -> Vec<ContentTypeDefinition> {
         self.list()
