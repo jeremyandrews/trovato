@@ -822,8 +822,8 @@ static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
      f.media_stage_id IS NULL OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
          WHERE sc.tag_id = f.media_stage_id) AS stage_exists, \
-     EXISTS (SELECT 1 FROM item_reference r JOIN item s ON s.id = r.source_id \
-         WHERE r.target_id = f.media_id AND {by_value}) AS used, \
+     EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id \
+         AND (SELECT {by_value} FROM item s WHERE s.id = r.source_id)) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
      COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
           THEN {public} END, FALSE) AS public \

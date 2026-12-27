@@ -2614,6 +2614,10 @@ impl GatherService {
             HashMap::new();
         let mut named = std::collections::BTreeSet::new();
         for (row, item) in rows.iter().zip(row_items) {
+            // Most rows have none, which their type need not be asked about.
+            if !holds_item_link(row) {
+                continue;
+            }
             if !link_fields.contains_key(item.item_type.as_str()) {
                 let mut fields = types
                     .get_or_load(&item.item_type)
@@ -2640,7 +2644,9 @@ impl GatherService {
         }
         let shown = link_targets::viewable(items, viewer, &named).await;
         for (row, item) in rows.iter_mut().zip(row_items) {
-            let fields = &link_fields[item.item_type.as_str()];
+            let Some(fields) = link_fields.get(item.item_type.as_str()) else {
+                continue;
+            };
             if !fields.is_empty()
                 && let Some(columns) = row.as_object_mut()
             {
@@ -5900,6 +5906,20 @@ fn json_value_to_string(v: &serde_json::Value) -> Option<String> {
         serde_json::Value::Null => None,
         other => Some(other.to_string()),
     }
+}
+
+/// Whether anything in `row` may be a link to an item: a value of its `fields`,
+/// or a column on its own ([`link_column`]).
+fn holds_item_link(row: &serde_json::Value) -> bool {
+    let names_item = |value: &serde_json::Value| value.get("target_item").is_some();
+    let whole = row.get("fields").and_then(serde_json::Value::as_object);
+    whole.is_some_and(|fields| {
+        fields.values().any(|value| {
+            names_item(value) || value.as_array().is_some_and(|v| v.iter().any(names_item))
+        })
+    }) || row
+        .as_object()
+        .is_some_and(|columns| columns.values().any(|value| link_column(value).is_some()))
 }
 
 /// The item a column of a row names that is one `Link` value on its own, the
