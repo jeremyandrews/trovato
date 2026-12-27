@@ -926,20 +926,14 @@ impl ItemService {
         ) {
             map.extend(values);
         }
-        self.write_tag_item(&item, label, fields, user).await?;
+        self.write_tag_item(&item, label, fields).await?;
         Ok(Some(()))
     }
 
     /// Write the tag item `item` with `title` and `fields`, judged as any
     /// edit, under its category's lock and while it is at the revision it was
     /// read at.
-    async fn write_tag_item(
-        &self,
-        item: &Item,
-        title: String,
-        mut fields: Value,
-        user: &UserContext,
-    ) -> Result<()> {
+    async fn write_tag_item(&self, item: &Item, title: String, mut fields: Value) -> Result<()> {
         let (refs, _, _, _) = self
             .checked_file_references(
                 &item.item_type,
@@ -1028,7 +1022,7 @@ impl ItemService {
         }
         let title = input.title.unwrap_or_else(|| item.title.clone());
         let fields = input.fields.unwrap_or_else(|| item.fields.clone());
-        self.write_tag_item(&item, title, fields, user).await?;
+        self.write_tag_item(&item, title, fields).await?;
         crate::gather::term_taps::item_updated(&self.inner.pool, id).await;
         self.load(id).await
     }
@@ -1237,6 +1231,8 @@ impl ItemService {
 }
 
 #[cfg(test)]
+// Tests are allowed to use unwrap/expect freely: a failure is the report.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

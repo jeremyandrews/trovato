@@ -28,9 +28,9 @@
 //!    grant for content (`view any content`, `edit any content`, `{op} any
 //!    {type}`), no plugin, no group and no stage reaches it. Properties 1 to
 //!    5 are about content, the kind `item()` draws.
-//! 10. and 11. A tag item (kind 2) is decided by the tag rule alone (BG11
-//!    part 12): no content grant reaches it, and an owner's Deny and the
-//!    anonymous visitor write no owned tag.
+//! 10. A tag item (kind 2) is decided by the tag rule alone (BG11 part 12):
+//!     no content grant reaches it; and (11.) an owner's Deny and the
+//!     anonymous visitor write no owned tag.
 //! 7. A media item (kind 5) is decided by the media rule alone (BG15 part
 //!    4): every grant that opens content, every plugin grant and group
 //!    standing together open no media item to a viewer who is not the
