@@ -313,17 +313,13 @@ pub(crate) async fn release(
     let mut released: Vec<uuid::Uuid> = Vec::new();
     loop {
         // A preview only reads; only a deletion locks the rows it rewrites.
-        let items: Vec<Item> = sqlx::query_as(if apply {
+        let items: Vec<Item> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM item i WHERE ($2::uuid IS NULL OR i.id > $2)
-               AND (i.author_id = $1 OR EXISTS
-                    (SELECT 1 FROM comment c WHERE c.item_id = i.id AND c.author_id = $1))
-             ORDER BY i.id LIMIT 128 FOR UPDATE"
-        } else {
-            "SELECT * FROM item i WHERE ($2::uuid IS NULL OR i.id > $2)
-               AND (i.author_id = $1 OR EXISTS
-                    (SELECT 1 FROM comment c WHERE c.item_id = i.id AND c.author_id = $1))
-             ORDER BY i.id LIMIT 128"
-        })
+               AND (i.author_id = $1 OR {commented})
+             ORDER BY i.id LIMIT 128{lock}",
+            commented = crate::models::comment::WROTE_ON_ITEM_SQL,
+            lock = if apply { " FOR UPDATE" } else { "" },
+        )))
         .bind(user)
         .bind(last)
         .fetch_all(&mut *conn)
@@ -333,16 +329,8 @@ pub(crate) async fn release(
         let mut released_items = Vec::new();
         let mut released_comment_items = Vec::new();
         let page_ids: Vec<uuid::Uuid> = items.iter().map(|i| i.id).collect();
-        let comment_counts: HashMap<uuid::Uuid, i64> = sqlx::query_as(
-            "SELECT item_id, count(*) FROM comment
-             WHERE author_id = $1 AND item_id = ANY($2) GROUP BY item_id",
-        )
-        .bind(user)
-        .bind(&page_ids)
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .collect();
+        let comment_counts: HashMap<uuid::Uuid, i64> =
+            crate::models::Comment::counts_by_author_on(conn, user, &page_ids).await?;
         for item in &items {
             let decision = decide(item, &types, &providers).await;
             let own = item.author_id == user;
@@ -384,14 +372,7 @@ pub(crate) async fn release(
                 .await?;
         }
         if !released_comment_items.is_empty() {
-            sqlx::query(
-                "UPDATE comment SET author_id = $2 WHERE author_id = $1 AND item_id = ANY($3)",
-            )
-            .bind(user)
-            .bind(deleted)
-            .bind(&released_comment_items)
-            .execute(&mut *conn)
-            .await?;
+            crate::models::Comment::give_on(conn, user, deleted, &released_comment_items).await?;
         }
     }
     count_media(conn, &media, &released, &mut counts).await?;

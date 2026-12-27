@@ -1148,7 +1148,7 @@ impl ItemService {
             author_id: None,
             created: None,
         };
-        self.save_comment(&item, input, edited, user).await
+        self.save_comment(&item, input, edited, None, user).await
     }
 
     /// [`Self::update`] of a comment item: the comment's own update, with the
@@ -1158,6 +1158,7 @@ impl ItemService {
         id: Uuid,
         mut input: UpdateItem,
         stage: Option<Uuid>,
+        expected: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
         let Some(item) = self.comment_to_write(id, "edit", user).await? else {
@@ -1201,7 +1202,7 @@ impl ItemService {
             Some(fields)
         };
         if self
-            .save_comment(&item, input, edited, user)
+            .save_comment(&item, input, edited, expected, user)
             .await?
             .is_none()
         {
@@ -1251,6 +1252,7 @@ impl ItemService {
         item: &Item,
         mut input: UpdateItem,
         edited: impl Fn(&Value) -> Option<Value>,
+        expected: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<CommentItem>> {
         if input
@@ -1329,6 +1331,7 @@ impl ItemService {
             None,
             Some(&check),
             None,
+            expected,
         )
         .await?;
         if !found {

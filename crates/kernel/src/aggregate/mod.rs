@@ -353,19 +353,17 @@ where
     let mut between = Some(between);
     for scope in scopes_of(name)? {
         let mut tx = pool.begin().await.context("failed to start a recount")?;
-        sqlx::query(
-            "INSERT INTO item_aggregate (name, key, scope, value) VALUES ($1, $2, $3, 0) \
-             ON CONFLICT (name, key, scope) DO NOTHING",
-        )
-        .bind(name)
-        .bind(key)
-        .bind(scope)
-        .execute(&mut *tx)
-        .await
-        .context("failed to claim an aggregate row")?;
+        if name == COMMENTS && !holds_host(&mut tx, key).await? {
+            // Deleted, and its counts with it: a row made now would be of
+            // nothing.
+            return Ok(total);
+        }
+        // One statement makes the row or locks the one there. Were they two, a
+        // row deleted between them, as its item is, would leave none to lock.
         let pid: i32 = sqlx::query_scalar(
-            "SELECT pg_backend_pid() FROM item_aggregate \
-             WHERE name = $1 AND key = $2 AND scope = $3 FOR UPDATE",
+            "INSERT INTO item_aggregate (name, key, scope, value) VALUES ($1, $2, $3, 0) \
+             ON CONFLICT (name, key, scope) DO UPDATE SET value = item_aggregate.value \
+             RETURNING pg_backend_pid()",
         )
         .bind(name)
         .bind(key)
@@ -391,6 +389,20 @@ where
         total += counted;
     }
     Ok(total)
+}
+
+/// Hold the item a count of comments is of until the caller commits, before its
+/// count, as every write of a comment does; `false` when there is none.
+async fn holds_host(conn: &mut PgConnection, key: &str) -> Result<bool> {
+    let Ok(host) = Uuid::parse_str(key) else {
+        return Ok(false);
+    };
+    let held: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE")
+        .bind(host)
+        .fetch_optional(conn)
+        .await
+        .context("failed to hold the item a count is of")?;
+    Ok(held.is_some())
 }
 
 /// What [`rebuild`] did.
