@@ -726,7 +726,8 @@ impl StageReview {
                     d.skip_keeps = format!("{} {}", d.skip_keeps, c.skip_keeps);
                 }
                 if !d.overwrite_loses.contains(&loses) {
-                    d.overwrite_loses = format!("{}; {loses}", d.overwrite_loses);
+                    d.overwrite_loses =
+                        format!("{}; {loses}", d.overwrite_loses.trim_end_matches('.'));
                 }
                 continue;
             }

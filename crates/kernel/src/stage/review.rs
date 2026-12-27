@@ -2065,6 +2065,30 @@ mod tests {
         );
         assert_eq!(held.waits_on, Some(format!("{URL_ALIAS}:{a}")));
         assert!(render_text(&review).contains("[needed_by_skipped]"));
+
+        // The item was edited on Live too: one decision says what Overwrite
+        // loses and what it still waits for, as one sentence.
+        let mut edited = snapshot.clone();
+        edited.live.items[0].changed = 25;
+        let review = build_review(
+            edited.stage_id,
+            &edited,
+            &plan_publish(&edited, &resolution),
+            &resolution,
+            &ReviewDetails::default(),
+            true,
+            100,
+        );
+        let decision = review
+            .decisions(&review.groups())
+            .into_iter()
+            .find(|d| d.conflict_key == format!("{ITEM}:{x}"))
+            .unwrap();
+        let loses = &decision.overwrite_loses;
+        assert!(
+            loses.contains("; deletes it only when") && !loses.contains(".;"),
+            "{loses}"
+        );
     }
 
     #[test]
