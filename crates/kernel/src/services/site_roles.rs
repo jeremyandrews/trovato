@@ -51,7 +51,7 @@ use crate::models::role::well_known::{
     ANONYMOUS_MACHINE_NAME, ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_LABEL, AUTHENTICATED_MACHINE_NAME,
     AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_LABEL,
 };
-use crate::models::role::{GrantDiff, site_role_may_hold};
+use crate::models::role::{GrantDiff, refuse_retired, site_role_may_hold};
 use crate::models::tenant::{DEFAULT_TENANT_ID, Tenant};
 use crate::services::audit::AuditTrail;
 use crate::services::people::ADMINISTER_SITE_MEMBERS;
@@ -69,11 +69,13 @@ pub const MODERATOR: &str = "moderator";
 /// like any role, and assigned to nobody.
 pub const SYSTEM: &str = "system";
 
-/// What [`OWNER`] holds on its site.
+/// What [`OWNER`] lists on its site. The role carries the every permission
+/// setting (`roles.is_admin`), so its holders do everything on the site,
+/// whatever is listed: the list is what a check that reads the stored grants,
+/// or a token narrower than `full`, finds.
 pub const OWNER_PERMISSIONS: &[&str] = &[
     "access content",
     "search content",
-    "create content",
     "edit own content",
     "edit any content",
     "delete own content",
@@ -124,11 +126,11 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "use page builder",
 ];
 
-/// What [`AUTHOR`] holds on its site.
+/// What [`AUTHOR`] holds on its site, besides `create {type} content` for each
+/// network content type there is when the site is made ([`seed_site_in`]).
 pub const AUTHOR_PERMISSIONS: &[&str] = &[
     "access content",
     "search content",
-    "create content",
     "edit own content",
     "delete own content",
     "publish content",
@@ -220,11 +222,6 @@ fn validate_role_name(name: &str) -> Result<()> {
 /// The longest a site role's label may be, in characters.
 pub const LABEL_MAX: usize = 255;
 
-/// What a site's [`OWNER`] role always holds: without the first its holders
-/// cannot open the admin, and without the second nobody could give either
-/// back.
-pub const OWNER_KEEPS: [&str; 2] = ["access administration pages", ADMINISTER_SITE_MEMBERS];
-
 /// Why a change to a site's role was refused: what the caller asked for, not
 /// a failure of the database. The command line prints it, and the tools and
 /// screens show it.
@@ -264,9 +261,10 @@ fn refuse_network_only(tenant: Uuid, permissions: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Whether the role `machine_name` always keeps `permission` ([`OWNER_KEEPS`]).
-pub fn always_keeps(machine_name: &str, permission: &str) -> bool {
-    machine_name == OWNER && OWNER_KEEPS.contains(&permission)
+/// Whether the role `machine_name` holds every permission of its site and is
+/// changed by nobody: the [`OWNER`] role.
+pub fn holds_everything(machine_name: &str) -> bool {
+    machine_name == OWNER
 }
 
 /// Whether the role `machine_name` may never be given `permission`: an
@@ -279,7 +277,8 @@ pub fn never_holds(machine_name: &str, permission: &str) -> bool {
 /// Refuse giving `add` to, or taking `remove` from, the site's role
 /// `machine_name`, whoever asks: a network only permission, a permission
 /// under the name it had before it was renamed, managing members to an
-/// implicit role, and what the [`OWNER`] role always keeps.
+/// implicit role, a permission that decides nothing any more, and anything
+/// taken from the [`OWNER`] role.
 ///
 /// # Errors
 ///
@@ -292,18 +291,17 @@ pub fn refuse_grants(
 ) -> Result<()> {
     refuse_network_only(tenant, add)?;
     refuse_renamed(add)?;
+    for p in add {
+        refuse_retired(p).map_err(|e| RoleRefused::Permission(e.to_string()))?;
+    }
     if let Some(p) = add.iter().find(|p| never_holds(machine_name, p)) {
         return Err(RoleRefused::Permission(format!(
             "{p:?} cannot be given to {machine_name:?}, which everyone it names holds"
         ))
         .into());
     }
-    if let Some(p) = remove.iter().find(|p| always_keeps(machine_name, p)) {
-        return Err(RoleRefused::Permission(format!(
-            "a site's {OWNER:?} role always keeps {p:?}, so that someone can always manage \
-             the site"
-        ))
-        .into());
+    if holds_everything(machine_name) && !remove.is_empty() {
+        return Err(RoleRefused::Kept(OWNER_KEEPS_ALL.to_string()).into());
     }
     Ok(())
 }
@@ -404,8 +402,8 @@ async fn create_role_counted_in(
     })
 }
 
-/// Insert the site's role `machine_name`, holding nothing, on `conn` with its
-/// `role.created`.
+/// Insert the site's role `machine_name`, listing nothing, on `conn` with its
+/// `role.created`. The [`OWNER`] role alone has the every permission setting.
 async fn insert_role_in(
     conn: &mut sqlx::PgConnection,
     audit: &AuditTrail,
@@ -417,8 +415,8 @@ async fn insert_role_in(
     // belongs to this site: a network role that happens to hold the name is
     // never updated, so it can never be given the site role's permissions.
     let role = sqlx::query_as::<_, Role>(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO roles (id, name, tenant_id, local_name, machine_name) \
-         VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO roles (id, name, tenant_id, local_name, machine_name, is_admin) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
          WHERE roles.tenant_id = EXCLUDED.tenant_id RETURNING {ROLE_COLUMNS}"
     )))
@@ -427,6 +425,7 @@ async fn insert_role_in(
     .bind(tenant)
     .bind(label)
     .bind(machine_name)
+    .bind(holds_everything(machine_name))
     .fetch_optional(&mut *conn)
     .await
     .context("failed to create the site role")?
@@ -514,12 +513,27 @@ fn roles_changed(tenant: Uuid) {
 /// Seed [`SEEDED_ROLES`] on a new site and make `owner` a member holding
 /// [`OWNER`], on the site creation's own transaction. The site's
 /// [`IMPLICIT_ROLES`] are already there: inserting the site seeded them.
+///
+/// [`AUTHOR`] may create an item of every network content type there is now,
+/// so authors write from the first day. A type added later, the network's or
+/// the site's own, is given to it by an owner.
 pub async fn seed_site_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uuid) -> Result<()> {
     let mut owner_role = None;
     for (name, permissions) in SEEDED_ROLES {
         let id = create_role_in(conn, tenant, name, permissions).await?;
         if *name == OWNER {
             owner_role = Some(id);
+        } else if *name == AUTHOR {
+            sqlx::query(
+                "INSERT INTO role_permissions (role_id, permission) \
+                 SELECT $1, 'create ' || type || ' content' FROM item_type WHERE kind = $2 \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(crate::content::kind::CONTENT_KIND)
+            .execute(&mut *conn)
+            .await
+            .context("failed to let the site's authors create content")?;
         }
     }
     let owner_role = owner_role.context("the owner role was not seeded")?;
@@ -898,6 +912,24 @@ pub fn refuse_read_only(machine_name: &str) -> Result<()> {
 pub const READ_ONLY: &str = "The system role is read only: it is what the site's background work \
                              may do, and the network's operator sets it.";
 
+/// Refuse a change to what the [`OWNER`] role may do: its holders do
+/// everything on the site, so there is nothing to give it or take from it.
+///
+/// # Errors
+///
+/// [`RoleRefused::Kept`].
+pub fn refuse_owner_grants(machine_name: &str) -> Result<()> {
+    if holds_everything(machine_name) {
+        return Err(RoleRefused::Kept(OWNER_KEEPS_ALL.to_string()).into());
+    }
+    Ok(())
+}
+
+/// Why nothing is given to the [`OWNER`] role or taken from it.
+pub const OWNER_KEEPS_ALL: &str = "The owner role always keeps every permission of the site, so \
+                                   that someone can always manage it. Give people another role \
+                                   to let them do less.";
+
 /// Change the label of the site's role `id`, with its `role.changed`. `label`
 /// is trimmed. The machine name stays, so nothing that refers to the role is
 /// affected. The label it already has is no change and no event.
@@ -966,6 +998,7 @@ pub async fn set_site_role_grants(
     for (id, wanted) in desired {
         let role = role_by_id_in(&mut tx, tenant, *id).await?;
         refuse_read_only(&role.machine_name)?;
+        refuse_owner_grants(&role.machine_name)?;
         let current = Role::get_permissions(&mut *tx, role.id).await?;
         let (add, remove) = grants_within(&current, wanted, rendered);
         let add: Vec<&str> = add.iter().map(String::as_str).collect();
@@ -1730,6 +1763,13 @@ mod tests {
                 let (role, permission) = row.split_once("', '")?;
                 Some((role.to_string(), permission.to_string()))
             })
+            .collect();
+        // `create content` was seeded then and is no permission now: a later
+        // migration put `create {type} content` in its place, checked in
+        // `create_content_migration_test`.
+        let seeded: std::collections::BTreeSet<(String, String)> = seeded
+            .into_iter()
+            .filter(|(_, p)| p != crate::models::role::RETIRED_CREATE_CONTENT)
             .collect();
         let expected: std::collections::BTreeSet<(String, String)> = SEEDED_ROLES
             .iter()

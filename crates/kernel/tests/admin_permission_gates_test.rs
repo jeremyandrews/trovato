@@ -63,7 +63,7 @@ const SURFACES: &[(&str, &str)] = &[
     ("/admin/structure/types", "administer site"),
     ("/admin/structure/menus", "administer menus"),
     ("/admin/content", "edit any content"),
-    ("/admin/content/add", "create content"),
+    ("/admin/content/add", "create page content"),
     ("/admin/people", "administer users"),
     ("/admin/people/permissions", "administer users"),
     ("/admin/structure/categories", "administer categories"),

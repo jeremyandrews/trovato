@@ -972,8 +972,8 @@ fn a_bad_value_is_refused_at_its_field_and_stores_nothing() {
     });
 }
 
-/// The form offers what this site has: its own text formats among those its
-/// owner may use, its own gathers and the shared ones by label and id, never
+/// The form offers what this site has: its own text formats among those the
+/// person may use, which for its owner is every one, its own gathers and the shared ones by label and id, never
 /// another site's.
 #[test]
 fn the_form_offers_what_the_site_has() {
@@ -1004,27 +1004,41 @@ fn the_form_offers_what_the_site_has() {
                 .map(|(v, _)| v)
                 .collect()
         };
-        let html = owner.page(ADD).await;
-        // What the site's owner role holds, and not what it may not: the
-        // network's unfiltered format, and a new one nobody was given.
-        for (offered, name) in [
-            (true, "filtered_html"),
-            (true, "plain_text"),
-            (false, "full_html"),
-            (false, format.format.as_str()),
-        ] {
-            assert_eq!(formats(&html).contains(name), offered, "{name}");
+        // Someone who lists what the owner role lists and is not an owner.
+        site_roles::add_role(
+            &app().db,
+            &a.machine,
+            "deputy",
+            site_roles::OWNER_PERMISSIONS,
+        )
+        .await
+        .expect("a role to compare with");
+        a.person("deputy", "deputy").await;
+        let deputy = Browser::sign_in(app(), &a.host, "deputy").await;
+        // What each may use, and not what no site role may: the network's
+        // unfiltered format. A new one of the site's own is the owner's at
+        // once, and nobody else's until it is given.
+        for (browser, new) in [(&owner, true), (&deputy, false)] {
+            let html = browser.page(ADD).await;
+            for (offered, name) in [
+                (true, "filtered_html"),
+                (true, "plain_text"),
+                (false, "full_html"),
+                (new, format.format.as_str()),
+            ] {
+                assert_eq!(formats(&html).contains(name), offered, "{name}");
+            }
         }
         site_roles::add_role(
             &app().db,
             &a.machine,
-            "owner",
+            "deputy",
             &[&format!("use {}", format.format)],
         )
         .await
-        .expect("let the owner use it");
+        .expect("let the deputy use it");
         app().state.permissions().clear_local_tenant(a.tenant);
-        let html = owner.page(ADD).await;
+        let html = deputy.page(ADD).await;
         assert!(formats(&html).contains(&format.format));
         assert!(
             options_of(&html, "format").contains(&(format.format.clone(), "House style".into()))

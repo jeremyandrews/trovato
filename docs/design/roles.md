@@ -102,8 +102,8 @@ what, by `people::Authority`, so a form and an MCP client meet one set of
 rules. The site's writes are in `services::site_roles`, shared with `trovato
 site role`, and record the security events the network's do. Refused there for
 every caller: a network only permission, `administer site members` for an
-implicit role, and taking from `owner` what it always keeps
-(`site_roles::OWNER_KEEPS`). A label is checked against the site's other roles
+implicit role, and any change to what `owner` may do, which is everything on
+the site (`is_admin`, B656; `site_roles::holds_everything`). A label is checked against the site's other roles
 under an advisory lock instead of a unique index, because labels that were the
 same before stay.
 

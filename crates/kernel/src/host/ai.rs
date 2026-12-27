@@ -120,11 +120,11 @@ fn authorize_ai_request(
 
     // Web / user plane — byte-for-byte the pre-P11c denial, keyed on the
     // `use ai` permission check (not the `authenticated` flag).
-    if !user.has_permission("use ai") {
+    if !user.holds_as_listed("use ai") {
         return Err(host_errors::ERR_AI_PERMISSION_DENIED);
     }
     let op_perm = permission_for_operation(operation);
-    if op_perm != "use ai" && !user.has_permission(op_perm) {
+    if op_perm != "use ai" && !user.holds_as_listed(op_perm) {
         return Err(host_errors::ERR_AI_PERMISSION_DENIED);
     }
     Ok(())

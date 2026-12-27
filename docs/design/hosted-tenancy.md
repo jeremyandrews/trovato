@@ -2003,17 +2003,31 @@ with roles and assignments optionally scoped to a site:
   network role holding the storage name a site role needs
   (`anonymous user@<site id>`) stops the insert with an error rather than
   leaving the site without the role.
-- **Seeded roles.** `trovato site create` seeds `owner` (everything on the
-  site's content, its categories, comments, redirects and groups, `bypass
+- **Seeded roles.** `trovato site create` seeds `owner` with `is_admin`, so
+  its holders administer the site (B656; the paragraph after this one). It
+  also lists permissions, for the checks that read what a role lists
+  (everything on the site's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer site members`, `administer site settings` for
   the site's own settings (BG146), `administer site tiles` for its own tiles
   (BG151), `administer site menus` for its own menus (BG79), and `administer site group
   types` for the site's own group types (BG65); not `administer group
   types`, which stays network only because a network group type reaches every
-  site), `author` (create
-  content, edit and delete and publish their own, comments) and `moderator`
-  (moderate comments), and assigns `owner` to the owner. A site adds its own
-  roles, or permissions to one, through `services::site_roles::add_role`.
+  site). `author` (`create {type} content` for each network content type there
+  is at that moment, edit and delete and publish their own, comments) and `moderator`
+  (moderate comments) are seeded beside it, and `owner` is assigned to the
+  owner. A site adds its own roles, or permissions to one, through
+  `services::site_roles::add_role`.
+- **A site's administrator (B656).** `PermissionService` marks a user as
+  `site_admin` when the administrator role they hold is the site's own. There
+  `UserContext::can` answers yes to everything but
+  `models::role::NETWORK_ONLY_PERMISSIONS`, on that site's host alone.
+  `is_admin()` is true for them, so a check that means "administrator of the
+  network" asks `is_network_admin()` (or `PermissionService::is_administrator`),
+  and one that means "of this site" must read rows of that site only. A check
+  asks `can`, not `has_permission`, which reads the stored list and misses an
+  administrator. Only the `owner` role has the setting: no screen, tool or
+  command of a site gives it to another, and nothing is given to or taken from
+  `owner` (`site_roles::refuse_owner_grants`).
 - **Network only permissions.** No site role ever reaches the network's
   shared definitions (item types, gathers and text formats, plugins, access
   rules, stages), the network's accounts, an unfiltered text format, or

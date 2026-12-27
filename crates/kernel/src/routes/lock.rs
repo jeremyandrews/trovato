@@ -150,6 +150,20 @@ async fn break_lock(
         .into_response();
     };
 
+    // On a site's own host the permission reaches that site's locks: the lock
+    // of something that is not there answers as one that is not held.
+    match belongs_here(&state, &payload.entity_type, &payload.entity_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return AppError::with_status(StatusCode::NOT_FOUND, "No lock found").into_response();
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "break lock failed");
+            return AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Break lock failed")
+                .into_response();
+        }
+    }
+
     match lock_service
         .break_lock(&payload.entity_type, &payload.entity_id)
         .await
@@ -162,6 +176,27 @@ async fn break_lock(
                 .into_response()
         }
     }
+}
+
+/// Whether the entity a lock names is the request's site's: always so off a
+/// site's own host. A media item and a comment are items.
+async fn belongs_here(state: &AppState, entity_type: &str, id: &str) -> anyhow::Result<bool> {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
+        return Ok(true);
+    };
+    let query = if entity_type == "category" {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM category WHERE id = $1 AND tenant_id = $2)",
+        )
+        .bind(id.to_string())
+    } else {
+        let Ok(id) = id.parse::<uuid::Uuid>() else {
+            return Ok(false);
+        };
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2)")
+            .bind(id)
+    };
+    Ok(query.bind(site).fetch_one(state.db()).await?)
 }
 
 /// Whether the request body is a URL-encoded form (ignoring a `charset` parameter).

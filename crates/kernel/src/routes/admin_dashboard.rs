@@ -117,13 +117,7 @@ async fn your_content(state: &AppState, viewer: &UserContext) -> Option<Panel> {
     .fetch_one(state.db())
     .await
     .unwrap_or((0, 0));
-    let may_create = viewer.can("create content")
-        || state
-            .content_types()
-            .list_all()
-            .await
-            .iter()
-            .any(|ct| viewer.can(&format!("create {} content", ct.machine_name)));
+    let may_create = !state.content_types().creatable_by(viewer).is_empty();
     if total == 0 && !may_create {
         return None;
     }
