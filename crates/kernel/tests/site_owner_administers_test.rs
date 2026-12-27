@@ -244,12 +244,23 @@ impl Browser {
     }
 
     async fn send(&self, request: axum::http::request::Builder, body: String) -> Answer {
+        self.send_accepting("text/html", request, body).await
+    }
+
+    /// [`Self::send`] with another `Accept`: a refusal to a script stays the
+    /// JSON it was only when the request does not ask for a page.
+    async fn send_accepting(
+        &self,
+        accept: &str,
+        request: axum::http::request::Builder,
+        body: String,
+    ) -> Answer {
         let response = app()
             .request_with_cookies(
                 request
                     .header(header::HOST, &self.host)
                     .header("x-forwarded-for", &self.ip)
-                    .header("accept", "text/html")
+                    .header("accept", accept)
                     .body(Body::from(body))
                     .unwrap(),
                 &self.cookies,
@@ -1440,7 +1451,8 @@ impl Browser {
 
     /// Press "Add field" as the page's script does, for a text field `name`.
     async fn press_add_field(&self, token: &str, build_id: &str, name: &str) -> Answer {
-        self.send(
+        self.send_accepting(
+            "*/*",
             Request::post("/system/ajax")
                 .header("content-type", "application/json")
                 .header("x-csrf-token", token),
@@ -1602,7 +1614,16 @@ fn a_member_without_the_permission_adds_no_field_with_the_button() {
         let kind = format!("recipe_{}", suffix());
         owner.add_type(&kind).await;
         let before = stored_fields(Some(&a), &kind).await;
-        let alice = person(&a, "alice", &["author"]).await;
+        // A role that opens the admin and administers no item types.
+        site_roles::add_role(
+            &app().db,
+            &a.machine,
+            "clerk",
+            &["access administration pages"],
+        )
+        .await
+        .expect("a role");
+        let alice = person(&a, "alice", &["clerk"]).await;
         let member = Browser::sign_in(&a.host, "alice").await;
         let (_, build_id) = owner.field_form(&kind).await;
         reseed_field_form(&build_id, alice.id, &kind).await;

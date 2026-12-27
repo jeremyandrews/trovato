@@ -402,8 +402,10 @@ administrator property to open these screens.
 
 | Route | Method | Permission |
 |---|---|---|
-| `/system/ajax` | POST | `administer site` (until B71 Part 4; see below) |
-| `/admin/structure/types` and all its field, search and field access routes | GET, POST | `administer site` |
+| `/system/ajax`, the `add_field` trigger only | POST | what its form asks: `administer site`; on a site's own host `administer site item types`, over that site's own types only (every other trigger: see below) |
+| `/admin/structure/types` and its field routes, and the search switches | GET, POST | `administer site`; on a site's own host `administer site item types`, over that site's own types only |
+| `/admin/structure/types/{type}/search/add`, `/search/{field}/delete` and `/search/reindex` | GET, POST | `administer site`, and a 404 on a site's own host |
+| `/admin/structure/types/{type}/access` | GET, POST | `administer site` |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
 | `/admin/structure/menus` and all the menu and link routes under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
@@ -613,6 +615,17 @@ form's own access instead:
 - form state built for the caller;
 - whether the caller may still open that form (edit access on the item, or the
   create permission for the type).
+
+One trigger has a rule of its own: `add_field`, the "Add field" button of a
+content type's field list. It asks what posting that form asks: `administer
+site`, and on a site's own host `administer site item types`. It answers in
+JSON, in this order:
+- 401 when nobody is signed in;
+- 403 without the permission;
+- 403 without a valid `X-CSRF-Token`;
+- the form expired message without form state built for the caller;
+- on a site's own host, 404 when the form's type is not one of that site's own,
+  in the same words whether or not the type exists.
 
 See `docs/plugin-development.md`.
 
