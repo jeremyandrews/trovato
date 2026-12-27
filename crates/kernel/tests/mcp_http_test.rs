@@ -31,7 +31,7 @@ const WRITE: &str = "test_plugin_api_write_note";
 const EDITOR: &[&str] = &[
     "access content",
     "search content",
-    "create content",
+    "create page content",
     "edit any content",
     "delete any content",
     "write test notes",

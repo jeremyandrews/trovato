@@ -509,19 +509,14 @@ fn a_media_item_is_created_by_the_media_rule_alone() {
         let own_type = format!("create {} content", f.media_type);
         let content = reader(
             u,
-            &[
-                "create content",
-                own_type.as_str(),
-                "edit any content",
-                "publish content",
-            ],
+            &[own_type.as_str(), "edit any content", "publish content"],
         );
         let creator = reader(u, &["create media"]);
         let administer = reader(u, &["administer media"]);
 
         assert!(
             !items
-                .may_create_type(&f.media_type, &content, true)
+                .may_create_type(&f.media_type, &content)
                 .await
                 .unwrap(),
             "no content grant passes the create gate of a media type"
@@ -531,30 +526,20 @@ fn a_media_item_is_created_by_the_media_rule_alone() {
             ("administer media", &administer),
         ] {
             assert!(
-                items
-                    .may_create_type(&f.media_type, ctx, false)
-                    .await
-                    .unwrap(),
+                items.may_create_type(&f.media_type, ctx).await.unwrap(),
                 "{label} passes the create gate of a media type"
             );
         }
         let post_type_permission = format!("create {} content", f.post_type);
         assert!(
             items
-                .may_create_type(
-                    &f.post_type,
-                    &reader(u, &[post_type_permission.as_str()]),
-                    false
-                )
+                .may_create_type(&f.post_type, &reader(u, &[post_type_permission.as_str()]),)
                 .await
                 .unwrap(),
             "a content type keeps its own create permission"
         );
         assert!(
-            !items
-                .may_create_type(&f.post_type, &creator, true)
-                .await
-                .unwrap(),
+            !items.may_create_type(&f.post_type, &creator).await.unwrap(),
             "create media creates no content"
         );
 

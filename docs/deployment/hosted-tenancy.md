@@ -612,14 +612,23 @@ on a site depends on the roles it holds there. Site roles are ordinary
 Trovato roles (the same roles, permissions and checks a single site uses)
 that belong to one site. Every site starts with three:
 
-- `owner`: everything on the site's content (create, edit and delete any
-  item, publish, revisions, moderation transitions), its categories,
-  comments, redirects and groups, `bypass group access` on the site, and adding and removing its members. `trovato site create --owner`
-  makes the owner a member holding it. Sites created before this release
+- `owner`: everything on the site. The role carries the every permission
+  setting, so its holders may do whatever a site role can be given: use the
+  content types, text formats and plugins the site adds later, and hand any of
+  it to another role. It is not a list to keep up: the Permissions page shows
+  every box of it ticked and locked, and nothing is taken from it. What is the
+  network's stays refused (network only permissions, below), and on another
+  site or the main site the role is worth nothing. `trovato site create
+  --owner` makes the owner a member holding it. Several people may hold it, and
+  only an owner can give it out or edit an account that has it. Sites created before this release
   get the three roles when the release migrates, and their owners hold
   `owner`.
-- `author`: create content, edit and delete their own, publish it, and
-  comment.
+- `author`: create an item of each content type the network has when the site
+  is made, edit and delete their own, publish it, and comment. A content type
+  added later, by the site or by the network, is created by owners alone until
+  one of them ticks `create {type} content` for another role on the Permissions
+  page. Untick it there to stop a role creating one type, everywhere at once:
+  the forms, the API, the MCP tools and plugins.
 - `moderator`: moderate comments.
 
 Every site also has its own `anonymous` and `authenticated` roles,
@@ -653,7 +662,7 @@ time reports 0. `role list` shows each role of the site with the permissions
 it holds, one grant a line (`--json` for a script). `role remove` without a
 permission deletes a role the site added; the roles every site has (`owner`,
 `author`, `moderator`, `anonymous`, `authenticated`) are never
-deleted, only narrowed. `trovato site item list jibnotes` lists the site's
+deleted, only narrowed, and `owner` is not narrowed either. `trovato site item list jibnotes` lists the site's
 items a page at a time ([CLI reference](../cli-reference.md)).
 
 A role held on one site grants nothing on another, and a site's own role is

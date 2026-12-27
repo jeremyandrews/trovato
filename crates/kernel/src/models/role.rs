@@ -72,7 +72,8 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // grants it to every role that held `access content`, so an existing site
     // searches as before.
     "search content",
-    "create content",
+    // No `create content`: who may create an item is decided per type, by
+    // `create {type} content` alone ([`RETIRED_CREATE_CONTENT`]).
     "edit own content",
     "edit any content",
     // Whether an item is published. Site-wide, like the three above it: it is
@@ -248,6 +249,33 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "configure ai",
     "view ai usage",
 ];
+
+/// The general permission to create content, which decided nothing the per
+/// type permissions do not decide and was dropped from every role (B656).
+/// Nothing reads it, so a grant of it is refused ([`refuse_retired`]). The
+/// group permission of the same name (`crate::group`) is another thing.
+pub const RETIRED_CREATE_CONTENT: &str = "create content";
+
+/// A grant refused because the permission is [`RETIRED_CREATE_CONTENT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "\"create content\" is not a permission: who may create content is decided for each \
+     content type. Give \"create {{type}} content\" for each type instead, such as \
+     \"create page content\""
+)]
+pub struct RetiredPermission;
+
+/// Refuse a grant of a permission that decides nothing any more.
+///
+/// # Errors
+///
+/// [`RetiredPermission`] for [`RETIRED_CREATE_CONTENT`].
+pub fn refuse_retired(permission: &str) -> std::result::Result<(), RetiredPermission> {
+    if permission == RETIRED_CREATE_CONTENT {
+        return Err(RetiredPermission);
+    }
+    Ok(())
+}
 
 /// Permissions no site role ever holds (hosted tenancy part 8): what reaches
 /// the network's shared definitions (item types, gathers, text formats,
@@ -757,12 +785,14 @@ impl Role {
     }
 
     /// Add a permission to this role. Returns whether this added it (`false`
-    /// when the role already held it).
+    /// when the role already held it). Every grant goes through here, so a
+    /// retired permission ([`refuse_retired`]) is given by no path.
     pub async fn add_permission<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         role_id: Uuid,
         permission: &str,
     ) -> Result<bool> {
+        refuse_retired(permission)?;
         let result = sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
@@ -890,6 +920,44 @@ impl Role {
                 .context("failed to remove permission from role")?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Take the permissions of the deleted content type `item_type` from the
+    /// roles that have no type of that name left, so a type made later under
+    /// the name starts with none (B656). For a type of `site`'s own, from that
+    /// site's roles; for a network type, from every role but those of a site
+    /// that has a type of its own by that name. Run it on the transaction that
+    /// deletes the type, after the delete. Returns how many grants went.
+    pub async fn revoke_type_permissions<'e, E: sqlx::PgExecutor<'e>>(
+        conn: E,
+        item_type: &str,
+        site: Option<Uuid>,
+    ) -> Result<u64> {
+        let names = crate::content::type_permissions::names_for_type(item_type);
+        // `starts_with`, not LIKE: a machine name holds `_`.
+        let result = sqlx::query(
+            "DELETE FROM role_permissions rp USING roles r \
+             WHERE r.id = rp.role_id \
+               AND ($4::uuid IS NULL OR r.tenant_id = $4) \
+               AND (rp.permission = ANY($1) \
+                    OR starts_with(rp.permission, $2) OR starts_with(rp.permission, $3)) \
+               AND NOT EXISTS (SELECT 1 FROM item_type t WHERE t.type = $5) \
+               AND NOT EXISTS (SELECT 1 FROM site_item_type s \
+                               WHERE s.type = $5 AND s.tenant_id = r.tenant_id)",
+        )
+        .bind(names)
+        .bind(crate::content::field_limits::permission(
+            "view", item_type, "",
+        ))
+        .bind(crate::content::field_limits::permission(
+            "edit", item_type, "",
+        ))
+        .bind(site)
+        .bind(item_type)
+        .execute(conn)
+        .await
+        .context("failed to revoke the deleted type's permissions")?;
+        Ok(result.rows_affected())
     }
 
     /// Remove from every role the field permissions of `item_type`: of one
@@ -1185,12 +1253,16 @@ impl AdminGuard {
     }
 }
 
-/// Whether a holder of a role with `is_admin` holds `permission` on the
-/// request's host: everything off a site; on a site's host everything but
-/// what no site role may hold ([`is_network_only`]), so a site's own
-/// administrator role never reaches the network's definitions, accounts or
-/// install. A network role with `is_admin` is not a holder on a site's host
-/// at all (`PermissionService` leaves it out there).
+/// Whether the administrator of a site, a holder of one of its own roles with
+/// `is_admin`, holds `permission` here: everything but what no site role may
+/// hold ([`is_network_only`]), so that role never reaches the network's
+/// definitions, accounts or install. Asked for a site's administrator alone;
+/// a network role with `is_admin` holds everything, and nothing on a site's
+/// host (`PermissionService` leaves it out there).
+///
+/// Outside a site's own scope (work that lost the request's) the answer is
+/// the narrower one: the network's permissions are refused all the same, a
+/// `use` permission of a site's own format among them.
 pub fn administrator_holds(permission: &str) -> bool {
     match crate::tenant_scope::current()
         .filter(|scope| {
@@ -1198,8 +1270,8 @@ pub fn administrator_holds(permission: &str) -> bool {
         })
         .map(|scope| scope.tenant)
     {
-        None => true,
-        Some(site) => !is_network_only(permission) || is_site_format_permission(site, permission),
+        None => !is_network_only(permission),
+        Some(site) => site_role_may_hold(site, permission),
     }
 }
 

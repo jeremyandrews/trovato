@@ -695,24 +695,22 @@ pub(crate) async fn give_alt(conn: &mut PgConnection, file: Uuid, alt: &str) -> 
         _ => return Ok(false),
     };
     fields.insert(field.to_string(), value);
-    // A revision when the item has one: config import writes items without.
-    sqlx::query(
-        "WITH rev AS (INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
-                 created, log, tenant_id, retention_days) \
-             SELECT $2, id, author_id, title, status, $3, $4, 'Alternative text of the file', \
-                    tenant_id, retention_days \
-             FROM item WHERE id = $1 AND current_revision_id IS NOT NULL RETURNING id) \
-         UPDATE item SET fields = $3, changed = $4, \
-             current_revision_id = COALESCE((SELECT id FROM rev), current_revision_id) \
-         WHERE id = $1",
+    // The words it had, when no version holds them, and then the ones it has
+    // now: a draft that waits beside them still waits.
+    crate::models::Item::keep_words(
+        conn,
+        media,
+        "These words had no version. Recorded before the alternative text was added.",
     )
-    .bind(media)
-    .bind(Uuid::now_v7())
-    .bind(Value::Object(fields))
-    .bind(chrono::Utc::now().timestamp())
-    .execute(conn)
-    .await
-    .context("failed to write the media item's alternative text")?;
+    .await?;
+    sqlx::query("UPDATE item SET fields = $2, changed = $3 WHERE id = $1")
+        .bind(media)
+        .bind(Value::Object(fields))
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&mut *conn)
+        .await
+        .context("failed to write the media item's alternative text")?;
+    crate::models::Item::keep_words(conn, media, "Alternative text of the file").await?;
     Ok(true)
 }
 
@@ -987,12 +985,11 @@ pub async fn adopt_files(
         let now = chrono::Utc::now().timestamp();
         let title: String = file.filename.chars().take(255).collect();
         // One statement: the media item on Live and the file's owner, both in
-        // the item's site; with a revision when the item has one (config
-        // import writes items without). Its author is the uploader, or the
-        // site's `system` account when the uploader is not an account of the
-        // site: content names an author of its own site.
+        // the item's site, with its first version. Its author is the uploader,
+        // or the site's `system` account when the uploader is not an account
+        // of the site: content names an author of its own site.
         let written = sqlx::query(
-            "WITH src AS (SELECT i.language, i.tenant_id, i.current_revision_id IS NOT NULL AS revised, \
+            "WITH src AS (SELECT i.language, i.tenant_id, \
                                 CASE WHEN $6 = '00000000-0000-0000-0000-000000000000'::uuid \
                                        OR EXISTS (SELECT 1 FROM users u \
                                                   WHERE u.id = $6 AND u.tenant_id = i.tenant_id) \
@@ -1004,7 +1001,7 @@ pub async fn adopt_files(
                  INSERT INTO item (id, current_revision_id, type, title, author_id, status, \
                                    created, changed, promote, sticky, fields, stage_id, language, \
                                    item_group_id, tenant_id, retention_days) \
-                 SELECT $2, CASE WHEN src.revised THEN $3::uuid END, $4, $5, src.author, 0, $7, $7, \
+                 SELECT $2, $3, $4, $5, src.author, 0, $7, $7, \
                         0, 0, $8, $9, src.language, $2, src.tenant_id, \
                         (SELECT data_retention_days FROM users WHERE id = src.author) \
                  FROM src RETURNING id, tenant_id, author_id, retention_days), \
@@ -1013,7 +1010,7 @@ pub async fn adopt_files(
                                             created, log, tenant_id, retention_days) \
                  SELECT $3, made.id, made.author_id, $5, 0, $8, $7, 'Made for an attached file', \
                         made.tenant_id, made.retention_days \
-                 FROM made, src WHERE src.revised RETURNING item_id) \
+                 FROM made RETURNING item_id) \
              UPDATE file_managed SET media_id = $2, status = $11, changed = $7 \
              WHERE id = $10 AND media_id IS NULL AND EXISTS (SELECT 1 FROM made)",
         )

@@ -238,14 +238,9 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Response 
 
     let viewer = admin_user_context(&state, &user).await;
 
-    let content_types = state.content_types().list_all().await;
-    // One entry per type the viewer may actually create, built from the same
-    // string `/item/add/{type}` checks.
-    let creatable: Vec<_> = content_types
-        .iter()
-        .filter(|ct| viewer.can(&format!("create {} content", ct.machine_name)))
-        .cloned()
-        .collect();
+    // One entry per type the viewer may actually create, as `/item/add/{type}`
+    // decides it.
+    let creatable = state.content_types().creatable_by(&viewer);
 
     let logout_form = match admin_form::render_logout(
         &state,

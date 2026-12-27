@@ -83,6 +83,7 @@ pub mod inbound;
 pub mod install;
 pub mod item;
 pub mod item_form;
+pub mod item_tasks;
 pub(crate) mod linked_accounts;
 pub mod live;
 pub mod lock;

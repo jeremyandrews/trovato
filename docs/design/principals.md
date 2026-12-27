@@ -64,7 +64,7 @@ decided like anyone else, from the `system` role's grants:
   `delete revisions`); what it does not allow stays.
 
 What the `system` role grants by default is what background work does today:
-`access content`, `search content`, `create content`, `view any content`,
+`access content`, `search content`, `create {type} content`, `view any content`,
 `create any content`, `edit any content`, `delete any content`,
 `bypass group access`, `publish content`, `administer content`,
 `view revisions`, `delete revisions`, `view latest version`,
@@ -143,7 +143,7 @@ holds that content instead.
 
 `20261231003201_principals.sql` adds `users.service_kind`, the `system` role,
 both accounts per tenant, and moves every row authored by the nil id: an item
-with no revision at all was written by configuration import (it writes none)
+with no revision at all was written by configuration import (it wrote none then)
 and goes to `system`; everything else goes to `deleted user`. It stops, and
 changes nothing, when a person holds a role named `system` on the network or
 on a site: that role would otherwise gain what background work needs. The nil

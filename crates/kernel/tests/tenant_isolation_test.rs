@@ -7725,7 +7725,7 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
             (cached, uncached)
         })
         .await;
-        if !uncached.contains("create content") || cached != uncached {
+        if !uncached.contains("create page content") || cached != uncached {
             failures.push(format!(
                 "the loaders disagree on A: cached {cached:?}, uncached {uncached:?}"
             ));
@@ -11527,9 +11527,11 @@ fn every_route_has_an_isolation_row_or_is_network_wide() {
 fn site_owner_rows(b: &SiteB) -> Vec<Row> {
     let mut rows = route_rows(b, false);
     // A site role is refused every network page and every write on B: only
-    // the account's own preferences and pages answer it.
+    // the account's own preferences and pages answer it, and the form that
+    // adds an item to A, which an owner may use for every type A has.
     for row in &mut rows {
-        let own = row.path.starts_with("/admin/preferences");
+        let own = row.path.starts_with("/admin/preferences")
+            || row.path.starts_with("/admin/content/add/");
         if row.path.starts_with("/admin/") && !own && matches!(row.expect, Expect::NoLeak) {
             row.expect = Expect::Refused;
         }
@@ -15129,6 +15131,7 @@ fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
             "DELETE FROM url_alias WHERE tenant_id = $2 AND source = '/item/' || $1::text",
             "DELETE FROM menu_link WHERE tenant_id = $2 AND parent_id IS NOT NULL",
             "DELETE FROM menu_link WHERE tenant_id = $2",
+            "UPDATE item SET current_revision_id = NULL WHERE id = $1",
             "DELETE FROM item_revision WHERE item_id = $1",
             "DELETE FROM item WHERE id = $1",
         ] {
@@ -15341,6 +15344,7 @@ fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_site_drops_the_origi
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM menu_link WHERE tenant_id = $1 AND parent_id IS NOT NULL",
             "DELETE FROM menu_link WHERE tenant_id = $1",
+            "UPDATE item SET current_revision_id = NULL WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM item WHERE tenant_id = $1",
         ] {
