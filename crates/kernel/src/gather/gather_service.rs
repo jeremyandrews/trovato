@@ -2780,7 +2780,7 @@ impl GatherService {
             let (urls, others): (Vec<QueryFilter>, Vec<QueryFilter>) =
                 std::mem::take(&mut definition.filters)
                     .into_iter()
-                    .partition(|f| is_url_filter(f));
+                    .partition(is_url_filter);
             definition.filters = others;
             definition.filters.extend(urls);
         }
