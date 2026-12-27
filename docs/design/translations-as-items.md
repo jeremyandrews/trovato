@@ -263,8 +263,8 @@ and site are the host's. The stage and site are checked at commit (a deferred
 constraint trigger), because a publish moves an item and its translations in
 one statement, in no fixed order. Whatever moves an item (a publish, a stage
 move of one item, an undo) moves its translations in the same function that
-moves its address and menu links, `move_dependents`. Changing an item's language to one it already has a
-translation in is refused with a message that says so.
+moves its address and menu links, `move_dependents`. Changing an item's
+language to one it already has a translation in is refused with a message that says so.
 
 `source_revision_id` is the original's version that was on the translator's
 screen. It lets a screen say "the original changed since". It is written from
@@ -359,8 +359,8 @@ published translations on Live:
 
 ```sql
 CREATE VIEW item_translation AS
-SELECT host_id AS item_id, language, title::text AS title, fields,
-       created, changed, tenant_id,
+SELECT i.host_id AS item_id, i.language, i.title::text AS title, i.fields,
+       i.created, i.changed, i.tenant_id,
        COALESCE(r.ai_generated, false) AS machine_draft
 FROM item i LEFT JOIN item_revision r ON r.id = i.current_revision_id
 WHERE i.kind = 8 AND i.status = 1
@@ -819,7 +819,7 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    and the view.
    Scope: [the translation item](#the-translation-item) and
    [Upgrades](#upgrades); `settings.translatable` and the rule about shared
-   fields; `_words`, for links; `source_revision_id`; `domain rewrite-links`;
+   fields; `_words`, for links; Remove as a version with status 0; `source_revision_id`; `domain rewrite-links`;
    deletion, erasure, retention, export and undo of a deleted item; the
    conflict of a staged deletion with a translation changed since. Saving in a
    stage a translation of a Live item stays refused, and saving publishes, as
@@ -845,7 +845,7 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
 
 4. **T4. History and go back, for each language.**
    Scope: a Versions tab for each translation, with the list, the comparison
-   and "go back" that items have; Remove keeps the words; Delete for good; the
+   and "go back" that items have; Delete for good; the
    note that the original changed since. For every kind that can be translated
    on that day.
    Migration: none. Waits on: T3. Used by: T5, T6, T7, T11.
