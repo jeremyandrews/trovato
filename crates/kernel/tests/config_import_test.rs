@@ -1533,7 +1533,7 @@ async fn a_role_file_grants_exactly_the_permissions_it_declares() {
         &role_yaml(
             role_id,
             "roundtrip_editor",
-            Some(&["access content", "create content", "edit any content"]),
+            Some(&["access content", "create page content", "edit any content"]),
         ),
     );
 
@@ -1546,7 +1546,7 @@ async fn a_role_file_grants_exactly_the_permissions_it_declares() {
         permissions_of(&db, role_id).await,
         vec![
             "access content".to_string(),
-            "create content".to_string(),
+            "create page content".to_string(),
             "edit any content".to_string()
         ],
         "import must grant exactly the declared set"
@@ -1559,7 +1559,7 @@ async fn a_role_file_grants_exactly_the_permissions_it_declares() {
         &role_yaml(
             role_id,
             "roundtrip_editor",
-            Some(&["access content", "create content"]),
+            Some(&["access content", "create page content"]),
         ),
     );
     if let Err(e) = import_config(&storage, db.pool(), dir.path(), false).await {
@@ -1569,7 +1569,10 @@ async fn a_role_file_grants_exactly_the_permissions_it_declares() {
 
     assert_eq!(
         permissions_of(&db, role_id).await,
-        vec!["access content".to_string(), "create content".to_string()],
+        vec![
+            "access content".to_string(),
+            "create page content".to_string()
+        ],
         "a permission the file no longer names must be revoked"
     );
 
@@ -2001,7 +2004,7 @@ async fn roles_arrive_with_their_permissions() {
         ("fixture_reader", vec!["access content"]),
         (
             "fixture_writer",
-            vec!["access content", "create content", "edit own content"],
+            vec!["access content", "create page content", "edit own content"],
         ),
     ] {
         let granted: Vec<String> = sqlx::query_scalar(

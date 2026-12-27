@@ -247,7 +247,7 @@ async fn config_import_keeps_two_legacy_labels_that_derive_one_machine_name_apar
     );
     for (id, label, permission) in [
         (a, "Content Editor", "edit any content"),
-        (b, "content-editor", "create content"),
+        (b, "content-editor", "publish content"),
     ] {
         std::fs::write(
             dir.path().join(format!("role.{id}.yml")),

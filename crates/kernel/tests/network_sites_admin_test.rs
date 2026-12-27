@@ -453,7 +453,10 @@ fn a_site_made_and_changed_on_the_screen_is_served_at_once() {
         )
         .await
         .expect("the member's context");
-        assert!(context.can("create content"), "an author creates content");
+        assert!(
+            context.can("create page content"),
+            "an author creates content"
+        );
 
         // Remove a member.
         let (status, _) = submit(

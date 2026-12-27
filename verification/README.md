@@ -618,7 +618,7 @@ all of it.
   until the commit.
 - **The menu is a tree, and a link's parent is on Live or on the link's own
   stage** (`MenuRules`). The constraint trigger `menu_link_parent` (migration
-  `20261231214652_menu_link_parent_rule`) enforces it for every writer. Data
+  `20261231222814_menu_link_parent_rule`) enforces it for every writer. Data
   from before that migration may break it; the plan then holds the links back,
   which the differential test covers, and the theorems say nothing of it.
 - **A row is one row** (`Storable`): on one stage, read once, with an alias path

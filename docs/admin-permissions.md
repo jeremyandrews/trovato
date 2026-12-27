@@ -40,13 +40,22 @@ that holds the permission now gets in.
 
 ## Content
 
+Who may create an item of a content type is decided by `create {type} content`
+alone (`create page content`), in the forms, the API, the MCP tools and a
+plugin's own create. There is no general permission to create: `create content`
+was dropped, and granting it is refused with a message naming the one to give.
+A new content type is created by administrators alone until somebody grants its
+permission, and deleting a type takes its permissions from every role that has
+no type of that name left. The group permission called `create content`
+([groups](groups.md)) is another thing.
+
 The admin content screens check the same permissions the public `/item/*`
 routes check, so the two ways into the same operation agree.
 
 | Route | Method | Permission |
 |---|---|---|
 | `/admin/content` | GET | `edit any content` |
-| `/admin/content/add` | GET | `create content` |
+| `/admin/content/add` | GET | `create {type} content` for any type, or `create media`; it lists the types you may create |
 | `/admin/content/add/{type}` | GET, POST | `create {type} content` |
 | `/admin/content/{id}/edit` | GET, POST | `access administration pages` or `edit any content` to ask; then the item's own edit decision (`edit any content`, `edit any {type}`, `edit {type} content`, `edit own content`, `edit own {type}` or a plugin's grant) |
 | `/admin/content/{id}/delete` | POST | `delete any content` |
@@ -84,7 +93,7 @@ Without it:
 - the forms render no published checkbox at all, so the ordinary case never
   produces a refusal.
 
-It is site-wide, like `create content` and `edit any content`: a per-type split
+It is site-wide, like `edit any content`: a per-type split
 would need a permission for every type a plugin declares. A migration
 (`20261004000001_grant_publish_content.sql`) grants it once to every role that
 already held `create content`, `edit own content`, `edit any content` or a
@@ -187,7 +196,7 @@ A media item (an image, a document, a video, an audio file or a remote video,
 an item of kind `media`) is decided by its own rule, never by the content
 permissions: `view any content` and `edit any content` do not reach it. The
 `trovato_media` plugin declares the eight media permissions. On a hosted site
-the `owner` role holds all but `administer media types`, and the `author` role
+the `owner` role holds them all, and the `author` role
 holds the four of someone who uploads: `access media overview`, `create media`,
 `edit own media` and `delete own media`.
 
@@ -235,8 +244,9 @@ another site answers there exactly as one that does not exist.
 - The roles offered are the site's own. `anonymous` and `authenticated` are held
   by everybody, a service account's `system` role by no person, and none of the
   three is offered or accepted; a service account cannot be changed at all.
-- The rule below holds: an owner acts only on accounts and roles whose
-  permissions they all hold.
+- An owner acts on every account and role of the site. Anyone else acts only on
+  accounts and roles whose permissions they all hold, so never on an owner's
+  account and never on the `owner` role.
 - A site always keeps at least one active account with the `owner` role.
   Blocking or deleting the last one, or taking the role from it, is refused
   with the reason.
@@ -247,18 +257,19 @@ another site answers there exactly as one that does not exist.
   owner adds a role, changes its label, sets what it may do and deletes it. A
   role of the network or of another site answers as one that does not exist.
 - **Permissions** shows one role at a time, with a link to each of the others.
-  It offers only what a site's role may hold. A permission the owner does not
-  hold is shown as it is, disabled, with the reason; a save leaves it alone.
-- The `owner` role always keeps `access administration pages` and `administer
-  site members`, so a site can always be managed. `administer site members` is
+  It offers only what a site's role may hold. A permission the person looking
+  does not hold is shown as it is, disabled, with the reason; a save leaves it
+  alone.
+- The `owner` role holds every permission of the site and is not edited, so a
+  site can always be managed. `administer site members` is
   never given to `anonymous` or `authenticated`. The admin, the role tools and
   `trovato site role` all refuse these.
 - `owner`, `author`, `moderator`, `anonymous`, `authenticated` and `system`
   cannot be deleted. `system` is shown and cannot be changed from the site.
 - A label is at most 255 characters, holds no control character and is not
   another role's of the site. The machine name never changes.
-- The every permission setting is the network's: a site's screens and tools
-  neither show nor accept it.
+- The every permission setting belongs to the `owner` role alone: a site's
+  screens and tools neither offer nor accept it.
 - Access rules, and "Who can do this?", stay the network's.
 
 ### Unlocking a sign in

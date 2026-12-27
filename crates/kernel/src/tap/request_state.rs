@@ -325,6 +325,15 @@ impl UserContext {
         self.permissions.iter().any(|p| p == permission)
     }
 
+    /// [`has_permission`](Self::has_permission), except that a site's own
+    /// administrator holds what they hold there ([`can`](Self::can)): for a
+    /// check that asks the roles alone because the network's administrator is
+    /// decided beside it.
+    pub fn holds_as_listed(&self, permission: &str) -> bool {
+        self.has_permission(permission)
+            || (self.is_admin && self.site_admin && self.can(permission))
+    }
+
     /// Whether this user may do a thing: the **effective** permission.
     ///
     /// A site administrator (a user holding a role with `is_admin`) holds everything;
@@ -333,8 +342,9 @@ impl UserContext {
     /// cannot forget it or spell it differently, which is how the two notions
     /// of administrator drifted apart (BL-33).
     pub fn can(&self, permission: &str) -> bool {
-        if self.is_admin && self.site_admin && !crate::models::role::administrator_holds(permission)
-        {
+        // Whatever credential a site's administrator uses, that role gives
+        // them nothing of the network's; only what their roles list.
+        if self.site_admin && !crate::models::role::administrator_holds(permission) {
             return self.has_permission(permission);
         }
         self.principal()
