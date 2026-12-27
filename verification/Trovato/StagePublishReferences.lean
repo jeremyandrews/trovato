@@ -809,6 +809,298 @@ theorem moving_link_satisfied (hr : Reads db s) (rules : MenuRules db.link) {id 
       exact .inr (.inr (.inr (.inr ⟨_, hmem, rfl⟩)))
     | Elsewhere _ => rw [hab] at hcm; cases hcm
 
+theorem eff_survives {src : Uuid} {mv dl : PublishStep} : ∀ {steps : List PublishStep} {t : Uuid},
+    dl ∉ steps → ∃ u, steps.foldl (eff src mv dl) (some t) = some u
+  | [], t, _ => ⟨t, rfl⟩
+  | st :: rest, t, h => by
+    simp only [List.mem_cons, not_or] at h
+    rw [List.foldl_cons]
+    unfold eff
+    rw [ite_eq_right (fun e => h.1 e.symm)]
+    split
+    · exact eff_survives h.2
+    · exact eff_survives h.2
+
+theorem not_deleted_item {x : Uuid} (h : x ∉ deleted_items s (unwritten s r))
+    {steps : List PublishStep} (hs : ∀ st ∈ steps, st ∈ (plan_publish s r).steps) :
+    .DeleteItem x ∉ steps := fun hm => h (deleteItem_mem (hs _ hm))
+
+/-- Every step finds what it refers to already there: an item goes to Live before the aliases and menu links that lead to it, and a menu link before the ones under it. -/
+theorem every_reference_is_written_first (hr : Reads db s) (rules : MenuRules db.link)
+    (r : ConflictResolution) (pre : List PublishStep) (st : PublishStep) (post : List PublishStep)
+    (h : (plan_publish s r).steps = pre ++ st :: post) :
+    Satisfied s.stage_id (apply s.stage_id db pre) st := by
+  have hmem : st ∈ (plan_publish s r).steps := by rw [h]; simp
+  have hpre : ∀ x ∈ pre, x ∈ (plan_publish s r).steps := fun x hx => by rw [h]; simp [hx]
+  have he : (plan_publish s r).steps = (itemsOf s r).steps ++ (dependentsOf s r).steps := by
+    rcases steps_eq s r with ⟨_, _, he⟩ | he
+    · rw [he] at hmem; cases hmem
+    · exact he
+  cases st with
+  | PublishRevision item rev =>
+    obtain ⟨p, hp, rfl, _⟩ := revision_mem hmem
+    obtain ⟨_, _, ⟨i, hi, hid⟩, hnd⟩ := mem_published_revisions.mp hp
+    show ItemLive _ _
+    unfold ItemLive
+    rw [item_stage, ← hid, hr.liveItems i hi]
+    exact eff_keep (hid ▸ not_deleted_item hnd hpre)
+  | MoveAlias id =>
+    obtain ⟨a, ha, rfl, hng, hf⟩ := mem_movedAliases.mp (moveAlias_mem hmem)
+    have hni : PublishStep.MoveAlias a.id ∉ (itemsOf s r).steps := fun hm => by
+      rcases item_steps_only hm with ⟨_, e⟩ | ⟨_, _, e⟩ | ⟨_, e⟩ <;> cases e
+    obtain ⟨pre', rfl, hrest⟩ := split_right (h.symm.trans he) hni
+    have hnd : .DeleteAlias a.id ∉ (itemsOf s r).steps ++ pre' := fun hm =>
+      hng (deleteAlias_mem (hpre _ hm))
+    obtain ⟨u, hu⟩ := eff_survives (src := s.stage_id) (mv := .MoveAlias a.id) (t := s.stage_id) hnd
+    have hst : ((apply s.stage_id db ((itemsOf s r).steps ++ pre')).alias a.id).map (·.stage)
+        = some u := by rw [alias_stage, hr.aliases a ha]; exact hu
+    obtain ⟨row, hrow, _⟩ := Option.map_eq_some_iff.mp hst
+    obtain ⟨q, hq, _, hsrc, _⟩ := alias_columns _ _ _ _ _ hrow
+    rw [hr.aliases a ha] at hq; cases hq
+    refine ⟨row, hrow, fun x hx => ?_⟩
+    rw [← hsrc] at hx
+    refine live_after_is_live hr (fate_none (alias_fate_none hf) x hx) ?_
+    intro hm
+    have : PublishStep.DeleteItem x ∈ (dependentsOf s r).steps := by rw [hrest]; simp [hm]
+    rw [dependents_eq] at this
+    simp [mem_discards] at this
+  | MoveMenuLink id =>
+    have hni : PublishStep.MoveMenuLink id ∉ (itemsOf s r).steps := fun hm => by
+      rcases item_steps_only hm with ⟨_, e⟩ | ⟨_, _, e⟩ | ⟨_, e⟩ <;> cases e
+    obtain ⟨p1, rfl, h1⟩ := split_right (h.symm.trans he) hni
+    rw [dependents_eq] at h1
+    obtain ⟨p2, rfl, h2⟩ := split_right h1.symm (by simp)
+    obtain ⟨p3, rfl, h3⟩ := split_right h2.symm (by simp)
+    obtain ⟨p4, rfl, h4⟩ := split_right h3.symm (by simp)
+    obtain ⟨post', h5⟩ := split_left h4.symm (by simp [mem_discards])
+    obtain ⟨pre5, rest5, hLM, hpre5, hrest5⟩ := List.map_eq_append_iff.mp h5
+    obtain ⟨id', post5, rfl, hid, _⟩ := List.map_eq_cons_iff.mp hrest5
+    cases hid
+    rw [← hpre5]
+    exact moving_link_satisfied hr rules hLM
+  | _ => trivial
+
+/-! ## Nothing dangles afterwards -/
+
+theorem rules_after_move {src : Uuid} {t : Uuid → Option LinkRow} (h : MenuRules t) {id : Uuid}
+    (hp : ∀ row p, t id = some row → row.parent = some p →
+      (t p).map (·.stage) = some LIVE_STAGE_ID) :
+    MenuRules (put t id ((t id).map fun r => { r with stage := liveIf src r.stage })) := by
+  have back : ∀ {i row}, put t id ((t id).map fun r => { r with stage := liveIf src r.stage }) i
+      = some row → ∃ q, t i = some q ∧ row.parent = q.parent
+        ∧ row.stage = if i = id then liveIf src q.stage else q.stage := by
+    intro i row hi
+    unfold put at hi
+    split at hi
+    · rename_i e; subst e
+      obtain ⟨q, hq, rfl⟩ := Option.map_eq_some_iff.mp hi
+      exact ⟨q, hq, rfl, by simp⟩
+    · rename_i e; exact ⟨row, hi, rfl, by simp [e]⟩
+  have forth : ∀ {i q}, t i = some q → ∃ row,
+      put t id ((t id).map fun r => { r with stage := liveIf src r.stage }) i = some row
+        ∧ row.stage = if i = id then liveIf src q.stage else q.stage := by
+    intro i q hi
+    unfold put
+    by_cases e : i = id
+    · subst e; exact ⟨{ q with stage := liveIf src q.stage }, by simp [hi], by simp⟩
+    · exact ⟨q, by simp [e, hi], by simp [e]⟩
+  constructor
+  · intro i row p hi hpar
+    obtain ⟨q, hq, h1, h2⟩ := back hi
+    rw [h1] at hpar
+    obtain ⟨w, hw, hs⟩ := h.parent i q p hq hpar
+    obtain ⟨w', hw', hs'⟩ := forth hw
+    refine ⟨w', hw', ?_⟩
+    by_cases e : i = id
+    · subst e
+      have := hp q p hq hpar
+      rw [hw] at this
+      have hwl : w.stage = LIVE_STAGE_ID := by simpa using this
+      left; rw [hs', hwl]; split
+      · exact liveIf_live src
+      · rfl
+    · rw [h2, ite_eq_right e, hs']
+      rcases hs with hs | hs
+      · left; rw [hs]; split
+        · exact liveIf_live src
+        · rfl
+      · rw [hs]; split
+        · unfold liveIf; split
+          · exact .inl rfl
+          · exact .inr rfl
+        · exact .inr rfl
+  · intro i hl
+    refine h.noLoop i (chain_of_chains (fun a b hab => ?_) hl)
+    obtain ⟨row, hrow, hpar⟩ := hab
+    obtain ⟨q, hq, h1, _⟩ := back hrow
+    exact .single ⟨q, hq, h1 ▸ hpar⟩
+
+theorem rules_kept (src : Uuid) : ∀ (steps : List PublishStep) (db : Db), MenuRules db.link →
+    (∀ pre st post, steps = pre ++ st :: post → Satisfied src (apply src db pre) st) →
+    MenuRules (apply src db steps).link
+  | [], _, h, _ => h
+  | st :: rest, db, h, hs => by
+    rw [apply, List.foldl_cons, ← apply]
+    refine rules_kept src rest _ ?_ fun pre x post e => ?_
+    · have := hs [] st rest rfl
+      cases st with
+      | DeleteMenuLink id => exact h.del id
+      | MoveMenuLink id =>
+        obtain ⟨row, hrow, _, _, hp⟩ := this
+        exact rules_after_move h fun row' p h1 h2 => by
+          have h3 : db.link id = some row := hrow
+          rw [h3] at h1; cases h1; exact hp p h2
+      | _ => exact h
+    · have := hs (st :: pre) x post (by rw [e]; rfl)
+      rwa [apply, List.foldl_cons, ← apply] at this
+
+theorem deleted_of_step {x : Uuid} (hx : .DeleteItem x ∈ (plan_publish s r).steps) :
+    x ∈ item_deletions s := (mem_deleted_items.mp (deleteItem_mem hx)).1
+
+theorem dep_step {st : PublishStep} (hw : (plan_publish s r).steps ≠ [])
+    (h : st ∈ (dependentsOf s r).steps) : st ∈ (plan_publish s r).steps := by
+  rcases steps_eq s r with ⟨_, _, he⟩ | he
+  · exact absurd he hw
+  · rw [he]; exact List.mem_append_right _ h
+
+/-- An item on Live that the plan does not delete is on Live afterwards. -/
+theorem item_stays {x : Uuid} (hx : ItemLive db x) (hd : .DeleteItem x ∉ (plan_publish s r).steps) :
+    ItemLive (apply s.stage_id db (plan_publish s r).steps) x := by
+  unfold ItemLive at hx ⊢; rw [item_stage, hx]; exact eff_keep hd
+
+/-- What a moved alias or menu link leads to is on Live at the end. -/
+theorem moved_target_live (hr : Reads db s) {path : String} {x : Uuid}
+    (hw : (plan_publish s r).steps ≠ [])
+    (hf : item_fate s (unwritten s r) (itemsOf s r) path = none) (hx : item_of_path path = some x) :
+    ItemLive (apply s.stage_id db (plan_publish s r).steps) x := by
+  rcases steps_eq s r with ⟨_, _, he⟩ | he
+  · exact absurd he hw
+  · rw [he]
+    refine live_after_is_live hr (fate_none hf x hx) ?_
+    rw [dependents_eq]; simp [mem_discards]
+
+/-- A publish leaves no new dangling reference on Live: every Live alias and menu link leads to an item on Live unless it already led nowhere before, and every menu link hangs under one on Live or its own stage, never above itself. -/
+theorem a_publish_leaves_nothing_dangling (hr : Reads db s) (rules : MenuRules db.link)
+    (r : ConflictResolution) :
+    let after := apply s.stage_id db (plan_publish s r).steps
+    (∀ a row x, after.alias a = some row → row.stage = LIVE_STAGE_ID →
+        item_of_path row.source = some x →
+        ItemLive after x ∨ (AliasLive db a ∧ ¬ ItemLive db x))
+    ∧ (∀ l row x, after.link l = some row → row.stage = LIVE_STAGE_ID →
+        item_of_path row.path = some x →
+        ItemLive after x ∨ (LinkLive db l ∧ ¬ ItemLive db x))
+    ∧ MenuRules after.link := by
+  intro after
+  refine ⟨?_, ?_, rules_kept _ _ _ rules (every_reference_is_written_first hr rules r)⟩
+  · intro a row x ha hs hx
+    have h1 : (after.alias a).map (·.stage) = some LIVE_STAGE_ID := by rw [ha]; simp [hs]
+    obtain ⟨q, hq, _, hsrc, _⟩ := alias_columns _ _ _ _ _ ha
+    rw [← hsrc] at hx
+    rw [show after = apply _ _ _ from rfl, alias_stage] at h1
+    obtain ⟨hnd, ⟨h1, _⟩ | ⟨h1, hm, _⟩⟩ := eff_after h1
+    · by_cases hxl : ItemLive db x
+      · refine .inl (item_stays hxl fun hd => hnd ?_)
+        have hqs : q.stage = LIVE_STAGE_ID := by rw [hq] at h1; simpa using h1
+        have hw : (plan_publish s r).steps ≠ [] := fun e => by rw [e] at hd; cases hd
+        obtain ⟨b, hb, rfl⟩ := hr.allLiveAliases a q x hq hqs hx (deleted_of_step hd)
+        rw [hr.liveAliases b hb] at hq; cases hq
+        refine dep_step hw ?_
+        rw [dependents_eq]
+        refine List.mem_append_left _ (List.mem_map.mpr ⟨b.id, ?_, rfl⟩)
+        refine mem_deleted_aliases.mpr ⟨.inl ⟨⟨b.id, b.tenant, b.alias⟩, mem_cascade_aliases.mpr
+          (.inl ⟨b, hb, mem_pointsInto.mpr ⟨x, hx, deleteItem_mem hd⟩, rfl⟩), rfl⟩, ?_⟩
+        intro c hc hp he
+        obtain ⟨y, hy, hk⟩ := mem_pointsInto.mp hp
+        have h2 := hr.liveAliases c hc
+        rw [he, hr.liveAliases b hb] at h2
+        have h3 : b.source = c.source := by simpa using congrArg (Option.map (·.source)) h2
+        rw [← h3] at hy
+        have hx' : item_of_path b.source = some x := hx
+        rw [hx'] at hy; cases hy
+        exact (mem_kept_items.mp hk).2 (deleteItem_mem hd)
+      · exact .inr ⟨h1, hxl⟩
+    · have hw : (plan_publish s r).steps ≠ [] := fun e => by rw [e] at hm; cases hm
+      obtain ⟨b, hb, rfl, _, hf⟩ := mem_movedAliases.mp (moveAlias_mem hm)
+      rw [hr.aliases b hb] at hq; cases hq
+      exact .inl (moved_target_live hr hw (alias_fate_none hf) hx)
+  · intro l row x hl hs hx
+    have h1 : (after.link l).map (·.stage) = some LIVE_STAGE_ID := by rw [hl]; simp [hs]
+    obtain ⟨q, hq, hpath, _⟩ := link_columns _ _ _ _ _ hl
+    rw [← hpath] at hx
+    rw [show after = apply _ _ _ from rfl, link_stage] at h1
+    obtain ⟨hnd, ⟨h1, _⟩ | ⟨h1, hm, _⟩⟩ := eff_after h1
+    · by_cases hxl : ItemLive db x
+      · refine .inl (item_stays hxl fun hd => hnd ?_)
+        have hqs : q.stage = LIVE_STAGE_ID := by rw [hq] at h1; simpa using h1
+        have hw : (plan_publish s r).steps ≠ [] := fun e => by rw [e] at hd; cases hd
+        obtain ⟨m, hm, rfl⟩ := hr.allLiveLinks l q hq hqs (.inl ⟨x, hx, deleted_of_step hd⟩)
+        obtain ⟨w, hw', _, hp, _⟩ := hr.liveLinks m hm
+        rw [hq] at hw'; cases hw'
+        have hxm : item_of_path m.path = some x := by rw [← hp]; exact hx
+        refine dep_step hw ?_
+        rw [dependents_eq]
+        refine List.mem_append_right _ (List.mem_append_left _
+          (List.mem_map.mpr ⟨m.id, ?_, rfl⟩))
+        refine mem_deleted_links.mpr ⟨.inl ⟨mem_cascade_links.mpr (.inl ⟨m, hm,
+          link_taken_iff.mpr (.inl ⟨x, hxm, deleteItem_mem hd⟩), rfl⟩), ?_⟩, ?_⟩
+        · -- not one that leads through an alias: its path names an item
+          intro hc
+          obtain ⟨p, t, hin, ht⟩ : ∃ p t, ((∃ n ∈ s.live.menu_links, n.id = m.id ∧ n.path = p
+              ∧ n.tenant = t) ∨ ∃ n ∈ s.menu_links, n.id = m.id ∧ n.path = p ∧ n.tenant = t)
+              ∧ item_of_path p = none := by
+            simp only [links_of_aliases_that_stay, List.mem_append, List.mem_map, List.mem_filter,
+              through_kept_live_alias, through_alias, Bool.or_eq_true, Bool.and_eq_true,
+              Option.isNone_iff_eq_none] at hc
+            rcases hc with ⟨n, ⟨hn, hp, _⟩, he⟩ | ⟨n, ⟨hn, ⟨hp, _⟩ | ⟨hp, _⟩⟩, he⟩
+            · exact ⟨_, _, .inl ⟨n, hn, he, rfl, rfl⟩, hp⟩
+            · exact ⟨_, _, .inr ⟨n, hn, he, rfl, rfl⟩, hp⟩
+            · exact ⟨_, _, .inr ⟨n, hn, he, rfl, rfl⟩, hp⟩
+          rcases hin with ⟨n, hn, he, rfl, _⟩ | ⟨n, hn, he, _⟩
+          · obtain ⟨w, hw', _, hp', _⟩ := hr.liveLinks n hn
+            rw [he, hq] at hw'; cases hw'
+            rw [← hp', hx] at ht; cases ht
+          · have := hr.links n hn
+            rw [he, hq] at this; cases this
+            exact hr.notLive hqs
+        · intro hk
+          obtain ⟨n, hn, he, hk⟩ := mem_kept_links.mp hk
+          obtain ⟨w, hw', _, hp', _⟩ := hr.liveLinks n hn
+          rw [he, hq] at hw'; cases hw'
+          rw [← hp'] at hk
+          rcases hk with ⟨y, hy, hk⟩ | ⟨hy, _⟩
+          · rw [hx] at hy; cases hy
+            exact (mem_kept_items.mp hk).2 (deleteItem_mem hd)
+          · rw [hx] at hy; cases hy
+      · exact .inr ⟨h1, hxl⟩
+    · have hw : (plan_publish s r).steps ≠ [] := fun e => by rw [e] at hm; cases hm
+      obtain ⟨m, hm', rfl, _, hf⟩ := mem_movedLinks (moveMenuLink_mem hm)
+      rw [hr.links m hm'] at hq; cases hq
+      exact .inl (moved_target_live hr hw (link_fate_none hf).1 hx)
+
+/-- Every Live alias and menu link leads to an item on Live, when it names one,
+and the menu keeps its rules. -/
+structure ReferenceClosed (db : Db) : Prop where
+  aliases : ∀ a row, db.alias a = some row → row.stage = LIVE_STAGE_ID → PathLive db row.source
+  links : ∀ l row, db.link l = some row → row.stage = LIVE_STAGE_ID → PathLive db row.path
+  menu : MenuRules db.link
+
+/-- A publish of any stage, with any resolution, takes a site whose Live references all lead somewhere to one whose Live references all lead somewhere. -/
+theorem a_publish_keeps_references_closed (hr : Reads db s) (closed : ReferenceClosed db)
+    (r : ConflictResolution) :
+    ReferenceClosed (apply s.stage_id db (plan_publish s r).steps) := by
+  obtain ⟨h1, h2, h3⟩ := a_publish_leaves_nothing_dangling hr closed.menu r
+  refine ⟨fun a row ha hs x hx => ?_, fun l row hl hs x hx => ?_, h3⟩
+  · rcases h1 a row x ha hs hx with h | ⟨hb, hn⟩
+    · exact h
+    · obtain ⟨q, hq, _, hsrc, _⟩ := alias_columns _ _ _ _ _ ha
+      rw [AliasLive, hq] at hb
+      exact absurd (closed.aliases a q hq (by simpa using hb) x (hsrc ▸ hx)) hn
+  · rcases h2 l row x hl hs hx with h | ⟨hb, hn⟩
+    · exact h
+    · obtain ⟨q, hq, hp, _⟩ := link_columns _ _ _ _ _ hl
+      rw [LinkLive, hq] at hb
+      exact absurd (closed.links l q hq (by simpa using hb) x (hp ▸ hx)) hn
+
 end Plan
 
 end Trovato.StagePublish
