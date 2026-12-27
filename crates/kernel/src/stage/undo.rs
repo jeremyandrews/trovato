@@ -87,7 +87,7 @@ macro_rules! alias_row_version {
 pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
     "SELECT t.id, ",
     alias_row_version!(),
-    " AS version, t.alias AS label, t.changed FROM url_alias t \
+    " AS version, t.alias AS label, t.changed, t.item_id AS item FROM url_alias t \
      WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
 
@@ -95,7 +95,7 @@ pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
 pub(crate) const LIVE_LINK_VERSIONS: &str = concat!(
     "SELECT t.id, ",
     row_version!(),
-    " AS version, t.title AS label, t.changed FROM menu_link t \
+    " AS version, t.title AS label, t.changed, NULL::uuid AS item FROM menu_link t \
      WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
 

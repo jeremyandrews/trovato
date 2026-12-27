@@ -40,15 +40,20 @@ pub const FIELD: &str = "url_alias";
 /// What a save does with the item's address.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AliasWrite {
-    /// Leave it as it is on the stage the save is made on.
+    /// Leave it as it is on the stage the save is made on; a Live update of
+    /// an item whose type has a pathauto pattern still follows the pattern
+    /// (an [`Self::Auto`] when the item has no address the pattern gives).
     #[default]
     Keep,
+    /// Leave it exactly as it is, the type's pattern not followed either: a
+    /// revert to a revision that recorded no address.
+    Retain,
     /// Make it this path (stored with its leading slash).
     Set(String),
     /// Remove it: the item has no address there.
     Clear,
-    /// A new item's automatic address (pathauto): this path, or the first
-    /// free one of `{path}-1`, `{path}-2`, ... Never refused.
+    /// An automatic address (pathauto): this path, or the first free one of
+    /// `{path}-1`, `{path}-2`, ... Never refused.
     Auto(String),
 }
 
@@ -130,8 +135,10 @@ pub async fn write(
     requested: &AliasWrite,
 ) -> Result<Option<String>> {
     match (requested, holder.pending) {
-        (AliasWrite::Keep, _) => Ok(None),
-        (AliasWrite::Set(alias), None) => set_row(conn, holder, alias).await.map(Some),
+        (AliasWrite::Keep | AliasWrite::Retain, _) => Ok(None),
+        (AliasWrite::Set(alias), None) => put_on(conn, holder, holder.row_stage, alias)
+            .await
+            .map(Some),
         (AliasWrite::Clear, None) => {
             clear_on(conn, holder, holder.row_stage).await?;
             Ok(Some(String::new()))
@@ -141,9 +148,16 @@ pub async fn write(
             set_pending(conn, holder, stage, alias).await.map(Some)
         }
         (AliasWrite::Clear, Some(stage)) => {
+            let previous = row_on(conn, holder, stage).await?;
             clear_on(conn, holder, stage).await?;
-            if let Some((live, _)) = row_on(conn, holder, holder.row_stage).await? {
-                record_deletion(conn, holder, stage, live).await?;
+            let live = row_on(conn, holder, holder.row_stage)
+                .await?
+                .map(|(id, _)| id);
+            if let Some(id) = live {
+                record_deletion(conn, holder, stage, id).await?;
+            }
+            if let Some((_, previous)) = previous {
+                restore_extra(conn, holder, stage, &previous, live).await?;
             }
             Ok(Some(String::new()))
         }
@@ -244,14 +258,11 @@ async fn put_on(
     Ok(alias.to_string())
 }
 
-/// A save of the item row at `alias`.
-async fn set_row(conn: &mut PgConnection, holder: Holder<'_>, alias: &str) -> Result<String> {
-    put_on(conn, holder, holder.row_stage, alias).await
-}
-
 /// A save in `stage` at `alias`: the stage's row, and Live's hidden in the
 /// stage, unless `alias` is Live's own, which leaves the stage nothing of
-/// its own.
+/// its own. An extra Live address of the item that becomes its address in
+/// the stage is hidden there too, so the publish makes way for the stage's
+/// row; one the stage gave up answers there again.
 async fn set_pending(
     conn: &mut PgConnection,
     holder: Holder<'_>,
@@ -259,20 +270,67 @@ async fn set_pending(
     alias: &str,
 ) -> Result<String> {
     let live = row_on(conn, holder, holder.row_stage).await?;
-    match live {
+    let previous = row_on(conn, holder, stage).await?.map(|(_, a)| a);
+    let canonical = live.as_ref().map(|(id, _)| *id);
+    let written = match live {
         Some((id, live_alias)) if same(&live_alias, alias) => {
             clear_on(conn, holder, stage).await?;
             drop_deletion(conn, stage, id).await?;
-            Ok(live_alias)
+            live_alias
         }
         live => {
             let written = put_on(conn, holder, stage, alias).await?;
             if let Some((id, _)) = live {
                 record_deletion(conn, holder, stage, id).await?;
             }
-            Ok(written)
+            if let Some(extra) = live_extra_at(conn, holder, &written, canonical).await? {
+                record_deletion(conn, holder, stage, extra).await?;
+            }
+            written
         }
+    };
+    if let Some(previous) = previous.filter(|p| *p != written) {
+        restore_extra(conn, holder, stage, &previous, canonical).await?;
     }
+    Ok(written)
+}
+
+/// The item's Live row at `alias` in its language other than `canonical`
+/// (its Live address): an extra address of it.
+async fn live_extra_at(
+    conn: &mut PgConnection,
+    holder: Holder<'_>,
+    alias: &str,
+    canonical: Option<Uuid>,
+) -> Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM url_alias \
+         WHERE item_id = $1 AND language = $2 AND stage_id = $3 AND alias = $4 \
+         AND id IS DISTINCT FROM $5 LIMIT 1",
+    )
+    .bind(holder.id)
+    .bind(holder.language)
+    .bind(holder.row_stage)
+    .bind(alias)
+    .bind(canonical)
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to read the item's extra address")
+}
+
+/// The stage no longer holds `previous`: an extra Live address of the item
+/// there, which the stage hid to take it, answers in the stage again.
+async fn restore_extra(
+    conn: &mut PgConnection,
+    holder: Holder<'_>,
+    stage: Uuid,
+    previous: &str,
+    canonical: Option<Uuid>,
+) -> Result<()> {
+    if let Some(extra) = live_extra_at(conn, holder, previous, canonical).await? {
+        drop_deletion(conn, stage, extra).await?;
+    }
+    Ok(())
 }
 
 /// Remove the item's rows on `stage` in its language: on another stage than
@@ -352,11 +410,12 @@ async fn auto(conn: &mut PgConnection, holder: Holder<'_>, base: &str) -> Result
         "SELECT a.alias FROM url_alias a JOIN item i ON i.id = $2 \
          WHERE a.alias = ANY($1) AND a.tenant_id = i.tenant_id \
          UNION SELECT substring(u.value_key FROM 3) FROM item_unique u JOIN item i ON i.id = $2 \
-         WHERE u.tenant_id = i.tenant_id AND u.item_type = '*' \
+         WHERE u.tenant_id = i.tenant_id AND u.item_type = '*' AND u.field = 'alias:' || $3 \
            AND u.value_key = ANY(SELECT 'v:' || c FROM unnest($1::text[]) AS c)",
     )
     .bind(&candidates)
     .bind(holder.id)
+    .bind(holder.language)
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the addresses taken")?;
@@ -386,15 +445,19 @@ async fn auto(conn: &mut PgConnection, holder: Holder<'_>, base: &str) -> Result
 }
 
 /// The address item `id` has on `stage` (its own row's stage when `None`):
-/// what its edit form shows there, the empty string for none.
+/// what its edit form shows there, the empty string for none, and for an
+/// item the request's site cannot see.
 pub async fn value_on(pool: &sqlx::PgPool, id: Uuid, stage: Option<Uuid>) -> Result<String> {
-    let value: Option<String> = sqlx::query_scalar("SELECT item_alias_value($1, $2)")
-        .bind(id)
-        .bind(stage)
-        .fetch_one(pool)
-        .await
-        .context("failed to read the item's address")?;
-    Ok(value.unwrap_or_default())
+    let value: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT item_alias_value(id, $2) FROM item WHERE id = $1{}",
+        crate::tenant_scope::sql_filter("tenant_id")
+    )))
+    .bind(id)
+    .bind(stage)
+    .fetch_optional(pool)
+    .await
+    .context("failed to read the item's address")?;
+    Ok(value.flatten().unwrap_or_default())
 }
 
 #[cfg(test)]

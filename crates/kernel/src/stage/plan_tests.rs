@@ -984,6 +984,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
                     version: format!("v{}", raw.row_versions[*n]),
                     label: a.alias.clone(),
                     changed: 1,
+                    item: None,
                 });
             }
             snapshot
@@ -1004,6 +1005,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
                     version: format!("v{}", raw.row_versions[5 + *n]),
                     label: l.path.clone(),
                     changed: 1,
+                    item: None,
                 });
             }
             snapshot

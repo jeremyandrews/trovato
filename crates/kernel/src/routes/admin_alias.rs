@@ -169,7 +169,9 @@ fn read_alias(posted: &PostedForm) -> (AliasValues, Vec<ValidationError>) {
 /// A translation's address (a language other than the item's own) can be
 /// changed on Live only until translations' addresses are staged; the item's
 /// own is changed in the stage on its edit form. `sources` are the paths the
-/// write touches (the posted one and, on an edit, the stored one).
+/// write touches (the posted one and, on an edit or a delete, the stored
+/// one). A session stage that cannot be told, or an item that cannot be
+/// read, refuses the write rather than writing Live.
 async fn stage_refusal(
     state: &AppState,
     session: &Session,
@@ -177,18 +179,42 @@ async fn stage_refusal(
     sources: &[&str],
     languages: &[&str],
 ) -> Option<ValidationError> {
+    let items: Vec<uuid::Uuid> = sources
+        .iter()
+        .filter_map(|source| {
+            crate::services::url_alias::normalize_path(source)
+                .strip_prefix("/item/")
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
     let viewer = super::helpers::user_context_for(state, user).await;
-    super::helpers::viewer_stage(state, &viewer, session).await?;
-    for source in sources {
-        let normalized = crate::services::url_alias::normalize_path(source);
-        let Some(id) = normalized
-            .strip_prefix("/item/")
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        else {
-            continue;
-        };
-        let Ok(Some(item)) = state.items().load(id).await else {
-            continue;
+    match super::helpers::write_stage(state, &viewer, session).await {
+        Ok(None) => return None,
+        Ok(Some(_)) => {}
+        Err(e) => {
+            let message = e
+                .downcast_ref::<super::helpers::StageWriteRefused>()
+                .map_or(
+                    "The session's stage could not be read: switch to Live, then try again.",
+                    |r| r.0,
+                );
+            return Some(ValidationError::field("alias", message));
+        }
+    }
+    for id in items {
+        let item = match state.items().load(id).await {
+            Ok(Some(item)) => item,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, item_id = %id, "alias write refused: the item could not be read");
+                return Some(ValidationError::field(
+                    "alias",
+                    "The item this address points at could not be read. Nothing was changed.",
+                ));
+            }
         };
         let translation = languages
             .iter()
@@ -451,10 +477,13 @@ async fn edit_alias_submit(
         &mut errors,
     )
     .await;
-    let stored = UrlAlias::find_by_id(state.db(), alias_id)
-        .await
-        .ok()
-        .flatten();
+    let stored = match UrlAlias::find_by_id(state.db(), alias_id).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load url alias");
+            return render_server_error("Failed to load URL alias.");
+        }
+    };
     let (stored_source, stored_language) =
         stored.map(|a| (a.source, a.language)).unwrap_or_default();
     if let Some(refusal) = stage_refusal(
@@ -557,9 +586,28 @@ async fn delete_alias(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
+    let stored = match UrlAlias::find_by_id(state.db(), alias_id).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load url alias");
+            return render_server_error("Failed to load URL alias.");
+        }
+    };
+    let mut errors = Vec::new();
+    if let Some(stored) = &stored
+        && let Some(refusal) = stage_refusal(
+            &state,
+            &session,
+            &user,
+            &[&stored.source],
+            &[&stored.language],
+        )
+        .await
+    {
+        errors.push(refusal);
+    }
     let form_state =
-        match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
-        {
+        match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, errors).await {
             Ok(form_state) => form_state,
             Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,

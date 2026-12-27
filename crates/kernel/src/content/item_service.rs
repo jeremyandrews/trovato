@@ -2211,7 +2211,7 @@ impl ItemService {
                 Ok(alias)
             }
             AliasWrite::Auto(_) => Ok(alias),
-            AliasWrite::Keep | AliasWrite::Clear => {
+            AliasWrite::Keep | AliasWrite::Retain | AliasWrite::Clear => {
                 let Some(pattern) =
                     crate::services::pathauto::get_pattern(&self.inner.pool, &input.item_type)
                         .await?
@@ -2230,55 +2230,49 @@ impl ItemService {
         }
     }
 
-    /// Write `alias` on item `id`'s own stage in a transaction of its own,
-    /// for a save that makes no revision of the row (a draft ahead of the
-    /// published revision, which leaves the row as it is): the address is
-    /// the item's, as it was before addresses were revision values.
-    async fn write_address_now(
+    /// The address a Live update of `existing` with `input` is written at:
+    /// `alias`, or, when it keeps the address and the item's type has a
+    /// pathauto pattern that no address of the item follows yet (the base
+    /// or a suffixed form, on any stage), the pattern expanded over the
+    /// updated title and date, which takes the next free suffix rather than
+    /// refuse. Decided before the save so the update writes it in its own
+    /// transaction and its revision records it.
+    async fn address_of_update(
         &self,
-        id: Uuid,
+        existing: &Item,
+        input: &UpdateItem,
         alias: &crate::content::item_alias::AliasWrite,
-        user: &UserContext,
-    ) -> Result<()> {
-        if *alias == crate::content::item_alias::AliasWrite::Keep {
-            return Ok(());
+    ) -> Result<crate::content::item_alias::AliasWrite> {
+        use crate::content::item_alias::AliasWrite;
+        if *alias != AliasWrite::Keep {
+            return Ok(alias.clone());
         }
-        let mut tx = self.inner.pool.begin().await?;
-        let Some(row) = Item::lock_row(&mut tx, id).await? else {
-            return Ok(());
+        let Some(pattern) =
+            crate::services::pathauto::get_pattern(&self.inner.pool, &existing.item_type).await?
+        else {
+            return Ok(AliasWrite::Keep);
         };
-        crate::content::item_alias::write(
-            &mut tx,
-            crate::content::item_alias::Holder {
-                id,
-                language: &row.language,
-                row_stage: row.stage_id,
-                pending: None,
-                revision: row.current_revision_id.unwrap_or(id),
-                by: Some(user.id),
-            },
-            alias,
-        )
-        .await?;
-        tx.commit().await?;
-        crate::menu::invalidate_config_menus();
-        Ok(())
-    }
-
-    /// Give `item` the alias its type's pathauto pattern asks for, on its
-    /// stage and in its language, after an update whose title or date moved
-    /// it and that kept the address (a new item takes its automatic address in
-    /// its own transaction, [`Self::address_of_new`]). A failure is logged and
-    /// does not fail the write, which has already committed.
-    async fn write_alias(&self, item: &Item, created: bool) {
-        let result = if created {
-            crate::services::pathauto::auto_alias_item(&self.inner.pool, item).await
+        let title = input.title.as_deref().unwrap_or(&existing.title);
+        let created = input.created.unwrap_or(existing.created);
+        let Some(base) = crate::services::pathauto::base_alias_for(
+            &pattern,
+            title,
+            &existing.item_type,
+            created,
+        ) else {
+            return Ok(AliasWrite::Keep);
+        };
+        let source = format!("/item/{}", existing.id);
+        let suffixed = format!("{base}-");
+        let follows = crate::models::UrlAlias::find_all_by_source(&self.inner.pool, &source)
+            .await?
+            .iter()
+            .any(|a| a.alias == base || a.alias.starts_with(&suffixed));
+        Ok(if follows {
+            AliasWrite::Keep
         } else {
-            crate::services::pathauto::update_alias_item(&self.inner.pool, item).await
-        };
-        if let Err(e) = result {
-            warn!(error = %e, item_id = %item.id, "pathauto alias generation failed");
-        }
+            AliasWrite::Auto(base)
+        })
     }
 
     /// The cached copy of item `id`, counted as an item cache hit or miss.
@@ -3564,18 +3558,18 @@ impl ItemService {
             return Ok(Some(staged));
         }
 
-        // A draft over a published item: a revision, and nothing else. The
-        // item row, its alias, its file references and the search index keep
-        // the published revision; the taps that announce a change to the item
-        // do not fire, because visitors see none.
+        // A draft over a published item: a revision, and nothing else of the
+        // item's. The item row, its file references and the search index keep
+        // the published revision, and the taps that announce a change to the
+        // item do not fire. An address given with the draft is the exception:
+        // it is written on the item's row in the draft's own transaction, after
+        // the draft's checks, and answers at once, as before addresses were
+        // revision values; a refusal of either saves neither, and the draft
+        // records it.
         if forward {
             // `forward` is only set inside the moderated branch above, which
             // always assigns `moderated_state` before setting it.
             let state = moderated_state.clone().unwrap_or_default();
-            // An address given with the draft is written first, on the item's row
-            // as before addresses were revision values: refused, nothing is
-            // saved, and the draft records it.
-            self.write_address_now(id, alias, user).await?;
             let revision_id = Item::insert_forward_revision_checked(
                 &self.inner.pool,
                 id,
@@ -3587,8 +3581,12 @@ impl ItemService {
                 decided_on.as_ref(),
                 locked.as_ref(),
                 expected,
+                alias,
             )
             .await?;
+            if *alias != crate::content::item_alias::AliasWrite::Keep {
+                crate::menu::invalidate_config_menus();
+            }
             info!(item_id = %id, revision_id = %revision_id, "a forward revision was saved ahead of the published revision");
             let mut details = Self::audit_details(&existing);
             details["moderation_state"] = serde_json::Value::from(state);
@@ -3597,7 +3595,9 @@ impl ItemService {
             return Ok(Some(existing));
         }
 
-        // Update the item
+        // Update the item, at the address its type's pattern gives when the
+        // save keeps the address.
+        let alias = &self.address_of_update(&existing, &input, alias).await?;
         let item = Item::update_with_file_refs(
             &self.inner.pool,
             id,
@@ -3624,11 +3624,6 @@ impl ItemService {
                     }
                 }
             }
-            // An address the save gave is the item's; otherwise its pattern's.
-            if *alias == crate::content::item_alias::AliasWrite::Keep {
-                self.write_alias(i, false).await;
-            }
-
             // tap_item_update is a notification, as tap_item_insert is.
             let item_json = serde_json::to_string(i).context("serialize item")?;
             self.dispatch_write_tap("tap_item_update", &item_json, user)
@@ -6890,15 +6885,19 @@ impl ItemService {
             anyhow::bail!("revision does not belong to this item");
         }
         // The address the revision recorded, when it recorded one (BG15x): a
-        // revision saved before addresses were recorded keeps the current one.
-        let recorded: Option<String> =
-            sqlx::query_scalar("SELECT alias FROM item_revision WHERE id = $1")
-                .bind(revision_id)
-                .fetch_one(&self.inner.pool)
-                .await
-                .context("failed to read the revision's address")?;
-        let alias = match recorded {
-            None => crate::content::item_alias::AliasWrite::Keep,
+        // revision saved before addresses were recorded keeps the current one,
+        // which its type's pattern does not rewrite either.
+        let recorded: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT alias FROM item_revision WHERE id = $1 AND item_id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(revision_id)
+        .bind(item_id)
+        .fetch_optional(&self.inner.pool)
+        .await
+        .context("failed to read the revision's address")?;
+        let alias = match recorded.flatten() {
+            None => crate::content::item_alias::AliasWrite::Retain,
             Some(alias) if alias.is_empty() => crate::content::item_alias::AliasWrite::Clear,
             Some(alias) => crate::content::item_alias::AliasWrite::Set(alias),
         };

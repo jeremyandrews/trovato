@@ -256,6 +256,11 @@ pub struct LiveRow {
     pub label: String,
     /// When it last changed.
     pub changed: i64,
+    /// The item a URL alias row is an address of (`url_alias.item_id`),
+    /// when it is one; `None` for a menu link and in a snapshot recorded
+    /// before rows named their item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Uuid>,
 }
 
 /// What Live (the publish target) holds that the plan needs.
@@ -1254,6 +1259,32 @@ fn held_conflict(entity_type: &str, entity_id: String, target: &str) -> Conflict
     )
 }
 
+/// Whether the stage's removal of Live alias row `id` stays unapplied
+/// because the address it makes way for does not move: the row is an
+/// address of an item whose revision is skipped, or of an item whose staged
+/// address in the row's language is skipped (BG15x). The item keeps its Live
+/// address rather than losing it while the stage keeps the new one.
+fn address_kept(
+    snapshot: &PublishSnapshot,
+    skipped: &BTreeSet<(String, String)>,
+    id: Uuid,
+) -> bool {
+    let Some(item) = snapshot
+        .live
+        .rows
+        .iter()
+        .find(|r| r.entity_type == URL_ALIAS && r.id == id)
+        .and_then(|r| r.item)
+    else {
+        return false;
+    };
+    item_skipped(skipped, item)
+        || snapshot
+            .aliases
+            .iter()
+            .any(|a| item_of_path(&a.source) == Some(item) && alias_skipped(skipped, &a.alias))
+}
+
 /// Delete what the deleted items leave dangling and what the stage deleted,
 /// then move every staged alias and menu link that is not skipped, not
 /// deleted and whose target (and staged parent) will be on Live.
@@ -1271,7 +1302,9 @@ fn plan_dependents(
             // A based deletion whose row changed on Live and is skipped
             // leaves the row as it is (B432).
             Deletion::UrlAlias { id, .. } => {
-                if !skipped.contains(&(URL_ALIAS.to_string(), id.to_string())) {
+                if !skipped.contains(&(URL_ALIAS.to_string(), id.to_string()))
+                    && !address_kept(snapshot, skipped, *id)
+                {
                     delete_aliases.insert(*id);
                 }
             }

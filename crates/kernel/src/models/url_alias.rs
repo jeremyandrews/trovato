@@ -577,20 +577,42 @@ impl UrlAlias {
             return Ok(std::collections::HashMap::new());
         }
 
-        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(scoped(
+        // On Live alone, Live's rows. With a stage, the stage's rows come
+        // before Live's, and a Live row the stage removes (an address it
+        // changed or removed, BG15x) is no candidate: the link is the
+        // address the stage answers at.
+        let live_only = stage_ids.iter().all(|s| *s == LIVE_STAGE_ID);
+        let sql = if live_only {
             r#"
             SELECT DISTINCT ON (source) source, alias
             FROM url_alias
             WHERE source = ANY($1) AND stage_id = ANY($2) /*TENANT*/
             ORDER BY source, (language = $3) DESC, created DESC, id DESC
-            "#,
-        )))
-        .bind(sources)
-        .bind(stage_ids)
-        .bind(language)
-        .fetch_all(pool)
-        .await
-        .context("failed to get canonical aliases for stages")?;
+            "#
+        } else {
+            r#"
+            SELECT DISTINCT ON (source) source, alias
+            FROM url_alias a
+            WHERE source = ANY($1) AND stage_id = ANY($2)
+              AND NOT EXISTS (SELECT 1 FROM stage_deletion d
+                              WHERE d.stage_id = ANY($2) AND d.entity_type = 'url_alias'
+                                AND d.entity_id = a.id::text) /*TENANT*/
+            ORDER BY source, (language = $3) DESC, (stage_id = $4) ASC, created DESC, id DESC
+            "#
+        };
+        let query = sqlx::query_as(AssertSqlSafe(scoped(sql)))
+            .bind(sources)
+            .bind(stage_ids)
+            .bind(language);
+        let query = if live_only {
+            query
+        } else {
+            query.bind(LIVE_STAGE_ID)
+        };
+        let rows: Vec<(String, String)> = query
+            .fetch_all(pool)
+            .await
+            .context("failed to get canonical aliases for stages")?;
 
         Ok(rows.into_iter().collect())
     }

@@ -456,6 +456,7 @@ async fn load_live(
                 version: r.get("version"),
                 label: r.get("label"),
                 changed: r.get("changed"),
+                item: r.get("item"),
             }));
     }
 

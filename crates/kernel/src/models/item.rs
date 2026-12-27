@@ -1282,6 +1282,7 @@ impl Item {
             None,
             None,
             None,
+            &crate::content::item_alias::AliasWrite::Keep,
         )
         .await
     }
@@ -1432,6 +1433,9 @@ impl Item {
     /// history (the item row when it has none). `title` and `fields` the write
     /// leaves `None` are that revision's; with `check`, the write is judged
     /// again over its title and fields, and nothing is written on a refusal.
+    /// `alias` is written on the item's row in the same transaction, after
+    /// those checks: the draft's address is the item's at once, as before
+    /// addresses were revision values, and a refusal writes neither.
     /// Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
@@ -1445,6 +1449,7 @@ impl Item {
         decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         expected: Option<Uuid>,
+        alias: &crate::content::item_alias::AliasWrite,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut tx = pool
@@ -1452,9 +1457,9 @@ impl Item {
             .await
             .context("failed to start a forward revision")?;
         // Only an item the request's site can see takes a revision.
-        if !Self::lock_item_row(&mut tx, id).await? {
+        let Some(row) = Self::lock_row(&mut tx, id).await? else {
             anyhow::bail!("item not found: {id}");
-        }
+        };
         Self::unmoved(&mut tx, id, decided_on).await?;
         Self::still_at(expected, decided_on.and_then(|d| d.current), decided_on)?;
         let continued = if check.is_some() || title.is_none() || fields.is_none() {
@@ -1500,6 +1505,19 @@ impl Item {
                 fields.unwrap_or_default(),
             ),
         };
+        crate::content::item_alias::write(
+            &mut tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &row.language,
+                row_stage: row.stage_id,
+                pending: None,
+                revision: row.current_revision_id.unwrap_or(id),
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias) \
              SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days, item_alias_value($2, NULL) FROM item WHERE id = $2{}",
