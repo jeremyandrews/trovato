@@ -83,6 +83,38 @@ pub struct UpdateMenuLink {
     pub stage_id: Option<Uuid>,
 }
 
+/// Why a link may not hang under the parent chosen for it (B400f). The database
+/// keeps both rules for every writer (the `menu_link_parent` trigger); this is
+/// what a writer says first, or says of the trigger's refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentProblem {
+    /// The link would be its own ancestor.
+    Loop,
+    /// The parent is on a stage that is neither Live nor the link's own.
+    OtherStage,
+}
+
+impl ParentProblem {
+    /// The rule a failed write broke, when it was one of these two.
+    pub fn of_error(error: &anyhow::Error) -> Option<Self> {
+        let constraint = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(sqlx::error::DatabaseError::constraint)?;
+        match constraint {
+            "menu_link_no_loop" => Some(Self::Loop),
+            "menu_link_parent_stage" => Some(Self::OtherStage),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a link on `stage` may hang under one on `parent_stage`.
+pub fn may_hang_under(stage: Uuid, parent_stage: Uuid) -> bool {
+    parent_stage == LIVE_STAGE_ID || parent_stage == stage
+}
+
 impl MenuLink {
     /// Create a new menu link.
     pub async fn create(pool: &PgPool, input: CreateMenuLink) -> Result<Self> {
@@ -341,6 +373,42 @@ impl MenuLink {
         .await
         .context("failed to delete menu link")?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Hang `ids`, and the links under them, where they may hang now that `ids`
+    /// have changed stage (B400f): each whose parent is on neither Live nor its
+    /// own stage goes under the nearest link above that one which is, or to the
+    /// top level. One whose parent it may have stays where it is.
+    pub(crate) async fn rehang_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        ids: &[Uuid],
+    ) -> Result<u64> {
+        // `climb` steps from a link's parent upwards past every link it may not
+        // hang under; the row it ends on is the new parent, or none. A loop in
+        // old data repeats a row, which UNION drops, and ends on none.
+        let moved = sqlx::query(
+            "WITH RECURSIVE climb(id, stage_id, at) AS ( \
+               SELECT m.id, m.stage_id, m.parent_id FROM menu_link m \
+               WHERE (m.id = ANY($1) OR m.parent_id = ANY($1)) AND m.parent_id IS NOT NULL \
+               UNION \
+               SELECT c.id, c.stage_id, p.parent_id FROM climb c JOIN menu_link p ON p.id = c.at \
+               WHERE p.stage_id <> $2 AND p.stage_id <> c.stage_id \
+             ), found AS ( \
+               SELECT c.id, p.id AS parent FROM climb c JOIN menu_link p ON p.id = c.at \
+               WHERE p.stage_id = $2 OR p.stage_id = c.stage_id \
+             ), hangs AS ( \
+               SELECT DISTINCT c.id, f.parent FROM climb c LEFT JOIN found f ON f.id = c.id \
+             ) \
+             UPDATE menu_link m SET parent_id = h.parent, changed = $3 FROM hangs h \
+             WHERE m.id = h.id AND m.parent_id IS DISTINCT FROM h.parent",
+        )
+        .bind(ids)
+        .bind(LIVE_STAGE_ID)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&mut **tx)
+        .await
+        .context("failed to hang menu links under a parent they may have")?;
+        Ok(moved.rows_affected())
     }
 
     /// Delete every menu link to any of `paths`, on every stage and in every

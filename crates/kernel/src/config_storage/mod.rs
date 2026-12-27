@@ -682,6 +682,22 @@ pub trait ConfigStorage: Send + Sync {
     /// The entity type and ID are extracted from the entity itself.
     async fn save(&self, entity: &ConfigEntity) -> Result<()>;
 
+    /// Save the menu links of one import together, in the order given, and say
+    /// of each whether it was saved. Only the tree they leave counts, not one
+    /// they pass through on the way, so a storage with transactions saves them
+    /// in one.
+    ///
+    /// # Errors
+    ///
+    /// When the links as a whole cannot be stored; none of them is then.
+    async fn save_menu_links(&self, links: &[&crate::models::MenuLink]) -> Result<Vec<Result<()>>> {
+        let mut saved = Vec::with_capacity(links.len());
+        for link in links {
+            saved.push(self.save(&ConfigEntity::MenuLink((*link).clone())).await);
+        }
+        Ok(saved)
+    }
+
     /// Delete a config entity by type and ID.
     ///
     /// Returns `true` if an entity was deleted, `false` if it didn't exist.
@@ -717,6 +733,26 @@ pub trait ConfigStorage: Send + Sync {
     /// The import that brought the `file` entities `files` has ended: forget
     /// what was kept of them for its items. A no-op by default.
     fn forget_files(&self, _files: &[Uuid]) {}
+
+    /// An import is about to save the items `items`: a link of one of them may
+    /// name another before that one is stored, and is looked up afterwards
+    /// ([`Self::missing_links`]). A no-op by default, which checks every link
+    /// against what is stored.
+    fn expect_items(&self, _items: &[Uuid]) {}
+
+    /// The links of the saved ones of `items` that name another of them which is
+    /// not there now that all were tried, or cannot be linked to, each with the
+    /// item it is in. None by default.
+    async fn missing_links(
+        &self,
+        _items: &[Uuid],
+    ) -> Result<Vec<(Uuid, crate::content::field_values::LinkTarget)>> {
+        Ok(Vec::new())
+    }
+
+    /// The import of the items `items` has ended: forget them. A no-op by
+    /// default.
+    fn forget_items(&self, _items: &[Uuid]) {}
 
     /// Whether the install this storage writes resolves sites by host
     /// (`host` mode), where each site's own gathers are served apart: what

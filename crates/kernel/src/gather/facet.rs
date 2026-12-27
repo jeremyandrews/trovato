@@ -11,13 +11,14 @@
 
 use uuid::Uuid;
 
+use super::access::ListedKinds;
 use super::gather_service::GatherService;
 use super::handlers::is_safe_identifier;
 use super::types::{FilterOperator, QueryDefinition};
 use crate::access::ViewerFacts;
 use crate::access::decide::{ACCESS_CONTENT, has_permission};
 use crate::access::sql::{id_list, roles_may_grant};
-use crate::content::kind::{MEDIA_KIND, kinds_predicate};
+use crate::content::kind::kinds_predicate;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::search::SearchVisibility;
 use crate::tap::UserContext;
@@ -182,13 +183,23 @@ impl GatherService {
 
         // The rule above decides content rows; media rows are decided by the
         // media rule alone, as in the results.
-        if definition.kinds.iter().any(|k| k == MEDIA_KIND)
+        let lists = ListedKinds::of(definition);
+        if lists.media
             && let Some(media) = visibility
                 .site_rule
                 .as_ref()
                 .and_then(crate::access::sql::SiteRule::media_sql)
         {
             rule = format!("({rule} OR {media})");
+        }
+        // And menu links by theirs.
+        if lists.links
+            && let Some((links, _)) = visibility
+                .site_rule
+                .as_ref()
+                .and_then(crate::access::sql::SiteRule::link_sql)
+        {
+            rule = format!("({rule} OR {links})");
         }
 
         let mut rows = format!(" AND {}", kinds_predicate(&definition.kinds));

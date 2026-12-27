@@ -12,9 +12,9 @@ renders = 0
 count = 1
 sql = "commit"
 
-["comment.admin.post".statements."insert:item:fa1e538a"]
+["comment.admin.post".statements."insert:item:ca170cb7"]
 count = 1
-sql = "insert into item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread) values ($?, null, $?, coalesce($?, (select tag_id from stage_config where is_default), $?), $?, case when $?::uuid is null then coalesce($?, (select data_retention_days from users where id = $?)) end, $?)"
+sql = "insert into item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name) values ($?, null, $?, coalesce($?, (select tag_id from stage_config where is_default), $?), $?, case when $?::uuid is null and $?::text is null then coalesce($?, (select data_retention_days from users where id = $?)) end, $?)"
 
 ["comment.admin.post".statements."insert:item_aggregate:89b2a3f6"]
 count = 2
@@ -32,13 +32,13 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "select pg_advisory_xact_lock_shared(hashtext(? || $?)), pg_advisory_xact_lock_shared(hashtext(? || $?))"
 
+["comment.admin.post".statements."select:item:7a38623e"]
+count = 1
+sql = "select stage_id, tenant_id from item where id = $? and kind not in (?) for key share"
+
 ["comment.admin.post".statements."select:item:c8e9c361"]
 count = 1
 sql = "select r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, r.changed, r.thread from item r where r.id = $? and r.kind = ? and r.host_id is not null and r.thread is not null"
-
-["comment.admin.post".statements."select:item:d61a8300"]
-count = 1
-sql = "select stage_id, tenant_id from item where id = $? and kind <> ? for key share"
 
 ["comment.admin.post".statements."select:item:dfae91ca"]
 count = 1
