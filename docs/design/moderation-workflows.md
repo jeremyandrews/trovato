@@ -228,7 +228,8 @@ gives an item another type is first a move in the workflow the item leaves,
 then a placement in the new type's.
 
 `config import` asks this of every item before it writes anything, and so does
-its dry run; each save asks again on the row it has locked.
+its dry run; each save asks again on the row it has locked. The version the
+import writes records the state the item got.
 
 ## 5. `config import`
 

@@ -1276,6 +1276,31 @@ impl Item {
         Ok(state.flatten())
     }
 
+    /// Record the words item `id` holds as a version, and make it current,
+    /// when no version holds them: the item has no current version, or its
+    /// title or fields are not that version's. For a writer that is about to
+    /// overwrite the row, whose lock the caller holds. Nothing is written for
+    /// any other item. Returns whether a version was.
+    ///
+    /// The database's `keep_item_words` decides, as it does for the repair of
+    /// the items earlier imports left: a draft ahead of the current version
+    /// stays ahead.
+    pub(crate) async fn keep_words(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        log: &str,
+    ) -> Result<bool> {
+        let kept: i64 = sqlx::query_scalar("SELECT keep_item_words(ARRAY[$1], ARRAY[$2], $3, $4)")
+            .bind(id)
+            .bind(Uuid::now_v7())
+            .bind(chrono::Utc::now().timestamp())
+            .bind(log)
+            .fetch_one(conn)
+            .await
+            .context("failed to keep the item's words as a version")?;
+        Ok(kept > 0)
+    }
+
     /// The latest revision of this item, for a write that says what the item is
     /// and starts from no draft: an import's.
     ///
