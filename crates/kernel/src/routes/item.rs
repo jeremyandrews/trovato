@@ -1776,12 +1776,15 @@ async fn create_item(
     .and_then(super::web_tool::item_of);
     let item = match saved {
         Ok(item) => item,
-        // A refusal the person at the form can fix comes back on the form,
-        // beside the field it names.
+        // A value refused (an address another item holds, a field's check)
+        // comes back on the form, beside the field it names; a write gate
+        // stays the 403 it is on every write.
         Err(e) => {
-            if let (Some(posted), Some(errors)) =
-                (request.posted.as_ref(), super::web_tool::form_errors(&e))
-            {
+            if let (Some(posted), true, Some(errors)) = (
+                request.posted.as_ref(),
+                matches!(e, crate::tools::ToolError::InvalidInput { .. }),
+                super::web_tool::form_errors(&e),
+            ) {
                 return item_form_page(
                     &state,
                     &session,
@@ -2242,10 +2245,12 @@ async fn update_item(
             }
         }
         Err(e) => {
-            // A refusal the person at the form can fix comes back on the form,
-            // beside the field it names.
-            if let (Some(posted), Some(errors), Some(content_type)) = (
+            // A value refused (an address another item holds, a field's
+            // check) comes back on the form, beside the field it names; a
+            // write gate stays the 403 it is on every write.
+            if let (Some(posted), true, Some(errors), Some(content_type)) = (
                 request.posted.as_ref(),
+                matches!(e, crate::tools::ToolError::InvalidInput { .. }),
                 super::web_tool::form_errors(&e),
                 state.content_types().get(&stored.item_type),
             ) {
