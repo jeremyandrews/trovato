@@ -447,6 +447,30 @@ async fn ask_owner_plugin(
     operation: &str,
     user: &UserContext,
 ) -> Result<Option<AccessAnswer>, ()> {
+    let tap_state = crate::tap::RequestState::new(user.clone(), state.tap_services().clone());
+    ask_owner(
+        state.tap_dispatcher(),
+        tap_state,
+        owner,
+        owner_key,
+        operation,
+        user,
+    )
+    .await
+}
+
+/// [`ask_owner_plugin`] through `dispatcher`, in `tap_state`: what the tag
+/// rule asks for a tag item of an owned category (BG11 part 12), where no
+/// `AppState` is at hand. `Ok(None)` when the plugin does not implement the
+/// tap; `Err` when the call failed or the answer did not parse.
+pub(crate) async fn ask_owner(
+    dispatcher: &crate::tap::TapDispatcher,
+    tap_state: crate::tap::RequestState,
+    owner: &RegisteredOwner,
+    owner_key: &str,
+    operation: &str,
+    user: &UserContext,
+) -> Result<Option<AccessAnswer>, ()> {
     let request = AccessRequest {
         owner_type: owner.decl.owner_type.clone(),
         owner_key: owner_key.to_string(),
@@ -455,9 +479,7 @@ async fn ask_owner_plugin(
         authenticated: user.authenticated,
     };
     let payload = serde_json::to_string(&request).map_err(|_| ())?;
-    let tap_state = crate::tap::RequestState::new(user.clone(), state.tap_services().clone());
-    match state
-        .tap_dispatcher()
+    match dispatcher
         .dispatch_to_plugin_outcome(ACCESS_TAP, &payload, &owner.plugin, tap_state)
         .await
     {

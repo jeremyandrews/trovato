@@ -964,6 +964,7 @@ impl ItemService {
             None,
             None,
             Some((host.id, &key)),
+            None,
         )
         .await?;
         if seen && status.is_visible() {

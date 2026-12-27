@@ -952,6 +952,8 @@ fn own_unpublished_line(author: &str) -> String {
             kind: 0,
             used_by_viewable: false,
             host_viewable: false,
+            tag_owned: false,
+            owner_permission: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1073,6 +1075,8 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 kind: i16::try_from(i).expect("a small index"),
                 used_by_viewable: i == 9,
                 host_viewable: i == 10,
+                tag_owned: false,
+                owner_permission: false,
             },
             stage: if i == 12 {
                 StageFacts::Missing

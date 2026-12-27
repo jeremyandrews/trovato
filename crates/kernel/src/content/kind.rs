@@ -10,8 +10,9 @@
 //! The kinds are rows, not code: registering one is an `INSERT` into
 //! `item_kind`. Only content, the default every listing shows, is known here,
 //! as the literal `kind = 0` of [`listable_predicate`], media by name
-//! ([`MEDIA_KIND`]), whose types have a source, and comment ([`COMMENT_KIND`]),
-//! whose items have a host.
+//! ([`MEDIA_KIND`]), whose types have a source, comment ([`COMMENT_KIND`]),
+//! whose items have a host, and tag ([`TAG_KIND`]), whose items are in a
+//! category.
 //!
 //! The predicates are literal SQL text, never a bound parameter, so a generic
 //! plan can still prove a partial index on `kind`. An explicit list of kinds
@@ -46,6 +47,16 @@ pub const COMMENT_KIND: &str = "comment";
 /// `20261231003300_item_kinds.sql` registers.
 pub const COMMENT_CODE: i16 = 1;
 
+/// The name of the tag kind (BG11 part 12), whose items are in a category
+/// (`item.category_id`) with their parents in `item_tag_parent`
+/// ([`crate::content::tag_kind`]), and are decided by a rule of their own
+/// ([`crate::access::tag`]).
+pub const TAG_KIND: &str = "tag";
+
+/// The code of the tag kind, as `item.kind` stores it: a row
+/// `20261231003300_item_kinds.sql` registers.
+pub const TAG_CODE: i16 = 2;
+
 /// The status an item of kind `kind` gets from a stored revision's `status`.
 /// Statuses 2 and 3 are a comment's alone, and the database refuses them
 /// elsewhere; revisions from before that rule may hold them, and every reader
@@ -78,6 +89,14 @@ pub const fn listable_predicate_qualified() -> &'static str {
 /// `item.kind = 5`, never a bound parameter.
 pub const fn media_predicate_qualified() -> &'static str {
     "item.kind = 5"
+}
+
+/// Content and media, for a statement over `item` alone: the literal
+/// `kind IN (0, 5)`. For the listings of what an author made or what waits
+/// for review (the dashboard, the admin menu's counts, the static search
+/// export), which list media items beside content and no other kind.
+pub const fn content_or_media_predicate() -> &'static str {
+    "kind IN (0, 5)"
 }
 
 /// [`listable_predicate`] for a statement that aliases `item` (`alias.kind = 0`):
@@ -151,6 +170,7 @@ mod tests {
         let texts = [
             listable_predicate().to_string(),
             listable_predicate_qualified().to_string(),
+            content_or_media_predicate().to_string(),
             listable_predicate_on("i"),
             kinds_predicate(&[]),
             kinds_predicate(&names),

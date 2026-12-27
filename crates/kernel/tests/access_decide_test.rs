@@ -217,6 +217,8 @@ fn every_variant_round_trips_through_json() {
                 kind: 0,
                 used_by_viewable: false,
                 host_viewable: false,
+                tag_owned: false,
+                owner_permission: false,
             },
             stage,
             groups,

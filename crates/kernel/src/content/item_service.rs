@@ -1487,6 +1487,10 @@ impl ItemService {
         if kind.as_deref() == Some(crate::content::kind::COMMENT_KIND) {
             return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
         }
+        // A tag is made in its category, which this input cannot name.
+        if kind.as_deref() == Some(crate::content::kind::TAG_KIND) {
+            return Err(crate::content::tag_kind::TagRefused::NoCategory.into());
+        }
         Self::gate_status(input.status)?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -2428,7 +2432,10 @@ impl ItemService {
         // there has no type to decide against, and whether `item_id` names an
         // item stays the caller's to check, as documented above.
         let gated = match self.load(item_id).await? {
-            Some(item) if item.kind == crate::content::kind::COMMENT_CODE => {
+            Some(item)
+                if item.kind == crate::content::kind::COMMENT_CODE
+                    || item.kind == crate::content::kind::TAG_CODE =>
+            {
                 return Err(TranslationRefused::Denied.into());
             }
             Some(item) => {
@@ -2592,7 +2599,11 @@ impl ItemService {
     /// translated: it is in the words of whoever wrote it, and a translation
     /// would be text no comment tap heard of.
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
-        if item.kind == crate::content::kind::COMMENT_CODE {
+        // Nor is a tag yet: a translation would be a label no term tap heard
+        // of.
+        if item.kind == crate::content::kind::COMMENT_CODE
+            || item.kind == crate::content::kind::TAG_CODE
+        {
             return false;
         }
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
@@ -2995,13 +3006,16 @@ impl ItemService {
         expected: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        // A comment is saved by its own rule, with its own taps.
-        if self
-            .load(id)
-            .await?
-            .is_some_and(|item| item.kind == crate::content::kind::COMMENT_CODE)
-        {
-            return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
+        // A comment is saved by its own rule, with its own taps, and so is a
+        // tag.
+        match self.load(id).await?.map(|item| item.kind) {
+            Some(crate::content::kind::COMMENT_CODE) => {
+                return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
+            }
+            Some(crate::content::kind::TAG_CODE) => {
+                return Box::pin(self.update_tag_item(id, input, stage, user)).await;
+            }
+            _ => {}
         }
         Self::gate_status(input.status)?;
         let mut attempt = 1;
@@ -3550,8 +3564,10 @@ impl ItemService {
         let mut owners = Vec::new();
         let mut names = Vec::new();
         for item in items {
-            // No item tap hears of a comment.
-            if item.kind == crate::content::kind::COMMENT_CODE {
+            // No item tap hears of a comment or a tag.
+            if item.kind == crate::content::kind::COMMENT_CODE
+                || item.kind == crate::content::kind::TAG_CODE
+            {
                 continue;
             }
             let mut input = serde_json::to_value(item)?;
@@ -3599,6 +3615,10 @@ impl ItemService {
         // A comment goes with its replies, by its own rule and taps.
         if item.kind == crate::content::kind::COMMENT_CODE {
             return self.delete_comment(id, user).await;
+        }
+        // A tag leaves its children and its holders by its own rule and taps.
+        if item.kind == crate::content::kind::TAG_CODE {
+            return self.delete_tag(id, user).await;
         }
 
         // Check access
@@ -4743,7 +4763,9 @@ impl ItemService {
         // A comment item reads its stage first too, and then what the comment
         // rule reads: its host's own answer, or the comment plugins'.
         let comment = item.kind == crate::content::kind::COMMENT_CODE;
-        if !media && !comment && decide::step_kind(&facts).is_some() {
+        // A tag item reads its stage too, and then its category's owner facts.
+        let tag = item.kind == crate::content::kind::TAG_CODE;
+        if !media && !comment && !tag && decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
 
@@ -4787,6 +4809,12 @@ impl ItemService {
             // The stage alone may close it, before anything else is asked.
             if decide::step_stage(&facts).is_none() {
                 self.comment_access_facts(item, user, &mut facts).await?;
+            }
+            return Ok(facts);
+        }
+        if tag {
+            if decide::step_stage(&facts).is_none() {
+                self.tag_access_facts(item, user, &mut facts).await?;
             }
             return Ok(facts);
         }
@@ -5049,6 +5077,8 @@ impl ItemService {
                 kind: row.kind,
                 used_by_viewable: false,
                 host_viewable: false,
+                tag_owned: false,
+                owner_permission: false,
             },
             stage,
             groups: GroupAccessFacts::none(),
@@ -7545,6 +7575,8 @@ mod tests {
                     kind: 0,
                     used_by_viewable: false,
                     host_viewable: false,
+                    tag_owned: false,
+                    owner_permission: false,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

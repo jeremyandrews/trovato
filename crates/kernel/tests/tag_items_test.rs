@@ -467,9 +467,10 @@ fn two_concurrent_changes_never_make_a_cycle_together() {
             let a = make(app, &c, &format!("A{round}"), &[]).await;
             let b = make(app, &c, &format!("B{round}"), &[]).await;
             let items = app.state.items();
+            let who = admin();
             let (first, second) = tokio::join!(
-                items.update_tag(a.id, reparent(&[b.id]), &admin()),
-                items.update_tag(b.id, reparent(&[a.id]), &admin()),
+                items.update_tag(a.id, reparent(&[b.id]), &who),
+                items.update_tag(b.id, reparent(&[a.id]), &who),
             );
             let outcomes = [first.is_ok(), second.is_ok()];
             assert_eq!(
@@ -723,13 +724,10 @@ async fn term_calls(app: &TestApp, id: Uuid) -> Vec<Value> {
         .await
         .unwrap()
     {
-        Some(Value::String(raw)) => serde_json::from_str(&raw).unwrap(),
+        Some(Value::String(raw)) => serde_json::from_str::<Vec<Value>>(&raw).unwrap(),
         Some(other) => other.as_array().cloned().unwrap_or_default(),
         None => Vec::new(),
     }
-    .as_array()
-    .cloned()
-    .unwrap_or_default()
 }
 
 async fn taps_of(app: &TestApp, id: Uuid) -> Vec<String> {
@@ -843,6 +841,10 @@ async fn todays_answer(
 ) -> bool {
     if operation == "view" {
         return owned_vocabulary::may_view(&app.state, user, category).await;
+    }
+    // Today a tag is made, edited and deleted; nothing else is done to one.
+    if !matches!(operation, "create" | "update" | "edit" | "delete") {
+        return false;
     }
     if user.can("administer categories") {
         return true;
@@ -1025,7 +1027,11 @@ fn a_tag_item_is_in_no_listing() {
             .await
             .unwrap();
         let id = tag.id.to_string();
-        let shown = |body: &str| body.contains(&id) || body.contains(&marker);
+        // The search page shows what was asked for: the label and description
+        // are the marker and a word more.
+        let (label, description) = (format!("{marker} label"), format!("{marker} description"));
+        let shown =
+            |body: &str| body.contains(&id) || body.contains(&label) || body.contains(&description);
 
         let (_, sitemap) = get(app, "", "/sitemap.xml").await;
         let mut pages = vec![
@@ -1049,7 +1055,9 @@ fn a_tag_item_is_in_no_listing() {
                 assert!(!shown(&body), "{uri} shows a tag item: {body}");
             }
         }
-        let (status, _) = get(app, &cookies, &format!("/item/{id}")).await;
+        // The `tag` type has no page (`has_page` off): a visitor is answered 404,
+        // as for any such type (an administrator sees it with a warning, B306).
+        let (status, _) = get(app, "", &format!("/item/{id}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "a tag item has no page");
 
         let documents = trovato_kernel::cron::indexable_documents(&app.db, app.state.items())

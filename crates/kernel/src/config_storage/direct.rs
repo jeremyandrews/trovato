@@ -667,10 +667,13 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        // The comment type is the kernel's own, seeded on every site.
+        // The comment and tag types are the kernel's own, seeded on every site.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
-            .filter(|t| t.kind != crate::content::kind::COMMENT_KIND)
+            .filter(|t| {
+                t.kind != crate::content::kind::COMMENT_KIND
+                    && t.kind != crate::content::kind::TAG_KIND
+            })
             .map(ConfigEntity::ItemType)
             .collect();
 

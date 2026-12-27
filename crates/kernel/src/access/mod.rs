@@ -11,6 +11,8 @@
 //!   place of the Kind step's deny, and "the media the viewer may use".
 //! - [`comment`]: the comment rule (BG11 part 8), which decides a comment item
 //!   the same way.
+//! - [`tag`]: the tag rule (BG11 part 12), which decides a tag item the same
+//!   way.
 //!
 //! See the access section of `docs/design/Design-Content-Model.md`.
 
@@ -19,6 +21,7 @@ pub mod decide;
 pub(crate) mod files;
 pub mod media;
 pub mod sql;
+pub mod tag;
 
 pub use decide::{
     AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupDecision, GroupRoleFacts,
