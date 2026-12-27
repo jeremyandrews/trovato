@@ -389,11 +389,12 @@ file it is in. "Listing" is content only; a new listing goes through
 | `ItemService::reference_candidates` | no | autocomplete for a field that declares a target of another kind, cut to what the viewer may browse |
 | `content::media` (library, `file_tags`, adoption), `access::files`, `access::sql` (media rule), `aggregate::media_uses`, `theme::uploads`, `routes::admin` and `admin_reports` (files without alternative text), `file::service` | no | about media: the library, a file's access, its uses |
 | `content::comment_kind`, `models::comment`, `import::comment` | no | comments only, each with `kind = 1` |
+| `menu::item_links`, `content::menu_link_kind`, `models::menu` (a menu in use) | no | menu links only, each with `kind = 7`; the items they lead to are named |
 | `group::rules`, `group::service`, `group::flows`, `import::group`, `import::export` | no | who may do what in a group, its members and its export; group listings are gathers |
 | `content::references`, `content::item_write`, `content::file_refs`, `aggregate::mod`, `gather::field_index` | no | reference rows, unique claims, counts and field indexes are kept for every kind |
 | `Item::expired_ids`, `expired_revisions` | no | retention: every kind ages out |
-| `Item::list_owned_by` | no | cancelling an account handles all the account holds, comments apart |
-| `services::user_erasure`, `services::anonymous_release` | no | erasure reaches everything a person wrote |
+| `Item::list_owned_by` | no | cancelling an account handles all the account holds, comments apart; its menu links are the site's and stay |
+| `services::user_erasure`, `services::anonymous_release` | no | erasure reaches everything a person wrote; menu links are the site's and stay |
 | `services::data_export`, `routes::user_data_export` | no | a personal data export holds every kind the person wrote |
 | `user_erasure` (the delete account preview) | no | it counts what will be deleted |
 | `services::domain_rewrite` | no | an old host name is rewritten wherever it is stored |
