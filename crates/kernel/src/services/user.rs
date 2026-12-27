@@ -951,14 +951,8 @@ impl UserService {
                 .await?;
         // The items whose pages show a vote of this account, to purge once the
         // recount commits.
-        let voted_items: Vec<Option<Uuid>> = sqlx::query_scalar(
-            "SELECT DISTINCT CASE v.target_type WHEN 'item' THEN v.target_id ELSE c.item_id END \
-             FROM vote v LEFT JOIN comment c ON v.target_type = 'comment' AND c.id = v.target_id \
-             WHERE v.user_id = $1",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
+        let voted_items: Vec<Option<Uuid>> =
+            crate::models::Comment::items_voted_by(&mut tx, id).await?;
         // The files that stop being served with the account's media items.
         let files = crate::content::media::file_tags(&mut *tx, None, Some(id)).await?;
         let counts = super::user_erasure::erase(

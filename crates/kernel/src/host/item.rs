@@ -166,6 +166,11 @@ fn write_error_code(e: &anyhow::Error) -> i32 {
     {
         return host_errors::ERR_ITEM_INVALID_FIELDS;
     }
+    if e.downcast_ref::<crate::models::item::RevisionChanged>()
+        .is_some()
+    {
+        return host_errors::ERR_ITEM_CHANGED;
+    }
     warn!(error = %e, "item-api write failed");
     host_errors::ERR_SQL_FAILED
 }
@@ -272,7 +277,8 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
     // A JSON object with a non-nil `id` is an update through
     // `ItemService::update`; anything else is a create through
     // `ItemService::create`. An update of an id that names no item writes
-    // `null`.
+    // `null`. With `expected_revision_id` it is written only while that is
+    // still the item's revision (`ItemService::update_expecting`).
     linker
         .func_wrap_async_traced(
             "trovato:kernel/item-api",
@@ -341,6 +347,17 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         .and_then(|s| s.parse::<Uuid>().ok())
                         .filter(|id| !id.is_nil());
 
+                    // The revision the save was decided on. One that cannot be
+                    // read, or a create that names one, is a malformed request:
+                    // it must not become a save without the guard.
+                    let expected = match parsed.get("expected_revision_id") {
+                        None => None,
+                        Some(value) => match value.as_str().and_then(|s| s.parse::<Uuid>().ok()) {
+                            Some(revision) if existing_id.is_some() => Some(revision),
+                            _ => return host_errors::ERR_PARAM_DESERIALIZE,
+                        },
+                    };
+
                     let result = if let Some(id) = existing_id {
                         let update = UpdateItem {
                             author_id: None,
@@ -353,7 +370,12 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             fields: parsed.get("fields").cloned(),
                             log: text("log").map(String::from),
                         };
-                        items.update(id, update, &writer).await
+                        match expected {
+                            Some(revision) => {
+                                items.update_expecting(id, update, revision, &writer).await
+                            }
+                            None => items.update(id, update, &writer).await,
+                        }
                     } else {
                         let Some(item_type) = text("type").or(text("item_type")) else {
                             return host_errors::ERR_PARAM_DESERIALIZE;

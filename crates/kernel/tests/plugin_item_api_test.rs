@@ -80,6 +80,8 @@ impl Answer {
 }
 
 async fn probe_pool() -> PgPool {
+    // Building a plugin client needs it, whichever test runs first.
+    trovato_kernel::tls::install_crypto_provider();
     trovato_test_utils::env::load_dotenv();
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string());
@@ -1705,4 +1707,233 @@ async fn save_item_sets_the_items_comment_override_through_the_host_call() {
         .execute(&pool)
         .await
         .ok();
+}
+
+// =============================================================================
+// A save that names the revision it was decided on (BG11p9)
+// =============================================================================
+
+/// The item as `get-item` hands it to a plugin.
+async fn got(
+    pool: &PgPool,
+    items: &Arc<trovato_kernel::content::ItemService>,
+    id: Uuid,
+) -> serde_json::Value {
+    let answer = run(
+        pool,
+        admin(),
+        items,
+        "get-item",
+        &id.to_string(),
+        true,
+        false,
+    )
+    .await;
+    assert!(answer.code > 0, "read the item: {}", answer.code);
+    serde_json::from_str(&answer.body).expect("the item's JSON")
+}
+
+/// `expected_revision_id` writes while the item is still at that revision, and
+/// refuses with nothing written once anybody has saved it since. A guard that
+/// cannot be read is refused, never dropped.
+#[tokio::test]
+async fn save_item_with_an_expected_revision_writes_only_over_that_revision() {
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    let items = items_for(&pool);
+    let made_as = unique("guard");
+    let created = json!({"type": "page", "title": made_as, "status": 0}).to_string();
+    let created = run(&pool, admin(), &items, "save-item", &created, true, false).await;
+    let created: serde_json::Value = serde_json::from_str(&created.body).unwrap();
+    let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let judged = got(&pool, &items, id).await["current_revision_id"].clone();
+    assert!(judged.is_string(), "get-item names the revision");
+
+    let save = |body: serde_json::Value| {
+        let (pool, items) = (pool.clone(), Arc::clone(&items));
+        async move {
+            run(
+                &pool,
+                admin(),
+                &items,
+                "save-item",
+                &body.to_string(),
+                true,
+                false,
+            )
+            .await
+            .code
+        }
+    };
+    for unreadable in [json!(null), json!(7), json!("not an id"), json!("")] {
+        assert_eq!(
+            save(json!({"id": id, "status": 1, "expected_revision_id": unreadable})).await,
+            host_errors::ERR_PARAM_DESERIALIZE
+        );
+    }
+    assert_eq!(
+        save(json!({"type": "page", "title": "x", "expected_revision_id": judged})).await,
+        host_errors::ERR_PARAM_DESERIALIZE,
+        "a create was decided on no revision"
+    );
+    assert_eq!(status_of(&pool, id).await, Some(0), "nothing was written");
+
+    assert!(save(json!({"id": id, "title": "edited"})).await > 0);
+    assert_eq!(
+        save(json!({"id": id, "status": 1, "expected_revision_id": judged})).await,
+        host_errors::ERR_ITEM_CHANGED
+    );
+    assert_eq!(status_of(&pool, id).await, Some(0), "nothing was written");
+
+    let now = got(&pool, &items, id).await["current_revision_id"].clone();
+    assert!(save(json!({"id": id, "status": 1, "expected_revision_id": now})).await > 0);
+    assert_eq!(status_of(&pool, id).await, Some(1));
+
+    let missing = json!({"id": Uuid::now_v7(), "status": 1, "expected_revision_id": now});
+    let missing = run(
+        &pool,
+        admin(),
+        &items,
+        "save-item",
+        &missing.to_string(),
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(missing.body, "null", "no such item, as without the guard");
+    forget(&pool, id, &made_as).await;
+}
+
+/// Of ten saves decided on one revision at once, one is written: the
+/// comparison is made under the row's lock, not before it.
+#[tokio::test]
+async fn of_saves_expecting_one_revision_one_is_written() {
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    let items = items_for(&pool);
+    let made_as = unique("race");
+    let created = json!({"type": "page", "title": made_as, "status": 0}).to_string();
+    let created = run(&pool, admin(), &items, "save-item", &created, true, false).await;
+    let created: serde_json::Value = serde_json::from_str(&created.body).unwrap();
+    let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let revision: Uuid = got(&pool, &items, id).await["current_revision_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let mut saves = tokio::task::JoinSet::new();
+    for n in 0..10 {
+        let input = trovato_kernel::models::UpdateItem {
+            title: Some(format!("race {n}")),
+            status: None,
+            promote: None,
+            sticky: None,
+            fields: None,
+            log: None,
+            stage_id: None,
+            author_id: None,
+            created: None,
+        };
+        let items = Arc::clone(&items);
+        saves.spawn(async move { items.update_expecting(id, input, revision, &admin()).await });
+    }
+    let mut written = 0;
+    for saved in saves.join_all().await {
+        match saved {
+            Ok(saved) => {
+                assert!(saved.is_some());
+                written += 1;
+            }
+            Err(e) => assert!(
+                e.is::<trovato_kernel::models::item::RevisionChanged>(),
+                "{e:#}"
+            ),
+        }
+    }
+    assert_eq!(written, 1);
+    let revisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM item_revision WHERE item_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(revisions, 2, "the one it was made with and the one written");
+    forget(&pool, id, &made_as).await;
+}
+
+/// A guarded save is built from the revision it names, never from an older
+/// copy the cache still holds: what the presave taps are given, and with it
+/// the fields they send back, are that revision's. One whose revision is
+/// already gone asks no presave tap at all.
+#[tokio::test]
+async fn a_guarded_save_is_built_from_the_revision_it_names() {
+    use trovato_kernel::models::item::RevisionChanged;
+    use trovato_kernel::models::{CreateItem, Item, UpdateItem};
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    ensure_tiw_log(&pool).await;
+    let w = witnessed(&pool);
+    let [first, edited, late] = ["first", "edited", "late"].map(|t| unique(&format!("guard {t}")));
+    let input = CreateItem {
+        item_type: "page".to_string(),
+        title: first.clone(),
+        author_id: Uuid::nil(),
+        status: Some(0),
+        promote: None,
+        sticky: None,
+        fields: Some(json!({})),
+        stage_id: None,
+        language: None,
+        log: None,
+    };
+    let made = w.items.create(input, &admin()).await.expect("create");
+    let change = |title: Option<&str>, status: Option<i16>| UpdateItem {
+        author_id: None,
+        created: None,
+        stage_id: None,
+        title: title.map(str::to_string),
+        status,
+        promote: None,
+        sticky: None,
+        fields: None,
+        log: None,
+    };
+
+    // Another server's edit, which this one's cache has not heard of.
+    w.items.load(made.id).await.unwrap().expect("cached");
+    Item::update(&pool, made.id, Uuid::nil(), change(Some(&edited), None))
+        .await
+        .unwrap()
+        .expect("the edit");
+    let stale = w.items.load(made.id).await.unwrap().expect("cached");
+    assert_eq!(stale.title, first, "the cache holds the older copy");
+    let now = Item::find_by_id(&pool, made.id)
+        .await
+        .unwrap()
+        .and_then(|i| i.current_revision_id)
+        .expect("a revision");
+
+    let by = admin();
+    let saved = w
+        .items
+        .update_expecting(made.id, change(None, Some(1)), now, &by)
+        .await;
+    let taps = taps_titled(&pool, &edited).await;
+
+    let refused = w
+        .items
+        .update_expecting(made.id, change(Some(&late), None), now, &by)
+        .await;
+    let late_taps = taps_titled(&pool, &late).await;
+    for title in [&first, &edited, &late] {
+        forget(&pool, made.id, title).await;
+    }
+    assert_eq!(saved.expect("saved").expect("the item").title, edited);
+    assert_eq!(taps, vec!["presave", "update", "update_index"]);
+    assert!(refused.expect_err("refused").is::<RevisionChanged>());
+    assert!(
+        late_taps.is_empty(),
+        "no tap for a refused save: {late_taps:?}"
+    );
 }

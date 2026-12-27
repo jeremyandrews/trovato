@@ -198,17 +198,18 @@ pub async fn create_site_with_new_owner(
 /// seeded network membership goes with the move.
 async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) -> Result<bool> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
-    let moved = sqlx::query(
+    let moved = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE users SET tenant_id = $2 \
          WHERE id = $1 AND tenant_id = $3 AND service_kind IS NULL \
            AND NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM item WHERE author_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM item_revision WHERE author_id = $1) \
-           AND NOT EXISTS (SELECT 1 FROM comment WHERE author_id = $1) \
+           AND NOT {commented} \
            AND NOT EXISTS (SELECT 1 FROM file_managed WHERE owner_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM config_revision WHERE author_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM user_tenant WHERE user_id = $1 AND tenant_id <> $3)",
-    )
+        commented = crate::models::comment::WROTE_ANY_SQL,
+    )))
     .bind(source)
     .bind(tenant)
     .bind(DEFAULT_TENANT_ID)
