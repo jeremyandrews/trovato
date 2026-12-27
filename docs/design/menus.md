@@ -76,6 +76,16 @@ for a writer that goes around the rule.
 A link off the site is never the current page, gets no language prefix and is
 not hidden by an access check.
 
+## Under which link a link may hang
+
+A menu is a tree: no link is its own ancestor, however far up. A link's parent
+is on Live or on the link's own stage, so a link on Live hangs only under one
+on Live. The trigger `menu_link_parent` keeps both for every writer, plugins
+included, when the write commits; the forms and the menu tools refuse such a
+parent at its field and an import names the file. How a publish, an undo and an
+item's move to another stage keep them is in
+[stage-workflow.md](stage-workflow.md), section 9.
+
 ## Who edits menus
 
 | Where | Permission |

@@ -1188,6 +1188,88 @@ fn the_items_alias_and_menu_link_move_with_it() {
     });
 }
 
+/// Insert a menu link to `path` on `stage_id` under `parent`.
+async fn link_under(app: &TestApp, stage_id: Uuid, path: &str, parent: Option<Uuid>) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO menu_link (id, menu_name, path, title, parent_id, stage_id, created, changed) \
+         VALUES ($1, 'main', $2, 'b400f link', $3, $4, 1, 1)",
+    )
+    .bind(id)
+    .bind(path)
+    .bind(parent)
+    .bind(stage_id)
+    .execute(&app.db)
+    .await
+    .expect("insert menu link");
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM menu_link WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    id
+}
+
+/// The parent of a menu link.
+async fn parent_of(app: &TestApp, id: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+/// A menu link's parent is on Live or on the link's own stage (B400f). An item
+/// moved to another stage takes its link and leaves the links around it, so
+/// the link hangs under its nearest ancestor on Live or the target stage, or at
+/// the top level, and a link left behind under it does the same from its own
+/// stage.
+#[test]
+fn a_moved_items_menu_link_hangs_under_an_ancestor_it_may_have() {
+    run_test(async {
+        let app = app();
+        site_wide().await;
+        let (from, to) = (stage(app, "b400fa").await, stage(app, "b400fb").await);
+        let permission = format!("b400f move {}", unique());
+        set_workflow(app, json!([transition(&from, &to, &permission)])).await;
+        let (editor_id, cookies) = editor(app, &[&permission]).await;
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
+        let path = |name: &str| format!("/b400f-{name}-{}", unique());
+
+        // Live root, a link of the old stage under it, the item's link under
+        // that, and a link of the old stage under the item's.
+        let item = item_on(app, from.id, editor_id).await;
+        let root = link_under(app, live, &path("root"), None).await;
+        let middle = link_under(app, from.id, &path("middle"), Some(root)).await;
+        let own = link_under(app, from.id, &format!("/item/{}", item.id), Some(middle)).await;
+        let below = link_under(app, from.id, &path("below"), Some(own)).await;
+        assert!(
+            move_with_the_form(app, &cookies, &item, to.id)
+                .await
+                .is_redirection()
+        );
+        assert_eq!(parent_of(app, own).await, Some(root), "past the old stage");
+        assert_eq!(
+            parent_of(app, below).await,
+            Some(middle),
+            "a link left behind hangs under the nearest it may"
+        );
+
+        // With no ancestor on Live, the top level.
+        let item = item_on(app, from.id, editor_id).await;
+        let top = link_under(app, from.id, &path("top"), None).await;
+        let own = link_under(app, from.id, &format!("/item/{}", item.id), Some(top)).await;
+        assert!(
+            move_with_the_form(app, &cookies, &item, to.id)
+                .await
+                .is_redirection()
+        );
+        assert_eq!(parent_of(app, own).await, None);
+    });
+}
+
 // =============================================================================
 // check_access fails closed on a missing stage
 // =============================================================================
