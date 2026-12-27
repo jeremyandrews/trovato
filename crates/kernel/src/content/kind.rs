@@ -53,7 +53,7 @@ pub const COMMENT_CODE: i16 = 1;
 pub const TILE_KIND: &str = "tile";
 
 /// The code of the tile kind, as `item.kind` stores it: the row
-/// `20261231184239_tile_kind.sql` registers. The access rule decides a tile
+/// `20261231203152_tile_kind.sql` registers. The access rule decides a tile
 /// item by its own rule ([`crate::access::tile`]).
 pub const TILE_CODE: i16 = 6;
 
