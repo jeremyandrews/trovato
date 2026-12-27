@@ -15129,6 +15129,7 @@ fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
             "DELETE FROM url_alias WHERE tenant_id = $2 AND source = '/item/' || $1::text",
             "DELETE FROM menu_link WHERE tenant_id = $2 AND parent_id IS NOT NULL",
             "DELETE FROM menu_link WHERE tenant_id = $2",
+            "UPDATE item SET current_revision_id = NULL WHERE id = $1",
             "DELETE FROM item_revision WHERE item_id = $1",
             "DELETE FROM item WHERE id = $1",
         ] {
@@ -15341,6 +15342,7 @@ fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_site_drops_the_origi
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM menu_link WHERE tenant_id = $1 AND parent_id IS NOT NULL",
             "DELETE FROM menu_link WHERE tenant_id = $1",
+            "UPDATE item SET current_revision_id = NULL WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM item WHERE tenant_id = $1",
         ] {
