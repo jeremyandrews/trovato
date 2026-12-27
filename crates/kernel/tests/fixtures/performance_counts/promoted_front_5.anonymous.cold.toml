@@ -8,9 +8,9 @@ host_calls = 0
 gathers = 0
 renders = 1
 
-["promoted_front_5.anonymous.cold".statements."select:item:ea8c2354"]
+["promoted_front_5.anonymous.cold".statements."select:item_aggregate:0ac0e4ba"]
 count = 1
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, comment_count from item where status = ? and promote = ? and stage_id = $? and kind = ? order by sticky desc, created desc limit $? offset $?"
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, coalesce((select _n.value from item_aggregate _n where _n.name = ? and _n.key = item.id::text and _n.scope = ?), ?) as comment_count from item where status = ? and promote = ? and stage_id = $? and kind = ? order by sticky desc, created desc limit $? offset $?"
 
 ["promoted_front_5.anonymous.cold".statements."select:menu_link:d2763d45"]
 count = 1

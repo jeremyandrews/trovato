@@ -834,11 +834,6 @@ impl User {
             ("item_revision", "author_id"),
             ("file_managed", "owner_id"),
         ] {
-            // Comments between the items and the files: the order the rows are
-            // locked in, which a delete of an item takes too.
-            if table == "file_managed" {
-                super::Comment::give_all(tx, user_id, deleted).await?;
-            }
             // Table and column are from this fixed list, never from input.
             let sql = format!("UPDATE {table} SET {column} = $1 WHERE {column} = $2");
             sqlx::query(AssertSqlSafe(sql))

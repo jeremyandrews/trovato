@@ -133,7 +133,7 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         let cleanup_key = config_key.clone();
         common::defer_cleanup(move || async move {
             for (sql, id) in [
-                ("DELETE FROM comment WHERE id=$1", comment),
+                ("DELETE FROM item WHERE id=$1", comment),
                 ("DELETE FROM menu_link WHERE id=$1", menu),
                 ("DELETE FROM tile WHERE id=$1", tile),
                 ("DELETE FROM item WHERE id=$1", item),
@@ -158,10 +158,18 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO comment(id,item_id,author_id,body,status,created,changed) VALUES ($1,$2,$3,$4,1,1,1)")
-            .bind(comment).bind(item).bind(author)
-            .bind(format!("see {from}/x and HTTP://{} done", old_host.to_uppercase()))
-            .execute(&db).await.unwrap();
+        common::comments::Seed {
+            id: comment,
+            format: "filtered_html",
+            created: 1,
+            ..common::comments::Seed::new(
+                item,
+                author,
+                &format!("see {from}/x and HTTP://{} done", old_host.to_uppercase()),
+            )
+        }
+        .store(&db)
+        .await;
         sqlx::query("INSERT INTO menu_link (id,menu_name,path,title,weight,hidden,plugin,stage_id,created,changed) VALUES ($1,'b392',$2,'B392',0,false,'core',$3,0,0)")
             .bind(menu).bind(format!("{from}/menu")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
         sqlx::query("INSERT INTO tile (id,machine_name,label,config,stage_id) VALUES ($1,$2,'B392','{}',$3)")
@@ -288,7 +296,7 @@ fn boundary_userinfo_scheme_and_default_port_cases() {
         let comment = Uuid::now_v7();
         let (cleanup_db, c) = (db.clone(), comment);
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM comment WHERE id=$1")
+            let _ = sqlx::query("DELETE FROM item WHERE id=$1")
                 .bind(c)
                 .execute(&cleanup_db)
                 .await;
@@ -302,9 +310,14 @@ fn boundary_userinfo_scheme_and_default_port_cases() {
         let body = format!(
             "a https://{old}:443/p b http://{old}:80/q c https://{old}:8443/no d https://{old}@other.test/no e custom-https://{old}/no f https://{old}/yes"
         );
-        sqlx::query("INSERT INTO comment(id,item_id,author_id,body,status,created,changed) VALUES ($1,$2,$3,$4,1,1,1)")
-            .bind(comment).bind(item).bind(author).bind(&body)
-            .execute(&db).await.unwrap();
+        common::comments::Seed {
+            id: comment,
+            format: "filtered_html",
+            created: 1,
+            ..common::comments::Seed::new(item, author, &body)
+        }
+        .store(&db)
+        .await;
 
         domain_rewrite::run(&db, &format!("https://{old}"), &to, true)
             .await
@@ -323,7 +336,7 @@ fn boundary_userinfo_scheme_and_default_port_cases() {
 
         // A move of the scheme alone is rewritten once, then is a no-op.
         let http = format!("http://{old}");
-        sqlx::query("UPDATE comment SET body=$2 WHERE id=$1")
+        sqlx::query("UPDATE item SET fields = jsonb_set(fields, '{body,value}', to_jsonb($2::text)) WHERE id=$1")
             .bind(comment)
             .bind(format!("x {http}/a y https://{old}/keep"))
             .execute(&db)

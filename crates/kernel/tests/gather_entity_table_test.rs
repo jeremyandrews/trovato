@@ -97,20 +97,14 @@ async fn pending_comment(app: &TestApp, author: Uuid, body: &str) {
         .await
         .expect("create item")
         .id;
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, author_id, body, body_format, status, created, changed) \
-         VALUES ($1, $2, $3, $4, 'plain_text', 0, $5, $5)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(item)
-    .bind(author)
-    .bind(body)
     // Now, so it sorts first in a listing ordered newest first however many
     // comments other tests have left in the shared database.
-    .bind(chrono::Utc::now().timestamp())
-    .execute(&app.db)
-    .await
-    .expect("insert comment");
+    common::comments::Seed {
+        status: 0,
+        ..common::comments::Seed::new(item, author, body)
+    }
+    .store(&app.db)
+    .await;
 }
 
 async fn get(app: &TestApp, uri: &str, cookies: &str) -> (StatusCode, String) {

@@ -13,18 +13,18 @@ implements = [
 ]
 weight = 0
 
+[migrations]
+files = ["migrations/001_system_moderates_comments.sql"]
+
 # `queue` for the classification job (push from tap_comment_insert, drained into
 # tap_queue_worker); `ai-api` plus `ai_background = true` because the classify
-# call happens under the background principal, not a web request; `db` to write
-# the verdict back; `logging` for the decision trail, and because the
-# #[plugin_tap] macro references the logging import on its error paths.
-#
-# `db_tables` extends the WASM-2 effective allowlist (migration-owned ∪ db_tables)
-# with the one kernel table this plugin writes. It owns no migrations, so this
-# list is its entire database reach: `comment`, and nothing else. Raw SQL is NOT
-# declared — the structured `update` is enough for one column and keeps the table
-# guarantee that `raw_sql = true` would weaken.
+# call happens under the background principal, not a web request; `item-api` plus
+# `item_background = true` to read the comment, which is an item, and write the
+# verdict through the item service, so the page, the counts and the other
+# plugins hear of it; `logging` for the decision trail, and because the
+# #[plugin_tap] macro references the logging import on its error paths. The
+# plugin reaches no table of its own accord.
 [capabilities]
-host_interfaces = ["logging", "queue", "ai-api", "db"]
+host_interfaces = ["logging", "queue", "ai-api", "item-api"]
 ai_background = true
-db_tables = ["comment"]
+item_background = true

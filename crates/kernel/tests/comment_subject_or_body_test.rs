@@ -30,7 +30,8 @@ const Y2015: i64 = 1_420_070_400;
 /// 2016-01-01 (UTC).
 const Y2016: i64 = 1_451_606_400;
 /// What every path says to a comment with neither subject nor body.
-const REFUSAL: &str = "a comment needs a subject or a body";
+/// The message of the comment type's `at_least_one` rule.
+const REFUSAL: &str = "Enter at least one of Subject or Comment.";
 
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
@@ -72,7 +73,7 @@ async fn ensure_item_type(app: &TestApp) {
 fn forget_item(app: &TestApp, item: Uuid) {
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(item)
             .execute(&pool)
             .await;
@@ -375,7 +376,7 @@ fn an_imported_comment_with_neither_subject_nor_body_is_refused() {
             .downcast_ref::<ImportFailed>()
             .expect("an ImportFailed");
         assert_eq!(failed.line, 2, "{failed}");
-        assert_eq!(failed.message, REFUSAL, "{failed}");
+        assert!(failed.message.contains(REFUSAL), "{failed}");
         let written: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1")
             .bind(item)
             .fetch_optional(&app.db)
@@ -385,7 +386,7 @@ fn an_imported_comment_with_neither_subject_nor_body_is_refused() {
     });
 }
 
-/// JSON API create: a subject alone is posted and rendered; neither is a 400.
+/// JSON API create: a subject alone is posted and rendered; neither is a 422.
 #[test]
 fn the_json_api_posts_a_comment_with_only_a_subject() {
     run_test(async {
@@ -429,9 +430,13 @@ fn the_json_api_posts_a_comment_with_only_a_subject() {
         ] {
             let (status, body) =
                 send_json(app, &cookies, Request::post(&uri), payload.clone()).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{payload}: {body}"
+            );
             assert!(
-                body.to_lowercase().contains(REFUSAL),
+                body.contains(REFUSAL) && body.contains(r#""at_least_one""#),
                 "{payload}: the refusal must say why: {body}"
             );
         }
@@ -444,7 +449,7 @@ fn the_json_api_posts_a_comment_with_only_a_subject() {
 }
 
 /// JSON API edit: clearing the body of a comment with a subject is allowed;
-/// clearing both, or the body of a comment with no subject, is a 400.
+/// clearing both, or the body of a comment with no subject, is a 422.
 #[test]
 fn the_json_api_edits_a_comment_down_to_its_subject() {
     run_test(async {
@@ -482,9 +487,13 @@ fn the_json_api_edits_a_comment_down_to_its_subject() {
                 payload.clone(),
             )
             .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{payload}: {body}"
+            );
             assert!(
-                body.to_lowercase().contains(REFUSAL),
+                body.contains(REFUSAL) && body.contains(r#""at_least_one""#),
                 "{payload}: the refusal must say why: {body}"
             );
         }
@@ -546,10 +555,7 @@ fn the_comment_form_posts_a_comment_with_only_a_subject() {
             StatusCode::UNPROCESSABLE_ENTITY,
             "the form comes back: {body}"
         );
-        assert!(
-            body.contains("A comment needs a subject or a body."),
-            "the form must say why: {body}"
-        );
+        assert!(body.contains(REFUSAL), "the form must say why: {body}");
         assert_eq!(comments_on(app, item).await.len(), 1, "nothing written");
     });
 }
@@ -604,15 +610,61 @@ fn the_edit_form_saves_a_comment_with_only_a_subject() {
             StatusCode::UNPROCESSABLE_ENTITY,
             "the form comes back: {body}"
         );
-        assert!(
-            body.contains("A comment needs a subject or a body."),
-            "the form must say why: {body}"
-        );
+        assert!(body.contains(REFUSAL), "the form must say why: {body}");
         assert_eq!(
             stored(app, id).await,
             (Some("B348 edited subject".to_string()), String::new()),
             "a refused edit changes nothing"
         );
+    });
+}
+
+/// A file the writer may not view is refused on the edit form, with what they
+/// typed, and is no server error.
+#[test]
+fn the_edit_form_says_that_a_file_may_not_be_attached() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let (_, owner) = member(app).await;
+        let (cookies, me) = member(app).await;
+        let item = create_item(app, "BG11p9 file on a form").await;
+        let id = comment(app, item, me, None, "<p>Before</p>").await;
+        let file = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+             created, changed) VALUES ($1, $2, 'a.png', $3, 'image/png', 1, 1, 1, 1)",
+        )
+        .bind(file)
+        .bind(owner)
+        .bind(format!("local://bg11p9/{file}.png"))
+        .execute(&app.db)
+        .await
+        .expect("insert the file");
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
+                .bind(file)
+                .execute(&pool)
+                .await;
+        });
+
+        let uri = format!("/comment/{id}/edit");
+        let form = page(app, &cookies, &uri).await;
+        let (status, body) = post_form(
+            app,
+            &cookies,
+            &uri,
+            format!(
+                "subject=&body=Mine+%3Cimg+src%3D%22%2Ffiles%2Fbg11p9%2F{file}.png%22%3E&{}",
+                common::form_fields(&form, "comment_edit")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("you may not attach a file"), "{body}");
+        assert!(body.contains("Mine"), "what was typed is kept");
+        assert_eq!(stored(app, id).await.1, "<p>Before</p>");
     });
 }
 
@@ -691,10 +743,7 @@ fn the_moderation_form_saves_a_comment_with_only_a_subject() {
         )
         .await;
         assert_ne!(status, StatusCode::SEE_OTHER, "{body}");
-        assert!(
-            body.contains("A comment needs a subject or a body."),
-            "the form must say why: {body}"
-        );
+        assert!(body.contains(REFUSAL), "the form must say why: {body}");
         assert_eq!(
             stored(app, id).await,
             (Some(subject), String::new()),
@@ -731,12 +780,11 @@ fn an_update_that_would_leave_neither_is_refused_where_it_is_written() {
             )
             .await
             .expect_err("an update leaving neither is refused");
-        assert!(
-            error
-                .downcast_ref::<trovato_kernel::models::comment::NoSubjectOrBody>()
-                .is_some(),
-            "{error:#}"
-        );
+        let refused = error
+            .downcast_ref::<trovato_kernel::content::InvalidFieldValues>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(refused.0[0].code, "at_least_one", "{error:#}");
+        assert_eq!(refused.0[0].message, REFUSAL);
         assert_eq!(
             stored(app, id).await,
             (Some("B348 only the subject".to_string()), String::new()),

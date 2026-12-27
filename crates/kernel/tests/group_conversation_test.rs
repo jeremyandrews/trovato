@@ -648,7 +648,10 @@ fn the_inbox_is_one_exists_one_join_and_a_sort_on_last_activity() {
     println!("inbox:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+        "SELECT \"item\".*, COALESCE((SELECT \"_n\".\"value\" FROM \"item_aggregate\" AS \"_n\" WHERE \
+         \"_n\".\"name\" = 'comments' AND \"_n\".\"key\" = CAST(\"item\".\"id\" AS text) AND \
+         \"_n\".\"scope\" = 'public'), 0) AS \"comment_count\", \
+         \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
          \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
          \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" INNER JOIN \"group_stats\" AS \"stats\" ON \
          \"item\".\"id\" = \"stats\".\"group_id\" WHERE \"item\".\"status\" = '1' AND \
@@ -671,7 +674,10 @@ fn the_thread_is_one_exists_and_a_sort_on_created() {
     println!("thread:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+        "SELECT \"item\".*, COALESCE((SELECT \"_n\".\"value\" FROM \"item_aggregate\" AS \"_n\" WHERE \
+         \"_n\".\"name\" = 'comments' AND \"_n\".\"key\" = CAST(\"item\".\"id\" AS text) AND \
+         \"_n\".\"scope\" = 'public'), 0) AS \"comment_count\", \
+         \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
          \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
          \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \"item\".\"status\" = '1' AND \
          \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \

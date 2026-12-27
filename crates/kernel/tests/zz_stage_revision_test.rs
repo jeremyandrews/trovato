@@ -103,7 +103,7 @@ async fn page(app: &TestApp, stage: Uuid, author: Uuid, title: &str) -> Item {
     let pool = app.db.clone();
     let id = item.id;
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(id)
             .execute(&pool)
             .await;
@@ -665,17 +665,14 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
                 .await;
         });
         let comment = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO comment (id, item_id, author_id, body, created, changed) \
-             VALUES ($1, $2, $3, 'b441 comment', $4, $4)",
-        )
-        .bind(comment)
-        .bind(item.id)
-        .bind(user)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        common::comments::Seed {
+            id: comment,
+            format: "filtered_html",
+            created: now,
+            ..common::comments::Seed::new(item.id, user, "b441 comment")
+        }
+        .store(&app.db)
+        .await;
         let file = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \

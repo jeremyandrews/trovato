@@ -447,15 +447,14 @@ fn pending_comments_are_listable_by_status() {
         let created = post_comment(app, &cookies, item_id).await;
         let comment_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
 
-        let pending = app
-            .state
-            .comments()
-            .list_by_status(CommentStatus::Pending.as_i16(), 100, 0)
+        let pending: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM comment WHERE status = $1")
+            .bind(CommentStatus::Pending.as_i16())
+            .fetch_all(&app.db)
             .await
             .expect("list pending");
 
         assert!(
-            pending.iter().any(|c| c.id == comment_id),
+            pending.contains(&comment_id),
             "the held comment must be in the pending queue"
         );
 
@@ -802,7 +801,7 @@ fn the_comment_edit_form_is_a_pipeline_form() {
         assert_eq!(status, StatusCode::OK);
         let form = common::form_in(&text, "comment_edit_form").expect("the form, again");
         assert!(form.contains(r#"aria-invalid="true""#), "{form}");
-        assert!(form.contains("Subject cannot exceed 255 characters"));
+        assert!(form.contains("Subject must be at most 255 characters."));
         assert!(form.contains("Changed"), "what was typed is kept");
         assert_eq!(
             stored_status(app, id).await,

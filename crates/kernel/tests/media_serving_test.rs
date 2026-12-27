@@ -1478,21 +1478,75 @@ fn a_file_is_never_served_on_another_site() {
 }
 
 /// `count` items of `item_type` using the media item `media`, written as rows.
+///
+/// The first is written through the item triggers, and the others are copies
+/// of it but for their ids and times, written with the triggers off
+/// (`session_replication_role = replica`, as `gather_batch_test` seeds). The
+/// triggers derive a row from its type, title and values, which the copies
+/// share, so each column holds what the triggers would have written; the
+/// assertion below holds every copy to the first. Through the triggers, whose
+/// search vector and kind look up the type for each row, the 30,000 rows this
+/// file seeds were a fifth of its work.
 async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> String {
     let marker = Uuid::now_v7().simple().to_string();
+    let mut seed = app.db.begin().await.expect("begin the seed");
     sqlx::query(
         "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
                            sticky, fields, language, item_group_id) \
          SELECT md5($1 || n)::uuid, $2, $1, $3, 0, n, n, 0, 0, '{}', 'en', md5($1 || n)::uuid \
-         FROM generate_series(1, $4) n",
+         FROM generate_series(1, 1) n",
     )
     .bind(&marker)
     .bind(item_type)
     .bind(Uuid::nil())
-    .bind(count)
-    .execute(&app.db)
+    .execute(&mut *seed)
     .await
-    .expect("seed the items");
+    .expect("seed the first item");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *seed)
+        .await
+        .expect("a replica session for the copies");
+    // The first insert's values, and what its triggers set.
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
+                           sticky, fields, language, item_group_id, \
+                           kind, search_vector, filter_values) \
+         SELECT md5($1 || n)::uuid, first.type, $1, first.author_id, 0, n, n, 0, 0, '{}', \
+                'en', md5($1 || n)::uuid, \
+                first.kind, first.search_vector, first.filter_values \
+         FROM item first, generate_series(2, $2) n WHERE first.id = md5($1 || 1)::uuid",
+    )
+    .bind(&marker)
+    .bind(count)
+    .execute(&mut *seed)
+    .await
+    .expect("seed the copies");
+    sqlx::query("SET LOCAL session_replication_role = origin")
+        .execute(&mut *seed)
+        .await
+        .expect("the triggers back on");
+    seed.commit().await.expect("commit the seed");
+    // Each row against the first with the first's id and times swapped for its
+    // own: every other column, those added later too, must be equal. Compared
+    // as records, row by row, rather than as distinct JSONB values, which
+    // spilled a sort of 10,000 rows to disk and took seconds on a busy server.
+    let (rows, differing): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), \
+                count(*) FILTER (WHERE jsonb_populate_record(first, jsonb_build_object( \
+                    'id', i.id, 'item_group_id', i.item_group_id, \
+                    'created', i.created, 'changed', i.changed)) IS DISTINCT FROM i) \
+         FROM item i, item first \
+         WHERE first.id = md5($1 || 1)::uuid AND i.title = $1",
+    )
+    .bind(&marker)
+    .fetch_one(&app.db)
+    .await
+    .expect("compare the copies with the first");
+    assert_eq!(
+        (rows, differing),
+        (i64::from(count), 0),
+        "one row, {count} times"
+    );
     sqlx::query(
         "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
                                      source_live_published, tenant_id) \

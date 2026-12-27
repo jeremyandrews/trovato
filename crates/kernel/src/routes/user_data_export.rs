@@ -125,7 +125,7 @@ const PAGE: &str = "/user/data-export";
 
 async fn content_counts(state: &AppState, id: Uuid) -> sqlx::Result<(i64, i64)> {
     sqlx::query_as(
-        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2)),
+        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND kind<>1 AND ($2::uuid IS NULL OR tenant_id=$2)),
                 (SELECT count(*) FROM file_managed WHERE owner_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2))",
     )
     .bind(id)

@@ -4,8 +4,10 @@
 //! A comment item is on another item, its host (`item.host_id`), at a place in
 //! the host's thread (`item.thread`). Its title is the subject, its `body`
 //! field the text, its `parent` field the comment it answers. The comment
-//! routes still write the `comment` table; the move of what is stored there is
-//! the next part of the work.
+//! routes, the JSON API, the moderation screens and a plugin's `save-item` all
+//! write them here; an import writes the row itself, and has its place chosen
+//! here ([`place_import`]). `comment`, the name of the table that held comments
+//! until 0.108.0, is a view of the same columns that refuses every write.
 //!
 //! ## Thread keys
 //!
@@ -95,6 +97,10 @@ const BATCHES_PER_JOB: usize = 10;
 /// past this is some hundreds of levels deep.
 const MAX_KEY: usize = 2_000;
 
+/// The longest thread key the move of the comments of before 0.108.0 gives, to
+/// a thread deeper than a new reply may make one. Its cursors are read too.
+const MAX_MOVED_KEY: usize = 2_600;
+
 /// How many times a page reads on past hidden comments before it is returned
 /// short, with a cursor to go on from.
 const MAX_ROUNDS: usize = 10;
@@ -122,6 +128,21 @@ pub struct NewComment {
     pub body: Option<String>,
     /// The text format of `body`; the comment default when `None`.
     pub body_format: Option<String>,
+}
+
+/// The mail a comment write queues in its own transaction, so the notice
+/// commits or rolls back with the comment.
+pub struct CommentNotice<'a> {
+    /// The service that queues it.
+    pub email: &'a crate::services::email::EmailService,
+    /// The mail for the comment as it was (`None` for a new one) and as it is;
+    /// `None` when there is none to send.
+    #[allow(clippy::type_complexity)] // One closure, named by its field.
+    pub build: Box<
+        dyn FnOnce(Option<&Comment>, &Comment) -> Option<crate::services::email::NewMail>
+            + Send
+            + 'a,
+    >,
 }
 
 /// An edit of a comment: what is `None` stays as it is.
@@ -226,6 +247,53 @@ pub enum ThreadCursor {
     },
 }
 
+impl ThreadCursor {
+    /// The cursor as an address carries it (`?after=`): a key, a root and a key
+    /// joined by `~` where the key alone does not say the root, or a date and
+    /// an id joined by `-`.
+    pub fn to_param(&self) -> String {
+        match self {
+            Self::Key(key) => key.clone(),
+            Self::Root { root, last } if root_of(last) == root => last.clone(),
+            Self::Root { root, last } => format!("{root}~{last}"),
+            Self::Date { created, id } => format!("{created}-{}", id.simple()),
+        }
+    }
+
+    /// Read [`Self::to_param`] for a thread in `order`; `None` for anything
+    /// it does not write, which is read as the start of the thread.
+    pub fn from_param(order: ThreadOrder, text: &str) -> Option<Self> {
+        let key = |text: &str| {
+            let plain =
+                |b: u8| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'.' || b == b'/';
+            (!text.is_empty() && text.len() <= MAX_MOVED_KEY + 1 && text.bytes().all(plain))
+                .then(|| text.to_string())
+        };
+        match order {
+            ThreadOrder::OldestFirst => key(text).map(Self::Key),
+            ThreadOrder::NewestFirst => {
+                let (root, last) = text.split_once('~').unwrap_or((root_of(text), text));
+                Some(Self::Root {
+                    root: key(root)?,
+                    last: key(last)?,
+                })
+            }
+            ThreadOrder::Flat { .. } => {
+                let (created, id) = text.rsplit_once('-')?;
+                Some(Self::Date {
+                    created: created.parse().ok()?,
+                    id: Uuid::try_parse(id).ok()?,
+                })
+            }
+        }
+    }
+}
+
+/// The top level comment's key in `key`, which may end past one (`1a/`).
+fn root_of(key: &str) -> &str {
+    key.split(['.', '/']).next().unwrap_or_default()
+}
+
 /// A page of a thread.
 #[derive(Debug, Clone, Default)]
 pub struct ThreadPage {
@@ -235,11 +303,14 @@ pub struct ThreadPage {
     /// Where the next page starts; `None` at the end of the thread. A page
     /// that ends exactly at the end does not know it, and the next is empty.
     pub next: Option<ThreadCursor>,
+    /// How many comments of the whole thread a visitor sees, read in the
+    /// page's own statement. `None` when that read no comment.
+    pub total: Option<i64>,
 }
 
 /// A comment's row, as the reads select it ([`COLUMNS`]).
 #[derive(sqlx::FromRow)]
-struct Row {
+pub(crate) struct Row {
     id: Uuid,
     host_id: Uuid,
     author_id: Uuid,
@@ -249,10 +320,13 @@ struct Row {
     created: i64,
     changed: i64,
     thread: String,
+    /// [`ThreadPage::total`], where the statement reads it ([`thread_sql`]).
+    #[sqlx(default)]
+    total: Option<i64>,
 }
 
 /// The columns of [`Row`], of the row named `r`.
-const COLUMNS: &str = "r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, \
+pub(crate) const COLUMNS: &str = "r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, \
      r.changed, r.thread";
 
 impl From<Row> for CommentItem {
@@ -279,6 +353,13 @@ impl From<Row> for CommentItem {
             thread: row.thread,
         }
     }
+}
+
+/// A new comment's title and fields, checked by the rules of its type.
+struct CheckedComment {
+    title: String,
+    fields: Value,
+    refs: super::file_refs::FileReferences,
 }
 
 /// The `body` field of a comment.
@@ -350,7 +431,7 @@ fn ancestors(key: &str) -> impl Iterator<Item = &str> {
 /// Counts the comments of a run of keys in thread order that a visitor sees:
 /// published, under published ones alone.
 #[derive(Default)]
-struct Visible {
+pub(crate) struct Visible {
     /// The visible comments the current one is under, the nearest last.
     above: Vec<String>,
     /// How many of the comments given were visible.
@@ -368,7 +449,8 @@ impl Visible {
         }
     }
 
-    fn add(&mut self, key: String, status: i16) {
+    /// Count the next comment; whether a visitor sees it.
+    pub(crate) fn add(&mut self, key: String, status: i16) -> bool {
         self.all += 1;
         let parent = key.rsplit_once('.').map(|(parent, _)| parent);
         while self
@@ -379,10 +461,12 @@ impl Visible {
             self.above.pop();
         }
         let seen = parent.is_none_or(|p| self.above.last().is_some_and(|k| k == p));
-        if seen && status == CommentStatus::Published.as_i16() {
+        let seen = seen && status == CommentStatus::Published.as_i16();
+        if seen {
             self.count += 1;
             self.above.push(key);
         }
+        seen
     }
 }
 
@@ -394,9 +478,9 @@ impl Visible {
 /// comment write adds refer to it, and an erasure of the account holds it
 /// while it waits for the counts this write is about to lock. `false` when
 /// there is no such account.
-async fn hold_writer(conn: &mut PgConnection, user: &UserContext) -> Result<bool> {
+async fn hold_writer(conn: &mut PgConnection, account: Uuid) -> Result<bool> {
     let held: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
-        .bind(user.id)
+        .bind(account)
         .fetch_optional(conn)
         .await
         .context("failed to hold a comment's writer")?;
@@ -493,6 +577,54 @@ async fn move_counts(conn: &mut PgConnection, host: Uuid, public: i64, all: i64)
     .await
 }
 
+/// Take the two locks of a write to a comment on `host`, for an import that
+/// locks the comment's row before it changes it.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn hold_thread(conn: &mut PgConnection, host: Uuid) -> Result<()> {
+    if hold_host(conn, host).await?.is_some() {
+        lock_counts(conn, host).await?;
+    }
+    Ok(())
+}
+
+/// The comment item `id`, read on `executor`; `None` for anything else.
+async fn comment_in<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    id: Uuid,
+) -> Result<Option<CommentItem>> {
+    let row: Option<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM item r WHERE r.id = $1 AND r.kind = 1 \
+         AND r.host_id IS NOT NULL AND r.thread IS NOT NULL{}",
+        crate::tenant_scope::sql_filter("r.tenant_id")
+    )))
+    .bind(id)
+    .fetch_optional(executor)
+    .await
+    .context("failed to read a comment")?;
+    Ok(row.map(Into::into))
+}
+
+/// Queue the mail of a write in its transaction; the service to wake once it
+/// commits.
+async fn queue_notice<'a>(
+    conn: &mut PgConnection,
+    notice: Option<CommentNotice<'a>>,
+    before: Option<&Comment>,
+    after: &Comment,
+) -> Result<Option<&'a crate::services::email::EmailService>> {
+    let Some(CommentNotice { email, build }) = notice else {
+        return Ok(None);
+    };
+    let Some(mail) = build(before, after) else {
+        return Ok(None);
+    };
+    email.queue(&mut *conn, mail).await?;
+    Ok(Some(email))
+}
+
 /// The place of comment `id` and its status, as stored: `(host, key, status)`.
 async fn place_of(conn: &mut PgConnection, id: Uuid) -> Result<Option<(Uuid, String, i16)>> {
     sqlx::query_as(AssertSqlSafe(format!(
@@ -524,6 +656,357 @@ async fn above(conn: &mut PgConnection, host: Uuid, key: &str) -> Result<(bool, 
     let there = statuses.len() == keys.len();
     let published = CommentStatus::Published.as_i16();
     Ok((there, there && statuses.iter().all(|s| *s == published)))
+}
+
+/// The key of a new comment on `host` answering `parent`, and whether every
+/// comment above it is published. Under the host's count's lock.
+async fn allocate(
+    conn: &mut PgConnection,
+    host: Uuid,
+    parent: Option<Uuid>,
+) -> Result<(String, bool)> {
+    let site = crate::tenant_scope::sql_filter("tenant_id");
+    let Some(parent) = parent else {
+        // The last key of the host, at whatever level: its first segment
+        // is the last top level one, also when that comment is gone and
+        // its replies wait for the queue.
+        let greatest: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT thread FROM item WHERE host_id = $1 AND thread IS NOT NULL{site} \
+             ORDER BY thread DESC LIMIT 1"
+        )))
+        .bind(host)
+        .fetch_optional(conn)
+        .await
+        .context("failed to read the last comment")?;
+        return Ok((next_key(None, greatest.as_deref())?, true));
+    };
+    // Read again, now that nothing can remove it before the commit.
+    let (key, status) = match place_of(conn, parent).await? {
+        Some((on, key, status)) if on == host => (key, status),
+        _ => return Err(CommentRefused::ParentNotFound.into()),
+    };
+    let (there, published) = above(conn, host, &key).await?;
+    if !there {
+        // Under a deleted comment, and about to go with it.
+        return Err(CommentRefused::ParentNotFound.into());
+    }
+    let greatest: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT thread FROM item WHERE host_id = $1 \
+         AND thread > $2 AND thread < $2 || '/'{site} ORDER BY thread DESC LIMIT 1"
+    )))
+    .bind(host)
+    .bind(&key)
+    .fetch_optional(conn)
+    .await
+    .context("failed to read the last reply")?;
+    Ok((
+        next_key(Some(&key), greatest.as_deref())?,
+        published && status == CommentStatus::Published.as_i16(),
+    ))
+}
+
+/// Lock the host's count and move it by what comment `id` taking `status`
+/// changes, before the caller stores the status; `false` when the comment or
+/// its host is gone.
+async fn count_status(conn: &mut PgConnection, id: Uuid, status: i16) -> Result<bool> {
+    let Some((host, ..)) = place_of(conn, id).await? else {
+        return Ok(false);
+    };
+    if hold_host(conn, host).await?.is_none() {
+        return Ok(false);
+    }
+    lock_counts(conn, host).await?;
+    // The stored status, now that no other change of it can commit.
+    let Some((_, key, stored)) = place_of(conn, id).await? else {
+        return Ok(false);
+    };
+    let published = CommentStatus::Published.as_i16();
+    if (stored == published) != (status == published) && above(conn, host, &key).await?.1 {
+        let seen = 1 + visible_below(conn, host, &key).await?;
+        let moved = if status == published { seen } else { -seen };
+        move_counts(conn, host, moved, 0).await?;
+    }
+    Ok(true)
+}
+
+/// Delete comment `id` of `host` and every reply under it, and move the
+/// counts: the comments deleted, or `None` when it or its host is gone. Past
+/// [`DELETE_AT_ONCE`] rows only the comment goes now, which hides its replies,
+/// and the queue deletes them.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn remove_in(
+    conn: &mut PgConnection,
+    host: Uuid,
+    id: Uuid,
+) -> Result<Option<Vec<Uuid>>> {
+    let site = crate::tenant_scope::sql_filter("tenant_id");
+    if hold_host(conn, host).await?.is_none() {
+        return Ok(None);
+    }
+    lock_counts(conn, host).await?;
+    let Some((_, key, status)) = place_of(conn, id).await? else {
+        return Ok(None);
+    };
+    let seen = if status == CommentStatus::Published.as_i16() && above(conn, host, &key).await?.1 {
+        1 + visible_below(conn, host, &key).await?
+    } else {
+        0
+    };
+    // One more than the limit is enough to know it is passed.
+    let below: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM (SELECT 1 FROM item WHERE host_id = $1 \
+         AND thread > $2 AND thread < $2 || '/'{site} LIMIT $3) below"
+    )))
+    .bind(host)
+    .bind(&key)
+    .bind(DELETE_AT_ONCE)
+    .fetch_one(&mut *conn)
+    .await
+    .context("failed to size a comment's replies")?;
+    let gone: Vec<Uuid> = if below < DELETE_AT_ONCE {
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "DELETE FROM item WHERE host_id = $1 AND kind = 1 \
+             AND thread >= $2 AND thread < $2 || '/'{site} RETURNING id"
+        )))
+        .bind(host)
+        .bind(&key)
+        .fetch_all(&mut *conn)
+        .await
+        .context("failed to delete a comment and its replies")?
+    } else {
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM item WHERE id = $1{site}"
+        )))
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .context("failed to delete a comment")?;
+        crate::host::enqueue_kernel_job(
+            &mut *conn,
+            QUEUE_PLUGIN,
+            QUEUE_NAME,
+            &serde_json::to_value(DeleteJob { host, key })?,
+            0,
+            0,
+        )
+        .await
+        .context("failed to queue the delete of a comment's replies")?;
+        vec![id]
+    };
+    let count = i64::try_from(gone.len()).unwrap_or(i64::MAX);
+    move_counts(conn, host, -seen, -count).await?;
+    Ok(Some(gone))
+}
+
+// ---------------------------------------------------------------------------
+// Imports
+// ---------------------------------------------------------------------------
+
+/// A comment as an import file describes it, checked.
+pub struct ImportedComment<'a> {
+    pub id: Uuid,
+    pub host_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub author_id: Uuid,
+    pub title: &'a str,
+    pub fields: &'a Value,
+    pub status: i16,
+    pub created: i64,
+    pub changed: i64,
+}
+
+/// Store a new comment of an import in its transaction, with the file's id
+/// and dates: placed at the end of the comments it stands among, and counted.
+/// Whether the comment before it there is a later one, so that the host's
+/// thread has to be put in order ([`order_thread`]) before the import commits.
+///
+/// # Errors
+///
+/// [`CommentRefused`], or a statement's failure.
+pub async fn place_import(conn: &mut PgConnection, comment: &ImportedComment<'_>) -> Result<bool> {
+    let host = comment.host_id;
+    if hold_host(conn, host).await?.is_none() {
+        return Err(CommentRefused::HostNotFound.into());
+    }
+    move_counts(conn, host, 0, 1).await?;
+    let (key, seen) = allocate(conn, host, comment.parent_id).await?;
+    let own = key.rsplit_once('.').map_or(key.as_str(), |(_, own)| own);
+    let before = number(own).unwrap_or(1) - 1;
+    let late = before > 0 && {
+        let sibling = match key.rsplit_once('.') {
+            Some((above, _)) => format!("{above}.{}", segment(before)),
+            None => segment(before),
+        };
+        let earlier: Option<bool> = sqlx::query_scalar(
+            "SELECT (created, id) < ($3, $4) FROM item \
+             WHERE host_id = $1 AND thread = $2 AND kind = 1",
+        )
+        .bind(host)
+        .bind(&sibling)
+        .bind(comment.created)
+        .bind(comment.id)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to read the comment before an imported one")?;
+        earlier != Some(true)
+    };
+    sqlx::query(
+        "INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+         changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, \
+         host_id, thread) \
+         SELECT $1, NULL, $2, $3, $4, $5, $6, $7, 0, 0, $8, $9, h.language, $1, h.tenant_id, \
+         h.id, $11 FROM item h WHERE h.id = $10",
+    )
+    .bind(comment.id)
+    .bind(COMMENT_TYPE)
+    .bind(comment.title)
+    .bind(comment.author_id)
+    .bind(comment.status)
+    .bind(comment.created)
+    .bind(comment.changed)
+    .bind(comment.fields)
+    .bind(LIVE_STAGE_ID)
+    .bind(host)
+    .bind(&key)
+    .execute(&mut *conn)
+    .await
+    .context("failed to insert the comment")?;
+    import_revision(conn, comment, Some("Initial revision")).await?;
+    if seen && comment.status == CommentStatus::Published.as_i16() {
+        move_counts(conn, host, 1, 0).await?;
+    }
+    Ok(late)
+}
+
+/// Store an import's change of a stored comment, which stays where it is.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn change_import(
+    conn: &mut PgConnection,
+    comment: &ImportedComment<'_>,
+) -> Result<()> {
+    if !count_status(conn, comment.id, comment.status).await? {
+        return Err(CommentRefused::HostNotFound.into());
+    }
+    sqlx::query(
+        "UPDATE item SET author_id = $2, title = $3, fields = $4, status = $5, created = $6, \
+         changed = $7 WHERE id = $1 AND kind = 1",
+    )
+    .bind(comment.id)
+    .bind(comment.author_id)
+    .bind(comment.title)
+    .bind(comment.fields)
+    .bind(comment.status)
+    .bind(comment.created)
+    .bind(comment.changed)
+    .execute(&mut *conn)
+    .await
+    .context("failed to update the comment")?;
+    import_revision(conn, comment, None).await
+}
+
+/// The revision of an imported comment, made its current one.
+async fn import_revision(
+    conn: &mut PgConnection,
+    comment: &ImportedComment<'_>,
+    log: Option<&str>,
+) -> Result<()> {
+    let revision = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
+         tenant_id) SELECT $1, i.id, i.author_id, i.title, i.status, i.fields, i.changed, $3, \
+         i.tenant_id FROM item i WHERE i.id = $2",
+    )
+    .bind(revision)
+    .bind(comment.id)
+    .bind(log)
+    .execute(&mut *conn)
+    .await
+    .context("failed to insert the comment's revision")?;
+    sqlx::query("UPDATE item SET current_revision_id = $1 WHERE id = $2")
+        .bind(revision)
+        .bind(comment.id)
+        .execute(conn)
+        .await
+        .context("failed to point the comment at its revision")?;
+    Ok(())
+}
+
+/// Give the comments of `host` new keys in the order of their dates, for an
+/// import that wrote one before a comment already there. Replies left under a
+/// deleted comment, which nobody sees and the queue was to delete, go here.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub async fn order_thread(conn: &mut PgConnection, host: Uuid) -> Result<()> {
+    if hold_host(conn, host).await?.is_none() {
+        return Ok(());
+    }
+    lock_counts(conn, host).await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, thread FROM item WHERE host_id = $1 AND kind = 1 AND thread IS NOT NULL \
+         ORDER BY created, id",
+    )
+    .bind(host)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read a thread to order")?;
+    let mut below: std::collections::HashMap<&str, Vec<(Uuid, &str)>> = Default::default();
+    for (id, key) in &rows {
+        let above = key.rsplit_once('.').map_or("", |(above, _)| above);
+        below.entry(above).or_default().push((*id, key));
+    }
+    let (mut ids, mut keys) = (Vec::new(), Vec::new());
+    let mut placed = 0;
+    let mut waiting = vec![(String::new(), String::new())];
+    while let Some((old, new)) = waiting.pop() {
+        for (at, (id, key)) in below
+            .remove(old.as_str())
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            let own = segment(at as u64 + 1);
+            let given = if new.is_empty() {
+                own
+            } else {
+                format!("{new}.{own}")
+            };
+            placed += 1;
+            if given != key {
+                ids.push(id);
+                keys.push(given.clone());
+            }
+            waiting.push((key.to_string(), given));
+        }
+    }
+    let orphans: Vec<Uuid> = below.into_values().flatten().map(|(id, _)| id).collect();
+    debug_assert_eq!(placed + orphans.len(), rows.len());
+    if !orphans.is_empty() {
+        sqlx::query("DELETE FROM item WHERE id = ANY($1) AND kind = 1")
+            .bind(&orphans)
+            .execute(&mut *conn)
+            .await
+            .context("failed to delete the replies to a deleted comment")?;
+        let count = i64::try_from(orphans.len()).unwrap_or(i64::MAX);
+        move_counts(conn, host, 0, -count).await?;
+    }
+    sqlx::query(
+        "UPDATE item SET thread = o.thread FROM unnest($1::uuid[], $2::text[]) AS o(id, thread) \
+         WHERE item.id = o.id",
+    )
+    .bind(&ids)
+    .bind(&keys)
+    .execute(conn)
+    .await
+    .context("failed to order a thread")?;
+    Ok(())
 }
 
 /// How many comments under `key` a visitor would see, were `key` itself seen.
@@ -648,11 +1131,30 @@ pub(crate) async fn recount(conn: &mut PgConnection, hosts: &[Uuid]) -> Result<(
 /// `idx_item_comment_flat`. The newest first read goes from one top level
 /// comment to the next by `idx_item_comment_roots`, one key each, and reads
 /// what is under each up to what the page still wants.
+///
+/// With them it reads how many comments a visitor of the host sees, once, by
+/// the primary key of the aggregate store.
 pub fn thread_sql(order: ThreadOrder) -> String {
-    let site = crate::tenant_scope::sql_filter("r.tenant_id");
+    let total = format!(
+        "{COLUMNS}, COALESCE((SELECT n.value FROM item_aggregate n WHERE n.name = '{COMMENTS}' \
+         AND n.key = $1::uuid::text AND n.scope = '{PUBLIC}'), 0) AS total"
+    );
+    thread_sql_of(order, &total)
+}
+
+/// [`thread_sql`], selecting `columns` of the row named `r`. It reads the
+/// published comments alone, so a thread with thousands held back sends none of
+/// them; a published reply under one that is not is found by its key
+/// ([`read_visible`]).
+fn thread_sql_of(order: ThreadOrder, columns: &str) -> String {
+    let site = format!(
+        "{} AND r.status = {}",
+        crate::tenant_scope::sql_filter("r.tenant_id"),
+        CommentStatus::Published.as_i16()
+    );
     match order {
         ThreadOrder::OldestFirst => format!(
-            "SELECT {COLUMNS} FROM item r WHERE r.host_id = $1 AND r.kind = 1 \
+            "SELECT {columns} FROM item r WHERE r.host_id = $1 AND r.kind = 1 \
              AND r.thread > $2::text{site} ORDER BY r.thread LIMIT $3"
         ),
         ThreadOrder::Flat { newest_first } => {
@@ -662,7 +1164,7 @@ pub fn thread_sql(order: ThreadOrder) -> String {
                 (">", "ASC")
             };
             format!(
-                "SELECT {COLUMNS} FROM item r WHERE r.host_id = $1 AND r.kind = 1 \
+                "SELECT {columns} FROM item r WHERE r.host_id = $1 AND r.kind = 1 \
                  AND (r.created, r.id) {past} ($2::bigint, $3::uuid){site} \
                  ORDER BY r.created {by}, r.id {by} LIMIT $4"
             )
@@ -687,7 +1189,7 @@ pub fn thread_sql(order: ThreadOrder) -> String {
                      ORDER BY r.thread DESC LIMIT 1) next \
                  WHERE w.taken + cardinality(w.page) < $4 \
              ) \
-             SELECT {COLUMNS} FROM walk w \
+             SELECT {columns} FROM walk w \
              CROSS JOIN LATERAL unnest(w.page) WITH ORDINALITY AS r \
              ORDER BY w.step, r.ordinality"
         ),
@@ -764,22 +1266,196 @@ pub async fn read_thread(
     limit: usize,
 ) -> Result<ThreadPage> {
     let limit = limit.clamp(1, MAX_PER_PAGE);
+    read_visible(pool, host, &thread_sql(order), order, after, limit).await
+}
+
+/// How many keys a walk to a page reads at once.
+const KEYS_AT_ONCE: usize = 1_000;
+
+/// The columns of [`Row`] a walk reads: where a comment is and whether it is
+/// seen, without its words.
+const PLACES: &str = "r.id, r.host_id, r.author_id, ''::text AS title, '{}'::jsonb AS fields, \
+     r.status, r.created, r.changed, r.thread";
+
+/// Where the page after the first `skip` comments of the thread starts, for a
+/// request that names a page by its number. `None` when the thread ends
+/// before it, and for `skip` 0. It walks the keys before the page, a thousand
+/// at a time, and reads no comment.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub async fn page_start(
+    pool: &PgPool,
+    host: Uuid,
+    order: ThreadOrder,
+    skip: usize,
+) -> Result<Option<ThreadCursor>> {
+    let sql = thread_sql_of(order, PLACES);
+    let mut left = skip;
+    let mut after = None;
+    while left > 0 {
+        let limit = left.min(KEYS_AT_ONCE);
+        let step = read_visible(pool, host, &sql, order, after.as_ref(), limit).await?;
+        left -= step.comments.len();
+        let Some(next) = step.next else {
+            return Ok(None);
+        };
+        after = Some(next);
+    }
+    Ok(after)
+}
+
+/// Where a comment is read: the page that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentPage {
+    /// The page's number, from 1; `None` past the pages looked at.
+    pub number: Option<usize>,
+    /// Where it starts; `None` at the start of the thread.
+    pub start: Option<ThreadCursor>,
+}
+
+/// The page of `per_page` comments that comment `id` of `host` is on, looked
+/// for on the first `pages` pages; past them, a page that starts at the
+/// comment. `None` when no visitor sees it, or it is not there.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub async fn page_of_comment(
+    pool: &PgPool,
+    host: Uuid,
+    order: ThreadOrder,
+    per_page: usize,
+    id: Uuid,
+    pages: usize,
+) -> Result<Option<CommentPage>> {
+    let sql = thread_sql_of(order, PLACES);
+    let per_page = per_page.max(1);
+    let Some(comment) = comment_in(pool, id).await? else {
+        return Ok(None);
+    };
+    if comment.comment.item_id != host
+        || !comment
+            .comment
+            .status()
+            .is_some_and(CommentStatus::is_visible)
+    {
+        return Ok(None);
+    }
+    {
+        let mut conn = pool.acquire().await?;
+        if !above(&mut conn, host, &comment.thread).await?.1 {
+            return Ok(None);
+        }
+    }
+    let mut after = None;
+    let mut start = None;
+    let mut seen = 0;
+    'pages: while seen < pages.saturating_mul(per_page) {
+        let step = read_visible(pool, host, &sql, order, after.as_ref(), KEYS_AT_ONCE).await?;
+        for place in &step.comments {
+            if place.comment.id == id {
+                return Ok(Some(CommentPage {
+                    number: Some(seen / per_page + 1),
+                    start,
+                }));
+            }
+            seen += 1;
+            if seen.is_multiple_of(per_page) {
+                if seen / per_page >= pages {
+                    break 'pages;
+                }
+                start = Some(cursor_after(order, place));
+            }
+        }
+        match step.next {
+            Some(next) => after = Some(next),
+            // Written or hidden since it was read above.
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(CommentPage {
+        number: None,
+        start: Some(cursor_before(order, &comment)),
+    }))
+}
+
+/// The cursor whose page starts after `comment`.
+fn cursor_after(order: ThreadOrder, comment: &CommentItem) -> ThreadCursor {
+    match order {
+        ThreadOrder::OldestFirst => ThreadCursor::Key(comment.thread.clone()),
+        ThreadOrder::NewestFirst => ThreadCursor::Root {
+            root: root_of(&comment.thread).to_string(),
+            last: comment.thread.clone(),
+        },
+        ThreadOrder::Flat { .. } => ThreadCursor::Date {
+            created: comment.comment.created,
+            id: comment.comment.id,
+        },
+    }
+}
+
+/// The cursor whose page starts with `comment`.
+fn cursor_before(order: ThreadOrder, comment: &CommentItem) -> ThreadCursor {
+    // Past everything under the sibling before it, there or not.
+    let before = || match comment.thread.rsplit_once('.') {
+        Some((above, own)) => format!(
+            "{above}.{}/",
+            segment(number(own).unwrap_or(0).saturating_sub(1))
+        ),
+        None => format!(
+            "{}/",
+            segment(number(&comment.thread).unwrap_or(0).saturating_sub(1))
+        ),
+    };
+    let id = comment.comment.id.as_u128();
+    match order {
+        ThreadOrder::OldestFirst => ThreadCursor::Key(before()),
+        ThreadOrder::NewestFirst => ThreadCursor::Root {
+            root: root_of(&comment.thread).to_string(),
+            last: before(),
+        },
+        ThreadOrder::Flat { newest_first } => ThreadCursor::Date {
+            created: comment.comment.created,
+            id: Uuid::from_u128(if newest_first {
+                id.saturating_add(1)
+            } else {
+                id.saturating_sub(1)
+            }),
+        },
+    }
+}
+
+/// [`read_thread`] of any `limit`, by `sql`, a statement of [`thread_sql_of`].
+async fn read_visible(
+    pool: &PgPool,
+    host: Uuid,
+    sql: &str,
+    order: ThreadOrder,
+    after: Option<&ThreadCursor>,
+    limit: usize,
+) -> Result<ThreadPage> {
     let published = CommentStatus::Published.as_i16();
-    let sql = thread_sql(order);
     let mut cursor = start_of(order, after);
     let mut page = ThreadPage::default();
+    // Each round past hidden comments reads twice as many as the one before,
+    // so a run of a few thousand is a few statements.
+    let mut asked = limit;
     for _ in 0..MAX_ROUNDS {
-        let query = sqlx::query_as::<_, Row>(AssertSqlSafe(sql.clone())).bind(host);
+        let query = sqlx::query_as::<_, Row>(AssertSqlSafe(sql.to_string())).bind(host);
         let rows = match &cursor {
             ThreadCursor::Key(key) => query.bind(key),
             ThreadCursor::Root { root, last } => query.bind(root).bind(last),
             ThreadCursor::Date { created, id } => query.bind(created).bind(id),
         }
-        .bind(limit as i64)
+        .bind(i64::try_from(asked).unwrap_or(i64::MAX))
         .fetch_all(pool)
         .await
         .context("failed to read a page of comments")?;
-        let last_page = rows.len() < limit;
+        page.total = page.total.or(rows.first().and_then(|r| r.total));
+        let last_page = rows.len() < asked;
+        asked = (asked * 2).min(KEYS_AT_ONCE.max(limit));
 
         // The comments above the page's rows that are not on the page.
         let mut shown: HashMap<String, bool> = rows
@@ -857,6 +1533,23 @@ impl ItemService {
     /// [`CommentRefused`] or [`super::InvalidFieldValues`], with nothing
     /// written; or a statement's failure.
     pub async fn create_comment(&self, new: NewComment, user: &UserContext) -> Result<CommentItem> {
+        self.post_comment(new, None, None, user).await
+    }
+
+    /// [`Self::create_comment`], with the status the caller has already asked
+    /// for ([`Self::status_of_new_comment`]) and the notice to queue with it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create_comment`], and the notice's; nothing is written
+    /// then.
+    pub async fn post_comment(
+        &self,
+        new: NewComment,
+        status: Option<CommentStatus>,
+        notice: Option<CommentNotice<'_>>,
+        user: &UserContext,
+    ) -> Result<CommentItem> {
         Self::refuse_if_too_deep()?;
         let pool = &self.inner.pool;
         let host = match self.load(new.host_id).await? {
@@ -883,7 +1576,137 @@ impl ItemService {
                 Some(_) => {}
             }
         }
+        let checked = self.check_new_comment(&new).await?;
+        self.authorize_new_file_references(None, &checked.refs, user)
+            .await?;
+        // Signed in, as the comment routes ask: a visitor's comments would all be
+        // one author's, who would soon have earned the trust to skip review.
+        if !user.authenticated
+            || !crate::access::comment::may_post_comment(&crate::access::ViewerFacts::of(user))
+        {
+            return Err(CommentRefused::Denied.into());
+        }
+        let status = match status {
+            Some(status) => status,
+            None => self.status_of_new_comment(user).await?,
+        };
+        self.store_comment(new, checked, user.id, status, &host.language, notice, user)
+            .await
+    }
 
+    /// Post a comment for `author` with `status`, deciding no access: what the
+    /// site itself writes. The field rules and the place in the thread are
+    /// those of [`Self::create_comment`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_comment`].
+    pub(crate) async fn create_comment_as(
+        &self,
+        new: NewComment,
+        author: Uuid,
+        status: CommentStatus,
+        user: &UserContext,
+    ) -> Result<CommentItem> {
+        Self::refuse_if_too_deep()?;
+        let Some(host) = self
+            .load(new.host_id)
+            .await?
+            .filter(|h| h.kind != COMMENT_CODE)
+        else {
+            return Err(CommentRefused::HostNotFound.into());
+        };
+        let checked = self.check_new_comment(&new).await?;
+        self.store_comment(new, checked, author, status, &host.language, None, user)
+            .await
+    }
+
+    /// What the rules of the comment type refuse of a subject and a body, or
+    /// `None`: what a form is told before it is saved, and what a save of the
+    /// same values is refused with. `stored` is the comment an edit is of.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn comment_problems(
+        &self,
+        subject: Option<&str>,
+        body: &str,
+        stored: Option<Uuid>,
+    ) -> Result<Option<super::InvalidFieldValues>> {
+        let stored = match stored {
+            Some(id) => self.load(id).await?.filter(|i| i.kind == COMMENT_CODE),
+            None => None,
+        };
+        let title = normalize_subject(subject).unwrap_or_default();
+        let mut fields = stored
+            .as_ref()
+            .map_or_else(|| json!({}), |i| i.fields.clone());
+        let format = fields[BODY]["format"]
+            .as_str()
+            .unwrap_or(DEFAULT_FORMAT)
+            .to_string();
+        fields[BODY] = body_value(body, &format);
+        let checked = self
+            .checked_file_references(
+                COMMENT_TYPE,
+                Some(&mut fields),
+                stored.as_ref().map(|i| &i.fields),
+                Titles {
+                    input: &title,
+                    stored: stored.as_ref().map(|i| i.title.as_str()),
+                    status: None,
+                    stored_status: stored.as_ref().map(|i| i.status),
+                },
+            )
+            .await;
+        match checked {
+            Ok(_) => Ok(None),
+            Err(e) => e.downcast::<super::InvalidFieldValues>().map(Some),
+        }
+    }
+
+    /// The title and fields an import writes for a comment, by the rules of its
+    /// type; `stored` is the comment it changes.
+    ///
+    /// # Errors
+    ///
+    /// [`super::InvalidFieldValues`], or a statement's failure.
+    pub(crate) async fn check_imported_comment(
+        &self,
+        new: &NewComment,
+        stored: Option<(&str, &Value)>,
+    ) -> Result<(String, Value, super::file_refs::FileReferences)> {
+        let title = normalize_subject(new.subject.as_deref()).unwrap_or_default();
+        let mut fields = stored.map_or_else(|| json!({}), |(_, fields)| fields.clone());
+        fields[BODY] = body_value(
+            new.body.as_deref().unwrap_or_default(),
+            new.body_format.as_deref().unwrap_or(DEFAULT_FORMAT),
+        );
+        if let Some(parent) = new.parent_id {
+            fields[PARENT] = json!(parent);
+        }
+        let (refs, _, _, kind) = self
+            .checked_file_references(
+                COMMENT_TYPE,
+                Some(&mut fields),
+                stored.map(|(_, fields)| fields),
+                Titles {
+                    input: &title,
+                    stored: stored.map(|(title, _)| title),
+                    status: None,
+                    stored_status: None,
+                },
+            )
+            .await?;
+        if kind.as_deref() != Some(COMMENT_KIND) {
+            return Err(CommentRefused::NoCommentType.into());
+        }
+        Ok((title, fields, refs))
+    }
+
+    /// The title and fields of a new comment, by the rules of its type.
+    async fn check_new_comment(&self, new: &NewComment) -> Result<CheckedComment> {
         let title = normalize_subject(new.subject.as_deref()).unwrap_or_default();
         let mut fields = json!({
             BODY: body_value(
@@ -910,35 +1733,55 @@ impl ItemService {
         if kind.as_deref() != Some(COMMENT_KIND) {
             return Err(CommentRefused::NoCommentType.into());
         }
-        self.authorize_new_file_references(None, &refs, user)
-            .await?;
-        // Signed in, as the comment routes ask: a visitor's comments would all be
-        // one author's, who would soon have earned the trust to skip review.
-        if !user.authenticated
-            || !crate::access::comment::may_post_comment(&crate::access::ViewerFacts::of(user))
-        {
-            return Err(CommentRefused::Denied.into());
-        }
-        let status = self.status_of_new_comment(user).await?;
+        Ok(CheckedComment {
+            title,
+            fields,
+            refs,
+        })
+    }
+
+    /// Store a checked comment, place it, count it and tell of it.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
+    async fn store_comment(
+        &self,
+        new: NewComment,
+        checked: CheckedComment,
+        author: Uuid,
+        status: CommentStatus,
+        language: &str,
+        notice: Option<CommentNotice<'_>>,
+        user: &UserContext,
+    ) -> Result<CommentItem> {
+        let CheckedComment {
+            title,
+            fields,
+            refs,
+        } = checked;
+        let host = new.host_id;
         let input = CreateItem {
             item_type: COMMENT_TYPE.to_string(),
             title,
-            author_id: user.id,
+            author_id: author,
             status: Some(status.as_i16()),
             promote: Some(0),
             sticky: Some(0),
             fields: Some(fields),
             stage_id: Some(LIVE_STAGE_ID),
-            language: Some(host.language.clone()),
+            language: Some(language.to_string()),
             log: None,
         };
 
         let id = Uuid::now_v7();
-        let mut tx = pool.begin().await.context("failed to start a comment")?;
-        if !hold_writer(&mut tx, user).await? {
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a comment")?;
+        if !hold_writer(&mut tx, author).await? {
             return Err(CommentRefused::Denied.into());
         }
-        match hold_host(&mut tx, host.id).await? {
+        match hold_host(&mut tx, host).await? {
             Some(held) if held.tenant_id != crate::tenant_scope::write_tenant() => {
                 return Err(CommentRefused::HostNotFound.into());
             }
@@ -950,9 +1793,9 @@ impl ItemService {
         }
         // The count this comment adds to is the lock its key is chosen under.
         let asked = std::time::Instant::now();
-        move_counts(&mut tx, host.id, 0, 1).await?;
+        move_counts(&mut tx, host, 0, 1).await?;
         let locked = std::time::Instant::now();
-        let (key, seen) = self.allocate(&mut tx, host.id, new.parent_id).await?;
+        let (key, seen) = allocate(&mut tx, host, new.parent_id).await?;
         Item::create_in(
             &mut tx,
             id,
@@ -963,14 +1806,21 @@ impl ItemService {
             None,
             None,
             None,
-            Some((host.id, &key)),
+            Some((host, &key)),
             None,
         )
         .await?;
         if seen && status.is_visible() {
-            move_counts(&mut tx, host.id, 1, 0).await?;
+            move_counts(&mut tx, host, 1, 0).await?;
         }
+        let made = comment_in(&mut *tx, id)
+            .await?
+            .context("the comment just posted is gone")?;
+        let woken = queue_notice(&mut tx, notice, None, &made.comment).await?;
         tx.commit().await.context("failed to commit a comment")?;
+        if let Some(email) = woken {
+            email.wake();
+        }
         let micros = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
         debug!(
             target: "trovato::comment_lock",
@@ -979,67 +1829,19 @@ impl ItemService {
             "a comment held its host's count"
         );
 
-        let made = self
-            .comment(id)
-            .await?
-            .context("the comment just posted is gone")?;
         self.comment_written("create", "tap_comment_insert", &made.comment, user)
             .await?;
         Ok(made)
     }
 
-    /// The key of a new comment on `host` answering `parent`, and whether
-    /// every comment above it is published. Under the host's count's lock.
-    async fn allocate(
-        &self,
-        conn: &mut PgConnection,
-        host: Uuid,
-        parent: Option<Uuid>,
-    ) -> Result<(String, bool)> {
-        let site = crate::tenant_scope::sql_filter("tenant_id");
-        let Some(parent) = parent else {
-            // The last key of the host, at whatever level: its first segment
-            // is the last top level one, also when that comment is gone and
-            // its replies wait for the queue.
-            let greatest: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT thread FROM item WHERE host_id = $1 AND thread IS NOT NULL{site} \
-                 ORDER BY thread DESC LIMIT 1"
-            )))
-            .bind(host)
-            .fetch_optional(conn)
-            .await
-            .context("failed to read the last comment")?;
-            return Ok((next_key(None, greatest.as_deref())?, true));
-        };
-        // Read again, now that nothing can remove it before the commit.
-        let (key, status) = match place_of(conn, parent).await? {
-            Some((on, key, status)) if on == host => (key, status),
-            _ => return Err(CommentRefused::ParentNotFound.into()),
-        };
-        let (there, published) = above(conn, host, &key).await?;
-        if !there {
-            // Under a deleted comment, and about to go with it.
-            return Err(CommentRefused::ParentNotFound.into());
-        }
-        let greatest: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT thread FROM item WHERE host_id = $1 \
-             AND thread > $2 AND thread < $2 || '/'{site} ORDER BY thread DESC LIMIT 1"
-        )))
-        .bind(host)
-        .bind(&key)
-        .fetch_optional(conn)
-        .await
-        .context("failed to read the last reply")?;
-        Ok((
-            next_key(Some(&key), greatest.as_deref())?,
-            published && status == CommentStatus::Published.as_i16(),
-        ))
-    }
-
     /// The status a comment `user` posts gets, by the rules of the comment
-    /// routes ([`CommentStatus::for_new_comment`]). The ladder counts what the
-    /// author has published in both places comments are stored.
-    async fn status_of_new_comment(&self, user: &UserContext) -> Result<CommentStatus> {
+    /// routes ([`CommentStatus::for_new_comment`]): the site's default, unless
+    /// `skip comment approval` or the trust ladder excuses them.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn status_of_new_comment(&self, user: &UserContext) -> Result<CommentStatus> {
         let pool = &self.inner.pool;
         let default = CommentStatus::default_for_new_comments(pool).await;
         let skips = user.can("skip comment approval");
@@ -1049,19 +1851,7 @@ impl ItemService {
         let threshold = CommentStatus::trust_threshold(pool).await;
         let approved = match threshold {
             None => 0,
-            Some(threshold) => {
-                let items: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT count(*) FROM (SELECT 1 FROM item WHERE author_id = $1 AND kind = 1 \
-                     AND status = 1{} LIMIT $2) approved",
-                    crate::tenant_scope::sql_filter("tenant_id")
-                )))
-                .bind(user.id)
-                .bind(threshold)
-                .fetch_one(pool)
-                .await
-                .context("failed to count an author's approved comments")?;
-                items + Comment::approved_count_for_author(pool, user.id).await?
-            }
+            Some(threshold) => Comment::approved_count_for_author(pool, user.id, threshold).await?,
         };
         Ok(CommentStatus::for_new_comment(
             default, skips, approved, threshold,
@@ -1082,16 +1872,7 @@ impl ItemService {
     ///
     /// The statement's failure.
     pub async fn comment(&self, id: Uuid) -> Result<Option<CommentItem>> {
-        let row: Option<Row> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM item r WHERE r.id = $1 AND r.kind = 1 \
-             AND r.host_id IS NOT NULL AND r.thread IS NOT NULL{}",
-            crate::tenant_scope::sql_filter("r.tenant_id")
-        )))
-        .bind(id)
-        .fetch_optional(&self.inner.pool)
-        .await
-        .context("failed to read a comment")?;
-        Ok(row.map(Into::into))
+        comment_in(&self.inner.pool, id).await
     }
 
     /// Edit a comment: its subject, its body or its status, each left as it
@@ -1112,7 +1893,27 @@ impl ItemService {
         change: CommentChange,
         user: &UserContext,
     ) -> Result<Option<CommentItem>> {
-        let Some(item) = self.comment_to_write(id, "edit", user).await? else {
+        self.change_comment(id, change, true, None, user).await
+    }
+
+    /// [`Self::update_comment`], queueing `notice` with it. With `ask` false it
+    /// decides no access: the caller has, or it is the site's own write.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_comment`].
+    pub(crate) async fn change_comment(
+        &self,
+        id: Uuid,
+        change: CommentChange,
+        ask: bool,
+        notice: Option<CommentNotice<'_>>,
+        user: &UserContext,
+    ) -> Result<Option<CommentItem>> {
+        let Some(item) = self
+            .comment_to_write(id, ask.then_some("edit"), user)
+            .await?
+        else {
             return Ok(None);
         };
         let edited = |fields: &Value| {
@@ -1149,7 +1950,8 @@ impl ItemService {
             author_id: None,
             created: None,
         };
-        self.save_comment(&item, input, edited, None, user).await
+        self.save_comment(&item, input, edited, None, notice, user)
+            .await
     }
 
     /// [`Self::update`] of a comment item: the comment's own update, with the
@@ -1162,7 +1964,7 @@ impl ItemService {
         expected: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        let Some(item) = self.comment_to_write(id, "edit", user).await? else {
+        let Some(item) = self.comment_to_write(id, Some("edit"), user).await? else {
             return Ok(None);
         };
         let elsewhere = |to: Option<Uuid>| to.is_some_and(|to| to != LIVE_STAGE_ID);
@@ -1203,7 +2005,7 @@ impl ItemService {
             Some(fields)
         };
         if self
-            .save_comment(&item, input, edited, expected, user)
+            .save_comment(&item, input, edited, expected, None, user)
             .await?
             .is_none()
         {
@@ -1224,11 +2026,12 @@ impl ItemService {
     }
 
     /// The comment item `id` for a write by `user`: `None` when there is
-    /// none, refused when the comment rule denies `operation`.
+    /// none, refused when the comment rule denies `operation`; `None` for one
+    /// that is not asked.
     async fn comment_to_write(
         &self,
         id: Uuid,
-        operation: &str,
+        operation: Option<&str>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
         Self::refuse_if_too_deep()?;
@@ -1238,7 +2041,9 @@ impl ItemService {
         if !self.still_there(id).await? {
             return Ok(None);
         }
-        if !self.check_access(&item, operation, user).await? {
+        if let Some(operation) = operation
+            && !self.check_access(&item, operation, user).await?
+        {
             return Err(CommentRefused::Denied.into());
         }
         Ok(Some(item))
@@ -1248,12 +2053,14 @@ impl ItemService {
     /// status changes. `edited` makes the new fields of the stored ones, or
     /// `None` when they stay: asked for the check, and again of the locked row,
     /// so an edit builds on what another has just stored.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     async fn save_comment(
         &self,
         item: &Item,
         mut input: UpdateItem,
         edited: impl Fn(&Value) -> Option<Value>,
         expected: Option<Uuid>,
+        notice: Option<CommentNotice<'_>>,
         user: &UserContext,
     ) -> Result<Option<CommentItem>> {
         if input
@@ -1283,7 +2090,9 @@ impl ItemService {
             .await?;
         let refs = input.fields.is_some().then_some(&refs);
         if let Some(refs) = refs {
-            self.authorize_new_file_references(None, refs, user).await?;
+            let had = super::file_refs::extract_file_references(&item.fields, check.definitions());
+            self.authorize_new_file_references(Some((item.id, &had)), refs, user)
+                .await?;
         }
 
         let mut tx = self
@@ -1294,30 +2103,19 @@ impl ItemService {
             .context("failed to start a comment's update")?;
         // Before any other lock. An account that is gone is refused by the
         // foreign key of the revision the update writes.
-        hold_writer(&mut tx, user).await?;
+        hold_writer(&mut tx, user.id).await?;
         if let Some(status) = input.status {
             // Before the comment's own row, in the order every write takes.
-            let Some((host, ..)) = place_of(&mut tx, item.id).await? else {
+            if !count_status(&mut tx, item.id, status).await? {
                 return Ok(None);
-            };
-            if hold_host(&mut tx, host).await?.is_none() {
-                return Ok(None);
-            }
-            lock_counts(&mut tx, host).await?;
-            // The stored status, now that no other change of it can commit.
-            let Some((_, key, stored)) = place_of(&mut tx, item.id).await? else {
-                return Ok(None);
-            };
-            let published = CommentStatus::Published.as_i16();
-            if (stored == published) != (status == published) && above(&mut tx, host, &key).await?.1
-            {
-                let seen = 1 + visible_below(&mut tx, host, &key).await?;
-                let moved = if status == published { seen } else { -seen };
-                move_counts(&mut tx, host, moved, 0).await?;
             }
         }
         let Some(current) = Item::lock_row(&mut tx, item.id).await? else {
             return Ok(None);
+        };
+        let before = match &notice {
+            Some(_) => comment_in(&mut *tx, item.id).await?,
+            None => None,
         };
         if current.fields != item.fields {
             input.fields = fields(&current.fields);
@@ -1338,14 +2136,23 @@ impl ItemService {
         if !found {
             return Ok(None);
         }
+        let Some(saved) = comment_in(&mut *tx, item.id).await? else {
+            return Ok(None);
+        };
+        let woken = queue_notice(
+            &mut tx,
+            notice,
+            before.as_ref().map(|b| &b.comment),
+            &saved.comment,
+        )
+        .await?;
         tx.commit()
             .await
             .context("failed to commit a comment's update")?;
         self.invalidate(item.id);
-
-        let Some(saved) = self.comment(item.id).await? else {
-            return Ok(None);
-        };
+        if let Some(email) = woken {
+            email.wake();
+        }
         self.comment_written("update", "tap_comment_update", &saved.comment, user)
             .await?;
         Ok(Some(saved))
@@ -1363,7 +2170,26 @@ impl ItemService {
     /// [`CommentRefused::Denied`], or a statement's failure; nothing is
     /// deleted then.
     pub async fn delete_comment(&self, id: Uuid, user: &UserContext) -> Result<bool> {
-        if self.comment_to_write(id, "delete", user).await?.is_none() {
+        self.remove_comment(id, true, user).await
+    }
+
+    /// [`Self::delete_comment`]; with `ask` false it decides no access: the
+    /// caller has, or it is the site's own write.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete_comment`].
+    pub(crate) async fn remove_comment(
+        &self,
+        id: Uuid,
+        ask: bool,
+        user: &UserContext,
+    ) -> Result<bool> {
+        if self
+            .comment_to_write(id, ask.then_some("delete"), user)
+            .await?
+            .is_none()
+        {
             return Ok(false);
         }
         let Some(existing) = self.comment(id).await? else {
@@ -1373,68 +2199,15 @@ impl ItemService {
             .await?;
 
         let host = existing.comment.item_id;
-        let site = crate::tenant_scope::sql_filter("tenant_id");
         let mut tx = self
             .inner
             .pool
             .begin()
             .await
             .context("failed to start a comment's delete")?;
-        if hold_host(&mut tx, host).await?.is_none() {
-            return Ok(false);
-        }
-        lock_counts(&mut tx, host).await?;
-        let Some((_, key, status)) = place_of(&mut tx, id).await? else {
+        let Some(gone) = remove_in(&mut tx, host, id).await? else {
             return Ok(false);
         };
-        let seen =
-            if status == CommentStatus::Published.as_i16() && above(&mut tx, host, &key).await?.1 {
-                1 + visible_below(&mut tx, host, &key).await?
-            } else {
-                0
-            };
-        // One more than the limit is enough to know it is passed.
-        let below: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT count(*) FROM (SELECT 1 FROM item WHERE host_id = $1 \
-             AND thread > $2 AND thread < $2 || '/'{site} LIMIT $3) below"
-        )))
-        .bind(host)
-        .bind(&key)
-        .bind(DELETE_AT_ONCE)
-        .fetch_one(&mut *tx)
-        .await
-        .context("failed to size a comment's replies")?;
-        let gone: Vec<Uuid> = if below < DELETE_AT_ONCE {
-            sqlx::query_scalar(AssertSqlSafe(format!(
-                "DELETE FROM item WHERE host_id = $1 AND kind = 1 \
-                 AND thread >= $2 AND thread < $2 || '/'{site} RETURNING id"
-            )))
-            .bind(host)
-            .bind(&key)
-            .fetch_all(&mut *tx)
-            .await
-            .context("failed to delete a comment and its replies")?
-        } else {
-            sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM item WHERE id = $1{site}"
-            )))
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to delete a comment")?;
-            crate::host::enqueue_kernel_job(
-                &mut *tx,
-                QUEUE_PLUGIN,
-                QUEUE_NAME,
-                &serde_json::to_value(DeleteJob { host, key })?,
-                0,
-                0,
-            )
-            .await
-            .context("failed to queue the delete of a comment's replies")?;
-            vec![id]
-        };
-        move_counts(&mut tx, host, -seen, -(gone.len() as i64)).await?;
         tx.commit()
             .await
             .context("failed to commit a comment's delete")?;
@@ -1709,6 +2482,75 @@ mod tests {
         ];
         assert_eq!(count(Visible::default(), &thread), 4);
         assert_eq!(count(Visible::under("11"), &thread[1..5]), 2);
+    }
+
+    #[test]
+    fn a_cursor_reads_back_from_its_address() {
+        let id = Uuid::now_v7();
+        let root = |root: &str, last: &str| ThreadCursor::Root {
+            root: root.to_string(),
+            last: last.to_string(),
+        };
+        let date = ThreadCursor::Date { created: -5, id };
+        let flat = ThreadOrder::Flat { newest_first: true };
+        for (order, cursor, text) in [
+            (
+                ThreadOrder::OldestFirst,
+                ThreadCursor::Key("1a.11/".into()),
+                "1a.11/".to_string(),
+            ),
+            (
+                ThreadOrder::NewestFirst,
+                root("1a", "1a.11"),
+                "1a.11".to_string(),
+            ),
+            (
+                ThreadOrder::NewestFirst,
+                root("1a", "19/"),
+                "1a~19/".to_string(),
+            ),
+            (flat, date, format!("-5-{}", id.simple())),
+        ] {
+            assert_eq!(cursor.to_param(), text);
+            assert_eq!(ThreadCursor::from_param(order, &text), Some(cursor));
+        }
+        for order in [ThreadOrder::OldestFirst, ThreadOrder::NewestFirst, flat] {
+            for not in ["", "1A", "%", "1a' OR", "~", &"1".repeat(MAX_MOVED_KEY + 2)] {
+                assert_eq!(ThreadCursor::from_param(order, not), None, "{not}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_starts_at_a_comment_has_it_first() {
+        for (key, sibling_below) in [
+            ("11", "10"),
+            ("210", "1z.1z"),
+            ("1a.11", "1a"),
+            ("1a.210", "1a.1z.11"),
+        ] {
+            let comment: CommentItem = Row {
+                id: Uuid::now_v7(),
+                host_id: Uuid::nil(),
+                author_id: Uuid::nil(),
+                title: String::new(),
+                fields: json!({}),
+                status: 1,
+                created: 7,
+                changed: 7,
+                thread: key.to_string(),
+                total: None,
+            }
+            .into();
+            let ThreadCursor::Key(before) = cursor_before(ThreadOrder::OldestFirst, &comment)
+            else {
+                panic!("a key");
+            };
+            assert!(
+                before.as_str() < key && sibling_below < before.as_str(),
+                "{before} {key}"
+            );
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ async fn item(app: &TestApp, item_type: &str) -> Uuid {
         .id;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(id)
             .execute(&pool)
             .await;
@@ -108,7 +108,7 @@ async fn member(app: &TestApp) -> (String, Uuid) {
         .expect("find user");
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE author_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_BY)
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -129,20 +129,12 @@ async fn member(app: &TestApp) -> (String, Uuid) {
 
 /// A published comment written at `created`, its body `body`.
 async fn comment_at(app: &TestApp, item_id: Uuid, author: Uuid, created: i64, body: &str) -> Uuid {
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, status, created, changed) \
-         VALUES ($1, $2, NULL, $3, $4, 'plain_text', 1, $5, $5)",
-    )
-    .bind(id)
-    .bind(item_id)
-    .bind(author)
-    .bind(body)
-    .bind(created)
-    .execute(&app.db)
+    common::comments::Seed {
+        created,
+        ..common::comments::Seed::new(item_id, author, body)
+    }
+    .store(&app.db)
     .await
-    .expect("insert comment");
-    id
 }
 
 async fn page(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {

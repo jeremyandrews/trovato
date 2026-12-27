@@ -448,19 +448,13 @@ async fn seed_every_status(app: &TestApp, author: Uuid) {
     let item_id = item(app, &format!("Unpublished {tag}"), author).await;
     let now = chrono::Utc::now().timestamp();
     // Deleted with its item.
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, author_id, body, status, created, changed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $6)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(item_id)
-    .bind(author)
-    .bind(format!("Waiting {tag}"))
-    .bind(trovato_kernel::models::comment::CommentStatus::Pending.as_i16())
-    .bind(now)
-    .execute(&app.db)
-    .await
-    .unwrap();
+    common::comments::Seed {
+        status: trovato_kernel::models::comment::CommentStatus::Pending.as_i16(),
+        created: now,
+        ..common::comments::Seed::new(item_id, author, &format!("Waiting {tag}"))
+    }
+    .store(&app.db)
+    .await;
     let (blocked, _) = common::user_holding(app, "dbblocked", &["access content"]).await;
     forget(app, blocked);
     sqlx::query("UPDATE users SET status = 0 WHERE id = $1")

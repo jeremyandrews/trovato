@@ -87,7 +87,7 @@ async fn person(app: &TestApp, label: &str) -> Uuid {
     let pool = app.db.clone();
     defer_cleanup(move || async move {
         for sql in [
-            "DELETE FROM comment WHERE author_id = $1",
+            common::comments::REMOVE_BY,
             "DELETE FROM item WHERE author_id = $1",
             "DELETE FROM users WHERE id = $1",
         ] {

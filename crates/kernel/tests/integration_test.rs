@@ -4543,7 +4543,7 @@ fn e2e_api_comment_crud() {
         assert_eq!(delete_response.status(), StatusCode::OK);
 
         // Cleanup
-        sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        sqlx::query(common::comments::REMOVE_ON)
             .bind(item_id)
             .execute(&app.db)
             .await
@@ -4633,7 +4633,7 @@ fn e2e_api_comment_validation() {
                 &cookies,
             )
             .await;
-        assert_eq!(empty_response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(empty_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         // Cleanup
         sqlx::query("DELETE FROM item WHERE id = $1")

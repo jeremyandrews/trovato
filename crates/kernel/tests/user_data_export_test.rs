@@ -75,18 +75,12 @@ async fn seed_author(app: &TestApp, label: &str) -> Author {
     .expect("insert item");
 
     let comment_body = format!("Comment by {username}");
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, status, \
-         created, changed) VALUES ($1, $2, NULL, $3, $4, 'plain_text', 1, $5, $5)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(item_id)
-    .bind(id)
-    .bind(&comment_body)
-    .bind(now)
-    .execute(&app.db)
-    .await
-    .expect("insert comment");
+    common::comments::Seed {
+        created: now,
+        ..common::comments::Seed::new(item_id, id, &comment_body)
+    }
+    .store(&app.db)
+    .await;
 
     // A session index entry. The registry is normally written by the session
     // middleware, which needs a ConnectInfo the oneshot test transport does not
@@ -128,7 +122,7 @@ async fn cleanup_owner(state: &trovato_kernel::state::AppState, id: Uuid) {
         .unwrap();
     for query in [
         "DELETE FROM file_managed WHERE owner_id=$1",
-        "DELETE FROM comment WHERE author_id=$1",
+        common::comments::REMOVE_BY,
         "DELETE FROM item WHERE author_id=$1",
         "DELETE FROM users WHERE id=$1",
     ] {

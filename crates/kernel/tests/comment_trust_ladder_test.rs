@@ -313,7 +313,7 @@ fn comments_awaiting_review_or_marked_spam_earn_no_trust() {
         }
 
         assert_eq!(
-            Comment::approved_count_for_author(&app.db, user_id)
+            Comment::approved_count_for_author(&app.db, user_id, 3)
                 .await
                 .expect("count"),
             0,
@@ -350,19 +350,17 @@ fn approval_is_what_advances_an_account() {
         );
 
         // A moderator approves the comment that was just held.
-        let held = app
-            .state
-            .comments()
-            .list_by_status(CommentStatus::Pending.as_i16(), 200, 0)
-            .await
-            .expect("list pending")
-            .into_iter()
-            .find(|c| c.author_id == user_id)
-            .expect("the held comment");
+        let held: Uuid =
+            sqlx::query_scalar("SELECT id FROM comment WHERE author_id = $1 AND status = $2")
+                .bind(user_id)
+                .bind(CommentStatus::Pending.as_i16())
+                .fetch_one(&app.db)
+                .await
+                .expect("the held comment");
         app.state
             .comments()
             .update(
-                held.id,
+                held,
                 UpdateComment {
                     body: None,
                     body_format: None,

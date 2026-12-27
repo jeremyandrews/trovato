@@ -44,9 +44,11 @@ fn every_user_column_has_an_erasure_rule() {
             .await
             .expect("stock plugin schema");
         }
+        // Tables alone: a view, as `comment` is, keeps nothing of its own.
         let columns: Vec<String> = sqlx::query_scalar(
             "SELECT c.table_name || '.' || c.column_name FROM information_schema.columns c
-             WHERE c.table_schema = 'public' AND (
+             JOIN information_schema.tables t USING (table_schema, table_name)
+             WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE' AND (
                 c.column_name IN ('user_id','author_id','owner_id','actor_id','uid','created_by',
                                   'updated_by','deleted_by','locked_by','recipient','mail','email')
                 OR EXISTS (

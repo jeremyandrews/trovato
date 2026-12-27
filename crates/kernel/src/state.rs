@@ -1914,9 +1914,7 @@ impl AppState {
         if enabled_set.contains("trovato_comments") {
             let _ = comments.set(Arc::new(services::comment::CommentService::new(
                 db.clone(),
-                tap_dispatcher.clone(),
                 tap_services.clone(),
-                audit_trail.clone(),
             )));
         }
 
@@ -3124,9 +3122,7 @@ impl AppState {
             .comments
             .set(Arc::new(services::comment::CommentService::new(
                 self.inner.db.clone(),
-                self.inner.tap_dispatcher.clone(),
                 self.inner.tap_services.clone(),
-                self.inner.audit_trail.clone(),
             )));
     }
 

@@ -18,6 +18,7 @@
 #![allow(dead_code)]
 
 pub mod background_flood;
+pub mod comments;
 pub mod import_fixture;
 pub mod migrated_db;
 pub mod own_site;
@@ -1533,6 +1534,13 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
     let db = app.db.clone();
     let handle = shared_runtime_handle();
 
+    // One at a time in this process: every caller that waits below holds a
+    // connection of the pool, and the migration needs one more of the same pool.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     std::thread::spawn(move || {
         handle.block_on(async move {
             // Held for the length of the transaction; the migration runs on its
@@ -1801,6 +1809,9 @@ pub fn item_service_with_ref_plugin(pool: PgPool) -> trovato_kernel::content::It
     use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
     use trovato_kernel::tap::{RequestServices, TapDispatcher, TapRegistry};
 
+    // The HTTP client below takes the process default TLS provider, and these
+    // tests start no app that installs it.
+    trovato_kernel::tls::install_crypto_provider();
     let name = "trovato_field_access_ref";
     let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
     runtime
