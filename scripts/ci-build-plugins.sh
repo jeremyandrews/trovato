@@ -50,6 +50,7 @@ PLUGINS=(
   test_queue_owner
   test_queue_sender
   test_item_writer
+  test_item_taps
   test_site_queries
   test_item_deny
   test_item_access_facts
