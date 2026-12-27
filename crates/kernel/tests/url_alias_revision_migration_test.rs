@@ -100,30 +100,59 @@ async fn rows(pool: &PgPool) -> Vec<Row> {
 }
 
 /// What each address answers, on Live and in the stage, in each language.
-async fn answers(pool: &PgPool, aliases: &[String]) -> Vec<(String, Uuid, String, Option<String>)> {
+type Answers = Vec<(String, Uuid, String, Option<String>)>;
+
+/// [`Answers`] as the previous release read them: one stage at a time, the
+/// stage's rows and then Live's when the stage has none (its
+/// `UrlAlias::resolve_path` and the middleware's fallback, verbatim).
+async fn answers_before(pool: &PgPool, aliases: &[String]) -> Answers {
+    let previous = |stage: Uuid, alias: String, language: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT a.source FROM url_alias a \
+                 WHERE (a.alias = ANY($1) OR lower(a.alias) = lower($2)) AND a.stage_id = $4 \
+                 ORDER BY (a.alias = ANY($1)) DESC, \
+                          CASE WHEN a.language = $3 THEN 0 WHEN a.language = 'en' THEN 1 ELSE 2 END, \
+                          a.created DESC, a.id DESC LIMIT 1",
+            )
+            .bind(vec![alias.clone()])
+            .bind(&alias)
+            .bind(language)
+            .bind(stage)
+            .fetch_optional(&pool)
+            .await
+            .expect("resolve as the previous release did")
+        }
+    };
     let stage = Uuid::parse_str(STAGE).unwrap();
     let mut out = Vec::new();
     for alias in aliases {
         for on in [LIVE_STAGE_ID, stage] {
             for language in ["en", "es"] {
-                let found = if on == LIVE_STAGE_ID {
-                    UrlAlias::resolve_path(pool, &[alias.as_str()], on, language)
-                        .await
-                        .expect("resolve on Live")
-                } else {
-                    // The stage first, then Live, as the middleware reads.
-                    match UrlAlias::resolve_path(pool, &[alias.as_str()], on, language)
-                        .await
-                        .expect("resolve in the stage")
-                    {
-                        Some(found) => Some(found),
-                        None => {
-                            UrlAlias::resolve_path(pool, &[alias.as_str()], LIVE_STAGE_ID, language)
-                                .await
-                                .expect("resolve on Live")
-                        }
-                    }
-                };
+                let mut found = previous(on, alias.clone(), language).await;
+                if found.is_none() && on != LIVE_STAGE_ID {
+                    found = previous(LIVE_STAGE_ID, alias.clone(), language).await;
+                }
+                out.push((alias.clone(), on, language.to_string(), found));
+            }
+        }
+    }
+    out
+}
+
+/// [`Answers`] as this release reads them: one lookup, which in a stage
+/// reads the stage's rows and Live's as the stage sees them, as the
+/// middleware now does (no second lookup).
+async fn answers_after(pool: &PgPool, aliases: &[String]) -> Answers {
+    let stage = Uuid::parse_str(STAGE).unwrap();
+    let mut out = Vec::new();
+    for alias in aliases {
+        for on in [LIVE_STAGE_ID, stage] {
+            for language in ["en", "es"] {
+                let found = UrlAlias::resolve_path(pool, &[alias.as_str()], on, language)
+                    .await
+                    .expect("resolve");
                 out.push((
                     alias.clone(),
                     on,
@@ -195,6 +224,12 @@ async fn run(database: &str) {
              ('eeeeeeee-0000-7000-8000-000000000009', '/item/{}', '/gone', 'en', '{LIVE_STAGE_ID}', 10, 10)",
             Uuid::nil()
         ),
+        // The stage removes A's extra address (a deletion record of its
+        // Live row, as the stage screens made before this part).
+        format!(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+             VALUES ('{STAGE}', 'url_alias', 'eeeeeeee-0000-7000-8000-000000000002', 30)"
+        ),
     ];
     for sql in &seed {
         sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
@@ -221,7 +256,7 @@ async fn run(database: &str) {
     )
     .await;
     let aliases: Vec<String> = before.iter().map(|r| r.2.clone()).collect();
-    let answered = answers(&pool, &aliases).await;
+    let answered = answers_before(&pool, &aliases).await;
 
     migrator_before(None)
         .await
@@ -239,9 +274,22 @@ async fn run(database: &str) {
         versions_before,
         "a row's version is what a record made before the upgrade holds"
     );
+    // Every address answers as it did, but one: in the stage, the Live
+    // address the stage removed no longer answers there (it answered
+    // before only because a stage miss fell back to Live). On Live it
+    // answers as it did.
+    let expected: Answers = answered
+        .iter()
+        .cloned()
+        .map(|(alias, on, language, found)| {
+            let removed = alias == "/a-extra" && on != LIVE_STAGE_ID;
+            (alias, on, language, if removed { None } else { found })
+        })
+        .collect();
+    assert_ne!(expected, answered, "the fixture has the removal");
     assert_eq!(
-        answers(&pool, &aliases).await,
-        answered,
+        answers_after(&pool, &aliases).await,
+        expected,
         "every address answers as it did"
     );
 
@@ -361,4 +409,29 @@ async fn run(database: &str) {
     .execute(&pool)
     .await;
     assert!(taken.is_err(), "the stage's address is claimed");
+
+    // When Live's holder of the conflict's `/c` moves off it, the stage's row
+    // of D takes the claim over: the address stays held, and no third item
+    // takes it on Live meanwhile.
+    sqlx::query(
+        "UPDATE url_alias SET alias = '/c-moved' WHERE id = 'eeeeeeee-0000-7000-8000-000000000006'",
+    )
+    .execute(&pool)
+    .await
+    .expect("C moves off /c");
+    let holder: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT item_id, stage_id FROM item_unique WHERE item_type = '*' \
+         AND field = 'alias:en' AND value_key = 'v:/c'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the claim of /c");
+    assert_eq!(holder, vec![(id(D), Some(id(STAGE)))]);
+    let third = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
+         VALUES (gen_random_uuid(), '/item/{B}', '/c', 'en', '{LIVE_STAGE_ID}', 40, 40)"
+    )))
+    .execute(&pool)
+    .await;
+    assert!(third.is_err(), "the stage's /c stays claimed");
 }
