@@ -867,8 +867,17 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
         !report.ready(),
         "the previous binary must refuse this schema"
     );
-    // Every migration of the move, and the one that drops the old tables.
-    assert_eq!(report.problems().len(), 4, "{:?}", report.problems());
+    // Every migration of the move, and the one that drops the old tables; later
+    // incompatible ones are other changes' own.
+    let of_files = report
+        .problems()
+        .iter()
+        .filter(|problem| {
+            problem.contains("incompatible files into media")
+                || problem.contains("incompatible drop file reference")
+        })
+        .count();
+    assert_eq!(of_files, 4, "{:?}", report.problems());
     drop(conn);
 
     // What a visitor could read through the page they still can, whatever the

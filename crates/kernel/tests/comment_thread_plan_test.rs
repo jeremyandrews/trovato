@@ -205,5 +205,22 @@ fn a_page_of_a_hundred_thousand_replies_reads_one_page() {
             format!("{replied}.{}", comment_kind::segment(50))
         );
         assert_eq!(second.comments.len(), PAGE);
+
+        // Comments held back are left out by the database: a page returns the
+        // ones a visitor sees, however many are not.
+        sqlx::query("UPDATE item SET status = 2 WHERE host_id = $1 AND thread <> ALL($2)")
+            .bind(quiet)
+            .bind(&quiet_keys[..3])
+            .execute(pool)
+            .await
+            .expect("hold the others back");
+        for order in [
+            ThreadOrder::OldestFirst,
+            newest,
+            ThreadOrder::Flat { newest_first: true },
+        ] {
+            let plan = explain(pool, quiet, order, None, PAGE as i64).await;
+            assert_eq!(plan[0]["Plan"]["Actual Rows"], 3.0, "{order:?}: {plan:#}");
+        }
     });
 }

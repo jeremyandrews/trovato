@@ -34,7 +34,8 @@ use trovato_kernel::plugin::{DbPolicy, PluginConfig, PluginInfo, PluginRuntime, 
 use trovato_kernel::tap::{RequestState, TapDispatcher, TapRegistry, UserContext};
 use trovato_kernel::tenant_scope::{self, Scope};
 use trovato_sdk::host_errors::{
-    ERR_DB_GUARD_UNMATCHED, ERR_ITEM_ACCESS_DENIED, ERR_PARAM_DESERIALIZE, ERR_TABLE_NOT_DECLARED,
+    ERR_DB_GUARD_UNMATCHED, ERR_ITEM_ACCESS_DENIED, ERR_PARAM_DESERIALIZE, ERR_SQL_FAILED,
+    ERR_TABLE_NOT_DECLARED,
 };
 use uuid::Uuid;
 use wasmtime::{Engine, Linker, Module, Store};
@@ -397,7 +398,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> Site {
              (SELECT id FROM config_revision WHERE tenant_id = $1)",
             "DELETE FROM config_revision WHERE tenant_id = $1",
             "DELETE FROM site_config WHERE tenant_id = $1",
-            "DELETE FROM comment WHERE tenant_id = $1",
+            common::comments::REMOVE_OF_SITE,
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
@@ -487,7 +488,7 @@ async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid) -> Uuid
             .bind(id)
             .execute(&db)
             .await;
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(id)
             .execute(&db)
             .await;
@@ -503,22 +504,13 @@ async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid) -> Uuid
 async fn comment_on(app: &TestApp, tenant: Uuid, item: Uuid, body: &str, author: Uuid) -> Uuid {
     // Content names an author of its own site.
     let author = app.account_on(tenant, author).await;
-    let id = Uuid::now_v7();
-    let now = chrono::Utc::now().timestamp();
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, author_id, body, status, created, changed, tenant_id) \
-         VALUES ($1, $2, $3, $4, 2, $5, $5, $6)",
-    )
-    .bind(id)
-    .bind(item)
-    .bind(author)
-    .bind(body)
-    .bind(now)
-    .bind(tenant)
-    .execute(&app.db)
+    common::comments::Seed {
+        format: "filtered_html",
+        status: 2,
+        ..common::comments::Seed::new(item, author, body)
+    }
+    .store(&app.db)
     .await
-    .expect("insert comment");
-    id
 }
 
 async fn comment_status(app: &TestApp, id: Uuid) -> i16 {
@@ -857,6 +849,7 @@ fn on_a_site_host_kernel_per_site_tables_answer_only_that_site() {
             "B's comment is not A's to change: {theirs:?}"
         );
         assert_eq!(comment_status(app, comment_b).await, 2);
+        // Its own comment is only read by this name: comments are items.
         let ours = on_a
             .update(
                 "comment",
@@ -864,8 +857,21 @@ fn on_a_site_host_kernel_per_site_tables_answer_only_that_site() {
                 json!({"id": comment_a.to_string()}),
             )
             .await;
-        assert_eq!(ours.code, 1, "A's own comment changes: {ours:?}");
-        assert_eq!(comment_status(app, comment_a).await, 1);
+        assert_eq!(ours.code, i64::from(ERR_SQL_FAILED), "{ours:?}");
+        assert_eq!(comment_status(app, comment_a).await, 2);
+        for (item, changed) in [(item_b, 0), (item_a, 1)] {
+            let answer = on_a
+                .update(
+                    "item",
+                    json!({"sticky": 1}),
+                    json!({"id": item.to_string()}),
+                )
+                .await;
+            assert_eq!(
+                answer.code, changed,
+                "only A's own item changes: {answer:?}"
+            );
+        }
 
         // Nor can an insert put a row on B, or a delete reach B's.
         let gone = on_a
@@ -986,32 +992,47 @@ fn on_a_site_host_network_rows_are_read_but_never_written() {
 
 // ── The in tree plugins ────────────────────────────────────────────────
 
-/// `trovato_spam`'s verdict write, the structured compare and set it makes
-/// under its own manifest, lands on A's comment and never on B's.
+/// `trovato_spam`'s verdict, a save of the item service by the site's `system`
+/// account that names the revision it read, lands on A's comment on A's host,
+/// and there it can neither read nor save B's.
 #[test]
-fn spams_comment_update_works_on_a_site_host_and_touches_only_that_site() {
+fn spams_verdict_works_on_a_site_host_and_touches_only_that_site() {
     run_test(async {
         let app = host_app();
+        // What enabling the plugin runs, for the sites of the test too.
         let (a, b, author) = two_sites(app).await;
+        sqlx::raw_sql(include_str!(
+            "../../../plugins/trovato_spam/migrations/001_system_moderates_comments.sql"
+        ))
+        .execute(&app.db)
+        .await
+        .expect("the plugin's migration");
+        app.state.permissions().invalidate_all();
         let title = format!("bg54a spam {}", Uuid::now_v7().simple());
         let item_a = item_on(app, a.id, &title, author).await;
         let item_b = item_on(app, b.id, &title, author).await;
         let comment_a = comment_on(app, a.id, item_a, "pending on A", author).await;
         let comment_b = comment_on(app, b.id, item_b, "pending on B", author).await;
-        let spam_on_a = Calls {
-            app,
-            scope: Some(on_host_of(a.id)),
-            plugin: "trovato_spam",
+        let revision_of = |id: Uuid| {
+            sqlx::query_scalar::<_, Uuid>("SELECT current_revision_id FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
         };
-        for (comment, expected) in [(comment_b, 0), (comment_a, 1)] {
-            let verdict = spam_on_a
-                .update(
-                    "comment",
-                    json!({"status": 1}),
-                    json!({"id": comment.to_string(), "status": 2}),
-                )
-                .await;
-            assert_eq!(verdict.code, expected, "{verdict:?}");
+        for (comment, saved) in [(comment_b, false), (comment_a, true)] {
+            let revision = revision_of(comment).await.expect("its revision");
+            let (seen, answer) = trovato_kernel::tenant_scope::scope(on_host_of(a.id), async {
+                let system = common::system_context(&app.db).await;
+                let items = app.state.items();
+                let seen = items.load(comment).await.expect("read").is_some();
+                let publish = serde_json::from_value(json!({"status": 1})).unwrap();
+                let answer = items
+                    .update_expecting(comment, publish, revision, &system)
+                    .await;
+                (seen, answer)
+            })
+            .await;
+            assert_eq!(seen, saved, "A's host reads its own comments");
+            assert_eq!(matches!(answer, Ok(Some(_))), saved, "{answer:?}");
         }
         assert_eq!(comment_status(app, comment_a).await, 1);
         assert_eq!(comment_status(app, comment_b).await, 2);

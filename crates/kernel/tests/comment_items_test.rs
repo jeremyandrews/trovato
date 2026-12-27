@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Comments as items (BG11 part 8): `ItemService` creates, edits, deletes and
 //! reads a thread of comments stored as items of kind `comment`, with the
-//! rules the `comment` table's routes hold today.
+//! rules of comments.
 //!
 //! These tests write through `ItemService` and read rows, keys and counts back
-//! with SQL. The routes still use the `comment` table, so no test here goes
-//! through a comment route; the ones that serve a page show that a comment
-//! item is on none of them. The plans of the reads are in
+//! with SQL, and none goes through a comment route: the `comment_*_test.rs` files
+//! beside this one do. The ones that serve a page show that a comment is on none
+//! as an item of its own. The plans of the reads are in
 //! `comment_thread_plan_test`.
 //!
 //! Every host type here is named `bg11p8_…`; a test removes its hosts when it
@@ -1662,12 +1662,16 @@ fn the_counts_follow_a_deleted_host_and_an_erased_account() {
                 .await
                 .expect("erase the account")
         );
-        assert!(items.comment(mine.comment.id).await.unwrap().is_none());
-        // The answer is still stored, under a comment that is gone: unseen.
-        assert_eq!(counts(app, h).await, (1, 2));
+        // What was answered keeps its place, with nothing it said.
+        let kept = items.comment(mine.comment.id).await.unwrap();
+        let kept = kept.expect("a tombstone").comment;
+        assert!(kept.tombstone);
+        assert_eq!(kept.body, "");
+        assert_eq!(kept.author_id, common::deleted_user_id(&app.db).await);
+        assert_eq!(counts(app, h).await, (3, 3));
         assert_eq!(
             bodies(app, h, ThreadOrder::OldestFirst, 10).await,
-            ["another"]
+            ["", "an answer", "another"]
         );
 
         assert!(items.delete(h, &admin()).await.expect("delete the host"));
@@ -2228,5 +2232,161 @@ fn a_status_expecting_a_revision_is_stored_over_that_revision_alone() {
             .expect("the comment");
         assert_eq!(saved.status, 3);
         assert_eq!(counts(app, h).await, (0, 1));
+    });
+}
+
+/// A picture `owner` uploaded and nothing else uses, so nobody else may view
+/// it; the text of a comment that shows it. Removed when the test ends.
+async fn private_picture(app: &TestApp, owner: Uuid) -> String {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+         created, changed) VALUES ($1, $2, 'a.png', $3, 'image/png', 1, 1, 1, 1)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(format!("local://bg11p9/{id}.png"))
+    .execute(&app.db)
+    .await
+    .expect("insert the file");
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    format!("<img src=\"/files/bg11p9/{id}.png\">")
+}
+
+/// Whoever may edit a comment saves it with the files it named before, though
+/// they may not view them; a file they add is asked about.
+#[test]
+fn a_comment_keeps_its_files_through_an_edit() {
+    run_test(async {
+        let app = shared_app().await;
+        DEFAULT_STATUS.hold_shared().await;
+        let (writer, moderator) = (account(app).await, account(app).await);
+        let h = host(app).await;
+        let (named, other) = (
+            private_picture(app, writer).await,
+            private_picture(app, writer).await,
+        );
+        let items = app.state.items();
+        let posted = items
+            .create_comment(
+                said(h, None, &format!("Look {named}")),
+                &holder(writer, &["access content", "post comments"]),
+            )
+            .await
+            .expect("post one's own picture");
+        let moderator = holder(moderator, &["access content", "administer comments"]);
+        let edit = async |body: String| {
+            items
+                .update_comment(
+                    posted.comment.id,
+                    CommentChange {
+                        body: Some(body),
+                        ..CommentChange::default()
+                    },
+                    &moderator,
+                )
+                .await
+        };
+        let saved = edit(format!("Look at this {named}"))
+            .await
+            .expect("the file was there before")
+            .expect("the comment");
+        assert!(saved.comment.body.contains("Look at this"));
+        let refused = edit(format!("{named} {other}")).await.unwrap_err();
+        assert!(
+            refused
+                .downcast_ref::<trovato_kernel::content::WriteDenied>()
+                .is_some(),
+            "{refused}"
+        );
+    });
+}
+
+/// A page of a thread with thousands of comments held back shows what a visitor
+/// sees and has no next one. That its statement leaves them out is
+/// `comment_thread_plan_test`'s to say.
+#[test]
+fn a_page_reads_none_of_the_comments_held_back() {
+    run_test(async {
+        let app = shared_app().await;
+        let h = host(app).await;
+        let mut seen = Vec::new();
+        for n in 0..2 {
+            seen.push(post(app, h, None, &format!("seen {n}")).await);
+        }
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
+             sticky, fields, language, tenant_id, host_id, thread, kind) \
+             SELECT gen_random_uuid(), 'comment', 'held', $2, 2, 1, 1, 0, 0, '{}', 'en', \
+             h.tenant_id, h.id, k, 1 FROM item h, unnest($3::text[]) k WHERE h.id = $1",
+        )
+        .bind(h)
+        .bind(Uuid::nil())
+        .bind((10..3_010).map(comment_kind::segment).collect::<Vec<_>>())
+        .execute(&app.db)
+        .await
+        .expect("seed the comments held back");
+        let last = post(app, h, None, "seen last").await;
+        let mut expected = vec![seen[0].comment.id, seen[1].comment.id, last.comment.id];
+        for order in [
+            ThreadOrder::OldestFirst,
+            ThreadOrder::Flat {
+                newest_first: false,
+            },
+            ThreadOrder::NewestFirst,
+        ] {
+            if order == ThreadOrder::NewestFirst {
+                expected.reverse();
+            }
+            let page = comment_kind::read_thread(&app.db, h, order, None, 50)
+                .await
+                .unwrap();
+            let ids: Vec<Uuid> = page.comments.iter().map(|c| c.comment.id).collect();
+            assert_eq!(ids, expected, "{order:?}");
+            assert!(page.next.is_none());
+        }
+    });
+}
+
+/// A comment past the last numbered page is still found: its page starts at
+/// it and has no number.
+#[test]
+fn a_comment_past_the_numbered_pages_has_a_page() {
+    run_test(async {
+        let app = shared_app().await;
+        let h = host(app).await;
+        let mut ids = Vec::new();
+        for n in 0..7 {
+            ids.push(post(app, h, None, &format!("n{n}")).await.comment.id);
+        }
+        for order in [ThreadOrder::OldestFirst, ThreadOrder::NewestFirst] {
+            if order == ThreadOrder::NewestFirst {
+                ids.reverse();
+            }
+            for (at, id) in ids.iter().enumerate() {
+                let page = comment_kind::page_of_comment(&app.db, h, order, 2, *id, 2)
+                    .await
+                    .unwrap()
+                    .expect("it is seen");
+                assert_eq!(
+                    page.number,
+                    (at < 4).then_some(at / 2 + 1),
+                    "{order:?} {at}"
+                );
+                let read = comment_kind::read_thread(&app.db, h, order, page.start.as_ref(), 2)
+                    .await
+                    .unwrap();
+                assert!(
+                    read.comments.iter().any(|c| c.comment.id == *id),
+                    "{order:?} {at}"
+                );
+            }
+        }
     });
 }

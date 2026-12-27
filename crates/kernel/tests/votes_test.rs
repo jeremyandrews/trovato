@@ -567,7 +567,7 @@ fn comments_take_votes_only_as_their_item_may_be_viewed() {
         assert!(matches!(r, Err(VoteError::NotFound(_))), "{r:?}");
 
         // Deleting the comment takes its votes and aggregate.
-        sqlx::query("DELETE FROM comment WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE id = $1")
             .bind(comment)
             .execute(&app.db)
             .await
@@ -851,7 +851,10 @@ fn the_example_gathers_compile_to_one_join_per_target() {
     println!("top rated:\n{top}\n");
     assert_eq!(
         top,
-        "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+        "SELECT \"item\".*, COALESCE((SELECT \"_n\".\"value\" FROM \"item_aggregate\" AS \"_n\" WHERE \
+         \"_n\".\"name\" = 'comments' AND \"_n\".\"key\" = CAST(\"item\".\"id\" AS text) AND \
+         \"_n\".\"scope\" = 'public'), 0) AS \"comment_count\", \
+         \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
          \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
          \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
          AND \"r\".\"kind\" = 'rating' AND \"r\".\"target_type\" = 'item' \
@@ -870,7 +873,10 @@ fn the_example_gathers_compile_to_one_join_per_target() {
     println!("most reacted:\n{most}\n");
     assert_eq!(
         most,
-        "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+        "SELECT \"item\".*, COALESCE((SELECT \"_n\".\"value\" FROM \"item_aggregate\" AS \"_n\" WHERE \
+         \"_n\".\"name\" = 'comments' AND \"_n\".\"key\" = CAST(\"item\".\"id\" AS text) AND \
+         \"_n\".\"scope\" = 'public'), 0) AS \"comment_count\", \
+         \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
          \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
          \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
          AND \"r\".\"kind\" = 'reactions' AND \"r\".\"target_type\" = 'item' \

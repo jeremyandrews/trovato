@@ -257,7 +257,7 @@ async fn commented_item(app: &TestApp, author: Uuid, tag: &str) -> Uuid {
     .unwrap();
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(item_id)
             .execute(&pool)
             .await;
@@ -277,20 +277,14 @@ async fn comment(
     status: i16,
     created: i64,
 ) {
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, author_id, subject, body, body_format, status, \
-         created, changed) VALUES ($1, $2, $3, $4, $5, 'plain_text', $6, $7, $7)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(item)
-    .bind(author)
-    .bind(subject)
-    .bind(format!("The body of {subject}"))
-    .bind(status)
-    .bind(created)
-    .execute(&app.db)
-    .await
-    .unwrap();
+    common::comments::Seed {
+        subject,
+        status,
+        created,
+        ..common::comments::Seed::new(item, author, &format!("The body of {subject}"))
+    }
+    .store(&app.db)
+    .await;
 }
 
 #[test]
@@ -314,7 +308,7 @@ fn comments_filter_sort_page_and_empty_states() {
             .unwrap();
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM comment WHERE author_id = $1")
+            let _ = sqlx::query(common::comments::REMOVE_BY)
                 .bind(writer_id)
                 .execute(&pool)
                 .await;
@@ -375,20 +369,15 @@ fn comments_filter_sort_page_and_empty_states() {
         assert!(html.contains("No comments match this filter."));
         assert!(html.contains(r#"href="/admin/content/comments""#));
 
-        sqlx::query(
-            "INSERT INTO comment (id, item_id, author_id, subject, body, body_format, status, \
-             created, changed) \
-             SELECT gen_random_uuid(), $1, $2, $3 || '-many-' || g, 'Many', 'plain_text', 1, \
-                    $4 - 1000 - g, $4 - 1000 - g \
-             FROM generate_series(1, 51) g",
-        )
-        .bind(item)
-        .bind(admin_id)
-        .bind(&tag)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        for g in 1..=51 {
+            common::comments::Seed {
+                subject: &format!("{tag}-many-{g}"),
+                created: now - 1000 - g,
+                ..common::comments::Seed::new(item, admin_id, "Many")
+            }
+            .store(&app.db)
+            .await;
+        }
         let (_, html) = get(
             app,
             &cookies,

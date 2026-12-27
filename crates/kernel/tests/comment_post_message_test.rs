@@ -72,7 +72,7 @@ async fn item(app: &TestApp, item_type: &str) -> Uuid {
         .id;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(id)
             .execute(&pool)
             .await;
@@ -100,7 +100,7 @@ async fn member(app: &TestApp) -> (String, Uuid) {
         .expect("find user");
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE author_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_BY)
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -120,20 +120,13 @@ async fn member(app: &TestApp) -> (String, Uuid) {
 }
 
 async fn comment_at(app: &TestApp, item_id: Uuid, author: Uuid, created: i64, status: i16) -> Uuid {
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, author_id, body, body_format, status, created, changed) \
-         VALUES ($1, $2, $3, 'Earlier', 'plain_text', $4, $5, $5)",
-    )
-    .bind(id)
-    .bind(item_id)
-    .bind(author)
-    .bind(status)
-    .bind(created)
-    .execute(&app.db)
+    common::comments::Seed {
+        status,
+        created,
+        ..common::comments::Seed::new(item_id, author, "Earlier")
+    }
+    .store(&app.db)
     .await
-    .expect("insert comment");
-    id
 }
 
 /// Post as comment-post.js does: JSON, the head's CSRF token in the header.
@@ -209,7 +202,7 @@ fn a_posted_comment_lands_on_its_page_with_the_message() {
         assert!(status.is_redirection(), "{status}");
         assert_eq!(
             location,
-            format!("/item/{item_id}?page=2&comment=posted#comment-{id}")
+            format!("/item/{item_id}?after=12&page=2&comment=posted#comment-{id}")
         );
 
         let (status, _, page) = get(app, &cookies, location.split('#').next().unwrap()).await;
