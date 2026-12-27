@@ -1,7 +1,8 @@
 # Menus
 
-How menus are stored, who edits them and which ones every site has. Menu links
-as items are a later step, planned in
+How menus are stored, who edits them and which ones every site has. The kernel
+can store a menu link as an item too ([below](#links-stored-as-items)); moving
+the links there is a later step, planned in
 [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#menu-links).
 
 ## A menu is a record
@@ -26,8 +27,8 @@ foreign key; three rules keep the two together:
   seed, a config import, a plugin's own statement, or the previous release
   running beside this one during an upgrade. The label is then the name made
   readable: `partner_links` becomes "Partner links".
-- **A menu in use is not deleted.** While it has a link on any stage, or a tile
-  on any stage names it, the delete is refused and the refusal says which. A
+- **A menu in use is not deleted.** While it has a link on any stage, a link
+  item, or a tile on any stage that names it, the delete is refused and the refusal says which. A
   link or a tile being written holds the record until it is committed, so
   neither can slip past a delete.
 - **The standard menus are always there**: offered with no record, and never
@@ -40,6 +41,24 @@ still loads: its links make their menus.
 An export of a whole network (without `--site`) holds the main site's menus. Its
 links and tiles name no site, so a hosted site's menus are exported with
 `--site`, like everything else that is that site's own.
+
+## Links stored as items
+
+A menu link can be an item of the type `menu_link` (kind `menu_link`), in the
+menu its `item.menu_name` says. Its fields are `link` (an address, or the item it
+leads to), `parent`, `weight`, `expanded` and `description`; its title is the
+text and its status says whether it is enabled. `ItemService::create_menu_link`
+makes one, and it is edited and deleted as any item is, by the people who may
+edit the menus.
+
+**No page draws them yet**, and no screen, API or tool makes, shows or lists
+one: the menus of a page are the rows of `menu_link`. `menu::item_links` reads a
+menu made of link items, with one statement for the links, one for the addresses
+of the items they name and one more in another language, however many links there
+are.
+
+Link items are not in a config export: the export of a menu is the menu's own
+record, and an exported item has no place for the menu it is in.
 
 ## Where a link may lead
 
