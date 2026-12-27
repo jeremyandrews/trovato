@@ -519,6 +519,11 @@ fn publish_makes_the_new_address_current_and_undo_restores_the_old() {
             "and takes the new one away"
         );
         assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![old.clone()]);
+        assert_eq!(
+            current_alias(app, id).await,
+            Some(old.clone()),
+            "the revision the undo puts back records the old address"
+        );
     });
 }
 
@@ -1030,6 +1035,346 @@ fn a_stage_keeps_its_extra_address_when_the_item_takes_lives_back() {
             "the stage's extra stays"
         );
         assert!(!serves(app, &cookies, &moved, &title).await);
+
+        // The stage's extra is not the item's address there: the form shows
+        // Live's, and a save that leaves the field as shown records Live's.
+        let shown = || async {
+            let (_, form) = get(app, &cookies, &format!("/item/{id}/edit")).await;
+            input_value(&form, "url_alias").map(|v| v.replace("&#x2F;", "/"))
+        };
+        assert_eq!(shown().await.as_deref(), Some(live.as_str()));
+        let renamed = format!("{title} again");
+        let (status, body) = edit(app, &cookies, id, serde_json::json!({ "title": renamed })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(shown().await.as_deref(), Some(live.as_str()));
+        assert_eq!(
+            pending_alias(app, stage, id).await,
+            Some(live.clone()),
+            "the stage's revision records Live's address"
+        );
+    });
+}
+
+/// The address the stage's pending revision of `id` records.
+async fn pending_alias(app: &TestApp, stage: Uuid, id: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT r.alias FROM stage_item_revision p JOIN item_revision r ON r.id = p.revision_id \
+         WHERE p.stage_id = $1 AND p.item_id = $2",
+    )
+    .bind(stage)
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .expect("the stage's revision")
+}
+
+/// The address the current revision of `id` records.
+async fn current_alias(app: &TestApp, id: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT r.alias FROM item i JOIN item_revision r ON r.id = i.current_revision_id \
+         WHERE i.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .expect("the current revision")
+}
+
+/// Add an extra Live address `alias` to item `id`, older than its own.
+async fn add_extra(app: &TestApp, id: Uuid, alias: &str) {
+    sqlx::query(
+        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
+         VALUES ($1, $2, $3, 'en', $4, 1, 1)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("/item/{id}"))
+    .bind(alias)
+    .bind(LIVE_STAGE_ID)
+    .execute(&app.db)
+    .await
+    .expect("an extra address");
+}
+
+/// A stage can make one of the item's extra Live addresses its address: the
+/// publish makes it the item's only row there, and undoing the publish
+/// brings both of Live's rows back.
+#[test]
+fn a_stage_can_take_an_extra_live_address_of_its_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_take_extra").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x take extra {token}");
+        let (main, extra) = (format!("/bg15x-tm-{token}"), format!("/bg15x-tx-{token}"));
+        let id = page(app, &owned, &cookies, &title, &main).await;
+        add_extra(app, id, &extra).await;
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &extra).await;
+        assert!(serves(app, &cookies, &extra, &title).await);
+        assert!(!serves(app, &cookies, &main, &title).await);
+        assert!(serves(app, "", &main, &title).await, "Live keeps its own");
+
+        let published = publish(app, &owned, &cookies, stage).await;
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![extra.clone()]);
+        assert!(serves(app, "", &extra, &title).await);
+        assert_eq!(current_alias(app, id).await, Some(extra.clone()));
+
+        undo(app, &owned, &cookies, published).await;
+        let mut both = vec![extra.clone(), main.clone()];
+        both.sort();
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, both);
+        assert!(serves(app, "", &main, &title).await);
+    });
+}
+
+/// A stage that moved off one of the item's extra Live addresses gives it
+/// back: it answers in the stage again and stays at publish.
+#[test]
+fn a_stage_gives_back_an_extra_it_moves_off() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_back_extra").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x back extra {token}");
+        let (main, extra, other) = (
+            format!("/bg15x-bm-{token}"),
+            format!("/bg15x-bx-{token}"),
+            format!("/bg15x-bo-{token}"),
+        );
+        let id = page(app, &owned, &cookies, &title, &main).await;
+        add_extra(app, id, &extra).await;
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &extra).await;
+        set_alias(app, &cookies, id, &other).await;
+        assert!(
+            serves(app, &cookies, &extra, &title).await,
+            "the extra again"
+        );
+        assert!(serves(app, &cookies, &other, &title).await);
+
+        publish(app, &owned, &cookies, stage).await;
+        let mut kept = vec![extra.clone(), other.clone()];
+        kept.sort();
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, kept);
+    });
+}
+
+/// A publish that skips an item's revision (Live changed it meanwhile)
+/// leaves the item's Live address as it is: the stage keeps its new one.
+#[test]
+fn a_skipped_revision_keeps_the_live_address() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_skip_keep").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x skip keep {token}");
+        let (old, new) = (format!("/bg15x-ko-{token}"), format!("/bg15x-kn-{token}"));
+        let id = page(app, &owned, &cookies, &title, &old).await;
+
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &new).await;
+        switch(app, &cookies, LIVE_STAGE_ID).await;
+        let renamed = format!("{title} on Live");
+        let (status, body) = edit(app, &cookies, id, serde_json::json!({ "title": renamed })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        publish(app, &owned, &cookies, stage).await;
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![old.clone()]);
+        assert!(
+            serves(app, "", &old, &renamed).await,
+            "Live keeps its address"
+        );
+        assert_eq!(rows_on(app, id, stage).await, vec![new.clone()]);
+    });
+}
+
+/// The stage's row of an item's address and its removal of the Live row are
+/// the pending revision's: discarding either alone is refused, and nothing
+/// changes; the revision's discard takes both.
+#[test]
+fn a_revisions_address_is_discarded_with_the_revision() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_discard_part").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x discard part {token}");
+        let (old, new) = (format!("/bg15x-po-{token}"), format!("/bg15x-pn-{token}"));
+        let id = page(app, &owned, &cookies, &title, &old).await;
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &new).await;
+
+        let staged: Uuid =
+            sqlx::query_scalar("SELECT id FROM url_alias WHERE item_id = $1 AND stage_id = $2")
+                .bind(id)
+                .bind(stage)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let live: Uuid =
+            sqlx::query_scalar("SELECT id FROM url_alias WHERE item_id = $1 AND stage_id = $2")
+                .bind(id)
+                .bind(LIVE_STAGE_ID)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        for entity in [
+            format!("url_alias:{staged}"),
+            format!("url_alias:{new}"),
+            format!("deletion:url_alias:{live}"),
+        ] {
+            let (status, body) = post_json(
+                app,
+                &cookies,
+                &format!("/api/v1/stages/{stage}/discard"),
+                serde_json::json!({ "entity": entity }),
+            )
+            .await;
+            assert!(
+                status.is_client_error(),
+                "discarding {entity} alone is refused: {status} {body}"
+            );
+        }
+        assert_eq!(rows_on(app, id, stage).await, vec![new.clone()]);
+        assert!(serves(app, &cookies, &new, &title).await);
+        assert!(!serves(app, &cookies, &old, &title).await);
+
+        let (status, body) = post_json(
+            app,
+            &cookies,
+            &format!("/api/v1/stages/{stage}/discard"),
+            serde_json::json!({ "entity": format!("revision:{id}") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "discard: {body}");
+        assert!(rows_on(app, id, stage).await.is_empty());
+        assert!(serves(app, &cookies, &old, &title).await);
+    });
+}
+
+/// A stage listing links an item at the address the stage answers at: the
+/// stage's new one, or the item's own path once the stage removed it.
+#[test]
+fn stage_listings_link_to_the_stage_address() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_links").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x links {token}");
+        let (old, new) = (format!("/bg15x-lo-{token}"), format!("/bg15x-ln-{token}"));
+        let id = page(app, &owned, &cookies, &title, &old).await;
+        let link = || async {
+            trovato_kernel::models::UrlAlias::canonical_urls_for_ids(
+                &app.db,
+                &[id.to_string()],
+                &[LIVE_STAGE_ID, stage],
+                "en",
+            )
+            .await
+            .remove(&id.to_string())
+            .expect("a link")
+        };
+        switch(app, &cookies, stage).await;
+        set_alias(app, &cookies, id, &new).await;
+        assert!(link().await.ends_with(&new), "{}", link().await);
+        set_alias(app, &cookies, id, "").await;
+        assert!(
+            link().await.ends_with(&format!("/item/{id}")),
+            "{}",
+            link().await
+        );
+        let live = trovato_kernel::models::UrlAlias::canonical_urls_for_ids(
+            &app.db,
+            &[id.to_string()],
+            &[LIVE_STAGE_ID],
+            "en",
+        )
+        .await;
+        assert!(live[&id.to_string()].ends_with(&old), "Live's link");
+    });
+}
+
+/// From a stage, the alias screen deletes no item's Live address, and a
+/// session stage that is gone refuses its writes rather than writing Live.
+#[test]
+fn the_alias_screen_deletes_no_live_address_from_a_stage() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(app);
+        let cookies = admin(app, "bg15x_screen").await;
+        let stage = owned.stage(app).await;
+        let token = unique();
+        let title = format!("BG15x screen {token}");
+        let address = format!("/bg15x-sc-{token}");
+        let id = page(app, &owned, &cookies, &title, &address).await;
+        let row: Uuid =
+            sqlx::query_scalar("SELECT id FROM url_alias WHERE item_id = $1 AND stage_id = $2")
+                .bind(id)
+                .bind(LIVE_STAGE_ID)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let delete = format!("/admin/structure/aliases/{row}/delete");
+        let still_there = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM url_alias WHERE id = $1")
+                .bind(row)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+
+        switch(app, &cookies, stage).await;
+        let response = submit_form(app, &cookies, &delete, &delete, "confirm=1").await;
+        assert_ne!(
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "refused in a stage"
+        );
+        assert_eq!(still_there().await, 1);
+
+        // The session's stage goes; the screen writes nothing on Live for it.
+        let gone = owned.stage(app).await;
+        switch(app, &cookies, gone).await;
+        sqlx::query("DELETE FROM category_tag WHERE id = $1 AND category_id = 'stages'")
+            .bind(gone)
+            .execute(&app.db)
+            .await
+            .expect("the stage goes");
+        let edit_form = format!("/admin/structure/aliases/{row}/edit");
+        let response = submit_form(
+            app,
+            &cookies,
+            &edit_form,
+            &edit_form,
+            &format!(
+                "source={}&alias={}&language=en",
+                urlencoding::encode(&format!("/item/{id}")),
+                urlencoding::encode(&format!("/bg15x-sc2-{token}"))
+            ),
+        )
+        .await;
+        assert_ne!(
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "refused, stage gone"
+        );
+        let stored: String = sqlx::query_scalar("SELECT alias FROM url_alias WHERE id = $1")
+            .bind(row)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(stored, address, "Live's is unchanged");
     });
 }
 
@@ -1044,40 +1389,7 @@ static AUTO: common::SiteLock = common::SiteLock::new("bg15x_auto_page");
 fn pathauto_never_takes_a_stage_address_to_live() {
     run_test(async {
         let app = shared_app().await;
-        AUTO.hold().await;
-        sqlx::query(
-            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-             VALUES ($1, $1, 'BG15x pathauto fixture', true, 'Title', 'core', '{}'::jsonb) \
-             ON CONFLICT (type) DO NOTHING",
-        )
-        .bind(AUTO_TYPE)
-        .execute(&app.db)
-        .await
-        .expect("seed the type");
-        sqlx::query(
-            "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'pathauto_patterns', $2) \
-             ON CONFLICT (tenant_id, key) DO UPDATE SET value = site_config.value || EXCLUDED.value",
-        )
-        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
-        .bind(serde_json::json!({ AUTO_TYPE: "bg15x-auto/[title]" }))
-        .execute(&app.db)
-        .await
-        .expect("set the pattern");
-        let db = app.db.clone();
-        common::defer_cleanup(move || async move {
-            sqlx::query(
-                "UPDATE site_config SET value = value - $1 WHERE key = 'pathauto_patterns'",
-            )
-            .bind(AUTO_TYPE)
-            .execute(&db)
-            .await
-            .ok();
-            sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(AUTO_TYPE)
-                .execute(&db)
-                .await
-                .ok();
-        });
+        auto_type(app).await;
         let (name, _) = common::owned_login(app, "bg15x_auto", true).await;
         let author = common::user_id_of(app, &name).await;
         let owned = Owned::new(app);
@@ -1135,5 +1447,292 @@ fn pathauto_never_takes_a_stage_address_to_live() {
             !rows_on(app, id, LIVE_STAGE_ID).await.contains(&staged),
             "the stage's address is not Live's"
         );
+    });
+}
+
+/// The pathauto fixture type, `bg15x-auto/[title]`, for the test holding
+/// [`AUTO`]. It sets the pattern on the default site only and puts that
+/// site's patterns back as they were when the test ends: the row goes when
+/// the test made it.
+async fn auto_type(app: &TestApp) {
+    AUTO.hold().await;
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+         VALUES ($1, $1, 'BG15x pathauto fixture', true, 'Title', 'core', '{}'::jsonb) \
+         ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(AUTO_TYPE)
+    .execute(&app.db)
+    .await
+    .expect("seed the type");
+    let tenant = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+    let before: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT value FROM site_config WHERE tenant_id = $1 AND key = 'pathauto_patterns'",
+    )
+    .bind(tenant)
+    .fetch_optional(&app.db)
+    .await
+    .expect("read the patterns");
+    sqlx::query(
+        "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'pathauto_patterns', $2) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = site_config.value || EXCLUDED.value",
+    )
+    .bind(tenant)
+    .bind(serde_json::json!({ AUTO_TYPE: "bg15x-auto/[title]" }))
+    .execute(&app.db)
+    .await
+    .expect("set the pattern");
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        match before {
+            Some(value) => sqlx::query(
+                "UPDATE site_config SET value = $2 WHERE tenant_id = $1 AND key = 'pathauto_patterns'",
+            )
+            .bind(tenant)
+            .bind(value)
+            .execute(&db)
+            .await
+            .ok(),
+            None => sqlx::query(
+                "DELETE FROM site_config WHERE tenant_id = $1 AND key = 'pathauto_patterns'",
+            )
+            .bind(tenant)
+            .execute(&db)
+            .await
+            .ok(),
+        };
+        sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(AUTO_TYPE)
+            .execute(&db)
+            .await
+            .ok();
+    });
+}
+
+/// A Live save that follows the type's pattern records the address it ends
+/// at; a revert to it restores that address, and a revert to a revision that
+/// recorded none keeps the current address, the pattern not applied either.
+#[test]
+fn a_pattern_address_is_the_revisions_value() {
+    run_test(async {
+        let app = shared_app().await;
+        auto_type(app).await;
+        let (name, _) = common::owned_login(app, "bg15x_auto_rev", true).await;
+        let author = common::user_id_of(app, &name).await;
+        let owned = Owned::new(app);
+        let token = unique();
+        let user = trovato_kernel::tap::UserContext::administrator(
+            author,
+            vec!["administer site".to_string()],
+        );
+        let item = app
+            .state
+            .items()
+            .create(
+                trovato_kernel::models::item::CreateItem {
+                    item_type: AUTO_TYPE.to_string(),
+                    title: format!("BG15x pattern {token}"),
+                    author_id: author,
+                    status: Some(1),
+                    promote: None,
+                    sticky: None,
+                    fields: Some(serde_json::json!({})),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &user,
+            )
+            .await
+            .expect("a patterned item");
+        let id = owned.item(item.id);
+        let first = format!("/bg15x-auto/bg15x-pattern-{token}");
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![first.clone()]);
+        assert_eq!(current_alias(app, id).await, Some(first.clone()));
+        let first_revision: Uuid =
+            sqlx::query_scalar("SELECT current_revision_id FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+
+        let title = |t: &str| trovato_kernel::models::item::UpdateItem {
+            author_id: None,
+            created: None,
+            stage_id: None,
+            title: Some(t.to_string()),
+            status: None,
+            promote: None,
+            sticky: None,
+            fields: None,
+            log: None,
+        };
+        app.state
+            .items()
+            .update(id, title(&format!("BG15x renamed {token}")), &user)
+            .await
+            .expect("a Live save");
+        let second = format!("/bg15x-auto/bg15x-renamed-{token}");
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![second.clone()]);
+        assert_eq!(
+            current_alias(app, id).await,
+            Some(second.clone()),
+            "the save records the address the pattern gave it"
+        );
+
+        app.state
+            .items()
+            .revert_to_revision(id, first_revision, &user)
+            .await
+            .expect("revert");
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![first.clone()]);
+        assert_eq!(current_alias(app, id).await, Some(first.clone()));
+
+        // A revision of the item as one saved before addresses were recorded.
+        let unrecorded = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+             VALUES ($1, $2, $3, $4, 1, '{}'::jsonb, 2, 'unrecorded')",
+        )
+        .bind(unrecorded)
+        .bind(id)
+        .bind(author)
+        .bind(format!("BG15x old title {token}"))
+        .execute(&app.db)
+        .await
+        .expect("an unrecorded revision");
+        app.state
+            .items()
+            .revert_to_revision(id, unrecorded, &user)
+            .await
+            .expect("revert to the unrecorded revision");
+        assert_eq!(
+            rows_on(app, id, LIVE_STAGE_ID).await,
+            vec![first.clone()],
+            "the current address is kept"
+        );
+    });
+}
+
+/// The moderated fixture type the draft test owns.
+const MODERATED_TYPE: &str = "bg15x_moderated";
+static MODERATED: common::SiteLock = common::SiteLock::new("bg15x_moderated");
+
+/// A draft ahead of the published revision writes its address with the
+/// draft, in one transaction: a taken address saves neither.
+#[test]
+fn a_drafts_address_is_written_with_the_draft() {
+    run_test(async {
+        let app = shared_app().await;
+        MODERATED.hold().await;
+        let settings = serde_json::json!({ "fields": [], "moderation": true });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, $1, 'BG15x moderated fixture', true, 'Title', 'core', $2) \
+             ON CONFLICT (type) DO NOTHING",
+        )
+        .bind(MODERATED_TYPE)
+        .bind(&settings)
+        .execute(&app.db)
+        .await
+        .expect("seed the type");
+        app.state
+            .content_types()
+            .replace(MODERATED_TYPE, MODERATED_TYPE, None, settings)
+            .await
+            .ok();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(MODERATED_TYPE)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        let (name, cookies) = common::owned_login(app, "bg15x_draft", true).await;
+        let author = common::user_id_of(app, &name).await;
+        let owned = Owned::new(app);
+        let token = unique();
+        let other = page(
+            app,
+            &owned,
+            &cookies,
+            &format!("BG15x draft other {token}"),
+            &format!("/bg15x-dt-{token}"),
+        )
+        .await;
+        let user = trovato_kernel::tap::UserContext::administrator(
+            author,
+            vec!["administer site".to_string()],
+        );
+        let item = app
+            .state
+            .items()
+            .create_moderated(
+                trovato_kernel::models::item::CreateItem {
+                    item_type: MODERATED_TYPE.to_string(),
+                    title: format!("BG15x draft {token}"),
+                    author_id: author,
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: Some(serde_json::json!({})),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                None,
+                Some("published"),
+                &user,
+            )
+            .await
+            .expect("a published item");
+        let id = owned.item(item.id);
+        let revisions = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM item_revision WHERE item_id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let draft = |alias: String| {
+            app.state.items().update_addressed(
+                id,
+                trovato_kernel::models::item::UpdateItem {
+                    author_id: None,
+                    created: None,
+                    stage_id: None,
+                    title: Some(format!("BG15x draft edit {token}")),
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    log: None,
+                },
+                Some("draft"),
+                None,
+                trovato_kernel::content::item_alias::AliasWrite::Set(alias),
+                &user,
+            )
+        };
+
+        let before = revisions().await;
+        let taken = rows_on(app, other, LIVE_STAGE_ID).await.remove(0);
+        draft(taken).await.expect_err("a taken address is refused");
+        assert_eq!(revisions().await, before, "no draft was saved");
+        assert!(rows_on(app, id, LIVE_STAGE_ID).await.is_empty());
+
+        let address = format!("/bg15x-dr-{token}");
+        draft(address.clone()).await.expect("a draft");
+        assert_eq!(revisions().await, before + 1);
+        assert_eq!(rows_on(app, id, LIVE_STAGE_ID).await, vec![address.clone()]);
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT alias FROM item_revision WHERE item_id = $1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(recorded, Some(address), "the draft records its address");
     });
 }
