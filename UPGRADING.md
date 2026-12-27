@@ -7,6 +7,40 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A menu link's parent is checked wherever a link is written
+
+**Who this affects:** sites with a config set, a script or a plugin that writes
+`menu_link.parent_id` itself. The menu screens and the item form already refused
+most of this.
+
+**What changed:** the database refuses a menu link that would be its own
+ancestor, and one whose parent is on a stage that is neither Live nor the
+link's own. A config import that would store either fails, names the file and
+writes none of its links. A link given a parent, or moved off Live, in a
+repeatable read or serializable transaction is refused too, since the check could
+not see what others committed: use read committed, PostgreSQL's default.
+
+**How to find out before you upgrade:** this lists the links already stored that
+way. Nothing changes them for you, and they can still be edited:
+
+```sql
+WITH RECURSIVE above AS (
+    SELECT id, parent_id AS at FROM menu_link WHERE parent_id IS NOT NULL
+    UNION
+    SELECT a.id, m.parent_id FROM above a JOIN menu_link m ON m.id = a.at
+    WHERE m.parent_id IS NOT NULL
+)
+SELECT id, 'is its own ancestor' AS why FROM above WHERE at = id
+UNION ALL
+SELECT c.id, 'its parent is on another stage' FROM menu_link c
+JOIN menu_link p ON p.id = c.parent_id
+WHERE p.stage_id NOT IN (c.stage_id, '0193a5a0-0000-7000-8000-000000000001');
+```
+
+**What to do:** when it lists nothing, nothing. Otherwise open the link in
+`/admin/structure/menus` and choose another parent, or none. Until then a
+publish holds back a staged link of such a tree and says why.
+
 ## Each hosted site has its own AI settings and key
 
 **Who this affects:** every network with hosted sites. A standalone site and the
@@ -53,7 +87,6 @@ the three did nothing before, and the migration deletes it.
 SELECT format FROM text_format WHERE format IN ('ai', 'stages')
 UNION ALL SELECT format FROM site_text_format WHERE format IN ('ai', 'stages');
 ```
-
 ## Every item's words have a version
 
 **Who this affects:** a site that imported items with `trovato config import`
