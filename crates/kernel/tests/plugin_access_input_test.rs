@@ -191,12 +191,18 @@ async fn signed_in(made: &Arc<Mutex<Made>>, permissions: &[&str]) -> (Uuid, Stri
 
 /// A user row with no roles, for an author or a context built by hand.
 async fn plain_user(made: &Arc<Mutex<Made>>) -> Uuid {
+    plain_user_in(made, trovato_kernel::models::tenant::DEFAULT_TENANT_ID).await
+}
+
+/// [`plain_user`] on site `tenant`, the author an item of that site needs.
+async fn plain_user_in(made: &Arc<Mutex<Made>>, tenant: Uuid) -> Uuid {
     let id = Uuid::now_v7();
     let name = format!("b411u{}", id.simple());
-    sqlx::query("INSERT INTO users (id, name, pass, mail) VALUES ($1, $2, '', $3)")
+    sqlx::query("INSERT INTO users (id, name, pass, mail, tenant_id) VALUES ($1, $2, '', $3, $4)")
         .bind(id)
         .bind(&name)
         .bind(format!("{name}@example.invalid"))
+        .bind(tenant)
         .execute(&app().db)
         .await
         .expect("insert user");
@@ -212,11 +218,33 @@ async fn item_with(
     published: bool,
     fields: serde_json::Value,
 ) -> Uuid {
+    item_in(
+        made,
+        trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+        item_type,
+        title,
+        author,
+        published,
+        fields,
+    )
+    .await
+}
+
+/// [`item_with`] on site `tenant`.
+async fn item_in(
+    made: &Arc<Mutex<Made>>,
+    tenant: Uuid,
+    item_type: &str,
+    title: &str,
+    author: Uuid,
+    published: bool,
+    fields: serde_json::Value,
+) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO item (id, type, title, fields, status, author_id, stage_id, \
-                           created, changed, language) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, 'en')",
+                           created, changed, language, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, 'en', $9)",
     )
     .bind(id)
     .bind(item_type)
@@ -226,6 +254,7 @@ async fn item_with(
     .bind(author)
     .bind(LIVE_STAGE_ID)
     .bind(chrono::Utc::now().timestamp())
+    .bind(tenant)
     .execute(&app().db)
     .await
     .expect("insert item");
@@ -271,16 +300,69 @@ async fn get(path: &str, cookies: &str, accept: &str) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Every item chunk of the sitemap, joined: `/sitemap.xml` is an index of them.
-async fn sitemap() -> (StatusCode, String) {
-    let (status, index) = get("/sitemap.xml", "", "application/xml").await;
-    let mut all = String::new();
-    for path in common::sitemap_chunk_paths(&index) {
-        let (chunk_status, chunk) = get(&path, "", "application/xml").await;
-        assert_eq!(chunk_status, StatusCode::OK, "{path}");
-        all.push_str(&chunk);
-    }
-    (status, all)
+/// A site of the test's own, a row of `tenant`, removed after everything the
+/// test made on it (register it before [`track`], as cleanups run last first)
+/// with what its sitemap requests cached.
+///
+/// The sitemap tests list their items on one: the default site's list of where
+/// the sitemap's chunks start, which a request made before a test's items
+/// existed may have left empty for a minute, would hide them (B575bq).
+async fn own_tenant() -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+        .bind(id)
+        .bind(format!("b411-{}", id.simple()))
+        .execute(&app().db)
+        .await
+        .expect("create a site");
+    let db = app().db.clone();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item WHERE tenant_id = $1",
+            "DELETE FROM tenant WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&db).await;
+        }
+        common::forget_cached_keys(&trovato_test_utils::env::redis_url(), &format!("t:{id}:*"))
+            .await;
+    });
+    id
+}
+
+/// Site `tenant`'s sitemap as its anonymous visitor reads it: every item
+/// chunk, joined.
+async fn sitemap_on(tenant: Uuid) -> String {
+    trovato_kernel::tenant_scope::scope(
+        trovato_kernel::tenant_scope::Scope {
+            tenant,
+            network_host: false,
+        },
+        Box::pin(common::sitemap_at_own_chunk_size(app())),
+    )
+    .await
+}
+
+/// [`sitemap_on`] with `tenant` in scope: `sitemap_item_rows` as the visitor
+/// `viewer`, checking `check` candidates at a time.
+async fn sitemap_rows_on(tenant: Uuid, viewer: &UserContext, check: usize) -> BTreeSet<Uuid> {
+    trovato_kernel::tenant_scope::scope(
+        trovato_kernel::tenant_scope::Scope {
+            tenant,
+            network_host: false,
+        },
+        Box::pin(
+            trovato_kernel::routes::sitemap::sitemap_item_rows_in_chunks(
+                &app().state,
+                viewer,
+                check,
+            ),
+        ),
+    )
+    .await
+    .expect("sitemap rows")
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect()
 }
 
 async fn page(path: &str, cookies: &str) -> StatusCode {
@@ -694,13 +776,32 @@ fn a_declared_field_deny_holds_on_the_published_fast_path() {
 #[ignore = "B411 step 4 (a plugin Deny on the published fast path) is reverted pending a ruling: with the stock plugins it took a 1,000 item gather from p50 5.38 ms, p95 6.24 ms to p50 46.68 ms, p95 69.09 ms"]
 fn the_sitemap_leaves_out_an_item_a_plugin_denies_the_anonymous_visitor() {
     run_test(async {
+        let site = own_tenant().await;
         let made = track(app());
-        let author = plain_user(&made).await;
-        let denied = item(&made, DENY_TYPE, "Sitemap denied", author, true).await;
-        let shown = item(&made, NEUTRAL_TYPE, "Sitemap shown", author, true).await;
+        let author = plain_user_in(&made, site).await;
+        let no_fields = || serde_json::json!({});
+        let denied = item_in(
+            &made,
+            site,
+            DENY_TYPE,
+            "Sitemap denied",
+            author,
+            true,
+            no_fields(),
+        )
+        .await;
+        let shown = item_in(
+            &made,
+            site,
+            NEUTRAL_TYPE,
+            "Sitemap shown",
+            author,
+            true,
+            no_fields(),
+        )
+        .await;
 
-        let (status, body) = sitemap().await;
-        assert_eq!(status, StatusCode::OK);
+        let body = sitemap_on(site).await;
         assert!(
             !body.contains(&denied.to_string()),
             "the sitemap names the denied item"
@@ -715,43 +816,63 @@ fn the_sitemap_leaves_out_an_item_a_plugin_denies_the_anonymous_visitor() {
 #[test]
 fn the_sitemap_lists_only_what_the_anonymous_visitor_may_open() {
     run_test(async {
+        let site = own_tenant().await;
         let made = track(app());
-        let author = plain_user(&made).await;
-        let denied = item(&made, DENY_TYPE, "Sitemap denied", author, true).await;
-        let shown = item(&made, NEUTRAL_TYPE, "Sitemap shown", author, true).await;
-        let granted = item(&made, PLAIN_TYPE, "Sitemap granted", author, true).await;
+        let author = plain_user_in(&made, site).await;
+        let no_fields = || serde_json::json!({});
+        let denied = item_in(
+            &made,
+            site,
+            DENY_TYPE,
+            "Sitemap denied",
+            author,
+            true,
+            no_fields(),
+        )
+        .await;
+        let shown = item_in(
+            &made,
+            site,
+            NEUTRAL_TYPE,
+            "Sitemap shown",
+            author,
+            true,
+            no_fields(),
+        )
+        .await;
+        let granted = item_in(
+            &made,
+            site,
+            PLAIN_TYPE,
+            "Sitemap granted",
+            author,
+            true,
+            no_fields(),
+        )
+        .await;
 
-        let (status, body) = sitemap().await;
-        assert_eq!(status, StatusCode::OK);
+        let body = sitemap_on(site).await;
         assert!(body.contains(&shown.to_string()), "{body}");
 
         // The anonymous role without `access content`: only a plugin's
         // grant opens an item.
         let without = UserContext::anonymous();
-        let rows: BTreeSet<Uuid> =
-            trovato_kernel::routes::sitemap::sitemap_item_rows(&app().state, &without)
-                .await
-                .expect("sitemap rows")
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
+        let rows = sitemap_rows_on(
+            site,
+            &without,
+            trovato_kernel::routes::sitemap::SITEMAP_CHECK_CHUNK,
+        )
+        .await;
         assert!(!rows.contains(&shown), "nothing grants the neutral item");
         assert!(!rows.contains(&denied));
         assert!(rows.contains(&granted), "the plugin's grant opens it");
 
         // Checked two candidates at a time, across chunk boundaries, the
-        // answer for this test's items is the same. (Other tests in this
-        // binary add items meanwhile, so only these three are compared.)
-        let mine = BTreeSet::from([shown, denied, granted]);
-        let chunked: BTreeSet<Uuid> =
-            trovato_kernel::routes::sitemap::sitemap_item_rows_in_chunks(&app().state, &without, 2)
-                .await
-                .expect("sitemap rows in chunks")
-                .into_iter()
-                .map(|(id, _)| id)
-                .filter(|id| mine.contains(id))
-                .collect();
-        assert_eq!(chunked, BTreeSet::from([granted]));
+        // answer is the same.
+        assert_eq!(
+            sitemap_rows_on(site, &without, 2).await,
+            BTreeSet::from([granted])
+        );
     });
 }
 

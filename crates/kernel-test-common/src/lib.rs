@@ -1997,6 +1997,84 @@ pub fn sitemap_chunk_paths(index: &str) -> Vec<String> {
         .collect()
 }
 
+/// The sitemap of the site the caller runs in (the default site outside a
+/// `tenant_scope::scope`) as its anonymous visitor reads it: the index, then
+/// every item chunk it names, joined. Built by the handlers the routes call
+/// (`index_xml` and `chunk_xml`), at a chunk size of this call's own.
+///
+/// Where the chunks start is cached per site, stage and chunk size, and a
+/// site with nothing to list keeps its empty list for a minute. Read at the
+/// production size on the default site, which every test shares, the list a
+/// request left there before the caller's items existed hides them (B575bq).
+/// A chunk size no other caller uses gives this call a list of its own, walked
+/// when it first asks, after its items exist. The list is removed when the
+/// test ends.
+///
+/// # Panics
+///
+/// Panics if the index or a chunk it names is not served.
+pub async fn sitemap_at_own_chunk_size(app: &TestApp) -> String {
+    use trovato_kernel::routes::sitemap::{SITEMAP_CHUNK, chunk_xml, index_xml};
+    // Larger than any test's site, so each chunk holds what one of the
+    // production size would; 30 random bits of a UUIDv7 keep it the caller's.
+    let random =
+        usize::try_from(Uuid::now_v7().as_u128() & 0x3FFF_FFFF).expect("30 bits fit a usize");
+    let size = SITEMAP_CHUNK + 1 + random;
+    let redis_url = trovato_test_utils::env::redis_url();
+    defer_cleanup(move || async move {
+        forget_cached_keys(&redis_url, &format!("*sitemap:items:{size}:*")).await;
+    });
+
+    let index = index_xml(&app.state, size).await;
+    assert_eq!(
+        index.status(),
+        StatusCode::OK,
+        "the sitemap index is served"
+    );
+    let index = response_text(index).await;
+    let mut all = String::new();
+    for path in sitemap_chunk_paths(&index) {
+        let n: usize = path
+            .trim_start_matches("/sitemap-items-")
+            .trim_end_matches(".xml")
+            .parse()
+            .expect("the index names chunks by number");
+        let chunk = chunk_xml(&app.state, n, size).await;
+        assert_eq!(chunk.status(), StatusCode::OK, "{path} is served");
+        all.push_str(&response_text(chunk).await);
+    }
+    all
+}
+
+/// The body of `response` as text.
+async fn response_text(response: Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read the body");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Delete the keys matching `pattern` in the Redis database at `redis_url`:
+/// for a cleanup, so `pattern` names keys only the calling test wrote, such
+/// as `t:{tenant}:*` for a site of its own. Best effort, like the rest of a
+/// cleanup.
+pub async fn forget_cached_keys(redis_url: &str, pattern: &str) {
+    let Ok(client) = redis::Client::open(redis_url) else {
+        return;
+    };
+    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        return;
+    };
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(pattern)
+        .query_async(&mut conn)
+        .await
+        .unwrap_or_default();
+    for key in keys {
+        let _: Result<(), _> = redis::cmd("DEL").arg(key).query_async(&mut conn).await;
+    }
+}
+
 /// A full-scope API token for `user` that may apply its own writes (`apply`),
 /// removed again when the test ends with the user's tool audit rows, proposals
 /// and the token. For a test that calls a tool as a person would, over the JSON

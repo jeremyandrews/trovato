@@ -169,25 +169,30 @@ fn a_type_with_a_page_answers_normally() {
 
 /// The sitemap leaves out a type with no standalone page, and keeps a type
 /// that has one.
+///
+/// Served on a site of the test's own: the default site's list of where its
+/// chunks start, which a request made before this test's item existed may have
+/// left empty for a minute, would hide the shown item (B575bq).
 #[test]
 fn sitemap_leaves_out_a_type_with_no_standalone_page() {
     run_test(async {
-        let app = shared_app().await;
+        let site = common::own_site::own_site("b575bq-own-page").await;
+        let app = common::own_site::host_app();
         let hidden_type = fresh_type(app, Some(false)).await;
         let shown_type = fresh_type(app, Some(true)).await;
-        let hidden_id = published_item(app, &hidden_type, "Sitemap Hidden", "x").await;
-        let shown_id = published_item(app, &shown_type, "Sitemap Shown", "x").await;
+        let (hidden_id, shown_id) = site
+            .within(async {
+                (
+                    published_item(app, &hidden_type, "Sitemap Hidden", "x").await,
+                    published_item(app, &shown_type, "Sitemap Shown", "x").await,
+                )
+            })
+            .await;
 
-        let index = body_string(
-            app.request(Request::get("/sitemap.xml").body(Body::empty()).unwrap())
-                .await,
-        )
-        .await;
+        let index = body_string(app.request(site.get("/sitemap.xml")).await).await;
         let mut xml = String::new();
         for path in common::sitemap_chunk_paths(&index) {
-            let response = app
-                .request(Request::get(path).body(Body::empty()).unwrap())
-                .await;
+            let response = app.request(site.get(&path)).await;
             assert_eq!(response.status(), StatusCode::OK);
             xml.push_str(&body_string(response).await);
         }

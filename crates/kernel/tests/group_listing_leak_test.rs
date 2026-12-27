@@ -296,18 +296,6 @@ async fn get(app: &common::TestApp, path: &str, cookies: &str) -> (StatusCode, S
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Every item chunk of the sitemap, joined: `/sitemap.xml` is an index of them.
-async fn sitemap(app: &common::TestApp) -> (StatusCode, String) {
-    let (status, index) = get(app, "/sitemap.xml", "").await;
-    let mut all = String::new();
-    for path in common::sitemap_chunk_paths(&index) {
-        let (chunk_status, chunk) = get(app, &path, "").await;
-        assert_eq!(chunk_status, StatusCode::OK, "{path}");
-        all.push_str(&chunk);
-    }
-    (status, all)
-}
-
 fn page(body: &str) -> (BTreeSet<Uuid>, u64) {
     let v: serde_json::Value = serde_json::from_str(body).expect("page json");
     let ids = v["data"]
@@ -504,9 +492,12 @@ fn a_private_group_item_never_leaks_through_a_listing() {
             );
         }
 
-        // The anonymous visitor: the sitemap and the static index.
-        let (status, xml) = sitemap(app).await;
-        assert_eq!(status, StatusCode::OK);
+        // The anonymous visitor: the sitemap and the static index. The sitemap
+        // at a chunk size of this test's own: the default site's list of where
+        // its chunks start, which a request made before this test's items
+        // existed may have left empty for a minute, would hide the public item
+        // (B575bq).
+        let xml = common::sitemap_at_own_chunk_size(app).await;
         assert!(
             !xml.contains(&format!("/item/{private}")),
             "the sitemap lists the private item"
@@ -843,25 +834,36 @@ fn a_type_made_private_queues_its_items_for_the_static_index() {
 /// The sitemap names only what the anonymous visitor may view: on a site
 /// whose anonymous role lacks `access content`, not an ungrouped published
 /// item either.
+///
+/// On a site of the test's own: the default site's list of where the sitemap's
+/// chunks start, which a request made before this test's item existed may have
+/// left empty for a minute, would hide the item (B575bq).
 #[test]
 fn the_sitemap_asks_the_item_check_without_access_content() {
     run_test(async {
         let app = shared_app().await;
+        let site = sites(app, 1).await[0];
         let fx = Fixture::new(app, "map").await;
-        let item = fx.item(app, fx.doc(), "lantern", Uuid::nil()).await;
+        let item = on(site, fx.item(app, fx.doc(), "lantern", Uuid::nil())).await;
         let mut anonymous = UserContext::anonymous();
         anonymous.permissions = vec!["access content".to_string()];
-        let rows = trovato_kernel::routes::sitemap::sitemap_item_rows(&app.state, &anonymous)
-            .await
-            .expect("sitemap rows");
+        let rows = on(
+            site,
+            trovato_kernel::routes::sitemap::sitemap_item_rows(&app.state, &anonymous),
+        )
+        .await
+        .expect("sitemap rows");
         assert!(
             rows.iter().any(|(id, _)| *id == item),
             "listed with access content"
         );
         anonymous.permissions = Vec::new();
-        let rows = trovato_kernel::routes::sitemap::sitemap_item_rows(&app.state, &anonymous)
-            .await
-            .expect("sitemap rows");
+        let rows = on(
+            site,
+            trovato_kernel::routes::sitemap::sitemap_item_rows(&app.state, &anonymous),
+        )
+        .await
+        .expect("sitemap rows");
         assert!(
             !rows.iter().any(|(id, _)| *id == item),
             "listed for a visitor the item check refuses"
@@ -874,8 +876,15 @@ fn the_sitemap_asks_the_item_check_without_access_content() {
 /// relationship they own) after everything the calling test made on them:
 /// register this before anything else, as cleanups run last first.
 async fn two_sites(app: &common::TestApp) -> (Uuid, Uuid) {
-    let sites = (Uuid::now_v7(), Uuid::now_v7());
-    for id in [sites.0, sites.1] {
+    let made = sites(app, 2).await;
+    (made[0], made[1])
+}
+
+/// `count` sites, as [`two_sites`] makes them; what their requests cached
+/// goes with them.
+async fn sites(app: &common::TestApp, count: usize) -> Vec<Uuid> {
+    let sites: Vec<Uuid> = (0..count).map(|_| Uuid::now_v7()).collect();
+    for id in &sites {
         sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
             .bind(id)
             .bind(format!("bg4k-{}", id.simple()))
@@ -884,8 +893,8 @@ async fn two_sites(app: &common::TestApp) -> (Uuid, Uuid) {
             .expect("create a site");
     }
     let db = app.db.clone();
+    let ids = sites.clone();
     defer_cleanup(move || async move {
-        let ids = vec![sites.0, sites.1];
         for sql in [
             "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
             "DELETE FROM item WHERE tenant_id = ANY($1)",
@@ -893,6 +902,10 @@ async fn two_sites(app: &common::TestApp) -> (Uuid, Uuid) {
             "DELETE FROM tenant WHERE id = ANY($1)",
         ] {
             let _ = sqlx::query(sql).bind(&ids).execute(&db).await;
+        }
+        let redis_url = trovato_test_utils::env::redis_url();
+        for id in &ids {
+            common::forget_cached_keys(&redis_url, &format!("t:{id}:*")).await;
         }
     });
     sites
