@@ -3,7 +3,7 @@
 //!
 //! [`overlay`] is the only code that puts a translation's words over its
 //! original. A listing merges in its own statement
-//! ([`crate::gather::query_builder`]), by the same rule.
+//! (`gather/query_builder.rs`), by the same rule.
 //!
 //! [`TranslationWrite`] is what every writer of a translation hands to
 //! [`ItemService::write_translation`](super::ItemService), the only code that

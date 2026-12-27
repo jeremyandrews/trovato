@@ -2777,7 +2777,7 @@ impl ItemService {
     }
 
     /// Write `item_id`'s translation into `language` as `user`: decided as an
-    /// edit ([`Self::may_translate`]), field-gated by [`Self::store_translation`],
+    /// edit ([`Self::may_translate`]), field-gated by `store_translation`,
     /// then the item cache is dropped and `tap_item_update` fires.
     ///
     /// Refuses, as a [`TranslationRefused`] error, a user who may not translate
