@@ -332,9 +332,12 @@ impl PermissionService {
         // statements it always did.
         let site = Self::site();
         if let Some(user_id) = account {
-            // The user's own network roles, on every site alike.
+            // The user's own network roles, on every site alike, but for what
+            // each site decides for itself.
             let user_perms = Role::get_user_permissions(&self.inner.pool, user_id).await?;
-            permissions.extend(user_perms);
+            permissions.extend(user_perms.into_iter().filter(|permission| {
+                site.is_none() || crate::models::role::network_role_reaches_sites(permission)
+            }));
 
             // Every signed in user also holds the network's authenticated
             // role: everything it grants off a site, its network only

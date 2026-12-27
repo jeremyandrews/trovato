@@ -242,6 +242,23 @@ impl SiteConfig {
         .context("failed to get a tenant's own site config")
     }
 
+    /// The value the current site itself stores for `key`: a hosted site's own
+    /// row on its own host and in its jobs, the network's everywhere else, and
+    /// never the network's in place of a site's. Every AI setting is read this
+    /// way: each site pays for its own AI.
+    pub async fn get_own_here<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        Self::get_own_for_tenant(pool, key, crate::tenant_scope::write_tenant()).await
+    }
+
+    /// Store the current site's own value for `key`: the other half of
+    /// [`Self::get_own_here`].
+    pub async fn set_here(pool: &PgPool, key: &str, value: serde_json::Value) -> Result<()> {
+        Self::set_for_tenant(pool, key, value, crate::tenant_scope::write_tenant()).await
+    }
+
     /// Get a configuration value by key (default tenant).
     pub async fn get<'e>(
         pool: impl sqlx::PgExecutor<'e>,
@@ -309,12 +326,19 @@ impl SiteConfig {
     /// [`Self::set`] on `executor` (a transaction the caller commits),
     /// without telling the other servers: the caller bumps
     /// `CacheKind::SiteConfig` once the write has committed.
+    ///
+    /// Every write of a hosted site's setting passes here, so this is where a
+    /// provider a site may not have (`ai_provider::check_site_providers`) is
+    /// refused, whichever form, call or import it came from.
     pub(crate) async fn set_in<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         key: &str,
         value: serde_json::Value,
         tenant_id: uuid::Uuid,
     ) -> Result<()> {
+        if key == "ai_providers" && tenant_id != crate::models::tenant::DEFAULT_TENANT_ID {
+            crate::services::ai_provider::check_site_providers(&value)?;
+        }
         sqlx::query(
             r#"
             INSERT INTO site_config (tenant_id, key, value, updated)
@@ -615,11 +639,13 @@ impl SiteConfig {
     /// host, the site's own [`SITE_SHOWN_KEYS`] over the network's settings,
     /// read in the one statement a single site's read costs (hosted tenancy
     /// part 11). Everywhere else, [`Self::all`]. No other key of the site's
-    /// is read, so a site row can never change a network setting such as
-    /// the AI switch, but for the tiles the site was given
-    /// (`theme::default_tiles::PLACED_KEY`), which say whether one of them
-    /// draws its main menu, and whether its `account` menu is one of its own
-    /// (`services::standard_menus::APART_KEY`).
+    /// is read, so a site row can never change a network setting, but for the
+    /// tiles the site was given (`theme::default_tiles::PLACED_KEY`), which
+    /// say whether one of them draws its main menu, whether its `account` menu
+    /// is one of its own (`services::standard_menus::APART_KEY`), and its AI
+    /// settings ([`AI_CONFIG_KEYS`]), which are the site's own or absent, never
+    /// the network's. The network's AI switch, which still decides above the
+    /// site's, is the one exception and comes under [`NETWORK_AI_SWITCH_KEY`].
     pub async fn all_shown_here(
         pool: &PgPool,
     ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
@@ -632,19 +658,23 @@ impl SiteConfig {
         )
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .bind(site)
-        .bind([SITE_SHOWN_KEYS, &[PLACED_KEY, APART_KEY]].concat())
+        .bind([SITE_SHOWN_KEYS, &[PLACED_KEY, APART_KEY], AI_CONFIG_KEYS].concat())
         .fetch_all(pool)
         .await
         .context("failed to get the site configs shown here")?;
         let (own, network): (Vec<_>, Vec<_>) =
             rows.into_iter().partition(|(tenant, _, _)| *tenant == site);
-        // A venue is a place, and the tiles given are a site's own record: a
-        // site never shows the network's.
+        // A venue is a place, the tiles given are a site's own record, and each
+        // site pays for its own AI: a site never shows the network's.
         Ok(network
             .into_iter()
-            .filter(|(_, key, _)| key != "venue" && key != PLACED_KEY && key != APART_KEY)
-            .chain(own)
-            .map(|(_, key, value)| (key, value))
+            .filter_map(|(_, key, value)| match key.as_str() {
+                "ai_switch" => Some((NETWORK_AI_SWITCH_KEY.to_string(), value)),
+                "venue" | PLACED_KEY | APART_KEY => None,
+                key if AI_CONFIG_KEYS.contains(&key) => None,
+                _ => Some((key, value)),
+            })
+            .chain(own.into_iter().map(|(_, key, value)| (key, value)))
             .collect())
     }
 }
@@ -653,6 +683,25 @@ impl SiteConfig {
 /// one ([`SiteConfig::all_shown_here`]): its name and slogan, and a venue
 /// theme's details (`theme::venue`).
 pub const SITE_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan", "venue"];
+
+/// Every AI setting. Each is the current site's own row, read and written
+/// ([`SiteConfig::get_own_here`]): a hosted site with none has the setting's
+/// default, never the network's value.
+pub const AI_CONFIG_KEYS: &[&str] = &[
+    "ai_switch",
+    "ai_providers",
+    "ai_defaults",
+    "ai_timeouts",
+    "ai_token_budgets",
+    "ai_pricing",
+    "ai_chat_config",
+    "ai_assistant_config",
+    "ai_profile",
+];
+
+/// The name [`SiteConfig::all_shown_here`] gives the network's AI switch on a
+/// hosted site, whose own is `ai_switch`. No stored key has it.
+pub const NETWORK_AI_SWITCH_KEY: &str = "ai_switch@network";
 
 /// The site settings a site holds its own row of in its config (BG52a, B598): what
 /// `trovato config import --site` stores on the site and `config export
@@ -672,6 +721,16 @@ pub const SITE_CONFIG_KEYS: &[&str] = &[
     "site_front_page",
     LLMS_TXT_KEY,
     "venue",
+    // Its AI settings, but not its switch: that is changed on the site, where
+    // who turned AI off and why is recorded.
+    "ai_providers",
+    "ai_defaults",
+    "ai_timeouts",
+    "ai_token_budgets",
+    "ai_pricing",
+    "ai_chat_config",
+    "ai_assistant_config",
+    "ai_profile",
 ];
 
 /// The key holding the text served at `/llms.txt`: a string, per site and per
