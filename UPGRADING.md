@@ -7,6 +7,32 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A config import refuses the translations the screen refuses
+
+**Who this affects:** a site that keeps translations as config files
+(`item_translation.<item id>.<language>.yml`) and imports them with `trovato
+config import` or the admin import screen. Nothing stored changes and there is
+no downtime.
+
+**What changed:** an import is refused a translation of a comment, one into the
+item's own language, one without a title, and one whose fields are not given by
+name. Nothing of the set is written while it holds such a file. The import also
+fires `tap_item_update` for each translation it changes, so a plugin that reacts
+to a changed item now hears of these.
+
+**Before you upgrade,** list the translations whose exported file would be
+refused:
+
+```sql
+SELECT t.item_id, t.language, t.title FROM item_translation t
+JOIN item i ON i.id = t.item_id
+WHERE i.kind = 1 OR i.language = t.language OR btrim(t.title) = ''
+   OR jsonb_typeof(t.fields) NOT IN ('object', 'null');
+```
+
+After the upgrade, `trovato config import <dir> --dry-run` names every such file
+and writes nothing. Give the file a title, or delete it.
+
 ## Every item's words have a version
 
 **Who this affects:** a site that imported items with `trovato config import`

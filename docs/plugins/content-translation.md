@@ -35,6 +35,14 @@ writes each one as `item_translation.<item id>.<lang>.yml`, and
 `trovato config import` reads it back. A field the screen does not offer (a
 block list, for example) can be translated that way.
 
+An import is refused what the screen is refused: a translation of a comment,
+one into the item's own language, one without a title, and fields that are not
+given by name. `--dry-run` names such a file too, and nothing of the set is
+written. A file for an item that is not there, or in a language the site does
+not have, is refused by itself. Every translation an import changes is announced
+to the plugins (`tap_item_update`), as a save on the screen is; one it leaves as
+it was is not.
+
 ## Permissions
 
 - `translate content`: open the translate screens, and save or delete a

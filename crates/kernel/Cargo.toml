@@ -158,6 +158,11 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 # `wuff` unpacks a WOFF2 into the OpenType font `ttf-parser` reads.
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
+# Read the kernel's own source as tokens in tests/translation_guard_test.rs, so
+# formatting, comments and line breaks cannot hide a statement (both already in
+# the tree through the SDK's macros).
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", default-features = false, features = ["parsing"] }
 # Installs the unit tests' log capture subscriber before `main`, so no test
 # thread reaches a callsite before it exists (src/test_log.rs, B575c).
 ctor = "1"

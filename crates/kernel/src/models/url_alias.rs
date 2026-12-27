@@ -549,18 +549,19 @@ impl UrlAlias {
 
         // The source is cast to a uuid only when it is exactly `/item/` and a
         // well formed uuid, so a malformed alias source cannot fail the query.
-        let (title, translation) = if translate_to.is_some() {
+        let (translated, translation) = if translate_to.is_some() {
             (
-                "COALESCE(NULLIF(t.title, ''), i.title)",
+                "t.title",
                 "LEFT JOIN item_translation t ON t.item_id = i.id AND t.language = $4",
             )
         } else {
-            ("i.title", "")
+            ("NULL::text", "")
         };
         let sql = format!(
             r#"
             SELECT a.alias AS page_alias, a.source AS page_source,
-                   i.id, i.current_revision_id, i.type, {title} AS title,
+                   i.id, i.current_revision_id, i.type, i.title,
+                   {translated} AS translated_title,
                    i.author_id, i.status, i.created, i.changed, i.promote, i.sticky,
                    '{{}}'::jsonb AS fields, i.stage_id, i.language, i.item_group_id,
                    i.retention_days, i.comment_mode, i.kind
@@ -595,12 +596,17 @@ impl UrlAlias {
 
         rows.iter()
             .map(|row| {
+                // No item behind the alias leaves every item column NULL,
+                // which does not decode: that is the `None`.
+                let mut item = crate::models::Item::from_row(row).ok();
+                let translated: Option<String> = row.try_get("translated_title")?;
+                if let (Some(item), Some(translated)) = (&mut item, translated) {
+                    crate::content::translation::overlay_title(&mut item.title, &translated);
+                }
                 Ok(AliasedPage {
                     alias: row.try_get("page_alias")?,
                     source: row.try_get("page_source")?,
-                    // No item behind the alias leaves every item column NULL,
-                    // which does not decode: that is the `None`.
-                    item: crate::models::Item::from_row(row).ok(),
+                    item,
                 })
             })
             .collect::<std::result::Result<Vec<_>, sqlx::Error>>()

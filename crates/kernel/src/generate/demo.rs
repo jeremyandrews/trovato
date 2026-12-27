@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
+use crate::content::translation::{TranslationChange, TranslationWrite};
 use crate::display::lens::{self, LabelPosition, LensField};
 use crate::file::service::{FileStatus, MetadataChoice, StoreFile};
 use crate::state::AppState;
@@ -707,18 +708,23 @@ pub async fn seed(
             if let Some(it) = &post.it
                 && translations
             {
-                sqlx::query(
-                    "INSERT INTO item_translation (item_id, language, title, fields, created, \
-                     changed, tenant_id) VALUES ($1, 'it', $2, $3, $4, $4, $5)",
+                // The table's trigger gives the row its item's site.
+                crate::content::ItemService::write_translation(
+                    &mut tx,
+                    &TranslationWrite {
+                        item_id: item,
+                        language: "it",
+                        change: TranslationChange::Save {
+                            title: &it.title,
+                            fields: &serde_json::json!({
+                                "field_body": { "value": it.body.trim(), "format": post.format },
+                            }),
+                            machine_draft: None,
+                        },
+                        copied: false,
+                        at: Some(created),
+                    },
                 )
-                .bind(item)
-                .bind(&it.title)
-                .bind(serde_json::json!({
-                    "field_body": { "value": it.body.trim(), "format": post.format },
-                }))
-                .bind(created)
-                .bind(tenant)
-                .execute(&mut *tx)
                 .await
                 .with_context(|| format!("the Italian of {key}"))?;
             }

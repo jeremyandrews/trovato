@@ -869,8 +869,15 @@ fn empty_object() -> serde_json::Value {
 fn translation_error_code(e: &anyhow::Error) -> i32 {
     match e.downcast_ref::<TranslationRefused>() {
         Some(TranslationRefused::NoItem) => host_errors::ERR_ITEM_NOT_FOUND,
-        Some(TranslationRefused::Denied) => host_errors::ERR_ITEM_ACCESS_DENIED,
-        Some(TranslationRefused::Language) => host_errors::ERR_PARAM_DESERIALIZE,
+        Some(TranslationRefused::Denied | TranslationRefused::Comment) => {
+            host_errors::ERR_ITEM_ACCESS_DENIED
+        }
+        Some(
+            TranslationRefused::Language
+            | TranslationRefused::OwnLanguage
+            | TranslationRefused::Title
+            | TranslationRefused::Fields,
+        ) => host_errors::ERR_PARAM_DESERIALIZE,
         None => write_error_code(e),
     }
 }

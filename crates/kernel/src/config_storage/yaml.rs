@@ -1033,10 +1033,11 @@ async fn import_set(
         let Some(entities) = parsed.get(entity_type) else {
             continue;
         };
-        // The category tag taps are loaded before the first tag or stage is
-        // written; when they cannot be, those files are not written.
-        if (entity_type == entity_types::TAG || entity_type == entity_types::STAGE)
-            && let Err(e) = storage.prepare_taps().await
+        // The taps a tag, a stage or a translation calls are loaded before the
+        // first one is written; when they cannot be, those files are not
+        // written.
+        if !entities.is_empty()
+            && let Err(e) = storage.prepare_taps(entity_type).await
         {
             for pe in entities {
                 failures.push(ConfigImportFailure {
@@ -2173,9 +2174,88 @@ async fn validate_references(
             .retain_plugins(|plugin| enabled.get(plugin).copied().unwrap_or(true)),
         Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
     };
+    validate_item_translations(pool, parsed, failures).await;
     validate_item_type_fields(parsed, &kinds, failures);
     validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
+}
+
+/// Refuse a translation file that holds what the translate screen refuses
+/// ([`crate::content::translation::refusal`]): of a comment, into the item's own
+/// language, without a title. Before anything is written, so `--dry-run` says
+/// so too. The write asks again.
+///
+/// An item is judged as the set leaves it: in the language its file gives it,
+/// or else the stored one.
+///
+/// An item that is not there and a language the site does not have are left to
+/// the write, which refuses that one file. Deleting an item leaves its
+/// translations behind, so the export of an ordinary site holds such files, and
+/// they must not keep the rest of the set out.
+async fn validate_item_translations(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    use crate::content::TranslationRefused;
+    use crate::content::translation::{Original, refusal};
+
+    let translations: Vec<(&str, &super::ConfigItemTranslation)> = parsed
+        .get(entity_types::ITEM_TRANSLATION)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::ItemTranslation(t) => Some((pe.filename.as_str(), t)),
+            _ => None,
+        })
+        .collect();
+    let Some((first, _)) = translations.first() else {
+        return;
+    };
+    let ids: Vec<Uuid> = translations.iter().map(|(_, t)| t.item_id).collect();
+    let mut originals: HashMap<Uuid, Original> = match sqlx::query_as::<_, (Uuid, String, i16)>(
+        "SELECT id, language, kind FROM item WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, language, kind)| (id, Original { language, kind }))
+            .collect(),
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: (*first).to_string(),
+                error: format!("failed to read the translated items: {e:#}"),
+            });
+            return;
+        }
+    };
+    for pe in parsed.get(entity_types::ITEM).into_iter().flatten() {
+        let ConfigEntity::Item(item) = &pe.entity else {
+            continue;
+        };
+        // The kind of an item is never changed by an import, and one of a kind
+        // that has a host is not imported.
+        originals
+            .entry(item.id)
+            .and_modify(|original| original.language.clone_from(&item.language))
+            .or_insert_with(|| Original {
+                language: item.language.clone(),
+                kind: crate::content::kind::CONTENT_CODE,
+            });
+    }
+    for (filename, t) in translations {
+        let original = originals.get(&t.item_id);
+        match refusal(original, true, &t.language, &t.title, &t.fields) {
+            None | Some(TranslationRefused::NoItem) => {}
+            Some(refused) => failures.push(ConfigImportFailure {
+                filename: filename.to_string(),
+                error: super::translation_refusal(t, refused),
+            }),
+        }
+    }
 }
 
 /// Refuse an imported item whose `comment_mode` is not one the item form

@@ -484,11 +484,8 @@ async fn translatable_item(
 ///
 /// POST /admin/content/{id}/translate/{lang}
 ///
-/// The kernel's first write path for `item_translation`. The table has been
-/// read since it was added — the request overlay, the gather join, the sitemap
-/// and the translated menu labels all consult it — and until now nothing but
-/// SQL could put a row in it, so every one of those readers was reading
-/// something no part of the product could produce.
+/// The words are written by [`crate::content::ItemService::translate_marked`],
+/// the write every other caller makes.
 async fn translation_save(
     State(state): State<AppState>,
     session: Session,
@@ -668,14 +665,17 @@ async fn translation_save(
     // `tap_item_update`, so a translation is an edit wherever it comes from.
     match state
         .items()
-        .translate(id, &lang, &title, &fields, &user_ctx)
+        .translate_marked(
+            id,
+            &lang,
+            &title,
+            &fields,
+            posted.get(MACHINE_DRAFT_NAME) == Some("1"),
+            &user_ctx,
+        )
         .await
     {
         Ok(_) => {
-            state
-                .items()
-                .set_machine_draft(id, &lang, posted.get(MACHINE_DRAFT_NAME) == Some("1"))
-                .await;
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(item_id = %id, language = %lang, "translation saved");
             let msg = format!("The {lang} translation has been saved.");
