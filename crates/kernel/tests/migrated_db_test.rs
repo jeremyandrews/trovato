@@ -54,8 +54,18 @@ fn run_tag(name: &str) -> &str {
     name.split('_').nth(1).unwrap()
 }
 
-/// A child running this file's one test, which ends as `role` says.
-fn start(role: &str) -> Child {
+/// Close stdin and reap the child even if a parent assertion unwinds.
+/// Otherwise the child could still be using databases during cleanup.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.wait();
+    }
+}
+
+/// A child running the process test, which ends as `role` says.
+fn start(role: &str) -> Running {
     let path = module_path!();
     // Without the crate's own name: the test's name in this target is bare,
     // and has this file's name before it in CI's bundle of targets.
@@ -63,13 +73,14 @@ fn start(role: &str) -> Child {
         Some((_, module)) => format!("{module}::no_run_leaves_a_database_behind"),
         None => "no_run_leaves_a_database_behind".to_string(),
     };
-    Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &test, "--nocapture"])
         .env(ROLE, role)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("run this binary again")
+        .expect("run this binary again");
+    Running(child)
 }
 
 /// The tag of `child`'s run, once it has all its databases.
@@ -83,7 +94,9 @@ fn ready(child: &mut Child, which: &str) -> String {
         .unwrap_or_else(|| panic!("the {which} child ended without a database"));
     // Keep reading, so that the child never writes to a closed pipe.
     std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-    run_tag(&name).to_string()
+    let tag = run_tag(&name).to_string();
+    clean_up_prefix(format!("trovato_{tag}_"));
+    tag
 }
 
 /// How many databases the run `tag` has on the server.
@@ -95,8 +108,60 @@ async fn count(admin: &mut PgConnection, tag: &str) -> i64 {
         .unwrap()
 }
 
-#[tokio::test]
-async fn no_run_leaves_a_database_behind() {
+/// Only after all assertions, remove anything this test still owns.
+fn clean_up_prefix(prefix: String) {
+    common::defer_cleanup(move || async move {
+        let mut admin = PgConnection::connect(&trovato_test_utils::env::database_url())
+            .await
+            .unwrap();
+        let drops: Vec<String> = sqlx::query_scalar(
+            "SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) \
+             FROM pg_database WHERE starts_with(datname, $1)",
+        )
+        .bind(prefix)
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
+        for statement in drops {
+            sqlx::query(AssertSqlSafe(statement))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn parent_panic_cleans_up_leftovers() {
+    // Outside the scratch run namespace so no concurrent run can help.
+    let tag = uuid::Uuid::now_v7().simple().to_string()[12..].to_string();
+    let result = std::panic::catch_unwind(|| {
+        common::run_test(async {
+            clean_up_prefix(format!("trovato_{tag}_"));
+            trovato_test_utils::ScratchDb::create(&tag)
+                .await
+                .drop_at_exit();
+            panic!("parent assertion failed");
+        });
+    });
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"parent assertion failed")
+    );
+    common::run_test(async {
+        let mut admin = PgConnection::connect(&trovato_test_utils::env::database_url())
+            .await
+            .unwrap();
+        assert_eq!(count(&mut admin, &tag).await, 0);
+    });
+}
+
+#[test]
+fn no_run_leaves_a_database_behind() {
+    common::run_test(check_runs());
+}
+
+async fn check_runs() {
     if let Ok(role) = std::env::var(ROLE) {
         return as_child(&role).await;
     }
@@ -110,16 +175,17 @@ async fn no_run_leaves_a_database_behind() {
         "trovato_cli_migrated_template_01900000{}",
         &uuid::Uuid::now_v7().simple().to_string()[8..]
     );
+    clean_up_prefix(former.clone());
     sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {former}")))
         .execute(&mut admin)
         .await
         .unwrap();
 
     // Side by side: neither has anything of the other's to clear.
-    let mut living = start("wait");
-    let mut killed = start("wait");
-    let living_tag = ready(&mut living, "living");
-    let killed_tag = ready(&mut killed, "killed");
+    let Running(ref mut living) = start("wait");
+    let Running(ref mut killed) = start("wait");
+    let living_tag = ready(living, "living");
+    let killed_tag = ready(killed, "killed");
     assert_eq!(
         count(&mut admin, &living_tag).await,
         2 + EXIT_DATABASES,
@@ -151,8 +217,8 @@ async fn no_run_leaves_a_database_behind() {
 
     // The next run, at once: it clears what the killed one left, leaves the
     // living one alone, and clears its own although it fails.
-    let mut failing = start("fail");
-    let failing_tag = ready(&mut failing, "failing");
+    let Running(ref mut failing) = start("fail");
+    let failing_tag = ready(failing, "failing");
     assert!(!failing.wait().unwrap().success(), "this child fails");
     assert_eq!(count(&mut admin, &killed_tag).await, 0, "the killed run");
     assert_eq!(count(&mut admin, &failing_tag).await, 0, "the failed run");
@@ -167,10 +233,6 @@ async fn no_run_leaves_a_database_behind() {
             .fetch_one(&mut admin)
             .await
             .unwrap();
-    sqlx::query(AssertSqlSafe(format!("DROP DATABASE IF EXISTS {former}")))
-        .execute(&mut admin)
-        .await
-        .unwrap();
     assert!(!former_left, "a template of the former name");
 
     drop(living.stdin.take());
