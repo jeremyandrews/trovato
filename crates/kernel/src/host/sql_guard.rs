@@ -20,14 +20,27 @@
 //! SQL remains a declared trust grant: a plugin that holds `raw_sql = true` can
 //! read any table this guard does not protect, and the per-plugin database role
 //! stays the stronger answer after 1.0.
+//!
+//! # Tables
+//!
+//! Every relation a statement names is put to the calling plugin's
+//! [`DbPolicy`], as a read or as the target of a write: the kernel's tables are
+//! closed to plugins, apart from the single tables that policy lists for this
+//! one. A name that is one of the statement's own CTEs is not a table, by
+//! PostgreSQL's rules for where a CTE's name is visible, so a CTE called
+//! `item` neither trips the check nor hides a real `item` beside it.
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, ObjectName, Query, Select, Statement, Visit, Visitor};
+use sqlparser::ast::{
+    Expr, FromTable, Ident, ObjectName, Query, Select, SetExpr, Statement, TableFactor,
+    TableObject, TableWithJoins, Visit, Visitor,
+};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use crate::plugin::db_policy::is_protected_table;
+use crate::plugin::DbPolicy;
+use crate::plugin::db_policy::{TableAccess, is_protected_table};
 
 /// Why a raw-SQL statement was refused. Rendered into the host log; the ABI
 /// code the caller sees is unchanged.
@@ -49,6 +62,12 @@ pub enum RawSqlReject {
     RowLock,
     /// The statement names a protected table.
     ProtectedTable(String),
+    /// The statement reads or writes a kernel table, or a name the server
+    /// keeps for itself, that is closed to the calling plugin.
+    ClosedTable(String, TableAccess),
+    /// The statement says `ONLY`, which hides the table it names from the
+    /// parser.
+    Only,
     /// The statement calls a function on the denylist.
     DeniedFunction(String),
 }
@@ -68,6 +87,13 @@ impl std::fmt::Display for RawSqlReject {
             Self::SelectInto => write!(f, "SELECT ... INTO creates a table"),
             Self::RowLock => write!(f, "row-locking clauses are not allowed in query-raw"),
             Self::ProtectedTable(t) => write!(f, "raw SQL names the protected table {t}"),
+            Self::ClosedTable(t, access) => {
+                write!(
+                    f,
+                    "raw SQL {access} the kernel table {t}, which is closed to this plugin"
+                )
+            }
+            Self::Only => f.write_str("raw SQL may not name a table with ONLY"),
             Self::DeniedFunction(n) => write!(f, "raw SQL calls the denied function {n}"),
         }
     }
@@ -83,13 +109,14 @@ fn parse_one(sql: &str) -> Result<Statement, RawSqlReject> {
     Ok(statements.remove(0))
 }
 
-/// What `query-raw` will carry: one read, with no write anywhere inside it.
-pub fn check_query_raw(sql: &str) -> Result<(), RawSqlReject> {
+/// What `query-raw` will carry: one read, with no write anywhere inside it,
+/// of tables `policy` opens to its plugin.
+pub fn check_query_raw(sql: &str, policy: &DbPolicy) -> Result<(), RawSqlReject> {
     let statement = parse_one(sql)?;
     if !matches!(statement, Statement::Query(_)) {
         return Err(RawSqlReject::NotAQuery);
     }
-    walk(&statement, Mode::Read)
+    walk(&statement, Mode::Read, &[], policy)
 }
 
 /// Every table `sql` names, bare and lowercased (as the guard sees them), or
@@ -110,14 +137,38 @@ pub fn relations(sql: &str) -> Vec<String> {
     names
 }
 
-/// What `execute-raw` will carry: one INSERT, UPDATE or DELETE and nothing else.
-pub fn check_execute_raw(sql: &str) -> Result<(), RawSqlReject> {
+/// What `execute-raw` will carry: one INSERT, UPDATE or DELETE and nothing
+/// else, that writes and reads tables `policy` opens to its plugin.
+pub fn check_execute_raw(sql: &str, policy: &DbPolicy) -> Result<(), RawSqlReject> {
     let statement = parse_one(sql)?;
-    match statement {
-        Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => {}
-        _ => return Err(RawSqlReject::NotARowChange),
+    let targets = write_targets(&statement).ok_or(RawSqlReject::NotARowChange)?;
+    walk(&statement, Mode::Write, &targets, policy)
+}
+
+/// The tables an INSERT, UPDATE or DELETE writes; `None` for any other
+/// statement, and for a shape of these three that PostgreSQL does not have, so
+/// that no target goes unnamed.
+fn write_targets(statement: &Statement) -> Option<Vec<&ObjectName>> {
+    fn target(table: &TableWithJoins) -> Option<&ObjectName> {
+        match &table.relation {
+            TableFactor::Table {
+                name, args: None, ..
+            } if table.joins.is_empty() => Some(name),
+            _ => None,
+        }
     }
-    walk(&statement, Mode::Write)
+    match statement {
+        Statement::Insert(insert) => match &insert.table {
+            TableObject::TableName(name) => Some(vec![name]),
+            _ => None,
+        },
+        Statement::Update(update) => Some(vec![target(&update.table)?]),
+        Statement::Delete(delete) if delete.tables.is_empty() => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
+            from.iter().map(target).collect()
+        }
+        _ => None,
+    }
 }
 
 /// Which path is asking. A write inside the tree is the defect on the read path
@@ -128,13 +179,20 @@ enum Mode {
     Write,
 }
 
-/// Walk the parsed statement for protected tables, denied functions and — on
-/// the read path — anything that writes.
-fn walk(statement: &Statement, mode: Mode) -> Result<(), RawSqlReject> {
+/// Walk the parsed statement for tables closed to the plugin, denied functions
+/// and, on the read path, anything that writes.
+fn walk(
+    statement: &Statement,
+    mode: Mode,
+    targets: &[&ObjectName],
+    policy: &DbPolicy,
+) -> Result<(), RawSqlReject> {
     let mut guard = Guard {
         mode,
         depth: 0,
-        _private: (),
+        targets,
+        policy,
+        ctes: Vec::new(),
     };
     match statement.visit(&mut guard) {
         ControlFlow::Continue(()) => Ok(()),
@@ -142,16 +200,100 @@ fn walk(statement: &Statement, mode: Mode) -> Result<(), RawSqlReject> {
     }
 }
 
-struct Guard {
+struct Guard<'a> {
     mode: Mode,
     /// How many statements deep the walk is. The outermost statement is the one
     /// the caller sent and has already been matched; a statement found below it
     /// is a data-modifying CTE or nothing good.
     depth: usize,
-    _private: (),
+    /// The names, in the statement itself, of the tables it writes.
+    targets: &'a [&'a ObjectName],
+    policy: &'a DbPolicy,
+    /// One entry for each query the walk is inside, outermost first.
+    ctes: Vec<Ctes>,
 }
 
-impl Visitor for Guard {
+/// The CTEs of one query, and which of them can be named at this point of the
+/// walk.
+#[derive(Default)]
+struct Ctes {
+    /// Each CTE's name as PostgreSQL folds it, and the address of its query,
+    /// which is how the walk knows that it has reached it.
+    named: Vec<(String, *const Query)>,
+    /// How many of them, from the first, are visible.
+    visible: usize,
+    /// `WITH RECURSIVE`: every one is visible to every other.
+    recursive: bool,
+}
+
+/// The name PostgreSQL reads: folded to lower case unless it is quoted.
+fn folded(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_ascii_lowercase(),
+    }
+}
+
+impl Guard<'_> {
+    /// Whether `relation` is a CTE of a query the walk is inside: a name with
+    /// no schema that is visible here.
+    fn is_cte(&self, relation: &ObjectName) -> bool {
+        let [part] = relation.0.as_slice() else {
+            return false;
+        };
+        let Some(name) = part.as_ident().map(folded) else {
+            return false;
+        };
+        self.ctes
+            .iter()
+            .any(|query| query.named[..query.visible].iter().any(|(n, _)| *n == name))
+    }
+
+    /// The position of `query` among the CTEs of the query it stands in.
+    fn cte_position(&self, query: &Query) -> Option<usize> {
+        self.ctes
+            .last()
+            .filter(|outer| !outer.recursive)?
+            .named
+            .iter()
+            .position(|(_, body)| std::ptr::eq(*body, query))
+    }
+
+    /// Whether the plugin may use the table called `name` (as `spelled`, with
+    /// its schema) as `access`.
+    fn check(&self, name: String, spelled: &str, access: TableAccess) -> ControlFlow<RawSqlReject> {
+        if is_protected_table(&name) {
+            return ControlFlow::Break(RawSqlReject::ProtectedTable(name));
+        }
+        if self.policy.is_closed(spelled, access) {
+            return ControlFlow::Break(RawSqlReject::ClosedTable(name, access));
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The `TABLE name` commands in `body`, which the walk does not report as
+    /// relations. The parser drops the quoting of the name, so it cannot be
+    /// matched with a CTE and is always taken for a table.
+    fn check_table_commands(&self, body: &SetExpr) -> ControlFlow<RawSqlReject> {
+        match body {
+            SetExpr::Table(table) => {
+                let name = table.table_name.clone().unwrap_or_default();
+                let spelled = match &table.schema_name {
+                    Some(schema) => format!("{schema}.{name}"),
+                    None => name.clone(),
+                };
+                self.check(name.to_ascii_lowercase(), &spelled, TableAccess::Read)
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.check_table_commands(left)?;
+                self.check_table_commands(right)
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+impl Visitor for Guard<'_> {
     type Break = RawSqlReject;
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
@@ -183,6 +325,36 @@ impl Visitor for Guard {
         if self.mode == Mode::Read && !query.locks.is_empty() {
             return ControlFlow::Break(RawSqlReject::RowLock);
         }
+        // A CTE's own query sees the ones before it.
+        if let Some(at) = self.cte_position(query)
+            && let Some(outer) = self.ctes.last_mut()
+        {
+            outer.visible = at;
+        }
+        let mut own = Ctes::default();
+        if let Some(with) = &query.with {
+            own.named = with
+                .cte_tables
+                .iter()
+                .map(|cte| (folded(&cte.alias.name), std::ptr::from_ref(&*cte.query)))
+                .collect();
+            own.recursive = with.recursive;
+            if own.recursive {
+                own.visible = own.named.len();
+            }
+        }
+        self.ctes.push(own);
+        self.check_table_commands(&query.body)
+    }
+
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        self.ctes.pop();
+        // Past a CTE's own query, it is visible to what follows.
+        if let Some(at) = self.cte_position(query)
+            && let Some(outer) = self.ctes.last_mut()
+        {
+            outer.visible = at + 1;
+        }
         ControlFlow::Continue(())
     }
 
@@ -194,13 +366,30 @@ impl Visitor for Guard {
     }
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        // `ONLY` is PostgreSQL's keyword for a table without the ones that
+        // inherit from it. The parser takes it for the table's name, and the
+        // table for its alias, so the table that is read would go unnamed. The
+        // word is reserved: no relation is called that without quotes.
+        if let [part] = relation.0.as_slice()
+            && let Some(ident) = part.as_ident()
+            && ident.quote_style.is_none()
+            && ident.value.eq_ignore_ascii_case("only")
+        {
+            return ControlFlow::Break(RawSqlReject::Only);
+        }
         let Some(name) = last_ident(relation) else {
             return ControlFlow::Continue(());
         };
-        if is_protected_table(&name) {
-            return ControlFlow::Break(RawSqlReject::ProtectedTable(name));
+        let written = self.targets.iter().any(|t| std::ptr::eq(*t, relation));
+        if !written && self.is_cte(relation) {
+            return ControlFlow::Continue(());
         }
-        ControlFlow::Continue(())
+        let access = if written {
+            TableAccess::Write
+        } else {
+            TableAccess::Read
+        };
+        self.check(name, &relation.to_string(), access)
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {

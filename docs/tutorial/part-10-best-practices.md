@@ -339,10 +339,10 @@ shape anyway, and put the words people search for in a text field, such as the
 conference's Summary.
 
 **Avoid `raw_sql`.** The kernel parses and checks every raw statement and
-refuses one that names a table on the protected floor (`PROTECTED_TABLES` in
-`crates/kernel/src/plugin/db_policy.rs`: users, roles and their grants, tokens
-and credentials, `site_config` and the plugin control tables). Every other table is
-open to raw SQL, `item` included. A raw write to `item` also skips the item
+refuses one that names a kernel table, to read or to write
+([Kernel tables](../plugin-capabilities.md#kernel-tables)). The importer is one of
+the few plugins with an exception, for `item`
+(`EXCEPTIONS` in `crates/kernel/src/plugin/db_policy.rs`). A raw write to `item` also skips the item
 service: no taps, no revision, no alias. It does clear the item caches
 ([Caching](#caching)).
 

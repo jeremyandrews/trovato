@@ -7,6 +7,49 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## The kernel's tables are closed to plugins
+
+**Who this affects:** a site that runs a plugin of its own, or one from another
+repository, that reads or writes a kernel table such as `item`, `url_alias` or
+`plugin_queue`. The plugins shipped with Trovato and the Ritrovo importer keep
+working. There is no downtime and no data changes.
+
+**What changed:** a plugin could name most kernel tables in `db_tables`, and raw
+SQL could reach every table outside a short protected list. Now every kernel
+table is refused, to read as well as to write:
+
+- A plugin whose manifest names a kernel table in `db_tables`, or under
+  `[config] tables`, **does not load**. Its pages and taps are gone until it is
+  changed. The log names the plugin and the table.
+- Raw SQL that names a kernel table, a `pg_` table or `information_schema` is
+  refused with -16 (`ERR_TABLE_NOT_DECLARED`), and the log line
+  `plugin raw SQL rejected` names the plugin and the statement.
+
+**Find out before you upgrade.** List the plugins that declare tables or hold
+raw SQL, where `plugins` is each directory in your `PLUGINS_DIR`:
+
+```sh
+grep -nE '^(db_tables|raw_sql|tables) *=' plugins/*/*.info.toml
+```
+
+Leave out the plugins that came with Trovato. For each one that is left, compare
+its `db_tables`, its `[config] tables` and the SQL in its source with the
+kernel's tables. This lists every table and view that no plugin's migration
+made, once you remove your plugins' own tables from it:
+
+```sql
+SELECT relname FROM pg_class
+ WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p', 'v', 'm')
+ ORDER BY relname;
+```
+
+**What to use instead:** `query` to list content, `item-api` to load and save
+it, `user-api` for accounts, `variables` for settings, `queue` and `timer` for
+background work, `group-api` for groups and `vocabulary` for vocabularies. The
+table is in [docs/plugin-capabilities.md](docs/plugin-capabilities.md#kernel-tables).
+Change and rebuild the plugin before you upgrade: these interfaces are in the
+release you run now, so the changed plugin works on both.
+
 ## Each hosted site has its own AI settings and key
 
 **Who this affects:** every network with hosted sites. A standalone site and the

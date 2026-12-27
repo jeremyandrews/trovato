@@ -5409,7 +5409,9 @@ impl GatherService {
     }
 }
 
-/// Tables no gather definition may read, from any source, as a base or a join.
+/// The kernel's tables no gather definition may read, from any source, as a
+/// base or a join: each one is in [`crate::plugin::kernel_tables`], which a
+/// test checks. [`GATHER_DENIED_PLUGIN_TABLES`] are refused beside them.
 ///
 /// Accounts, credentials, tokens, permissions, secrets and logs that record
 /// them. It always wins over the joinable table registry and over a registered
@@ -5440,6 +5442,14 @@ pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "ai_proposal",
     "tool_proposal",
     "ai_usage_log",
+    // Job payloads, which carry whatever a plugin queued.
+    "plugin_queue",
+    // Queued imports (B458): their errors quote the import file's content.
+    "import_job",
+];
+
+/// Tables of the shipped plugins that no gather definition may read either.
+pub(crate) const GATHER_DENIED_PLUGIN_TABLES: &[&str] = &[
     "oauth_client",
     "oauth_consent",
     "oauth_registered_client",
@@ -5449,10 +5459,6 @@ pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "webhook",
     // Delivered payloads and the endpoint's responses.
     "webhook_delivery",
-    // Job payloads, which carry whatever a plugin queued.
-    "plugin_queue",
-    // Queued imports (B458): their errors quote the import file's content.
-    "import_job",
 ];
 
 /// Whether a gather route pattern (`/topics/{slug}`) matches `path`.
@@ -5474,7 +5480,9 @@ fn route_pattern_matches(pattern: &str, path: &str) -> bool {
 
 /// Whether `table` is on the gather denylist.
 pub(crate) fn is_denied_gather_table(table: &str) -> bool {
-    GATHER_DENIED_TABLES.contains(&table) || table.starts_with("_sqlx") || table.starts_with("pg_")
+    GATHER_DENIED_TABLES.contains(&table)
+        || GATHER_DENIED_PLUGIN_TABLES.contains(&table)
+        || crate::plugin::kernel_tables::is_reserved_name(table)
 }
 
 /// Whether a column name looks like a secret, whichever table it comes from.
@@ -5888,6 +5896,26 @@ mod tests {
     //! findings from Epic 27. Do not remove without security review.
 
     use super::*;
+
+    /// The denied tables are the kernel's, by the kernel's one list, and the
+    /// ones kept beside them are not.
+    #[test]
+    fn the_denied_tables_are_a_subset_of_the_kernels() {
+        for table in GATHER_DENIED_TABLES {
+            assert!(
+                crate::plugin::kernel_tables::is_kernel_table(table),
+                "{table} is not a kernel table"
+            );
+        }
+        for table in GATHER_DENIED_PLUGIN_TABLES {
+            assert!(
+                !crate::plugin::kernel_tables::is_kernel_table(table),
+                "{table} is a kernel table: list it in GATHER_DENIED_TABLES"
+            );
+            assert!(is_denied_gather_table(table), "{table}");
+        }
+    }
+
     use crate::gather::types::{PagerConfig, PagerStyle, QuerySort, SortDirection};
 
     #[test]

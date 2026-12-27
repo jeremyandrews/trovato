@@ -7053,8 +7053,8 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: templates/admin/plugin-list.html:15
-msgid "{count} plugin holds {capability}: SQL the kernel does not compile, which can read any table outside the protected floor with no viewer, stage or language applied."
-msgid_plural "{count} plugins hold {capability}: SQL the kernel does not compile, which can read any table outside the protected floor with no viewer, stage or language applied."
+msgid "{count} plugin holds {capability}: SQL the kernel does not compile, which can read and write other plugins' tables and any kernel table opened to that plugin, with no viewer, stage or language applied."
+msgid_plural "{count} plugins hold {capability}: SQL the kernel does not compile, which can read and write other plugins' tables and any kernel table opened to that plugin, with no viewer, stage or language applied."
 msgstr[0] ""
 msgstr[1] ""
 

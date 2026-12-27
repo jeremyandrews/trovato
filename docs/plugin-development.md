@@ -2488,8 +2488,9 @@ each plugin carried its own copy.
 
 The `db` calls work on the plugin's own tables: the ones its migrations
 create, and any it lists in `db_tables`. Each call is checked against that
-allowlist, and the kernel's protected tables are refused whatever the
-manifest says (`-16`). Content does not go through `db`. Read it with
+allowlist. The kernel's tables are closed to plugins (`-16`), and a manifest that
+lists one does not load
+([plugin-capabilities.md](plugin-capabilities.md#kernel-tables)). Content does not go through `db`. Read it with
 [Queries](#queries), and write it with `host::save_item` and
 `host::save_translation`, which decide access, fire the item taps and keep the
 item cache right. A `db` write to `item` or `item_translation` would do none
@@ -2594,8 +2595,9 @@ keep returned rows small. There is no raw SQL in a batch.
 
 ### Raw SQL (Requires `raw_sql`)
 
-`raw_sql = true` under `[capabilities]` lets a plugin read any table outside
-the protected floor, with no viewer, stage or language. Keep it for what the
+`raw_sql = true` under `[capabilities]` lets a plugin send its own SQL over its
+own tables and other plugins', with no viewer, stage or language. The kernel's
+tables are closed to it as they are to the structured calls. Keep it for what the
 structured calls and `host::query` cannot express: recursive CTEs, window
 functions, extension operators, locking reads.
 

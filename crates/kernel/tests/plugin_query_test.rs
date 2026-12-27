@@ -375,7 +375,13 @@ fn a_definition_naming_an_undeclared_table_is_refused() {
         let answer = run_query(app, visitor(), join, json!({})).await;
         assert_eq!(answer.code, host_errors::ERR_TABLE_NOT_DECLARED);
 
-        // A protected table is refused whatever the manifest says.
+        // A protected table is refused, and no manifest may declare one.
+        let declared = PluginInfo::parse_str(
+            "name = \"site_queries_probe\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
+             [capabilities]\nhost_interfaces = [\"query\"]\ndb_tables = [\"users\"]\n",
+            std::path::Path::new("probe.info.toml"),
+        );
+        assert!(declared.is_err(), "a manifest may not declare users");
         let answer = probe(
             app,
             &query_probe(
@@ -383,7 +389,7 @@ fn a_definition_naming_an_undeclared_table_is_refused() {
                 "{}",
             ),
             visitor(),
-            policy(&["users"]),
+            policy(&[]),
             false,
         )
         .await;

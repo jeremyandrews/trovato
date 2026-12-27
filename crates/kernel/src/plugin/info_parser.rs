@@ -518,8 +518,9 @@ pub struct PluginCapabilities {
     ///
     /// **Declaring `raw_sql = true` weakens the table-allowlist guarantee for
     /// this plugin**, and it still does. Raw statements are not confined to
-    /// [`Self::db_tables`]: a raw-SQL plugin can read any table the protected
-    /// floor does not cover, which is most of them. That remains an accepted,
+    /// [`Self::db_tables`]: the kernel's tables are closed to them, but a
+    /// raw-SQL plugin can read and write any other plugin's table the protected
+    /// floor does not cover. That remains an accepted,
     /// **declared, auditable** risk, visible in the manifest and reviewable at
     /// install time.
     ///
@@ -529,8 +530,8 @@ pub struct PluginCapabilities {
     /// as a tree rather than by its first keyword: `query-raw` takes a read and
     /// nothing else and runs in a transaction the server opens `READ ONLY`,
     /// `execute-raw` takes one INSERT, UPDATE or DELETE and nothing else,
-    /// neither may name a table on the protected floor
-    /// ([`crate::plugin::db_policy::is_protected_table`]) or call a function
+    /// neither may name a table closed to the plugin
+    /// ([`crate::plugin::DbPolicy::is_closed`]) or call a function
     /// that changes session state, reads the server's files or takes a table by
     /// name, and a statement that does not parse is refused.
     ///
@@ -1038,7 +1039,7 @@ impl PluginInfo {
                     );
                 }
                 if crate::tenant_scope::is_kernel_scoped_table(table)
-                    || crate::plugin::db_policy::is_protected_table(table)
+                    || crate::plugin::db_policy::never_a_plugins_own(table)
                 {
                     anyhow::bail!(
                         "plugin '{}' declares '{table}' in site_tables, which is a kernel \
@@ -1048,6 +1049,9 @@ impl PluginInfo {
                 }
             }
         }
+
+        // The kernel's tables are closed to plugins (B365).
+        crate::plugin::db_policy::refuse_closed_declarations(self)?;
 
         // Provider slots (B315): an offered slot must exist, the plugin must
         // implement the slot's tap, and must not declare a host interface the
