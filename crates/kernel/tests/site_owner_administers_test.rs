@@ -1967,6 +1967,14 @@ async fn field_grants(kind: &str) -> Vec<(Option<Uuid>, Uuid, String)> {
     .unwrap()
 }
 
+/// What `role` holds but `create {type} content`, which other tests' network
+/// types come and go in, as [`site_grants`] says.
+async fn steady(role: Uuid) -> Vec<String> {
+    let mut held = held(role).await;
+    held.retain(|p| !(p.starts_with("create ") && p.ends_with(" content")));
+    held
+}
+
 /// Every grant of every role of the site `tenant`, but `create {type} content`
 /// for a type other than Page: a new site's authors get one for each network
 /// type another test has made by then, and lose it when that test ends.
@@ -2384,7 +2392,7 @@ fn field_access_takes_no_role_from_elsewhere() {
             let before = (
                 stored_types(&kind).await,
                 field_grants(&kind).await,
-                held(role).await,
+                steady(role).await,
             );
             let ticked = OPERATIONS.map(|op| role_box(role, "note", op));
             let answer = owner.save_access(&kind, &ticked).await;
@@ -2412,7 +2420,7 @@ fn field_access_takes_no_role_from_elsewhere() {
                 (
                     stored_types(&kind).await,
                     field_grants(&kind).await,
-                    held(role).await
+                    steady(role).await
                 ),
                 before
             );
