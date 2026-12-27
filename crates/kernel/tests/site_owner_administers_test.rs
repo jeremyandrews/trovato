@@ -1,0 +1,1318 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! A site's owner administers their whole site, and creating content is
+//! decided per type (B656).
+//!
+//! The `owner` role of a hosted site carries the every permission setting: a
+//! holder does everything on that site and nothing anywhere else. `create
+//! {type} content` alone decides who may create an item of a type, on the
+//! forms, over the API, through the tools and from a plugin.
+//!
+//! Requires Postgres + Redis. Builds its own `host` mode app for the hosted
+//! tests and uses the shared app for the standalone ones; removes every site,
+//! account, role and type it makes.
+
+mod common;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use common::{TestApp, defer_cleanup, extract_cookies, form_fields, run_test};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use trovato_kernel::auth_scope::{Scope as TokenScope, TokenGrant};
+use trovato_kernel::middleware::TenantResolution;
+use trovato_kernel::models::api_token::ApiToken;
+use trovato_kernel::models::role::NETWORK_ONLY_PERMISSIONS;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::models::{CreateUser, User};
+use trovato_kernel::plugin::limits::ResourceLimits;
+use trovato_kernel::plugin::{DbPolicy, PluginState};
+use trovato_kernel::services::{site_roles, tenant_service};
+use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
+use trovato_kernel::tenant_scope::{self, Scope};
+use trovato_kernel::tools::{self, Channel, Invoked, Mode, Principal, proposals};
+use uuid::Uuid;
+
+const NETWORK_HOST: &str = "network.b656-owner.invalid";
+const BASE_DOMAIN: &str = "b656-owner.invalid";
+const PASSWORD: &str = "test-password-123";
+
+const ROLES: &str = "/admin/people/roles";
+const ADD: &str = "/admin/people/roles/add";
+const GRID: &str = "/admin/people/permissions";
+const ROLE_FORM: &str = "role_form";
+const GRID_FORM: &str = "permissions_form";
+const TYPE_FORM: &str = "content_type_form";
+const TYPES_ADD: &str = "/admin/structure/types/add";
+const FORMATS_ADD: &str = "/admin/config/formats/add";
+
+static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+fn app() -> &'static TestApp {
+    APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let app = TestApp::with_rate_limits(|config| {
+                    config.database_max_connections = 8;
+                    config.runtime.tenant_resolution = TenantResolution::Host;
+                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                    config.site_url = format!("https://{NETWORK_HOST}");
+                })
+                .await;
+                app.ensure_plugin_enabled("trovato_content_translation")
+                    .await;
+                common::ensure_translation_table(&app);
+                app
+            })
+        })
+        .join()
+        .expect("host mode test app init thread panicked")
+    })
+}
+
+fn suffix() -> String {
+    Uuid::now_v7().simple().to_string()[16..].to_string()
+}
+
+fn enc(value: &str) -> String {
+    urlencoding::encode(value).into_owned()
+}
+
+fn scope_of(tenant: Uuid) -> Scope {
+    Scope {
+        tenant,
+        network_host: tenant == DEFAULT_TENANT_ID,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sites, accounts and roles
+// ---------------------------------------------------------------------------
+
+struct Site {
+    host: String,
+    tenant: Uuid,
+    machine: String,
+    owner: Uuid,
+}
+
+/// A site owned by a new account `owner` with [`PASSWORD`], removed with its
+/// accounts when the test ends.
+async fn seed_site(label: &str) -> Site {
+    let app = app();
+    let machine = format!("{label}-{}", suffix());
+    let created = tenant_service::create_site_with_new_owner(
+        &app.db,
+        label,
+        &machine,
+        "owner",
+        &format!("owner-{machine}@{BASE_DOMAIN}"),
+        Some(BASE_DOMAIN),
+        Some(NETWORK_HOST),
+        None,
+    )
+    .await
+    .expect("create site");
+    let tenant = created.tenant.id;
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM mail_outbox WHERE tenant_id = $1",
+            "DELETE FROM item WHERE tenant_id = $1",
+            "DELETE FROM site_item_type WHERE tenant_id = $1",
+            "DELETE FROM site_text_format WHERE tenant_id = $1",
+            "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            "DELETE FROM tool_proposal WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            "DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            "DELETE FROM user_tenant_role WHERE tenant_id = $1",
+            "DELETE FROM user_tenant WHERE tenant_id = $1",
+            "DELETE FROM users WHERE tenant_id = $1",
+            "DELETE FROM site_config WHERE tenant_id = $1",
+            "DELETE FROM roles WHERE tenant_id = $1",
+            "DELETE FROM tenant WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(tenant).execute(&db).await;
+        }
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::TenantDomains,
+        );
+    });
+    let host = created.primary_domain.expect("a primary domain");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(tenant) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{host} never routed to {tenant}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    User::update_password(&app.db, created.owner_id, PASSWORD)
+        .await
+        .expect("set the owner's password");
+    Site {
+        host,
+        tenant,
+        machine,
+        owner: created.owner_id,
+    }
+}
+
+/// An account of `site` holding `roles`, with [`PASSWORD`].
+async fn person(site: &Site, name: &str, roles: &[&str]) -> User {
+    let app = app();
+    let user = tenant_scope::scope(
+        scope_of(site.tenant),
+        User::create(
+            &app.db,
+            CreateUser {
+                name: name.to_string(),
+                password: PASSWORD.to_string(),
+                mail: format!("{name}-{}@{BASE_DOMAIN}", site.machine),
+                display_name: String::new(),
+            },
+        ),
+    )
+    .await
+    .expect("create the account");
+    if !roles.is_empty() {
+        site_roles::add_member(&app.db, &site.machine, name, roles)
+            .await
+            .expect("give the roles");
+    }
+    user
+}
+
+async fn role_id(site: &Site, name: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
+        .bind(site.tenant)
+        .bind(name)
+        .fetch_one(&app().db)
+        .await
+        .expect("the site has the role")
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/// Somebody at a browser: a host, an address of their own and their cookies.
+struct Browser {
+    host: String,
+    ip: String,
+    cookies: String,
+}
+
+struct Answer {
+    status: StatusCode,
+    body: String,
+}
+
+impl Browser {
+    /// Nobody signed in, on `host`, at an address no other test uses.
+    fn anonymous(host: &str) -> Self {
+        Self {
+            host: host.to_string(),
+            ip: common::test_ip_for(&Uuid::now_v7().to_string()),
+            cookies: String::new(),
+        }
+    }
+
+    async fn sign_in(host: &str, name: &str) -> Self {
+        let mut browser = Self::anonymous(host);
+        let response = browser.try_sign_in(name, PASSWORD).await;
+        assert_eq!(response.0, StatusCode::OK, "sign {name} in on {host}");
+        browser.cookies = response.1;
+        browser
+    }
+
+    /// One attempt to sign in: the status and the cookies.
+    async fn try_sign_in(&self, name: &str, password: &str) -> (StatusCode, String) {
+        let response = app()
+            .request(
+                Request::post("/user/login/json")
+                    .header(header::HOST, &self.host)
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", &self.ip)
+                    .body(Body::from(
+                        json!({ "username": name, "password": password }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        (response.status(), extract_cookies(&response))
+    }
+
+    async fn send(&self, request: axum::http::request::Builder, body: String) -> Answer {
+        let response = app()
+            .request_with_cookies(
+                request
+                    .header(header::HOST, &self.host)
+                    .header("x-forwarded-for", &self.ip)
+                    .header("accept", "text/html")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &self.cookies,
+            )
+            .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("read body");
+        Answer {
+            status,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+
+    async fn get(&self, path: &str) -> Answer {
+        self.send(Request::get(path), String::new()).await
+    }
+
+    async fn page(&self, path: &str) -> String {
+        let answer = self.get(path).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
+        answer.body
+    }
+
+    async fn post(&self, path: &str, body: String) -> Answer {
+        self.send(
+            Request::post(path).header("content-type", "application/x-www-form-urlencoded"),
+            body,
+        )
+        .await
+    }
+
+    /// Open `page` and post its form `form_id` to `action` with `fields`.
+    async fn submit(&self, page: &str, form_id: &str, action: &str, fields: &str) -> Answer {
+        let html = self.page(page).await;
+        let mut body = form_fields(&html, form_id);
+        if !fields.is_empty() {
+            body.push('&');
+            body.push_str(fields);
+        }
+        self.post(action, body).await
+    }
+}
+
+fn saved(answer: &Answer) {
+    assert_eq!(
+        answer.status,
+        StatusCode::SEE_OTHER,
+        "not saved: {}",
+        answer.body
+    );
+}
+
+async fn held(id: Uuid) -> Vec<String> {
+    let mut held = trovato_kernel::models::Role::get_permissions(&app().db, id)
+        .await
+        .unwrap();
+    held.sort();
+    held
+}
+
+fn grid_of(role: Uuid) -> String {
+    format!("{GRID}?role={role}")
+}
+
+/// One permission of the grid as the page shows it.
+#[derive(Debug, Clone)]
+struct GridBox {
+    name: String,
+    checked: bool,
+    disabled: bool,
+}
+
+/// The value of `attribute` in the tag starting at `at`.
+fn attribute(tag: &str, attribute: &str) -> Option<String> {
+    let at = tag.find(&format!("{attribute}=\""))? + attribute.len() + 2;
+    let end = tag[at..].find('"')? + at;
+    Some(tag[at..end].to_string())
+}
+
+/// The permission the checkbox `tag` is for: the words of its label.
+fn permission_of(html: &str, tag: &str) -> Option<String> {
+    let label = format!(
+        "<label class=\"visually-hidden\" for=\"{}\">",
+        attribute(tag, "id")?
+    );
+    let at = html.find(&label)? + label.len();
+    let end = html[at..].find('<')? + at;
+    Some(html[at..end].to_string())
+}
+
+/// Every box of the role's page, read from the checkboxes and their labels.
+fn boxes(html: &str) -> Vec<GridBox> {
+    html.match_indices("<input type=\"checkbox\"")
+        .filter_map(|(at, _)| {
+            let tag = &html[at..at + html[at..].find('>')?];
+            let name = permission_of(html, tag).filter(|_| tag.contains("id=\"perm-"))?;
+            Some(GridBox {
+                name,
+                checked: tag.contains(" checked"),
+                disabled: tag.contains(" disabled"),
+            })
+        })
+        .collect()
+}
+
+/// The body the role's page posts for the boxes in `ticked` and `unticked`,
+/// with the hidden fields. Only those boxes: the page also lists the types
+/// other tests make, and one deleted since is refused by name. A disabled box
+/// posts nothing, as in a browser.
+fn grid_body(html: &str, ticked: &[&str], unticked: &[&str]) -> String {
+    let mut body = form_fields(html, GRID_FORM);
+    for (at, _) in html.match_indices("<input type=\"") {
+        let tag = &html[at..at + html[at..].find('>').unwrap()];
+        if attribute(tag, "form").as_deref() != Some(GRID_FORM) || tag.contains(" disabled") {
+            continue;
+        }
+        let name = attribute(tag, "name").unwrap();
+        let value = attribute(tag, "value").unwrap_or_default();
+        let on = if tag.contains("type=\"checkbox\"") {
+            permission_of(html, tag).is_some_and(|p| ticked.contains(&p.as_str()))
+        } else if name.starts_with("permname_") {
+            ticked.contains(&value.as_str()) || unticked.contains(&value.as_str())
+        } else {
+            true
+        };
+        if on {
+            body.push_str(&format!("&{}={}", enc(&name), enc(&value)));
+        }
+    }
+    body
+}
+
+/// A hand made grid post: `role` holding exactly `wanted` among `within`,
+/// with the token and build id of a page the browser may open.
+async fn forged_grid(
+    browser: &Browser,
+    open: Uuid,
+    role: Uuid,
+    within: &[&str],
+    wanted: &[&str],
+) -> Answer {
+    let html = browser.page(&grid_of(open)).await;
+    let mut body = format!("{}&role={role}", form_fields(&html, GRID_FORM));
+    for (i, name) in within.iter().enumerate() {
+        body.push_str(&format!("&permname_{i}={}", enc(name)));
+        if wanted.contains(name) {
+            body.push_str(&format!("&perm_{i}_{role}=1"));
+        }
+    }
+    browser.post(GRID, body).await
+}
+
+impl Browser {
+    /// Add a role on the form; its id.
+    async fn add_role(&self, site: &Site, label: &str, machine: &str) -> Uuid {
+        let fields = format!("name={}&machine_name={machine}", enc(label));
+        saved(&self.submit(ADD, ROLE_FORM, ADD, &fields).await);
+        role_id(site, machine).await
+    }
+
+    async fn set(&self, role: Uuid, ticked: &[&str], unticked: &[&str]) -> Answer {
+        let html = self.page(&grid_of(role)).await;
+        self.post(GRID, grid_body(&html, ticked, unticked)).await
+    }
+}
+
+/// Somebody at an MCP client on `site`, with a token of full scope.
+struct Agent {
+    tenant: Uuid,
+    user: Uuid,
+    principal: Principal,
+    raw: String,
+}
+
+impl Agent {
+    async fn new(tenant: Uuid, user: Uuid) -> Self {
+        let (token, _) = ApiToken::create(&app().db, user, "b656", &TokenGrant::full())
+            .await
+            .expect("a token");
+        // The API's own: one that applies what it writes.
+        let grant = TokenGrant::full().apply(true);
+        let (_, raw) = ApiToken::create(&app().db, user, "b656 api", &grant)
+            .await
+            .expect("a token");
+        Self {
+            tenant,
+            user,
+            principal: Principal::api_token(user, token.id),
+            raw,
+        }
+    }
+
+    /// Call `tool` over MCP. A write comes back as a proposal, which the same
+    /// person then applies.
+    async fn call(&self, tool: &str, input: Value) -> Result<Value, String> {
+        tenant_scope::scope(scope_of(self.tenant), async {
+            let done = tools::invoke(
+                &app().state,
+                &self.principal,
+                Channel::Mcp,
+                tool,
+                input,
+                Mode::Execute,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            match done {
+                Invoked::Proposal(receipt) => {
+                    proposals::apply(&app().state, self.user, receipt.proposal_id, true)
+                        .await
+                        .map(|p| json!({ "outcome": p.outcome }))
+                        .map_err(|e| format!("{e:?}"))
+                }
+                other => Ok(other.into_value()),
+            }
+        })
+        .await
+    }
+}
+
+fn set_input(role: Uuid, within: &[&str], wanted: &[&str]) -> Value {
+    json!({ "roles": [{ "id": role, "permissions": wanted }], "within": within })
+}
+
+// ---------------------------------------------------------------------------
+// Creating an item, every way there is
+// ---------------------------------------------------------------------------
+
+/// A module that calls the item host API's `save-item` with `payload`, as a
+/// plugin would.
+fn save_probe(payload: &str) -> String {
+    let escaped = payload.replace('\\', "\\\\").replace('"', "\\\"");
+    let len = payload.len();
+    format!(
+        r#"
+(module
+  (import "trovato:kernel/item-api" "save-item"
+    (func $call (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 8)
+  (data (i32.const 0) "{escaped}")
+  (func (export "run") (result i32)
+    (call $call (i32.const 0) (i32.const {len}) (i32.const 8192) (i32.const 16384))))
+"#
+    )
+}
+
+/// The host's answer to a plugin that creates a `kind` item while `user` is
+/// acting on the site `tenant`: positive when it was made.
+async fn plugin_creates(app: &TestApp, scope: Scope, user: UserContext, kind: &str) -> i32 {
+    let payload = json!({ "type": kind, "title": "From a plugin", "status": 0 }).to_string();
+    let services =
+        RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new());
+    services.set_item_service(app.state.items());
+    let state = PluginState::with_db_policy(
+        RequestState::new(user, services),
+        "b656_probe".to_string(),
+        Arc::new(DbPolicy::default()),
+        ResourceLimits::default(),
+    );
+    let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
+    let mut linker: wasmtime::Linker<PluginState> = wasmtime::Linker::new(&engine);
+    trovato_kernel::host::register_all(&mut linker).expect("register the host functions");
+    let module = wasmtime::Module::new(&engine, save_probe(&payload)).expect("compile the probe");
+    let mut store = wasmtime::Store::new(&engine, state);
+    let instance = linker
+        .instantiate_async(&mut store, &module)
+        .await
+        .expect("instantiate the probe");
+    let run = instance
+        .get_typed_func::<(), i32>(&mut store, "run")
+        .expect("the probe exports run");
+    tenant_scope::scope(scope, run.call_async(&mut store, ()))
+        .await
+        .expect("the probe runs")
+}
+
+async fn context_on(site: &Site, user: Uuid) -> UserContext {
+    let app = app();
+    tenant_scope::scope(scope_of(site.tenant), async {
+        let user = User::find_by_id(&app.db, user).await.unwrap().unwrap();
+        app.state
+            .permissions()
+            .user_context_fresh(&user)
+            .await
+            .unwrap()
+    })
+    .await
+}
+
+/// Which ways `who` may create an item of `kind` on `site`, tried one by one:
+/// the add form in the admin, the item API, the tool and a plugin.
+async fn ways_in(site: &Site, who: &User, kind: &str) -> Vec<(&'static str, bool)> {
+    let browser = Browser::sign_in(&site.host, &who.name).await;
+    let agent = Agent::new(site.tenant, who.id).await;
+    let title = enc(&format!("{kind} by {}", who.name));
+
+    let path = format!("/admin/content/add/{kind}");
+    let shown = browser.get(&path).await;
+    let form = if shown.status == StatusCode::OK {
+        let body = format!("{}&title={title}", form_fields(&shown.body, &form_id(kind)));
+        browser.post(&path, body).await.status == StatusCode::SEE_OTHER
+    } else {
+        // A post made by hand is refused as the page is.
+        assert_eq!(shown.status, StatusCode::FORBIDDEN, "{path}");
+        let answer = browser.post(&path, format!("title={title}")).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{path}");
+        false
+    };
+
+    let api = browser
+        .api(
+            &agent.raw,
+            &format!("/item/add/{kind}"),
+            json!({ "title": "Over the API", "status": 0 }),
+        )
+        .await;
+    let api_in = api.status.is_success() || api.status.is_redirection();
+    assert!(
+        api_in || api.status == StatusCode::FORBIDDEN,
+        "the API answers {} {}",
+        api.status,
+        api.body
+    );
+
+    let tool = agent
+        .call(
+            "item_create",
+            json!({ "content_type": kind, "title": "Over MCP", "status": 0 }),
+        )
+        .await;
+    if let Err(why) = &tool {
+        assert!(why.contains(&format!("create {kind} content")), "{why}");
+    }
+
+    let code = plugin_creates(
+        app(),
+        scope_of(site.tenant),
+        context_on(site, who.id).await,
+        kind,
+    )
+    .await;
+    assert!(
+        code > 0 || code == trovato_sdk::host_errors::ERR_ITEM_ACCESS_DENIED,
+        "the host answers {code}"
+    );
+    vec![
+        ("form", form),
+        ("api", api_in),
+        ("mcp", tool.is_ok()),
+        ("plugin", code > 0),
+    ]
+}
+
+fn all(way: bool) -> Vec<(&'static str, bool)> {
+    ["form", "api", "mcp", "plugin"]
+        .map(|name| (name, way))
+        .to_vec()
+}
+
+/// The id of the item form for `kind`.
+fn form_id(kind: &str) -> String {
+    format!("item_add_{kind}")
+}
+
+/// The types `/admin/content/add` links to for `browser`, `None` when it is
+/// refused.
+async fn offered(browser: &Browser) -> Option<Vec<String>> {
+    let answer = browser.get("/admin/content/add").await;
+    if answer.status != StatusCode::OK {
+        return None;
+    }
+    let mut kinds: Vec<String> = answer
+        .body
+        .split("<a class=\"landing-list__link\" href=\"/admin/content/add/")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next().map(str::to_string))
+        .collect();
+    kinds.sort();
+    Some(kinds)
+}
+
+impl Browser {
+    /// Post JSON as the holder of the token `raw`, without cookies.
+    async fn api(&self, raw: &str, path: &str, body: Value) -> Answer {
+        let response = app()
+            .request(
+                Request::post(path)
+                    .header(header::HOST, &self.host)
+                    .header("x-forwarded-for", &self.ip)
+                    .header(header::AUTHORIZATION, format!("Bearer {raw}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("accept", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("read body");
+        Answer {
+            status,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+
+    /// Add a content type of the site's own on the form.
+    async fn add_type(&self, machine: &str) {
+        let fields = format!("label={}&machine_name={machine}&has_page=1", enc(machine));
+        saved(&self.submit(TYPES_ADD, TYPE_FORM, TYPES_ADD, &fields).await);
+    }
+}
+
+/// A network content type of this process, there until its last test ends.
+async fn network_type(label: &str) -> String {
+    let app = app();
+    let name = format!("b656_{label}_{}", suffix());
+    app.state
+        .content_types()
+        .create(
+            &name,
+            &format!("B656 {label}"),
+            None,
+            json!({ "fields": [] }),
+        )
+        .await
+        .expect("a network type");
+    app.cleanup_content_type_on_exit(&name);
+    name
+}
+
+static SPANISH: common::SiteLock = common::SiteLock::new("language_es");
+
+/// Make sure Spanish is a language of the install for this test.
+async fn ensure_spanish(app: &'static TestApp) {
+    SPANISH.hold().await;
+    let added = sqlx::query(
+        "INSERT INTO language (id, label, weight, is_default, direction) \
+         VALUES ('es', 'Spanish', 1, false, 'ltr') ON CONFLICT (id) DO NOTHING",
+    )
+    .execute(&app.db)
+    .await
+    .expect("insert language")
+    .rows_affected()
+        > 0;
+    app.state.reload_languages().await.expect("reload");
+    if added {
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item_translation WHERE language = 'es'")
+                .execute(&app.db)
+                .await;
+            let _ = sqlx::query("DELETE FROM language WHERE id = 'es'")
+                .execute(&app.db)
+                .await;
+            let _ = app.state.reload_languages().await;
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What an owner can do
+// ---------------------------------------------------------------------------
+
+/// A new site's owner, with nothing done by the operator, adds a content type
+/// and a text format, writes an item of that type in that format, translates
+/// it, and writes a Page.
+#[test]
+fn a_new_sites_owner_uses_everything_they_add() {
+    run_test(async {
+        let app = app();
+        ensure_spanish(app).await;
+        let a = seed_site("b656a").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        let format = format!("kitchen_{}", suffix());
+
+        owner.add_type(&kind).await;
+        let fields_page = format!("/admin/structure/types/{kind}/fields");
+        saved(
+            &owner
+                .submit(
+                    &fields_page,
+                    &format!("manage_fields_{kind}"),
+                    &format!("{fields_page}/add"),
+                    "label=Body&name=body&field_type=text_long",
+                )
+                .await,
+        );
+        let format_fields = format!(
+            "name=Kitchen&format={format}&weight=0&filter=html&allowed_tags={}",
+            enc("<p> <mark>")
+        );
+        saved(
+            &owner
+                .submit(FORMATS_ADD, "text_format_form", FORMATS_ADD, &format_fields)
+                .await,
+        );
+
+        // The add page offers the type and Page, and each form opens.
+        let offered = offered(&owner).await.expect("the add page opens");
+        for name in [kind.as_str(), "page"] {
+            assert!(offered.contains(&name.to_string()), "{name}: {offered:?}");
+        }
+        let path = format!("/admin/content/add/{kind}");
+        let html = owner.page(&path).await;
+        assert!(html.contains(&format!("value=\"{format}\"")), "{format}");
+        let body = format!(
+            "{}&title=Pesto&status=1&body={}&body_format={format}",
+            form_fields(&html, &form_id(&kind)),
+            enc("<p><mark>Basil</mark></p>")
+        );
+        saved(&owner.post(&path, body).await);
+        let (item, fields): (Uuid, Value) = sqlx::query_as(
+            "SELECT id, fields FROM item WHERE tenant_id = $1 AND type = $2 AND title = 'Pesto'",
+        )
+        .bind(a.tenant)
+        .bind(&kind)
+        .fetch_one(&app.db)
+        .await
+        .expect("the item is stored");
+        assert_eq!(fields["body"]["format"], json!(format));
+
+        let translate = format!("/admin/content/{item}/translate/es");
+        saved(
+            &owner
+                .submit(
+                    &translate,
+                    "content_translation_form",
+                    &translate,
+                    &format!(
+                        "title={}&body={}",
+                        enc("Pesto genovés"),
+                        enc("<p>Albahaca</p>")
+                    ),
+                )
+                .await,
+        );
+        let title: String = sqlx::query_scalar(
+            "SELECT title FROM item_translation WHERE item_id = $1 AND language = 'es'",
+        )
+        .bind(item)
+        .fetch_one(&app.db)
+        .await
+        .expect("the translation is stored");
+        assert_eq!(title, "Pesto genovés");
+
+        let account = User::find_by_id(&app.db, a.owner).await.unwrap().unwrap();
+        for name in [kind.as_str(), "page"] {
+            assert_eq!(ways_in(&a, &account, name).await, all(true), "{name}");
+        }
+    });
+}
+
+/// The owner gives a role the right to create one type. Its member creates
+/// that type every way there is, and no other.
+#[test]
+fn an_owner_gives_a_role_one_type_to_create() {
+    run_test(async {
+        let other = network_type("other").await;
+        let a = seed_site("b656b").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let own = format!("own_{}", suffix());
+        owner.add_type(&own).await;
+        let desk = owner.add_role(&a, "Desk", "desk").await;
+        let member = person(&a, "alice", &["desk"]).await;
+
+        saved(&owner.set(desk, &["create page content"], &[]).await);
+        assert_eq!(held(desk).await, ["create page content"]);
+        assert_eq!(ways_in(&a, &member, "page").await, all(true));
+        for kind in [other.as_str(), own.as_str()] {
+            assert_eq!(ways_in(&a, &member, kind).await, all(false), "{kind}");
+        }
+        let browser = Browser::sign_in(&a.host, "alice").await;
+        assert_eq!(offered(&browser).await, Some(vec!["page".to_string()]));
+
+        // The general permission is not there to give, and giving it says why.
+        let html = owner.page(&grid_of(desk)).await;
+        assert!(!boxes(&html).iter().any(|b| b.name == "create content"));
+        let agent = Agent::new(a.tenant, a.owner).await;
+        for error in [
+            forged_grid(&owner, desk, desk, &["create content"], &["create content"])
+                .await
+                .body,
+            agent
+                .call(
+                    "role_permissions_set",
+                    set_input(desk, &["create content"], &["create content"]),
+                )
+                .await
+                .expect_err("the tool refuses it"),
+            site_roles::add_role(&app().db, &a.machine, "desk", &["create content"])
+                .await
+                .expect_err("the command line refuses it")
+                .to_string(),
+        ] {
+            assert!(error.contains("create {type} content"), "{error}");
+        }
+        assert_eq!(held(desk).await, ["create page content"]);
+    });
+}
+
+/// The owner takes one type from the authors, who can create several. An
+/// author is then refused that type on every path, and creates the others.
+#[test]
+fn an_owner_takes_one_type_away_from_a_role() {
+    run_test(async {
+        let kind = network_type("kept").await;
+        let a = seed_site("b656c").await;
+        let author = person(&a, "alice", &["author"]).await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let role = role_id(&a, "author").await;
+
+        // From the first day an author writes every type the site offers.
+        for name in ["page", kind.as_str()] {
+            assert_eq!(ways_in(&a, &author, name).await, all(true), "{name}");
+        }
+        saved(&owner.set(role, &[], &["create page content"]).await);
+        assert_eq!(ways_in(&a, &author, "page").await, all(false));
+        assert_eq!(ways_in(&a, &author, &kind).await, all(true));
+        let browser = Browser::sign_in(&a.host, "alice").await;
+        let offered = offered(&browser).await.expect("the add page opens");
+        assert!(!offered.contains(&"page".to_string()), "{offered:?}");
+        assert!(offered.contains(&kind), "{offered:?}");
+    });
+}
+
+/// A type added after the site was made is the owner's alone until they give
+/// it to somebody.
+#[test]
+fn a_type_added_later_waits_for_a_grant() {
+    run_test(async {
+        let a = seed_site("b656d").await;
+        let author = person(&a, "alice", &["author"]).await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let account = User::find_by_id(&app().db, a.owner).await.unwrap().unwrap();
+        let own = format!("later_{}", suffix());
+        owner.add_type(&own).await;
+        let network = network_type("later").await;
+        for kind in [own.as_str(), network.as_str()] {
+            assert_eq!(ways_in(&a, &author, kind).await, all(false), "{kind}");
+            assert_eq!(ways_in(&a, &account, kind).await, all(true), "{kind}");
+            let permission = format!("create {kind} content");
+            let role = role_id(&a, "author").await;
+            saved(&owner.set(role, &[&permission], &[]).await);
+            assert_eq!(ways_in(&a, &author, kind).await, all(true), "{kind}");
+        }
+    });
+}
+
+/// The owner's column holds every permission of the site, says why, and
+/// nothing changes it.
+#[test]
+fn the_owner_role_holds_everything_and_is_not_edited() {
+    run_test(async {
+        let a = seed_site("b656e").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let role = role_id(&a, "owner").await;
+        let desk = owner.add_role(&a, "Desk", "desk").await;
+        let is_admin: bool = sqlx::query_scalar("SELECT is_admin FROM roles WHERE id = $1")
+            .bind(role)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        assert!(is_admin, "a new site's owner role has the setting");
+
+        let html = owner.page(&grid_of(role)).await;
+        let shown = boxes(&html);
+        assert!(shown.len() > 40, "{}", shown.len());
+        for b in &shown {
+            assert!(b.checked && b.disabled, "{b:?}");
+        }
+        assert!(html.contains("An owner holds every permission of this site"));
+        assert!(!html.contains("Save permissions"));
+
+        // Nothing given or taken by hand, and the setting is nobody's to give.
+        let before = held(role).await;
+        let agent = Agent::new(a.tenant, a.owner).await;
+        for wanted in [&["edit any content"][..], &[]] {
+            let answer = forged_grid(&owner, desk, role, &["edit any content"], wanted).await;
+            assert!(answer.status.is_client_error(), "{}", answer.status);
+            agent
+                .call(
+                    "role_permissions_set",
+                    set_input(role, &["edit any content"], wanted),
+                )
+                .await
+                .expect_err("the owner role is not edited");
+        }
+        assert_eq!(held(role).await, before);
+        agent
+            .call(
+                "role_update",
+                json!({ "id": desk, "label": "Desk", "is_admin": true }),
+            )
+            .await
+            .expect_err("no tool takes the setting on a site");
+        let html = owner.page(&format!("{ROLES}/{desk}/edit")).await;
+        assert!(!html.contains("is_admin"));
+        let path = format!("{ROLES}/{desk}/edit");
+        let _ = owner
+            .submit(&path, ROLE_FORM, &path, "name=Desk&is_admin=1")
+            .await;
+        let admins: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE tenant_id = $1 AND is_admin")
+                .bind(a.tenant)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        assert_eq!(admins, 1, "the owner role alone");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// What an owner cannot do
+// ---------------------------------------------------------------------------
+
+/// A's owner is nobody on the network host and on B, and on A holds no
+/// permission that is the network's, by session or by any token.
+#[test]
+fn an_owner_gains_nothing_beyond_their_site() {
+    run_test(async {
+        let a = seed_site("b656f").await;
+        let b = seed_site("b656g").await;
+        let app = app();
+        // An account of A's own name, so B has none of it.
+        person(&a, "alice", &["owner"]).await;
+        for host in [NETWORK_HOST, b.host.as_str()] {
+            let (status, _) = Browser::anonymous(host)
+                .try_sign_in("alice", PASSWORD)
+                .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}");
+        }
+        // A's session and A's token are worth nothing on another host.
+        let mut session = Browser::sign_in(&a.host, "owner").await;
+        let agent = Agent::new(a.tenant, a.owner).await;
+        for host in [NETWORK_HOST.to_string(), b.host.clone()] {
+            session.host = host.clone();
+            for path in ["/admin", GRID, "/admin/content/add", TYPES_ADD] {
+                let answer = session.get(path).await;
+                assert_ne!(answer.status, StatusCode::OK, "{host}{path}");
+            }
+            let answer = session
+                .api(&agent.raw, "/item/add/page", json!({ "title": "Mine" }))
+                .await;
+            assert!(!answer.status.is_success(), "{host}: {}", answer.status);
+        }
+        session.host = a.host.clone();
+
+        // What the account holds, as the code decides it, on each host.
+        let mut account = User::find_by_id(&app.db, a.owner).await.unwrap().unwrap();
+        for (tenant, here) in [
+            (DEFAULT_TENANT_ID, false),
+            (b.tenant, false),
+            (a.tenant, true),
+        ] {
+            for grant in [
+                None,
+                Some(TokenGrant::full()),
+                Some(TokenGrant::new(&[TokenScope::ContentRead])),
+                Some(TokenGrant::new(&[TokenScope::ContentWrite])),
+            ] {
+                account.credential_grant = grant.clone();
+                let whole = grant.as_ref().is_none_or(TokenGrant::is_full);
+                tenant_scope::scope(scope_of(tenant), async {
+                    let context =
+                        trovato_kernel::routes::helpers::user_context_for(&app.state, &account)
+                            .await;
+                    for permission in NETWORK_ONLY_PERMISSIONS {
+                        assert!(
+                            !context.can(permission),
+                            "{permission} on {tenant} with {grant:?}"
+                        );
+                        assert!(
+                            !app.state
+                                .permissions()
+                                .user_has_permission(&account, permission)
+                                .await
+                                .unwrap(),
+                            "{permission} on {tenant} with {grant:?}"
+                        );
+                    }
+                    assert_eq!(context.is_admin(), here && whole, "{tenant} {grant:?}");
+                    assert!(!context.is_network_admin(), "{tenant} {grant:?}");
+                    assert!(!app.state.permissions().is_administrator(&account).await);
+                    if tenant != a.tenant {
+                        for permission in ["edit any content", "create page content"] {
+                            assert!(!context.can(permission), "{permission} on {tenant}");
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+
+        // None of them can be given to a role of the site, whoever asks.
+        let role = role_id(&a, "author").await;
+        let before = held(role).await;
+        for permission in NETWORK_ONLY_PERMISSIONS {
+            agent
+                .call(
+                    "role_permissions_set",
+                    set_input(role, &[permission], &[permission]),
+                )
+                .await
+                .expect_err(permission);
+        }
+        assert_eq!(held(role).await, before);
+        // The pages that are the network's do not open.
+        for path in [
+            "/admin/plugins",
+            "/admin/config/languages",
+            "/admin/config/performance",
+            "/admin/people/rules",
+            "/admin/people/who-can",
+            "/admin/network/sites",
+            "/admin/reports/timers",
+        ] {
+            let answer = session.get(path).await;
+            assert!(answer.status.is_client_error(), "{path}: {}", answer.status);
+        }
+    });
+}
+
+/// Someone who manages people and is not an owner cannot hand out the owner
+/// role, change it, or change an account that holds it.
+#[test]
+fn managing_people_does_not_reach_the_owner_role() {
+    run_test(async {
+        let a = seed_site("b656h").await;
+        let owner_role = role_id(&a, "owner").await;
+        // Somebody holding every permission the owner role lists: what keeps
+        // them from it is that they are not an owner, not a missing one.
+        let deputies = site_roles::add_role(&app().db, &a.machine, "deputy", &["access content"])
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT $1, permission FROM role_permissions WHERE role_id = $2 ON CONFLICT DO NOTHING",
+        )
+        .bind(deputies)
+        .bind(owner_role)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        let deputy = person(&a, "dee", &["deputy"]).await;
+        let member = person(&a, "alice", &["moderator"]).await;
+        person(&a, "olive", &["owner"]).await;
+        let browser = Browser::sign_in(&a.host, "dee").await;
+        let agent = Agent::new(a.tenant, deputy.id).await;
+        let label: String = sqlx::query_scalar("SELECT local_name FROM roles WHERE id = $1")
+            .bind(owner_role)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        let before = held(owner_role).await;
+
+        // Giving it, to somebody else and to themselves.
+        for target in [&member, &deputy] {
+            let path = format!("/admin/people/{}/edit", target.id);
+            let html = browser.page(&path).await;
+            let body = format!(
+                "{}&name={}&mail={}&status=1&roles={owner_role}&role_{owner_role}=1",
+                form_fields(&html, "user_form"),
+                enc(&target.name),
+                enc(&target.mail)
+            );
+            let _ = browser.post(&path, body).await;
+            let holds: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM user_tenant_role WHERE user_id = $1 AND role_id = $2)",
+            )
+            .bind(target.id)
+            .bind(owner_role)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+            assert!(!holds, "{} was made an owner", target.name);
+        }
+        // Changing it.
+        let rename = format!("{ROLES}/{owner_role}/edit");
+        assert!(browser.get(&rename).await.status.is_client_error());
+        agent
+            .call("role_update", json!({ "id": owner_role, "label": "Mine" }))
+            .await
+            .expect_err("not theirs to rename");
+        agent
+            .call(
+                "role_permissions_set",
+                set_input(owner_role, &["edit any content"], &[]),
+            )
+            .await
+            .expect_err("not theirs to change");
+        agent
+            .call("role_delete", json!({ "id": owner_role }))
+            .await
+            .expect_err("not theirs to delete");
+        assert_eq!(held(owner_role).await, before);
+        let after: String = sqlx::query_scalar("SELECT local_name FROM roles WHERE id = $1")
+            .bind(owner_role)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        assert_eq!(after, label);
+        // Changing an owner's account.
+        for path in ["edit", "delete", "cancel"] {
+            let path = format!("/admin/people/{}/{path}", a.owner);
+            let answer = browser.get(&path).await;
+            assert!(answer.status.is_client_error(), "{path}: {}", answer.status);
+        }
+    });
+}
+
+/// Deleting a type takes its permissions with it: a type of the same name
+/// made later starts with none. Another site's own type of that name keeps
+/// its grants, and so does every other type.
+#[test]
+fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
+    run_test(async {
+        let app = app();
+        let a = seed_site("b656i").await;
+        let b = seed_site("b656j").await;
+        let own = format!("shared_{}", suffix());
+        let names: Vec<String> = ["create", "edit", "clone"]
+            .iter()
+            .map(|op| format!("{op} {own} content"))
+            .collect();
+        let mut keep = vec!["create page content".to_string(), "access content".into()];
+        for site in [&a, &b] {
+            let owner = Browser::sign_in(&site.host, "owner").await;
+            owner.add_type(&own).await;
+            let given: Vec<&str> = names.iter().chain(&keep).map(String::as_str).collect();
+            site_roles::add_role(&app.db, &site.machine, "desk", &given)
+                .await
+                .unwrap();
+        }
+        let desk = role_id(&a, "desk").await;
+        let member = person(&a, "alice", &["desk"]).await;
+        let gone = tenant_scope::scope(
+            scope_of(a.tenant),
+            app.config_storage().delete("item_type", &own),
+        )
+        .await
+        .unwrap();
+        assert!(gone, "the type was deleted");
+        app.state.content_types().reload_from_db().await.unwrap();
+        keep.sort();
+        assert_eq!(held(desk).await, keep);
+        assert_eq!(held(role_id(&b, "desk").await).await.len(), 5);
+        Browser::sign_in(&a.host, "owner")
+            .await
+            .add_type(&own)
+            .await;
+        assert_eq!(ways_in(&a, &member, &own).await, all(false));
+
+        // A network type goes from every role: a site's and the network's.
+        let network = network_type("gone").await;
+        let permission = format!("create {network} content");
+        site_roles::add_role(&app.db, &a.machine, "desk", &[&permission])
+            .await
+            .unwrap();
+        let role = common::create_test_role(app, &format!("b656 {}", suffix())).await;
+        app.state
+            .roles()
+            .add_permission(role, &permission)
+            .await
+            .unwrap();
+        assert!(
+            app.config_storage()
+                .delete("item_type", &network)
+                .await
+                .unwrap()
+        );
+        assert_eq!(held(desk).await, keep);
+        assert!(held(role).await.is_empty());
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM role_permissions WHERE permission = $1")
+                .bind(&permission)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(left, 0);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A standalone install
+// ---------------------------------------------------------------------------
+
+/// On an install that is one site, an ordinary role is given one type and has
+/// it taken away the same way, and `create content` is not there to give.
+#[test]
+fn a_standalone_install_gives_and_takes_one_type() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let kind = format!("b656_solo_{}", suffix());
+        app.state
+            .content_types()
+            .create(&kind, "B656 solo", None, json!({ "fields": [] }))
+            .await
+            .unwrap();
+        app.cleanup_content_type_on_exit(&kind);
+        let role = common::create_test_role(app, &format!("b656 {}", suffix())).await;
+        let (member, _) = common::user_holding(app, "b656solo", &["access content"]).await;
+        app.state
+            .roles()
+            .assign_to_user(member, role)
+            .await
+            .unwrap();
+        let (admin, _) = common::owned_login(app, "b656admin", true).await;
+        let admin = common::tool_token(app, common::user_id_of(app, &admin).await).await;
+        let token = common::tool_token(app, member).await;
+        let create = async |kind: &str| {
+            common::call_tool(
+                app,
+                &token,
+                "item_create",
+                json!({ "content_type": kind, "title": "Solo", "status": 0 }),
+            )
+            .await
+            .0
+        };
+        let own = format!("create {kind} content");
+        let set = async |permission: &str, on: bool| {
+            let wanted: &[&str] = if on { &[permission] } else { &[] };
+            common::call_tool(
+                app,
+                &admin,
+                "role_permissions_set",
+                set_input(role, &[permission], wanted),
+            )
+            .await
+        };
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE author_id = $1")
+                .bind(member)
+                .execute(&db)
+                .await;
+        });
+
+        let (status, answer) = set("create content", true).await;
+        assert!(status.is_client_error(), "{status} {answer}");
+        assert!(
+            answer.to_string().contains("create {type} content"),
+            "{answer}"
+        );
+        let refused = app
+            .state
+            .roles()
+            .add_permission(role, "create content")
+            .await
+            .expect_err("no path gives it");
+        assert!(format!("{refused:#}").contains("create {type} content"));
+
+        for permission in [own.as_str(), "create page content"] {
+            let (status, answer) = set(permission, true).await;
+            assert!(status.is_success(), "{status} {answer}");
+        }
+        assert!(create(&kind).await.is_success());
+        assert!(create("page").await.is_success());
+        assert!(set(&own, false).await.0.is_success());
+        assert_eq!(create(&kind).await, StatusCode::FORBIDDEN);
+        assert!(create("page").await.is_success());
+    });
+}

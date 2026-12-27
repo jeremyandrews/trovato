@@ -44,7 +44,6 @@ const WRITE_METHODS: &[&str] = &["post", "put", "patch", "delete"];
 /// Write permissions the walk grants one at a time: the kernel's own, in the
 /// shapes the classification names. Per content type permissions use `page`.
 const WRITE_PERMISSIONS: &[&str] = &[
-    "create content",
     "create page content",
     "edit own content",
     "edit any content",

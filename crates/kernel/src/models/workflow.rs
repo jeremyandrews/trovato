@@ -122,7 +122,7 @@ impl Workflow {
     pub fn allows(&self, from: Uuid, to: Uuid, user: &UserContext) -> bool {
         self.transitions
             .iter()
-            .any(|t| t.from == from && t.to == to && user.has_permission(&t.permission))
+            .any(|t| t.from == from && t.to == to && user.holds_as_listed(&t.permission))
     }
 }
 

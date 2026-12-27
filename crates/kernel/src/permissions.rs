@@ -106,8 +106,13 @@ impl PermissionService {
             self.user_access(user).await?
         };
         let principal = principal_of_user(user, access.is_admin);
+        if access.site_admin && !crate::models::role::administrator_holds(permission) {
+            // A site's administrator holds nothing of the network's by that
+            // role, whatever credential they use; only what the roles list.
+            return Ok(principal.in_scope(permission) && access.permissions.contains(permission));
+        }
         if principal.is_admin() {
-            return Ok(!access.site_admin || crate::models::role::administrator_holds(permission));
+            return Ok(true);
         }
         if !principal.in_scope(permission) {
             return Ok(false);

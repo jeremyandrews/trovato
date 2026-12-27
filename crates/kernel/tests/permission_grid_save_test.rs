@@ -340,13 +340,13 @@ fn ticking_one_box_does_not_disturb_an_invisible_grant() {
             .expect("seed");
 
         // Swap which visible permission is held.
-        let status = save_grid(app, &cookies, role_id, |name| name == "create content").await;
+        let status = save_grid(app, &cookies, role_id, |name| name == "create page content").await;
         assert_eq!(status, StatusCode::SEE_OTHER);
 
         let held = grants(app, role_id).await;
         assert!(held.contains(&invisible), "invisible grant kept: {held:?}");
         assert!(
-            held.contains(&"create content".to_string()),
+            held.contains(&"create page content".to_string()),
             "newly checked granted: {held:?}"
         );
         assert!(

@@ -1120,9 +1120,13 @@ fn what_a_site_depends_on_cannot_be_taken_away() {
             assert!(out.contains("always keeps"), "{out}");
         }
         assert_eq!(held(owner_role).await, before);
-        // An ordinary save of the page works, and another box can change.
-        saved(&owner.set(owner_role, &[], &["use page builder"]).await);
-        assert_eq!(held(owner_role).await.len(), before.len() - 1);
+        // Every box of the page is ticked and locked, so no other permission
+        // can be taken from it either.
+        let shown = box_of(&page, "use page builder");
+        assert!(shown.checked && shown.disabled, "{shown:?}");
+        let answer = forged_grid(&owner, desk, owner_role, &["use page builder"], &[]).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+        assert_eq!(held(owner_role).await, before);
 
         for name in [
             "owner",

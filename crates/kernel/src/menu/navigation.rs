@@ -221,9 +221,10 @@ impl ConfigMenus {
     ///
     /// A link is dropped when [`viewer_may_follow`] refuses its path or the
     /// page its alias stands for, and every link under a dropped one goes with
-    /// it. Administrators keep every link.
+    /// it. The network's administrators keep every link; a site's own may not
+    /// open every page, so theirs are checked.
     pub fn links_viewer_may_follow(&self, state: &AppState, viewer: &UserContext) -> Vec<MenuLink> {
-        let refused: HashSet<Uuid> = if viewer.is_admin() {
+        let refused: HashSet<Uuid> = if viewer.is_network_admin() {
             HashSet::new()
         } else {
             self.links

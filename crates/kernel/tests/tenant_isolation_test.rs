@@ -7725,7 +7725,7 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
             (cached, uncached)
         })
         .await;
-        if !uncached.contains("create content") || cached != uncached {
+        if !uncached.contains("create page content") || cached != uncached {
             failures.push(format!(
                 "the loaders disagree on A: cached {cached:?}, uncached {uncached:?}"
             ));
