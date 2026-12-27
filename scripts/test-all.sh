@@ -48,11 +48,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$LANES" in '' | *[!0-9]* | 0) echo "--lanes must be a positive number" >&2; exit 2 ;; esac
-# Lane k uses Redis database k. Databases 6 to 10 belong to zz_operator_cli_test,
-# which claims one per test and empties it, and 11 to 15 belong to tests that give
-# themselves one and empty it (the scale measurements of tenant_isolation_test
-# 11, 14 and 15, the generation tests 12, the performance tests 13), so a lane
-# there would have its data emptied under it.
+# Lane k uses Redis database k. Databases 6 to 9 belong to zz_operator_cli_test,
+# which claims one per test and empties it; 10 is the quiet database
+# (QUIET_REDIS_DB in crates/kernel-test-common/src/own_site.rs), read by servers
+# that must hear no cache generation bump, so nothing writes a generation there;
+# and 11 to 15 belong to tests that give themselves one and empty it (the scale
+# measurements of tenant_isolation_test 11, 14 and 15, the generation tests 12,
+# the performance tests 13), so a lane there would have its data emptied under it.
 MAX_LANES=5
 if [ "$LANES" -gt "$MAX_LANES" ]; then
   echo "--lanes must be at most $MAX_LANES: Redis databases 6 to 15 are kept for tests that empty them" >&2

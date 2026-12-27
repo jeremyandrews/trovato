@@ -418,6 +418,10 @@ impl HtmlRules {
     }
 }
 
+/// The attributes an `html` format keeps on every tag, declared or not:
+/// ammonia's own defaults, which [`HtmlRules::builder`] leaves as they are.
+pub(crate) const GENERIC_ATTRIBUTES: &[&str] = &["lang", "title"];
+
 /// Filter that keeps only a configured set of tags and attributes: what a
 /// stored format with the `html` filter applies. With `filtered_html`'s seeded
 /// lists it is [`FilteredHtmlFilter`].

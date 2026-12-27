@@ -227,6 +227,26 @@ pub enum FinishSiteSetupError {
     MarkInstalledFailed(anyhow::Error),
 }
 
+/// Give the Basic page type's body the rich text editor. A migration creates
+/// the type, and one that said this would change every site already running;
+/// this runs once, on a site being installed.
+async fn edit_page_body_as_rich_text(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE item_type SET settings = jsonb_set(settings, '{fields}', ( \
+           SELECT jsonb_agg(CASE \
+             WHEN f.field ->> 'field_name' = 'body' \
+               AND NOT COALESCE(f.field -> 'settings', '{}'::jsonb) ? 'editor' \
+             THEN jsonb_set(f.field, '{settings}', \
+                    COALESCE(f.field -> 'settings', '{}'::jsonb) || '{\"editor\": \"rich_text\"}'::jsonb) \
+             ELSE f.field END ORDER BY f.ord) \
+           FROM jsonb_array_elements(settings -> 'fields') WITH ORDINALITY AS f(field, ord))) \
+         WHERE type = 'page' AND jsonb_array_length(settings -> 'fields') > 0",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Record the site's name, slogan and mail, and mark it installed: the work
 /// `install_site_submit` does once its form has a name, now shared with the
 /// CLI.
@@ -259,6 +279,10 @@ pub async fn finish_site_setup(
         && let Err(e) = SiteConfig::set_site_mail(pool, mail.trim()).await
     {
         tracing::error!(error = %e, "failed to set site mail");
+    }
+
+    if let Err(e) = edit_page_body_as_rich_text(pool).await {
+        tracing::error!(error = %e, "failed to set the page body's editor");
     }
 
     SiteConfig::mark_installed(pool)
