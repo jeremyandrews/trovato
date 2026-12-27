@@ -157,6 +157,13 @@ pub const LIBRARIES: &[Library] = &[
         js: &[local("/static/js/form-states.js")],
     },
     Library {
+        // The rich text editor of a long text field, built from
+        // editor/rich-text (`npm run build`) and committed.
+        name: "rich_text",
+        css: &["/static/css/rich-text-editor.css"],
+        js: &[local("/static/js/rich-text-editor.js")],
+    },
+    Library {
         name: "ai_assist",
         css: &["/static/css/ai-assist.css"],
         js: &[local("/static/js/ai-assist.js")],
@@ -193,6 +200,9 @@ pub fn libraries_for(form: &Form) -> Vec<&'static Library> {
         }
         if element.attr("data-visible-when-field").is_some() {
             names.push("form_states");
+        }
+        if element.attr(crate::content::rich_text::ATTRIBUTE).is_some() {
+            names.push("rich_text");
         }
     }
     names.extend(form.libraries.iter().map(String::as_str));
