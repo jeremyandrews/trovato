@@ -709,6 +709,10 @@ impl StageReview {
                     "It points at {}, which will not be on Live.",
                     c.target.as_deref().unwrap_or("something")
                 ),
+                ConflictCode::NeededBySkipped => {
+                    let rows = c.target.as_deref().unwrap_or("a skipped entry");
+                    format!("Skip keeps {rows} on Live, leading to it, so it stays on Live too.")
+                }
             };
             let loses = c
                 .overwrite_loses
@@ -722,7 +726,8 @@ impl StageReview {
                     d.skip_keeps = format!("{} {}", d.skip_keeps, c.skip_keeps);
                 }
                 if !d.overwrite_loses.contains(&loses) {
-                    d.overwrite_loses = format!("{}; {loses}", d.overwrite_loses);
+                    d.overwrite_loses =
+                        format!("{}; {loses}", d.overwrite_loses.trim_end_matches('.'));
                 }
                 continue;
             }
