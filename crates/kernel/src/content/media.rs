@@ -985,7 +985,8 @@ pub async fn adopt_files(
         let now = chrono::Utc::now().timestamp();
         let title: String = file.filename.chars().take(255).collect();
         // One statement: the media item on Live and the file's owner, both in
-        // the item's site, with its first version. Its author is the uploader,
+        // the item's site, with its first version, which records no address (the
+        // item is new, BG15x). Its author is the uploader,
         // or the site's `system` account when the uploader is not an account
         // of the site: content names an author of its own site.
         let written = sqlx::query(
@@ -1007,9 +1008,9 @@ pub async fn adopt_files(
                  FROM src RETURNING id, tenant_id, author_id, retention_days), \
              rev AS ( \
                  INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
-                                            created, log, tenant_id, retention_days) \
+                                            created, log, tenant_id, retention_days, alias) \
                  SELECT $3, made.id, made.author_id, $5, 0, $8, $7, 'Made for an attached file', \
-                        made.tenant_id, made.retention_days \
+                        made.tenant_id, made.retention_days, '' \
                  FROM made RETURNING item_id) \
              UPDATE file_managed SET media_id = $2, status = $11, changed = $7 \
              WHERE id = $10 AND media_id IS NULL AND EXISTS (SELECT 1 FROM made)",

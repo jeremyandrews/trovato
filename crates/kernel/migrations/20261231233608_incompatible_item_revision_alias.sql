@@ -241,3 +241,69 @@ DROP TRIGGER IF EXISTS item_url_alias_adopt ON item;
 CREATE TRIGGER item_url_alias_adopt
     AFTER INSERT ON item
     FOR EACH ROW EXECUTE FUNCTION item_url_alias_adopt();
+
+-- A version `keep_item_words` (BG167a) writes records the item's address
+-- on its own stage as it is then, as every other revision saved from now on
+-- does: the address the words had. The rest of the function is unchanged.
+CREATE OR REPLACE FUNCTION keep_item_words(
+    p_items UUID[], p_revisions UUID[], p_at BIGINT, p_log TEXT,
+    p_always BOOLEAN DEFAULT FALSE, p_state TEXT DEFAULT NULL
+) RETURNS BIGINT LANGUAGE plpgsql AS $$
+DECLARE
+    kept BIGINT;
+BEGIN
+    WITH unkept AS MATERIALIZED (
+        SELECT i.id, n.revision, i.author_id, i.title, i.status, i.fields, i.tenant_id,
+               i.retention_days,
+               CASE WHEN p_always THEN p_state ELSE c.moderation_state END AS moderation_state,
+               COALESCE(p.published_at, c.created) AS at, COALESCE(p.publish_order, c.id) AS ord
+        FROM unnest(p_items, p_revisions) AS n(item, revision)
+        JOIN item i ON i.id = n.item
+        LEFT JOIN item_revision c ON c.id = i.current_revision_id
+        LEFT JOIN stage_published_revision p ON p.revision_id = c.id
+        WHERE p_always OR c.id IS NULL OR c.title IS DISTINCT FROM i.title
+           OR c.fields IS DISTINCT FROM i.fields
+    ), beside AS (
+        SELECT u.*, (
+            SELECT min(h.at) FROM (
+                SELECT r.created AS at, r.id AS ord FROM item_revision r
+                WHERE r.item_id = u.id AND r.stage_id IS NULL
+                UNION ALL
+                SELECT s.published_at, s.publish_order FROM stage_published_revision s
+                WHERE s.item_id = u.id
+            ) h WHERE u.at IS NULL OR (h.at, h.ord) > (u.at, u.ord)
+        ) AS ahead
+        FROM unkept u
+    ), placed AS (
+        SELECT b.*, COALESCE((d.at, b.revision) <= (b.at, b.ord), FALSE) AS follows, d.at AS dated
+        FROM beside b
+        CROSS JOIN LATERAL (SELECT LEAST(p_at, b.ahead - 1) AS at) d
+    ), made AS (
+        INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log,
+                                   moderation_state, tenant_id, retention_days, alias)
+        SELECT CASE WHEN p.follows
+                    -- An id just above it: its last 8 digits, which are random,
+                    -- become larger ones. Not simply the next id, because the
+                    -- items one publish made current share its `ord`.
+                    THEN (left(p.ord::text, 28) || lpad(to_hex(
+                        (l.digits + 1 + floor(random() * (4294967295 - l.digits))::bigint)
+                        & 4294967295), 8, '0'))::uuid
+                    ELSE p.revision END,
+               p.id,
+               COALESCE((SELECT s.id FROM users s
+                         WHERE s.tenant_id = p.tenant_id AND s.service_kind = 'system'),
+                        p.author_id),
+               p.title, p.status, p.fields,
+               CASE WHEN p.follows THEN p.at ELSE p.dated END,
+               p_log, p.moderation_state, p.tenant_id, p.retention_days,
+               item_alias_value(p.id, NULL)
+        FROM placed p
+        CROSS JOIN LATERAL (
+            SELECT ('x' || right(p.ord::text, 8))::bit(32)::bigint AS digits) l
+        RETURNING id, item_id
+    )
+    UPDATE item i SET current_revision_id = made.id FROM made WHERE i.id = made.item_id;
+    GET DIAGNOSTICS kept = ROW_COUNT;
+    RETURN kept;
+END;
+$$;
