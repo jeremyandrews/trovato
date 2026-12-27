@@ -288,6 +288,7 @@ pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
         || e.is::<crate::content::PageBuilderInvalid>()
         || e.is::<owned_vocabulary::TermsNotOwned>()
         || e.is::<crate::content::InvalidFieldValues>()
+        || e.is::<crate::content::kind::LiveOnly>()
         || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
             .is_some_and(|r| *r != crate::content::comment_kind::CommentRefused::Denied)
     {
@@ -684,6 +685,13 @@ fn item_update() -> Tool {
                 .map_err(internal)?
                 .ok_or_else(|| ToolError::not_found(format!("item not found: {id}")))?;
             let row_stage = stored.stage_id;
+            // Before the retention window below is written: a save the stage
+            // rule refuses changes nothing.
+            ctx.state
+                .items()
+                .refuse_stage_before(&stored, input.write_stage, input.stage_id, &ctx.user)
+                .await
+                .map_err(|e| item_error(e, id))?;
             // The window is on the item row, not in a stage: a different one
             // asked for from a stage is refused rather than dropped.
             if let Some(days) = input.retention_days
@@ -1683,11 +1691,16 @@ mod write_error_tests {
         let refused = || crate::content::kind::LiveOnly {
             kind: crate::content::kind::MEDIA_KIND.to_string(),
         };
-        match super::write_error(refused().into()) {
-            ToolError::Conflict { message, .. } => {
-                assert!(message.contains("Live only"), "{message}");
+        for error in [
+            super::write_error(refused().into()),
+            item_error(refused().into(), uuid::Uuid::nil()),
+        ] {
+            match error {
+                ToolError::Conflict { message, .. } => {
+                    assert!(message.contains("Live only"), "{message}");
+                }
+                other => panic!("expected a conflict, got {other:?}"),
             }
-            other => panic!("expected a conflict, got {other:?}"),
         }
         let status = super::write_error(refused().into()).to_app_error().status();
         assert_eq!(status, axum::http::StatusCode::CONFLICT);

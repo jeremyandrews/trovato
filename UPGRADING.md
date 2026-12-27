@@ -28,12 +28,14 @@ that is not a registered kind stops the plugin from loading. The plugins
 `trovato_ai`, `trovato_doc_ingest` and `trovato_scheduled_publishing` have the
 line. `trovato_webhooks` does not: a webhook on "item created" is no longer
 called for an upload. `trovato_semantic` no longer sends the text of media items
-to the embedding provider.
+to the embedding provider. Its upgrade removes what it kept of them, and a job
+still waiting for one is dropped without asking the provider. A server of the
+old version that runs beside the new one may still send some until it stops.
 
 **What else changed:**
 
-- Search, the sitemap, the static search index, autocomplete, the dashboard, an
-  author's list on the user page and the accessibility report show content only.
+- Search, the sitemap, the static search index, autocomplete, the dashboard and
+  the accessibility report show content only.
 - `/item/{id}` of a media item is a 404. The address of a comment, a tag or a
   profile redirects to its own page for those who may see it.
 - An item that is not content cannot be saved in a stage or moved to one, as
@@ -44,6 +46,131 @@ decide for each whether it is about media.
 
 ```sh
 grep -ln 'tap_item_' plugins/*/*.info.toml
+```
+
+## A menu link's parent is checked wherever a link is written
+
+**Who this affects:** sites with a config set, a script or a plugin that writes
+`menu_link.parent_id` itself. The menu screens and the item form already refused
+most of this.
+
+**What changed:** the database refuses a menu link that would be its own
+ancestor, and one whose parent is on a stage that is neither Live nor the
+link's own. A config import that would store either fails, names the file and
+writes none of its links. A link given a parent, or moved off Live, in a
+repeatable read or serializable transaction is refused too, since the check could
+not see what others committed: use read committed, PostgreSQL's default.
+
+**How to find out before you upgrade:** this lists the links already stored that
+way. Nothing changes them for you, and they can still be edited:
+
+```sql
+WITH RECURSIVE above AS (
+    SELECT id, parent_id AS at FROM menu_link WHERE parent_id IS NOT NULL
+    UNION
+    SELECT a.id, m.parent_id FROM above a JOIN menu_link m ON m.id = a.at
+    WHERE m.parent_id IS NOT NULL
+)
+SELECT id, 'is its own ancestor' AS why FROM above WHERE at = id
+UNION ALL
+SELECT c.id, 'its parent is on another stage' FROM menu_link c
+JOIN menu_link p ON p.id = c.parent_id
+WHERE p.stage_id NOT IN (c.stage_id, '0193a5a0-0000-7000-8000-000000000001');
+```
+
+**What to do:** when it lists nothing, nothing. Otherwise open the link in
+`/admin/structure/menus` and choose another parent, or none. Until then a
+publish holds back a staged link of such a tree and says why.
+
+## Each hosted site has its own AI settings and key
+
+**Who this affects:** every network with hosted sites. A standalone site and the
+network's own host keep their providers, settings and environment variables, and
+behave as before. No downtime.
+
+**What changed:** a hosted site no longer uses the network's AI. **Every hosted
+site loses AI at this upgrade until its owner adds a provider with a key of
+their own**, on the site's own host at `/admin/system/ai-providers`. Nothing of
+the network's is copied to a site. Without a provider the chat, the writing
+assistant, AI search, semantic search and the plugins that use AI do nothing on
+that site; everything else works, and its AI pages say what is missing.
+
+**What to do before you upgrade:**
+
+- Set `ENCRYPTION_KEY` on every kernel process, the same on all of them, and
+  back it up. A site's key is only ever stored encrypted, so without it no site
+  can have AI. `openssl rand -hex 32` makes one. If it is set already, leave it.
+- Tell your sites' owners that they need an account with an AI provider, and
+  that they alone pay for it.
+
+**Who may use AI on a site:** its administrators, until its owner ticks `use ai`
+for another role on the site's Permissions page. What the network's roles grant
+no longer reaches a site: a visitor who could ask the search for an AI answer
+yesterday cannot until the owner allows it. `configure ai` and `view ai usage`
+are the site's to grant as well. A row that already gave a site's role one of
+the three did nothing before, and the migration deletes it.
+
+**Also:**
+
+- `ai_usage_log` records the site. A past call is counted for the site of the
+  account that made it. Past calls of visitors and of plugins say no site and
+  stay with the network. This release's AI reports on the network host show the
+  network's own use.
+- While the previous version is still running beside this one, its processes
+  serve hosted sites from the network's key as before. Finish the roll out to
+  end that.
+- A text format named `ai` or `stages` shares its permission's name with one of
+  the kernel's. No new format can take such a name, and one that exists is now
+  granted by `use text format <name>`, which no role holds until you tick it.
+  See whether you have one:
+
+```sql
+SELECT format FROM text_format WHERE format IN ('ai', 'stages')
+UNION ALL SELECT format FROM site_text_format WHERE format IN ('ai', 'stages');
+```
+## Every item's words have a version
+
+**Who this affects:** a site that imported items with `trovato config import`
+or the admin import screen, and any site with items that something wrote
+without a version. There is no downtime and nothing has to be done first.
+
+**What changed:** an import used to overwrite an item without keeping what it
+replaced, unless the item's type is moderated. It now writes a version for every
+item it creates or changes. The upgrade gives a version, once, to every item
+whose title or fields are not those of its current version, or that has no
+version. An old upgrade that rewrote field values, and a scheduled publication
+that cleared its date, left such items too. The new version holds the words
+that are on the page now, and its log line says that they had no version. Older
+versions stay. No page, address, date or author of an item changes.
+
+**What you may notice:**
+
+- An item's history has one more entry, dated the day of the upgrade. With a
+  draft waiting, it is dated just before the draft, which still waits.
+- A stage with a change to such an item reports a conflict when you publish it.
+  Live did change after the stage took its copy, and publishing would have
+  overwritten it without a word. Compare the two and choose.
+
+**Before you upgrade,** count the items it will reach:
+
+```sql
+SELECT count(*) FROM item i
+LEFT JOIN item_revision r ON r.id = i.current_revision_id
+WHERE r.id IS NULL OR r.title <> i.title OR r.fields IS DISTINCT FROM i.fields;
+```
+
+The site is served meanwhile. On a database of 200,000 items, 100,000 of which
+needed a version, it took 38 seconds. It works through 10,000 items at a time
+and commits each batch, so saving an item can wait a few seconds for its batch.
+If it is interrupted, start the upgrade again and it goes on where it stopped.
+
+**After you upgrade,** if a server of the old version ran a config import while
+the upgrade was running, or after it, give its items their versions with the
+command below. It is safe to run at any time, and does nothing when there is
+nothing to do.
+
+```sql
+CALL versions_for_item_words(10000);
 ```
 
 ## Site owners administer their site, and creating content is per type

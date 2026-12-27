@@ -820,8 +820,11 @@ async fn media_library(
 ///
 /// Every request carries the form's AJAX token in `X-CSRF-Token`; tokens are
 /// single use, so a request that passes gets the next one in the same response
-/// header. `add_field` is the content type field screen's trigger and stays
-/// with `administer site`; every other trigger is the form pipeline's
+/// header. `add_field` is the content type field screen's trigger and asks
+/// what that screen's form asks
+/// ([`super::admin_content_type::type_admin_permission`]): `administer site`,
+/// and on a site's own host `administer site item types`, for that site's own
+/// types only. Every other trigger is the form pipeline's
 /// ([`super::item_form::ajax`]), held to whoever may open the form.
 async fn ajax_callback(
     State(state): State<AppState>,
@@ -834,7 +837,8 @@ async fn ajax_callback(
     let mut admin_lang = state.default_language().to_string();
     let mut field_admin = None;
     if request.trigger == "add_field" {
-        match super::helpers::require_permission_json(&state, &session, "administer site").await {
+        let permission = super::admin_content_type::type_admin_permission();
+        match super::helpers::require_permission_json(&state, &session, permission).await {
             Ok(user) => {
                 let prefs = super::admin_nav::Preferences::load(state.db(), user.id).await;
                 admin_lang = super::admin_nav::admin_language(&state, &prefs);

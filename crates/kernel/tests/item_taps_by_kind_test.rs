@@ -69,6 +69,15 @@ async fn ensure_log(pool: &PgPool) {
 /// Take what the fixture recorded of items of `item_type`: `(tap, payload)`,
 /// in the order the taps fired.
 async fn heard(pool: &PgPool, item_type: &str) -> Vec<(String, Value)> {
+    heard_as_sent(pool, item_type)
+        .await
+        .into_iter()
+        .map(|(tap, payload)| (tap, serde_json::from_str(&payload).unwrap()))
+        .collect()
+}
+
+/// [`heard`], each payload the text the plugin was sent.
+async fn heard_as_sent(pool: &PgPool, item_type: &str) -> Vec<(String, String)> {
     let rows: Vec<(i64, String, String)> =
         sqlx::query_as("DELETE FROM tit_log WHERE item_type = $1 RETURNING id, tap, payload")
             .bind(item_type)
@@ -78,7 +87,7 @@ async fn heard(pool: &PgPool, item_type: &str) -> Vec<(String, Value)> {
     let mut rows = rows;
     rows.sort_by_key(|(id, _, _)| *id);
     rows.into_iter()
-        .map(|(_, tap, payload)| (tap, serde_json::from_str(&payload).unwrap()))
+        .map(|(_, tap, payload)| (tap, payload))
         .collect()
 }
 
@@ -242,6 +251,40 @@ fn keys_of(item: &Item, tap: &str) -> Vec<String> {
     keys
 }
 
+/// The text a plugin was sent of an item tap before kinds, written out here
+/// with the values of `sent` in it: the same keys in the same order, with the
+/// same spacing. An item's keys are in the order the item has them, the others'
+/// in alphabetical order.
+fn before_kinds(tap: &str, sent: &Value) -> String {
+    let keys: &[&str] = match tap {
+        "presave" => &["fields", "item_type", "status", "title"],
+        "access" => return serde_json::to_string(sent).unwrap(),
+        _ => &[
+            "id",
+            "current_revision_id",
+            "type",
+            "title",
+            "author_id",
+            "status",
+            "created",
+            "changed",
+            "promote",
+            "sticky",
+            "fields",
+            "stage_id",
+            "language",
+            "item_group_id",
+            "retention_days",
+            "comment_mode",
+        ],
+    };
+    let pairs: Vec<String> = keys
+        .iter()
+        .map(|key| format!("\"{key}\":{}", sent[key]))
+        .collect();
+    format!("{{{}}}", pairs.join(","))
+}
+
 /// A plugin that names no kind hears nothing of a media item, whatever is done
 /// to it, and all of a content item, whose payload has no `kind`.
 #[test]
@@ -266,7 +309,14 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
 
         let page = type_of(app, "content").await;
         let item = live_a_life(&items, &page).await;
-        let of_content = heard(&app.db, &page).await;
+        let as_sent = heard_as_sent(&app.db, &page).await;
+        let of_content: Vec<(String, Value)> = as_sent
+            .iter()
+            .map(|(tap, text)| (tap.clone(), serde_json::from_str(text).unwrap()))
+            .collect();
+        for ((tap, text), (_, payload)) in as_sent.iter().zip(&of_content) {
+            assert_eq!(*text, before_kinds(tap, payload), "{tap}: byte for byte");
+        }
         let without_access: Vec<&str> = taps(&of_content)
             .into_iter()
             .filter(|t| *t != "access")
@@ -517,5 +567,28 @@ fn a_name_no_kind_can_have_is_refused_in_the_manifest() {
             text.contains(PLUGIN) && text.contains("Not A Kind"),
             "{text}"
         );
+    });
+}
+
+/// A command that loads plugins for the field kinds they declare refuses one
+/// that names an unknown kind, as a server does: its tap does not run.
+#[test]
+fn a_command_loads_no_plugin_that_names_an_unknown_kind() {
+    const DECLARES: &str = "trovato_field_kind_ref";
+    run_test(async {
+        let app = shared_app().await;
+        let enabled = std::collections::HashSet::from([DECLARES.to_string()]);
+        for (kind, declared) in [("media", true), ("medai", false)] {
+            let dir = common::plugin_copy::copy_with_manifest(DECLARES, |manifest| {
+                format!("item_tap_kinds = [\"{kind}\"]\n{manifest}")
+            });
+            let owned = dir.clone();
+            defer_cleanup(move || async move {
+                let _ = std::fs::remove_dir_all(owned);
+            });
+            let kinds =
+                trovato_kernel::content::field_kinds::load_for_cli(&app.db, &[dir], &enabled).await;
+            assert_eq!(!kinds.is_empty(), declared, "{kind}");
+        }
     });
 }

@@ -1,0 +1,10 @@
+{% extends "page--admin.html" %}
+{#- An AI settings page on a hosted site that has no AI provider of its own. -#}
+
+{% block page_title %}{{ t(s=title) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    {% include "admin/ai-no-provider-line.html" %}
+</div>
+{% endblock content %}

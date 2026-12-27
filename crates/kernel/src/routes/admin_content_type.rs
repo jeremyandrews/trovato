@@ -38,29 +38,49 @@ async fn require_network_type_admin(
     require_permission(state, session, "administer site").await
 }
 
-/// Require the permission that administers item types here: `administer site`
+/// The permission that administers item types on this host: `administer site`
 /// on the network host and a single site, and on a site's own host
-/// `administer site item types`, which opens that site's own types only. A
-/// type named in the path that is not the site's own (a network type, or
-/// another site's) answers as a missing one.
+/// `administer site item types`, which opens that site's own types only
+/// ([`administered_here`]).
+///
+/// The form routes ([`require_type_admin`]) and the scripted "Add field"
+/// button (`admin::ajax_callback`) both ask it.
+pub(crate) fn type_admin_permission() -> &'static str {
+    if crate::tenant_scope::site_host_tenant().is_some() {
+        "administer site item types"
+    } else {
+        "administer site"
+    }
+}
+
+/// Whether whoever holds [`type_admin_permission`] may administer `type_name`
+/// on this host: any type on the network host and a single site, and on a
+/// site's own host that site's own types only, never a network type or
+/// another site's. A type that cannot be looked up is not.
+async fn administered_here(state: &AppState, type_name: &str) -> bool {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
+        return true;
+    };
+    crate::models::ItemType::find_own(state.db(), site, type_name)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// Require the permission that administers item types here
+/// ([`type_admin_permission`]). A type named in the path that this host does
+/// not administer ([`administered_here`]) answers as a missing one.
 async fn require_type_admin(
     state: &AppState,
     session: &Session,
     type_name: Option<&str>,
 ) -> Result<crate::models::User, axum::response::Response> {
-    let Some(site) = crate::tenant_scope::site_host_tenant() else {
-        return require_permission(state, session, "administer site").await;
-    };
-    let user = require_permission(state, session, "administer site item types").await?;
-    if let Some(name) = type_name {
-        let own = crate::models::ItemType::find_own(state.db(), site, name)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-        if !own {
-            return Err(render_not_found());
-        }
+    let user = require_permission(state, session, type_admin_permission()).await?;
+    if let Some(name) = type_name
+        && !administered_here(state, name).await
+    {
+        return Err(render_not_found());
     }
     Ok(user)
 }
@@ -2915,7 +2935,9 @@ async fn reindex_content_type(
 /// Handle AJAX add_field trigger for manage_fields forms.
 ///
 /// The same submission as the form's own post (`add_field`), so it is checked
-/// the same way: the state must be this user's and a field form's, plugins'
+/// the same way: the caller has asked for [`type_admin_permission`], the state
+/// must be this user's and a field form's, its content type must be one this
+/// host administers ([`administered_here`], a JSON 404 otherwise), plugins'
 /// `tap_form_validate` may refuse it, and `tap_form_submit` hears of it once
 /// the field is added.
 pub(crate) async fn handle_ajax_add_field(
@@ -2940,6 +2962,10 @@ pub(crate) async fn handle_ajax_add_field(
         .form_id
         .strip_prefix("manage_fields_")
         .unwrap_or_default();
+    // The state says who opened the form, not on which host.
+    if !administered_here(state, type_name).await {
+        return crate::error::AppError::not_found("content type").into_response();
+    }
     let values = crate::form::values_of_rendered(&request.values, &form_state.rendered_fields);
     let viewer = super::helpers::user_context_for(state, user).await;
     let tap_state = super::item_form::tap_state(state, &viewer);

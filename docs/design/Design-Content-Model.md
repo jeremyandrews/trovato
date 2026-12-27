@@ -530,6 +530,24 @@ On a moderated type a save over a published item may only add a draft
 revision. Then the item row, its alias, its file references and the search
 index keep the published revision, and the update taps do not fire.
 
+**Config import** writes items with SQL of its own
+(`config_storage/direct.rs`, `save_item`) and keeps the same promise: an item
+it creates or changes gets a version, which becomes the current one in the
+same transaction, whatever the item's type. Its author is the `system` account
+of the item's site and its log line is `Config import`. On a moderated type it
+holds the state the workflow gave the item. An item the file leaves as it is
+gets none, so importing the same files again adds nothing. A change of
+anything the file sets counts, the status or `promote` as much as the words.
+
+**Words that no version holds.** Something else may have changed the row
+alone: an import by a release before this rule, or SQL. Before it overwrites
+such an item, the import records the stored words as a version
+(`Item::keep_words`, the database function `keep_item_words`), so the history
+holds both. The function dates that version after the current one and before
+any draft that is ahead of it, so a waiting draft stays the item's latest
+version. The migration `versions_for_item_words` did the same once for every
+item earlier imports left.
+
 Loading goes through the same service. Items are cached per server in
 memory. A write drops its item from the cache of its own server and bumps the
 `Items` cache generation, which tells every other server to clear its item

@@ -339,10 +339,12 @@ applying it in one helper and testing every path.
   item. In every other case it answers 404, so the address never says that
   something is there: a submission, a media item, a tile and a menu link
   always do, whatever the viewer's permissions, and submissions are read on
-  their admin screen only. `GET /api/v1/item/{id}` does the same for a
-  comment (301 to `/api/v1/comment/{id}`), returns a media item to whoever may
-  see it, and answers 404 for the rest. The edit, delete and revision
-  addresses under `/item/{id}` keep working for whoever may use them.
+  their admin screen only. `GET /api/v1/item/{id}` does the same, with a
+  comment's 301 to its JSON resource, `/api/v1/comment/{id}`; it returns a
+  media item to whoever may see it. The edit, delete and revision addresses
+  under `/item/{id}` keep working for whoever may use them. `/item/{id}/latest`
+  shows the current version itself when no draft is ahead, as there is no page
+  to send the reader to.
 - Until part 20 lands, non-content kinds are written on Live only: a save in
   a stage of a comment, tag or profile is refused, as comments and categories
   are not stageable today, so their moves keep today's behaviour exactly.
@@ -372,7 +374,7 @@ file it is in. "Listing" is content only; a new listing goes through
 | Gathers, feeds and facets (`gather::query_builder`, `gather::gather_service`, `gather::facet`) | yes | the site's lists; a definition may name other `kinds`, and its facets follow it |
 | `aggregate::tag_index` (the items under a tag) | yes | it feeds tag pages; the row is kept for content only, the rebuild walks every item |
 | `Item::list_by_type`, `list_of_type`, `list_published`, `list_promoted`, `list_all`, `list_filtered`, `count_filtered`, `count_published`, `count_all`, `list_moderated`, `admin_page` | yes | the front page, `/api/v1/items`, `/api/v1/items/{type}`, MCP `list_items` and recent items, plugin `query-items`, the admin content and moderation lists |
-| `Item::list_by_author`, `count_by_author` | yes | the author panel and the profile page |
+| `Item::list_by_author`, `count_by_author` | yes | what an author wrote as content; no page calls them today (the dashboard's panel has its own statement, below) |
 | `Item::find_referencing` | yes | "referenced by" on an item page |
 | `search::mod` (count, page and candidate statements) | yes | the server search; the administrator's bypass names content too |
 | `search::index_queue::enqueue_type`, `group_type_items`, and the triggers `item_search_index_queue_insert`, `_update` and `_delete` | yes | the static index holds content; the triggers fire for `kind = 0` alone |

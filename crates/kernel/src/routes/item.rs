@@ -568,8 +568,9 @@ enum ItemAddress {
 
 /// Where an item that is not content is shown, when it has an address of its
 /// own there and `viewer` may see both the item and that address: a comment's
-/// permalink, a tag's page, a profile's account. `None` is a 404 for every
-/// other case, so the answer never tells a kept item from none.
+/// permalink, a tag's page, a profile's account. A comment alone has a JSON
+/// resource of its own, which its JSON address answers with. `None` is a 404
+/// for every other case, so the answer never tells a kept item from none.
 async fn own_address(
     state: &AppState,
     viewer: &UserContext,
@@ -600,11 +601,15 @@ async fn own_address(
                 ItemAddress::Json => format!("/api/v1/comment/{}", item.id),
             })
         }
-        (kind::TAG_KIND, ItemAddress::Page) => {
+        (kind::TAG_KIND, _) => {
             let language =
                 crate::i18n::request_language().unwrap_or_else(|| state.default_language());
             match state.gather().term_page(item.id, &language).await {
-                Ok(page) => page.map(|page| format!("{prefix}{page}")),
+                // An alias written straight to the table may name another
+                // host; the site is not left for it.
+                Ok(page) => page
+                    .filter(|page| super::helpers::is_local_path(page))
+                    .map(|page| format!("{prefix}{page}")),
                 Err(e) => {
                     tracing::warn!(item_id = %item.id, error = %e, "a tag's page could not be read");
                     None
@@ -612,11 +617,9 @@ async fn own_address(
             }
         }
         // A profile item is its account's: they share the author.
-        (kind::PROFILE_KIND, ItemAddress::Page) => {
-            super::user_profile::opens_for(state, viewer, item.author_id)
-                .await
-                .then(|| format!("{prefix}/user/{}", item.author_id))
-        }
+        (kind::PROFILE_KIND, _) => super::user_profile::opens_for(state, viewer, item.author_id)
+            .await
+            .then(|| format!("{prefix}/user/{}", item.author_id)),
         _ => None,
     }
 }
@@ -2904,8 +2907,9 @@ async fn preview_revision(
 /// `GET /item/{id}/latest`. A user who may view the item and holds edit
 /// access, `view revisions` or `view latest version` reads it; anyone else who
 /// may view the item is refused, and one who may not gets 404. With no draft
-/// ahead, the item itself is the latest version, and the page redirects there:
-/// to its history when it is not content, whose page that is.
+/// ahead, the item itself is the latest version, and the page redirects there.
+/// An item that is not content has no page, so its current version is shown
+/// here, to everyone who may read the latest.
 async fn latest_version(
     State(state): State<AppState>,
     session: Session,
@@ -2936,17 +2940,21 @@ async fn latest_version(
             "You may not read the latest version of this item.",
         ));
     }
-    let Some(mut revision) = items
+    let draft = items
         .latest_version(&item, &viewer)
         .await
-        .map_err(|e| AppError::internal_ctx(e, "load the latest version"))?
-    else {
-        let current = if item.kind == crate::content::kind::CONTENT_CODE {
-            format!("/item/{id}")
-        } else {
-            format!("/item/{id}/revisions")
-        };
-        return Ok(Redirect::to(&current).into_response());
+        .map_err(|e| AppError::internal_ctx(e, "load the latest version"))?;
+    let ahead = draft.is_some();
+    let mut revision = match (draft, item.current_revision_id) {
+        (Some(draft), _) => draft,
+        (None, _) if item.kind == crate::content::kind::CONTENT_CODE => {
+            return Ok(Redirect::to(&format!("/item/{id}")).into_response());
+        }
+        (None, Some(current)) => Item::get_revision(state.db(), current)
+            .await
+            .map_err(|e| AppError::internal_ctx(e, "load the current version"))?
+            .ok_or_else(|| AppError::not_found("Item"))?,
+        (None, None) => return Err(AppError::not_found("Item")),
     };
 
     let content_type_fields = state
@@ -3015,7 +3023,11 @@ async fn latest_version(
         ),
     );
     context.insert("current_revision_id", &item.current_revision_id);
-    context.insert("latest_state", &latest_state);
+    // Set only for a draft: what the page says of it is not true of the
+    // current version.
+    if ahead {
+        context.insert("latest_state", &latest_state);
+    }
     context.insert("fields_html", &fields_html);
     super::helpers::merge_page_assets(
         state.theme(),
@@ -3397,7 +3409,8 @@ async fn list_items_by_type(
 /// GET /api/v1/item/{id}?include=author
 ///
 /// A content item, or a media item to whoever may see it. A comment redirects
-/// to its own resource ([`own_address`]); any other kind is a 404.
+/// to its own resource, a tag and a profile to their pages ([`own_address`]);
+/// any other kind is a 404.
 async fn get_item_api(
     State(state): State<AppState>,
     session: Session,

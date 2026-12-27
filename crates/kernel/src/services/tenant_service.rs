@@ -314,6 +314,20 @@ async fn create_site_inner(
 
     let mut tx = pool.begin().await?;
 
+    // The site's `system` and `author` roles are granted `create {type}
+    // content` for each network type below. Hold the types until this commits,
+    // so one deleted meanwhile waits and takes those grants with it. The grants
+    // lock comes first, as in `ItemType::delete`, so the two never deadlock.
+    for lock in [
+        "SELECT pg_advisory_xact_lock_shared(96, 1)",
+        "SELECT 1 FROM item_type ORDER BY type FOR KEY SHARE",
+    ] {
+        sqlx::query(lock)
+            .execute(&mut *tx)
+            .await
+            .context("failed to lock the item types")?;
+    }
+
     let tenant = sqlx::query_as::<_, Tenant>(
         r#"
         INSERT INTO tenant (id, name, machine_name, status, created)

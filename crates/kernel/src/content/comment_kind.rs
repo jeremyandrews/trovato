@@ -1966,10 +1966,7 @@ impl ItemService {
         let Some(item) = self.comment_to_write(id, Some("edit"), user).await? else {
             return Ok(None);
         };
-        let elsewhere = |to: Option<Uuid>| to.is_some_and(|to| to != LIVE_STAGE_ID);
-        if elsewhere(stage) || elsewhere(input.stage_id) {
-            return Err(CommentRefused::LiveOnly.into());
-        }
+        self.refuse_stage(&item, stage, input.stage_id).await?;
         if input.author_id.is_some_and(|a| a != item.author_id)
             || input.created.is_some_and(|c| c != item.created)
         {
@@ -2386,8 +2383,7 @@ impl ItemService {
             "tap_comment_delete" => "tap_item_delete",
             _ => return Ok(()),
         };
-        // The item is read only when a plugin hears of a kind that is not
-        // content.
+        // The item is read only when a plugin hears of comments.
         if self.kind_heard(item_tap, COMMENT_CODE).await.is_some()
             && let Some(item) = self.load(comment.id).await?
         {

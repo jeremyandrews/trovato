@@ -57,7 +57,8 @@ fn strip_assist_buttons(html: &str) -> String {
 }
 
 /// Take the AI Assist buttons a plugin added, and their script, off `form`
-/// while the AI switch refuses generation (B409b): a control that would only
+/// while the AI switch refuses generation (B409b), or a hosted site has no AI
+/// provider of its own: a control that would only
 /// be refused is not shown. The buttons work only through their script, so
 /// only a form that names it asks the switch.
 async fn hide_assist_when_off(form: &mut Form, state: &RequestState) {
@@ -76,10 +77,10 @@ async fn hide_assist_when_off(form: &mut Form, state: &RequestState) {
         return;
     }
     let refused = match state.services().and_then(|s| s.ai_providers.as_ref()) {
-        Some(ai) => ai
-            .ai_refusal(crate::services::ai_switch::AiFeature::Generation)
-            .await
-            .is_some(),
+        Some(ai) => {
+            !ai.ai_offered(crate::services::ai_switch::AiFeature::Generation)
+                .await
+        }
         // No AI service to ask: nothing could answer the buttons.
         None => true,
     };

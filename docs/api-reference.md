@@ -216,8 +216,10 @@ GET /api/v1/item/{id}?include=author
 
 Returns a single item object (same shape as list items). A media item is
 returned to whoever may see it. A comment answers 301 to
-`/api/v1/comment/{id}` when the caller may read it; an item of any other kind
-(a tag, a form submission, a profile) is a 404.
+`/api/v1/comment/{id}` when the caller may read it. A tag and a profile have no
+JSON resource of their own: they answer 301 to the tag's page and to
+`/user/{id}`, when that page exists and the caller may see the item. Everything
+else, a form submission included, is a 404.
 
 ### List Content Types
 
@@ -618,7 +620,8 @@ plans to publish nothing if there is any conflict.
 `deletions` (each entry with a `key` and an `outcome` of `publishes`,
 `removed` or `held_back`; each deletion with `takes_with_aliases` and
 `takes_with_menu_links`), `conflicts` (`code` of `cross_stage`,
-`live_modified` or `missing_target`, `entity_key`, `label`, `other_stage`,
+`live_modified`, `missing_target` or `needed_by_skipped`, `entity_key`,
+`label`, `other_stage`,
 `live_changed_at`, `live_changed_by`, `choice`, `skip_keeps`,
 `overwrite_loses`), `held_back` (`key`, `reason`, `detail`), `counts` and
 `fingerprint`.

@@ -1260,14 +1260,38 @@ impl ItemService {
     /// plugin makes from its own tap does not fire back into that plugin. Weight
     /// order and the log-and-skip handling of a failed handler are the
     /// dispatcher's, unchanged.
+    ///
+    /// `input` is the item or comment written, whose id says which site the
+    /// handlers work for ([`Self::dispatch_write_tap_for`]).
     pub(super) async fn dispatch_write_tap(
         &self,
         tap: &str,
         input: &str,
         user: &UserContext,
     ) -> Vec<TapResult> {
-        self.dispatch_write_tap_each(tap, |_| Some(std::borrow::Cow::Borrowed(input)), user)
-            .await
+        self.dispatch_write_tap_for(
+            Self::written(input),
+            tap,
+            |_| Some(std::borrow::Cow::Borrowed(input)),
+            user,
+        )
+        .await
+    }
+
+    /// The id of the item or comment `input` says was written. Only asked where
+    /// it is needed: a request already says its site.
+    fn written(input: &str) -> Option<Uuid> {
+        #[derive(serde::Deserialize)]
+        struct Written {
+            #[serde(default)]
+            id: Option<Uuid>,
+        }
+        if crate::tenant_scope::current().is_some() {
+            return None;
+        }
+        serde_json::from_str::<Written>(input)
+            .ok()
+            .and_then(|w| w.id)
     }
 
     /// Dispatch an item write tap about an item of kind `kind` to the plugins
@@ -1280,10 +1304,25 @@ impl ItemService {
         json: &str,
         user: &UserContext,
     ) -> Vec<TapResult> {
+        self.dispatch_item_tap_for(Self::written(json), tap, kind, json, user)
+            .await
+    }
+
+    /// [`Self::dispatch_item_tap`] for a write to the stored item `written`,
+    /// where the payload does not name it.
+    async fn dispatch_item_tap_for(
+        &self,
+        written: Option<Uuid>,
+        tap: &str,
+        kind: i16,
+        json: &str,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
         let Some(kind) = self.kind_heard(tap, kind).await else {
             return Vec::new();
         };
-        self.dispatch_write_tap_each(
+        self.dispatch_write_tap_for(
+            written,
             tap,
             |plugin| super::item_taps::payload_for(plugin, &kind, json),
             user,
@@ -1291,40 +1330,96 @@ impl ItemService {
         .await
     }
 
-    /// The name of the kind `kind` when a plugin may hear `tap` about an item
-    /// of it. Content's needs no statement, and another kind's is read only
-    /// when a plugin with the tap names a kind at all.
+    /// The name of the kind `kind` when a plugin hears `tap` about an item of
+    /// it, `None` when none does. A kind the kernel knows by name needs no
+    /// statement; another's name is read only when a plugin with the tap names
+    /// a kind at all.
     pub(super) async fn kind_heard(
         &self,
         tap: &str,
         kind: i16,
     ) -> Option<std::borrow::Cow<'static, str>> {
         let handlers = self.inner.dispatcher.registry().get_handlers(tap);
-        let heard = if kind == crate::content::kind::CONTENT_CODE {
-            !handlers.is_empty()
-        } else {
-            handlers
-                .iter()
-                .any(|h| !h.plugin.info.item_tap_kinds.is_empty())
-        };
-        if !heard {
+        if kind == crate::content::kind::CONTENT_CODE {
+            return (!handlers.is_empty()).then_some(crate::content::kind::CONTENT_KIND.into());
+        }
+        if handlers
+            .iter()
+            .all(|h| h.plugin.info.item_tap_kinds.is_empty())
+        {
             return None;
         }
-        match crate::content::kind::name_of(&self.inner.pool, kind).await {
-            Ok(name) => name,
+        let name = match crate::content::kind::name_of(&self.inner.pool, kind).await {
+            Ok(name) => name?,
             Err(e) => {
                 warn!(tap, kind, error = %e, "the item's kind was not read; no plugin hears the tap");
-                None
+                return None;
             }
-        }
+        };
+        handlers
+            .iter()
+            .any(|h| super::item_taps::hears(&h.plugin.info, &name))
+            .then_some(name)
     }
 
-    /// [`Self::dispatch_write_tap`], each plugin with its own input;
-    /// a plugin whose input is `None` is not called.
-    async fn dispatch_write_tap_each<'a>(
+    /// [`Self::dispatch_write_tap`] for a write to the stored item `written`,
+    /// each plugin with its own input; a plugin whose input is `None` is not
+    /// called.
+    ///
+    /// Work that runs in no site's scope (a network wide job, a command run
+    /// without `--site`) may write a hosted site's item. Its handlers run in
+    /// that item's own site, as they do for a save made there: what they
+    /// queue, store and ask of AI is the site's and never the network's.
+    async fn dispatch_write_tap_for<'a>(
+        &self,
+        written: Option<Uuid>,
+        tap: &str,
+        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
+        + Send
+        + Sync,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
+        let dispatcher = &self.inner.dispatcher;
+        if dispatcher.registry().get_handlers(tap).is_empty() {
+            return Vec::new();
+        }
+        let site = match written {
+            Some(id) if crate::tenant_scope::current().is_none() => {
+                match Self::site_of_item(&self.inner.pool, id).await {
+                    Ok(site) => site,
+                    // Not knowing whose item it is, no plugin is asked: one
+                    // that calls AI would spend the network's.
+                    Err(e) => {
+                        warn!(item_id = %id, tap, error = %e, "plugins not told of a write: its site was not read");
+                        return Vec::new();
+                    }
+                }
+            }
+            _ => None,
+        };
+        // Boxed: every item write waits on this, and a scope around the handlers
+        // held inline makes each of those futures too large for a worker's stack.
+        crate::tenant_scope::for_job(site, Box::pin(self.run_write_tap(tap, input_for, user))).await
+    }
+
+    /// The hosted site item `id` belongs to; `None` for the network's own and
+    /// for one that is not stored.
+    async fn site_of_item(pool: &PgPool, id: Uuid) -> Result<Option<Uuid>> {
+        let tenant: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .context("failed to read an item's site")?;
+        Ok(tenant.filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID))
+    }
+
+    /// Run every handler of a write tap in the current scope.
+    async fn run_write_tap<'a>(
         &self,
         tap: &str,
-        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>,
+        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
+        + Send
+        + Sync,
         user: &UserContext,
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
@@ -1488,7 +1583,8 @@ impl ItemService {
         let presave_results = if self.inner.dispatcher.registry().has_tap("tap_item_presave") {
             let kind =
                 crate::content::kind::name_of_type(&self.inner.pool, &input.item_type).await?;
-            self.dispatch_write_tap_each(
+            self.dispatch_write_tap_for(
+                None,
                 "tap_item_presave",
                 |plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
                 user,
@@ -3071,6 +3167,50 @@ impl ItemService {
             .await
     }
 
+    /// Refuse a save of `item` in `stage`, or a move to `to`, when it is not
+    /// content: an item of any other kind is Live only, neither saved in a
+    /// stage nor moved to one.
+    pub(super) async fn refuse_stage(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+        to: Option<Uuid>,
+    ) -> Result<()> {
+        let to = to.filter(|to| *to != item.stage_id);
+        if item.kind == crate::content::kind::CONTENT_CODE
+            || (Self::revision_stage(item, stage, to.is_some()).is_none()
+                && to.is_none_or(|to| to == LIVE_STAGE_ID))
+        {
+            return Ok(());
+        }
+        let kind = crate::content::kind::name_of(&self.inner.pool, item.kind)
+            .await?
+            .context("the item's kind is not registered")?
+            .into_owned();
+        warn!(item_id = %item.id, %kind, "save refused: items of this kind are Live only");
+        Err(crate::content::kind::LiveOnly { kind }.into())
+    }
+
+    /// [`Self::refuse_stage`] for a caller that writes something of its own
+    /// before the save: decided first, so a refused save leaves nothing
+    /// behind. The edit access comes before it, as in the save, so the refusal
+    /// never tells of an item the user may not edit.
+    pub(crate) async fn refuse_stage_before(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+        to: Option<Uuid>,
+        user: &UserContext,
+    ) -> Result<()> {
+        if item.kind == crate::content::kind::CONTENT_CODE {
+            return Ok(());
+        }
+        if !self.check_access(item, "edit", user).await? {
+            anyhow::bail!("access denied");
+        }
+        self.refuse_stage(item, stage, to).await
+    }
+
     /// Every update: [`Self::update_moderated_in`] and
     /// [`Self::update_expecting`].
     async fn update_checked(
@@ -3177,18 +3317,7 @@ impl ItemService {
         let base = existing.current_revision_id;
         let row_status = existing.status;
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
-        // An item of any kind but content is Live only: neither saved in a
-        // stage nor moved to one.
-        if existing.kind != crate::content::kind::CONTENT_CODE
-            && (in_stage.is_some() || input.stage_id.is_some_and(|to| to != LIVE_STAGE_ID))
-        {
-            let kind = crate::content::kind::name_of(&self.inner.pool, existing.kind)
-                .await?
-                .context("the item's kind is not registered")?
-                .into_owned();
-            warn!(user_id = %user.id, item_id = %id, %kind, "save refused: items of this kind are Live only");
-            return Err(crate::content::kind::LiveOnly { kind }.into());
-        }
+        self.refuse_stage(&existing, stage, input.stage_id).await?;
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
         }
@@ -3324,8 +3453,14 @@ impl ItemService {
         let presave_results = match presaved.take() {
             Some((given, results)) if given == presave_input => results,
             _ => {
-                self.dispatch_item_tap("tap_item_presave", existing.kind, &presave_input, user)
-                    .await
+                self.dispatch_item_tap_for(
+                    Some(existing.id),
+                    "tap_item_presave",
+                    existing.kind,
+                    &presave_input,
+                    user,
+                )
+                .await
             }
         };
 

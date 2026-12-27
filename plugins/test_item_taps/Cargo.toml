@@ -14,4 +14,5 @@ crate-type = ["cdylib"]
 [dependencies]
 trovato-sdk = { path = "../../crates/plugin-sdk" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value`: the payload is recorded as the text it came as.
+serde_json = { workspace = true, features = ["raw_value"] }

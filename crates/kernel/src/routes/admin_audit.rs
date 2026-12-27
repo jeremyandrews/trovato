@@ -34,6 +34,10 @@ const AUDIT_SORTS: &[(&str, &str)] = &[
     ("type", "a.entity_type"),
 ];
 
+/// The shape of a UUID as text: an audited id is text, and is compared as the
+/// UUID it is, so the item is found by its key.
+const UUID_TEXT: &str = "^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$";
+
 /// The text filter's condition, its pattern bound as `$1`.
 const AUDIT_FILTER_SQL: &str = " WHERE (a.action ILIKE $1 OR a.entity_type ILIKE $1 \
      OR a.entity_id ILIKE $1 OR u.name ILIKE $1)";
@@ -98,7 +102,9 @@ async fn audit_report(
         "SELECT a.created, a.action, a.entity_type, a.entity_id, a.user_id, \
                 u.name AS user_name, a.ip_address, a.details, \
                 (a.entity_type = 'item' AND EXISTS (SELECT 1 FROM item i \
-                 WHERE i.id::text = a.entity_id AND i.kind = 0)) AS has_page \
+                 WHERE i.id = CASE WHEN a.entity_id ~ '{UUID_TEXT}' \
+                                   THEN a.entity_id::uuid END \
+                   AND i.kind = 0)) AS has_page \
          FROM audit_log a LEFT JOIN users u ON u.id = a.user_id{condition} \
          ORDER BY {order_by}, {ties} LIMIT ${} OFFSET ${}",
         n + 1,

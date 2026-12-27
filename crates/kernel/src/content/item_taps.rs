@@ -15,6 +15,11 @@ use std::borrow::Cow;
 use super::kind::CONTENT_KIND;
 use crate::plugin::PluginInfo;
 
+/// Whether `plugin` hears an item tap about an item of the kind named `kind`.
+pub fn hears(plugin: &PluginInfo, kind: &str) -> bool {
+    kind == CONTENT_KIND || plugin.item_tap_kinds.iter().any(|k| k == kind)
+}
+
 /// What `plugin` is sent of an item tap about an item of the kind named
 /// `kind`, given the payload `json`: `None` when it does not hear of that
 /// kind.
@@ -22,13 +27,14 @@ use crate::plugin::PluginInfo;
 /// A plugin that names no kind gets `json` itself. One that names any gets the
 /// same text with the kind in front, so nothing else in it is written anew.
 pub fn payload_for<'a>(plugin: &PluginInfo, kind: &str, json: &'a str) -> Option<Cow<'a, str>> {
-    if plugin.item_tap_kinds.is_empty() {
-        return (kind == CONTENT_KIND).then_some(Cow::Borrowed(json));
-    }
-    if kind != CONTENT_KIND && !plugin.item_tap_kinds.iter().any(|k| k == kind) {
+    if !hears(plugin, kind) {
         return None;
     }
-    Some(Cow::Owned(with_kind(json, kind)))
+    Some(if plugin.item_tap_kinds.is_empty() {
+        Cow::Borrowed(json)
+    } else {
+        Cow::Owned(with_kind(json, kind))
+    })
 }
 
 /// The JSON object `json` with `"kind"` as its first key. A kind name is

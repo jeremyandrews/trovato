@@ -2739,7 +2739,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             .into_iter()
             .collect();
         storage.set_field_kinds(
-            content::field_kinds::load_for_cli(&config.plugins_dirs, &enabled).await,
+            content::field_kinds::load_for_cli(&pool, &config.plugins_dirs, &enabled).await,
         );
     }
 

@@ -1702,6 +1702,13 @@ fn the_accessibility_report_lists_content_only() {
         KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
+        // The report shows the newest findings alone, so these are made newer
+        // than any another test leaves.
+        sqlx::query("UPDATE item SET changed = 32503680000 WHERE title LIKE '%' || $1")
+            .bind(&seed.stamp)
+            .execute(&app.db)
+            .await
+            .unwrap();
         for (_, live, draft) in &seed.ids {
             for id in [live, draft] {
                 sqlx::query(
@@ -1901,7 +1908,7 @@ fn an_item_of_another_kind_has_no_page() {
 }
 
 /// The JSON address returns a media item to whoever may see it, as before,
-/// and nobody a form, tag or profile item.
+/// and nobody a form item, nor a tag or profile with no page to go to.
 #[test]
 fn the_json_address_returns_media_and_no_other_kind() {
     run_test(async {
@@ -1960,12 +1967,26 @@ fn a_media_items_edit_delete_and_revision_pages_keep_working() {
                 "{page} links to the page a media item no longer has"
             );
         }
-        // With no draft ahead, the latest version is the item's, whose
-        // address here is its history.
-        let (status, location, _) = answer(app, &cookies, &format!("/item/{media}/latest")).await;
-        assert!(status.is_redirection(), "{status}");
-        let (status, _, _) = answer(app, &cookies, &location).await;
-        assert_eq!(status, StatusCode::OK, "{location} is a page");
+        // With no draft ahead, the latest version is the item's own, shown
+        // there: also to someone who may read the latest and not the history.
+        let (_, latest_only) = common::user_holding(
+            app,
+            "k5b_latest",
+            &[
+                "access content",
+                "access media overview",
+                "view latest version",
+            ],
+        )
+        .await;
+        let (status, _, _) = answer(app, &latest_only, &format!("/item/{media}/revisions")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "not the history");
+        for cookies in [&cookies, &latest_only] {
+            let (status, _, body) = answer(app, cookies, &format!("/item/{media}/latest")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains(&seed.published("media")), "{body}");
+            assert!(body.contains("This is the current version of"), "{body}");
+        }
 
         let (_, _, html) = answer(app, &cookies, &format!("/item/{media}/edit")).await;
         let form_id = format!("item_edit_{}", seed.type_of("media"));
@@ -2136,11 +2157,14 @@ fn a_profiles_and_a_tags_item_address_redirect_to_their_pages() {
         register(app, &query).await;
 
         let (profile, _) = seed.ids_of("profile");
-        for (id, to) in [
-            (tag, format!("/{category}/{slug}")),
-            (profile, format!("/user/{writer}")),
+        let term_page = format!("/{category}/{slug}");
+        let profile_page = format!("/user/{writer}");
+        for (from, to) in [
+            (format!("/item/{tag}"), &term_page),
+            (format!("/api/v1/item/{tag}"), &term_page),
+            (format!("/item/{profile}"), &profile_page),
+            (format!("/api/v1/item/{profile}"), &profile_page),
         ] {
-            let from = format!("/item/{id}");
             let (status, location, _) = answer(app, &cookies, &from).await;
             assert_eq!(
                 (status, location.as_str()),
@@ -2155,6 +2179,34 @@ fn a_profiles_and_a_tags_item_address_redirect_to_their_pages() {
                     "{who} learns nothing of {to}"
                 );
             }
+        }
+
+        // An alias written straight to the table that names another host is
+        // not followed off the site.
+        sqlx::query(
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created) \
+             VALUES ($1, $2, '//evil.example' || $2, 'en', $3, 1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&term_page)
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .expect("store the alias");
+        let (pool, owned) = (app.db.clone(), term_page.clone());
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                .bind(&owned)
+                .execute(&pool)
+                .await;
+        });
+        for from in [format!("/item/{tag}"), format!("/api/v1/item/{tag}")] {
+            let (status, location, _) = answer(app, &cookies, &from).await;
+            assert_eq!(
+                (status, location.as_str()),
+                (StatusCode::NOT_FOUND, ""),
+                "{from}"
+            );
         }
     });
 }
@@ -2224,6 +2276,11 @@ fn update(title: Option<&str>, stage_id: Option<Uuid>) -> trovato_kernel::models
         author_id: None,
         created: None,
     }
+}
+
+/// The one refusal, whatever the way of saving.
+fn live_only(kind: &str) -> String {
+    format!("{kind} items are Live only: a {kind} item cannot be saved in a stage or moved to one")
 }
 
 /// Only content is saved in a stage or moved to one. Every other kind is
@@ -2323,17 +2380,7 @@ fn a_stage_takes_content_only() {
             }
             for (what, error) in refusals {
                 let text = format!("{error:#}");
-                assert!(
-                    text.to_lowercase().contains(kind),
-                    "{what} of a {kind} item names its kind: {text}"
-                );
-                if kind == "media" {
-                    assert_eq!(
-                        text,
-                        "media items are Live only: a media item cannot be saved in a stage \
-                         or moved to one"
-                    );
-                }
+                assert_eq!(text, live_only(kind), "{what}");
             }
             let (row, pending, made): (Uuid, i64, i64) = sqlx::query_as(
                 "SELECT stage_id, \
@@ -2350,6 +2397,188 @@ fn a_stage_takes_content_only() {
             assert_eq!(
                 (row, pending, made),
                 (LIVE_STAGE_ID, 0, 0),
+                "{kind}: nothing was written"
+            );
+        }
+    });
+}
+
+/// `save-item` called by an administrator's plugin: the host's answer code.
+async fn plugin_saves(app: &TestApp, payload: &Value) -> i32 {
+    let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
+    let mut linker: wasmtime::Linker<trovato_kernel::plugin::PluginState> =
+        wasmtime::Linker::new(&engine);
+    trovato_kernel::host::register_all(&mut linker).unwrap();
+    let probe = QUERY_ITEMS_PROBE.replace("query-items", "save-item");
+    let module = wasmtime::Module::new(&engine, probe).unwrap();
+    let services =
+        RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new());
+    services.set_item_service(app.state.items());
+    let state = trovato_kernel::plugin::PluginState::with_db_policy(
+        RequestState::new(admin(), services),
+        "item_probe".to_string(),
+        Arc::new(trovato_kernel::plugin::DbPolicy::default()),
+        trovato_kernel::plugin::limits::ResourceLimits::default(),
+    );
+    let mut store = wasmtime::Store::new(&engine, state);
+    let instance = linker.instantiate_async(&mut store, &module).await.unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let payload = payload.to_string();
+    memory.write(&mut store, 0, payload.as_bytes()).unwrap();
+    let run = instance
+        .get_typed_func::<i32, i32>(&mut store, "run")
+        .unwrap();
+    run.call_async(&mut store, payload.len() as i32)
+        .await
+        .unwrap()
+}
+
+/// The refusal reaches whoever saved, by the tool behind the forms, the API
+/// and MCP, on both edit forms, over JSON and from a plugin; and a refused
+/// save changes nothing, the retention window that comes with it included.
+#[test]
+fn every_way_to_save_says_an_item_is_live_only() {
+    use trovato_kernel::tools::{Channel, Mode, Principal, ToolError};
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let stage = common::create_test_stage(app, "k5b").await;
+        let machine_name: String =
+            sqlx::query_scalar("SELECT machine_name FROM stage_config WHERE tag_id = $1")
+                .bind(stage)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM stage_config WHERE tag_id = $1",
+                "DELETE FROM category_tag WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(stage).execute(&pool).await;
+            }
+        });
+        let seed = seed(app).await;
+        let cookies = admin_cookies(app).await;
+        let user: Uuid = sqlx::query_scalar(
+            "SELECT id FROM users WHERE name LIKE 'k5a_adm%' ORDER BY created DESC, id DESC LIMIT 1",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+
+        for kind in ["media", "tag"] {
+            let (id, _) = seed.ids_of(kind);
+            // The tool: an edit in the stage, and a move that asks for a new
+            // retention window with it.
+            for input in [
+                json!({ "id": id, "title": "staged", "write_stage": stage }),
+                json!({ "id": id, "stage_id": stage, "retention_days": 30 }),
+            ] {
+                let refused = trovato_kernel::tools::invoke(
+                    &app.state,
+                    &Principal::session(user),
+                    Channel::Api,
+                    "item_update",
+                    input.clone(),
+                    Mode::Execute,
+                )
+                .await
+                .map(|out| out.into_value());
+                match refused {
+                    Err(ToolError::Conflict { message, .. }) => {
+                        assert_eq!(message, live_only(kind), "{input}");
+                    }
+                    other => panic!("{kind}: {input}: {other:?}"),
+                }
+            }
+            let code = plugin_saves(app, &json!({ "id": id, "stage": machine_name })).await;
+            assert_eq!(
+                code,
+                trovato_sdk::host_errors::ERR_ITEM_INVALID_FIELDS,
+                "{kind}: a plugin"
+            );
+        }
+
+        // The forms and the JSON body save in the stage the session is in.
+        let (media, _) = seed.ids_of("media");
+        let form_id = format!("item_edit_{}", seed.type_of("media"));
+        let mut posts = Vec::new();
+        for page in [
+            format!("/item/{media}/edit"),
+            format!("/admin/content/{media}/edit"),
+        ] {
+            let (status, _, html) = answer(app, &cookies, &page).await;
+            assert_eq!(status, StatusCode::OK, "{page}: {html}");
+            let mut fields = common::form_fields(&html, &form_id);
+            if !fields.contains("title=") {
+                fields.push_str("&title=staged");
+            }
+            posts.push((page, "application/x-www-form-urlencoded", fields));
+        }
+        let (_, _, html) = answer(app, &cookies, "/user/profile").await;
+        let at = html.find("csrf-token").expect("the page's token");
+        let token = html[at..]
+            .split("content=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        let switch = Request::post("/admin/stage/switch")
+            .header("content-type", "application/json")
+            .header("x-csrf-token", &token)
+            .body(Body::from(json!({ "stage_id": stage }).to_string()))
+            .unwrap();
+        let switched = app.request_with_cookies(switch, &cookies).await.status();
+        assert_eq!(switched, StatusCode::OK, "the session is in the stage");
+        let (_, _, html) = answer(app, &cookies, "/user/profile").await;
+        let at = html.find("csrf-token").expect("the page's token");
+        let token = html[at..]
+            .split("content=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        posts.push((
+            format!("/item/{media}/edit"),
+            "application/json",
+            json!({ "title": "staged" }).to_string(),
+        ));
+        for (page, content_type, body) in posts {
+            let request = Request::post(&page)
+                .header("content-type", content_type)
+                .header("x-csrf-token", &token)
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.request_with_cookies(request, &cookies).await;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(
+                status.is_client_error() || status == StatusCode::OK,
+                "{page} as {content_type}: {status}: {text}"
+            );
+            assert!(
+                text.contains(&live_only("media")),
+                "{page} as {content_type}: {status}: {text}"
+            );
+        }
+
+        for kind in ["media", "tag"] {
+            let (title, on, window, pending): (String, Uuid, Option<i32>, i64) = sqlx::query_as(
+                "SELECT title, stage_id, retention_days, \
+                 (SELECT COUNT(*) FROM stage_item_revision WHERE item_id = $1) \
+                 FROM item WHERE id = $1",
+            )
+            .bind(seed.ids_of(kind).0)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                (title, on, window, pending),
+                (seed.published(kind), LIVE_STAGE_ID, None, 0),
                 "{kind}: nothing was written"
             );
         }

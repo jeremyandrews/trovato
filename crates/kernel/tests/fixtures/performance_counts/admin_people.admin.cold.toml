@@ -36,9 +36,9 @@ sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["admin_people.admin.cold".statements."select:site_config:d511eadb"]
+["admin_people.admin.cold".statements."select:site_config:e30e1e79"]
 count = 1
-sql = "select key, value from site_config where tenant_id = $? and key in (?)"
+sql = "select tenant_id, key, value from site_config where (tenant_id in ($?) and key in (?)) or (tenant_id = $? and $? <> $? and key = ?)"
 
 ["admin_people.admin.cold".statements."select:user_roles:931698ea"]
 count = 1

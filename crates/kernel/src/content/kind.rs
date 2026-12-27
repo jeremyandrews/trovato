@@ -152,10 +152,17 @@ impl std::fmt::Display for LiveOnly {
 impl std::error::Error for LiveOnly {}
 
 /// The name of the kind with this code; `None` when none is registered.
-/// Content is answered without a statement.
+/// Content, comments and media, whose codes the kernel knows, are answered
+/// without a statement.
 pub async fn name_of(pool: &PgPool, code: i16) -> Result<Option<Cow<'static, str>>> {
-    if code == CONTENT_CODE {
-        return Ok(Some(Cow::Borrowed(CONTENT_KIND)));
+    let known = match code {
+        CONTENT_CODE => Some(CONTENT_KIND),
+        COMMENT_CODE => Some(COMMENT_KIND),
+        MEDIA_CODE => Some(MEDIA_KIND),
+        _ => None,
+    };
+    if let Some(known) = known {
+        return Ok(Some(Cow::Borrowed(known)));
     }
     let name = sqlx::query_scalar::<_, String>("SELECT name FROM item_kind WHERE code = $1")
         .bind(code)
