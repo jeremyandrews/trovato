@@ -1,5 +1,6 @@
 //! Database models.
 
+pub mod ai_provider_key;
 pub mod api_token;
 pub mod assistant;
 pub mod category;
@@ -27,6 +28,7 @@ pub mod user_totp;
 pub mod webauthn_credential;
 pub mod workflow;
 
+pub use ai_provider_key::AiProviderKey;
 pub use assistant::{Conversation, STATUS_CLOSED, STATUS_OPEN, TranscriptEntry};
 pub use category::{
     Category, CreateCategory, CreateTag, Tag, TagHierarchy, TagTreeNode, TagWithDepth,

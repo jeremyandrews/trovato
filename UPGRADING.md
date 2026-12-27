@@ -41,6 +41,18 @@ WHERE p.stage_id NOT IN (c.stage_id, '0193a5a0-0000-7000-8000-000000000001');
 `/admin/structure/menus` and choose another parent, or none. Until then a
 publish holds back a staged link of such a tree and says why.
 
+## AI provider keys can be stored encrypted
+
+**Who this affects:** nobody who does nothing. Providers that name an
+environment variable keep working unchanged.
+
+**To store a key instead:** set `ENCRYPTION_KEY` for every server of the install
+(`openssl rand -hex 32`), restart, and enter the key at
+`/admin/system/ai-providers`. Every server needs the same value. Back it up apart
+from the database: without it, or with another value, each stored key has to be
+entered again. A stored key belongs to the server its provider points at, so
+changing the base URL to another host asks for the key again.
+
 ## Comments are items: planned downtime
 
 **Who this affects:** every site. The upgrade needs planned downtime, and it

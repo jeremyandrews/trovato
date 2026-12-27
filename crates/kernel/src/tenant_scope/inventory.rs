@@ -35,6 +35,8 @@ pub enum TableKind {
 pub enum ExportKey {
     /// The table's own `tenant_id`.
     OwnTenantId,
+    /// The table's own `tenant_id`, secrets sealed again on the target.
+    OwnTenantIdResealed,
     /// `tenant_id`, a column the table does not have yet.
     OwnTenantIdToAdd,
     /// `tenant_id` plus the `uri` prefix (files). A file's row carries its
@@ -151,6 +153,13 @@ pub const TABLES: &[TableEntry] = &[
         kind: TableKind::Site,
         export: ExportKey::ViaConversation,
         violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "ai_provider_key",
+        kind: TableKind::Both,
+        export: ExportKey::OwnTenantIdResealed,
+        violation: Some("V31"),
         lists: Lists::NONE,
     },
     TableEntry {
@@ -1219,6 +1228,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "admin_preference",
     "ai_conversation",
     "ai_proposal",
+    "ai_provider_key",
     "ai_usage_log",
     "api_tokens",
     "audit_log",
@@ -1727,10 +1737,10 @@ mod tests {
         // beside `image_style`, and so are the three OAuth tables beside
         // `oauth_client` (B419g); `menu` (BG100) is one
         // beside `menu_link`; `write_probe` is an operator
-        // table. `file_reference` went with BG15 part 6b, and `comment`, a view
-        // since, with BG11 part 9.
+        // table; `ai_provider_key` (B607) is a both table. `file_reference`
+        // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9.
         assert_eq!(count(TableKind::Site), 90);
-        assert_eq!(count(TableKind::Both), 21);
+        assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);
     }

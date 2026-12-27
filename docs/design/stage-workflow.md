@@ -335,7 +335,7 @@ back as a missing target.
 is on Live or on the link's own stage, so a Live link's parent is on Live.
 Both rules are kept in the database, below every writer, by the deferred
 constraint trigger `menu_link_parent` (migration
-`20261231204046_menu_link_parent_rule`): what a transaction commits is checked,
+`20261231214652_menu_link_parent_rule`): what a transaction commits is checked,
 not what it passes through. A commit that hangs a link takes one advisory lock
 before it looks, so two saves that are each allowed by what they read cannot
 store a loop between them. That needs a commit to see what others committed, so
@@ -599,8 +599,10 @@ save of a Live item does not do: change or delete its Live menu link (the form
 says so and leaves the link alone) or its comment settings, and an emptied
 alias field clears only the stage's alias, never Live's address or another
 stage's; and translations,
-which are not revisioned, are refused in a stage for an item that is not the
-stage's own (the translate and withdraw pages say so).
+which have no versions yet, are refused in a stage for an item that is not the
+stage's own (the translate and withdraw pages say so). That ends when a
+translation is an item with stage revisions of its own
+([translations-as-items.md](translations-as-items.md), parts T3 and T6).
 
 **Reads.** Live item and gather reads are unchanged: no join, no condition,
 no cache key gains the stage. (The Live history reads above leave a stage's
@@ -658,7 +660,9 @@ Then in one statement per batch it makes each revision current:
 references from the published fields (each type's field definitions read
 once), records the revisions in `stage_published_revision`, deletes the
 pointers, and queues the items for reindexing. The alias, menu links, comments, files and translations
-of the item stay where they are, on the same id. The publish record lists the
+of the item stay where they are, on the same id (from part T6 of
+[translations-as-items.md](translations-as-items.md) a translation the stage
+changed is an entry of its own and is published as one). The publish record lists the
 item with Live's revision before (the old current) and after (the stage's).
 Review lists each pending revision as a changed item, keyed `revision:{item
 id}` for discard, with the Live revision it replaces and the author and time
@@ -819,7 +823,9 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   replaced (revisions are kept, so no copy) and the revision a new item was
   published at; URL aliases and menu links moved to Live keep their ids; a
   deletion keeps the whole row (`to_jsonb`), and for an item its revisions,
-  its `stage_published_revision` rows, its translations, the Live alias
+  its `stage_published_revision` rows, its translations (rows today, items
+  with their versions after part T3 of
+  [translations-as-items.md](translations-as-items.md)), the Live alias
   and menu link rows its delete took (not those the stage deleted itself,
   which are entries of their own), and the items whose references name it.
   A URL alias or menu link the publish made keeps the version of its row
