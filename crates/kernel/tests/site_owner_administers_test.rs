@@ -1419,3 +1419,296 @@ fn a_standalone_install_gives_and_takes_one_type() {
         assert!(create("page").await.is_success());
     });
 }
+
+// ---------------------------------------------------------------------------
+// The scripted "Add field" button (B659)
+// ---------------------------------------------------------------------------
+
+impl Browser {
+    /// Open the field list of `kind`: the add form's token and build id.
+    async fn field_form(&self, kind: &str) -> (String, String) {
+        let html = self
+            .page(&format!("/admin/structure/types/{kind}/fields"))
+            .await;
+        let form_id = format!("manage_fields_{kind}");
+        let form = common::form_in(&html, &form_id).expect("the add field form");
+        (
+            common::input_value_in(form, "_token").expect("the form's token"),
+            common::form_build_id(&html, &form_id),
+        )
+    }
+
+    /// Press "Add field" as the page's script does, for a text field `name`.
+    async fn press_add_field(&self, token: &str, build_id: &str, name: &str) -> Answer {
+        self.send(
+            Request::post("/system/ajax")
+                .header("content-type", "application/json")
+                .header("x-csrf-token", token),
+            json!({
+                "form_build_id": build_id,
+                "trigger": "add_field",
+                "values": { "label": "Pressed", "name": name, "field_type": "text" },
+            })
+            .to_string(),
+        )
+        .await
+    }
+}
+
+/// The names of the fields stored for `kind`: `site`'s own type, or the
+/// network's when `site` is `None`.
+async fn stored_fields(site: Option<&Site>, kind: &str) -> Vec<String> {
+    let db = &app().db;
+    let settings: Value = match site {
+        Some(site) => {
+            sqlx::query_scalar(
+                "SELECT settings FROM site_item_type WHERE tenant_id = $1 AND type = $2",
+            )
+            .bind(site.tenant)
+            .bind(kind)
+            .fetch_one(db)
+            .await
+        }
+        None => {
+            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+                .bind(kind)
+                .fetch_one(db)
+                .await
+        }
+    }
+    .expect("the type is stored");
+    settings["fields"]
+        .as_array()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(|f| f["field_name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Make the saved form state `build_id` one that `user` opened for `kind`,
+/// for a state the pages themselves never save. Removed when the test ends.
+async fn reseed_field_form(build_id: &str, user: Uuid, kind: &str) {
+    let db = app().db.clone();
+    let changed = sqlx::query(
+        "UPDATE form_state_cache SET form_id = $2, \
+           state = state || jsonb_build_object('form_id', $2::text, 'user_id', $3::text) \
+         WHERE form_build_id = $1",
+    )
+    .bind(build_id)
+    .bind(format!("manage_fields_{kind}"))
+    .bind(user.to_string())
+    .execute(&db)
+    .await
+    .expect("reseed the form state")
+    .rows_affected();
+    assert_eq!(changed, 1, "the page saved a form state");
+    let build_id = build_id.to_string();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM form_state_cache WHERE form_build_id = $1")
+            .bind(build_id)
+            .execute(&db)
+            .await;
+    });
+}
+
+/// The button added `name` to `kind`: the answer holds the new row.
+fn added(answer: &Answer, kind: &str, name: &str) {
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let body: Value = serde_json::from_str(&answer.body).expect("JSON");
+    let row = body["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .find(|c| c["selector"] == "#fields-tbody")
+        .unwrap_or_else(|| panic!("no new row: {body}"))
+        .to_string();
+    assert!(
+        row.contains(&format!("/admin/structure/types/{kind}/fields/{name}/edit")),
+        "{row}"
+    );
+}
+
+/// The refusal of a type this host does not administer: JSON, and nothing
+/// about the type.
+fn type_not_found(answer: &Answer, kind: &str) {
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
+    let body: Value = serde_json::from_str(&answer.body).expect("a JSON refusal");
+    assert_eq!(body["code"], "not_found", "{body}");
+    assert!(!answer.body.contains(kind), "{body}");
+}
+
+/// A site's owner adds a field to the site's own type with the button: the
+/// answer draws the row and the field is stored.
+#[test]
+fn an_owner_adds_a_field_with_the_button() {
+    run_test(async {
+        let a = seed_site("b659a").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type(&kind).await;
+
+        let (token, build_id) = owner.field_form(&kind).await;
+        let answer = owner.press_add_field(&token, &build_id, "by_owner").await;
+        added(&answer, &kind, "by_owner");
+        assert!(
+            stored_fields(Some(&a), &kind)
+                .await
+                .contains(&"by_owner".to_string())
+        );
+    });
+}
+
+/// The same for a member who is no owner and holds `administer site item
+/// types` by a role.
+#[test]
+fn a_member_who_administers_item_types_adds_a_field_with_the_button() {
+    run_test(async {
+        let a = seed_site("b659b").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type(&kind).await;
+        site_roles::add_role(
+            &app().db,
+            &a.machine,
+            "modeller",
+            &["administer site item types"],
+        )
+        .await
+        .expect("a role");
+        person(&a, "alice", &["modeller"]).await;
+        let member = Browser::sign_in(&a.host, "alice").await;
+
+        let (token, build_id) = member.field_form(&kind).await;
+        let answer = member.press_add_field(&token, &build_id, "by_member").await;
+        added(&answer, &kind, "by_member");
+        assert!(
+            stored_fields(Some(&a), &kind)
+                .await
+                .contains(&"by_member".to_string())
+        );
+    });
+}
+
+/// A member without the permission is refused, whatever else is in order: a
+/// valid token, and a form state of their own.
+#[test]
+fn a_member_without_the_permission_adds_no_field_with_the_button() {
+    run_test(async {
+        let a = seed_site("b659c").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type(&kind).await;
+        let before = stored_fields(Some(&a), &kind).await;
+        let alice = person(&a, "alice", &["author"]).await;
+        let member = Browser::sign_in(&a.host, "alice").await;
+        let (_, build_id) = owner.field_form(&kind).await;
+        reseed_field_form(&build_id, alice.id, &kind).await;
+
+        let page = member.page("/admin").await;
+        let meta = page
+            .split("name=\"csrf-token\"")
+            .nth(1)
+            .expect("a csrf meta tag");
+        let token = attribute(meta, "content").expect("a token");
+        let answer = member.press_add_field(&token, &build_id, "sneaky").await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        assert!(
+            answer.body.contains("administer site item types"),
+            "refused for the permission: {}",
+            answer.body
+        );
+        assert_eq!(stored_fields(Some(&a), &kind).await, before);
+    });
+}
+
+/// The owner of sites A and B sends the state of A's field form to B's host,
+/// with a token of B's: A's type is not found there and does not change.
+///
+/// An account belongs to one site, so this person has one on each and A's
+/// state is first refused as somebody else's. The second press gives that
+/// state to the account on B, so the type is all that is left to refuse.
+#[test]
+fn a_field_form_of_one_site_adds_nothing_from_another() {
+    run_test(async {
+        let a = seed_site("b659d").await;
+        let b = seed_site("b659e").await;
+        let on_a = Browser::sign_in(&a.host, "owner").await;
+        let on_b = Browser::sign_in(&b.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        let other = format!("event_{}", suffix());
+        on_a.add_type(&kind).await;
+        on_b.add_type(&other).await;
+        let before = stored_fields(Some(&a), &kind).await;
+
+        let (_, build_id) = on_a.field_form(&kind).await;
+        let (token, _) = on_b.field_form(&other).await;
+        let answer = on_b.press_add_field(&token, &build_id, "sneaky").await;
+        assert!(answer.body.contains("expired"), "{}", answer.body);
+        assert_eq!(stored_fields(Some(&a), &kind).await, before);
+
+        reseed_field_form(&build_id, b.owner, &kind).await;
+        let (token, _) = on_b.field_form(&other).await;
+        let answer = on_b.press_add_field(&token, &build_id, "sneaky").await;
+        type_not_found(&answer, &kind);
+        assert_eq!(stored_fields(Some(&a), &kind).await, before);
+    });
+}
+
+/// A network type is no more a site owner's by the button than by the form.
+/// The pages save no form state for one, so it is seeded.
+#[test]
+fn the_button_adds_no_field_to_a_network_type_from_a_site() {
+    run_test(async {
+        let network = network_type("button").await;
+        let a = seed_site("b659f").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let own = format!("recipe_{}", suffix());
+        owner.add_type(&own).await;
+        let answer = owner
+            .get(&format!("/admin/structure/types/{network}/fields"))
+            .await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND);
+
+        // A type nobody has is answered in the same words.
+        let missing = format!("nothing_{}", suffix());
+        let mut messages = Vec::new();
+        for kind in [&network, &missing] {
+            let (token, build_id) = owner.field_form(&own).await;
+            reseed_field_form(&build_id, a.owner, kind).await;
+            let answer = owner.press_add_field(&token, &build_id, "sneaky").await;
+            type_not_found(&answer, kind);
+            let body: Value = serde_json::from_str(&answer.body).unwrap();
+            messages.push(body["message"].clone());
+        }
+        assert_eq!(messages[0], messages[1]);
+        assert!(stored_fields(None, &network).await.is_empty());
+    });
+}
+
+/// On the network host the button is still the network administrator's, for a
+/// network type.
+#[test]
+fn a_network_administrator_adds_a_field_with_the_button() {
+    run_test(async {
+        let app = app();
+        let kind = network_type("operator").await;
+        let name = format!("b659_admin_{}", suffix());
+        app.create_test_admin(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
+            .await;
+        let (db, account) = (app.db.clone(), name.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(account)
+                .execute(&db)
+                .await;
+        });
+        let admin = Browser::sign_in(NETWORK_HOST, &name).await;
+        let (token, build_id) = admin.field_form(&kind).await;
+        let answer = admin.press_add_field(&token, &build_id, "by_admin").await;
+        added(&answer, &kind, "by_admin");
+        assert_eq!(stored_fields(None, &kind).await, ["by_admin"]);
+    });
+}
