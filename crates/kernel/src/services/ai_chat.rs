@@ -268,7 +268,7 @@ impl ChatService {
 
     /// Load chat configuration from `site_config`.
     pub async fn load_config(&self) -> Result<ChatConfig> {
-        let value = SiteConfig::get(&self.db, CONFIG_KEY)
+        let value = SiteConfig::get_own_here(&self.db, CONFIG_KEY)
             .await
             .context("failed to read ai_chat_config")?;
         match value {
@@ -323,7 +323,7 @@ impl ChatService {
         let mut config = config.clone();
         config.clamp();
         let value = serde_json::to_value(&config).context("failed to serialize ai_chat_config")?;
-        SiteConfig::set(&self.db, CONFIG_KEY, value)
+        SiteConfig::set_here(&self.db, CONFIG_KEY, value)
             .await
             .context("failed to save ai_chat_config")
     }

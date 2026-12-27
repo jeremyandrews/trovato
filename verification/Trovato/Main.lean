@@ -1,5 +1,6 @@
 import Trovato.AccessTheorems
 import Trovato.PermissionsTheorems
+import Trovato.StagePublishReferences
 
 /-!
 # The composed guarantee
@@ -308,5 +309,241 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
   · exact .inr (.inr (.inr (.inr (.inl ⟨hs, hv⟩))))
   · refine .inr (.inr (.inr (.inr (.inr ⟨perm, hs, ?_⟩))))
     simpa [roleUnion, Principal.roles] using hu
+
+/-! ## Publishing a stage and access
+
+A publish writes rows; whether a viewer sees an item is the access decision's
+alone, on the stage and the revision the item then has. -/
+
+/-- What access reads of the items of a site besides the stage each is on: the
+facts of an item at a revision (`published`, its author, its groups, the
+plugins' verdicts), what is known of a stage, the item a comment is on, and the
+items that use a media item. A publish writes none of these. -/
+structure Site where
+  facts : StagePublish.Uuid → Option StagePublish.Uuid → AccessFacts
+  stage : StagePublish.Uuid → StageFacts
+  host : StagePublish.Uuid → Option StagePublish.Uuid
+  users : StagePublish.Uuid → List StagePublish.Uuid
+
+/-- The facts of a view of item `x`, whose row is `row`: `see` says which other
+items the viewer sees. -/
+def viewFacts (w : Site) (see : StagePublish.Uuid → Bool) (x : StagePublish.Uuid)
+    (row : StagePublish.ItemRow) : AccessFacts :=
+  let f := w.facts x row.revision
+  { f with
+    operation := "view"
+    stage := w.stage row.stage
+    item := { f.item with
+      host_viewable := ((w.host x).map see).getD false
+      used_by_viewable := (w.users x).any see } }
+
+/-- Whether the principal sees item `x` in `db`: the row is there and
+`Access.decide` allows the view on the row's stage. A comment is seen through
+the item it is on and a media item through an item that uses it, `depth` such
+steps deep. -/
+def visible (w : Site) (p : Principal) (g : RoleGrants) (db : StagePublish.Db) :
+    Nat → StagePublish.Uuid → Bool
+  | 0, _ => false
+  | depth + 1, x => match db.item x with
+    | none => false
+    | some row => (Access.decide p g (viewFacts w (visible w p g db depth) x row)).allowed
+
+/-- `y` is `x`, or an item `x` may be seen through: the item a comment is on, or
+an item that uses a media item. -/
+inductive SeenThrough (w : Site) : StagePublish.Uuid → StagePublish.Uuid → Prop
+  | self (x) : SeenThrough w x x
+  | host (x h y) : w.host x = some h → SeenThrough w h y → SeenThrough w x y
+  | user (x u y) : u ∈ w.users x → SeenThrough w u y → SeenThrough w x y
+
+theorem media_view_allowed (f : AccessFacts) : (media_view f).allowed =
+    ((has_permission f.viewer ADMINISTER_MEDIA || has_permission f.viewer ACCESS_MEDIA_OVERVIEW
+      || has_permission f.viewer EDIT_ANY_MEDIA || viewer_is_author f.viewer f.item.author_id)
+      || f.item.used_by_viewable) := by
+  unfold media_view
+  repeat' split
+  all_goals simp_all [AccessDecision.allow, AccessDecision.deny]
+
+theorem comment_view_allowed (f : AccessFacts) : (comment_view f).allowed =
+    (f.item.host_viewable && (f.item.published || viewer_is_author f.viewer f.item.author_id
+      || has_permission f.viewer ADMINISTER_COMMENTS)) := by
+  unfold comment_view
+  repeat' split
+  all_goals simp_all [AccessDecision.allow, AccessDecision.deny]
+
+/-- Seeing more of the items an item is seen through never hides it. -/
+theorem decide_item_access_mono (f : AccessFacts) (host used host' used' : Bool)
+    (hh : host = true → host' = true) (hu : used = true → used' = true)
+    (h : (decide_item_access { f with item := { f.item with
+      host_viewable := host, used_by_viewable := used } }).allowed = true) :
+    (decide_item_access { f with item := { f.item with
+      host_viewable := host', used_by_viewable := used' } }).allowed = true := by
+  have media : (step_media { f with item := { f.item with
+        host_viewable := host, used_by_viewable := used } }).allowed = true →
+      (step_media { f with item := { f.item with
+        host_viewable := host', used_by_viewable := used' } }).allowed = true := by
+    clear h
+    intro h
+    unfold step_media at h ⊢
+    split at h
+    · cases h
+    · rename_i hc
+      rw [ite_eq_right hc]
+      unfold media_op at h ⊢
+      dsimp only at h ⊢
+      split at h
+      · rw [media_view_allowed] at h ⊢
+        dsimp only at h ⊢
+        simp only [Bool.or_eq_true] at h ⊢
+        exact h.imp_right hu
+      all_goals exact h
+  have comment : (step_comment { f with item := { f.item with
+        host_viewable := host, used_by_viewable := used } }).allowed = true →
+      (step_comment { f with item := { f.item with
+        host_viewable := host', used_by_viewable := used' } }).allowed = true := by
+    clear h
+    intro h
+    unfold step_comment at h ⊢
+    split at h
+    · cases h
+    · rename_i hc
+      rw [ite_eq_right hc]
+      split at h
+      · rename_i hv
+        rw [ite_eq_left hv]
+        rw [comment_view_allowed] at h ⊢
+        dsimp only at h ⊢
+        simp only [Bool.and_eq_true] at h ⊢
+        exact ⟨hh h.1, h.2⟩
+      · rename_i hv
+        rw [ite_eq_right hv]; exact h
+  unfold decide_item_access at h ⊢
+  cases hb : step_bypass f with
+  | some d =>
+    have e : ∀ a b, step_bypass { f with item := { f.item with
+      host_viewable := a, used_by_viewable := b } } = some d := fun _ _ => hb
+    rw [e] at h ⊢; exact h
+  | none =>
+    have e : ∀ a b, step_bypass { f with item := { f.item with
+      host_viewable := a, used_by_viewable := b } } = none := fun _ _ => hb
+    rw [e] at h ⊢
+    unfold step_kind at h ⊢
+    by_cases h0 : f.item.kind = CONTENT_CODE
+    · simp only [h0, ite_true] at h ⊢; exact h
+    · by_cases h1 : f.item.kind = MEDIA_CODE
+      · simp only [h0, h1, ite_false, ite_true] at h ⊢
+        exact media h
+      · by_cases h2 : f.item.kind = COMMENT_CODE
+        · simp only [h0, h1, h2, ite_false, ite_true] at h ⊢
+          exact comment h
+        · simp only [h0, h1, h2, ite_false] at h ⊢; exact h
+
+/-- After a publish, a viewer sees an item only if the item is there and the access decision allows the view on the stage it is now on, at the revision it now has. -/
+theorem after_a_publish_access_still_decides (w : Site) (p : Principal) (g : RoleGrants)
+    (db : StagePublish.Db) (s : StagePublish.PublishSnapshot)
+    (r : StagePublish.ConflictResolution) (depth : Nat) (x : StagePublish.Uuid)
+    (h : visible w p g (StagePublish.apply s.stage_id db (StagePublish.plan_publish s r).steps)
+      (depth + 1) x = true) :
+    ∃ row, (StagePublish.apply s.stage_id db (StagePublish.plan_publish s r).steps).item x = some row
+      ∧ (Access.decide p g (viewFacts w (visible w p g
+          (StagePublish.apply s.stage_id db (StagePublish.plan_publish s r).steps) depth) x row)).allowed
+          = true
+      ∧ (viewFacts w (visible w p g
+          (StagePublish.apply s.stage_id db (StagePublish.plan_publish s r).steps) depth) x row).stage
+          = w.stage row.stage := by
+  unfold visible at h
+  split at h
+  · cases h
+  · rename_i row hrow; exact ⟨row, hrow, h, rfl⟩
+
+/-- A publish makes an item visible to someone who did not see it only by moving to Live, or publishing the revision of, that item or one it is seen through, and only one the stage held and the resolution did not skip. -/
+theorem a_publish_shows_only_what_it_publishes (w : Site) (p : Principal) (g : RoleGrants)
+    (db : StagePublish.Db) (s : StagePublish.PublishSnapshot)
+    (r : StagePublish.ConflictResolution) (depth : Nat) (x : StagePublish.Uuid)
+    (before : visible w p g db depth x = false)
+    (after : visible w p g (StagePublish.apply s.stage_id db (StagePublish.plan_publish s r).steps)
+      depth x = true) :
+    ∃ y, SeenThrough w x y ∧ ¬ StagePublish.Skipped s r (StagePublish.rowKey StagePublish.ITEM y)
+      ∧ ((.MoveItem y ∈ (StagePublish.plan_publish s r).steps ∧ ∃ i ∈ s.items, i.id = y)
+        ∨ ∃ q ∈ s.revisions, q.item = y
+          ∧ .PublishRevision y q.revision ∈ (StagePublish.plan_publish s r).steps) := by
+  induction depth generalizing x with
+  | zero => cases after
+  | succ depth ih =>
+    by_cases hm : .MoveItem x ∈ (StagePublish.plan_publish s r).steps
+    · have hi := StagePublish.mem_moved_items.mp (StagePublish.moveItem_mem hm)
+      exact ⟨x, .self x, fun hk => hi.2 (StagePublish.mem_unwritten.mpr hk), .inl ⟨hm, hi.1⟩⟩
+    · by_cases hv : ∃ v, .PublishRevision x v ∈ (StagePublish.plan_publish s r).steps
+      · obtain ⟨v, hv⟩ := hv
+        obtain ⟨q, hq, rfl, rfl⟩ := StagePublish.revision_mem hv
+        have hi := StagePublish.mem_published_revisions.mp hq
+        exact ⟨q.item, .self _, fun hk => hi.2.1 (StagePublish.mem_unwritten.mpr hk),
+          .inr ⟨q, hi.1, rfl, hv⟩⟩
+      · -- the row is as it was: something it is seen through came into view
+        unfold visible at before after
+        split at after
+        · cases after
+        · rename_i row hrow
+          have hdb := StagePublish.item_untouched _ _ _ _ _ hm (fun v e => hv ⟨v, e⟩) hrow
+          rw [hdb] at before
+          simp only at before
+          apply Classical.byContradiction
+          intro hno
+          have through : ∀ y, (w.host x = some y ∨ y ∈ w.users x) →
+              visible w p g (StagePublish.apply s.stage_id db
+                (StagePublish.plan_publish s r).steps) depth y = true →
+              visible w p g db depth y = true := by
+            intro y hy hv'
+            cases hb : visible w p g db depth y with
+            | true => rfl
+            | false =>
+              obtain ⟨z, hz, hrest⟩ := ih y hb hv'
+              refine absurd ⟨z, ?_, hrest⟩ hno
+              rcases hy with hy | hy
+              · exact .host x y z hy hz
+              · exact .user x y z hy hz
+          have := decide_item_access_mono
+            ((viewFacts w (visible w p g db depth) x row).for_principal p g)
+            _ _
+            (((w.host x).map (visible w p g db depth)).getD false)
+            ((w.users x).any (visible w p g db depth)) ?_ ?_ after
+          · unfold Access.decide at before
+            exact absurd this (by rw [Bool.not_eq_true]; exact before)
+          · intro h
+            cases hh : w.host x with
+            | none => rw [hh] at h; cases h
+            | some y => rw [hh] at h; exact through y (.inl hh) h
+          · intro h
+            obtain ⟨y, hy, h⟩ := List.any_eq_true.mp h
+            exact List.any_eq_true.mpr ⟨y, hy, through y (.inr hy) h⟩
+
+/-- An item that a publish leaves on an Internal stage, by a skip or because it is another stage's, stays hidden from the anonymous visitor. -/
+theorem a_publish_never_shows_staged_work_to_anonymous (w : Site) (p : Principal) (g : RoleGrants)
+    (db : StagePublish.Db) (s : StagePublish.PublishSnapshot)
+    (r : StagePublish.ConflictResolution) (depth : Nat) (x : StagePublish.Uuid)
+    (row : StagePublish.ItemRow) (hrow : db.item x = some row) (name : String)
+    (internal : w.stage row.stage = .Found name .Internal) (anon : p.kind = .Anonymous)
+    (hm : .MoveItem x ∉ (StagePublish.plan_publish s r).steps) :
+    visible w p g (StagePublish.apply s.stage_id db (StagePublish.plan_publish s r).steps)
+      depth x = false := by
+  cases depth with
+  | zero => rfl
+  | succ depth =>
+    unfold visible
+    split
+    · rfl
+    · rename_i now hnow
+      have h1 : ((StagePublish.apply s.stage_id db (StagePublish.plan_publish s r).steps).item x).map
+          (·.stage) = some now.stage := by rw [hnow]; rfl
+      rw [StagePublish.item_stage, hrow] at h1
+      have hs : now.stage = row.stage := by
+        rcases (StagePublish.eff_after h1).2 with ⟨h, _⟩ | ⟨_, h, _⟩
+        · simpa using h.symm
+        · exact absurd h hm
+      unfold Access.decide
+      rw [anonymous_never_on_internal_stage]
+      · rfl
+      · simp [anonymous, AccessFacts.for_principal, viewer_of, anon, Principal.bypassesAccess,
+          Principal.isAdmin, Principal.isAdminKind, Principal.isBackground]
+      · simp [AccessFacts.for_principal, viewFacts, hs, internal, stage_is_internal]
 
 end Trovato

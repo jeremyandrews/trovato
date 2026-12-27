@@ -36,8 +36,8 @@ use crate::{TestApp, defer_cleanup};
 /// The domain the sites of [`own_site`] are made under.
 const BASE_DOMAIN: &str = "own-site.invalid";
 
-/// The network host of [`host_app`]; nothing is requested on it.
-const NETWORK_HOST: &str = "network.own-site.invalid";
+/// The network host of [`host_app`].
+pub const NETWORK_HOST: &str = "network.own-site.invalid";
 
 /// The Redis database [`host_app`] keeps its sessions in and reads its cache
 /// generations from. Nothing bumps a generation there: every write in the
@@ -73,6 +73,8 @@ pub fn host_app() -> &'static TestApp {
         std::thread::spawn(move || {
             handle.block_on(TestApp::with_config(|config| {
                 config.redis_url = quiet;
+                // So a site can be given an AI provider key.
+                config.encryption_key = Some(trovato_kernel::config::EncryptionKey::from([7; 32]));
                 config.runtime.tenant_resolution = TenantResolution::Host;
                 config.runtime.network_host = Some(NETWORK_HOST.to_string());
                 config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
@@ -95,7 +97,7 @@ pub struct OwnSite {
 
 /// The tables holding a site's rows that do not go with its `tenant` row,
 /// emptied of the site's rows before it, children first.
-const SITE_ROWS: &[&str] = &[
+pub const SITE_ROWS: &[&str] = &[
     "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     "DELETE FROM tool_proposal WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     "DELETE FROM security_audit_log WHERE actor_id IN (SELECT id FROM users WHERE tenant_id = $1)",

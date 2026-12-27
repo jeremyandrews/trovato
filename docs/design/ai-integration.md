@@ -8,7 +8,7 @@ The design reuses what exists instead of adding a parallel system. A tap that en
 
 ### Configuration
 
-Providers live in `site_config` under `ai_providers`, with the default provider per operation under `ai_defaults`. An administrator edits them at `/admin/system/ai-providers`, which also tests a connection. A provider record holds:
+Providers live in `site_config` under `ai_providers`, with the default provider per operation under `ai_defaults`. An administrator edits them at `/admin/system/ai-providers`, which also tests a connection. Every one of these settings is the current site's own ([One site, one set of AI settings](#one-site-one-set-of-ai-settings)). A provider record holds:
 
 | Field | Meaning |
 |---|---|
@@ -23,6 +23,16 @@ Providers live in `site_config` under `ai_providers`, with the default provider 
 The operations are `chat`, `embedding`, `image_generation`, `speech_to_text`, `text_to_speech` and `moderation`. The kernel sends only chat and embedding. A request for any other operation fails with `ERR_AI_OPERATION_UNSUPPORTED`, so a plugin never gets a plausible answer from the wrong endpoint. Embeddings need the `openai_compatible` protocol, because the kernel posts them to `{base_url}/embeddings`.
 
 A request names a provider, or takes the default for its operation. A request may override the model.
+
+### One site, one set of AI settings
+
+A standalone site has one set of AI settings. A network has one for its own host and one for each hosted site, and none falls back to another: `ai_providers`, `ai_defaults`, `ai_timeouts`, `ai_token_budgets`, `ai_pricing`, `ai_chat_config`, `ai_assistant_config`, `ai_profile` and `ai_switch` are read with `SiteConfig::get_own_here` and written with `SiteConfig::set_here`. A hosted site with no enabled provider of its own has no AI: nothing is sent for it, its AI pages say so in one line with a link to add a provider, and no AI control is offered elsewhere. It is never served by the network's provider.
+
+`AiProviderService::resolve_provider` is the one place a provider is chosen. A provider id that belongs to another site, or to the network, is not found there, in the forms and in a plugin's `ai-request`. The switch, the provider hosts a plugin's own HTTP calls are kept from, the profile, the circuit breakers and a site's requests per minute are all kept by site, so one site's failing provider never stops another's.
+
+**Which site a call is for** comes from the scope the work runs in (`tenant_scope`): the host of a request, the site a queue job, timer, batch or export was made on, and for `tap_cron` the site whose turn it is. Work done with no scope, such as a network wide command, that writes a hosted site's item runs that item's plugin taps in the item's own site.
+
+**A hosted site's provider has a stored key only.** The environment is the operator's, so a site's provider that names a variable is refused on the form, by a config import and by `SiteConfig` itself, and a row written past all three is not used. Its address must be `https`, checked when it is saved and again before each send.
 
 ### Keys never leave the kernel
 
@@ -78,7 +88,11 @@ After authorization the host resolves the provider (`ERR_AI_NO_PROVIDER` when no
 
 ## Permissions
 
-The kernel declares these permissions: `use ai` (the base permission for any AI operation), `use ai chat`, `use ai assistant`, `use ai embeddings`, `use ai image generation`, `configure ai` (providers, defaults, budgets, chat and assistant settings) and `view ai usage` (the usage dashboard). `use ai assistant` composes with `use ai` and with the scope's own permission. All three are required, and an administrator passes without them. A migration grants `use ai` to the roles that may search, so an ordinary visitor gets search expansion and summaries.
+The kernel declares these permissions: `use ai` (the base permission for any AI operation), `use ai chat`, `use ai assistant`, `use ai embeddings`, `use ai image generation`, `configure ai` (providers, defaults, budgets, chat and assistant settings) and `view ai usage` (the usage dashboard). `use ai assistant` composes with `use ai` and with the scope's own permission. All three are required, and an administrator passes without them. A migration grants `use ai` to the roles that may search, so an ordinary visitor gets search expansion and summaries on a standalone site and on the network's own host.
+
+On a hosted site `use ai`, `configure ai` and `view ai usage` come from the site's own roles alone (`SITE_CHOSEN_PERMISSIONS`). Its administrators hold them. Everybody else, visitors included, holds them once the site's owner ticks them on the site's Permissions page. A grant of the network's roles does not reach a site, and a new site's roles do not start with them.
+
+A text format's permission is `use <format>`, so no new format may take a name that would make it a permission of the kernel's (`ai`, `stages`). A format that had such a name already is granted by `use text format <name>` instead.
 
 ## Budgets and pricing
 
@@ -91,7 +105,7 @@ The kernel declares these permissions: `use ai` (the base permission for any AI 
 
 Prices live in `site_config` under `ai_pricing`, per model, per 1,000 input and output tokens. No price is built in. A model with no price is logged with no cost, and the log warns once per call so a currency cap that reads zero can be explained. The cost is priced on the model that was requested, because a provider may report a dated alias. `/admin/system/ai-budgets` shows usage by provider and by user and edits the budgets and the per user overrides (`view ai usage` to read, `configure ai` to change).
 
-The `ai_usage_log` table records the person (null for background and kernel calls, the nil id for an anonymous visitor), the calling plugin or `kernel_*` source, the provider, operation, model, prompt, completion and total tokens, latency, finish reason, status, a denial reason and the cost estimate.
+The `ai_usage_log` table records the site the call was made for (`tenant_id`, the network's for work of its own), the person (null for background and kernel calls, the nil id for an anonymous visitor), the calling plugin or `kernel_*` source, the provider, operation, model, prompt, completion and total tokens, latency, finish reason, status, a denial reason and the cost estimate. Every usage report and every budget reads the current site's rows alone, so a site's limits count that site's calls and the network's reports show the network's own.
 
 ## What the kernel builds on it
 
@@ -221,11 +235,14 @@ The `SemanticSimilarity` filter in a gather embeds its text, runs a similarity s
 
 - **Kernel, not plugin, for providers and keys.** The key and the budget are security and cost controls. A WASM plugin that held them could leak or exceed them.
 - **One send path.** Before it existed, each feature carried its own request builder and parser, and they disagreed on details such as token counts and tool calls.
-- **Keys sealed, in a table of their own.** A database copy carries a key only in a form that `ENCRYPTION_KEY` opens, and a config export carries none. An environment variable still works, for an operator who keeps secrets out of the database altogether.
+- **Keys sealed, in a table of their own.** A database copy carries a key only in a form that `ENCRYPTION_KEY` opens, and a config export carries none. An environment variable still works off a hosted site, for an operator who keeps secrets out of the database altogether.
+- **Each site pays for its own AI.** A hosted site spends its own key or none. Sharing the network's would let one site's visitors spend another owner's money, with no limit between them.
 - **MCP as its own binary.** MCP exposes Trovato to outside AI tools. It shares the tool registry and the access rules of the user whose token it holds, and needs no plugin.
 - **Humans apply changes.** A model proposes. A person applies. The AI Assistant enforces this in the route structure, and field rules run only inside a save a person made.
 
 ## Not built yet
+
+A network cannot provide AI to its sites. That needs a spending limit for each site first.
 
 An approximate vector index for large corpora has a ROADMAP.md entry ("An approximate vector index"). Until then, similarity search compares vectors exactly.
 
@@ -234,7 +251,7 @@ An approximate vector index for large corpora has a ROADMAP.md entry ("An approx
 
 Set `TROVATO_AI=off` on every kernel and MCP process for an operator restriction. Restart those processes to apply it. Unset or `on` allows site settings to control AI. For a selective restriction use `TROVATO_AI=off:generation,assistant`.
 
-Run `trovato ai off --reason "Incident investigation"` for an emergency stop across the site. Add `--feature search` to stop one feature. The feature names are `visitor_chat`, `assistant`, `generation`, `search` and `external_agents`. Operator restrictions take precedence over the emergency setting, which takes precedence over individual feature settings. Inspect the result with `trovato ai status`. Clear the emergency setting with `trovato ai on` or clear one feature setting with `trovato ai on --feature search`.
+Run `trovato ai off --reason "Incident investigation"` for an emergency stop across the site. Add `--feature search` to stop one feature. The feature names are `visitor_chat`, `assistant`, `generation`, `search` and `external_agents`. Operator restrictions take precedence over the emergency setting, which takes precedence over individual feature settings. On a network `trovato ai` sets the network's switch, which stands above every hosted site's own: the order is `TROVATO_AI`, the network's switch, the site's. A site's owner can turn AI off for their site and cannot turn on what the network turned off, and the site is told that the network did it but not who or why. When the network's switch cannot be read, every site refuses. Inspect the result with `trovato ai status`. Clear the emergency setting with `trovato ai on` or clear one feature setting with `trovato ai on --feature search`.
 
 An administrator holding `configure ai` can do the same from the browser at **Extend, AI on and off** (`/admin/system/ai`). The page shows the current state first. **Turn off all AI** asks for a reason, then for confirmation on a second page, so turning everything off is two clicks and works without JavaScript; while it is off the page offers **Turn AI back on** and shows the stored reason. Below that, each feature has its own switch with a sentence on what it covers, and turning one off also asks for a reason. The last ten switch changes are listed at the foot of the page. Every change made there writes the same `ai_switch` entry to the system log as `trovato ai`, with the person's name as the one who changed it. While `TROVATO_AI` turns AI off the page explains that the setting belongs to the server and offers no switch for what it covers, and a change posted anyway is refused with HTTP 409.
 

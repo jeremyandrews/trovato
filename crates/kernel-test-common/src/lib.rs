@@ -17,6 +17,7 @@
 
 #![allow(dead_code)]
 
+pub mod ai_stub;
 pub mod background_flood;
 pub mod comments;
 pub mod import_fixture;
