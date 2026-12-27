@@ -1067,6 +1067,25 @@ async fn import_set(
             entities.iter().collect()
         };
 
+        // The menu links of a set are saved together: only the tree they leave
+        // has to be one, not each step on the way to it.
+        let mut menu_links: HashMap<String, Result<()>> = HashMap::new();
+        if entity_type == entity_types::MENU_LINK {
+            let links: Vec<&MenuLink> = ordered.iter().filter_map(|pe| menu_link_of(pe)).collect();
+            match storage.save_menu_links(&links).await {
+                Ok(saved) => menu_links.extend(links.iter().map(|l| l.id.to_string()).zip(saved)),
+                Err(e) => {
+                    for pe in &ordered {
+                        failures.push(ConfigImportFailure {
+                            filename: pe.filename.clone(),
+                            error: format!("failed to save: {e:#}"),
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
         let mut count = 0usize;
         let mut saved_items = Vec::new();
 
@@ -1094,7 +1113,11 @@ async fn import_set(
             } else {
                 None
             };
-            if let Err(e) = storage.save(&pe.entity).await {
+            let result = match menu_links.remove(&pe.entity.id()) {
+                Some(result) => result,
+                None => storage.save(&pe.entity).await,
+            };
+            if let Err(e) = result {
                 failures.push(ConfigImportFailure {
                     filename: pe.filename.clone(),
                     error: format!("failed to save: {e:#}"),
@@ -3379,18 +3402,18 @@ fn menu_link_of(pe: &ParsedEntity) -> Option<&MenuLink> {
     }
 }
 
-/// Resolve every menu link's declared parent, and reject a parent chain that
-/// loops.
+/// Resolve every menu link's declared parent, and refuse a parent chain that
+/// loops and a parent on another stage.
 ///
-/// Without this, a missing parent surfaces as a foreign-key rejection partway
+/// Without this, a missing parent surfaces as a foreign key refusal partway
 /// through the save pass, reported against whichever file happened to be saved
-/// first, and a cycle has no natural error at all: the foreign key permits one,
-/// so the tree would import and then be unrenderable.
+/// first, and a loop or a parent on another stage as one refusal of the whole
+/// group by the `menu_link_parent` trigger, naming a link and no file.
 ///
-/// The walk stops when the chain leaves the import set. A link whose parent is
-/// already a row is rooted in the database's own tree, which every path that
-/// writes it keeps acyclic, so following it further would not tell us anything
-/// this pass could act on.
+/// The tree checked is the one the import leaves: a link in the set as its file
+/// has it, any other as it is stored. A chain that leaves the set is followed
+/// through the stored links, since one of those may hang under a link the set
+/// moves (B400f).
 async fn validate_menu_link_parents(
     storage: &dyn ConfigStorage,
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
@@ -3400,10 +3423,12 @@ async fn validate_menu_link_parents(
         return;
     };
 
-    let by_id: HashMap<Uuid, &MenuLink> = links
+    // Each link's parent and stage: the set's now, the stored ones as they are
+    // come to, `None` for a link that is nowhere.
+    let mut tree: HashMap<Uuid, Option<(Option<Uuid>, Uuid)>> = links
         .iter()
         .filter_map(menu_link_of)
-        .map(|link| (link.id, link))
+        .map(|link| (link.id, Some((link.parent_id, link.stage_id))))
         .collect();
 
     for pe in links {
@@ -3413,53 +3438,58 @@ async fn validate_menu_link_parents(
         let Some(parent_id) = link.parent_id else {
             continue;
         };
-
-        if parent_id == link.id {
+        let mut fail = |error: String| {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),
-                error: "menu link references itself as parent".to_string(),
+                error,
             });
+        };
+
+        if parent_id == link.id {
+            fail("menu link references itself as parent".to_string());
             continue;
         }
 
-        if !by_id.contains_key(&parent_id) {
-            match storage
-                .load(entity_types::MENU_LINK, &parent_id.to_string())
-                .await
-            {
-                Ok(Some(_)) => {}
-                Ok(None) => failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: format!(
-                        "parent menu link {parent_id} not found in import set or database"
-                    ),
-                }),
-                Err(e) => failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: format!("failed to verify parent menu link {parent_id}: {e:#}"),
-                }),
-            }
-            continue;
-        }
-
-        // Walk up within the set. Revisiting an id means the chain loops.
+        // Walk up. Coming to a link twice means the chain loops.
         let mut seen: HashSet<Uuid> = HashSet::from([link.id]);
-        let mut cursor = parent_id;
-        loop {
-            if !seen.insert(cursor) {
-                failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: format!(
-                        "menu link {} is its own ancestor: the parent chain forms a cycle",
-                        link.id
-                    ),
-                });
+        let mut cursor = Some(parent_id);
+        while let Some(id) = cursor {
+            if !seen.insert(id) {
+                fail(format!(
+                    "menu link {} is its own ancestor or under one that is: the parent chain \
+                     forms a cycle",
+                    link.id
+                ));
                 break;
             }
-            match by_id.get(&cursor).and_then(|parent| parent.parent_id) {
-                Some(next) => cursor = next,
-                None => break,
+            if let std::collections::hash_map::Entry::Vacant(unread) = tree.entry(id) {
+                match storage.load(entity_types::MENU_LINK, &id.to_string()).await {
+                    Ok(Some(ConfigEntity::MenuLink(stored))) => {
+                        unread.insert(Some((stored.parent_id, stored.stage_id)));
+                    }
+                    Ok(_) => {
+                        unread.insert(None);
+                    }
+                    Err(e) => {
+                        fail(format!("failed to verify parent menu link {id}: {e:#}"));
+                        break;
+                    }
+                }
             }
+            let Some((above, stage)) = tree.get(&id).copied().flatten() else {
+                fail(format!(
+                    "parent menu link {id} not found in import set or database"
+                ));
+                break;
+            };
+            if id == parent_id && !crate::models::menu_link::may_hang_under(link.stage_id, stage) {
+                fail(format!(
+                    "parent menu link {id} is on another stage: a parent must be on Live or on \
+                     the link's own stage"
+                ));
+                break;
+            }
+            cursor = above;
         }
     }
 }

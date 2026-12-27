@@ -230,11 +230,12 @@ pub(crate) async fn restore_entries(
     for (link, parent) in parents {
         sqlx::query(
             "UPDATE menu_link SET parent_id = $2 WHERE id = $1 AND stage_id = $3 \
-             AND EXISTS (SELECT 1 FROM menu_link p WHERE p.id = $2)",
+             AND EXISTS (SELECT 1 FROM menu_link p WHERE p.id = $2 AND p.stage_id IN ($3, $4))",
         )
         .bind(link)
         .bind(parent)
         .bind(target.stage_id)
+        .bind(crate::models::stage::LIVE_STAGE_ID)
         .execute(&mut *conn)
         .await
         .context("failed to hang a restored menu link under its parent")?;
@@ -722,8 +723,38 @@ async fn insert_row(
     Ok(())
 }
 
-/// Insert menu link rows on `target`'s stage, parents before children; a
-/// parent that is nowhere any more leaves the link at the top level.
+/// The nearest link from `parent` upwards that a link of `stage` may hang
+/// under: one on Live or on `stage` itself. `None` when there is none, or
+/// `parent` is gone.
+async fn nearest_parent(
+    conn: &mut PgConnection,
+    parent: Uuid,
+    stage: Uuid,
+) -> Result<Option<Uuid>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut at = Some(parent);
+    while let Some(id) = at.filter(|id| seen.insert(*id)) {
+        let row: Option<(Option<Uuid>, Uuid)> =
+            sqlx::query_as("SELECT parent_id, stage_id FROM menu_link WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await
+                .context("failed to find a restored menu link's parent")?;
+        let Some((above, on)) = row else {
+            return Ok(None);
+        };
+        if crate::models::menu_link::may_hang_under(stage, on) {
+            return Ok(Some(id));
+        }
+        at = above;
+    }
+    Ok(None)
+}
+
+/// Insert menu link rows on `target`'s stage, parents before children. A
+/// parent that is nowhere any more leaves the link at the top level, and one on
+/// another stage leaves it under that link's nearest ancestor on Live or the
+/// target ([`nearest_parent`]).
 async fn insert_links(
     conn: &mut PgConnection,
     target: &RestoreTarget,
@@ -747,17 +778,14 @@ async fn insert_links(
             if let Some(p) = parent
                 && !ids.contains(&p)
             {
-                let exists: bool =
-                    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM menu_link WHERE id = $1)")
-                        .bind(p)
-                        .fetch_one(&mut *conn)
-                        .await
-                        .context("failed to find a restored menu link's parent")?;
+                let hangs = nearest_parent(conn, p, target.stage_id).await?;
                 let own = uuid_at(&link, "id");
-                if !exists && let Some(object) = link.as_object_mut() {
-                    // At the top level for now: another entry may put the
+                if hangs != Some(p)
+                    && let Some(object) = link.as_object_mut()
+                {
+                    // Under this one for now: another entry may put the
                     // parent back, and then it hangs under it again.
-                    object.insert("parent_id".to_string(), Value::Null);
+                    object.insert("parent_id".to_string(), json!(hangs));
                     if let (Some(own), Ok(mut parents)) = (own, target.parents.lock()) {
                         parents.push((own, p));
                     }

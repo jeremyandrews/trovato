@@ -119,17 +119,17 @@ pub enum ConflictType {
     },
     /// A staged alias or menu link points at something that will not be on
     /// Live after the publish (an item on another stage, or nowhere, or an
-    /// alias held back itself). It stays on its stage, whatever the
-    /// resolution, so Live never gets a reference to nothing.
+    /// alias held back itself), or a staged menu link hangs under one that will
+    /// not be. It stays on its stage, whatever the resolution, so Live never
+    /// gets a reference to nothing.
     MissingTarget {
-        /// The path it points at.
+        /// The path it points at, or its parent link as `menu_link:{id}`.
         target: String,
     },
-    /// A deletion the publish holds back, whatever its own resolution: a
-    /// Live URL alias or menu link the resolution skips leads to what it
-    /// would delete, so deleting it would take that row away or leave it
-    /// leading nowhere (B400f). It stays on Live, and the deletion on its
-    /// stage.
+    /// The deletion of an item the publish holds back, whatever its own
+    /// resolution: a Live URL alias or menu link the resolution skips leads to
+    /// the item, so deleting it would take that row away (B400f). The item stays
+    /// on Live, and the deletion on its stage.
     NeededBySkipped {
         /// The skipped rows, as `entity_type:entity_id`.
         rows: Vec<String>,
@@ -687,6 +687,10 @@ impl StageService {
 /// A row the target already has (the same alias, or the same menu path) fails
 /// the statement on its unique constraint, which rolls back the transaction
 /// rather than overwriting the target's row.
+///
+/// A menu link's parent is on Live or on the link's own stage, so a moved link
+/// whose parent stays behind, and a link left behind under a moved one, hang
+/// under their nearest ancestor there (`MenuLink::rehang_in`).
 pub async fn move_dependents(
     tx: &mut Transaction<'_, Postgres>,
     source: Uuid,
@@ -706,18 +710,20 @@ pub async fn move_dependents(
     .context("failed to move url aliases to the target stage")?;
     debug!(rows = %aliases.rows_affected(), target = %target, "moved url_alias");
 
-    let menus = sqlx::query(
-        "UPDATE menu_link SET stage_id = $1 WHERE stage_id = $2 AND ($3::text IS NULL OR path = $3)",
+    let menus: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE menu_link SET stage_id = $1 WHERE stage_id = $2 AND ($3::text IS NULL OR path = $3) \
+         RETURNING id",
     )
     .bind(target)
     .bind(source)
     .bind(path.as_deref())
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
     .context("failed to move menu links to the target stage")?;
-    debug!(rows = %menus.rows_affected(), target = %target, "moved menu_link");
+    debug!(rows = %menus.len(), target = %target, "moved menu_link");
+    crate::models::MenuLink::rehang_in(tx, &menus).await?;
 
-    Ok((aliases.rows_affected() + menus.rows_affected()) as i64)
+    Ok(aliases.rows_affected() as i64 + menus.len() as i64)
 }
 
 impl std::fmt::Debug for StageService {

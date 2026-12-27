@@ -2267,7 +2267,10 @@ impl DirectConfigStorage {
         Ok(row.map(ConfigEntity::MenuLink))
     }
 
-    async fn save_menu_link(&self, link: &crate::models::MenuLink) -> Result<()> {
+    async fn save_menu_link(
+        conn: &mut sqlx::PgConnection,
+        link: &crate::models::MenuLink,
+    ) -> Result<()> {
         // Every column the config file declares is bound. The four that used to
         // be left to their defaults — `parent_id`, `hidden`, `plugin` and
         // `stage_id` — are what a menu is made of: without `parent_id` a tree
@@ -2302,7 +2305,7 @@ impl DirectConfigStorage {
         .bind(link.changed)
         .bind(crate::tenant_scope::write_tenant())
         .bind(crate::tenant_scope::site_host_tenant().is_some())
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .context("failed to save menu link")?;
         held_elsewhere(saved, "menu link", &link.id.to_string())
@@ -2409,7 +2412,10 @@ impl ConfigStorage for DirectConfigStorage {
             ConfigEntity::Stage(s) => self.save_stage(s).await,
             ConfigEntity::Tile(t) => self.save_tile(t).await,
             ConfigEntity::Menu(m) => m.save(&self.pool).await,
-            ConfigEntity::MenuLink(m) => self.save_menu_link(m).await,
+            ConfigEntity::MenuLink(m) => match self.pool.acquire().await {
+                Ok(mut conn) => Self::save_menu_link(&mut conn, m).await,
+                Err(e) => Err(e).context("failed to save menu link"),
+            },
             ConfigEntity::TextFormat(f) => {
                 let saved = crate::content::text_format::save(&self.pool, f).await;
                 if saved.is_ok() {
@@ -2427,6 +2433,33 @@ impl ConfigStorage for DirectConfigStorage {
             crate::menu::invalidate_config_menus();
         }
         saved
+    }
+
+    async fn save_menu_links(&self, links: &[&crate::models::MenuLink]) -> Result<Vec<Result<()>>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start saving menu links")?;
+        let mut saved = Vec::with_capacity(links.len());
+        for link in links {
+            // A savepoint each, so a refused link leaves the others.
+            let mut one = sqlx::Acquire::begin(&mut tx)
+                .await
+                .context("failed to start saving a menu link")?;
+            let result = Self::save_menu_link(&mut one, link).await;
+            match result {
+                Ok(()) => one.commit().await.context("failed to save a menu link")?,
+                Err(_) => one
+                    .rollback()
+                    .await
+                    .context("failed to leave a menu link")?,
+            }
+            saved.push(result);
+        }
+        tx.commit().await.context("failed to save the menu links")?;
+        crate::menu::invalidate_config_menus();
+        Ok(saved)
     }
 
     async fn delete(&self, entity_type: &str, id: &str) -> Result<bool> {

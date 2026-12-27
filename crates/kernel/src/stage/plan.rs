@@ -23,11 +23,13 @@
 //!   That holds for a Live alias or menu link too (B400f): when the resolution
 //!   skips one, the deletion of the item it leads to is held back and
 //!   reported ([`ConflictType::NeededBySkipped`]) and the item is planned as
-//!   skipped, because deleting the item would take the row with it. The
-//!   stage's own deletion of an alias a skipped menu link goes through to
-//!   that item is held the same way. A deletion the stage recorded of another
-//!   alias or link of a skipped item is a request of its own, not a
-//!   dependent: it runs unless that row is skipped.
+//!   skipped, because deleting the item would take the row with it.
+//!   And an item whose deletion is skipped or held keeps every alias and menu
+//!   link its deletion would have taken, the ones the stage deletes in records
+//!   of their own among them.
+//! - A menu link reaches Live only at the top level or under a link that is on
+//!   Live by then: one whose parent stays on the stage, is on another stage or
+//!   hangs in a loop is held and reported, with what hangs under it.
 //! - Every staged or deleted entity also touched by another stage, or changed
 //!   on Live after it was staged, is reported as a conflict.
 //! - Every step names an entity of the stage: a staged entity, a pending
@@ -116,6 +118,25 @@ pub struct StagedMenuLink {
     /// before rows named their site, which matches any site.
     #[serde(default)]
     pub tenant: Option<Uuid>,
+}
+
+/// A menu link above one the stage holds that is not on the stage itself: a
+/// staged link's parent on Live, that link's own parent, and so on up. The
+/// database keeps every parent on Live or on the link's own stage (the
+/// `menu_link_parent` trigger), so `live` is false only for data from before
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentLink {
+    /// Menu link id.
+    pub id: Uuid,
+    /// Its own parent link, if any.
+    #[serde(default)]
+    pub parent: Option<Uuid>,
+    /// Whether it is on Live.
+    pub live: bool,
+    /// Its title, for the report.
+    #[serde(default)]
+    pub title: String,
 }
 
 /// A deletion the stage recorded (`stage_deletion`).
@@ -346,6 +367,10 @@ pub struct PublishSnapshot {
     /// The stage's pending revisions of existing items (B441).
     #[serde(default)]
     pub revisions: Vec<PendingRevision>,
+    /// The menu links above the staged ones that are not on the stage. A
+    /// parent in neither list is taken to be nowhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<ParentLink>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -965,16 +990,14 @@ fn alias_skipped(skipped: &BTreeSet<(String, String)>, alias: &str) -> bool {
     skipped.contains(&(URL_ALIAS.to_string(), alias.to_string()))
 }
 
-/// The deletions the publish holds back because a skipped Live row needs
-/// what they delete (B400f), each as the conflict that reports it.
+/// The item deletions the publish holds back because a skipped Live row needs
+/// the item (B400f), each as the conflict that reports it.
 ///
 /// An item the stage deletes is needed when its delete would take a Live
 /// alias or menu link in `skipped` with it ([`cascade_of_deletions`]): an
-/// alias to it, a menu link to it, or a menu link to one of its aliases. A
-/// Live alias of such an item that the stage deletes itself is needed when a
-/// skipped menu link goes through it. `skipped` holds what the resolution
-/// skips of the snapshot's own conflicts; under Cancel it is empty, and so is
-/// this.
+/// alias to it, a menu link to it, or a menu link to one of its aliases.
+/// `skipped` holds what the resolution skips of the snapshot's own conflicts;
+/// under Cancel it is empty, and so is this.
 fn needed_by_skipped(
     snapshot: &PublishSnapshot,
     skipped: &BTreeSet<(String, String)>,
@@ -989,30 +1012,21 @@ fn needed_by_skipped(
         .map(|a| a.id)
         .filter(|id| skips(URL_ALIAS, *id))
         .collect();
-    let skipped_links: Vec<&LiveMenuLink> = snapshot
+    let skipped_links: BTreeSet<Uuid> = snapshot
         .live
         .menu_links
         .iter()
-        .filter(|l| skips(MENU_LINK, l.id))
+        .map(|l| l.id)
+        .filter(|id| skips(MENU_LINK, *id))
         .collect();
     if skipped_aliases.is_empty() && skipped_links.is_empty() {
         return Vec::new();
     }
-    let deleted_aliases: BTreeSet<Uuid> = snapshot
-        .deletions
-        .iter()
-        .filter_map(|d| match d {
-            Deletion::UrlAlias { id, .. } => Some(*id),
-            _ => None,
-        })
-        .collect();
-
-    let mut items = Vec::new();
-    let mut aliases: BTreeMap<Uuid, ConflictInfo> = BTreeMap::new();
     let deleted: BTreeSet<Uuid> = item_deletions(snapshot)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
+    let mut needed = Vec::new();
     for item in deleted {
         let (takes_aliases, takes_links) =
             cascade_of_deletions(snapshot, skipped, &BTreeSet::from([item]));
@@ -1021,49 +1035,44 @@ fn needed_by_skipped(
             .map(|id| format!("{URL_ALIAS}:{id}"))
             .collect();
         rows.extend(
-            skipped_links
-                .iter()
-                .filter(|l| takes_links.contains(&l.id))
-                .map(|l| format!("{MENU_LINK}:{}", l.id)),
+            takes_links
+                .intersection(&skipped_links)
+                .map(|id| format!("{MENU_LINK}:{id}")),
         );
-        if rows.is_empty() {
-            continue;
-        }
-        rows.sort();
-        rows.dedup();
-        items.push(labelled(
-            item,
-            live_items.get(&item).map_or("", |l| l.title.as_str()),
-            ConflictType::NeededBySkipped { rows },
-        ));
-        // The aliases of the item the kept links go through.
-        for alias in &snapshot.live.aliases {
-            if item_of_path(&alias.source) != Some(item) || !deleted_aliases.contains(&alias.id) {
-                continue;
-            }
-            let mut rows: Vec<String> = skipped_links
-                .iter()
-                .filter(|l| l.path == alias.alias && same_site(alias.tenant, l.tenant))
-                .map(|l| format!("{MENU_LINK}:{}", l.id))
-                .collect();
-            if rows.is_empty() {
-                continue;
-            }
-            rows.sort();
-            rows.dedup();
-            aliases.insert(
-                alias.id,
-                ConflictInfo::new(
-                    URL_ALIAS,
-                    alias.id.to_string(),
-                    ConflictType::NeededBySkipped { rows },
-                )
-                .with_label(format!("URL alias: {}", alias.alias)),
-            );
+        if !rows.is_empty() {
+            needed.push(labelled(
+                item,
+                live_items.get(&item).map_or("", |l| l.title.as_str()),
+                ConflictType::NeededBySkipped { rows },
+            ));
         }
     }
-    items.extend(aliases.into_values());
-    items
+    needed
+}
+
+/// The Live aliases and menu links that stay because an item stays (B400f):
+/// what deleting each item of `kept` would have taken with it, with that item.
+/// `kept` are items whose deletion the stage recorded and the publish does not
+/// carry out, so a deletion the stage recorded of one of these rows is not
+/// carried out either.
+pub fn rows_of_kept_items(
+    snapshot: &PublishSnapshot,
+    skipped: &BTreeSet<(String, String)>,
+    kept: &BTreeSet<Uuid>,
+) -> BTreeMap<(&'static str, Uuid), Uuid> {
+    let live_aliases: BTreeSet<Uuid> = snapshot.live.aliases.iter().map(|a| a.id).collect();
+    let live_links: BTreeSet<Uuid> = snapshot.live.menu_links.iter().map(|l| l.id).collect();
+    let mut rows = BTreeMap::new();
+    for item in kept {
+        let (aliases, links) = cascade_of_deletions(snapshot, skipped, &BTreeSet::from([*item]));
+        for id in aliases.intersection(&live_aliases) {
+            rows.entry((URL_ALIAS, *id)).or_insert(*item);
+        }
+        for id in links.intersection(&live_links) {
+            rows.entry((MENU_LINK, *id)).or_insert(*item);
+        }
+    }
+    rows
 }
 
 // ── References ──────────────────────────────────────────────────────────────
@@ -1264,7 +1273,7 @@ fn alias_fate(
     }
 }
 
-/// Whether a staged menu link moves, leaving its parent aside. It depends on
+/// Whether a staged menu link moves, leaving its parent aside ([`LinkTree`]). It depends on
 /// its item, and on any staged alias whose path it links to.
 fn menu_link_fate(
     link: &StagedMenuLink,
@@ -1288,88 +1297,112 @@ fn menu_link_fate(
     }
 }
 
-/// The staged link a staged menu link will hang under once the plan's
-/// deletes have run: its parent, or, past a deleted staged parent, that
-/// parent's own parent (`MenuLink::delete_in` promotes children so). `None`
-/// when it hangs under no staged link.
-fn staged_parent(
-    link: &StagedMenuLink,
-    links: &HashMap<Uuid, &StagedMenuLink>,
-    deleted: &BTreeSet<Uuid>,
-) -> Option<Uuid> {
-    let mut parent = link.parent;
-    // At most one step per staged link, so a cycle in bad data still ends.
-    for _ in 0..=links.len() {
-        let id = parent?;
-        let row = links.get(&id)?;
-        if !deleted.contains(&id) {
-            return Some(id);
-        }
-        parent = row.parent;
-    }
-    None
+/// What a staged menu link hangs under once the plan's deletes have run: its
+/// parent, or, past deleted ones, the nearest link above them
+/// (`MenuLink::delete_in` promotes children so).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Above {
+    /// Nothing: it is at the top level.
+    Top,
+    /// A link on Live.
+    Live,
+    /// A staged link, which has to move first.
+    Staged(Uuid),
+    /// A link that is neither on Live nor on the stage.
+    Elsewhere(Uuid),
 }
 
-/// The fate of every staged menu link not deleted: its own, or its staged
-/// parent's when that does not move (a child never reaches Live under a
-/// parent left on the stage). `None` means it moves.
-fn menu_link_fates(
-    snapshot: &PublishSnapshot,
-    skipped: &BTreeSet<(String, String)>,
-    live_after: &BTreeSet<Uuid>,
-    unmoved_aliases: &BTreeMap<String, Unmoved>,
-    deleted: &BTreeSet<Uuid>,
-) -> BTreeMap<Uuid, Option<Unmoved>> {
-    let links: HashMap<Uuid, &StagedMenuLink> =
-        snapshot.menu_links.iter().map(|l| (l.id, l)).collect();
-    let mut fates: BTreeMap<Uuid, Option<Unmoved>> = snapshot
-        .menu_links
-        .iter()
-        .filter(|l| !deleted.contains(&l.id))
-        .map(|l| {
-            (
-                l.id,
-                menu_link_fate(l, skipped, live_after, unmoved_aliases),
-            )
-        })
-        .collect();
-    // Pass a parent's fate down one level per round.
-    for _ in 0..=fates.len() {
-        let mut changed = false;
-        for link in &snapshot.menu_links {
-            if fates.get(&link.id) != Some(&None) {
-                continue;
-            }
-            let inherited =
-                staged_parent(link, &links, deleted).and_then(|p| fates.get(&p).copied().flatten());
-            if let Some(fate) = inherited {
-                fates.insert(link.id, Some(fate));
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    fates
+/// The menu links a staged one can hang under.
+struct LinkTree<'a> {
+    /// The stage's links.
+    staged: HashMap<Uuid, &'a StagedMenuLink>,
+    /// The links above them that are not on the stage.
+    outside: HashMap<Uuid, &'a ParentLink>,
+    /// The links the plan deletes.
+    deleted: &'a BTreeSet<Uuid>,
 }
 
-/// How many moved staged links a link hangs under, so parents move first.
-fn menu_link_depth(
-    link: &StagedMenuLink,
-    links: &HashMap<Uuid, &StagedMenuLink>,
-    deleted: &BTreeSet<Uuid>,
-) -> usize {
-    let mut depth = 0;
-    let mut current = link;
-    while depth < links.len() {
-        let Some(parent) = staged_parent(current, links, deleted) else {
-            break;
+impl<'a> LinkTree<'a> {
+    fn of(snapshot: &'a PublishSnapshot, deleted: &'a BTreeSet<Uuid>) -> Self {
+        Self {
+            staged: snapshot.menu_links.iter().map(|l| (l.id, l)).collect(),
+            outside: snapshot.parents.iter().map(|l| (l.id, l)).collect(),
+            deleted,
+        }
+    }
+
+    /// What `link` hangs under after the deletes.
+    fn above(&self, link: &StagedMenuLink) -> Above {
+        let mut parent = link.parent;
+        // At most one step per link, so a loop in old data still ends: when
+        // every link of it is deleted, nothing of it is left to hang under.
+        for _ in 0..=self.staged.len() + self.outside.len() {
+            let Some(id) = parent else {
+                return Above::Top;
+            };
+            let deleted = self.deleted.contains(&id);
+            parent = match (self.staged.get(&id), self.outside.get(&id)) {
+                (Some(row), _) if deleted => row.parent,
+                (Some(_), _) => return Above::Staged(id),
+                (None, Some(row)) if deleted => row.parent,
+                (None, Some(row)) if row.live => return Above::Live,
+                _ => return Above::Elsewhere(id),
+            };
+        }
+        Above::Top
+    }
+
+    /// The links of `own` that move, parents before children: each whose own
+    /// fate is to move, once what it hangs under is on Live. Links that become
+    /// ready together move in the order of their ids. What is left hangs, at
+    /// some height, under a link that does not move, one that is elsewhere, or
+    /// itself.
+    fn moves(&self, own: &BTreeMap<Uuid, Option<Unmoved>>) -> Vec<Uuid> {
+        let mut moved: Vec<Uuid> = Vec::new();
+        let mut on_live: BTreeSet<Uuid> = BTreeSet::new();
+        loop {
+            let ready: Vec<Uuid> = own
+                .iter()
+                .filter(|(id, fate)| fate.is_none() && !on_live.contains(id))
+                .map(|(id, _)| *id)
+                .filter(|id| match self.above(self.staged[id]) {
+                    Above::Top | Above::Live => true,
+                    Above::Staged(parent) => on_live.contains(&parent),
+                    Above::Elsewhere(_) => false,
+                })
+                .collect();
+            if ready.is_empty() {
+                return moved;
+            }
+            on_live.extend(&ready);
+            moved.extend(ready);
+        }
+    }
+
+    /// Why a link that does not move for its own sake does not: `None` when
+    /// what it hangs under, however far up, is skipped; else the link it hangs
+    /// under, which will not be on Live.
+    fn held_under(
+        &self,
+        link: &StagedMenuLink,
+        own: &BTreeMap<Uuid, Option<Unmoved>>,
+    ) -> Option<Uuid> {
+        let (Above::Staged(parent) | Above::Elsewhere(parent)) = self.above(link) else {
+            return None;
         };
-        depth += 1;
-        current = links[&parent];
+        let mut at = link;
+        for _ in 0..=self.staged.len() {
+            let Above::Staged(up) = self.above(at) else {
+                break;
+            };
+            match own.get(&up) {
+                Some(Some(Unmoved::Skipped)) => return None,
+                Some(None) => at = self.staged[&up],
+                _ => break,
+            }
+        }
+        Some(parent)
     }
-    depth
 }
 
 /// The conflict reporting a held reference.
@@ -1384,8 +1417,9 @@ fn held_conflict(entity_type: &str, entity_id: String, target: &str) -> Conflict
 }
 
 /// Delete what the deleted items leave dangling and what the stage deleted,
-/// then move every staged alias and menu link that is not skipped, not
-/// deleted and whose target (and staged parent) will be on Live.
+/// but nothing of an item that stays though the stage deletes it, then move
+/// every staged alias and menu link that is not skipped, not deleted and whose
+/// target (and parent) will be on Live.
 fn plan_dependents(
     snapshot: &PublishSnapshot,
     skipped: &BTreeSet<(String, String)>,
@@ -1398,8 +1432,7 @@ fn plan_dependents(
         match deletion {
             Deletion::Item { .. } => {}
             // A based deletion whose row changed on Live and is skipped
-            // leaves the row as it is (B432), and so does one of an alias a
-            // skipped menu link goes through (B400f).
+            // leaves the row as it is (B432).
             Deletion::UrlAlias { id, .. } => {
                 if !skipped.contains(&(URL_ALIAS.to_string(), id.to_string())) {
                     delete_aliases.insert(*id);
@@ -1417,6 +1450,21 @@ fn plan_dependents(
                 entity_type: entity_type.clone(),
                 entity_id: entity_id.clone(),
             }),
+        }
+    }
+
+    // An item that stays keeps its aliases and menu links, whatever else would
+    // delete them (B400f).
+    let kept: BTreeSet<Uuid> = item_deletions(snapshot)
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| !items.deleted.contains(id))
+        .collect();
+    for (entity, id) in rows_of_kept_items(snapshot, skipped, &kept).into_keys() {
+        if entity == URL_ALIAS {
+            delete_aliases.remove(&id);
+        } else {
+            delete_links.remove(&id);
         }
     }
 
@@ -1446,26 +1494,32 @@ fn plan_dependents(
         }
     }
 
-    let fates = menu_link_fates(
-        snapshot,
-        skipped,
-        &live_after,
-        &unmoved_aliases,
-        &delete_links,
-    );
-    let links: HashMap<Uuid, &StagedMenuLink> =
-        snapshot.menu_links.iter().map(|l| (l.id, l)).collect();
-    let mut move_links = Vec::new();
+    let own: BTreeMap<Uuid, Option<Unmoved>> = snapshot
+        .menu_links
+        .iter()
+        .filter(|l| !delete_links.contains(&l.id))
+        .map(|l| {
+            (
+                l.id,
+                menu_link_fate(l, skipped, &live_after, &unmoved_aliases),
+            )
+        })
+        .collect();
+    let tree = LinkTree::of(snapshot, &delete_links);
+    let move_links = tree.moves(&own);
+    let moving: BTreeSet<Uuid> = move_links.iter().copied().collect();
     for link in &snapshot.menu_links {
-        match fates.get(&link.id) {
-            Some(None) => move_links.push((menu_link_depth(link, &links, &delete_links), link.id)),
-            Some(Some(Unmoved::Held)) => {
-                held.push(held_conflict(MENU_LINK, link.id.to_string(), &link.path));
-            }
-            Some(Some(Unmoved::Skipped)) | None => {}
+        let target = match own.get(&link.id) {
+            Some(Some(Unmoved::Held)) => Some(link.path.clone()),
+            Some(None) if !moving.contains(&link.id) => tree
+                .held_under(link, &own)
+                .map(|parent| format!("{MENU_LINK}:{parent}")),
+            _ => None,
+        };
+        if let Some(target) = target {
+            held.push(held_conflict(MENU_LINK, link.id.to_string(), &target));
         }
     }
-    move_links.sort();
 
     let steps = delete_aliases
         .into_iter()
@@ -1483,7 +1537,7 @@ fn plan_dependents(
         .chain(
             move_links
                 .into_iter()
-                .map(|(_, id)| PublishStep::MoveMenuLink { id }),
+                .map(|id| PublishStep::MoveMenuLink { id }),
         )
         .chain(discards)
         .collect();

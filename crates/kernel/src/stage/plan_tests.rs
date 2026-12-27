@@ -907,26 +907,15 @@ fn skipping_an_edited_alias_and_link_holds_an_overwritten_item_deletion() {
     let plan = plan_publish(&s, &overwrite(&[format!("item:{x}")]));
     assert!(plan.steps().is_empty(), "{:?}", plan.steps());
     assert!(reports_needed(&plan, ITEM, &x), "{plan:?}");
-    // Either row alone holds it, and only when both go does it go.
-    for (kept, gone) in [
-        (
-            Uuid::from_u128(1500),
-            format!("menu_link:{}", Uuid::from_u128(2500)),
-        ),
-        (
-            Uuid::from_u128(2500),
-            format!("url_alias:{}", Uuid::from_u128(1500)),
-        ),
+    // Either row alone holds it, and with it the other, whose own Overwrite
+    // cannot take it from an item that stays. Only when both go does it go.
+    for gone in [
+        format!("menu_link:{}", Uuid::from_u128(2500)),
+        format!("url_alias:{}", Uuid::from_u128(1500)),
     ] {
         let plan = plan_publish(&s, &overwrite(&[format!("item:{x}"), gone]));
         assert!(reports_needed(&plan, ITEM, &x), "{plan:?}");
-        let taken = [
-            PublishStep::DeleteItem { id: item(1) },
-            PublishStep::DeleteAlias { id: kept },
-            PublishStep::DeleteMenuLink { id: kept },
-        ];
-        let steps = plan.steps();
-        assert!(steps.iter().all(|st| !taken.contains(st)), "{steps:?}");
+        assert!(plan.steps().is_empty(), "{:?}", plan.steps());
     }
     let all = plan_publish(&s, &ConflictResolution::OverwriteAll);
     assert_eq!(all.steps().len(), 3, "{:?}", all.steps());
@@ -944,13 +933,12 @@ fn skipping_an_edited_alias_and_link_holds_an_item_deletion_decided_by_time() {
 }
 
 /// A menu link that reaches the item through its alias holds the item, and
-/// the alias it goes through, though nobody changed the alias. Another
-/// alias of the item, which no kept link goes through, is the stage's to
-/// delete all the same.
+/// with the item the alias it goes through and every other alias of it, though
+/// nobody changed those and the stage deletes them itself.
 #[test]
-fn a_skipped_link_through_an_alias_holds_the_item_and_that_alias() {
+fn a_skipped_link_through_an_alias_holds_the_item_and_its_aliases() {
     let mut s = edited_dependents(true);
-    let (x, a, l) = (item(1), Uuid::from_u128(1500), Uuid::from_u128(2500));
+    let (x, l) = (item(1), Uuid::from_u128(2500));
     let other = Uuid::from_u128(1501);
     s.live.menu_links[0].path = "/a0".into();
     s.live.rows.remove(0);
@@ -969,14 +957,8 @@ fn a_skipped_link_through_an_alias_holds_the_item_and_that_alias() {
         ConflictResolution::SkipAll,
     ] {
         let plan = plan_publish(&s, &resolution);
-        assert_eq!(
-            plan.steps(),
-            &[PublishStep::DeleteAlias { id: other }],
-            "{resolution:?}"
-        );
+        assert_eq!(plan.steps(), &[], "{resolution:?}");
         assert!(reports_needed(&plan, ITEM, &x.to_string()), "{plan:?}");
-        assert!(reports_needed(&plan, URL_ALIAS, &a.to_string()), "{plan:?}");
-        assert!(!reports_needed(&plan, URL_ALIAS, &other.to_string()));
     }
     // Another site's link to the same path is not a way to this item.
     s.live.aliases[0].tenant = Some(Uuid::from_u128(1));
@@ -1128,12 +1110,29 @@ fn other_touch() -> impl Strategy<Value = OtherStageTouch> {
     })
 }
 
+/// How many links [`parent_link`] can name.
+const PARENTS: usize = 10;
+
+/// The link a staged one can be drawn under: a staged one (which may not be
+/// there, or close a loop, as old data can), one of the first two Live links
+/// the stage may delete, a Live link it leaves alone, one on another stage, or
+/// one the snapshot knows nothing of.
+fn parent_link(n: usize) -> Uuid {
+    let n = n as u128;
+    Uuid::from_u128(match n {
+        0..=4 => 2000 + n,
+        5..=6 => 2500 + (n - 5),
+        _ => 2600 + (n - 7),
+    })
+}
+
 /// The raw draw a snapshot is built from.
 #[derive(Debug, Clone)]
 struct Raw {
     places: Vec<Place>,
     staged_aliases: Vec<(usize, usize, String)>,
     live_aliases: Vec<(usize, usize, String)>,
+    /// Path, and parent by [`parent_link`].
     staged_links: Vec<(String, Option<usize>)>,
     live_links: Vec<String>,
     /// Item deletions: (pool item, deleted at, base `rev(n)` if any).
@@ -1160,7 +1159,7 @@ fn raw() -> impl Strategy<Value = Raw> {
         prop::collection::vec(place(), POOL as usize),
         prop::collection::vec(alias_row(), 0..5),
         prop::collection::vec(alias_row(), 0..5),
-        prop::collection::vec((path(), prop::option::of(0..5usize)), 0..5),
+        prop::collection::vec((path(), prop::option::of(0..PARENTS)), 0..5),
         prop::collection::vec(path(), 0..5),
         prop::collection::vec((0..POOL, 0..20i64, prop::option::of(0..2u128)), 0..4),
         prop::collection::vec((0..5usize, prop::option::of(0..2u8)), 0..3),
@@ -1268,10 +1267,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
         }
     }
     for (n, (path, parent)) in raw.staged_links.iter().enumerate() {
-        // A parent among the links before it, so the tree has no cycle.
-        let parent = parent
-            .filter(|p| *p < n)
-            .map(|p| Uuid::from_u128(2000 + p as u128));
+        let parent = parent.map(parent_link);
         snapshot.menu_links.push(StagedMenuLink {
             tenant: None,
             id: Uuid::from_u128(2000 + n as u128),
@@ -1285,6 +1281,23 @@ fn build(raw: &Raw) -> PublishSnapshot {
             id: Uuid::from_u128(2500 + n as u128),
             path: path.clone(),
         });
+    }
+
+    // Above the staged links: the first two Live ones, the second under the
+    // first and that one under the Live one the stage leaves alone, and one on
+    // another stage.
+    let above = |id: u128, parent: Option<u128>, live: bool| ParentLink {
+        id: Uuid::from_u128(id),
+        parent: parent.map(Uuid::from_u128),
+        live,
+        title: String::new(),
+    };
+    snapshot.parents = vec![above(2600, None, true), above(2601, None, false)];
+    for (n, parent) in [(2500, 2600), (2501, 2500)] {
+        let id = Uuid::from_u128(n);
+        if snapshot.live.menu_links.iter().any(|l| l.id == id) {
+            snapshot.parents.push(above(n, Some(parent), true));
+        }
     }
 
     let mut deleted = BTreeSet::new();
@@ -1463,26 +1476,38 @@ fn any_link_path(s: &PublishSnapshot, id: Uuid) -> Option<&str> {
     })
 }
 
-/// The staged link that staged link `id` hangs under after the plan's
-/// deletes: its parent, or past a deleted one, that one's parent.
-fn staged_parent_after(s: &PublishSnapshot, plan: &PublishPlan, id: Uuid) -> Option<Uuid> {
-    let deleted: BTreeSet<Uuid> = plan
-        .steps()
-        .iter()
-        .filter_map(|st| match st {
-            PublishStep::DeleteMenuLink { id } => Some(*id),
-            _ => None,
-        })
-        .collect();
+/// The link staged link `id` hangs under after the plan's deletes, wherever
+/// that one is: its parent, or past deleted ones, the nearest above them.
+fn parent_after(s: &PublishSnapshot, plan: &PublishPlan, id: Uuid) -> Option<Uuid> {
+    let deleted = |id: &Uuid| {
+        plan.steps()
+            .contains(&PublishStep::DeleteMenuLink { id: *id })
+    };
+    let mut seen = BTreeSet::new();
     let mut parent = staged_link(s, id)?.parent;
     while let Some(p) = parent {
-        let row = staged_link(s, p)?;
-        if !deleted.contains(&p) {
+        if !deleted(&p) {
             return Some(p);
         }
-        parent = row.parent;
+        if !seen.insert(p) {
+            // Every link of a loop is deleted: none is left.
+            return None;
+        }
+        parent = match staged_link(s, p) {
+            Some(row) => row.parent,
+            None => s.parents.iter().find(|l| l.id == p)?.parent,
+        };
     }
     None
+}
+
+/// The items whose recorded deletion the plan does not carry out.
+fn items_kept(s: &PublishSnapshot, plan: &PublishPlan) -> BTreeSet<Uuid> {
+    let (items, _, _) = recorded(s);
+    items
+        .into_iter()
+        .filter(|id| !plan.steps().contains(&PublishStep::DeleteItem { id: *id }))
+        .collect()
 }
 
 /// The ids the stage recorded deletions of, by kind.
@@ -1541,6 +1566,12 @@ fn initial_world(s: &PublishSnapshot) -> World {
             .menu_links
             .iter()
             .map(|l| (l.id, l.path.clone()))
+            .chain(
+                s.parents
+                    .iter()
+                    .filter(|l| l.live && !s.live.menu_links.iter().any(|m| m.id == l.id))
+                    .map(|l| (l.id, "/elsewhere".to_string())),
+            )
             .collect(),
     }
 }
@@ -1637,7 +1668,7 @@ proptest! {
                 prop_assert!(world.items.contains(&item), "{step:?} points at {item}, not on Live");
             }
             if let PublishStep::MoveMenuLink { id } = step
-                && let Some(parent) = staged_parent_after(&s, &plan, *id)
+                && let Some(parent) = parent_after(&s, &plan, *id)
             {
                 prop_assert!(world.links.contains_key(&parent), "{step:?} hangs under {parent}, not on Live");
             }
@@ -1670,8 +1701,15 @@ proptest! {
     fn skipped_entities_and_their_dependents_are_not_written(raw in raw(), resolution in resolution()) {
         let s = build(&raw);
         let plan = plan_publish(&s, &resolution);
-        let skipped = skipped_by(&plan, &resolution);
-        let (_, alias_records, link_records) = recorded(&s);
+        let (item_records, alias_records, link_records) = recorded(&s);
+        // An item held for a skipped row is skipped too, whatever was chosen
+        // for it.
+        let mut skipped = skipped_by(&plan, &resolution);
+        for c in plan.conflicts() {
+            if matches!(c.conflict_type, ConflictType::NeededBySkipped { .. }) {
+                skipped.insert((c.entity_type.clone(), c.entity_id.clone()));
+            }
+        }
         for step in plan.steps() {
             // Whatever deletes it, recorded or taken with its item (B400f).
             if let PublishStep::DeleteAlias { id } = step {
@@ -1701,18 +1739,26 @@ proptest! {
                         prop_assert!(!skipped.contains(&(ITEM.into(), item.to_string())), "{step:?}");
                     }
                 }
-                PublishStep::DeleteAlias { id } if !alias_records.contains(id) => {
-                    // A cascade: its item is deleted, so not skipped, and a
-                    // skipped staged alias is never what it deletes.
-                    let item = item_of_path(any_alias_source(&s, *id).unwrap()).unwrap();
-                    prop_assert!(!skipped.contains(&(ITEM.into(), item.to_string())), "{step:?}");
+                // Taken with its item, or recorded beside the deletion of
+                // its item (B400f): no row of an item whose deletion is
+                // skipped goes, and no skipped staged alias. A deletion of a
+                // row whose item the stage only edits is a change of its own.
+                PublishStep::DeleteAlias { id } => {
+                    let item = item_of_path(any_alias_source(&s, *id).unwrap());
+                    prop_assert!(alias_records.contains(id) || item.is_some(), "{step:?}");
+                    if let Some(item) = item
+                        && (!alias_records.contains(id) || item_records.contains(&item))
+                    {
+                        prop_assert!(!skipped.contains(&(ITEM.into(), item.to_string())), "{step:?}");
+                    }
                     if let Some(a) = staged_alias(&s, *id) {
                         prop_assert!(!skipped.contains(&(URL_ALIAS.into(), a.alias.clone())), "{step:?}");
                     }
                 }
-                PublishStep::DeleteMenuLink { id } if !link_records.contains(id) => {
-                    prop_assert!(!skipped.contains(&(MENU_LINK.into(), id.to_string())), "{step:?}");
-                    if let Some(item) = item_of_path(any_link_path(&s, *id).unwrap()) {
+                PublishStep::DeleteMenuLink { id } => {
+                    if let Some(item) = item_of_path(any_link_path(&s, *id).unwrap())
+                        && (!link_records.contains(id) || item_records.contains(&item))
+                    {
                         prop_assert!(!skipped.contains(&(ITEM.into(), item.to_string())), "{step:?}");
                     }
                 }
@@ -2014,6 +2060,66 @@ proptest! {
                     );
                 }
             }
+        }
+    }
+
+    /// An item that stays though the stage deletes it keeps every alias and
+    /// menu link its deletion would have taken from Live, the ones the stage
+    /// deletes in records of their own among them, whatever was chosen for
+    /// those (B400f).
+    #[test]
+    fn an_item_that_stays_keeps_its_aliases_and_menu_links(raw in raw(), resolution in resolution()) {
+        let s = build(&raw);
+        let plan = plan_publish(&s, &resolution);
+        for x in items_kept(&s, &plan) {
+            let leads = |path: &str| item_of_path(path) == Some(x);
+            for a in s.live.aliases.iter().filter(|a| leads(&a.source)) {
+                let goes = plan.steps().contains(&PublishStep::DeleteAlias { id: a.id });
+                prop_assert!(!goes, "alias {} of {}", a.id, x);
+                for l in s.live.menu_links.iter().filter(|l| l.path == a.alias) {
+                    let goes = plan.steps().contains(&PublishStep::DeleteMenuLink { id: l.id });
+                    prop_assert!(!goes, "link {} through {} to {}", l.id, a.id, x);
+                }
+            }
+            for l in s.live.menu_links.iter().filter(|l| leads(&l.path)) {
+                let goes = plan.steps().contains(&PublishStep::DeleteMenuLink { id: l.id });
+                prop_assert!(!goes, "link {} to {}", l.id, x);
+            }
+        }
+    }
+
+    /// A staged menu link that stays on the stage is skipped, depends on
+    /// something skipped, or is reported (B400f): none is left without a word,
+    /// a loop and a parent on another stage among the reasons.
+    #[test]
+    fn every_menu_link_left_on_the_stage_is_skipped_or_reported(raw in raw(), resolution in resolution()) {
+        let s = build(&raw);
+        let plan = plan_publish(&s, &resolution);
+        if matches!(plan, PublishPlan::Cancelled { .. }) {
+            return Ok(());
+        }
+        let mut skipped = skipped_by(&plan, &resolution);
+        skipped.extend(items_kept(&s, &plan).iter().map(|x| (ITEM.to_string(), x.to_string())));
+        let skips = |entity: &str, id: String| skipped.contains(&(entity.to_string(), id));
+        let to_skipped = |path: &str| item_of_path(path).is_some_and(|i| skips(ITEM, i.to_string()));
+        for l in &s.menu_links {
+            let written = plan.steps().iter().any(|st| matches!(st,
+                PublishStep::MoveMenuLink { id } | PublishStep::DeleteMenuLink { id } if *id == l.id));
+            if written || has_conflict(&plan, MENU_LINK, &l.id.to_string()) {
+                continue;
+            }
+            // Somewhere at or above it, something is skipped.
+            let mut at = Some(l.id);
+            let mut cause = false;
+            for _ in 0..=s.menu_links.len() {
+                let Some(row) = at.and_then(|id| staged_link(&s, id)) else { break };
+                cause |= skips(MENU_LINK, row.id.to_string())
+                    || skips(URL_ALIAS, row.path.clone())
+                    || to_skipped(&row.path)
+                    || s.aliases.iter().any(|a| a.alias == row.path && to_skipped(&a.source));
+                at = parent_after(&s, &plan, row.id);
+            }
+            prop_assert!(cause, "{l:?} stays without a word");
         }
     }
 
