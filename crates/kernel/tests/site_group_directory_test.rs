@@ -118,6 +118,11 @@ async fn build_app() -> TestApp {
 }
 
 fn host_app() -> &'static TestApp {
+    // Before the app runs a statement: a callsite first hit with no subscriber
+    // can keep the interest it cached then, and a request in
+    // `the_directory_costs_the_same_statements_for_one_group_as_for_fifty`
+    // then counted no statement at all.
+    count_statements();
     HOST_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || handle.block_on(build_app()))
@@ -834,7 +839,7 @@ fn a_directory_larger_than_one_reply_lists_every_group() {
 }
 
 /// Count statements with the query listener, as in production. The binary's
-/// one global subscriber.
+/// one global subscriber, installed before the shared app is built ([`host_app`]).
 fn count_statements() {
     use tracing_subscriber::layer::SubscriberExt;
     static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
