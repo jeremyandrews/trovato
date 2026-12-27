@@ -799,20 +799,46 @@ fn people_is_offered_to_those_who_may_open_it_and_to_nobody_else() {
     });
 }
 
+/// Add a `deputy` role to `site`: it lists what an owner's and an author's
+/// role do, `administer site members` among them, and is not an owner.
+async fn deputy_role(site: &Site) {
+    site_roles::add_role(
+        &app().db,
+        &site.machine,
+        "deputy",
+        site_roles::OWNER_PERMISSIONS,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permissions (role_id, permission) \
+         SELECT d.id, p.permission FROM roles d \
+         JOIN roles r ON r.tenant_id = d.tenant_id AND r.machine_name = 'author' \
+         JOIN role_permissions p ON p.role_id = r.id \
+         WHERE d.tenant_id = $1 AND d.machine_name = 'deputy' ON CONFLICT DO NOTHING",
+    )
+    .bind(site.tenant)
+    .execute(&app().db)
+    .await
+    .unwrap();
+}
+
 /// The last active owner cannot be blocked, deleted or demoted, by any of the
 /// ways there are; with two owners, one can be.
 #[test]
 fn a_site_keeps_at_least_one_active_owner() {
     run_test(async {
         let a = seed_site("bg138f").await;
-        // Someone else who may manage people, so the owner is not acting on
-        // their own account.
-        site_roles::add_role(
-            &app().db,
-            &a.machine,
-            "deputy",
-            site_roles::OWNER_PERMISSIONS,
+        // Someone else who may change an owner's account without being one, so
+        // the owner is not acting on their own and the last owner is still the
+        // last: a role with the every permission setting, which no screen of a
+        // site gives.
+        deputy_role(&a).await;
+        sqlx::query(
+            "UPDATE roles SET is_admin = TRUE WHERE tenant_id = $1 AND machine_name = 'deputy'",
         )
+        .bind(a.tenant)
+        .execute(&app().db)
         .await
         .unwrap();
         person(&a, "deputy", &["deputy"]).await;
@@ -882,40 +908,46 @@ fn a_site_keeps_at_least_one_active_owner() {
     });
 }
 
-/// An owner cannot give a role that holds a permission they lack, act on an
-/// account that holds one, give an implicit role or the system role, or
-/// change a service account, whatever they post.
+/// Someone who manages a site's people and is not an owner cannot give a role
+/// that holds a permission they lack or act on an account that holds one.
+/// They cannot give an implicit role or the system role, or change a service
+/// account, whatever they post, and nor can an owner.
 #[test]
 fn an_owner_acts_within_the_permissions_they_hold() {
     run_test(async {
         let a = seed_site("bg138g").await;
         let b = seed_site("bg138h").await;
-        // A permission a site role may hold, and the owner role does not.
+        deputy_role(&a).await;
+        person(&a, "deputy", &["deputy"]).await;
+        // A permission a site role may hold, and the deputy's does not.
         site_roles::add_role(&app().db, &a.machine, "keeper", &["set item retention"])
             .await
             .unwrap();
         let alice = person(&a, "alice", &["author"]).await;
         let kept = person(&a, "kept", &["keeper"]).await;
         let owner = Browser::sign_in(&a.host, "owner").await;
+        let deputy = Browser::sign_in(&a.host, "deputy").await;
         let author = role_id(&a, "author").await;
 
-        let mut forged = vec![
-            author,
-            role_id(&a, "keeper").await,
-            role_id(&b, "moderator").await,
-        ];
+        let keeper = role_id(&a, "keeper").await;
+        let mut forged = vec![author, keeper, role_id(&b, "moderator").await];
         for name in ["anonymous", "authenticated", "system"] {
             forged.push(role_id(&a, name).await);
         }
         forged.push(trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID);
+        deputy.save(&alice, true, &forged, "").await;
+        assert_eq!(roles_of(&a, alice.id).await, ["author"]);
+        // An owner holds everything here, so of these only the roles that are
+        // nobody's to give, and the other site's, are left out.
+        forged.retain(|id| *id != keeper);
         owner.save(&alice, true, &forged, "").await;
         assert_eq!(roles_of(&a, alice.id).await, ["author"]);
 
         let edit = format!("/admin/people/{}/edit", kept.id);
-        assert_eq!(owner.get(&edit).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(deputy.get(&edit).await.status, StatusCode::FORBIDDEN);
         let own = format!("/admin/people/{}/edit", alice.id);
         let before = row(kept.id).await;
-        let answer = owner
+        let answer = deputy
             .submit(&own, USER_FORM, &edit, &edit_fields("kept", "", false, &[]))
             .await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN);
@@ -931,19 +963,21 @@ fn an_owner_acts_within_the_permissions_they_hold() {
             .await
             .unwrap();
             let before = row(service).await;
-            let answer = owner
-                .submit(
-                    &own,
-                    USER_FORM,
-                    &format!("/admin/people/{service}/edit"),
-                    &format!(
-                        "{}&password={PASSWORD}",
-                        edit_fields("mine", "", true, &[author])
-                    ),
-                )
-                .await;
-            assert_ne!(answer.status, StatusCode::SEE_OTHER, "{kind}");
-            assert_eq!(row(service).await, before, "{kind}");
+            for browser in [&owner, &deputy] {
+                let answer = browser
+                    .submit(
+                        &own,
+                        USER_FORM,
+                        &format!("/admin/people/{service}/edit"),
+                        &format!(
+                            "{}&password={PASSWORD}",
+                            edit_fields("mine", "", true, &[author])
+                        ),
+                    )
+                    .await;
+                assert_ne!(answer.status, StatusCode::SEE_OTHER, "{kind}");
+                assert_eq!(row(service).await, before, "{kind}");
+            }
         }
     });
 }

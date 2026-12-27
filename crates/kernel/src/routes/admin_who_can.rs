@@ -129,7 +129,26 @@ async fn who_can(
 
     let mut context = tera::Context::new();
     context.insert("path", PATH);
-    if let Some((place, path)) = place {
+    if let Some((mut place, path)) = place {
+        // The chooser opens to whoever may create some type: here the types
+        // are known, so each one's permission is named.
+        if place
+            .permissions
+            .iter()
+            .any(|p| p == super::admin_nav::CREATE_SOME_CONTENT)
+        {
+            place.permissions = state
+                .content_types()
+                .list()
+                .iter()
+                .filter(|t| {
+                    state.content_types().kind_of(&t.machine_name)
+                        == crate::content::kind::CONTENT_KIND
+                })
+                .map(|t| crate::content::type_permissions::create_permission(&t.machine_name))
+                .collect();
+            place.permissions.sort();
+        }
         let mut rows: Vec<RoleRow> = Vec::new();
         if !place.permissions.is_empty() {
             let held: Vec<(uuid::Uuid, String, String, Option<String>)> = sqlx::query_as(

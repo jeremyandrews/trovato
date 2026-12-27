@@ -627,19 +627,13 @@ pub async fn inject_site_context_with_sections(
     context.insert("ai_allowed", &ai_allowed);
     context.insert("assistant_enabled", &assistant_enabled);
     let mut assistant_scopes: std::collections::BTreeMap<String, String> = Default::default();
-    if assistant_enabled
-        && (viewer.is_admin()
-            || (viewer.has_permission("use ai") && viewer.has_permission("use ai assistant")))
-    {
+    if assistant_enabled && viewer.can("use ai") && viewer.can("use ai assistant") {
         for registered in state.assistant_scopes().scopes() {
             let scope = &registered.scope;
             if !assistant_config.scope_enabled(&scope.name) {
                 continue;
             }
-            if viewer.is_admin()
-                || scope.permission.is_empty()
-                || viewer.has_permission(&scope.permission)
-            {
+            if scope.permission.is_empty() || viewer.can(&scope.permission) {
                 assistant_scopes.insert(scope.name.clone(), scope.label.clone());
             }
         }

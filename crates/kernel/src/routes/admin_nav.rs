@@ -183,13 +183,17 @@ pub fn group_for_section(section: &str) -> Group {
 }
 
 /// What a viewer must hold to open a page.
+/// What opens the "Add content" chooser, as "Who can do this?" names it where
+/// it cannot list the types: `create {type} content` for any one type.
+pub const CREATE_SOME_CONTENT: &str = "create {type} content";
+
 #[derive(Debug, Clone, Copy)]
 pub enum Gate {
     /// A permission, by name, as `require_permission` asks for it.
     Permission(&'static str),
     /// Any one of these permissions.
     AnyPermission(&'static [&'static str]),
-    /// Whoever may create some content type: `create content`, or one
+    /// Whoever may create an item of some type: an administrator, or one
     /// `create {type} content`, as the "Add content" chooser asks.
     CreatesContent,
     /// Whoever manages the accounts here: `administer users`, or on a site's
@@ -218,17 +222,20 @@ impl Gate {
             Self::Permission(permission) => viewer.can(permission),
             Self::AnyPermission(permissions) => permissions.iter().any(|p| viewer.can(p)),
             Self::CreatesContent => {
-                viewer.can("create content")
-                    || viewer
-                        .permissions
-                        .iter()
-                        .any(|p| p.starts_with("create ") && p.ends_with(" content"))
+                viewer.is_admin()
+                    || crate::access::media::may_create_media(&crate::access::ViewerFacts::of(
+                        viewer,
+                    ))
+                    || viewer.permissions.iter().any(|p| {
+                        p.strip_prefix("create ")
+                            .is_some_and(|rest| rest.ends_with(" content"))
+                    })
             }
             Self::ManagesPeople => viewer.can(crate::services::people::permission_here()),
             Self::ManagesSettings => viewer.can(crate::services::site_settings::permission_here()),
             Self::ManagesTiles => viewer.can(crate::services::tile_edit::permission_here()),
             Self::ManagesMenus => viewer.can(crate::services::site_menu::permission_here()),
-            Self::Administrator => viewer.is_admin(),
+            Self::Administrator => viewer.is_network_admin(),
         }
     }
 
@@ -238,8 +245,8 @@ impl Gate {
         match self {
             Self::Permission(p) => vec![p],
             Self::AnyPermission(ps) => ps.to_vec(),
-            // And any `create {type} content`, which no static list can name.
-            Self::CreatesContent => vec!["create content"],
+            // One a content type, which no static list can name.
+            Self::CreatesContent => vec![CREATE_SOME_CONTENT],
             Self::ManagesPeople => vec![crate::services::people::permission_here()],
             Self::ManagesSettings => vec![crate::services::site_settings::permission_here()],
             Self::ManagesTiles => vec![crate::services::tile_edit::permission_here()],
@@ -2905,6 +2912,20 @@ mod tests {
             !hrefs(&sidebar(&holder, &[], "/admin", &[])).contains(&"/admin/plugins".to_string())
         );
     }
+
+    /// A gate that asks for the administrator means the network's: a site's
+    /// own administrator, its owner, is offered no such page (B656).
+    #[test]
+    fn a_sites_own_administrator_passes_no_administrator_gate() {
+        let owner = UserContext::administrator(Uuid::now_v7(), Vec::new()).with_site_admin(true);
+        let network = UserContext::administrator(Uuid::now_v7(), Vec::new());
+        assert!(!Gate::Administrator.admits(&owner));
+        assert!(Gate::Administrator.admits(&network));
+        assert!(Gate::CreatesContent.admits(&owner));
+        assert!(!Gate::CreatesContent.admits(&viewer(&["create content"])));
+        assert!(Gate::CreatesContent.admits(&viewer(&["create page content"])));
+    }
+
     /// Every plugin a link waits for is one the route gate knows, by the name
     /// `AppState::enabled_plugins` holds. `"comments"` and `"categories"` were
     /// not, and hid both screens from everyone.
