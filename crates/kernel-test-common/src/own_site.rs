@@ -152,6 +152,10 @@ pub async fn own_site(label: &str) -> OwnSite {
         trovato_kernel::cache::generation::bump(
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
+        // What the site's requests cached in the quiet database (a sitemap's
+        // boundary list, kept for an hour): every key of a site starts
+        // `t:{tenant}:`, and the site was this test's alone.
+        remove_cached_keys(tenant).await;
     });
     app.state
         .tenant_domains()
@@ -163,6 +167,25 @@ pub async fn own_site(label: &str) -> OwnSite {
         host: created
             .primary_domain
             .expect("a new site has a primary domain"),
+    }
+}
+
+/// Delete the keys site `tenant` left in [`QUIET_REDIS_DB`], which only its
+/// own requests wrote. Best effort, like the rest of a cleanup.
+async fn remove_cached_keys(tenant: Uuid) {
+    let Ok(client) = redis::Client::open(crate::perf::perf_redis_url(QUIET_REDIS_DB)) else {
+        return;
+    };
+    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        return;
+    };
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("t:{tenant}:*"))
+        .query_async(&mut conn)
+        .await
+        .unwrap_or_default();
+    for key in keys {
+        let _: Result<(), _> = redis::cmd("DEL").arg(key).query_async(&mut conn).await;
     }
 }
 
