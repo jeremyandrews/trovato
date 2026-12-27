@@ -1572,7 +1572,7 @@ every kind is an item.
    Depends on: 1, 2, 5, 6, 7.
 
 9. **Comments move (BG11j).** **Built (BG11p9):** the migrations
-   `20261231180012` to `20261231184108`, `crates/kernel/src/content/comment_kind.rs`,
+   `20261231185516` to `20261231200626`, `crates/kernel/src/content/comment_kind.rs`,
    `crates/kernel/src/services/comment.rs`, tests
    `crates/kernel/tests/comment_move_test.rs`. It was split otherwise than below:
    first every statement on the table behind the model and the service, then the
