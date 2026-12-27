@@ -5,6 +5,7 @@ import Trovato.EdgeCacheTheorems
 import Trovato.GatherPagingTheorems
 import Trovato.FieldFilterTheorems
 import Trovato.PermissionsTheorems
+import Trovato.StagePublishReferences
 import Trovato.Main
 
 /-!
@@ -12,9 +13,10 @@ import Trovato.Main
 
 Prints the axioms each theorem in `Trovato.JsonTheorems`,
 `Trovato.AccessTheorems`, `Trovato.EdgeCacheTheorems`, `Trovato.GatherPagingTheorems`,
-`Trovato.FieldFilterTheorems`, `Trovato.PermissionsTheorems`, the composed `Trovato.Main` and
+`Trovato.FieldFilterTheorems`, `Trovato.PermissionsTheorems`, `Trovato.StagePublishTheorems`,
+`Trovato.StagePublishReferences`, the composed `Trovato.Main` and
 the models' own `Trovato.Access`, `Trovato.EdgeCache`, `Trovato.GatherPaging`,
-`Trovato.FieldFilter` and `Trovato.Permissions` depends on, and fails if any depends on
+`Trovato.FieldFilter`, `Trovato.Permissions` and `Trovato.StagePublish` depends on, and fails if any depends on
 `sorryAx` or on an axiom other than `propext`, `Classical.choice` and
 `Quot.sound`. `native_decide` would show up here as `Lean.ofReduceBool`.
 Run it after `lake build`:
@@ -33,7 +35,8 @@ def checkedModules : List Name :=
   [`Trovato.JsonTheorems, `Trovato.AccessTheorems, `Trovato.Access, `Trovato.EdgeCacheTheorems,
     `Trovato.EdgeCache, `Trovato.GatherPagingTheorems, `Trovato.GatherPaging,
     `Trovato.FieldFilterTheorems, `Trovato.FieldFilter, `Trovato.PermissionsTheorems,
-    `Trovato.Permissions, `Trovato.Main]
+    `Trovato.Permissions, `Trovato.StagePublishTheorems, `Trovato.StagePublishReferences,
+    `Trovato.StagePublish, `Trovato.Main]
 
 #eval show CommandElabM Unit from do
   let env ← getEnv

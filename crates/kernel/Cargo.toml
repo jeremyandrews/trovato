@@ -152,7 +152,7 @@ webauthn-authenticator-rs = { version = "0.5.5", default-features = false, featu
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 # The property tests over the pure item access rule (B401,
 # tests/access_properties_test.rs) and over the stage publish plan (B400e,
-# src/stage/plan_tests.rs).
+# src/stage/plan.rs).
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Read the bundled WOFF2 fonts in the font tests (part (e), src/theme/fonts_tests.rs):
 # `wuff` unpacks a WOFF2 into the OpenType font `ttf-parser` reads.

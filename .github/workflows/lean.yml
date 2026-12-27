@@ -1,8 +1,8 @@
 name: Lean
 
 # The Lean models of the item access rule (B400a), the edge cache headers
-# (B400h), Gather paging and the field filter (B400b) and the permission
-# model and token scopes (B400c): the proofs build,
+# (B400h), Gather paging and the field filter (B400b), the permission
+# model and token scopes (B400c) and stage publishing (B400f): the proofs build,
 # they use no axiom beyond Lean's three standard ones, and the Rust gives the
 # same answer as each model on generated cases. The access differential test
 # target also checks the oracle's schema against verification/schema.txt.
@@ -60,9 +60,10 @@ jobs:
     # the scheduled run, which alone asks for a million, gets its own budget:
     # about 90 minutes expected, plus half. The permission model test and the
     # access test's principal property (B400c) each take about 40 seconds at
-    # 20,000 cases and about 35 minutes at a million, so the scheduled run
-    # expects about 160 minutes and gets 240.
-    timeout-minutes: ${{ github.event_name == 'schedule' && 240 || 45 }}
+    # 20,000 cases and about 35 minutes at a million, and the stage publish
+    # test (B400f) takes about 40 seconds and about 55 minutes, so the
+    # scheduled run expects about 215 minutes and gets 320.
+    timeout-minutes: ${{ github.event_name == 'schedule' && 320 || 45 }}
     steps:
       - uses: actions/checkout@v5
 
@@ -122,7 +123,7 @@ jobs:
       - name: Differential test
         env:
           TROVATO_SPEC_BIN: ${{ github.workspace }}/verification/.lake/build/bin/trovato_spec
-        run: cargo test -p trovato-kernel --test access_lean_differential_test --test edge_cache_lean_differential_test --test gather_lean_differential_test --test permission_lean_differential_test -- --nocapture
+        run: cargo test -p trovato-kernel --test access_lean_differential_test --test edge_cache_lean_differential_test --test gather_lean_differential_test --test permission_lean_differential_test --test stage_publish_lean_differential_test -- --nocapture
 
 
       - name: Cache proof checkers

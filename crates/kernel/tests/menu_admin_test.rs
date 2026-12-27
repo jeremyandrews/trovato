@@ -644,6 +644,263 @@ fn a_link_cannot_be_made_its_own_descendant() {
     });
 }
 
+/// A stage of the test's own, gone with its links when the test ends.
+async fn own_stage(app: &TestApp) -> Uuid {
+    let id = Uuid::now_v7();
+    let name = format!("b400f_{}", id.simple());
+    sqlx::query(
+        "INSERT INTO category_tag (id, category_id, label, weight, created, changed) \
+         VALUES ($1, 'stages', $2, 50, 1, 1)",
+    )
+    .bind(id)
+    .bind(&name)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO stage_config (tag_id, machine_name, visibility, is_default) \
+         VALUES ($1, $2, 'internal', false)",
+    )
+    .bind(id)
+    .bind(&name)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM menu_link WHERE stage_id = $1",
+            "DELETE FROM stage_config WHERE tag_id = $1",
+            "DELETE FROM category_tag WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&db).await;
+        }
+    });
+    id
+}
+
+/// A link written straight to the table, as any writer beside the form may.
+async fn raw_link(
+    app: &TestApp,
+    menu: &str,
+    stage: Uuid,
+    parent: Option<Uuid>,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO menu_link (id, menu_name, path, title, parent_id, stage_id, created, changed) \
+         VALUES ($1, $2, $3, 'b400f', $4, $5, 1, 1)",
+    )
+    .bind(id)
+    .bind(menu)
+    .bind(format!("/{menu}/{}", id.simple()))
+    .bind(parent)
+    .bind(stage)
+    .execute(&app.db)
+    .await
+    .map(|_| id)
+}
+
+/// The parent stored for a link.
+async fn stored_parent(app: &TestApp, id: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+/// A Live link goes only under a Live one (B400f): the form refuses a posted
+/// parent on a stage, which the select never offers.
+#[test]
+fn a_parent_on_a_stage_is_refused_by_the_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_session(app).await;
+        let menu = fresh_menu(app);
+        let stage = own_stage(app).await;
+        let staged = raw_link(app, &menu, stage, None).await.unwrap();
+        let add = format!("/admin/structure/menus/{menu}/add");
+        let (cookies, form) = get_page(app, &cookies, &add).await;
+        let (token, build) = pipeline_fields(&form, LINK_FORM);
+        let path = format!("/{menu}/under");
+        let response = post_form(
+            app,
+            &cookies,
+            &add,
+            &[
+                ("_token", &token),
+                ("_form_build_id", &build),
+                ("title", "Under"),
+                ("path", &path),
+                ("parent_id", &staged.to_string()),
+                ("weight", "0"),
+            ],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "the form comes back");
+        let html = body_text(response).await;
+        assert!(html.contains("Parent must be on Live"), "got: {html}");
+        let landed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE path = $1")
+            .bind(&path)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(landed, 0, "nothing is written");
+    });
+}
+
+/// Two saves at once, each allowed by what it read, never store a loop
+/// between them (B400f): `a` goes under `b` while `b` goes under `a`.
+#[test]
+fn two_saves_at_once_never_store_a_loop() {
+    run_test(async {
+        let app = shared_app().await;
+        let menu = fresh_menu(app);
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
+        let a = raw_link(app, &menu, live, None).await.unwrap();
+        let b = raw_link(app, &menu, live, None).await.unwrap();
+        let mut first = app.db.begin().await.unwrap();
+        let mut second = app.db.begin().await.unwrap();
+        let sql = "UPDATE menu_link SET parent_id = $1 WHERE id = $2";
+        sqlx::query(sql)
+            .bind(b)
+            .bind(a)
+            .execute(&mut *first)
+            .await
+            .unwrap();
+        sqlx::query(sql)
+            .bind(a)
+            .bind(b)
+            .execute(&mut *second)
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(first.commit(), second.commit());
+        assert!(
+            first.is_ok() != second.is_ok(),
+            "one save is stored and one refused: {first:?} {second:?}"
+        );
+        let parents = (stored_parent(app, a).await, stored_parent(app, b).await);
+        assert!(
+            parents == (Some(b), None) || parents == (None, Some(a)),
+            "{parents:?}"
+        );
+    });
+}
+
+/// Nor when they read one snapshot from start to end (B400f): under repeatable
+/// read a commit does not see what another committed meanwhile, so it cannot
+/// check the parent it stores.
+#[test]
+fn two_saves_under_repeatable_read_never_store_a_loop() {
+    run_test(async {
+        let app = shared_app().await;
+        let menu = fresh_menu(app);
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
+        let a = raw_link(app, &menu, live, None).await.unwrap();
+        let b = raw_link(app, &menu, live, None).await.unwrap();
+        let mut saves = Vec::new();
+        for (link, parent) in [(a, b), (b, a)] {
+            let mut tx = app.db.begin().await.unwrap();
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
+                .bind(parent)
+                .bind(link)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            saves.push(tx);
+        }
+        for save in saves {
+            let _ = save.commit().await;
+        }
+        let parents = (stored_parent(app, a).await, stored_parent(app, b).await);
+        assert_ne!(parents, (Some(b), Some(a)), "a loop is stored");
+    });
+}
+
+/// Whatever writes a link, a parent is on Live or on the link's own stage
+/// (B400f): neither a link under a parent on another stage, nor a parent moved
+/// away from a link under it, is stored.
+#[test]
+fn no_writer_stores_a_parent_on_another_stage() {
+    run_test(async {
+        let app = shared_app().await;
+        let menu = fresh_menu(app);
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
+        let (one, two) = (own_stage(app).await, own_stage(app).await);
+        let root = raw_link(app, &menu, live, None).await.unwrap();
+        let staged = raw_link(app, &menu, one, Some(root)).await.unwrap();
+        raw_link(app, &menu, one, Some(staged)).await.unwrap();
+        for stage in [live, two] {
+            assert!(
+                raw_link(app, &menu, stage, Some(staged)).await.is_err(),
+                "a link on {stage} under one on {one}"
+            );
+        }
+        for (link, to) in [(root, two), (staged, two)] {
+            let moved = sqlx::query("UPDATE menu_link SET stage_id = $1 WHERE id = $2")
+                .bind(to)
+                .bind(link)
+                .execute(&app.db)
+                .await;
+            assert!(moved.is_err(), "{link} moved away from the link under it");
+        }
+    });
+}
+
+/// A loop stored before the rule stays as it is until somebody ends it
+/// (B400f): its links can be renamed, and moved out of it.
+#[test]
+fn a_loop_already_stored_is_kept_and_can_be_ended() {
+    run_test(async {
+        let app = shared_app().await;
+        let menu = fresh_menu(app);
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
+        let a = raw_link(app, &menu, live, None).await.unwrap();
+        let b = raw_link(app, &menu, live, Some(a)).await.unwrap();
+        // As data from before the rule: written with triggers off.
+        let mut tx = app.db.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
+            .bind(b)
+            .bind(a)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let save = |id: Uuid, title: Option<&str>, parent: Option<Option<Uuid>>| {
+            trovato_kernel::models::MenuLink::update(
+                &app.db,
+                id,
+                trovato_kernel::models::UpdateMenuLink {
+                    menu_name: None,
+                    path: None,
+                    title: title.map(str::to_string),
+                    parent_id: parent,
+                    weight: None,
+                    hidden: None,
+                    plugin: None,
+                    stage_id: None,
+                },
+            )
+        };
+        save(a, Some("b400f renamed"), None).await.unwrap();
+        assert_eq!(stored_parent(app, a).await, Some(b), "the loop is kept");
+        assert_eq!(stored_parent(app, b).await, Some(a), "the loop is kept");
+        save(a, None, Some(None)).await.unwrap();
+        assert_eq!(stored_parent(app, a).await, None, "and can be ended");
+        assert_eq!(stored_parent(app, b).await, Some(a));
+    });
+}
+
 /// The parent select never offers a link its own descendants, so the cycle above
 /// is unreachable through the interface as well as refused by it.
 #[test]
