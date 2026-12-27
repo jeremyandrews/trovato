@@ -13,7 +13,9 @@ private def steps : Array AccessStep := #[
   .GroupDeny, .PublishedFastPath, .PluginDeny, .PluginGrant, .RoleAny, .RoleOwn,
   .RoleOwnUnpublished, .NoGrant, .MediaAdminister, .MediaAny, .MediaOwn, .MediaUsedBy,
   .MediaCreate, .MediaDeny, .CommentPublished, .CommentOwn, .CommentAdminister, .CommentAny,
-  .CommentCreate, .CommentPluginGrant, .CommentPluginDeny, .CommentDeny]
+  .CommentCreate, .CommentPluginGrant, .CommentPluginDeny, .CommentDeny, .TagSiteWide,
+  .TagAdminister, .TagTermPermission, .TagOwnerPermission, .TagOwnerGrant, .TagOwnerDeny,
+  .TagDeny]
 
 private def memberships : Array Trovato.Access.Membership := #[.NotMember, .Pending, .Invited, .Active]
 private def visibilities : Array StageVisibilityFact := #[.Public, .Accessible, .Internal]
@@ -37,6 +39,8 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
   field "item.kind" f.item.kind (i : Int)
   field "item.used_by_viewable" f.item.used_by_viewable (i == 9)
   field "item.host_viewable" f.item.host_viewable (i == 10)
+  field "item.tag_owned" f.item.tag_owned (i == 13)
+  field "item.owner_permission" f.item.owner_permission (i == 14)
   field "plugins" f.plugins [.Neutral, .Deny, .GrantUnpublished, .Grant]
   field "decision.allowed" d.allowed (i == 7)
   field "decision.step" d.step steps[i]!

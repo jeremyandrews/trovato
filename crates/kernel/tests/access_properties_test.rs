@@ -28,6 +28,9 @@
 //!    grant for content (`view any content`, `edit any content`, `{op} any
 //!    {type}`), no plugin, no group and no stage reaches it. Properties 1 to
 //!    5 are about content, the kind `item()` draws.
+//! 10. and 11. A tag item (kind 2) is decided by the tag rule alone (BG11
+//!    part 12): no content grant reaches it, and an owner's Deny and the
+//!    anonymous visitor write no owned tag.
 //! 7. A media item (kind 5) is decided by the media rule alone (BG15 part
 //!    4): every grant that opens content, every plugin grant and group
 //!    standing together open no media item to a viewer who is not the
@@ -455,13 +458,13 @@ proptest! {
         }
     }
 
-    /// 6. Every kind but content, media and comment is denied at the Kind step,
-    ///    unless the administrator asks. The background principal is no
+    /// 6. Every kind but content, media, comment and tag is denied at the Kind
+    ///    step, unless the administrator asks. The background principal is no
     ///    exception.
     #[test]
     fn every_kind_but_content_is_denied_at_the_kind_step(
         mut f in facts(),
-        kind in prop_oneof![2_i16..=4, 6_i16..=i16::MAX, i16::MIN..=-1],
+        kind in prop_oneof![3_i16..=4, 6_i16..=i16::MAX, i16::MIN..=-1],
         every_grant in any::<bool>(),
     ) {
         f.item.kind = kind;
@@ -601,6 +604,77 @@ proptest! {
         f.operation = op.to_string();
         f.item.host_viewable = true;
         f.plugins.push(PluginVerdict::Deny);
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+    }
+
+    /// 10. A tag is decided by the tag rule alone (BG11 part 12): every
+    ///     content grant, `tap_item_access` grant and group standing together
+    ///     open nothing to a viewer who holds no category permission, not the
+    ///     owner's and has no owner grant, but the view of a published tag of a
+    ///     site wide category, which anyone sees.
+    #[test]
+    fn no_content_grant_reaches_a_tag(
+        mut f in facts(),
+        op in prop::sample::select(vec!["view", "update", "edit", "delete", "create", "publish"]),
+        owned in any::<bool>(),
+    ) {
+        f.item.kind = 2;
+        f.item.tag_owned = owned;
+        f.item.owner_permission = false;
+        f.viewer.admin = false;
+        f.operation = op.to_string();
+        for op in ["view", "update", "edit", "delete", "create"] {
+            for p in [
+                format!("{op} any content"),
+                format!("{op} any {}", f.item.item_type),
+                format!("{op} {} content", f.item.item_type),
+                format!("{op} own content"),
+                format!("{op} own {}", f.item.item_type),
+            ] {
+                f.viewer.permissions.push(p);
+            }
+        }
+        f.viewer.permissions.push("access content".to_string());
+        f.viewer.permissions.push("bypass group access".to_string());
+        f.plugins.retain(|v| *v != PluginVerdict::Grant);
+        f.plugins.push(PluginVerdict::GrantUnpublished);
+        let d = decide_item_access(&f);
+        if d.allowed {
+            prop_assert_eq!(d.step, AccessStep::TagSiteWide);
+            prop_assert!(op == "view" && !owned && f.item.published, "{f:?} -> {d:?}");
+        } else {
+            prop_assert!(
+                matches!(d.step, AccessStep::TagDeny | AccessStep::TagOwnerDeny),
+                "{f:?} -> {d:?}"
+            );
+        }
+    }
+
+    /// 11. The owner plugin's Deny closes every write of an owned tag to a
+    ///     viewer without `administer categories`, the owner's permission
+    ///     and the term permissions included; and nobody who is not signed in
+    ///     writes one, whatever the owner grants.
+    #[test]
+    fn an_owner_deny_and_the_anonymous_visitor_write_no_owned_tag(
+        mut f in facts(),
+        op in prop::sample::select(vec!["update", "edit", "delete", "create"]),
+    ) {
+        f.item.kind = 2;
+        f.item.tag_owned = true;
+        f.item.owner_permission = true;
+        f.viewer.admin = false;
+        f.operation = op.to_string();
+        f.viewer.permissions.retain(|p| p != "administer categories");
+        for p in ["create category terms", "edit category terms", "delete category terms"] {
+            f.viewer.permissions.push(p.to_string());
+        }
+        f.plugins.push(PluginVerdict::Deny);
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+
+        f.plugins = vec![PluginVerdict::Grant];
+        f.viewer.authenticated = false;
         let d = decide_item_access(&f);
         prop_assert!(!d.allowed, "{f:?} -> {d:?}");
     }

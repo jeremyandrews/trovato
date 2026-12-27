@@ -56,6 +56,11 @@ def commentOwnReads (op perm : String) : Prop :=
   | "delete" => perm = DELETE_OWN_COMMENTS
   | _ => False
 
+/-- The permission the tag rule's term step reads for operation `op`: its term
+permission (`create category terms`, `edit category terms`, `delete category
+terms`). -/
+def tagTermReads (op perm : String) : Prop := term_permission op = some perm
+
 /-- The site permission `perm` is the one the allowing step `step` read, for
 operation `op` on an item of type `itemType`. Steps that read no site
 permission relate to none. -/
@@ -72,6 +77,8 @@ def stepReads (op itemType : String) : AccessStep → String → Prop
   | .CommentAny, perm => commentAnyReads op perm
   | .CommentOwn, perm => commentOwnReads op perm
   | .CommentCreate, perm => perm = POST_COMMENTS
+  | .TagAdminister, perm => perm = ADMINISTER_CATEGORIES
+  | .TagTermPermission, perm => tagTermReads op perm
   | _, _ => False
 
 /-- A media step reads only its own operation's permission: a delete allowed by the any step read `delete any media`, never `edit any media`, and an update allowed by the own step read `edit own media`, never `delete own media`. -/
@@ -171,6 +178,39 @@ theorem step_comment_reads (f : AccessFacts) (h : (step_comment f).allowed = tru
             | (rcases comment_write_reads f _ _ h with ⟨hst, hp⟩ | ⟨hst, hp⟩ | ⟨hst, hp⟩ <;>
                 exact ⟨_, by simp only [hop, hst, stepReads, commentAnyReads, commentOwnReads], hp⟩)
 
+/-- When the tag rule allows, either the step read a site permission the viewer
+holds, or it is one of the tag rule's three grants that read none in the
+model: the view of a published tag of a site wide category, the owner's
+declared permission (read beside the facts, from the same narrowed
+permissions), or the owner plugin's Grant. -/
+theorem step_tag_reads (f : AccessFacts) (h : (step_tag f).allowed = true) :
+    (∃ perm, stepReads f.operation f.item.item_type (step_tag f).step perm
+        ∧ has_permission f.viewer perm = true)
+    ∨ ((step_tag f).step = .TagSiteWide ∧ f.operation = "view" ∧ f.item.published = true
+        ∧ f.item.tag_owned = false)
+    ∨ ((step_tag f).step = .TagOwnerPermission ∧ f.item.owner_permission = true)
+    ∨ ((step_tag f).step = .TagOwnerGrant ∧ .Grant ∈ f.plugins) := by
+  unfold step_tag at h ⊢; split at h
+  · simp [AccessDecision.deny] at h
+  · rename_i hs; simp only [hs, Bool.false_eq_true, ite_false]
+    split at h <;> rename_i hv
+    · simp only [hv, ite_true]
+      have hv' : f.operation = "view" := by simpa using hv
+      unfold tag_view at h ⊢; repeat' split at h
+      all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads]
+    · simp only [hv, Bool.false_eq_true, ite_false]
+      cases hop : term_permission f.operation with
+      | none => simp [hop, AccessDecision.deny] at h
+      | some t =>
+        simp only [hop] at h ⊢
+        by_cases ha : has_permission f.viewer ADMINISTER_CATEGORIES = true
+        · simp only [ha, ite_true]
+          exact Or.inl ⟨ADMINISTER_CATEGORIES, by simp [stepReads, AccessDecision.allow], ha⟩
+        · have ha' : has_permission f.viewer ADMINISTER_CATEGORIES = false := by simpa using ha
+          simp only [ha', Bool.false_eq_true, ite_false] at h ⊢
+          unfold tag_write at h ⊢; repeat' split at h
+          all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads, tagTermReads]
+
 theorem viewer_has {p : Principal} {g : RoleGrants} {f : AccessFacts} {perm : String}
     (h : has_permission (f.for_principal p g).viewer perm = true) :
     perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true := by
@@ -208,6 +248,10 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
         ∧ viewer_is_author (facts.for_principal p g).viewer facts.item.author_id = true)
     ∨ ((decide p g facts).step = .CommentPluginGrant ∧ facts.operation ≠ "view"
         ∧ .Grant ∈ facts.plugins ∧ .Deny ∉ facts.plugins)
+    ∨ ((decide p g facts).step = .TagSiteWide ∧ facts.operation = "view"
+        ∧ facts.item.published = true ∧ facts.item.tag_owned = false)
+    ∨ ((decide p g facts).step = .TagOwnerPermission ∧ facts.item.owner_permission = true)
+    ∨ ((decide p g facts).step = .TagOwnerGrant ∧ .Grant ∈ facts.plugins)
     ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide p g facts).step perm
         ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true := by
   let f := facts.for_principal p g
@@ -229,13 +273,17 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
           ∧ viewer_is_author f.viewer facts.item.author_id = true)
       ∨ ((decide_item_access f).step = .CommentPluginGrant ∧ facts.operation ≠ "view"
           ∧ .Grant ∈ facts.plugins ∧ .Deny ∉ facts.plugins)
+      ∨ ((decide_item_access f).step = .TagSiteWide ∧ facts.operation = "view"
+          ∧ facts.item.published = true ∧ facts.item.tag_owned = false)
+      ∨ ((decide_item_access f).step = .TagOwnerPermission ∧ facts.item.owner_permission = true)
+      ∨ ((decide_item_access f).step = .TagOwnerGrant ∧ .Grant ∈ facts.plugins)
       ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide_item_access f).step perm
           ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true :=
     fun perm hs hh =>
-      .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, hs, viewer_has hh⟩)))))))
+      .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, hs, viewer_has hh⟩))))))))))
   rw [allowed_iff_step] at allowed
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rcases step_kind_some h with ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩
+  · rcases step_kind_some h with ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩
     · rw [hdec] at allowed; cases allowed
     · have hm : (step_media f).allowed = true := by
         rw [step_media_allowing, ← hdec]; exact allowed
@@ -253,6 +301,14 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
       · exact .inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hv, hu, hp⟩)))))
       · exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hv, hu, ha⟩))))))
       · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hv, hg, hn⟩)))))))
+    · have hm : (step_tag f).allowed = true := by
+        rw [step_tag_allowing, ← hdec]; exact allowed
+      rw [hdec]
+      rcases step_tag_reads f hm with ⟨perm, hs, hh⟩ | ⟨hs, hv, hp, ho⟩ | ⟨hs, ho⟩ | ⟨hs, hg⟩
+      · rw [← hdec] at hs ⊢; exact site perm hs hh
+      · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hv, hp, ho⟩))))))))
+      · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, ho⟩)))))))))
+      · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hg⟩))))))))))
   · obtain ⟨hdec, hadmin⟩ := step_bypass_some h
     exact Or.inl ⟨by rw [hdec]; rfl, hadmin⟩
   · rcases step_stage_some h with hdec | hdec <;> rw [hdec] at allowed <;> cases allowed
@@ -273,14 +329,14 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
           funext gr; cases gr.own <;> rfl
         rw [e]; exact ha
       obtain ⟨perm, hs, hv⟩ := any_held ha'
-      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, by rw [hr]; exact hs, hv⟩)))))))
+      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, by rw [hr]; exact hs, hv⟩))))))))))
     · have ho' : (ROLE_GRANTS.filter (fun gr => gr.own == true)).any (fun gr =>
           has_permission f.viewer (gr.permission f.operation f.item.item_type)) = true := by
         have e : (fun gr : RoleGrant => gr.own == true) = (fun gr => gr.own) := by
           funext gr; cases gr.own <;> rfl
         rw [e]; exact ho
       obtain ⟨perm, hs, hv⟩ := any_held ho'
-      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, by rw [hr]; exact hs, hv⟩)))))))
+      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, by rw [hr]; exact hs, hv⟩))))))))))
     · exact site VIEW_OWN_UNPUBLISHED (by rw [hr]; rfl) hv
     · rw [hr] at allowed; cases allowed
 
@@ -293,11 +349,16 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
     ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .CommentPublished
         ∧ facts.item.host_viewable = true ∧ facts.item.published = true)
     ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .CommentPluginGrant ∧ facts.operation ≠ "view")
+    ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .TagSiteWide
+        ∧ facts.item.published = true ∧ facts.item.tag_owned = false)
+    ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .TagOwnerPermission
+        ∧ facts.item.owner_permission = true)
+    ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .TagOwnerGrant ∧ .Grant ∈ facts.plugins)
     ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide ⟨.Anonymous, t⟩ g facts).step perm
         ∧ perm ∈ grantsOf g ANONYMOUS_ROLE_ID := by
   rcases access_allowed_only_by_roles_and_scope _ g facts allowed with
     ⟨_, hb⟩ | ⟨hs, _⟩ | ⟨hs, _⟩ | ⟨_, _, ha⟩ | ⟨hs, _⟩ | ⟨hs, _, hh, hp⟩ | ⟨_, _, _, ha⟩
-    | ⟨hs, hv, _⟩ | ⟨perm, hs, hu, _⟩
+    | ⟨hs, hv, _⟩ | ⟨hs, _, hp, ho⟩ | ⟨hs, ho⟩ | ⟨hs, hg⟩ | ⟨perm, hs, hu, _⟩
   · simp [Principal.bypassesAccess, Principal.isAdmin, Principal.isAdminKind] at hb
   · exact Or.inl hs
   · exact Or.inr (Or.inl hs)
@@ -306,7 +367,10 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
   · exact .inr (.inr (.inr (.inl ⟨hs, hh, hp⟩)))
   · simp [AccessFacts.for_principal, viewer_of, viewer_is_author] at ha
   · exact .inr (.inr (.inr (.inr (.inl ⟨hs, hv⟩))))
-  · refine .inr (.inr (.inr (.inr (.inr ⟨perm, hs, ?_⟩))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hp, ho⟩)))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, ho⟩))))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hg⟩)))))))
+  · refine .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, hs, ?_⟩)))))))
     simpa [roleUnion, Principal.roles] using hu
 
 end Trovato

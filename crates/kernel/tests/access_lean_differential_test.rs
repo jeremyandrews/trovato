@@ -41,7 +41,7 @@ use trovato_kernel::access::{
     Standing, ViewerFacts, decide_item_access,
 };
 use trovato_kernel::auth_scope::{Scope, TokenGrant, effective_rights};
-use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE};
+use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, TAG_CODE};
 use trovato_kernel::group::{RoleScope, normalize_operation};
 use trovato_kernel::models::role::well_known;
 use trovato_kernel::permission_model::{
@@ -178,6 +178,15 @@ const COMMENT_PERMISSIONS: [&str; 6] = [
     "delete any comment",
 ];
 
+/// The tag rule's permissions (BG11 part 12). The owner's declared permission
+/// is not among them: the rule reads it as an item fact.
+const TAG_PERMISSIONS: [&str; 4] = [
+    "administer categories",
+    "create category terms",
+    "edit category terms",
+    "delete category terms",
+];
+
 /// Every site permission step 4, 5 and 6 can read, plus one that grants
 /// nothing.
 fn site_permissions() -> Vec<String> {
@@ -189,6 +198,7 @@ fn site_permissions() -> Vec<String> {
     ];
     all.extend(MEDIA_PERMISSIONS.iter().map(|p| p.to_string()));
     all.extend(COMMENT_PERMISSIONS.iter().map(|p| p.to_string()));
+    all.extend(TAG_PERMISSIONS.iter().map(|p| p.to_string()));
     for op in ["view", "update", "edit", "delete", "create"] {
         all.push(format!("{op} any content"));
         all.push(format!("{op} own content"));
@@ -229,6 +239,7 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         // enough to be compared.
         some_of(&MEDIA_PERMISSIONS, 3),
         some_of(&COMMENT_PERMISSIONS, 3),
+        some_of(&TAG_PERMISSIONS, 2),
     )
         .prop_map(
             |(
@@ -243,9 +254,11 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
                 roles,
                 media,
                 comment,
+                tag,
             )| {
                 permissions.extend(media);
                 permissions.extend(comment);
+                permissions.extend(tag);
                 // Common enough to matter, rare enough not to decide everything.
                 if access {
                     permissions.push("access content".to_string());
@@ -283,6 +296,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             30 => Just(0_i16),
             5 => Just(5_i16),
             5 => Just(1_i16),
+            5 => Just(2_i16),
             1 => 2_i16..=4,
             1 => any::<i16>(),
         ],
@@ -291,9 +305,23 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         // The item it is on is one the viewer may view: read by the comment
         // rule alone.
         prop::bool::weighted(0.7),
+        // Its category is owned, and the viewer holds the owner's declared
+        // permission: read by the tag rule alone.
+        prop::bool::weighted(0.5),
+        prop::bool::weighted(0.3),
     )
         .prop_map(
-            |(id, t, author_id, published, kind, used_by_viewable, host_viewable)| ItemFacts {
+            |(
+                id,
+                t,
+                author_id,
+                published,
+                kind,
+                used_by_viewable,
+                host_viewable,
+                tag_owned,
+                owner_permission,
+            )| ItemFacts {
                 id,
                 item_type: t.to_string(),
                 author_id,
@@ -301,6 +329,8 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 kind,
                 used_by_viewable,
                 host_viewable,
+                tag_owned,
+                owner_permission,
             },
         )
 }
@@ -493,6 +523,18 @@ const COMMENT_FITS: [(&str, &str); 10] = [
     ("delete", "administer comments"),
 ];
 
+/// An operation and a tag permission that decides it on a tag item, as
+/// [`MEDIA_FITS`]: the term permissions decide on a site wide category alone,
+/// `administer categories` on any.
+const TAG_FITS: [(&str, &str); 6] = [
+    ("create", "create category terms"),
+    ("update", "edit category terms"),
+    ("edit", "edit category terms"),
+    ("delete", "delete category terms"),
+    ("view", "administer categories"),
+    ("delete", "administer categories"),
+];
+
 fn facts() -> impl Strategy<Value = AccessFacts> {
     (
         prop_oneof![
@@ -537,6 +579,10 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                     viewer.permissions.push(permission.to_string());
                 } else if fitting && item.kind == COMMENT_CODE {
                     let (fit_op, permission) = *pick.get(&COMMENT_FITS);
+                    op = fit_op;
+                    viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == TAG_CODE {
+                    let (fit_op, permission) = *pick.get(&TAG_FITS);
                     op = fit_op;
                     viewer.permissions.push(permission.to_string());
                 } else if fitting && item.kind == CONTENT_CODE && own {
@@ -588,11 +634,33 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
 // What the generated cases covered
 // ---------------------------------------------------------------------------
 
+/// One count per step of `EVERY_STEP`: an array past 32 has no `Default`.
+struct StepCounts([u64; EVERY_STEP.len()]);
+
+impl Default for StepCounts {
+    fn default() -> Self {
+        Self([0; EVERY_STEP.len()])
+    }
+}
+
+impl std::ops::Index<usize> for StepCounts {
+    type Output = u64;
+    fn index(&self, i: usize) -> &u64 {
+        &self.0[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for StepCounts {
+    fn index_mut(&mut self, i: usize) -> &mut u64 {
+        &mut self.0[i]
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     cases: u64,
     /// By the step's position in `EVERY_STEP`.
-    steps: [u64; EVERY_STEP.len()],
+    steps: StepCounts,
     private_group: u64,
     internal_stage: u64,
     plugin_deny: u64,
@@ -824,6 +892,13 @@ steps!(
     CommentPluginGrant,
     CommentPluginDeny,
     CommentDeny,
+    TagSiteWide,
+    TagAdminister,
+    TagTermPermission,
+    TagOwnerPermission,
+    TagOwnerGrant,
+    TagOwnerDeny,
+    TagDeny,
 );
 
 // ---------------------------------------------------------------------------
@@ -1170,8 +1245,8 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 kind: i16::try_from(i).expect("a small index"),
                 used_by_viewable: i == 9,
                 host_viewable: i == 10,
-                tag_owned: false,
-                owner_permission: false,
+                tag_owned: i == 13,
+                owner_permission: i == 14,
             },
             stage: if i == 12 {
                 StageFacts::Missing

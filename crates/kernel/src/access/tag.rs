@@ -8,7 +8,9 @@
 //! `tap_item_access` answer reaches it:
 //!
 //! - **view**: a tag of a site wide category is seen by anyone, as the
-//!   category routes show it today. A tag of a category a plugin owns is seen
+//!   category routes show it today. (Every tag item a tag write makes is
+//!   published; one stored unpublished, by an import, is seen with
+//!   `administer categories` alone.) A tag of a category a plugin owns is seen
 //!   with `administer categories`, with the permission the owner's declaration
 //!   names ([`super::ItemFacts::owner_permission`]), or when the owner's
 //!   plugin grants a `view` for this owner (`tap_vocabulary_owner_access`);
@@ -73,7 +75,15 @@ pub fn step_tag(facts: &AccessFacts) -> AccessDecision {
     let held = |p: &str| has_permission(viewer, p);
     let owned = facts.item.tag_owned;
     if facts.operation == "view" {
-        return if !owned {
+        // Every tag of today is published; one an import stored unpublished
+        // is for the category administrators alone.
+        return if !facts.item.published {
+            if held(ADMINISTER_CATEGORIES) {
+                AccessDecision::allow(AccessStep::TagAdminister)
+            } else {
+                AccessDecision::deny(AccessStep::TagDeny)
+            }
+        } else if !owned {
             AccessDecision::allow(AccessStep::TagSiteWide)
         } else if held(ADMINISTER_CATEGORIES) {
             AccessDecision::allow(AccessStep::TagAdminister)

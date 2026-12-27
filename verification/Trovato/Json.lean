@@ -106,6 +106,12 @@ instance : FromJson ItemFacts where
       | .error _ => pure false
     host_viewable := ← match j.getObjVal? "host_viewable" with
       | .ok b => fromJson? b
+      | .error _ => pure false
+    tag_owned := ← match j.getObjVal? "tag_owned" with
+      | .ok b => fromJson? b
+      | .error _ => pure false
+    owner_permission := ← match j.getObjVal? "owner_permission" with
+      | .ok b => fromJson? b
       | .error _ => pure false }
 
 instance : FromJson StageFacts where
@@ -199,6 +205,8 @@ instance : ToJson ItemFacts where
     -- serde's `skip_serializing_if`: false is left out.
     ++ (if f.used_by_viewable then [("used_by_viewable", toJson true)] else [])
     ++ (if f.host_viewable then [("host_viewable", toJson true)] else [])
+    ++ (if f.tag_owned then [("tag_owned", toJson true)] else [])
+    ++ (if f.owner_permission then [("owner_permission", toJson true)] else [])
 
 instance : ToJson StageFacts where
   toJson

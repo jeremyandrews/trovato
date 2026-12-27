@@ -142,6 +142,8 @@ fn rust_schema() -> Schema {
             // Both true, so serde writes them: false is left out of a fact file.
             used_by_viewable: true,
             host_viewable: true,
+            tag_owned: true,
+            owner_permission: true,
         },
         stage: StageFacts::live(),
         groups: read.clone(),
@@ -218,7 +220,8 @@ fn rust_schema() -> Schema {
                 RoleOwn, RoleOwnUnpublished, NoGrant, MediaAdminister, MediaAny, MediaOwn,
                 MediaUsedBy, MediaCreate, MediaDeny, CommentPublished, CommentOwn,
                 CommentAdminister, CommentAny, CommentCreate, CommentPluginGrant,
-                CommentPluginDeny, CommentDeny,
+                CommentPluginDeny, CommentDeny, TagSiteWide, TagAdminister, TagTermPermission,
+                TagOwnerPermission, TagOwnerGrant, TagOwnerDeny, TagDeny,
             )
             .iter()
             .map(name)

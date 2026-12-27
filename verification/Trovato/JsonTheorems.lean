@@ -42,8 +42,17 @@ theorem PluginVerdict_names_nodup : ((ctor_names% PluginVerdict).map snake).Nodu
 
 theorem AccessStep_names_nodup : ((ctor_names% AccessStep).map snake).Nodup := by decide
 
+-- The kernel checks each step's name, so the proof does not grow with the
+-- elaborator's cost of reducing every name of the type for every case.
+private theorem AccessStep_roundtrip_option (x : AccessStep) :
+    (fromJson? (toJson x) : Except String AccessStep).toOption = some x := by
+  cases x <;> decide +kernel
+
 @[simp] theorem AccessStep_roundtrip (x : AccessStep) :
-    fromJson? (toJson x) = .ok x := by cases x <;> rfl
+    fromJson? (toJson x) = .ok x := by
+  have h := AccessStep_roundtrip_option x
+  revert h
+  cases (fromJson? (toJson x) : Except String AccessStep) <;> simp [Except.toOption]
 
 private theorem list_roundtrip [ToJson α] [FromJson α]
     (h : ∀ x : α, fromJson? (toJson x) = .ok x) (xs : List α) :
@@ -75,51 +84,306 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
     site_roles := ← fromJson? (toJson f.site_roles) } : Except String ViewerFacts) = _
   simp [h0] <;> rfl
 
+/-! The decoding of one `ItemFacts` for each choice of its four optional facts,
+each in a declaration of its own, so that none grows with the number of facts. -/
+
+private theorem ItemFacts_roundtrip_false_false_false_false (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false false false))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false false false) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false
+      host_viewable := false
+      tag_owned := false
+      owner_permission := false } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_false_false_false_true (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false false true))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false false true) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false
+      host_viewable := false
+      tag_owned := false
+      owner_permission := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_false_false_true_false (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false true false))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false true false) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false
+      host_viewable := false
+      tag_owned := ← fromJson? (toJson true)
+      owner_permission := false } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_false_false_true_true (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false true true))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false true true) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false
+      host_viewable := false
+      tag_owned := ← fromJson? (toJson true)
+      owner_permission := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_false_true_false_false (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true false false))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true false false) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false
+      host_viewable := ← fromJson? (toJson true)
+      tag_owned := false
+      owner_permission := false } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_false_true_false_true (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true false true))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true false true) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false
+      host_viewable := ← fromJson? (toJson true)
+      tag_owned := false
+      owner_permission := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_false_true_true_false (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true true false))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true true false) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false
+      host_viewable := ← fromJson? (toJson true)
+      tag_owned := ← fromJson? (toJson true)
+      owner_permission := false } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_false_true_true_true (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true true true))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true true true) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := false
+      host_viewable := ← fromJson? (toJson true)
+      tag_owned := ← fromJson? (toJson true)
+      owner_permission := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_true_false_false_false (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false false false))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false false false) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := false
+      tag_owned := false
+      owner_permission := false } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_true_false_false_true (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false false true))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false false true) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := false
+      tag_owned := false
+      owner_permission := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_true_false_true_false (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false true false))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false true false) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := false
+      tag_owned := ← fromJson? (toJson true)
+      owner_permission := false } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_true_false_true_true (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false true true))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false true true) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := false
+      tag_owned := ← fromJson? (toJson true)
+      owner_permission := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_true_true_false_false (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true false false))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true false false) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := ← fromJson? (toJson true)
+      tag_owned := false
+      owner_permission := false } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_true_true_false_true (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true false true))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true false true) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := ← fromJson? (toJson true)
+      tag_owned := false
+      owner_permission := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_true_true_true_false (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true true false))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true true false) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := ← fromJson? (toJson true)
+      tag_owned := ← fromJson? (toJson true)
+      owner_permission := false } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
+private theorem ItemFacts_roundtrip_true_true_true_true (id item_type author_id : String)
+    (published : Bool) (kind : Int)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true true true))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true true true) := by
+  change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← fromJson? (toJson true)
+      host_viewable := ← fromJson? (toJson true)
+      tag_owned := ← fromJson? (toJson true)
+      owner_permission := ← fromJson? (toJson true) } : Except String ItemFacts) = _
+  simp_all <;> rfl
+
 @[simp] private theorem ItemFacts_roundtrip (f : ItemFacts)
     (h0 : canonicalUuid f.id = .ok f.id)
     (h1 : canonicalUuid f.author_id = .ok f.author_id)
     : fromJson? (toJson f) = .ok f := by
-  -- `used_by_viewable` and `host_viewable` are each written only when true, and
-  -- read as false when absent.
+  -- `used_by_viewable`, `host_viewable`, `tag_owned` and `owner_permission` are
+  -- each written only when true, and read as false when absent.
   cases f with
-  | mk id item_type author_id published kind used host =>
-  cases used <;> cases host
-  · change (do return {
-      id := ← canonicalUuid id
-      item_type := ← fromJson? (toJson item_type)
-      author_id := ← canonicalUuid author_id
-      published := ← fromJson? (toJson published)
-      kind := ← fromJson? (toJson kind)
-      used_by_viewable := false
-      host_viewable := false } : Except String ItemFacts) = _
-    simp_all <;> rfl
-  · change (do return {
-      id := ← canonicalUuid id
-      item_type := ← fromJson? (toJson item_type)
-      author_id := ← canonicalUuid author_id
-      published := ← fromJson? (toJson published)
-      kind := ← fromJson? (toJson kind)
-      used_by_viewable := false
-      host_viewable := ← fromJson? (toJson true) } : Except String ItemFacts) = _
-    simp_all <;> rfl
-  · change (do return {
-      id := ← canonicalUuid id
-      item_type := ← fromJson? (toJson item_type)
-      author_id := ← canonicalUuid author_id
-      published := ← fromJson? (toJson published)
-      kind := ← fromJson? (toJson kind)
-      used_by_viewable := ← fromJson? (toJson true)
-      host_viewable := false } : Except String ItemFacts) = _
-    simp_all <;> rfl
-  · change (do return {
-      id := ← canonicalUuid id
-      item_type := ← fromJson? (toJson item_type)
-      author_id := ← canonicalUuid author_id
-      published := ← fromJson? (toJson published)
-      kind := ← fromJson? (toJson kind)
-      used_by_viewable := ← fromJson? (toJson true)
-      host_viewable := ← fromJson? (toJson true) } : Except String ItemFacts) = _
-    simp_all <;> rfl
+  | mk id item_type author_id published kind used host owned perm =>
+  cases used <;> cases host <;> cases owned <;> cases perm
+  · exact ItemFacts_roundtrip_false_false_false_false id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_false_false_false_true id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_false_false_true_false id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_false_false_true_true id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_false_true_false_false id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_false_true_false_true id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_false_true_true_false id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_false_true_true_true id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_true_false_false_false id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_true_false_false_true id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_true_false_true_false id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_true_false_true_true id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_true_true_false_false id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_true_true_false_true id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_true_true_true_false id item_type author_id published kind h0 h1
+  · exact ItemFacts_roundtrip_true_true_true_true id item_type author_id published kind h0 h1
 
 @[simp] private theorem stage_roundtrip (s : StageFacts) : fromJson? (toJson s) = .ok s := by
   cases s with
@@ -185,8 +449,28 @@ theorem facts_roundtrip (f : AccessFacts)
     plugins := ← fromJson? (toJson f.plugins) } : Except String AccessFacts) = _
   simp [list_roundtrip, h0, h1, h2] <;> rfl
 
-theorem decision_roundtrip (d : AccessDecision) : fromJson? (toJson d) = .ok d := by
+-- Checked by the kernel case by case, as [`AccessStep_roundtrip`] is.
+private theorem decision_roundtrip_allowed (step : AccessStep) :
+    (fromJson? (toJson (AccessDecision.mk true step)) : Except String AccessDecision).toOption
+      = some (AccessDecision.mk true step) := by
+  cases step <;> decide +kernel
+
+private theorem decision_roundtrip_denied (step : AccessStep) :
+    (fromJson? (toJson (AccessDecision.mk false step)) : Except String AccessDecision).toOption
+      = some (AccessDecision.mk false step) := by
+  cases step <;> decide +kernel
+
+private theorem decision_roundtrip_option (d : AccessDecision) :
+    (fromJson? (toJson d) : Except String AccessDecision).toOption = some d := by
   cases d with
-  | mk allowed step => cases step <;> rfl
+  | mk allowed step =>
+    cases allowed
+    · exact decision_roundtrip_denied step
+    · exact decision_roundtrip_allowed step
+
+theorem decision_roundtrip (d : AccessDecision) : fromJson? (toJson d) = .ok d := by
+  have h := decision_roundtrip_option d
+  revert h
+  cases (fromJson? (toJson d) : Except String AccessDecision) <;> simp [Except.toOption]
 
 end Trovato.JsonTheorems

@@ -1892,7 +1892,7 @@
   },
   {
     "name": "tag_item_closed_to_edit_any_content",
-    "why": "A category tag (kind 2) is not content: edit any content does not reach it, and a plugin is never asked about it.",
+    "why": "A category tag (kind 2) is decided by the tag rule (BG11 part 12): edit any content does not reach it, and its plugins' tap_item_access answers are not read; only administer categories or edit category terms edits a site wide category's tag.",
     "facts": {
       "operation": "edit",
       "viewer": {
@@ -1928,7 +1928,7 @@
     },
     "expected": {
       "allowed": false,
-      "step": "kind_deny"
+      "step": "tag_deny"
     }
   },
   {
@@ -3592,6 +3592,679 @@
     "expected": {
       "allowed": false,
       "step": "comment_deny"
+    }
+  },
+  {
+    "name": "tag_site_wide_seen_by_anonymous",
+    "why": "A published tag of a site wide category is seen by anyone, as the category routes show it today; no permission is read.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tag_site_wide"
+    }
+  },
+  {
+    "name": "tag_unpublished_hidden_from_a_visitor",
+    "why": "Every tag a tag write makes is published; one an import stored unpublished is for the category administrators alone, whatever content grants the viewer holds.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content",
+          "view unpublished content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 2
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant_unpublished"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tag_deny"
+    }
+  },
+  {
+    "name": "tag_unpublished_seen_with_administer_categories",
+    "why": "administer categories sees an unpublished tag.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer categories"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 2
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tag_administer"
+    }
+  },
+  {
+    "name": "tag_owned_closed_to_content_grants",
+    "why": "A tag of a category a plugin owns is not seen through view any content or a plugin's tap_item_access grant: only administer categories, the owner's declared permission or the owner's answer open it.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content",
+          "view any tag"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2,
+        "tag_owned": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tag_deny"
+    }
+  },
+  {
+    "name": "tag_owned_seen_with_the_owners_permission",
+    "why": "The permission the owner's declaration names sees every owned tag of that owner type.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2,
+        "tag_owned": true,
+        "owner_permission": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tag_owner_permission"
+    }
+  },
+  {
+    "name": "tag_owned_seen_by_the_owners_grant",
+    "why": "The owner plugin's grant (tap_vocabulary_owner_access, for this owner) shows an owned tag, also to the anonymous visitor.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2,
+        "tag_owned": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tag_owner_grant"
+    }
+  },
+  {
+    "name": "tag_owned_view_ignores_an_owner_deny",
+    "why": "A view of an owned tag is opened by the owner's permission; the owner plugin's Deny is no view's word, as today's read rule ignores it.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2,
+        "tag_owned": true,
+        "owner_permission": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tag_owner_permission"
+    }
+  },
+  {
+    "name": "tag_site_wide_edited_with_edit_category_terms",
+    "why": "edit category terms edits a site wide category's tags without administer categories, as the categories admin admits.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit category terms"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tag_term_permission"
+    }
+  },
+  {
+    "name": "tag_site_wide_made_with_create_category_terms",
+    "why": "create category terms makes a site wide category's tags.",
+    "facts": {
+      "operation": "create",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "create category terms"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tag_term_permission"
+    }
+  },
+  {
+    "name": "tag_delete_not_by_edit_category_terms",
+    "why": "A term permission is its operation's alone: edit category terms deletes nothing.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit category terms",
+          "create category terms"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tag_deny"
+    }
+  },
+  {
+    "name": "tag_owned_not_edited_with_term_permissions",
+    "why": "The term permissions reach site wide categories alone; an owned category's tags stay with its owner.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit category terms",
+          "edit any content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2,
+        "tag_owned": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tag_deny"
+    }
+  },
+  {
+    "name": "tag_owner_deny_wins_over_the_owners_permission",
+    "why": "The owner plugin's Deny refuses a write of an owned tag to anyone but a holder of administer categories, the declared permission included, as an owner route refuses.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2,
+        "tag_owned": true,
+        "owner_permission": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "deny"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tag_owner_deny"
+    }
+  },
+  {
+    "name": "tag_administer_categories_beats_an_owner_deny",
+    "why": "administer categories edits every category's tags, an owner's too, whatever its plugin answers, as the categories admin admits.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer categories"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2,
+        "tag_owned": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "deny"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tag_administer"
+    }
+  },
+  {
+    "name": "tag_owned_write_never_anonymous",
+    "why": "An owner's route sends the anonymous visitor to sign in: no owner grant lets them write a tag.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2,
+        "tag_owned": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tag_deny"
+    }
+  },
+  {
+    "name": "tag_on_an_internal_stage_closed_to_anonymous",
+    "why": "The stage step holds for tags as for content: an Internal stage is closed to the anonymous visitor, before anything else.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tag",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 2
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "review",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tag_deny"
     }
   }
 ]

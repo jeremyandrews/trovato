@@ -43,7 +43,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 69, "the fixture holds 69 cases");
+    assert_eq!(cases.len(), 84, "the fixture holds 84 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -260,15 +260,15 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every kind but content, media and comment is denied at the Kind step,
-/// whatever the viewer holds, unless the administrator asks; content is
-/// decided as before. Media (kind 5) and comments (kind 1) have their own
-/// rules, below.
+/// Every kind but content, media, comment and tag is denied at the Kind
+/// step, whatever the viewer holds, unless the administrator asks; content is
+/// decided as before. Media (kind 5), comments (kind 1) and tags (kind 2) have
+/// their own rules, below.
 #[test]
-fn the_kind_step_closes_every_kind_but_content_media_and_comment() {
+fn the_kind_step_closes_every_kind_but_content_media_comment_and_tag() {
     let (_, cases) = cases();
     for case in &cases {
-        for kind in [2_i16, 3, 4, 6, 42] {
+        for kind in [3_i16, 4, 6, 42] {
             let mut facts = case.facts.clone();
             facts.item.kind = kind;
             let got = decide_item_access(&facts);
@@ -284,6 +284,90 @@ fn the_kind_step_closes_every_kind_but_content_media_and_comment() {
                 }
             };
             assert_eq!(got, expected, "{} as kind {kind}", case.name);
+        }
+    }
+}
+
+/// A tag item (kind 2) is decided by the tag rule alone (BG11 part 12): every
+/// case's facts, as a tag of a site wide category and of an owned one, get
+/// what today's category rule answers, read off the viewer's category
+/// permissions, the owner's answer and the stage alone; no content grant,
+/// group or `tap_item_access` answer reaches it.
+#[test]
+fn a_tag_item_is_decided_by_the_tag_rule_alone() {
+    let (_, cases) = cases();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 2) {
+        for owned in [false, true] {
+            let mut facts = case.facts.clone();
+            facts.item.kind = 2;
+            facts.item.tag_owned = owned;
+            let got = decide_item_access(&facts);
+            let held = |p: &str| facts.viewer.permissions.iter().any(|h| h == p);
+            let stage_closed = facts.stage == StageFacts::Missing
+                || (matches!(
+                    facts.stage,
+                    StageFacts::Found {
+                        visibility: StageVisibilityFact::Internal,
+                        ..
+                    }
+                ) && !facts.viewer.authenticated);
+            let administer = held("administer categories");
+            let term = match facts.operation.as_str() {
+                "create" => Some("create category terms"),
+                "update" | "edit" => Some("edit category terms"),
+                "delete" => Some("delete category terms"),
+                _ => None,
+            };
+            let grant = facts.plugins.contains(&PluginVerdict::Grant);
+            let deny = facts.plugins.contains(&PluginVerdict::Deny);
+            let step = if facts.viewer.admin {
+                AccessStep::Bypass
+            } else if stage_closed {
+                AccessStep::TagDeny
+            } else if facts.operation == "view" {
+                if !facts.item.published {
+                    if administer {
+                        AccessStep::TagAdminister
+                    } else {
+                        AccessStep::TagDeny
+                    }
+                } else if !owned {
+                    AccessStep::TagSiteWide
+                } else if administer {
+                    AccessStep::TagAdminister
+                } else if grant {
+                    AccessStep::TagOwnerGrant
+                } else {
+                    AccessStep::TagDeny
+                }
+            } else if let Some(term) = term {
+                if administer {
+                    AccessStep::TagAdminister
+                } else if !owned {
+                    if held(term) {
+                        AccessStep::TagTermPermission
+                    } else {
+                        AccessStep::TagDeny
+                    }
+                } else if !facts.viewer.authenticated {
+                    AccessStep::TagDeny
+                } else if deny {
+                    AccessStep::TagOwnerDeny
+                } else if grant {
+                    AccessStep::TagOwnerGrant
+                } else {
+                    AccessStep::TagDeny
+                }
+            } else {
+                AccessStep::TagDeny
+            };
+            let allowed = !matches!(step, AccessStep::TagDeny | AccessStep::TagOwnerDeny);
+            assert_eq!(
+                got,
+                AccessDecision { allowed, step },
+                "{} as a tag item, owned {owned}",
+                case.name
+            );
         }
     }
 }
