@@ -112,18 +112,20 @@ not listings and stay unfiltered. The design is in
 
 ### Comment items
 
-A comment can be stored as an item of the kernel's type `comment` (kind
+A comment is an item of the kernel's type `comment` (kind
 `comment`, code 1): its title is the subject, its fields are `body`, `parent`
 (the comment it answers) and `tombstone`, and it needs a subject or a body.
 `ItemService::create_comment`, `update_comment`, `delete_comment` and
 `comment_thread` (`crate::content::comment_kind`) are its operations. A generic
-create refuses the type, because a comment needs its host; so do `trovato
-import` and config import. Comment items are Live only, are in no listing, and
+create refuses the type, because a comment needs its host; so does config import.
+`trovato import` takes comments as records of their own type. Comment items are Live only, are in no listing, and
 fire the comment taps, never the item taps. The type is not offered where
 content types are listed.
 
-The comment routes still read and write the `comment` table. Moving the stored
-comments, and the routes, is part 9 of
+`CommentService` is a thin layer over these operations for the routes, the
+moderation screen, mail and votes. `comment`, the name of the table comments
+were in, is a view with its columns that refuses every write. The search vector
+of an item holds the words of the comments a visitor of it sees. See part 9 of
 [everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
 
 ### Media items

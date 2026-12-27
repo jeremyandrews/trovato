@@ -81,7 +81,7 @@ async fn item_by(app: &TestApp, item_type: &str, author: Uuid) -> Uuid {
         .id;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(id)
             .execute(&pool)
             .await;
@@ -110,7 +110,7 @@ async fn member(app: &TestApp) -> (String, Uuid) {
         .expect("find user");
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE author_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_BY)
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -159,24 +159,39 @@ async fn comment_at(
     created: i64,
     body: &str,
 ) -> Uuid {
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, status, created, changed) \
-         VALUES ($1, $2, $3, $4, $5, 'plain_text', 1, $6, $6)",
-    )
-    .bind(id)
-    .bind(item_id)
-    .bind(parent)
-    .bind(author)
-    .bind(body)
-    .bind(created)
-    .execute(&app.db)
+    common::comments::Seed {
+        parent,
+        created,
+        ..common::comments::Seed::new(item_id, author, body)
+    }
+    .store(&app.db)
     .await
-    .expect("insert comment");
-    id
 }
 
 async fn page(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {
+    let uri = address(app, cookies, uri).await;
+    page_at(app, cookies, &uri).await
+}
+
+/// The address `uri` is read at: a page of a thread asked for by its number
+/// answers with the address of its cursor.
+async fn address(app: &TestApp, cookies: &str, uri: &str) -> String {
+    if !uri.contains("page=") {
+        return uri.to_string();
+    }
+    let response = app
+        .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), cookies)
+        .await;
+    if response.status() != StatusCode::MOVED_PERMANENTLY {
+        return uri.to_string();
+    }
+    let to = response.headers()[header::LOCATION].to_str().unwrap();
+    assert!(to.contains("after="), "{uri} to {to}");
+    to.to_string()
+}
+
+/// The page at `uri`, no redirect followed.
+async fn page_at(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {
     let response = app
         .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), cookies)
         .await;
@@ -520,11 +535,12 @@ async fn user_reads_beside(
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
     common::scoped_subscribers_see_every_callsite();
+    let uri = &address(app, cookies, uri).await;
     app.state.users().clear_local();
     neighbour.await;
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(Statements(seen.clone()));
-    let (status, html) = page(app, cookies, uri).with_subscriber(subscriber).await;
+    let (status, html) = page_at(app, cookies, uri).with_subscriber(subscriber).await;
     assert_eq!(status, StatusCode::OK, "{uri}");
     let reads = seen
         .lock()
@@ -542,21 +558,15 @@ async fn chain(app: &TestApp, item_id: Uuid, first: Uuid, second: Uuid) {
     let mut parent = None;
     for depth in 0..5i16 {
         let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, \
-             status, created, changed, depth) \
-             VALUES ($1, $2, $3, $4, $5, 'plain_text', 1, $6, $6, $7)",
-        )
-        .bind(id)
-        .bind(item_id)
-        .bind(parent)
-        .bind(if depth % 2 == 0 { first } else { second })
-        .bind(format!("Depth {depth}"))
-        .bind(1_600_000_000 + i64::from(depth))
-        .bind(depth)
-        .execute(&app.db)
-        .await
-        .expect("insert comment");
+        let author = if depth % 2 == 0 { first } else { second };
+        common::comments::Seed {
+            id,
+            parent,
+            created: 1_600_000_000 + i64::from(depth),
+            ..common::comments::Seed::new(item_id, author, &format!("Depth {depth}"))
+        }
+        .store(&app.db)
+        .await;
         parent = Some(id);
     }
 }

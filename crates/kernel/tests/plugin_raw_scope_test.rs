@@ -264,7 +264,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid, run: &str) -> Site {
              (SELECT id FROM config_revision WHERE tenant_id = $1)",
             "DELETE FROM config_revision WHERE tenant_id = $1",
             "DELETE FROM site_config WHERE tenant_id = $1",
-            "DELETE FROM comment WHERE tenant_id = $1",
+            common::comments::REMOVE_OF_SITE,
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
@@ -323,7 +323,7 @@ async fn seed_rows(app: &TestApp, site: &Site, author: Uuid, run: &str) -> Rows 
             for sql in [
                 "DELETE FROM doc_ingest_status WHERE item_id = $1",
                 "DELETE FROM book_page WHERE item_id = $1 OR book_id = $1",
-                "DELETE FROM comment WHERE item_id = $1",
+                common::comments::REMOVE_ON,
                 "DELETE FROM item WHERE id = $1",
                 "DELETE FROM search_index_queue WHERE item_id = $1",
             ] {
@@ -332,19 +332,13 @@ async fn seed_rows(app: &TestApp, site: &Site, author: Uuid, run: &str) -> Rows 
         });
         ids.push(id);
     }
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, author_id, body, status, created, changed, tenant_id) \
-         VALUES ($1, $2, $3, $4, 1, $5, $5, $6)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(ids[0])
-    .bind(author)
-    .bind(format!("{mk} comment"))
-    .bind(now)
-    .bind(site.id)
-    .execute(&app.db)
-    .await
-    .expect("insert comment");
+    common::comments::Seed {
+        format: "filtered_html",
+        created: now,
+        ..common::comments::Seed::new(ids[0], author, &format!("{mk} comment"))
+    }
+    .store(&app.db)
+    .await;
     sqlx::query(
         "INSERT INTO url_alias (source, alias, created, tenant_id) VALUES ($1, $2, $3, $4)",
     )

@@ -246,13 +246,11 @@ async fn build_fixture(app: &common::TestApp) -> Fixture {
         CommentStatus::Unpublished.as_i16(),
     )
     .await;
-    create_comment(
-        app,
-        hidden,
-        &format!("On an internal item {}", words.hidden_item),
-        CommentStatus::Published.as_i16(),
-    )
-    .await;
+    // Posted while the item was on live: nobody comments in a stage.
+    let on_hidden = format!("On an internal item {}", words.hidden_item);
+    common::comments::Seed::new(hidden, Uuid::nil(), &on_hidden)
+        .store(&app.db)
+        .await;
     create_comment(
         app,
         draft,

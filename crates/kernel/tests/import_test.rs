@@ -24,6 +24,10 @@ const Y2015: i64 = 1_420_070_400;
 const Y2016: i64 = 1_451_606_400;
 const Y2017: i64 = 1_483_228_800;
 
+/// The imports that may run at once in this process ([`run`]).
+static AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(IMPORTS_AT_ONCE);
+const IMPORTS_AT_ONCE: usize = 4;
+
 async fn run(
     app: &TestApp,
     lines: &[serde_json::Value],
@@ -34,7 +38,6 @@ async fn run(
     // while the field checks take another from the shared pool, and fourteen
     // at once can starve a small one (as `trovato import`, alone in its
     // process, never is).
-    static AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let _turn = AT_ONCE
         .acquire()
         .await
@@ -602,14 +605,17 @@ fn imported_comments_keep_their_ids_dates_and_threads() {
                 (top, None, Y2015, Y2015, 0),
                 (reply, Some(top), Y2016, Y2016, 1)
             ],
-            "ids, dates and the thread kept; the trigger set the depth"
+            "ids, dates and the thread kept; the depth follows the thread"
         );
-        let count: i32 = sqlx::query_scalar("SELECT comment_count FROM item WHERE id = $1")
-            .bind(item)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-        assert_eq!(count, 2, "the trigger counted them");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT value FROM item_aggregate \
+             WHERE name = 'comments' AND key = $1::text AND scope = 'public'",
+        )
+        .bind(item)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(count, 2, "they are counted");
 
         let again = run(app, &lines, false).await.expect("rerun");
         assert_eq!(again.changes(), 0, "{:?}", again.counts);
@@ -682,7 +688,7 @@ fn a_comment_that_fails_validation_writes_nothing() {
                     c["body"] = json!("  ");
                     c
                 },
-                "a comment needs a subject or a body",
+                "Enter at least one of Subject or Comment.",
             ),
             (
                 {
@@ -690,7 +696,7 @@ fn a_comment_that_fails_validation_writes_nothing() {
                     c["subject"] = json!("s".repeat(300));
                     c
                 },
-                "subject",
+                "Subject must be at most 255 characters.",
             ),
             (
                 {
@@ -835,10 +841,10 @@ fn an_imported_redirect_redirects_and_reruns_unchanged() {
 /// transaction, not through `RedirectService`, and the run bumps every kind
 /// once at commit (`clear_everywhere`) rather than once per record.
 ///
-/// `CacheKind::Redirects` is a counter this whole test binary shares: every
-/// other import test's own `run()` call bumps it too (`clear_everywhere`
-/// bumps every kind, not only the one the test changed), and those run
-/// concurrently with this one. So the count this asserts is not an exact
+/// `CacheKind::Redirects` is a counter every import bumps (`clear_everywhere`
+/// bumps every kind, not only the one the test changed). This process's other
+/// imports wait while this one runs; another process on the same Redis does
+/// not. So the count this asserts is not an exact
 /// before-plus-one, which would be flaky under that sharing; it asserts the
 /// one proportion a per-record bump could not produce: the bump from twenty
 /// records lands far below twenty, not anywhere near it.
@@ -863,6 +869,10 @@ fn an_import_of_several_redirects_bumps_the_cache_once() {
             })
             .collect();
 
+        let _alone = AT_ONCE
+            .acquire_many(IMPORTS_AT_ONCE as u32)
+            .await
+            .expect("the semaphore is never closed");
         let before = trovato_kernel::cache::generation::current(
             app.state.redis(),
             trovato_kernel::cache::generation::CacheKind::Redirects,
@@ -870,7 +880,10 @@ fn an_import_of_several_redirects_bumps_the_cache_once() {
         .await
         .unwrap_or(0);
 
-        let report = run(app, &lines, false).await.expect("imports");
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let report = import(&app.state, text.as_bytes(), false)
+            .await
+            .expect("imports");
         assert_eq!(report.of("redirect").created, RECORDS);
 
         let after = trovato_kernel::cache::generation::current(
@@ -1304,5 +1317,62 @@ fn a_hash_in_an_unknown_format_is_refused_and_not_echoed() {
                 .unwrap();
             assert_eq!(n, 0, "nothing was written");
         }
+    });
+}
+
+/// An import that changes a comment waits for its thread before it locks the
+/// comment, as a moderator's save does: in the other order the two would each
+/// hold what the other needs.
+#[test]
+fn an_import_waits_for_the_thread_before_it_locks_a_comment() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_comments").await;
+        let writer = author(app, "bg11p9_locks").await;
+        let (item, comment) = (Uuid::now_v7(), Uuid::now_v7());
+        forget_items(app, vec![item]);
+        let line = |body: &str| comment_line(comment, item, None, writer, body, Y2015);
+        let page = item_line(item, writer, "BG11p9 locks", Y2016);
+        run(app, &[page.clone(), line("before")], false)
+            .await
+            .expect("imports");
+
+        // A write to the thread is under way.
+        let mut other = app.db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM item_aggregate \
+             WHERE name = 'comments' AND key = $1 AND scope = 'all' FOR UPDATE",
+        )
+        .bind(item.to_string())
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+        let changed = [page, line("after")];
+        let importing = run(app, &changed, false);
+        let writing = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let free = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(comment)
+                .execute(&mut *other)
+                .await;
+            let _ = other.rollback().await;
+            free.map(|_| ())
+        };
+        let (report, free) = tokio::join!(importing, writing);
+        free.expect("the import has not locked the comment");
+        assert_eq!(report.expect("imports").of("comment").updated, 1);
     });
 }

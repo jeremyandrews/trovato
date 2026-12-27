@@ -285,7 +285,7 @@ fn clean_up_on_exit(app: &TestApp, users: Vec<Uuid>, items: Vec<Uuid>, mail: Vec
                     .await
                     .unwrap_or_default();
             for statement in [
-                "DELETE FROM comment WHERE author_id = $1",
+                common::comments::REMOVE_BY,
                 "DELETE FROM user_roles WHERE user_id = $1",
                 "DELETE FROM users WHERE id = $1",
             ] {

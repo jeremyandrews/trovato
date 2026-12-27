@@ -104,7 +104,7 @@ async fn item_by(app: &TestApp, author_id: Uuid, title: &str) -> Uuid {
         .id;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(id)
             .execute(&pool)
             .await;

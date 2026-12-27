@@ -267,16 +267,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "comment",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists {
-            per_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "config_revision",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -1242,7 +1232,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "category_tag_hierarchy",
     "language",
     "item",
-    "comment",
     "config_revision",
     "config_stage_association",
     "config_translation",
@@ -1738,8 +1727,9 @@ mod tests {
         // beside `image_style`, and so are the three OAuth tables beside
         // `oauth_client` (B419g); `menu` (BG100) is one
         // beside `menu_link`; `write_probe` is an operator
-        // table. `file_reference` went with BG15 part 6b.
-        assert_eq!(count(TableKind::Site), 91);
+        // table. `file_reference` went with BG15 part 6b, and `comment`, a view
+        // since, with BG11 part 9.
+        assert_eq!(count(TableKind::Site), 90);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);

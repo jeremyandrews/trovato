@@ -739,9 +739,11 @@ reads a page of a million comment thread from an index in order.
   key per level) and drops every row with an ancestor that is not published,
   or not there. A page that starts inside a hidden subtree therefore still
   hides it, in every order. In thread order the read then goes on past the
-  whole hidden subtree by moving its cursor there. After ten such rounds a
-  page is returned short, with its cursor, so no request reads a whole hidden
-  thread.
+  whole hidden subtree by moving its cursor there. The statement itself leaves
+  out what is not published (`status = 1`), so comments held back by the
+  thousand are filtered by the database and none is sent. One read is returned
+  short after ten rounds, with its cursor; the item page and the API read on
+  until their page is full.
 - The item page shows a page of the thread by cursor (`?after=<key>`);
   `/comment/{id}` keeps redirecting to the page holding the comment, now by
   cursor. `?page=N` links from before the move still work for
@@ -1569,7 +1571,27 @@ every kind is an item.
    pass on comment items. Fails on `main`: no kind 1.
    Depends on: 1, 2, 5, 6, 7.
 
-9. **Comments move (BG11j).**
+9. **Comments move (BG11j).** **Built (BG11p9):** the migrations
+   `20261231185516` to `20261231200626`, `crates/kernel/src/content/comment_kind.rs`,
+   `crates/kernel/src/services/comment.rs`, tests
+   `crates/kernel/tests/comment_move_test.rs`. It was split otherwise than below:
+   first every statement on the table behind the model and the service, then the
+   move with erasure and spam. Decided on the way:
+   - The readers of `item.comment_count` stay, though the column goes: the front
+     page, a theme's list rows, "Most discussed this week" and a gather row read
+     the `public` count of `item_aggregate` by its primary key in the statement
+     they had.
+   - That count follows the thread, so a published reply under a hidden comment
+     is no longer counted. It is the one number that differs after the move.
+   - The spam verdict is saved with `expected_revision_id`, and only over the
+     subject, the body and the status that were judged.
+   - The view `comment` is the gather base of that name, under the old columns,
+     so a stored gather and the one `trovato_comments` seeds needed no rewrite.
+     An item gather of `kinds: ["comment"]` still lists nothing: the site rule in
+     SQL admits no comment.
+   - A thread is paged by number up to 200 pages, and by first and next links
+     past them. The moderation screen shows up to 200 pages.
+   - 100,000 comments, half of them replies, moved in 28 seconds.
    Scope: the `_incompatible_` batched migration from `comment` to items
    (ids kept, thread keys from the old tree, one revision each, counts
    rebuilt, `item.comment_count` and its trigger dropped, the `comment` table

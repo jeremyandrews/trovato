@@ -123,14 +123,15 @@ a site overrides it like any other template. It is given:
 | Variable | What it holds |
 | :- | :- |
 | `comments` | This page of the thread, in order. Each has `id`, `depth` (0 when the type's thread is flat), `created`, `author_name`, `author_url` (the author's account page, or null when this viewer may not read it), `subject` (plain text, may be null), `body_html` (already filtered by the comment's text format; print it with `safe`), `can_edit`, `can_delete`, `in_reply_to` (from depth 4, the name of the author it answers when that comment is on the same page, or null), `in_reply_to_earlier_page` (from depth 4, true when the comment it answers is on an earlier page) and, for nesting replies as lists, `replies_follow` (its replies follow, so its `<li>` stays open around their `<ol>`) and `lists_closed` (how many reply lists end after it) |
-| `total` | How many comments the whole thread holds |
+| `total` | How many comments a visitor sees in the whole thread. A reply under a comment that is not published is not counted |
 | `item_id` | The item's id |
 | `comments_open` | Whether the item takes new comments |
 | `can_comment` | Whether this viewer may post one; `can_reply` is the same value |
 | `user_logged_in` | Whether the viewer is signed in |
 | `current_path` | The page's path, for a login link's `destination` and the pager |
 | `comment_outcome` | The page address's `?comment=` value, or null. The kernel sets it to say what just happened to a comment this viewer posted, edited or deleted: `posted`, `pending`, `updated`, `deleted` or `error`. Anyone can put another value in a link, so compare it rather than print it unescaped |
-| `comment_page`, `comment_pages` | The thread's page shown, and how many there are |
+| `comment_page`, `comment_pages` | The thread's page shown, and how many there are. `?page=N` answers with a redirect to the address of page N, which carries a cursor (`?after=`), for up to 200 pages; a larger N goes to the first page |
+| `comment_next`, `comment_first` | The addresses of the next page and of the first, in a thread of more than 200 pages, which is not paged by number; otherwise null |
 | `comment_form` | Only when `can_comment`: the comment form, already rendered. Print it with `{{ comment_form \| safe }}`. It is the only way a site template posts a comment: the thread carries no `csrf_token` and the submit route accepts no `_csrf` field since 0.108.0, so a form must post the pipeline's `_token` and `_form_build_id`, which only `comment_form` has |
 
 `crates/kernel/tests/comment_site_template_test.rs` renders a template that

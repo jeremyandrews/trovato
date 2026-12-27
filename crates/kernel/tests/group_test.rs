@@ -569,7 +569,10 @@ fn a_site_with_no_group_types_runs_the_same_gather_sql() {
     assert_eq!(after, before);
     assert_eq!(
         after,
-        "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+        "SELECT \"item\".*, COALESCE((SELECT \"_n\".\"value\" FROM \"item_aggregate\" AS \"_n\" WHERE \
+         \"_n\".\"name\" = 'comments' AND \"_n\".\"key\" = CAST(\"item\".\"id\" AS text) AND \
+         \"_n\".\"scope\" = 'public'), 0) AS \"comment_count\", \
+         \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
          \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
          \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
          '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'conference' \
