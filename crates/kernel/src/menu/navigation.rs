@@ -224,7 +224,7 @@ impl ConfigMenus {
     /// it. The network's administrators keep every link; a site's own may not
     /// open every page, so theirs are checked.
     pub fn links_viewer_may_follow(&self, state: &AppState, viewer: &UserContext) -> Vec<MenuLink> {
-        let refused: HashSet<Uuid> = if viewer.is_network_admin() {
+        let refused: HashSet<Uuid> = if opens_every_page(viewer) {
             HashSet::new()
         } else {
             self.links
@@ -449,6 +449,12 @@ fn without_descendants_of(links: Vec<MenuLink>, mut dropped: HashSet<Uuid>) -> V
         .into_iter()
         .filter(|link| !dropped.contains(&link.id))
         .collect()
+}
+
+/// Whether no page there is refuses `viewer`, so no link needs a check: the
+/// network's administrator. A site's own is refused the network's pages.
+fn opens_every_page(viewer: &UserContext) -> bool {
+    viewer.is_network_admin()
 }
 
 /// Whether `viewer` could follow a link to `path`, as far as the kernel can tell
@@ -818,6 +824,14 @@ mod tests {
     /// another's, and a site whose entry went reads `menu_link` again on its
     /// next request: an extra statement per request on most sites of a busy
     /// network (B575j).
+    /// A site's own administrator is checked link by link (B656).
+    #[test]
+    fn only_the_networks_administrator_keeps_every_link() {
+        let admin = UserContext::administrator(Uuid::now_v7(), Vec::new());
+        assert!(opens_every_page(&admin));
+        assert!(!opens_every_page(&admin.with_site_admin(true)));
+    }
+
     #[test]
     fn the_menu_cache_holds_every_site_of_a_thousand_site_network() {
         let cache = config_menus_cache();
