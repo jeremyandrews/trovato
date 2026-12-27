@@ -18,6 +18,11 @@ lists them left out the staged rows a resolution skips but never looked at the
 Live ones. The deletions a stage records of single aliases and menu links were
 planned without looking at the item at all.
 
+One path can be the alias of two pages, one per language. Deleting one of them no
+longer takes a menu link with that path when you skip the alias of the other. A
+menu link to `/item/{id}` is a link to that page only, even if someone made an
+alias spelled the same.
+
 A menu is now a tree at every write, and a menu link's parent is on Live or on
 the link's own stage. A config import followed a link's parents only inside its
 own files, so it could store two links under each other; two saves at the same
@@ -27,3 +32,10 @@ one that stayed behind. The database now refuses both, whatever writes the link.
 A publish holds back a link whose parent will not be on Live and says so, and an
 undo or a move hangs the link under the nearest link above that it may, or at the
 top level. See UPGRADING.md for a query that lists links stored the old way.
+
+What a publish promises is now proven, not only tested: that it writes in an order
+where nothing points at what is not there yet, leaves nothing on Live leading
+nowhere, writes nothing on Cancel, leaves alone what you skip and what belongs to
+it, reports every change made elsewhere, touches only the stage it publishes, and
+shows nobody an item they may not see. The proofs are in `verification/`, and a
+test on every pull request holds the code to them.

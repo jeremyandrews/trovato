@@ -383,6 +383,23 @@ over random snapshots and resolutions; run at 10,000 cases each):
 6. the published state has no dangling reference the publish made;
 7. a snapshot survives a JSON round trip and plans the same.
 
+**And proven** (B400f). `verification/` holds a Lean model of `plan_publish`,
+function for function, and of what its steps write, and proves 1 to 6 for every
+snapshot and resolution, not for the ones a test happens to draw. The theorems
+are in `verification/Trovato/StagePublishTheorems.lean` (Cancel, Skip, the
+conflicts, containment) and `verification/Trovato/StagePublishReferences.lean`
+(reference order, nothing left dangling, the menu still a tree), and
+`verification/Trovato/Main.lean` joins them with the access rule: a publish
+shows a viewer nothing that the access decision does not grant on the stage an
+item is then on. Where a proof starts from a database, it assumes what the code
+above enforces: the snapshot `load_snapshot` reads under its locks, and the menu
+rules of the trigger `menu_link_parent`.
+`stage_publish_lean_differential_test` holds the Rust to the model on generated
+snapshots, 20,000 on every pull request and a million every night.
+[verification/README.md](../../verification/README.md#publishing-a-stage-b400f)
+lists the theorems. A change to `plan.rs` changes the model with it, or that
+test fails.
+
 **What did not change.** The counts (`items_published` is the items moved,
 `items_deleted` the items deleted, `dependents_published` the aliases and
 menu links moved; with nothing skipped, the same numbers as before), the

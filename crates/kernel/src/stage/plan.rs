@@ -44,6 +44,11 @@
 //!   an item removes the aliases and menu links pointing at it, as deleting a
 //!   Live item directly does (`Item::delete_in`), and an alias or menu link
 //!   whose item will not be on Live is held on its stage and reported.
+//!
+//! These are proven of a Lean model that mirrors this file function for
+//! function (`verification/Trovato/StagePublish.lean`, B400f), and
+//! `stage_publish_lean_differential_test` compares the two on generated
+//! snapshots. A change here changes the model with it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
