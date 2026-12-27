@@ -59,7 +59,7 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
-use super::item_checks::Titles;
+use super::item_checks::{LinkTargets, Titles};
 use super::item_service::ItemService;
 use super::kind::{COMMENT_CODE, COMMENT_KIND, stands_alone};
 use crate::aggregate::{self, ALL, COMMENTS, Delta, PUBLIC};
@@ -495,7 +495,8 @@ struct Held {
 }
 
 /// Hold the host's row, so that it is not deleted before the caller commits.
-/// `None` when the site has no such item. It may be on any stage: one moved
+/// `None` when the site has no such item, or it is one nobody comments on (a
+/// comment, a menu link). It may be on any stage: one moved
 /// off Live keeps its comments.
 async fn hold_host(conn: &mut PgConnection, host: Uuid) -> Result<Option<Held>> {
     sqlx::query_as(AssertSqlSafe(format!(
@@ -1553,7 +1554,7 @@ impl ItemService {
     ) -> Result<CommentItem> {
         Self::refuse_if_too_deep()?;
         let pool = &self.inner.pool;
-        let host = match self.load(new.host_id).await? {
+        let host = match self.load_shown(new.host_id).await? {
             Some(host)
                 if stands_alone(host.kind) && self.check_access(&host, "view", user).await? =>
             {
@@ -1611,7 +1612,7 @@ impl ItemService {
     ) -> Result<CommentItem> {
         Self::refuse_if_too_deep()?;
         let Some(host) = self
-            .load(new.host_id)
+            .load_shown(new.host_id)
             .await?
             .filter(|h| stands_alone(h.kind))
         else {
@@ -1659,6 +1660,7 @@ impl ItemService {
                     status: None,
                     stored_status: stored.as_ref().map(|i| i.status),
                 },
+                LinkTargets::Now,
             )
             .await;
         match checked {
@@ -1698,6 +1700,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
+                LinkTargets::Now,
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -1729,6 +1732,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
+                LinkTargets::Now,
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -1807,7 +1811,7 @@ impl ItemService {
             None,
             None,
             None,
-            Some((host, &key)),
+            Some(crate::models::item::Place::Host(host, &key)),
         )
         .await?;
         if seen && status.is_visible() {
@@ -2086,6 +2090,7 @@ impl ItemService {
                     status: input.status,
                     stored_status: Some(item.status),
                 },
+                LinkTargets::Now,
             )
             .await?;
         let refs = input.fields.is_some().then_some(&refs);

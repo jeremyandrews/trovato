@@ -12,9 +12,9 @@ renders = 0
 count = 1
 sql = "commit"
 
-["comment.admin.post".statements."insert:item:fa1e538a"]
+["comment.admin.post".statements."insert:item:ca170cb7"]
 count = 1
-sql = "insert into item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread) values ($?, null, $?, coalesce($?, (select tag_id from stage_config where is_default), $?), $?, case when $?::uuid is null then coalesce($?, (select data_retention_days from users where id = $?)) end, $?)"
+sql = "insert into item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name) values ($?, null, $?, coalesce($?, (select tag_id from stage_config where is_default), $?), $?, case when $?::uuid is null and $?::text is null then coalesce($?, (select data_retention_days from users where id = $?)) end, $?)"
 
 ["comment.admin.post".statements."insert:item_aggregate:89b2a3f6"]
 count = 2

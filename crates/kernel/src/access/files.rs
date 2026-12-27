@@ -164,9 +164,10 @@ impl SourceRule {
              JOIN item ON item.id = r.source_id \
              WHERE r.target_id = {media} AND r.source_live_published \
              AND r.tenant_id = {file}.tenant_id AND item.tenant_id = {file}.tenant_id \
-             AND item.stage_id = {live} AND {published} AND {shown})) \
+             AND item.stage_id = {live} AND {published} AND {shown} AND {by_value})) \
              OR EXISTS (SELECT 1 {from} AND NOT r.source_live_published AND {other} \
-             AND {shown}))",
+             AND {shown} AND {by_value}))",
+            by_value = crate::content::references::not_by_link("item", "r"),
             live = live_stage(),
             shown = shown_by_use(media, file, self.reading),
             published = self.published,

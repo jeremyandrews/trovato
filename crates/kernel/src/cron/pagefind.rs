@@ -275,18 +275,17 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
 /// The candidate query of [`indexable_documents_for`]: published items on
 /// Live (`$1`), restricted to `$2` when it is not NULL, and to `group`, the
 /// anonymous visitor's group predicate, when there is one. Without one it is
-/// the statement this export ran before groups. Comments and
-/// translations are none of it.
+/// the statement this export ran before groups. Content alone (`kind = 0`).
 fn candidate_sql(group: Option<&str>) -> String {
     let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
+    let kind = crate::content::kind::listable_predicate();
     format!(
         r#"
         SELECT id, current_revision_id, type, title, author_id, status, created, changed,
                promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
-        WHERE status = 1 AND {alone} AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
-        "#,
-        alone = crate::content::kind::standalone_predicate(),
+        WHERE status = 1 AND {kind} AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
+        "#
     )
 }
 
@@ -860,7 +859,8 @@ fn truncate_meta(s: &str, max_len: usize) -> String {
 }
 
 /// What text a field type contributes to search: a `Text`/`TextLong` value
-/// (and its summary), a Link's `title` (never its `uri`), or a List's label
+/// (and its summary), a Link's `title` (never its `uri`, and nothing of a link
+/// to an item), or a List's label
 /// for the key it stores (looked up in its own `allowed_values`). A
 /// Telephone's number is never indexed.
 #[derive(Debug, Clone)]
@@ -981,7 +981,9 @@ fn field_plain_text(
     }
     fn collect_link<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match value {
-            serde_json::Value::Object(obj) => {
+            // The text of a link to an item is for who may see the item, which
+            // one index for every visitor cannot ask, now or once it is hidden.
+            serde_json::Value::Object(obj) if !obj.contains_key("target_item") => {
                 if let Some(serde_json::Value::String(s)) = obj.get("title") {
                     out.push(s);
                 }
@@ -1077,7 +1079,7 @@ mod group_tests {
         SELECT id, current_revision_id, type, title, author_id, status, created, changed,
                promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
-        WHERE status = 1 AND kind NOT IN (1, 8) AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
+        WHERE status = 1 AND kind = 0 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
         "#
         );
         assert!(candidate_sql(Some("(G)")).contains("id = ANY($2)) AND (G)\n"));

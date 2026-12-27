@@ -4,7 +4,8 @@
 //! A lookup index, rebuildable from the items' fields, never a second source
 //! of truth. Its rows are written in each item write's own transaction by
 //! [`crate::content::item_write::apply_row_effects`], from every field that
-//! names an item: `RecordReference` fields, and `File` fields (BG15 part 2a),
+//! names an item: `RecordReference` fields, `Link` fields whose value names an
+//! item (`target_item`, BG15 part 18), and `File` fields (BG15 part 2a),
 //! whose value, a file id, names the media item that owns the file
 //! (`file_managed.media_id`, [`crate::content::media`]). A file's path embedded
 //! in any field's text (`/files/{path}`, `local://{path}`: an image in a
@@ -51,12 +52,13 @@ pub(crate) fn has_reference_fields(definitions: &[FieldDefinition]) -> bool {
     definitions.iter().any(names_items)
 }
 
-/// Whether the field `definition` names items: a `RecordReference`, or a
-/// `File` field, which names the media item owning each file.
+/// Whether the field `definition` names items: a `RecordReference`, a `Link`,
+/// which may name the item it leads to, or a `File` field, which names the
+/// media item owning each file.
 fn names_items(definition: &FieldDefinition) -> bool {
     matches!(
         definition.field_type,
-        FieldType::RecordReference(_) | FieldType::File
+        FieldType::RecordReference(_) | FieldType::Link | FieldType::File
     )
 }
 
@@ -72,7 +74,8 @@ pub(crate) fn file_fields(definitions: &[FieldDefinition]) -> Vec<String> {
 
 /// The references `fields` hold, given the item type's field definitions:
 /// each `(field, id)` once, in order. A reference value is a uuid string,
-/// `{"target_id": …}` or `{"value": …}`, or a list of those; a `File` value
+/// `{"target_id": …}` or `{"value": …}`, or a list of those; a `Link` value
+/// names its `target_item`; a `File` value
 /// is what `file_refs::file_field_ids` reads (a file id or a list of them);
 /// anything else names nothing.
 pub(crate) fn references_in(
@@ -87,6 +90,13 @@ pub(crate) fn references_in(
             // A `File` value as the file references read it, so the index
             // names the media item of exactly the files the item attaches.
             ids.extend(crate::content::file_refs::file_field_ids(value));
+        } else if matches!(definition.field_type, FieldType::Link) {
+            // Its `value` and `target_id`, if any, are no part of a link.
+            ids.extend(
+                crate::content::field_value::form_values(value)
+                    .into_iter()
+                    .filter_map(crate::content::field_value::link_target),
+            );
         } else if let Some(value) = value {
             ids_in(value, &mut ids);
         }
@@ -116,6 +126,14 @@ pub(crate) fn ids_in(value: &Value, out: &mut BTreeSet<Uuid>) {
     }
 }
 
+/// Whether the reference row `reference` is not by a `Link` of its source, the
+/// `item` row `source` (names written in code): constant SQL. A page that links
+/// to a media item shows nothing of it, so the link is no use of it, and opens
+/// it to nobody: it would open the very item it is hidden with.
+pub(crate) fn not_by_link(source: &str, reference: &str) -> String {
+    format!("({source}.fields -> {reference}.field -> 'target_item') IS NULL")
+}
+
 /// The longest field name a row holds (`item_reference.field`). A declared
 /// field's name is shorter; an undeclared key that is longer names nothing.
 const FIELD_MAX: usize = 64;
@@ -124,7 +142,7 @@ const FIELD_MAX: usize = 64;
 /// from, and what a writer compares to know whether they changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Held {
-    /// What its `RecordReference` and `File` fields name ([`references_in`]).
+    /// What its `RecordReference`, `Link` and `File` fields name ([`references_in`]).
     named: BTreeSet<Reference>,
     /// `(field, storage URI)` of each file whose path a field's text embeds.
     embedded: BTreeSet<(String, String)>,

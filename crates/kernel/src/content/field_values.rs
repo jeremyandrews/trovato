@@ -318,6 +318,149 @@ pub fn check_field_values(
     errors
 }
 
+/// An item a `Link` field of a write names, with the field that does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTarget {
+    /// The field's machine name.
+    pub field: String,
+    /// Its label.
+    pub label: String,
+    /// The item it names.
+    pub item: Uuid,
+}
+
+impl LinkTarget {
+    /// The refusal of a link whose item is none a link of the site may name.
+    pub fn refusal(&self) -> FieldValueError {
+        FieldValueError::on_field(
+            &self.field,
+            format!(
+                "{}: {} is not an item of this site that a link can lead to.",
+                self.label, self.item
+            ),
+        )
+    }
+}
+
+/// The items the `Link` fields of `fields` name (`target_item`), of the fields
+/// the write changes, for one lookup ([`linkable_items`]).
+pub fn link_targets(
+    fields: &Value,
+    definitions: &[FieldDefinition],
+    previous: Option<&Value>,
+) -> Vec<LinkTarget> {
+    definitions
+        .iter()
+        .filter(|d| matches!(d.field_type, FieldType::Link))
+        .filter(|d| is_written(&d.field_name, fields, previous))
+        .flat_map(|d| {
+            crate::content::field_value::form_values(fields.get(&d.field_name))
+                .into_iter()
+                .filter_map(crate::content::field_value::link_target)
+                .map(|item| LinkTarget {
+                    field: d.field_name.clone(),
+                    label: d.label.clone(),
+                    item,
+                })
+        })
+        .collect()
+}
+
+/// Which of `ids` a `Link` of the site written now may name, in one query: the
+/// items of that site that stand alone. A comment, a menu link and a
+/// translation have no page of their own to lead to.
+pub async fn linkable_items(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> Result<std::collections::HashSet<Uuid>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM item WHERE id = ANY($1) AND tenant_id = $2 AND {}",
+        crate::content::kind::standalone_predicate(),
+    )))
+    .bind(ids)
+    // The site a write stores its rows on, also outside a request's scope.
+    .bind(crate::tenant_scope::write_tenant())
+    .fetch_all(conn)
+    .await
+    .context("failed to look up the items the links name")?;
+    Ok(ids.into_iter().collect())
+}
+
+/// The refusals of the `targets` that no link may name, `known` being items
+/// the caller vouches for (those a config set brings). One query, and none
+/// when every target is known.
+pub async fn check_link_targets(
+    conn: &mut PgConnection,
+    targets: &[LinkTarget],
+    known: &std::collections::HashSet<Uuid>,
+) -> Result<Vec<FieldValueError>> {
+    let ids: Vec<Uuid> = targets
+        .iter()
+        .map(|t| t.item)
+        .filter(|id| !known.contains(id))
+        .collect();
+    let found = linkable_items(conn, &ids).await?;
+    Ok(targets
+        .iter()
+        .filter(|t| !known.contains(&t.item) && !found.contains(&t.item))
+        .map(LinkTarget::refusal)
+        .collect())
+}
+
+/// Put the `Link` values of `fields` that name an item, or lead nowhere at all,
+/// in their stored shape and judge them, for a write that checks no field: an
+/// item stored on its own by a config storage, and a translation. A field of
+/// addresses alone is left as it is, whatever it holds, as these writes always
+/// left it: it is judged when it is shown. `previous` and `known` are as for
+/// [`check_field_values`] and [`check_link_targets`]. Returns the links that
+/// passed as `known` alone, not looked up: the caller checks them once the items
+/// are there.
+///
+/// # Errors
+///
+/// [`InvalidFieldValues`] naming each refused link, or the lookup's failure.
+pub async fn check_links(
+    conn: &mut PgConnection,
+    fields: &mut Value,
+    definitions: &[FieldDefinition],
+    previous: Option<&Value>,
+    known: &std::collections::HashSet<Uuid>,
+) -> Result<Vec<LinkTarget>> {
+    let links: Vec<FieldDefinition> = definitions
+        .iter()
+        .filter(|d| matches!(d.field_type, FieldType::Link))
+        .filter(|d| {
+            crate::content::field_value::form_values(fields.get(&d.field_name))
+                .into_iter()
+                .filter_map(Value::as_object)
+                .any(|link| {
+                    link.get("target_item").is_some_and(|id| !id.is_null())
+                        || !link.contains_key("uri")
+                })
+        })
+        .cloned()
+        .collect();
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kinds = FieldKinds::default();
+    crate::content::field_value::canonicalize_field_values(fields, &links, previous, &kinds);
+    let mut errors = check_field_values(fields, &links, previous, &HashMap::new(), &kinds);
+    let targets = link_targets(fields, &links, previous);
+    errors.extend(check_link_targets(conn, &targets, known).await?);
+    if errors.is_empty() {
+        Ok(targets
+            .into_iter()
+            .filter(|t| known.contains(&t.item))
+            .collect())
+    } else {
+        Err(InvalidFieldValues(errors).into())
+    }
+}
+
 /// The category of each tag in `ids`, in one query.
 pub async fn tag_categories(
     conn: &mut PgConnection,

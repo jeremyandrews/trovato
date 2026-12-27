@@ -2207,7 +2207,7 @@ async fn resolve_reference(
     match key.target {
         ReferenceTarget::Item => {
             let id = Uuid::parse_str(&key.id).ok()?;
-            let item = state.items().load(id).await.ok()??;
+            let item = state.items().load_shown(id).await.ok()??;
             if !state
                 .items()
                 .check_access(&item, "view", viewer)

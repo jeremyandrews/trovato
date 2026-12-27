@@ -1068,6 +1068,17 @@ async fn import_set(
             entities.iter().collect()
         };
 
+        // A link of an item may name an item a later file holds.
+        let coming: Vec<Uuid> = if entity_type == entity_types::ITEM {
+            ordered
+                .iter()
+                .filter_map(|pe| pe.entity.id().parse().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        storage.expect_items(&coming);
+
         // The menu links of a set are saved together: only the tree they leave
         // has to be one, not each step on the way to it.
         let mut menu_links = Vec::new();
@@ -1166,6 +1177,17 @@ async fn import_set(
             }
         }
 
+        // One that was not stored after all leaves no link to it behind.
+        let missing = storage.missing_links(&coming).await;
+        storage.forget_items(&coming);
+        match missing {
+            Ok(missing) => drop_missing_links(storage, entities, missing, &mut failures).await,
+            Err(e) => failures.push(ConfigImportFailure {
+                filename: "(item links)".to_string(),
+                error: format!("failed to look up the items links name: {e:#}"),
+            }),
+        }
+
         // An item file may name an item a later file holds: with the group
         // saved, the items' references are written again.
         if let Err(e) = crate::content::references::refresh(pool, &saved_items).await {
@@ -1233,6 +1255,48 @@ async fn import_set(
     info!(total = result.total(), "Config import complete");
 
     Ok(result)
+}
+
+/// Save the items of `entities` again that have a link of `missing`, without
+/// it, and say so for each: a set may name an item a later file holds, and that
+/// file may fail.
+async fn drop_missing_links(
+    storage: &dyn ConfigStorage,
+    entities: &[ParsedEntity],
+    missing: Vec<(Uuid, crate::content::field_values::LinkTarget)>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let mut links: BTreeMap<Uuid, Vec<crate::content::field_values::LinkTarget>> = BTreeMap::new();
+    for (item, link) in missing {
+        links.entry(item).or_default().push(link);
+    }
+    if links.is_empty() {
+        return;
+    }
+    for pe in entities {
+        let ConfigEntity::Item(item) = &pe.entity else {
+            continue;
+        };
+        let Some(links) = links.get(&item.id) else {
+            continue;
+        };
+        let mut item = item.clone();
+        if let Some(fields) = item.fields.as_object_mut() {
+            for link in links {
+                fields.remove(&link.field);
+            }
+        }
+        let why: Vec<String> = links.iter().map(|link| link.refusal().message).collect();
+        let why = why.join(" ");
+        let error = match storage.save(&ConfigEntity::Item(item)).await {
+            Ok(()) => format!("saved without a link: {why}"),
+            Err(e) => format!("{why} The link could not be taken out: {e:#}"),
+        };
+        failures.push(ConfigImportFailure {
+            filename: pe.filename.clone(),
+            error,
+        });
+    }
 }
 
 /// Entity types keyed by a UUID that is unique across every site, so a second
@@ -2579,15 +2643,53 @@ async fn validate_item_field_values(
         }
     }
 
+    // The items the links name: one the set brings counts, and one query says
+    // which of the others the site has.
+    let brought: HashSet<Uuid> = items.iter().map(|(_, item)| item.id).collect();
+    let targets_of = |item: &ConfigItem| -> Vec<field_values::LinkTarget> {
+        let Some((defs, _)) = definitions.get(&type_of(item)) else {
+            return Vec::new();
+        };
+        let previous = stored.get(&item.id).map(|(_, _, fields, _)| fields);
+        field_values::link_targets(&item.fields, defs, previous)
+    };
+    let elsewhere: Vec<Uuid> = items
+        .iter()
+        .flat_map(|(_, item)| targets_of(item))
+        .map(|target| target.item)
+        .filter(|id| !brought.contains(id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let linkable = if elsewhere.is_empty() {
+        HashSet::new()
+    } else {
+        let found = match pool.acquire().await {
+            Ok(mut conn) => field_values::linkable_items(&mut conn, &elsewhere).await,
+            Err(e) => Err(e.into()),
+        };
+        match found {
+            Ok(found) => found,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: items[0].0.filename.clone(),
+                    error: format!("{e:#}"),
+                });
+                return;
+            }
+        }
+    };
+
     for (pe, item) in items {
         let Some((defs, type_rules)) = definitions.get(&type_of(item)) else {
             continue;
         };
+        let links = targets_of(item);
         let stored = stored.get(&item.id);
         // The one judgement every item write runs: constraints, then shape,
         // cardinality and categories, then the type's rules and title
         // constraints.
-        let errors = crate::content::item_checks::check_write(
+        let mut errors = crate::content::item_checks::check_write(
             defs,
             type_rules,
             Some(&item.fields),
@@ -2600,6 +2702,12 @@ async fn validate_item_field_values(
             },
             &categories,
             kinds,
+        );
+        errors.extend(
+            links
+                .iter()
+                .filter(|l| !brought.contains(&l.item) && !linkable.contains(&l.item))
+                .map(field_values::LinkTarget::refusal),
         );
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {

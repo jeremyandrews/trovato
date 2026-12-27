@@ -179,15 +179,15 @@ Every listing that says `kind = 0` is already safe. These say "not a comment"
 `kind = 1`.
 
 To keep this from being found one at a time again, T2 added
-`content::kind::standalone_predicate()` (`kind NOT IN (1, 8)`, "an item that
-stands on its own") beside `listable_predicate()`, and
+`content::kind::standalone_predicate()` (`kind NOT IN (1, 7, 8)`, "an item that
+stands on its own", which a menu link does not either) beside `listable_predicate()`, and
 `not_comment_predicate()` (`kind <> 1`) for the rows above that include
 translations. `translation_guard_test.rs` fails on either written by hand in the
 source of a crate or a plugin, or in a new migration.
 
 One place is outside the test's reach, because it compares the name of a kind
 and not its code: the filter of the exported types in
-`config_storage/direct.rs` (`COMMENT_KIND`), which T3 must extend to the type
+`config_storage/direct.rs` (`COMMENT_KIND`, `MENU_LINK_KIND`), which T3 must extend to the type
 of a translation.
 
 ## Survey
@@ -685,7 +685,7 @@ Each row more is a row in the one table every item is in, so the indexes of
 `item` matter. As they are, a translation enters all of the ones that are not
 partial. T3 rebuilds those that only serve listings with `WHERE kind <> 8`.
 PostgreSQL proves that condition from `kind = 0`, from `kind = 1` and from
-`kind NOT IN (1, 8)`, so every listing still uses them; it does not from
+`kind NOT IN (1, 7, 8)`, so every listing still uses them; it does not from
 `kind <> 1`, which is one more reason for the standalone predicate.
 
 | Page | Statements today | After |

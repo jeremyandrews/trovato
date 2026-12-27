@@ -314,6 +314,17 @@ fn filter_conditions(
     (conditions, param_idx)
 }
 
+/// Where an item of a kind that is somewhere is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Place<'a> {
+    /// A comment, on this item at this thread key
+    /// ([`crate::content::comment_kind`]).
+    Host(Uuid, &'a str),
+    /// A menu link, in this menu of the site
+    /// ([`crate::content::menu_link_kind`]).
+    Menu(&'a str),
+}
+
 /// The revisions of an item's Live history, as a predicate over
 /// `item_revision`: made on Live, or a stage revision a publish made current
 /// (B441). The rest are a stage's own. A correlated `EXISTS`, probing the
@@ -433,7 +444,8 @@ impl Item {
         Ok(items)
     }
 
-    /// List items by author.
+    /// List items by author: neither their comments nor their menu links, which
+    /// are the site's and stay when an account goes (`user_erasure`).
     pub async fn list_by_author(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
         let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind FROM item WHERE author_id = $1 AND {alone}{tenant} ORDER BY created DESC",
@@ -448,11 +460,11 @@ impl Item {
         Ok(items)
     }
 
-    /// How many items an author has, at any status and on any stage.
+    /// How much content an author has, at any status and on any stage.
     pub async fn count_by_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM item WHERE author_id = $1 AND {alone}{tenant}",
-            alone = crate::content::kind::standalone_predicate(),
+            "SELECT COUNT(*) FROM item WHERE author_id = $1 AND {kind}{tenant}",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(author_id)
@@ -538,7 +550,7 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None, None, None).await
+        Self::create_with_file_refs(pool, input, None, None, None, None, None, None, None).await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
@@ -548,7 +560,8 @@ impl Item {
     /// membership in the same transaction. The row's side effects (its unique
     /// claims, [`crate::content::item_write::apply_row_effects`]) are written
     /// in it too, after `adoption` gives the files its `File` values attach a
-    /// media item each ([`crate::content::media::adopt_files`]).
+    /// media item each ([`crate::content::media::adopt_files`]). `place` is where
+    /// an item of a placed kind is; a menu is held until the item is stored.
     ///
     /// # Errors
     ///
@@ -564,9 +577,13 @@ impl Item {
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
         adoption: Option<crate::content::media::Adoption<'_>>,
+        place: Option<Place<'_>>,
     ) -> Result<Self> {
         let item_id = Uuid::now_v7();
         let mut tx = pool.begin().await.context("failed to start transaction")?;
+        if let Some(Place::Menu(menu)) = place {
+            crate::content::menu_link_kind::hold_menu(&mut tx, menu).await?;
+        }
         Self::create_in(
             &mut tx,
             item_id,
@@ -577,7 +594,7 @@ impl Item {
             group,
             retention_days,
             adoption,
-            None,
+            place,
         )
         .await?;
         tx.commit().await.context("failed to commit transaction")?;
@@ -605,21 +622,26 @@ impl Item {
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
         adoption: Option<crate::content::media::Adoption<'_>>,
-        comment: Option<(Uuid, &str)>,
+        place: Option<Place<'_>>,
     ) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
+        let (host, thread, menu) = match place {
+            Some(Place::Host(host, thread)) => (Some(host), Some(thread), None),
+            Some(Place::Menu(menu)) => (None, None, Some(menu)),
+            None => (None, None, None),
+        };
 
         // Insert item (without current_revision_id first)
         sqlx::query(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
                     $12, $13, $15,
-                    CASE WHEN $17::uuid IS NULL THEN
+                    CASE WHEN $17::uuid IS NULL AND $19::text IS NULL THEN
                         COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4))
-                    END, $17, $18)
+                    END, $17, $18, $19)
             "#,
         )
         .bind(item_id)
@@ -647,8 +669,11 @@ impl Item {
         .bind(retention_days)
         // A comment's host and thread key. It is kept as long as its host is:
         // its author's default is for the items they write.
-        .bind(comment.map(|(host, _)| host))
-        .bind(comment.map(|(_, key)| key))
+        .bind(host)
+        .bind(thread)
+        // A menu link's menu. It is kept until somebody deletes it, whatever its
+        // author's default is: it is the site's.
+        .bind(menu)
         .execute(&mut **tx)
         .await
         .context("failed to insert item")?;
@@ -1908,10 +1933,11 @@ impl Item {
             .ok_or_else(|| anyhow::anyhow!("failed to revert item"))
     }
 
-    /// Count items by type.
+    /// Count the content of a type.
     pub async fn count_by_type(pool: &PgPool, item_type: &str) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM item WHERE type = $1{tenant}",
+            "SELECT COUNT(*) FROM item WHERE type = $1 AND {kind}{tenant}",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(item_type)

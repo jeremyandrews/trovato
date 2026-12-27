@@ -513,6 +513,23 @@ pub(crate) async fn erase(
     if impact.shared_files > 0 {
         remove_file_values(tx, id).await?;
     }
+    let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let deleted = crate::models::user::User::service_account_id(
+        tx,
+        tenant,
+        crate::models::user::ServiceKind::Deleted,
+    )
+    .await?;
+    // A menu is the site's, not the person's: its links stay, by nobody.
+    sqlx::query("UPDATE item SET author_id=$2 WHERE author_id=$1 AND kind=$3")
+        .bind(id)
+        .bind(deleted)
+        .bind(crate::content::kind::MENU_LINK_CODE)
+        .execute(&mut **tx)
+        .await?;
     loop {
         // The account's comments are not deleted with its items: each is
         // erased below, once, or goes with the item it is on.
@@ -560,16 +577,6 @@ pub(crate) async fn erase(
         crate::content::comment_kind::release_hosts(tx, &ids).await?;
         freed.recount(tx).await?;
     }
-    let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
-        .bind(id)
-        .fetch_one(&mut **tx)
-        .await?;
-    let deleted = crate::models::user::User::service_account_id(
-        tx,
-        tenant,
-        crate::models::user::ServiceKind::Deleted,
-    )
-    .await?;
     sqlx::query("UPDATE item_revision SET author_id=$2 WHERE author_id=$1")
         .bind(id)
         .bind(deleted)

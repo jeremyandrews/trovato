@@ -10,8 +10,9 @@
 //! The kinds are rows, not code: registering one is an `INSERT` into
 //! `item_kind`. Only content, the default every listing shows, is known here,
 //! as the literal `kind = 0` of [`listable_predicate`], media by name
-//! ([`MEDIA_KIND`]), whose types have a source, and comment ([`COMMENT_KIND`]),
-//! whose items have a host.
+//! ([`MEDIA_KIND`]), whose types have a source, comment ([`COMMENT_KIND`]),
+//! whose items have a host, and menu link ([`MENU_LINK_KIND`]), whose items are
+//! in a menu.
 //!
 //! The predicates are literal SQL text, never a bound parameter, so a generic
 //! plan can still prove a partial index on `kind`. An explicit list of kinds
@@ -46,6 +47,15 @@ pub const COMMENT_KIND: &str = "comment";
 /// `20261231003300_item_kinds.sql` registers.
 pub const COMMENT_CODE: i16 = 1;
 
+/// The name of the menu link kind (BG15 part 18), whose items are each in one
+/// menu of their site ([`crate::content::menu_link_kind`]) and are decided by a
+/// rule of their own ([`crate::access::menu_link`]).
+pub const MENU_LINK_KIND: &str = "menu_link";
+
+/// The code of the menu link kind, as `item.kind` stores it: the row the
+/// `menu_link_items` migration registers.
+pub const MENU_LINK_CODE: i16 = 7;
+
 /// The status an item of kind `kind` gets from a stored revision's `status`.
 /// Statuses 2 and 3 are a comment's alone, and the database refuses them
 /// elsewhere; revisions from before that rule may hold them, and every reader
@@ -76,13 +86,14 @@ pub const fn listable_predicate_qualified() -> &'static str {
 
 /// An item that stands on its own: not a comment and not a translation (code
 /// 8, `docs/design/translations-as-items.md`), which both belong to the item
-/// they hang on. For a statement over `item` alone that lists, counts or
-/// deletes a person's or a site's items of every other kind.
+/// they hang on, and not a menu link, which belongs to its menu. For a
+/// statement over `item` alone that lists, counts or deletes a person's or a
+/// site's items of every other kind, or asks which of them can have a page.
 ///
 /// Write this, never `kind <> 1`: `translation_guard_test` refuses that by hand.
 /// PostgreSQL proves the partial indexes that leave translations out from it.
 pub const fn standalone_predicate() -> &'static str {
-    "kind NOT IN (1, 8)"
+    "kind NOT IN (1, 7, 8)"
 }
 
 /// [`standalone_predicate`] for a statement that aliases `item`, or names it
@@ -95,10 +106,10 @@ pub fn standalone_predicate_on(alias: &str) -> String {
 /// Whether an item of kind `kind` stands on its own: [`standalone_predicate`]
 /// of a loaded row.
 pub const fn stands_alone(kind: i16) -> bool {
-    !matches!(kind, COMMENT_CODE | 8)
+    !matches!(kind, COMMENT_CODE | MENU_LINK_CODE | 8)
 }
 
-/// Every item but a comment, translations included: for what follows a
+/// Every item but a comment, translations and menu links included: for what follows a
 /// person's words wherever they are (a data export, a link rewrite), where the
 /// comments have a statement of their own.
 pub const fn not_comment_predicate() -> &'static str {
@@ -114,6 +125,18 @@ pub fn not_comment_predicate_on(alias: &str) -> String {
 /// `item.kind = 5`, never a bound parameter.
 pub const fn media_predicate_qualified() -> &'static str {
     "item.kind = 5"
+}
+
+/// Menu links only, for a statement that names its tables: the literal
+/// `item.kind = 7`, so the partial index on a menu's links applies.
+pub const fn menu_link_predicate_qualified() -> &'static str {
+    "item.kind = 7"
+}
+
+/// [`menu_link_predicate_qualified`] for a statement that aliases `item`:
+/// `alias` is a name written in code, never request text.
+pub fn menu_link_predicate_on(alias: &str) -> String {
+    format!("{alias}.kind = 7")
 }
 
 /// [`listable_predicate`] for a statement that aliases `item` (`alias.kind = 0`):
@@ -192,6 +215,8 @@ mod tests {
             standalone_predicate_on("i"),
             not_comment_predicate().to_string(),
             not_comment_predicate_on("i"),
+            menu_link_predicate_qualified().to_string(),
+            menu_link_predicate_on("l"),
             kinds_predicate(&[]),
             kinds_predicate(&names),
         ];
@@ -205,14 +230,13 @@ mod tests {
         );
     }
 
-    /// What a statement and a loaded row say of each kind, and that content and
-    /// every kind there is but a comment stands alone.
+    /// What a statement and a loaded row say of each kind.
     #[test]
-    fn a_comment_and_a_translation_do_not_stand_alone() {
-        assert_eq!(standalone_predicate_on("i"), "i.kind NOT IN (1, 8)");
+    fn what_belongs_to_an_item_or_a_menu_does_not_stand_alone() {
+        assert_eq!(standalone_predicate_on("i"), "i.kind NOT IN (1, 7, 8)");
         assert_eq!(not_comment_predicate_on("i"), "i.kind <> 1");
         for kind in 0..=9 {
-            assert_eq!(stands_alone(kind), !matches!(kind, 1 | 8), "{kind}");
+            assert_eq!(stands_alone(kind), !matches!(kind, 1 | 7 | 8), "{kind}");
         }
     }
 
