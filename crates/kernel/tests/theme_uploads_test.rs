@@ -1988,15 +1988,24 @@ fn a_replaced_image_goes_unless_something_else_uses_it() {
 }
 
 /// The media item another person added, made the site's logo by an
-/// administrator, is described only by who may edit it.
+/// administrator, is described only by who may edit it: not by someone who
+/// lists what an owner does but for that, and is no administrator.
 #[test]
 fn an_owner_who_may_not_edit_anothers_image_cannot_describe_it() {
     run_test(async {
         let app = app();
         take_turn(app).await;
         let s = site(app, "words").await;
-        // A new site's owner may edit all of its media (BG15f). This one has
-        // had that taken away, and keeps the right to edit their own.
+        // A new site's owner may edit all of its media (BG15f), as its
+        // administrator. This one is neither: both the setting and the grants
+        // are gone, and the right to edit their own stays.
+        sqlx::query(
+            "UPDATE roles SET is_admin = FALSE WHERE tenant_id = $1 AND machine_name = 'owner'",
+        )
+        .bind(s.tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
         let taken = sqlx::query(
             "DELETE FROM role_permissions p USING roles r \
              WHERE r.id = p.role_id AND r.tenant_id = $1 AND r.machine_name = 'owner' \
