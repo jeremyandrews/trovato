@@ -411,9 +411,11 @@ pub async fn check_link_targets(
         .collect())
 }
 
-/// Put the `Link` values of `fields` in their stored shape and judge them, for
-/// a write that checks no other field: an item stored on its own by a config
-/// storage, and a translation. `previous` and `known` are as for
+/// Put the `Link` values of `fields` that name an item, or lead nowhere at all,
+/// in their stored shape and judge them, for a write that checks no field: an
+/// item stored on its own by a config storage, and a translation. A field of
+/// addresses alone is left as it is, whatever it holds, as these writes always
+/// left it: it is judged when it is shown. `previous` and `known` are as for
 /// [`check_field_values`] and [`check_link_targets`].
 ///
 /// # Errors
@@ -429,6 +431,15 @@ pub async fn check_links(
     let links: Vec<FieldDefinition> = definitions
         .iter()
         .filter(|d| matches!(d.field_type, FieldType::Link))
+        .filter(|d| {
+            crate::content::field_value::form_values(fields.get(&d.field_name))
+                .into_iter()
+                .filter_map(Value::as_object)
+                .any(|link| {
+                    link.get("target_item").is_some_and(|id| !id.is_null())
+                        || !link.contains_key("uri")
+                })
+        })
         .cloned()
         .collect();
     if links.is_empty() {

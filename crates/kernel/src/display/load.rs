@@ -4,7 +4,7 @@
 //! Loading is the only part that touches the database: the files and
 //! referenced items the fields name (resolved by the caller, in a fixed
 //! number of statements), the items and aliases Link fields name
-//! ([`super::link_targets`]), and the
+//! (`display::link_targets`), and the
 //! page builder fields, which run their gathers. The plan is then a pure
 //! function of what was loaded, and drawing fills in each node's markup.
 //!

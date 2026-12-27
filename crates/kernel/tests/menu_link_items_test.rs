@@ -608,6 +608,21 @@ fn a_translated_link_that_cannot_be_is_refused() {
                 .await;
             assert!(saved.is_err(), "{value} was stored");
         }
+        // An address alone is stored as it is in the file, as it always was, and
+        // judged when it is shown.
+        let kept: ConfigItemTranslation = serde_json::from_value(json!({
+            "item_id": post.id, "language": "it", "title": "Tradotto",
+            "fields": { "field_link": { "uri": "javascript:alert(1)", "title": "Old" } },
+        }))
+        .expect("a config translation");
+        site.own
+            .within(async {
+                DirectConfigStorage::new(app.db.clone())
+                    .save(&ConfigEntity::ItemTranslation(kept))
+                    .await
+            })
+            .await
+            .expect("a value an earlier release exported");
         translate(to_item(target.id))
             .await
             .expect("a link to an item is one a translation may have");
@@ -1401,11 +1416,17 @@ async fn wait_for_a_lock(pool: &PgPool, text: &str) {
 fn a_menu_is_not_deleted_under_a_link_being_added() {
     run_test(async {
         let site = Arc::new(site("bg15s-race").await);
-        let app = host_app();
+        // Connections of the test's own to hold locks on and to watch from: the
+        // app has few, and every other test here needs them.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect(&trovato_test_utils::env::database_url())
+            .await
+            .expect("connect");
         site.menu("side").await;
 
         // The link first: the delete waits for it, and is then refused.
-        let mut tx = app.db.begin().await.expect("begin");
+        let mut tx = pool.begin().await.expect("begin");
         sqlx::query(
             "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
              fields, tenant_id, menu_name) VALUES ($1, 'menu_link', 'Adding', 1, $2, 0, 0, $3, \
@@ -1423,11 +1444,11 @@ fn a_menu_is_not_deleted_under_a_link_being_added() {
             tokio::spawn(async move { site.delete_menu("side").await })
         };
         let renaming = {
-            let (pool, tenant) = (app.db.clone(), site.own.tenant);
+            let (pool, tenant) = (pool.clone(), site.own.tenant);
             tokio::spawn(async move { sqlx::query(RENAME_SIDE).bind(tenant).execute(&pool).await })
         };
-        wait_for_a_lock(&app.db, "DELETE FROM menu WHERE").await;
-        wait_for_a_lock(&app.db, RENAME_SIDE).await;
+        wait_for_a_lock(&pool, "DELETE FROM menu WHERE").await;
+        wait_for_a_lock(&pool, RENAME_SIDE).await;
         tx.commit().await.expect("commit the link");
         renaming
             .await
@@ -1441,7 +1462,7 @@ fn a_menu_is_not_deleted_under_a_link_being_added() {
 
         // The delete first: the link waits for it, and is then refused.
         site.menu("brief").await;
-        let mut tx = app.db.begin().await.expect("begin");
+        let mut tx = pool.begin().await.expect("begin");
         sqlx::query("DELETE FROM menu WHERE tenant_id = $1 AND name = 'brief'")
             .bind(site.own.tenant)
             .execute(&mut *tx)
@@ -1455,7 +1476,7 @@ fn a_menu_is_not_deleted_under_a_link_being_added() {
             })
         };
         wait_for_a_lock(
-            &app.db,
+            &pool,
             "FROM menu WHERE tenant_id = $1 AND name = $2 FOR KEY SHARE",
         )
         .await;
@@ -1596,7 +1617,7 @@ async fn statements_of<F: std::future::Future>(work: F) -> (F::Output, Vec<Strin
 
 /// Write `count` enabled links to `target` into `menu` in one statement, each
 /// indexed as naming it.
-async fn fill(site: &Site, menu: &str, count: i32, target: Uuid) {
+async fn fill(pool: &PgPool, tenant: Uuid, author: Uuid, menu: &str, count: i32, target: Uuid) {
     sqlx::query(
         "WITH links AS ( \
              INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
@@ -1609,13 +1630,13 @@ async fn fill(site: &Site, menu: &str, count: i32, target: Uuid) {
                                      source_live_published, tenant_id) \
          SELECT $3::uuid, id, 'link', $2, TRUE, $4 FROM links",
     )
-    .bind(site.owner)
+    .bind(author)
     .bind(LIVE_STAGE_ID)
     .bind(target)
-    .bind(site.own.tenant)
+    .bind(tenant)
     .bind(menu)
     .bind(count)
-    .execute(&host_app().db)
+    .execute(pool)
     .await
     .expect("fill a menu");
 }
@@ -1633,7 +1654,15 @@ fn a_menu_costs_the_same_statements_whatever_it_holds() {
         let mut runs = Vec::new();
         for (menu, count) in [("small", 3), ("large", 1_000)] {
             site.menu(menu).await;
-            fill(&site, menu, count, target.id).await;
+            fill(
+                &host_app().db,
+                site.own.tenant,
+                site.owner,
+                menu,
+                count,
+                target.id,
+            )
+            .await;
             let state = &app.state;
             // Once uncounted, so what a server reads once in its life is read.
             assert_eq!(
@@ -1662,27 +1691,62 @@ fn a_menu_costs_the_same_statements_whatever_it_holds() {
 #[test]
 fn a_menus_links_are_read_by_their_index() {
     run_test(async {
-        let site = site("bg15s-plan").await;
-        let app = host_app();
-        let target = site.post("Target", 1, json!({})).await.expect("a post");
+        // A database of its own: which plan is the cheapest depends on how much
+        // else is in the table, and where.
+        let db = common::migrated_db::migrated_scratch_db("bg15s_plan").await;
+        let pool = db.pool();
+        let tenant: Uuid = sqlx::query_scalar("SELECT id FROM tenant LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .expect("the site");
+        let (author, target) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+             VALUES ($1, 'planner', 'x', 'planner@example.invalid', 1, $2)",
+        )
+        .bind(author)
+        .bind(tenant)
+        .execute(pool)
+        .await
+        .expect("an author");
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, settings, kind) \
+             VALUES ('bg15s_post', 'Post', 'core', '{\"fields\": []}', 'content')",
+        )
+        .execute(pool)
+        .await
+        .expect("a type");
+        sqlx::query(
+            "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
+             fields, tenant_id) VALUES ($1, 'bg15s_post', 'Target', 1, $2, 0, 0, $3, '{}', $4)",
+        )
+        .bind(target)
+        .bind(author)
+        .bind(LIVE_STAGE_ID)
+        .bind(tenant)
+        .execute(pool)
+        .await
+        .expect("a post");
         for (menu, count) in [("side", 1_000), ("other", 9_000)] {
-            site.menu(menu).await;
-            fill(&site, menu, count, target.id).await;
+            sqlx::query("INSERT INTO menu (tenant_id, name, label) VALUES ($1, $2, $2)")
+                .bind(tenant)
+                .bind(menu)
+                .execute(pool)
+                .await
+                .expect("a menu");
+            fill(pool, tenant, author, menu, count, target).await;
         }
-        let mut conn = app.db.acquire().await.expect("a connection");
+        let mut conn = pool.acquire().await.expect("a connection");
         sqlx::query("ANALYZE item")
             .execute(&mut *conn)
             .await
             .expect("analyze");
-        let sql = site
-            .own
-            .within(async { item_links::links_sql(app.state.items()) })
-            .await;
+        let sql = item_links::links_sql(host_app().state.items());
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, BUFFERS) {sql}"
         )))
         .bind(vec!["side".to_string()])
-        .bind(site.own.tenant)
+        .bind(tenant)
         .fetch_all(&mut *conn)
         .await
         .expect("explain the read");

@@ -511,15 +511,21 @@ impl GatherQueryBuilder {
             // post uses is visible): the narrowing below is for content rows,
             // and a media row is left to the post fetch `check_access` pass, as
             // a menu link is.
-            let content_only = |mut expr: SimpleExpr| {
-                if lists.media {
-                    expr = Expr::cust(crate::content::kind::media_predicate_qualified()).or(expr);
-                }
-                if lists.links {
-                    expr =
-                        Expr::cust(crate::content::kind::menu_link_predicate_qualified()).or(expr);
-                }
-                expr
+            let content_only = |expr: SimpleExpr| {
+                let others = [
+                    (
+                        lists.media,
+                        crate::content::kind::media_predicate_qualified(),
+                    ),
+                    (
+                        lists.links,
+                        crate::content::kind::menu_link_predicate_qualified(),
+                    ),
+                ];
+                others
+                    .into_iter()
+                    .filter(|(listed, _)| *listed)
+                    .fold(expr, |expr, (_, kind)| Expr::cust(kind).or(expr))
             };
             // Group rules (B298a): exact, not a superset. The post fetch
             // `check_access` pass applies the same rule source again.

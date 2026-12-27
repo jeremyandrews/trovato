@@ -14,7 +14,7 @@
 --
 -- Compatible: a new row, a nullable column with no default, a type the
 -- previous release has no items of, and a check no row of it breaks.
--- trovato:contract 0.108.0: `item_menu_of_kind` refuses a menu on anything but a menu link, and a menu link without one; the previous release writes no `menu_name` and has no item of the kind, and names the constraint in no `ON CONFLICT`
+-- trovato:contract 0.107.0: `item_menu_of_kind` refuses a menu on anything but a menu link, and a menu link without one; the previous release writes no `menu_name` and has no item of the kind, and names the constraint in no `ON CONFLICT`
 
 -- A type that has the name already is somebody's own, and is never converted.
 DO $$
