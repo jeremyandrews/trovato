@@ -1154,8 +1154,8 @@ theorem hexChar_ne_slash (d : Nat) : hexChar d ≠ '/' := by
     decide
 
 theorem uuidText_head (id : Uuid) : (uuidText id).toList.head? ≠ some '/' := by
-  have : (uuidText id).toList.head? = some (hexChar (id / 16 ^ 31 % 16)) := by
-    simp only [uuidText, String.toList_ofList, hyphenated, simple]
+  have : (uuidText id).toList.head? = some (hexChar (id / 2 ^ 96 / 268435456 % 16)) := by
+    simp only [uuidText, String.toList_ofList, hyphenated, simple, hexWord]
     rfl
   rw [this]
   exact fun h => hexChar_ne_slash _ (Option.some.inj h)

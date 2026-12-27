@@ -34,9 +34,15 @@ abbrev Uuid := Nat
 /-- One lower case hex digit. -/
 def hexChar (d : Nat) : Char := "0123456789abcdef".toList.getD d '0'
 
-/-- `Uuid::simple`: the 32 lower case hex digits. -/
+/-- The 8 lower case hex digits of a 32 bit word. -/
+def hexWord (n : Nat) : List Char :=
+  [n / 268435456, n / 16777216, n / 1048576, n / 65536, n / 4096, n / 256, n / 16, n].map
+    fun d => hexChar (d % 16)
+
+/-- `Uuid::simple`: the 32 lower case hex digits, word by word. -/
 def simple (id : Uuid) : List Char :=
-  (List.range 32).map fun i => hexChar (id / 16 ^ (31 - i) % 16)
+  hexWord (id / 2 ^ 96) ++ hexWord (id / 2 ^ 64 % 2 ^ 32) ++ hexWord (id / 2 ^ 32 % 2 ^ 32)
+    ++ hexWord (id % 2 ^ 32)
 
 /-- `Uuid::hyphenated`: the digits in groups of 8, 4, 4, 4 and 12. -/
 def hyphenated (id : Uuid) : List Char :=
@@ -60,12 +66,20 @@ def hexValue (c : Char) : Option Nat :=
   let i := "0123456789abcdef".toList.idxOf c.toLower
   if i < 16 then some i else none
 
+/-- The number some hex digits spell. -/
+def parseHex (cs : List Char) : Option Nat :=
+  cs.foldl (fun acc c => do return (← acc) * 16 + (← hexValue c)) (some 0)
+
 /-- The number 32 hex digits spell, hyphens left out: every form `item_paths`
 writes is one, and `item_of_path` checks the form itself. -/
 def parseUuid (cs : List Char) : Option Uuid :=
   let digits := cs.filter (· != '-')
-  if digits.length == 32 then
-    digits.foldl (fun acc c => do return (← acc) * 16 + (← hexValue c)) (some 0)
+  if digits.length == 32 then do
+    let a ← parseHex (digits.take 8)
+    let b ← parseHex ((digits.drop 8).take 8)
+    let c ← parseHex ((digits.drop 16).take 8)
+    let d ← parseHex (digits.drop 24)
+    return a * 2 ^ 96 + b * 2 ^ 64 + c * 2 ^ 32 + d
   else none
 
 /-- `item_of_path`: the item a path points at. -/

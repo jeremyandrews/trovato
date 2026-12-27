@@ -581,8 +581,76 @@ fn resolution() -> impl Strategy<Value = ConflictResolution> {
     ]
 }
 
+/// The snapshot of a quiet publish: nothing changed anywhere since the stage's
+/// rows were made, and they lead to items that are there. Random rows almost
+/// always conflict somewhere, so without these a plan without a conflict, which
+/// Cancel carries out whole, would hardly be drawn.
+fn quiet(mut s: PublishSnapshot) -> PublishSnapshot {
+    s.other_stages.clear();
+    s.config.clear();
+    for d in &mut s.deletions {
+        match d {
+            Deletion::Item {
+                deleted_at, base, ..
+            } => {
+                *deleted_at = 100;
+                *base = None;
+            }
+            Deletion::UrlAlias { id, base } | Deletion::MenuLink { id, base } => {
+                if let Some(row) = s.live.rows.iter().find(|r| r.id == *id) {
+                    *base = Some(row.version.clone());
+                }
+            }
+            Deletion::Other { .. } => {}
+        }
+    }
+    let gone: BTreeSet<Uuid> = s
+        .deletions
+        .iter()
+        .filter_map(|d| match d {
+            Deletion::Item { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let current: BTreeMap<Uuid, Option<Uuid>> = s
+        .live
+        .current
+        .iter()
+        .map(|c| (c.item, c.revision))
+        .collect();
+    s.revisions
+        .retain(|r| current.contains_key(&r.item) && !gone.contains(&r.item));
+    for r in &mut s.revisions {
+        r.base = current[&r.item];
+        r.staged_at = 100;
+    }
+    let there: BTreeSet<Uuid> = current
+        .keys()
+        .copied()
+        .chain(s.items.iter().map(|i| i.id))
+        .chain(gone.iter().copied())
+        .collect();
+    let leads = |path: &str| item_of_path(path).is_none_or(|i| there.contains(&i));
+    s.aliases.retain(|a| leads(&a.source));
+    s.menu_links.retain(|l| leads(&l.path));
+    let live: BTreeSet<Uuid> = s.parents.iter().filter(|p| p.live).map(|p| p.id).collect();
+    let staged: Vec<Uuid> = s.menu_links.iter().map(|l| l.id).collect();
+    for l in &mut s.menu_links {
+        // Under a Live link, or a staged one above it in the list.
+        l.parent = l
+            .parent
+            .filter(|p| live.contains(p) || (staged.contains(p) && *p < l.id));
+    }
+    s
+}
+
 fn case() -> impl Strategy<Value = (PublishSnapshot, ConflictResolution)> {
-    (rows(), records(), resolution()).prop_map(|(rows, records, r)| (build(&rows, &records), r))
+    (rows(), records(), resolution(), prop::bool::weighted(0.15)).prop_map(
+        |(rows, records, r, calm)| {
+            let snapshot = build(&rows, &records);
+            (if calm { quiet(snapshot) } else { snapshot }, r)
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -597,7 +665,10 @@ fn case_json(snapshot: &PublishSnapshot, resolution: &ConflictResolution) -> Val
 fn plan_json(plan: &PublishPlan) -> Value {
     let mut plan = serde_json::to_value(plan).expect("a plan is JSON");
     for conflict in plan["conflicts"].as_array_mut().expect("conflicts") {
-        conflict.as_object_mut().expect("a conflict").remove("label");
+        conflict
+            .as_object_mut()
+            .expect("a conflict")
+            .remove("label");
     }
     plan
 }
@@ -684,7 +755,7 @@ impl Counts {
             if r.resolution_for(&c.entity_type, &c.entity_id) == Some(Resolution::Skip) {
                 had.insert("a conflict the resolution skips");
             }
-            had.insert(match &c.conflict_type {
+            let kind = match &c.conflict_type {
                 ConflictType::CrossStage { .. } => "conflict cross_stage",
                 ConflictType::LiveModified { .. } => "conflict live_modified",
                 ConflictType::MissingTarget { target } => {
@@ -694,7 +765,8 @@ impl Counts {
                     "conflict missing_target"
                 }
                 ConflictType::NeededBySkipped { .. } => "conflict needed_by_skipped",
-            });
+            };
+            had.insert(kind);
             had.insert(match c.entity_type.as_str() {
                 ITEM => "conflict on an item",
                 URL_ALIAS if c.entity_id.starts_with('/') => "conflict on an alias path",
@@ -723,7 +795,7 @@ impl Counts {
         }
         let steps: BTreeSet<&PublishStep> = plan.steps().iter().collect();
         for step in &steps {
-            had.insert(match step {
+            let kind = match step {
                 PublishStep::MoveItem { .. } => "step move_item",
                 PublishStep::DeleteItem { .. } => "step delete_item",
                 PublishStep::PublishRevision { .. } => "step publish_revision",
@@ -741,12 +813,11 @@ impl Counts {
                 PublishStep::PublishConfig { .. } | PublishStep::PublishCategory { .. } => {
                     panic!("config and categories are never planned: {step:?}")
                 }
-            });
+            };
+            had.insert(kind);
         }
         let undone = s.deletions.iter().any(|d| match d {
-            Deletion::UrlAlias { id, .. } => {
-                !steps.contains(&PublishStep::DeleteAlias { id: *id })
-            }
+            Deletion::UrlAlias { id, .. } => !steps.contains(&PublishStep::DeleteAlias { id: *id }),
             Deletion::MenuLink { id, .. } => {
                 !steps.contains(&PublishStep::DeleteMenuLink { id: *id })
             }
