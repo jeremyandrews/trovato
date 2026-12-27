@@ -224,6 +224,44 @@ listed with no values keeps any value. Every link gets
 select under a long text field; on a conference that is **Summary**. Blocks do
 not use a text format: the kernel checks block text against its own fixed list.
 
+### Rich text editor
+
+A long text field is edited either in a plain text box, where you write the
+HTML yourself, or in the rich text editor, where you see headings, lists and
+links as they will look. The choice is the field's own: open **Structure >
+Content types**, choose **Manage fields** on the type, edit the field and set
+**How people edit this field** to **Rich text editor** or **Plain text box**.
+A long text field you add starts on the rich text editor, and so do the body
+fields of a new site. A field that was there before the editor stays a plain
+text box until you change it. Changing it rewrites nothing already saved.
+
+The toolbar is drawn from the text format chosen under the field. A format
+whose allowed tags have no `<h2>` shows no **Heading 2** button; one that
+allows only `<p>` and `<a href>` shows **Link** and nothing else. To take a
+button away from editors, take its tag out of the format. **Open in a new
+tab** is offered for a link only when the format allows `target` on it.
+Choosing Plain Text or Markdown under the field puts the text box back, with
+the text as it is.
+
+What is saved is the same HTML as before, in the same place, and the format
+cleans it on the server when the page is shown, as it always did. The editor
+is a way to write HTML, not a safeguard.
+
+The text box stays in two more cases:
+
+- The text holds HTML that the format keeps and the editor cannot write, such
+  as an image, a table, a code block or an `<h1>`. A line under the field says
+  so, and nothing is lost.
+- The browser runs no JavaScript, or the script fails to load.
+
+Definition lists and the `id` of a heading are kept through an edit where the
+format allows them, though the toolbar makes neither. The translation page of
+a field that uses the editor has it too, with the format of the original.
+
+From the keyboard, Tab reaches the toolbar as one stop, the arrow keys, Home
+and End move along it, and Tab goes on to the text. Ctrl+B, Ctrl+I and Ctrl+K
+(Command on a Mac) make bold, italic and a link.
+
 Ritrovo's conference template prints a Summary only when it is a plain string.
 One saved through the kernel's form is stored with its format, so it does not
 show on the conference page.

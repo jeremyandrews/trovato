@@ -287,21 +287,23 @@ pub(crate) async fn write_document(
             "items",
             "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,COALESCE((SELECT t.has_title FROM item_type t WHERE t.type=item.type),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
         ),
-        (
-            "comments",
-            "SELECT to_jsonb(entry) FROM (SELECT id,item_id,parent_id,subject,body,body_format,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM comment WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
-        ),
+        ("comments", crate::models::comment::EXPORT_SQL),
         (
             "votes",
             // The user's own votes only. A vote carries no site column, so a site scoped
             // export keeps the votes on targets of that site.
             "SELECT to_jsonb(entry) FROM (SELECT kind,target_type,target_id,value,reaction,created,changed FROM vote WHERE user_id=$1 AND ($2::uuid IS NULL \
              OR EXISTS (SELECT 1 FROM item i WHERE vote.target_type='item' AND i.id=vote.target_id AND i.tenant_id=$2) \
-             OR EXISTS (SELECT 1 FROM comment c WHERE vote.target_type='comment' AND c.id=vote.target_id AND c.tenant_id=$2)) ORDER BY created DESC,id) entry",
+             OR /*ON_SITE_COMMENT*/) ORDER BY created DESC,id) entry",
         ),
     ] {
         write!(out, ",\"{field}\":[")?;
-        let query = query.replace("/*FILES*/", &crate::content::references::files_of("item"));
+        let query = query
+            .replace("/*FILES*/", &crate::content::references::files_of("item"))
+            .replace(
+                "/*ON_SITE_COMMENT*/",
+                crate::models::comment::VOTE_IS_ON_SITE_SQL,
+            );
         let mut rows = sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(query))
             .bind(user.id)
             .bind(crate::tenant_scope::tenant())

@@ -1434,12 +1434,10 @@ pub async fn status_line_at(
             })
         }
         Status::CommentsWaiting => {
-            let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM comment WHERE status = $1{}",
-                crate::tenant_scope::sql_filter("tenant_id")
-            )))
-            .bind(crate::models::comment::CommentStatus::Pending.as_i16())
-            .fetch_one(state.db())
+            let n = crate::models::Comment::count_by_status(
+                state.db(),
+                crate::models::comment::CommentStatus::Pending,
+            )
             .await
             .map_err(failed)
             .ok()?;
