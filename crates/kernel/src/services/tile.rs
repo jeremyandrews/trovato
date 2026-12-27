@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::Result;
 use sqlx::PgPool;
 
+use crate::content::tile_kind::TileRenderer;
 use crate::menu::MenuTreeLink;
 use crate::middleware::language::NO_LANGUAGE;
 use crate::models::tile::{
@@ -345,10 +346,101 @@ pub fn viewer_roles(viewer: &UserContext) -> Vec<String> {
 /// `None` when the tile has nothing it may show this viewer, and so is left
 /// off the page entirely rather than drawn as an empty box.
 async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    render_as(tile, TileRenderer::of_tile_type(&tile.tile_type), render).await
+}
+
+/// Where a tile item is drawn (BG15 part 13): what a row of `tile` holds
+/// beside its content, and what a placement will hold (BG15 part 14). Its
+/// machine name and id name the tile's CSS class and element id, and its
+/// region the width a gather's spread draws for.
+#[derive(Debug, Clone, Copy)]
+pub struct TilePlacement<'a> {
+    /// The placement's id: the search form's element ids are made from it.
+    pub id: uuid::Uuid,
+    /// The placement's machine name (`tile--{name}`, `tile-{name}`).
+    pub machine_name: &'a str,
+    /// The region it is drawn in.
+    pub region: &'a str,
+}
+
+/// Render a tile item (kind [`crate::content::kind::TILE_CODE`]) placed at
+/// `placement`: exactly what a row of `tile` with the same settings renders
+/// ([`crate::content::tile_kind::config_of`]), through the same renderers,
+/// old CSS classes and template names included (a `basic` tile is drawn as
+/// `custom_html`). A site's own fields reach the type's template
+/// (`elements/tile--{type}.html`) as `tile.fields`.
+///
+/// `None`, and so no tile, for an item that is not a published tile item, a
+/// type that names no renderer the kernel has, or a tile with nothing to show
+/// this viewer. Whether the placement's conditions hold is the caller's to
+/// judge, before this. One statement for a type the kernel did not seed, to
+/// read its renderer; none for the seeded ones.
+pub async fn render_tile_item_html(
+    item: &crate::models::Item,
+    placement: &TilePlacement<'_>,
+    render: &TileRenderContext<'_>,
+) -> Option<String> {
+    if item.kind != crate::content::kind::TILE_CODE || item.status != 1 {
+        return None;
+    }
+    let renderer = match crate::content::tile_kind::seeded_renderer(&item.item_type) {
+        Some(renderer) => renderer,
+        None => {
+            let settings: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT settings FROM item_type WHERE type = $1 AND kind = $2",
+            )
+            .bind(&item.item_type)
+            .bind(crate::content::kind::TILE_KIND)
+            .fetch_optional(render.state.db())
+            .await
+            .map_err(|e| tracing::warn!(error = %e, item_type = %item.item_type, "failed to read a tile type"))
+            .ok()
+            .flatten();
+            let Some(renderer) = settings.as_ref().and_then(TileRenderer::of_settings) else {
+                tracing::warn!(item_type = %item.item_type, "tile type names no renderer");
+                return None;
+            };
+            renderer
+        }
+    };
+    let tile = tile_of_item(item, renderer, placement);
+    render_as(&tile, Some(renderer), render).await
+}
+
+/// The row of `tile` a tile item placed at `placement` stands for.
+fn tile_of_item(
+    item: &crate::models::Item,
+    renderer: TileRenderer,
+    placement: &TilePlacement<'_>,
+) -> Tile {
+    Tile {
+        id: placement.id,
+        machine_name: placement.machine_name.to_string(),
+        label: item.title.clone(),
+        region: placement.region.to_string(),
+        tile_type: crate::content::tile_kind::drawn_type(&item.item_type, renderer),
+        config: crate::content::tile_kind::config_of(renderer, &item.fields),
+        visibility: serde_json::json!({}),
+        weight: 0,
+        status: i32::from(item.status),
+        plugin: "core".to_string(),
+        stage_id: item.stage_id,
+        created: item.created,
+        changed: item.changed,
+        fields: Some(item.fields.clone()),
+    }
+}
+
+/// [`render_tile_html`] by `renderer`, `None` for a type no renderer draws.
+async fn render_as(
+    tile: &Tile,
+    renderer: Option<TileRenderer>,
+    render: &TileRenderContext<'_>,
+) -> Option<String> {
     let mut title = title_level(tile);
-    let body = match tile.tile_type.as_str() {
-        "custom_html" => render_custom_html_tile(tile, render)?,
-        "menu" => match tile.config.get("display").and_then(|v| v.as_str()) {
+    let body = match renderer {
+        Some(TileRenderer::Text) => render_custom_html_tile(tile, render)?,
+        Some(TileRenderer::Menu) => match tile.config.get("display").and_then(|v| v.as_str()) {
             Some(display) if DOCS_DISPLAYS.contains(&display) => {
                 return render_docs_tile(tile, display, render);
             }
@@ -357,20 +449,20 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
             }
             _ => render_menu_tile(tile, render),
         },
-        "gather_query" => {
+        Some(TileRenderer::Gather) => {
             let (body, empty) = render_gather_tile(tile, render, title).await?;
             if empty && gather_tile_hides_title(&tile.config) {
                 title = None;
             }
             body
         }
-        "language_switcher" => render_language_switcher_tile(tile, render)?,
-        "user_login" => render_login_tile(tile, render).await?,
-        "search_form" => render_search_form_tile(tile, render).await?,
-        "section_menu" => return render_section_menu_tile(tile, render),
-        "chat" if !render.visitor_chat => return None,
-        "chat" => chat_widget(&tile.machine_name, render.state.theme()),
-        _ => "<p>Unknown tile type</p>".to_string(),
+        Some(TileRenderer::LanguageSwitcher) => render_language_switcher_tile(tile, render)?,
+        Some(TileRenderer::UserLogin) => render_login_tile(tile, render).await?,
+        Some(TileRenderer::SearchForm) => render_search_form_tile(tile, render).await?,
+        Some(TileRenderer::SectionMenu) => return render_section_menu_tile(tile, render),
+        Some(TileRenderer::Chat) if !render.visitor_chat => return None,
+        Some(TileRenderer::Chat) => chat_widget(&tile.machine_name, render.state.theme()),
+        None => "<p>Unknown tile type</p>".to_string(),
     };
     Some(wrap_tile(tile, title, &body))
 }
@@ -627,9 +719,10 @@ async fn render_gather_tile(
     Some((render_tile_template(tile, render, &context), empty))
 }
 
-/// A `custom_html` tile: its body, through the text format it names, or,
-/// when a template `elements/tile--custom_html--{machine_name}` or
-/// `elements/tile--custom_html` is on the search path, that template's
+/// A `custom_html` tile (the text renderer): its body, through the text format
+/// it names, or, when a template `elements/tile--{type}--{machine_name}` or
+/// `elements/tile--{type}` is on the search path (`custom_html` for a row of
+/// `tile` and a `basic` tile item, a site's own type's name for its items), that template's
 /// rendering of it, with `tile`, `body` (the filtered HTML) and `page_root`.
 ///
 /// A template is how a sitewide tile follows a page's settings: a footer
@@ -638,8 +731,8 @@ async fn render_gather_tile(
 fn render_custom_html_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
     let body = custom_html_body(tile);
     let suggestions = [
-        format!("elements/tile--custom_html--{}", tile.machine_name),
-        "elements/tile--custom_html".to_string(),
+        format!("elements/tile--{}--{}", tile.tile_type, tile.machine_name),
+        format!("elements/tile--{}", tile.tile_type),
     ];
     let refs: Vec<&str> = suggestions.iter().map(String::as_str).collect();
     let Some(template) = render.state.theme().resolve_template(&refs) else {
@@ -1195,9 +1288,65 @@ mod tests {
             stage_id: crate::models::stage::LIVE_STAGE_ID,
             created: 0,
             changed: 0,
+            fields: None,
         }
     }
 
+    fn tile_item(item_type: &str, fields: serde_json::Value) -> crate::models::Item {
+        crate::models::Item {
+            id: uuid::Uuid::nil(),
+            current_revision_id: None,
+            item_type: item_type.to_string(),
+            title: "Promo".to_string(),
+            author_id: uuid::Uuid::nil(),
+            status: 1,
+            created: 0,
+            changed: 0,
+            promote: 0,
+            sticky: 0,
+            fields,
+            stage_id: crate::models::stage::LIVE_STAGE_ID,
+            language: "en".to_string(),
+            item_group_id: uuid::Uuid::nil(),
+            retention_days: None,
+            comment_mode: None,
+            kind: crate::content::kind::TILE_CODE,
+        }
+    }
+
+    #[test]
+    fn a_tile_items_own_fields_reach_its_template_and_a_rows_do_not_exist() {
+        let placement = TilePlacement {
+            id: uuid::Uuid::from_u128(4),
+            machine_name: "promo_one",
+            region: "footer",
+        };
+        let item = tile_item(
+            "promo",
+            serde_json::json!({ "body": "<p>Hi</p>", "tagline": "Big news" }),
+        );
+        let tile = tile_of_item(&item, TileRenderer::Text, &placement);
+        assert_eq!(tile.tile_type, "promo");
+        assert_eq!(tile.machine_name, "promo_one");
+        assert_eq!(tile.region, "footer");
+        assert_eq!(tile.config, serde_json::json!({ "body": "<p>Hi</p>" }));
+        let mut tera = tera::Tera::default();
+        tera.add_raw_template("t", "{{ tile.fields.tagline }}|{{ tile.label }}")
+            .unwrap();
+        let mut context = tera::Context::new();
+        context.insert("tile", &tile);
+        assert_eq!(tera.render("t", &context).unwrap(), "Big news|Promo");
+        // A row of `tile` serializes as it always has: no `fields` key.
+        let row = make_tile("custom_html", serde_json::json!({}));
+        assert!(serde_json::to_value(&row).unwrap().get("fields").is_none());
+        // A seeded type keeps today's drawn type.
+        let basic = tile_of_item(
+            &tile_item("basic", serde_json::json!({})),
+            TileRenderer::Text,
+            &placement,
+        );
+        assert_eq!(basic.tile_type, "custom_html");
+    }
     #[test]
     fn render_custom_html_tile() {
         let tile = make_tile(

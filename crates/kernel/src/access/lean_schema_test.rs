@@ -139,11 +139,9 @@ fn rust_schema() -> Schema {
             author_id: Uuid::nil(),
             published: true,
             kind: 0,
-            // All set, so serde writes them: false and None are left out of a fact file.
+            // Both true, so serde writes them: false is left out of a fact file.
             used_by_viewable: true,
             host_viewable: true,
-            menu_permission: Some("administer menus".to_string()),
-            target_viewable: true,
         },
         stage: StageFacts::live(),
         groups: read.clone(),
@@ -220,7 +218,7 @@ fn rust_schema() -> Schema {
                 RoleOwn, RoleOwnUnpublished, NoGrant, MediaAdminister, MediaAny, MediaOwn,
                 MediaUsedBy, MediaCreate, MediaDeny, CommentPublished, CommentOwn,
                 CommentAdminister, CommentAny, CommentCreate, CommentPluginGrant,
-                CommentPluginDeny, CommentDeny, LinkAdminister, LinkFollow, LinkDeny,
+                CommentPluginDeny, CommentDeny, TileAdminister, TileDeny,
             )
             .iter()
             .map(name)

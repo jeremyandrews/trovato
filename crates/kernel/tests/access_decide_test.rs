@@ -2,9 +2,8 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 80 cases (two added by B411, five
-//! by the Kind step, fifteen by the media rule, twenty by the comment rule,
-//! eleven by the menu link rule),
+//! `tests/fixtures/access_cases.json` holds 76 cases (two added by B411, five
+//! by the Kind step, fifteen by the media rule, seven by the tile rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -44,7 +43,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 80, "the fixture holds 80 cases");
+    assert_eq!(cases.len(), 76, "the fixture holds 76 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -104,9 +103,8 @@ fn the_cases_reach_every_step_but_none() {
         AccessStep::CommentPluginGrant,
         AccessStep::CommentPluginDeny,
         AccessStep::CommentDeny,
-        AccessStep::LinkAdminister,
-        AccessStep::LinkFollow,
-        AccessStep::LinkDeny,
+        AccessStep::TileAdminister,
+        AccessStep::TileDeny,
     ] {
         assert!(
             reached.contains(&format!("{step:?}")),
@@ -221,8 +219,6 @@ fn every_variant_round_trips_through_json() {
                 kind: 0,
                 used_by_viewable: false,
                 host_viewable: false,
-                menu_permission: None,
-                target_viewable: false,
             },
             stage,
             groups,
@@ -264,15 +260,15 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every kind but content, media, comment and menu link is denied at the Kind
+/// Every kind but content, media, comment and tile is denied at the Kind
 /// step, whatever the viewer holds, unless the administrator asks; content is
-/// decided as before. Media (kind 5), comments (kind 1) and menu links (kind 7)
+/// decided as before. Media (kind 5), comments (kind 1) and tiles (kind 6)
 /// have their own rules, below.
 #[test]
-fn the_kind_step_closes_every_kind_but_content_media_and_comment() {
+fn the_kind_step_closes_every_kind_but_content_media_comment_and_tile() {
     let (_, cases) = cases();
     for case in &cases {
-        for kind in [2_i16, 3, 4, 6, 42] {
+        for kind in [2_i16, 3, 4, 42] {
             let mut facts = case.facts.clone();
             facts.item.kind = kind;
             let got = decide_item_access(&facts);
@@ -402,73 +398,55 @@ fn a_comment_is_decided_by_the_comment_rule_alone() {
     }
 }
 
-/// A menu link (kind 7) is decided by the menu link rule alone. Every case's
-/// facts are read as a link, by a viewer without the permission it names: the
-/// administrator is allowed, and anybody else may only view it, when it is
-/// enabled and they may follow it. With the permission they may view and change
-/// it. No content grant, group, authorship or plugin answer reaches it, the
-/// stage step holds for it as for content, and a link that names no permission
-/// is nobody's.
+/// A tile item (kind 6) is decided by the tile rule alone (BG15 part 13):
+/// every case's facts, as a tile item, are allowed only to the administrator
+/// and to a holder of `administer site tiles` or `administer site`, for view,
+/// create, update and delete; no content grant, group, plugin answer or
+/// authorship reaches it. The stage step holds for it as for content.
 #[test]
-fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
+fn a_tile_item_is_decided_by_the_tile_rule_alone() {
     let (_, cases) = cases();
-    for case in cases.iter().filter(|c| c.facts.item.kind != 7) {
-        for (published, target_viewable, permission) in [
-            (true, true, Some("change these menus")),
-            (true, false, Some("change these menus")),
-            (false, true, Some("change these menus")),
-            (true, true, None),
-        ] {
+    for case in cases.iter().filter(|c| c.facts.item.kind != 6) {
+        for extra in [None, Some("administer site tiles"), Some("administer site")] {
             let mut facts = case.facts.clone();
-            facts.item.kind = 7;
-            facts.item.published = published;
-            facts.item.target_viewable = target_viewable;
-            facts.item.menu_permission = permission.map(str::to_string);
-            let stage_closed = facts.stage == StageFacts::Missing
-                || (matches!(
+            facts.item.kind = 6;
+            facts
+                .viewer
+                .permissions
+                .retain(|p| p != "administer site tiles" && p != "administer site");
+            if let Some(p) = extra {
+                facts.viewer.permissions.push(p.to_string());
+            }
+            let got = decide_item_access(&facts);
+            let stage_open = !matches!(facts.stage, StageFacts::Missing)
+                && !(matches!(
                     facts.stage,
                     StageFacts::Found {
                         visibility: StageVisibilityFact::Internal,
                         ..
                     }
                 ) && !facts.viewer.authenticated);
-            let known =
-                ["view", "create", "edit", "update", "delete"].contains(&facts.operation.as_str());
-            let step = |facts: &AccessFacts| {
-                if facts.viewer.admin {
-                    AccessStep::Bypass
-                } else if stage_closed || !known || permission.is_none() {
-                    AccessStep::LinkDeny
-                } else if facts
-                    .viewer
-                    .permissions
-                    .iter()
-                    .any(|p| Some(p.as_str()) == permission)
-                {
-                    AccessStep::LinkAdminister
-                } else if facts.operation == "view" && published && target_viewable {
-                    AccessStep::LinkFollow
-                } else {
-                    AccessStep::LinkDeny
+            let operation = matches!(
+                facts.operation.as_str(),
+                "view" | "create" | "update" | "edit" | "delete"
+            );
+            let expected = if facts.viewer.admin {
+                AccessDecision {
+                    allowed: true,
+                    step: AccessStep::Bypass,
+                }
+            } else if stage_open && operation && extra.is_some() {
+                AccessDecision {
+                    allowed: true,
+                    step: AccessStep::TileAdminister,
+                }
+            } else {
+                AccessDecision {
+                    allowed: false,
+                    step: AccessStep::TileDeny,
                 }
             };
-            for holds in [false, true] {
-                if holds {
-                    facts
-                        .viewer
-                        .permissions
-                        .push("change these menus".to_string());
-                }
-                let step = step(&facts);
-                let allowed = step != AccessStep::LinkDeny;
-                assert_eq!(
-                    decide_item_access(&facts),
-                    AccessDecision { allowed, step },
-                    "{} as a menu link, published {published}, target {target_viewable}, \
-                     permission {permission:?}, held {holds}",
-                    case.name
-                );
-            }
+            assert_eq!(got, expected, "{} as a tile with {extra:?}", case.name);
         }
     }
 }

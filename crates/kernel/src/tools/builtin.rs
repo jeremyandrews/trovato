@@ -237,6 +237,10 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
     if let Some(refused) = e.downcast_ref::<crate::content::kind::LiveOnly>() {
         return ToolError::conflict(refused.to_string(), None);
     }
+    // A tile item saved in a stage: tiles are Live only too (BG15 part 13).
+    if let Some(refused) = e.downcast_ref::<crate::content::tile_kind::TileLiveOnly>() {
+        return ToolError::conflict(refused.to_string(), None);
+    }
     // A comment written as another item is, or without the right.
     if let Some(refused) = e.downcast_ref::<crate::content::comment_kind::CommentRefused>() {
         return match refused {

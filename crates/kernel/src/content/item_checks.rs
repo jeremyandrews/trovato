@@ -78,7 +78,8 @@ pub fn check_write(
 }
 
 /// The field checks of [`check_write`]: constraints, then shape,
-/// cardinality, categories and plugin kind structure.
+/// cardinality, categories and plugin kind structure, then a tile type's
+/// own value checks ([`crate::content::tile_kind::check_values`]).
 fn check_values(
     fields: &Value,
     definitions: &[FieldDefinition],
@@ -96,6 +97,13 @@ fn check_values(
         previous,
         tag_categories,
         kinds,
+    ));
+    // A tile type's values no constraint can judge (BG15 part 13): a text
+    // format that exists, a spread that parses, a language code.
+    errors.extend(crate::content::tile_kind::check_values(
+        definitions,
+        fields,
+        previous,
     ));
     errors
 }

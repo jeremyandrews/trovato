@@ -33,6 +33,13 @@ pub struct Tile {
     pub created: i64,
     #[serde(default = "crate::models::unix_now")]
     pub changed: i64,
+    /// A tile item's own field values (BG15 part 13), which its templates
+    /// read as `tile.fields`: set only when a tile item is drawn
+    /// ([`crate::services::tile::render_tile_item_html`]), never stored in
+    /// `tile`, and left out of what a row of `tile` serializes to.
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Value>,
 }
 
 /// Input for creating a tile.
@@ -696,6 +703,7 @@ mod tests {
             stage_id: LIVE_STAGE_ID,
             created: 0,
             changed: 0,
+            fields: None,
         }
     }
 

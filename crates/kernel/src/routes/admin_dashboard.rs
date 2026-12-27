@@ -108,22 +108,28 @@ async fn your_content(state: &AppState, viewer: &UserContext) -> Option<Panel> {
         return None;
     }
     // The viewer's content on this request's site (hosted tenancy part 2), not
-    // the comments they wrote or the media they uploaded.
-    let kind = crate::content::kind::listable_predicate();
+    // the comments they wrote, nor a tile item (BG15 part 13): content alone.
     let tenant = crate::tenant_scope::sql_filter("tenant_id");
+    let content = crate::content::kind::listable_predicate();
     let (total, unpublished): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE status <> 1) FROM item WHERE author_id = $1 AND {kind}{tenant}",
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE status <> 1) FROM item WHERE author_id = $1 AND {content}{tenant}",
     )))
     .bind(viewer.id)
     .fetch_one(state.db())
     .await
     .unwrap_or((0, 0));
-    let may_create = !state.content_types().creatable_by(viewer).is_empty();
+    let may_create = viewer.can("create content")
+        || state
+            .content_types()
+            .list_all()
+            .await
+            .iter()
+            .any(|ct| viewer.can(&format!("create {} content", ct.machine_name)));
     if total == 0 && !may_create {
         return None;
     }
     let ids: Vec<(uuid::Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM item WHERE author_id = $1 AND {kind}{tenant} ORDER BY changed DESC, id DESC LIMIT $2",
+        "SELECT id FROM item WHERE author_id = $1 AND {content}{tenant} ORDER BY changed DESC, id DESC LIMIT $2",
     )))
     .bind(viewer.id)
     .bind(ROWS)

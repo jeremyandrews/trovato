@@ -11,6 +11,8 @@
 //!   place of the Kind step's deny, and "the media the viewer may use".
 //! - [`comment`]: the comment rule (BG11 part 8), which decides a comment item
 //!   the same way.
+//! - [`tile`]: the tile rule (BG15 part 13), which decides a tile item outside
+//!   rendering the same way.
 //!
 //! See the access section of `docs/design/Design-Content-Model.md`.
 
@@ -20,6 +22,7 @@ pub(crate) mod files;
 pub mod media;
 pub mod menu_link;
 pub mod sql;
+pub mod tile;
 
 pub use decide::{
     AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupDecision, GroupRoleFacts,
