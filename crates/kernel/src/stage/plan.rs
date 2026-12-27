@@ -523,7 +523,7 @@ pub const MENU_LINK: &str = "menu_link";
 /// Decide a publish: the conflicts, and either a cancel or the ordered writes.
 ///
 /// What the snapshot's own conflicts skip is found first, and with it the
-/// deletions a skipped Live row needs held ([`needed_by_skipped`]), which are
+/// deletions a skipped Live row needs held (`needed_by_skipped`), which are
 /// planned as skipped whatever the resolution says of them. The resolution
 /// applies to every conflict reported, the held references included: the
 /// references held under those are found next, and the dependents are then
@@ -1281,7 +1281,7 @@ fn links_of_aliases_that_stay(
 /// A staged alias or menu link the resolution skips is left alone: Skip
 /// leaves it where it is, and it stays on its stage. A Live one it skips is
 /// never in the plan's cascade: the deletion of what it leads to is held
-/// ([`needed_by_skipped`]).
+/// (`needed_by_skipped`).
 fn cascade_of_deletions(
     snapshot: &PublishSnapshot,
     skipped: &BTreeSet<(String, String)>,
