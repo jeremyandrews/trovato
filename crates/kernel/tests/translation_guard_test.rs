@@ -598,16 +598,22 @@ fn sources(below: &str, extension: &str) -> Vec<(String, String)> {
 /// Every unit of the kernel's and the plugins' source, by its file.
 fn repository() -> &'static Vec<(String, Unit)> {
     static ALL: LazyLock<Vec<(String, Unit)>> = LazyLock::new(|| {
-        let all: Vec<(String, Unit)> = sources("src", "rs")
+        let files = sources("src", "rs");
+        assert!(files.len() > 500, "only {} files were read", files.len());
+        files
             .into_iter()
+            // Both rules look for a name holding one of these words, so a file
+            // without either is not worth reading as tokens.
+            .filter(|(_, text)| {
+                let text = text.to_ascii_lowercase();
+                text.contains("translation") || text.contains("kind")
+            })
             .flat_map(|(file, text)| {
                 units(&text)
                     .into_iter()
                     .map(move |unit| (file.clone(), unit))
             })
-            .collect();
-        assert!(all.len() > 5_000, "only {} units were read", all.len());
-        all
+            .collect()
     });
     &ALL
 }
