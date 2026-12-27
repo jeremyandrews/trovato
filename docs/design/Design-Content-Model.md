@@ -577,7 +577,7 @@ is the answer:
    on each page, stopping at the first page with one the viewer may view.
    Every create of a media type asks the media rule's create
    (`ItemService::may_create_type` at the routes, the tools and the item host
-   API, and the create itself), never `create content` or `create {type}
+   API, and the create itself), never `create {type}
    content`; a media item's translation is an edit of it, never `translate
    content`. A gather that lists media is read by the access scan for a
    viewer who does not see every media item, because the SQL form of "used

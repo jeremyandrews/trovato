@@ -757,7 +757,7 @@ async fn may_open(state: &AppState, user: &UserContext, form_state: &FormState) 
     if let Some(item_type) = &form_state.item_type {
         return state
             .items()
-            .may_create_type(item_type, user, false)
+            .may_create_type(item_type, user)
             .await
             .unwrap_or(false);
     }

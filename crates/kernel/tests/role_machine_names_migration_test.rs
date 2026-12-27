@@ -348,6 +348,9 @@ async fn run(database: &str) {
             expected.extend(given.iter().map(|p| (who.clone(), (*p).to_string())));
         }
     }
+    // A later migration put `create {type} content` in the place of `create
+    // content`; `system` held both.
+    expected.retain(|(_, p)| p != "create content");
     assert_eq!(
         expected,
         permissions(&pool).await,

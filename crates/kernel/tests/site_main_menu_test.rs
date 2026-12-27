@@ -931,11 +931,13 @@ fn the_item_form_offers_the_owner_a_menu_link() {
     run_test(async {
         let a = seed_site("bg79item").await;
         a.person("author", site_roles::AUTHOR).await;
-        // Writing posts at all is a grant of the site's own.
+        // Writing posts at all is a grant of the site's own, which its author
+        // has from the start where the blog's type was there first.
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) \
              SELECT id, 'create blog content' FROM roles \
-             WHERE tenant_id = $1 AND local_name IN ('owner', 'author')",
+             WHERE tenant_id = $1 AND local_name IN ('owner', 'author') \
+             ON CONFLICT DO NOTHING",
         )
         .bind(a.tenant)
         .execute(&app().db)

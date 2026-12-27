@@ -90,7 +90,6 @@ pub const READ_PERMISSIONS: &[&str] = &[
 
 /// Permissions `content:write` adds, by exact name.
 pub const WRITE_PERMISSIONS: &[&str] = &[
-    "create content",
     "edit own content",
     "edit any content",
     "delete own content",
@@ -323,7 +322,7 @@ mod tests {
     #[test]
     fn the_write_scope_adds_content_and_comments_and_formats() {
         for p in [
-            "create content",
+            "create page content",
             "create article content",
             "edit any page",
             "edit page content",
@@ -354,14 +353,14 @@ mod tests {
     #[test]
     fn a_scope_includes_the_narrower_ones() {
         assert!(scope_grants(Scope::ContentWrite, "access content"));
-        assert!(!scope_grants(Scope::ContentRead, "create content"));
+        assert!(!scope_grants(Scope::ContentRead, "create page content"));
         assert!(scope_grants(Scope::Full, "anything at all"));
     }
 
     fn user(admin: bool) -> UserContext {
         let perms = [
             "access content",
-            "create content",
+            "create page content",
             "administer site",
             "use ai",
         ]
@@ -390,9 +389,9 @@ mod tests {
     fn rights_are_the_intersection() {
         let read = effective_rights(user(false), Some(&TokenGrant::new(&[Scope::ContentRead])));
         assert!(read.can("access content"));
-        assert!(!read.can("create content"));
+        assert!(!read.can("create page content"));
         let write = effective_rights(user(false), Some(&TokenGrant::new(&[Scope::ContentWrite])));
-        assert!(write.can("create content"));
+        assert!(write.can("create page content"));
         assert!(!write.can("administer site"));
         assert!(!write.can("use ai"));
         let full = effective_rights(user(false), Some(&TokenGrant::full()));

@@ -328,7 +328,7 @@ async fn autocomplete_terms(
         None => {
             if !state
                 .items()
-                .may_create_type(item_type, user, false)
+                .may_create_type(item_type, user)
                 .await
                 .unwrap_or(false)
             {

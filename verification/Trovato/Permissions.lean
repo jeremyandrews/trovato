@@ -41,7 +41,7 @@ def READ_PERMISSIONS : List String :=
 
 /-- `WRITE_PERMISSIONS`: what `content:write` adds, by exact name. -/
 def WRITE_PERMISSIONS : List String :=
-  ["create content", "edit own content", "edit any content", "delete own content",
+  ["edit own content", "edit any content", "delete own content",
    "delete any content", "publish content", "post comments", "edit own comments",
    "edit any comment", "delete own comments", "delete any comment", "use filtered_html",
    "use full_html"]

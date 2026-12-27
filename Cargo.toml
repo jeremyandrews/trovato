@@ -119,6 +119,7 @@ members = [
     # B74 navigation fixture: account menu entries with a parent, one gated,
     # one per viewer, one unfollowable; built with --target wasm32-wasip1.
     "plugins/test_menu_entries",
+    "plugins/test_item_tabs",
     # A13 page builder fixture: ships two page builder components (files, no
     # code) and a landing page type to compose them on; built with
     # --target wasm32-wasip1.

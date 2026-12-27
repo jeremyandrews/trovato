@@ -52,13 +52,10 @@ async fn check_installed(state: &AppState) -> bool {
     SiteConfig::is_installed(state.db()).await.unwrap_or(false)
 }
 
-/// Whether `user` holds a role with the every permission setting.
+/// Whether `user` holds a network role with the every permission setting: the
+/// installer is the install's, so a site's own administrator does not count.
 async fn holds_administrator_role(state: &AppState, user: &crate::models::User) -> bool {
-    state
-        .permissions()
-        .user_access(user)
-        .await
-        .is_ok_and(|access| access.is_admin)
+    state.permissions().is_administrator(user).await
 }
 
 /// Count users holding such a role (excluding anonymous).

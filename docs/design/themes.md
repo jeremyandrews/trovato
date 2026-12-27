@@ -5280,3 +5280,32 @@ Every theme under `themes/` declares its table, and
 
 A tile's title is `.tile__title` at whatever level the tile chooses, so a
 theme styles the class and sets its `font-size`, never `.tile h3`.
+
+## The edit bar (B657)
+
+A theme gets this without asking, and has nothing to add. On the public page
+of an item, whoever may edit or translate it sees a slim bar above the page:
+View, Edit, Translate and Revisions, then the tabs plugins registered for
+`/admin/content/:id`, each only when the viewer may open it. Everybody else
+gets the page without a trace of it.
+
+- **Where.** `templates/base.html` draws it outside every block, directly
+  after the stage preview banner, so a theme that replaces `page.html`, a
+  block or an item template keeps it. A theme that brings its own `base.html`
+  draws it only if it copies that part, as with the banner.
+- **What decides.** `routes::item_tasks::item_tasks`, called by the item page
+  for a signed in viewer. It asks `ItemService::check_access` and the
+  permission helpers what the page behind each link asks, on the version of
+  the item that page loads, and adds no rule of its own. Edit leads to the
+  admin form for whoever that form admits, else to `/item/{id}/edit`.
+- **The context.** `item_tasks` is a list of `title`, `href` and `current`,
+  and is absent when there is no bar. `title` is an English source for `t()`.
+- **The look.** `.item-tasks` in `static/css/base.css`, on the tokens every
+  theme sets (`--surface`, `--gray-900`,
+  `--text-muted`). It scrolls with the page,
+  wraps on a phone, follows the text direction and is left out of print.
+- **Caches.** A page with the bar answers a request with a session, which is
+  `private, no-store` and never enters the page cache.
+
+`crates/kernel/tests/item_edit_bar_test.rs` draws it under every theme in
+`themes/` and follows each link as the viewer it was drawn for.

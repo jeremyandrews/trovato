@@ -389,7 +389,7 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         // `create {type} content`, or the media rule's create
                         // for a media type.
                         if let Acting::As(user) = &acting {
-                            match items.may_create_type(&item_type, user, false).await {
+                            match items.may_create_type(&item_type, user).await {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     warn!(

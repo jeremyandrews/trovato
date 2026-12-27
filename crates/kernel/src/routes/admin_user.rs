@@ -1980,7 +1980,9 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
             // asked.
             let (built_in, can_edit, kept) = if on_site {
                 let built_in = site_roles::kept_role(&role.machine_name).is_some();
-                let covered = authority.covers(&role.permissions);
+                let covered = matches!(authority, Authority::Unrestricted)
+                    || (!site_roles::holds_everything(&role.machine_name)
+                        && authority.covers(&role.permissions));
                 let read_only = site_roles::refuse_read_only(&role.machine_name).is_err();
                 let kept = if read_only {
                     Some("read_only")
@@ -2623,7 +2625,7 @@ fn members_changed(state: &AppState) {
 enum Locked {
     /// The person looking does not hold the permission.
     NotHeld,
-    /// The site's owner role always keeps it.
+    /// The site's owner role holds everything, and nothing changes it.
     AlwaysKept,
     /// The role is the `system` role, which the site only sees.
     ReadOnly,
@@ -2678,6 +2680,7 @@ async fn site_permissions_page(
         return render_not_found();
     };
     let system = read_only(&role.machine_name);
+    let owner = site_roles::holds_everything(&role.machine_name);
 
     let boxes: Vec<SiteBox> = grid_permissions(state)
         .await
@@ -2690,10 +2693,10 @@ async fn site_permissions_page(
             }
             let locked = if system {
                 Some(Locked::ReadOnly)
+            } else if owner {
+                Some(Locked::AlwaysKept)
             } else if !authority.covers(std::iter::once(name)) {
                 Some(Locked::NotHeld)
-            } else if held && site_roles::always_keeps(&role.machine_name, name) {
-                Some(Locked::AlwaysKept)
             } else {
                 None
             };
@@ -2730,7 +2733,7 @@ async fn site_permissions_page(
     context.insert("roles", &roles);
     context.insert("role", role);
     context.insert("read_only", &system);
-    context.insert("is_owner", &(role.machine_name == site_roles::OWNER));
+    context.insert("is_owner", &owner);
     context.insert("boxes", &boxes);
     context.insert("form", &form_html);
     context.insert("form_id", PERMISSIONS_FORM_ID);

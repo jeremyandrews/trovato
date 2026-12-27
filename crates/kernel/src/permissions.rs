@@ -106,8 +106,13 @@ impl PermissionService {
             self.user_access(user).await?
         };
         let principal = principal_of_user(user, access.is_admin);
+        if access.site_admin && !crate::models::role::administrator_holds(permission) {
+            // A site's administrator holds nothing of the network's by that
+            // role, whatever credential they use; only what the roles list.
+            return Ok(principal.in_scope(permission) && access.permissions.contains(permission));
+        }
         if principal.is_admin() {
-            return Ok(!access.site_admin || crate::models::role::administrator_holds(permission));
+            return Ok(true);
         }
         if !principal.in_scope(permission) {
             return Ok(false);
@@ -590,6 +595,23 @@ mod tests {
         assert!(ctx.is_admin());
         assert!(!ctx.is_network_admin());
         assert!(ctx.can("access content"));
+    }
+
+    /// Nothing of the network's comes with a site's administrator role: not
+    /// outside the site's scope, and not through a narrowed token (B656).
+    #[test]
+    fn a_site_administrator_holds_nothing_of_the_networks() {
+        let whole =
+            context_from_permissions(&user(Uuid::now_v7()), perms(&[]), true).with_site_admin(true);
+        let narrowed = whole
+            .clone()
+            .limited_to(Some(crate::auth_scope::Scope::ContentRead));
+        for permission in crate::models::role::NETWORK_ONLY_PERMISSIONS {
+            assert!(!whole.can(permission), "{permission}");
+            assert!(!narrowed.can(permission), "{permission}");
+        }
+        assert!(narrowed.can("access content"));
+        assert!(!narrowed.can("create page content"));
     }
 
     #[test]
