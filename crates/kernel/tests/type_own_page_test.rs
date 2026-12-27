@@ -25,8 +25,17 @@ fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
-/// A fresh type of this test's own, with a body field, `has_page` as given.
+/// Every sitemap boundary list is keyed by the types that stay out of the
+/// sitemap, so creating, turning off or removing a type's page renumbers the
+/// chunks of a test in `sitemap_chunks_test` that reads the sitemap twice.
+/// That target takes this turn, across processes, around its reads.
+static EXCLUSIONS: common::SiteLock = common::SiteLock::new("sitemap_exclusions");
+
+/// A fresh type of this test's own, with a body field, `has_page` as given,
+/// created and removed inside the [`EXCLUSIONS`] turn, as most of the types
+/// here have `has_page` off or have it turned off.
 async fn fresh_type(app: &TestApp, has_page: Option<bool>) -> String {
+    EXCLUSIONS.hold().await;
     let name = format!("b306page_{}", &Uuid::now_v7().simple().to_string()[20..]);
     let fields = vec![FieldDefinition::new("field_body", FieldType::TextLong).label("Body")];
     let mut settings = serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() });

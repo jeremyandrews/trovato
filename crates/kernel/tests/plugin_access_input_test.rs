@@ -330,14 +330,18 @@ async fn own_tenant() -> Uuid {
 }
 
 /// Site `tenant`'s sitemap as its anonymous visitor reads it: every item
-/// chunk, joined.
+/// chunk, joined, at the routes' chunk size. The site is the test's own, so no
+/// request made before its items existed has cached its list.
 async fn sitemap_on(tenant: Uuid) -> String {
     trovato_kernel::tenant_scope::scope(
         trovato_kernel::tenant_scope::Scope {
             tenant,
             network_host: false,
         },
-        Box::pin(common::sitemap_at_own_chunk_size(app())),
+        Box::pin(common::sitemap_at_chunk_size(
+            app(),
+            trovato_kernel::routes::sitemap::SITEMAP_CHUNK,
+        )),
     )
     .await
 }
