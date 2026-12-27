@@ -1826,3 +1826,785 @@ fn a_network_administrator_adds_a_field_with_the_button() {
         assert_eq!(stored_fields(None, &kind).await, ["by_admin"]);
     });
 }
+
+// ---------------------------------------------------------------------------
+// The Field access screen (B660)
+// ---------------------------------------------------------------------------
+
+const ACCESS_FORM: &str = "field_access_form";
+const OPERATIONS: [&str; 2] = ["view", "edit"];
+
+fn access_page(kind: &str) -> String {
+    format!("/admin/structure/types/{kind}/access")
+}
+
+/// The box "Anyone who can see the item" of a row.
+fn anyone(field: &str, op: &str) -> String {
+    format!("any__{field}__{op}")
+}
+
+/// The box of `role` in a row.
+fn role_box(role: Uuid, field: &str, op: &str) -> String {
+    format!("role__{role}__{field}__{op}")
+}
+
+/// Both rows of each of `fields` left open.
+fn open_rows(fields: &[&str]) -> Vec<String> {
+    fields
+        .iter()
+        .flat_map(|field| OPERATIONS.map(|op| anyone(field, op)))
+        .collect()
+}
+
+/// The rule of `field` for `operation`: open when `roles` is `None`.
+fn rule(field: &str, operation: &str, roles: Option<&[Uuid]>) -> Value {
+    json!({
+        "field": field,
+        "operation": operation,
+        "anyone": roles.is_none(),
+        "roles": roles.unwrap_or_default(),
+    })
+}
+
+/// The columns of the screen, without "Field" and "Anyone".
+fn columns(html: &str) -> Vec<String> {
+    html.split("<th scope=\"col\">")
+        .skip(3)
+        .filter_map(|rest| rest.split('<').next().map(str::to_string))
+        .collect()
+}
+
+impl Browser {
+    /// Add a content type of the site's own with the text fields `fields`.
+    async fn add_type_with(&self, kind: &str, fields: &[&str]) {
+        self.add_type(kind).await;
+        let page = format!("/admin/structure/types/{kind}/fields");
+        for field in fields {
+            saved(
+                &self
+                    .submit(
+                        &page,
+                        &format!("manage_fields_{kind}"),
+                        &format!("{page}/add"),
+                        &format!("label={field}&name={field}&field_type=text_long"),
+                    )
+                    .await,
+            );
+        }
+    }
+
+    /// Save the Field access screen of `kind` with exactly `ticked` ticked.
+    async fn save_access(&self, kind: &str, ticked: &[String]) -> Answer {
+        let path = access_page(kind);
+        let ticked: Vec<String> = ticked.iter().map(|name| format!("{name}=1")).collect();
+        self.submit(&path, ACCESS_FORM, &path, &ticked.join("&"))
+            .await
+    }
+}
+
+/// Call `field_access_set` as the screen does, without the screen.
+async fn set_access(tenant: Uuid, user: Uuid, kind: &str, rules: &[Value]) -> Result<(), String> {
+    tenant_scope::scope(
+        scope_of(tenant),
+        tools::invoke(
+            &app().state,
+            &Principal::session(user),
+            Channel::Form,
+            "field_access_set",
+            json!({ "content_type": kind, "rules": rules }),
+            Mode::Execute,
+        ),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// The stored settings of every type named `kind`, whoever owns it.
+async fn stored_types(kind: &str) -> Vec<(Option<Uuid>, Value)> {
+    sqlx::query_as(
+        "SELECT NULL::uuid, settings FROM item_type WHERE type = $1 \
+         UNION ALL SELECT tenant_id, settings FROM site_item_type WHERE type = $1 ORDER BY 1",
+    )
+    .bind(kind)
+    .fetch_all(&app().db)
+    .await
+    .unwrap()
+}
+
+/// The limits stored on `field` of `site`'s own type `kind`.
+async fn limits(site: &Site, kind: &str, field: &str) -> Value {
+    let settings: Value = sqlx::query_scalar(
+        "SELECT settings FROM site_item_type WHERE tenant_id = $1 AND type = $2",
+    )
+    .bind(site.tenant)
+    .bind(kind)
+    .fetch_one(&app().db)
+    .await
+    .unwrap();
+    settings["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .find(|f| f["field_name"] == field)
+        .expect("the field")["settings"]["access"]
+        .clone()
+}
+
+/// Every grant on a field of a type named `kind`, on any role there is: the
+/// site of the role (`None` for the network's), the role, the permission.
+async fn field_grants(kind: &str) -> Vec<(Option<Uuid>, Uuid, String)> {
+    sqlx::query_as(
+        "SELECT r.tenant_id, r.id, p.permission::text FROM role_permissions p \
+         JOIN roles r ON r.id = p.role_id \
+         WHERE starts_with(p.permission, 'view field ' || $1 || ' ') \
+            OR starts_with(p.permission, 'edit field ' || $1 || ' ') \
+         ORDER BY 1, 2, 3",
+    )
+    .bind(kind)
+    .fetch_all(&app().db)
+    .await
+    .unwrap()
+}
+
+/// Every grant of every role of the site `tenant`, but `create {type} content`
+/// for a type other than Page: a new site's authors get one for each network
+/// type another test has made by then, and lose it when that test ends.
+async fn site_grants(tenant: Uuid) -> Vec<(Uuid, String)> {
+    sqlx::query_as(
+        "SELECT r.id, p.permission::text FROM role_permissions p \
+         JOIN roles r ON r.id = p.role_id WHERE r.tenant_id = $1 \
+           AND (p.permission NOT LIKE 'create % content' OR p.permission = 'create page content') \
+         ORDER BY 1, 2",
+    )
+    .bind(tenant)
+    .fetch_all(&app().db)
+    .await
+    .unwrap()
+}
+
+/// A role of the site with `permissions`; its id.
+async fn site_role(site: &Site, name: &str, permissions: &[&str]) -> Uuid {
+    site_roles::add_role(&app().db, &site.machine, name, permissions)
+        .await
+        .expect("a role");
+    role_id(site, name).await
+}
+
+/// A published item of `kind` on `site`.
+async fn published(site: &Site, kind: &str, title: &str, fields: Value) -> Uuid {
+    tenant_scope::scope(
+        scope_of(site.tenant),
+        trovato_kernel::models::Item::create(
+            &app().db,
+            trovato_kernel::models::CreateItem {
+                item_type: kind.to_string(),
+                title: title.to_string(),
+                author_id: site.owner,
+                status: Some(1),
+                promote: None,
+                sticky: None,
+                fields: Some(fields),
+                stage_id: None,
+                language: None,
+                log: None,
+            },
+        ),
+    )
+    .await
+    .expect("an item")
+    .id
+}
+
+/// How many items of `kind` a listing on `site` finds by `words`.
+async fn listed(site: &Site, kind: &str, words: &str) -> usize {
+    use trovato_kernel::gather::GatherQueryBuilder;
+    let definition = serde_json::from_value(json!({
+        "base_table": "item",
+        "item_type": kind,
+        "filters": [{ "field": "search_vector", "operator": "full_text_search", "value": words }],
+    }))
+    .expect("a definition");
+    tenant_scope::scope(scope_of(site.tenant), async {
+        let sql = GatherQueryBuilder::new(definition, trovato_kernel::models::stage::LIVE_STAGE_ID)
+            .with_viewer(Some(UserContext::anonymous()))
+            .build(1, 20);
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&app().db)
+            .await
+            .expect("the listing runs")
+            .len()
+    })
+    .await
+}
+
+fn field_permission(op: &str, kind: &str, field: &str) -> String {
+    trovato_kernel::content::field_limits::permission(op, kind, field)
+}
+
+/// A site's owner opens the screen for the site's own type. Its columns are
+/// that site's roles, without the two nobody edits, and no role of the
+/// network or of another site.
+#[test]
+fn an_owner_opens_field_access_with_the_sites_own_roles() {
+    run_test(async {
+        let a = seed_site("b660a").await;
+        let b = seed_site("b660b").await;
+        let network = common::create_test_role(app(), &format!("b660net{}", suffix())).await;
+        let theirs = site_role(&b, "theirs", &[]).await;
+        let desk = site_role(&a, "desk", &[]).await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type_with(&kind, &["note"]).await;
+
+        // The field list links to it.
+        let list = owner
+            .page(&format!("/admin/structure/types/{kind}/fields"))
+            .await;
+        assert!(list.contains(&format!("href=\"{}\"", access_page(&kind))));
+
+        let html = owner.page(&access_page(&kind)).await;
+        let expected: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, COALESCE(local_name, machine_name) FROM roles \
+             WHERE tenant_id = $1 AND machine_name NOT IN ('owner', 'system')",
+        )
+        .bind(a.tenant)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        let mut names: Vec<String> = expected.iter().map(|(_, name)| name.clone()).collect();
+        let mut shown = columns(&html);
+        names.sort();
+        shown.sort();
+        assert_eq!(shown, names);
+        for (id, _) in &expected {
+            assert!(html.contains(&role_box(*id, "note", "view")));
+        }
+        assert!(expected.iter().any(|(id, _)| *id == desk));
+        for other in [
+            network,
+            theirs,
+            role_id(&a, "owner").await,
+            role_id(&a, "system").await,
+        ] {
+            assert!(!html.contains(&other.to_string()), "{other} has a column");
+        }
+        assert!(
+            html.contains("The owner role always sees and changes every field."),
+            "the page says what owners hold"
+        );
+    });
+}
+
+/// The owner limits a field to one of the site's roles. Its member sees the
+/// field, a member without it and a visitor do not, and the owner still does.
+#[test]
+fn an_owner_limits_a_field_to_a_role_of_the_site() {
+    run_test(async {
+        let a = seed_site("b660c").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type_with(&kind, &["note", "budget"]).await;
+        let desk = site_role(&a, "desk", &[]).await;
+        site_role(&a, "clerk", &[]).await;
+        person(&a, "alice", &["desk"]).await;
+        person(&a, "carol", &["clerk"]).await;
+        let item = published(
+            &a,
+            &kind,
+            "Pesto",
+            json!({ "note": "opennoteword", "budget": "secretbudgetword" }),
+        )
+        .await;
+        let page = format!("/item/{item}");
+        let with = Browser::sign_in(&a.host, "alice").await;
+        let without = Browser::sign_in(&a.host, "carol").await;
+        let visitor = Browser::anonymous(&a.host);
+        // Open, everyone sees it: what follows is the limit's doing.
+        for browser in [&owner, &with, &without, &visitor] {
+            assert!(browser.page(&page).await.contains("secretbudgetword"));
+        }
+
+        let mut ticked = open_rows(&["note"]);
+        ticked.extend(OPERATIONS.map(|op| role_box(desk, "budget", op)));
+        saved(&owner.save_access(&kind, &ticked).await);
+        assert_eq!(
+            limits(&a, &kind, "budget").await,
+            json!({ "view": true, "edit": true })
+        );
+        assert!(limits(&a, &kind, "note").await.is_null());
+        assert_eq!(
+            held(desk).await,
+            [
+                field_permission("edit", &kind, "budget"),
+                field_permission("view", &kind, "budget"),
+            ]
+        );
+        for (who, browser, sees) in [
+            ("owner", &owner, true),
+            ("a member with the role", &with, true),
+            ("a member without it", &without, false),
+            ("a visitor", &visitor, false),
+        ] {
+            let html = browser.page(&page).await;
+            assert!(html.contains("opennoteword"), "{who}");
+            assert_eq!(html.contains("secretbudgetword"), sees, "{who}");
+        }
+        // The screen shows what was saved, and the event names the owner.
+        let html = owner.page(&access_page(&kind)).await;
+        let at = html.find(&role_box(desk, "budget", "view")).unwrap();
+        assert!(html[at..at + html[at..].find('>').unwrap()].contains(" checked"));
+        let by: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM tool_invocation WHERE tool = 'field_access_set' AND user_id = $1",
+        )
+        .bind(a.owner)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(by, Some(a.owner));
+
+        // Limited to no role, it is the owners' alone.
+        saved(&owner.save_access(&kind, &open_rows(&["note"])).await);
+        assert!(held(desk).await.is_empty());
+        assert!(!with.page(&page).await.contains("secretbudgetword"));
+        assert!(owner.page(&page).await.contains("secretbudgetword"));
+    });
+}
+
+/// A field limited to see is not found by its words, nor shown in a search
+/// result: also the long text field, which search knows by name.
+#[test]
+fn a_field_an_owner_limits_is_not_found_by_searching() {
+    run_test(async {
+        let a = seed_site("b660d").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type_with(&kind, &["body"]).await;
+        published(
+            &a,
+            &kind,
+            "Pestotitle",
+            json!({ "body": { "value": "lanternbody words", "format": "plain_text" } }),
+        )
+        .await;
+        let visitor = Browser::anonymous(&a.host);
+        let found = visitor.page("/search?q=lanternbody").await;
+        assert!(found.contains("Pestotitle"), "an open body is searched");
+        assert_eq!(listed(&a, &kind, "lanternbody").await, 1);
+
+        saved(&owner.save_access(&kind, &[]).await);
+        let found = visitor.page("/search?q=lanternbody").await;
+        assert!(!found.contains("Pestotitle"), "found by a limited body");
+        let found = visitor.page("/search?q=pestotitle").await;
+        assert!(found.contains("Pestotitle"), "still found by its title");
+        assert!(!found.contains("lanternbody"), "shown in the result");
+        // Leaving out a word must not tell whether the body holds it.
+        let found = visitor.page("/search?q=pestotitle+-lanternbody").await;
+        assert!(found.contains("Pestotitle"), "a hidden word excluded it");
+        // A listing with a full text filter reads the same words.
+        assert_eq!(listed(&a, &kind, "lanternbody").await, 0);
+        assert_eq!(listed(&a, &kind, "pestotitle").await, 1);
+    });
+}
+
+/// A member whose role administers item types opens the screen, saves a row
+/// whose access they hold and is refused on one they do not hold.
+#[test]
+fn a_member_gives_only_the_field_access_they_hold() {
+    run_test(async {
+        let a = seed_site("b660e").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type_with(&kind, &["note", "budget"]).await;
+        let grants = OPERATIONS
+            .map(|op| trovato_kernel::content::field_limits::permission(op, &kind, "note"));
+        site_role(
+            &a,
+            "modeller",
+            &["administer site item types", &grants[0], &grants[1]],
+        )
+        .await;
+        let desk = site_role(&a, "desk", &[]).await;
+        let alice = person(&a, "alice", &["modeller"]).await;
+        let member = Browser::sign_in(&a.host, "alice").await;
+
+        let mut held_row = open_rows(&["budget"]);
+        held_row.extend(OPERATIONS.map(|op| role_box(desk, "note", op)));
+        saved(&member.save_access(&kind, &held_row).await);
+        let mut expected = grants.to_vec();
+        expected.sort();
+        assert_eq!(held(desk).await, expected);
+
+        let before = (stored_types(&kind).await, field_grants(&kind).await);
+        let mut not_held: Vec<String> = OPERATIONS
+            .iter()
+            .flat_map(|op| [role_box(desk, "note", op), role_box(desk, "budget", op)])
+            .collect();
+        not_held.sort();
+        let answer = member.save_access(&kind, &not_held).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(answer.body.contains("you do not have that"));
+        let refused = set_access(
+            a.tenant,
+            alice.id,
+            &kind,
+            &[
+                rule("budget", "view", Some(&[desk])),
+                rule("budget", "edit", Some(&[desk])),
+            ],
+        )
+        .await
+        .expect_err("the tool refuses it");
+        assert!(refused.contains("do not have that access"), "{refused}");
+        assert_eq!(
+            (stored_types(&kind).await, field_grants(&kind).await),
+            before
+        );
+    });
+}
+
+/// A member without the permission is refused by the screen and the tool.
+#[test]
+fn a_member_without_the_permission_sets_no_field_access() {
+    run_test(async {
+        let a = seed_site("b660f").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type_with(&kind, &["note"]).await;
+        let clerk = site_role(&a, "clerk", &["access administration pages"]).await;
+        let alice = person(&a, "alice", &["clerk"]).await;
+        let member = Browser::sign_in(&a.host, "alice").await;
+        let before = (stored_types(&kind).await, field_grants(&kind).await);
+
+        let path = access_page(&kind);
+        assert_eq!(member.get(&path).await.status, StatusCode::FORBIDDEN);
+        let body = format!("{}=1", role_box(clerk, "note", "view"));
+        assert_eq!(member.post(&path, body).await.status, StatusCode::FORBIDDEN);
+        let refused = set_access(
+            a.tenant,
+            alice.id,
+            &kind,
+            &[rule("note", "edit", Some(&[clerk]))],
+        )
+        .await
+        .expect_err("the tool refuses it");
+        assert!(refused.contains("administer site item types"), "{refused}");
+        assert_eq!(
+            (stored_types(&kind).await, field_grants(&kind).await),
+            before
+        );
+    });
+}
+
+/// A type of the network and one of another site are not found on the site's
+/// host, by the screen, by the tool and by a proposal, in the words a type
+/// nobody has gets.
+#[test]
+fn field_access_finds_only_the_sites_own_types() {
+    run_test(async {
+        let network = network_type("access").await;
+        app()
+            .state
+            .content_types()
+            .add_field(&network, "note", "Note", "text_long")
+            .await
+            .expect("a field");
+        let a = seed_site("b660g").await;
+        let b = seed_site("b660h").await;
+        let theirs = format!("event_{}", suffix());
+        Browser::sign_in(&b.host, "owner")
+            .await
+            .add_type_with(&theirs, &["note"])
+            .await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let own = format!("recipe_{}", suffix());
+        owner.add_type_with(&own, &["note"]).await;
+        let desk = site_role(&a, "desk", &[]).await;
+        let agent = Agent::new(a.tenant, a.owner).await;
+        let missing = format!("nothing_{}", suffix());
+
+        for kind in [&network, &theirs, &missing] {
+            let before = (stored_types(kind).await, field_grants(kind).await);
+            let path = access_page(kind);
+            assert_eq!(owner.get(&path).await.status, StatusCode::NOT_FOUND);
+            // The post carries a good token and form, of the site's own type.
+            let html = owner.page(&access_page(&own)).await;
+            let body = format!(
+                "{}&{}=1",
+                form_fields(&html, ACCESS_FORM),
+                role_box(desk, "note", "view")
+            );
+            assert_eq!(owner.post(&path, body).await.status, StatusCode::NOT_FOUND);
+            let rules = [rule("note", "edit", Some(&[desk]))];
+            let expected = format!("content type not found: {kind}");
+            let refused = set_access(a.tenant, a.owner, kind, &rules)
+                .await
+                .expect_err("the tool refuses it");
+            assert!(refused.contains(&expected), "{refused}");
+            let refused = agent
+                .call(
+                    "field_access_set",
+                    json!({ "content_type": kind, "rules": rules }),
+                )
+                .await
+                .expect_err("no proposal is described");
+            assert!(refused.contains(&expected), "{refused}");
+            assert_eq!((stored_types(kind).await, field_grants(kind).await), before);
+        }
+        let proposals: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tool_proposal WHERE user_id = $1")
+                .bind(a.owner)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        assert_eq!(proposals, 0, "a refused call stores no proposal");
+        assert!(held(desk).await.is_empty());
+    });
+}
+
+/// A save that names a role of the network, of another site, or one of the
+/// site's two that nobody edits is refused as naming no role, and writes
+/// nothing.
+#[test]
+fn field_access_takes_no_role_from_elsewhere() {
+    run_test(async {
+        let a = seed_site("b660i").await;
+        let b = seed_site("b660j").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let kind = format!("recipe_{}", suffix());
+        owner.add_type_with(&kind, &["note"]).await;
+        let network = common::create_test_role(app(), &format!("b660net{}", suffix())).await;
+        let theirs = site_role(&b, "theirs", &[]).await;
+        for role in [
+            network,
+            theirs,
+            role_id(&a, "owner").await,
+            role_id(&a, "system").await,
+        ] {
+            let before = (
+                stored_types(&kind).await,
+                field_grants(&kind).await,
+                held(role).await,
+            );
+            let ticked = OPERATIONS.map(|op| role_box(role, "note", op));
+            let answer = owner.save_access(&kind, &ticked).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{}",
+                answer.body
+            );
+            assert!(
+                answer.body.contains("no such role on this site"),
+                "{}",
+                answer.body
+            );
+            let refused = set_access(
+                a.tenant,
+                a.owner,
+                &kind,
+                &OPERATIONS.map(|op| rule("note", op, Some(&[role]))),
+            )
+            .await
+            .expect_err("the tool refuses it");
+            assert!(refused.contains(&format!("no role {role}")), "{refused}");
+            assert_eq!(
+                (
+                    stored_types(&kind).await,
+                    field_grants(&kind).await,
+                    held(role).await
+                ),
+                before
+            );
+        }
+    });
+}
+
+/// An owner's save leaves every grant of the network's roles and of another
+/// site's as it was, those under the same names included.
+#[test]
+fn an_owners_save_changes_no_role_of_anywhere_else() {
+    run_test(async {
+        let a = seed_site("b660k").await;
+        let b = seed_site("b660l").await;
+        let kind = format!("shared_{}", suffix());
+        for site in [&a, &b] {
+            Browser::sign_in(&site.host, "owner")
+                .await
+                .add_type_with(&kind, &["note", "budget"])
+                .await;
+        }
+        // Roles elsewhere that hold what the save takes away.
+        let names: Vec<String> = ["note", "budget"]
+            .iter()
+            .flat_map(|field| OPERATIONS.map(|op| field_permission(op, &kind, field)))
+            .collect();
+        let network = common::create_test_role(app(), &format!("b660net{}", suffix())).await;
+        for name in names.iter().map(String::as_str).chain(["access content"]) {
+            app()
+                .state
+                .roles()
+                .add_permission(network, name)
+                .await
+                .unwrap();
+        }
+        let given: Vec<&str> = names.iter().map(String::as_str).collect();
+        site_role(&b, "desk", &given).await;
+        let desk = site_role(&a, "desk", &given).await;
+        let clerk = site_role(&a, "clerk", &["access content"]).await;
+
+        // Other tests make network roles meanwhile, so of those this test
+        // does not own it compares the grants on this type: all a save names.
+        let elsewhere = async || {
+            let mut grants = field_grants(&kind).await;
+            grants.retain(|(site, _, _)| *site != Some(a.tenant));
+            (grants, held(network).await, site_grants(b.tenant).await)
+        };
+        let before = elsewhere().await;
+        assert_eq!(before.0.len(), 8);
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let ticked: Vec<String> = ["note", "budget"]
+            .iter()
+            .flat_map(|field| OPERATIONS.map(|op| role_box(clerk, field, op)))
+            .collect();
+        saved(&owner.save_access(&kind, &ticked).await);
+        assert!(held(desk).await.is_empty());
+        assert_eq!(held(clerk).await.len(), 5);
+        assert_eq!(elsewhere().await, before);
+        assert!(limits(&b, &kind, "note").await.is_null());
+    });
+}
+
+/// Deleting a field of a site's own type, and then the type, takes the grants
+/// of that site's roles and leaves the network's and another site's.
+#[test]
+fn a_deleted_field_leaves_the_grants_of_other_sites() {
+    run_test(async {
+        let app = app();
+        let a = seed_site("b660m").await;
+        let b = seed_site("b660n").await;
+        let kind = format!("shared_{}", suffix());
+        let network = common::create_test_role(app, &format!("b660net{}", suffix())).await;
+        let mut desks = Vec::new();
+        for site in [&a, &b] {
+            let owner = Browser::sign_in(&site.host, "owner").await;
+            owner.add_type_with(&kind, &["note", "budget"]).await;
+            let desk = site_role(site, "desk", &[]).await;
+            desks.push(desk);
+            // The grants are there however the limits came to be set.
+            for field in ["note", "budget"] {
+                for op in OPERATIONS {
+                    site_role(site, "desk", &[&field_permission(op, &kind, field)]).await;
+                }
+            }
+            tenant_scope::scope(
+                scope_of(site.tenant),
+                app.state.content_types().set_field_limits(
+                    &kind,
+                    &["note", "budget"].map(|field| {
+                        (
+                            field.to_string(),
+                            trovato_kernel::content::field_limits::FieldLimits {
+                                view: true,
+                                edit: true,
+                            },
+                        )
+                    }),
+                ),
+            )
+            .await
+            .expect("limit the fields");
+        }
+        // The database lets no network type share a site type's name, so the
+        // network's part is a role that holds the same grants.
+        for field in ["note", "budget"] {
+            for op in OPERATIONS {
+                app.state
+                    .roles()
+                    .add_permission(network, &field_permission(op, &kind, field))
+                    .await
+                    .unwrap();
+            }
+        }
+        let all = held(network).await;
+        assert_eq!(all.len(), 4);
+
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let path = format!("/admin/structure/types/{kind}/fields/note/delete");
+        saved(&owner.submit(&path, "field_delete_form", &path, "").await);
+        assert_eq!(
+            held(desks[0]).await,
+            ["edit", "view"].map(|op| field_permission(op, &kind, "budget"))
+        );
+        assert_eq!(held(desks[1]).await, all, "B's grants");
+        assert_eq!(held(network).await, all, "the network's grants");
+
+        let gone = tenant_scope::scope(
+            scope_of(a.tenant),
+            app.config_storage().delete("item_type", &kind),
+        )
+        .await
+        .unwrap();
+        assert!(gone, "the type was deleted");
+        assert!(held(desks[0]).await.is_empty());
+        assert_eq!(held(desks[1]).await, all, "B's grants");
+        assert_eq!(held(network).await, all, "the network's grants");
+        assert_eq!(
+            limits(&b, &kind, "note").await,
+            json!({ "view": true, "edit": true })
+        );
+    });
+}
+
+/// On the network host the screen is the network administrator's, for any
+/// type, over the network's roles. A field deleted there takes its grants
+/// from every role that held them, a site's included.
+#[test]
+fn a_network_administrator_sets_field_access_as_before() {
+    run_test(async {
+        let app = app();
+        let kind = network_type("fields").await;
+        for field in ["note", "budget"] {
+            app.state
+                .content_types()
+                .add_field(&kind, field, field, "text_long")
+                .await
+                .expect("a field");
+        }
+        let crew = common::create_test_role(app, &format!("b660net{}", suffix())).await;
+        let a = seed_site("b660o").await;
+        let view = field_permission("view", &kind, "note");
+        let desk = site_role(&a, "desk", &[&view]).await;
+        let name = format!("b660_admin_{}", suffix());
+        app.create_test_admin(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
+            .await;
+        let (db, account) = (app.db.clone(), name.clone());
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE name = $1)",
+                "DELETE FROM users WHERE name = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&account).execute(&db).await;
+            }
+        });
+        let admin = Browser::sign_in(NETWORK_HOST, &name).await;
+
+        let html = admin.page(&access_page(&kind)).await;
+        assert!(html.contains(&role_box(crew, "note", "view")));
+        assert!(!html.contains(&desk.to_string()), "a site's role");
+        assert!(html.contains("Administrators can always see and change every field."));
+        assert!(!html.contains("The owner role always"));
+        let mut ticked = open_rows(&["budget"]);
+        ticked.extend(OPERATIONS.map(|op| role_box(crew, "note", op)));
+        saved(&admin.save_access(&kind, &ticked).await);
+        assert_eq!(
+            held(crew).await,
+            ["edit", "view"].map(|op| field_permission(op, &kind, "note"))
+        );
+        assert_eq!(held(desk).await, [view], "not the screen's to change");
+
+        let path = format!("/admin/structure/types/{kind}/fields/note/delete");
+        saved(&admin.submit(&path, "field_delete_form", &path, "").await);
+        assert!(field_grants(&kind).await.is_empty());
+    });
+}

@@ -1554,13 +1554,16 @@ impl GatherQueryBuilder {
                 }
                 let tsquery = terms.join(" & ");
                 // Use parameterized query to prevent SQL injection
-                Some(Expr::cust_with_values(
-                    format!(
-                        "{}.search_vector @@ to_tsquery('english', $1)",
-                        self.definition.base_table
-                    ),
-                    [tsquery],
-                ))
+                let table = &self.definition.base_table;
+                let query = "to_tsquery('english', $1)";
+                let mut sql = format!("{table}.search_vector @@ {query}");
+                // On a site's own host, not by a field its owner limited.
+                if table == "item"
+                    && let Some(limit) = crate::search::site_limits::listing_condition(table, query)
+                {
+                    sql = format!("({sql} AND {limit})");
+                }
+                Some(Expr::cust_with_values(sql, [tsquery]))
             }
             // Category operators - these need special handling with subqueries
             FilterOperator::HasTag => {

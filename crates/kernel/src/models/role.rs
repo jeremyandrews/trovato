@@ -960,37 +960,41 @@ impl Role {
         Ok(result.rows_affected())
     }
 
-    /// Remove from every role the field permissions of `item_type`: of one
-    /// `field`, or of all its fields when `None` (B531). Returns how many
+    /// Take the permissions of the field `field` of the content type
+    /// `item_type`, or of all its fields when `None` (B531), from the roles
+    /// that type concerns, as [`Self::revoke_type_permissions`] does: for a
+    /// type of `site`'s own, that site's roles; for a network type, every role
+    /// but those of a site that has a type of its own by that name. Another
+    /// site's type of the same name keeps its grants (B660). Returns how many
     /// grants went.
     pub async fn revoke_field_permissions<'e, E: sqlx::PgExecutor<'e>>(
         conn: E,
         item_type: &str,
         field: Option<&str>,
+        site: Option<Uuid>,
     ) -> Result<u64> {
-        let result = match field {
-            Some(field) => {
-                let names = ["view", "edit"]
-                    .map(|op| crate::content::field_limits::permission(op, item_type, field));
-                sqlx::query("DELETE FROM role_permissions WHERE permission = ANY($1)")
-                    .bind(names.to_vec())
-                    .execute(conn)
-                    .await
-            }
-            None => {
-                // `starts_with`, not LIKE: a machine name holds `_`.
-                let prefixes = ["view", "edit"]
-                    .map(|op| crate::content::field_limits::permission(op, item_type, ""));
-                sqlx::query(
-                    "DELETE FROM role_permissions WHERE starts_with(permission, $1) \
-                     OR starts_with(permission, $2)",
-                )
-                .bind(&prefixes[0])
-                .bind(&prefixes[1])
-                .execute(conn)
-                .await
-            }
-        }
+        // The names themselves, or for every field what they start with:
+        // `starts_with`, not LIKE, because a machine name holds `_`.
+        let [view, edit] = ["view", "edit"].map(|op| {
+            crate::content::field_limits::permission(op, item_type, field.unwrap_or_default())
+        });
+        let result = sqlx::query(
+            "DELETE FROM role_permissions rp USING roles r \
+             WHERE r.id = rp.role_id \
+               AND ($4::uuid IS NULL OR r.tenant_id = $4) \
+               AND (rp.permission IN ($1::text, $2::text) \
+                    OR ($3 AND (starts_with(rp.permission, $1::text) \
+                                OR starts_with(rp.permission, $2::text)))) \
+               AND ($4::uuid IS NOT NULL OR NOT EXISTS (SELECT 1 FROM site_item_type s \
+                               WHERE s.type = $5 AND s.tenant_id = r.tenant_id))",
+        )
+        .bind(view)
+        .bind(edit)
+        .bind(field.is_none())
+        .bind(site)
+        .bind(item_type)
+        .execute(conn)
+        .await
         .context("failed to revoke field permissions")?;
         Ok(result.rows_affected())
     }
