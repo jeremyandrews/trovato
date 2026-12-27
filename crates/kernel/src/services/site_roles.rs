@@ -1730,7 +1730,6 @@ mod tests {
             "administer users",
             "administer themes",
             "use stages",
-            "use ai",
         ] {
             assert!(
                 refuse_network_only(Uuid::nil(), &[p]).is_err(),
@@ -1738,7 +1737,17 @@ mod tests {
             );
         }
         assert!(
-            refuse_network_only(Uuid::nil(), &["edit any content", "use filtered_html"]).is_ok()
+            refuse_network_only(
+                Uuid::nil(),
+                &[
+                    "edit any content",
+                    "use filtered_html",
+                    "use ai",
+                    "configure ai",
+                    "view ai usage",
+                ]
+            )
+            .is_ok()
         );
     }
 
