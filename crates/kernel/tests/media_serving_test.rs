@@ -2132,6 +2132,9 @@ fn a_count_far_too_high_reads_a_bounded_number_of_uses() {
         .bind(Vec::<String>::new())
         .bind(vec![file.id])
         .bind(None::<Uuid>)
+        // No public address, and so no site to serve one (hosted tenancy S16).
+        .bind(Vec::<String>::new())
+        .bind(None::<Uuid>)
         .fetch_one(&app.db)
         .await
         .expect("explain the read")

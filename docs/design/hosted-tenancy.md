@@ -179,7 +179,7 @@ so 29 are open.
 | `email_verification_tokens` | site | `user_id` | not exported | - | transient; reissued |
 | `erased_account` | site | `user_id` of a deleted account | `tenant_id` (to add) | V3 | the account row is gone, so its site is not known |
 | `external_identity` | site | `tenant_id` | `tenant_id` | V26 | plugin `trovato_oidc_login`; not declared in `site_tables` |
-| `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix | V20 | main site files have no prefix |
+| `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix, with `public_path` (S16) | V23 | main site files have no prefix |
 | `form_state_cache` | operator | none | - | - | transient form state |
 | `gather_query` | both | `tenant_id`; NULL shared | `tenant_id` | V9 | `query_id` install wide key |
 | `geocode_cache` | operator | none | - | - | provider answer cache |
@@ -293,11 +293,11 @@ row an operator can change once parts S4 to S11 land.
 
 | Area | Where | Kind | Today | Violation |
 |---|---|---|---|---|
-| Uploaded files | `UPLOADS_DIR` (local) or `S3_BUCKET`/`S3_PREFIX`; `file/service.rs` `new_storage_uri` | site | `local://{site id, simple}/YYYY/MM/{uuid}_{name}` for an upload on a site; the main site's files have no prefix | V20 |
-| Files an import places | `import/file.rs` `import_file` | site | `local://{record.path}`: the record chooses the path, no site prefix enforced (KernelTrap's `kt/...`) | V20, V23 |
-| Files a config import places | `config_storage/direct.rs` `save_file` | site | path generated under the prefix, but the export does not carry the URI, so a reimport gets new paths | V20 |
-| Image style derivatives | `services/image_style.rs` `derivative_uri` | site (rebuilt) | `local://styles/<style>.<version>/<path>`: the style directory comes before the site prefix | V21 |
-| Unmanaged files | `routes/file.rs` `serve_uploaded_file`, `config.rs` `serve_unmanaged_files` | operator | a stored path with no `file_managed` row is served on every host when `SERVE_UNMANAGED_FILES` is on | V22 |
+| Uploaded files | `UPLOADS_DIR` (local) or `S3_BUCKET`/`S3_PREFIX`; `file/service.rs` `new_storage_uri` | site | `local://{site id, simple}/YYYY/MM/{uuid}_{name}` for an upload on a site; the main site's files have no prefix | - |
+| Files an import places | `import/file.rs` `import_file` | site | `local://{site}/{record.path}` in `host` mode, served at `/files/{record.path}` (`public_path`, S16); files imported before S16 (KernelTrap's `kt/...`) stay outside the prefix | V23 |
+| Files a config import places | `config_storage/direct.rs` `save_file` | site | under the prefix; the export carries the URI and public path and an import under `--site` keeps them (S16) | - |
+| Image style derivatives | `services/image_style.rs` `placed_derivative_uri` | site (rebuilt) | `local://{site}/styles/<style>.<version>/<rest>` for an original under a site's prefix (S16); derivatives made before stay at `styles/<style>.<version>/{site}/...` and are removed with their original | - |
+| Unmanaged files | `routes/file.rs` `serve_uploaded_file`, `config.rs` `serve_unmanaged_files` | operator | a stored path with no `file_managed` row is served on the network host only in `host` mode (S16), and on a single site as before | - |
 | Base themes | `THEMES_DIR`, `theme/registry.rs` | operator | installed theme code, chosen per site (`theme/choice.rs` `ThemeMap`) | - |
 | A site's own static files | `site_static_file`, `file/site_static.rs` | site | `local://{site id, simple}/site-static/{uuid}`, imported by the operator, served under `/static/` on the site's hosts after `STATIC_DIR` (BG85h) | - |
 | A site's own look | none | site | only settings (`theme_settings.*`, compiled to `/_theme/{sha}.css`); no site owned templates or assets | V24 |
@@ -322,7 +322,7 @@ move has to plan for:
 | `WEBAUTHN_RP_ID`, `WEBAUTHN_RELATED_ORIGINS` | operator | passkeys answer for the network's host only | V30 |
 | `TEMPLATES_DIR`, `THEMES_DIR`, `STATIC_DIR` | operator | one set for every site; a site's own look cannot live here | V24 |
 | `UPLOADS_DIR`, `FILES_URL`, `FILE_STORAGE`, `S3_*` | operator | where a site's prefix lives; a move copies the prefix between stores | - |
-| `SERVE_UNMANAGED_FILES` | operator | serves unregistered paths on every host | V22 |
+| `SERVE_UNMANAGED_FILES` | operator | serves unregistered paths on the network host only in `host` mode (S16) | - |
 | `ENCRYPTION_KEY` | operator | seals TOTP secrets (`secret_box.rs`, `models/user_totp.rs`); another install cannot open them | V31 |
 | `JWT_SECRET` | operator | signs OAuth tokens; a moved site's OAuth clients issue new tokens | - |
 | `SMTP_*`, `SLOT_MAIL_TRANSPORT*`, `MESSAGE_SENDER` | operator | transport; the site's name is the sender name since BG52a | - |
@@ -531,15 +531,18 @@ within each group by what breaks a move.
 
 **Files and look**
 
-- **V20. A site's files need not live under its prefix.** `import/file.rs`
-  `import_file` stores `local://{record.path}`; `config_storage/direct.rs`
-  `save_file` loses the stored URI on export. Part S16.
-- **V21. Derivatives outside the prefix.** `services/image_style.rs`
-  `derivative_uri` writes `styles/<style>/<path>`. Part S16.
-- **V22. Unmanaged files answer on every host.** `routes/file.rs`
-  `serve_uploaded_file` serves a path with no `file_managed` row on any host
-  when `SERVE_UNMANAGED_FILES` is on, so a file placed for one site answers
-  on every site until registered. Part S16.
+- **V20. A site's files need not live under its prefix. Closed by S16:**
+  `import/file.rs` `import_file` stores a site's record at
+  `local://{site}/{record.path}` with the record's path as its `public_path`,
+  and `config export --site` carries each file's URI and public path, which
+  `config import --site` keeps. See "What S16 built".
+- **V21. Derivatives outside the prefix. Closed by S16:**
+  `services/image_style.rs` `placed_derivative_uri` writes `{site}/styles/<style>/<rest>`
+  for an original under a site's prefix.
+- **V22. Unmanaged files answer on every host. Closed by S16:** in `host` mode
+  `routes/file.rs` `serve_uploaded_file` serves a path with no `file_managed`
+  row on the network host only; a site's host serves only its own managed
+  files.
 - **V23. Existing files outside their site's prefix** (KernelTrap's `kt/...`
   and every file a hosted move imported by path). Part S17.
 - **V24. A site cannot carry its own look.** Templates and assets come only
@@ -1225,6 +1228,19 @@ would reuse.
 `crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 105 site and both tables parents first. Counts: 85 site, 20 both, 18 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
 
 The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_SITE_TABLES`, `SITE_TAGGED_TABLES`, `PLUGIN_SITE_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per site and changes its list.
+
+## What S16 built
+
+On a `host` mode install every file a site writes is under the site's prefix, the site's id in simple form, and still serves at the address its content names. V20, V21 and V22 are closed; V23 (files placed before S16) is S17's.
+
+- **`file_managed.public_path`** (migrations `20261231171447` and `20261231181104`, expand only): the `/files/...` address a file is served at when it differs from its storage key, `NULL` for every file before. A unique index on `(tenant_id, public_path)` where set. The Inventory entry keeps its export key (`tenant_id` and the prefix); its violation is now V23.
+- **Imports.** A site's `file` record is read from `{site}/{record.path}`, where the port copies it, stored with that URI, and given `/files/{record.path}` as its public path. A record whose file was imported before S16 at `local://{record.path}` keeps that URI until S17. A site's record may not name its `styles/` or `site-static/` tree, and two files of one site may not share an address. The network's records and a single site's keep the record's path as the key.
+- **References.** An item's `/files/...` address finds the item's site's file by storage key or by public path: the save gives the file its media item (`media::adopt_files`), the reference index records the use (`references::write`), and `references::names_file` reads a revision as naming it either way, and a write that names a file either way is held to the file access check before it is saved (`ItemService::authorize_new_file_references`).
+- **Serving.** `ItemService::file_access_at` reads the file a `/files/{path}` request names in one statement: the file stored at `local://{path}`, or the request's site's file whose public path is `/files/{path}`, the second first. So the plain route and the image style route run the statements they did. A path with no row is served on the network host only in `host` mode; a site's host answers 404.
+- **Derivatives.** On a `host` mode install `placed_derivative_uri` writes `{site}/styles/<style>.<version>/<rest>` for an original under a site's prefix, and `styles/...` as before for one under none; elsewhere every derivative is under `styles/`, whatever an original's first directory looks like, and the `/files/` route refuses `{site}/styles/...` in `host` mode only. Replacing or deleting an original (the file service, an import's `delete` record, a queued erasure) removes its derivatives in both places, so the ones made before S16 go with it and a file stored at the same key later is never served one made of the old bytes. The stale version sweep walks each site with files, one tree at a time, from where its last run stopped, so a run cut short by the cron timeout keeps its progress.
+- **Config export and import.** A `file` entity carries `uri` and `public_path`. `config import --site` stores a new file at the carried URI, its site prefix replaced by the importing site's, unless a row, a queued erasure or any object already holds that URI; then it gets a new URI, as before. The URI is reserved (an advisory lock) from the check to the row, so two imports never share one object and a failed import removes only what it wrote. The file answers at the address the exported content names it by: its public path, or else its exported key's, so a restore into another site keeps every `/files/...` URL its pages hold, unless another file of the site answers there. A file already stored keeps its own. Outside a site scope the import generates paths as before.
+
+**Where this differs from the text above.** The prefix is a `host` mode rule. Imports follow it (`file::prefix::site_prefix`), but uploads already prefixed every site but the network in any mode, and a config import's kept URI follows the upload's rule, so a `header` mode site's config files are under its prefix as its uploads always were. Derivatives are placed under a prefix in `host` mode only, so a single site's directory named like a site id is an ordinary directory. S3's registry is per table, not per column, so "registering the column" is the entry's comment and its violation, and a unit test that the migration adding `public_path` exists.
 
 ## Design decisions
 

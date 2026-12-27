@@ -614,7 +614,12 @@ async fn install_site_submit(
     )
     .await
     {
-        Ok(()) => {}
+        Ok(()) => {
+            // It changed a stored item type.
+            if let Err(e) = state.content_types().reload_from_db().await {
+                tracing::error!(error = %e, "failed to reload the item types");
+            }
+        }
         Err(FinishSiteSetupError::SiteNameRequired) => {
             let errors = [ValidationError::field("site_name", "Site name is required")];
             return render_site_form(&state, &session, Some(&posted), &errors).await;

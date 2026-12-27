@@ -20,6 +20,7 @@
 pub mod background_flood;
 pub mod import_fixture;
 pub mod migrated_db;
+pub mod own_site;
 pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;
@@ -303,8 +304,12 @@ const EXTRA_TEST_LANGUAGES: &[(&str, &str, &str)] =
 /// another: there is no built-in default key.
 pub const TEST_CRON_KEY: &str = "test-cron-key";
 
-/// Applied once per test binary; see [`ensure_database_migrated`].
-static DATABASE_MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+/// The database URLs this binary has migrated; see [`ensure_database_migrated`].
+/// One entry per database, not one for the binary: a target that builds an app
+/// on a scratch database of its own and one on the shared database migrates
+/// each, whichever comes first.
+static DATABASE_MIGRATED: tokio::sync::Mutex<Vec<String>> =
+    tokio::sync::Mutex::const_new(Vec::new());
 
 /// Bring the test database up to date, before anything here reads a table.
 ///
@@ -320,23 +325,28 @@ static DATABASE_MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::con
 /// CI hid it by running `sqlx migrate run` before the test job, so the property
 /// nobody could check was the one a new contributor hits first.
 ///
-/// Idempotent and cheap to call: the `OnceCell` makes it one statement per test
-/// binary, and `MIGRATOR` takes its own advisory lock, so the binaries sharing a
+/// Idempotent and cheap to call: it runs once per database per test binary,
+/// and `MIGRATOR` takes its own advisory lock, so the binaries sharing a
 /// database cannot race each other.
 pub async fn ensure_database_migrated(database_url: &str) {
-    DATABASE_MIGRATED
-        .get_or_init(|| async {
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect(database_url)
-                .await
-                .unwrap_or_else(|e| panic!("connect to migrate the test database: {e}"));
-            trovato_kernel::db::run_migrations(&pool)
-                .await
-                .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
-            pool.close().await;
-        })
-        .await;
+    // Held across the migration, so two tests asking for one database wait
+    // for the first instead of reading a half migrated schema.
+    let mut migrated = DATABASE_MIGRATED.lock().await;
+    if migrated.iter().any(|url| url == database_url) {
+        return;
+    }
+    {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(database_url)
+            .await
+            .unwrap_or_else(|e| panic!("connect to migrate the test database: {e}"));
+        trovato_kernel::db::run_migrations(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
+        pool.close().await;
+    }
+    migrated.push(database_url.to_string());
 }
 
 /// Insert [`EXTRA_TEST_LANGUAGES`], idempotently, on a short-lived pool.
@@ -397,10 +407,12 @@ const DIRECT_POOL_SIZE: u32 = 5;
 const SHARED_POOL_SIZE: u32 = 25;
 
 /// The Redis databases kept for tests that need one to themselves, which
-/// `REDIS_URL` may therefore not name. `zz_operator_cli_test` empties 6 to 10,
+/// `REDIS_URL` may therefore not name. `zz_operator_cli_test` empties 6 to 9,
 /// the scale measurements of `tenant_isolation_test` 11, 14 and 15, and the
-/// performance site 13, 14 and 15; `cache_test` deletes its own keys from 12.
-/// `scripts/test-all.sh` keeps its lanes below them.
+/// performance site 13, 14 and 15; `cache_test` deletes its own keys from 12;
+/// and 10 is the quiet database (`own_site::QUIET_REDIS_DB`), which servers
+/// that must hear no cache generation bump read and nothing writes a
+/// generation to. `scripts/test-all.sh` keeps its lanes below them.
 const RESERVED_REDIS_DATABASES: std::ops::RangeInclusive<i64> = 6..=15;
 
 /// Refuse a suite whose `REDIS_URL` names a database kept for one test.

@@ -23,6 +23,7 @@ use axum::response::Response;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 
+use crate::cache::reload::ReloadOrder;
 use crate::middleware::language::ResolvedLanguage;
 use crate::middleware::redirect::skips_redirects;
 use crate::state::AppState;
@@ -462,6 +463,8 @@ pub struct NotFoundLogState {
     sender: mpsc::Sender<NotFoundHit>,
     receiver: tokio::sync::Mutex<Option<mpsc::Receiver<NotFoundHit>>>,
     settings: parking_lot::RwLock<std::sync::Arc<NotFoundLogSettings>>,
+    /// Orders [`Self::reload_settings`]: a save and a bump often overlap.
+    reloads: ReloadOrder,
 }
 
 impl NotFoundLogState {
@@ -471,6 +474,7 @@ impl NotFoundLogState {
             sender,
             receiver: tokio::sync::Mutex::new(Some(receiver)),
             settings: parking_lot::RwLock::new(std::sync::Arc::new(settings)),
+            reloads: ReloadOrder::new(),
         }
     }
 
@@ -481,10 +485,23 @@ impl NotFoundLogState {
 
     /// Read the settings again from the database and serve them from the
     /// next request: what a save on the settings form, here or on another
-    /// server, does.
-    pub async fn reload_settings(&self, pool: &PgPool) {
-        let settings = NotFoundLogSettings::load(pool).await;
-        *self.settings.write() = std::sync::Arc::new(settings);
+    /// server, does. Of two at once the one begun last wins.
+    ///
+    /// # Errors
+    ///
+    /// When the settings cannot be read; those in use are kept.
+    pub async fn reload_settings(&self, pool: &PgPool) -> anyhow::Result<()> {
+        let read = async {
+            let value = crate::models::SiteConfig::get(pool, SETTINGS_KEY).await?;
+            Ok(std::sync::Arc::new(NotFoundLogSettings::from_value(
+                value.as_ref(),
+            )))
+        };
+        self.reloads
+            .run(read, |settings| {
+                std::mem::replace(&mut *self.settings.write(), settings)
+            })
+            .await
     }
 
     /// Hand a hit to the channel. Never waits: a full channel drops it.

@@ -353,6 +353,8 @@ fn a_file_two_lenses_down_is_drawn() {
                     filemime: "application/pdf".to_string(),
                     alt_text: None,
                     path: String::new(),
+                    uri: None,
+                    public_path: None,
                     data: Some(
                         b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
                             .to_vec(),

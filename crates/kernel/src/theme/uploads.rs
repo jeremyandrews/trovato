@@ -1145,8 +1145,19 @@ async fn describe_media(
         author_id: None,
         created: None,
     };
-    let written =
-        Item::update_in(tx, id, saving.user, input, None, state, None, None, None).await?;
+    let written = Item::update_in(
+        tx,
+        id,
+        saving.user,
+        input,
+        None,
+        state,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
     Ok(if written {
         Described::Written
     } else {

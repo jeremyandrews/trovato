@@ -362,6 +362,7 @@ on the other plugins, as a person's edit does.
 let item = host::get_item(&id)?;                                   // None: missing or not viewable
 let saved = host::save_item(&json!({ "id": id, "title": "New" }))?;  // no id + "type": create
 let moved = host::save_item(&json!({ "id": id, "stage": "curated" }))?; // by the workflow; create: default stage
+host::save_item(&json!({ "id": id, "status": 1, "expected_revision_id": rev }))?; // Err(-69): saved by somebody since
 host::delete_item(&id)?;                                          // Err(-62): no such item
 let list = host::query_items(&json!({ "type": "page", "limit": 20 }))?; // full items, request's stage
 let tr = host::list_translations(&[&id])?;                        // ≤ 100 ids, viewable only

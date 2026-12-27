@@ -670,7 +670,19 @@ impl FormBuilder {
                 }
                 e.default_value(text)
             }
-            FieldType::TextLong => FormElement::textarea(10).default_value(text),
+            FieldType::TextLong => {
+                let e = FormElement::textarea(10).default_value(text);
+                if mode == FieldMode::ReadOnly {
+                    e
+                } else if crate::content::field_values::stores_a_list(field) {
+                    let format = super::rich_text::format_without_select(value);
+                    super::rich_text::attach(e, field, |f| {
+                        f == format && self.is_format_permitted(f)
+                    })
+                } else {
+                    super::rich_text::attach(e, field, |f| self.is_format_permitted(f))
+                }
+            }
             FieldType::Integer => FormElement::input("number").default_value(text),
             FieldType::Float => FormElement::input("number")
                 .attribute("step", "any")

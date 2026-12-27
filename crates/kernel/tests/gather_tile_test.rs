@@ -16,23 +16,13 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::own_site::{OwnSite, host_app, own_site};
 use common::{TestApp, defer_cleanup, run_test, shared_app};
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
-
-/// Every test here writes (items, gathers, tiles, users), and each write bumps
-/// a cache generation, which clears that whole kind on the shared app up to
-/// 250 ms later. The query count test warms the page and then counts the next
-/// request, so a sibling's bump landing between the two costs one more
-/// statement: 18 for one row and 17 for six. It holds this for writing and
-/// every other test holds it for reading, each through its cleanups; the count
-/// test settles its own writes after taking it, which also covers bumps from
-/// cleanups that ran just before. Held in every process on the database: the
-/// other copy's tiles and bumps land in this one's count the same way.
-static COUNTS: common::SiteLock = common::SiteLock::new("gather_tile:counts");
 
 /// A unique marker for this test's titles, machine names and gather ids.
 ///
@@ -201,9 +191,18 @@ async fn tile_with_visibility(
 }
 
 async fn get(app: &TestApp, path: &str, cookies: &str) -> String {
-    let response = app
-        .request_with_cookies(Request::get(path).body(Body::empty()).unwrap(), cookies)
-        .await;
+    send(
+        app,
+        Request::get(path).body(Body::empty()).unwrap(),
+        cookies,
+    )
+    .await
+}
+
+/// The body of `request`, which must answer `200`.
+async fn send(app: &TestApp, request: Request<Body>, cookies: &str) -> String {
+    let path = request.uri().to_string();
+    let response = app.request_with_cookies(request, cookies).await;
     assert_eq!(response.status(), StatusCode::OK, "GET {path}");
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
@@ -240,7 +239,6 @@ fn linked_titles(tile: &str, marker: &str) -> Vec<String> {
 #[test]
 fn a_gather_tile_lists_the_first_rows_in_the_gathers_order() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let marker = stamp();
@@ -285,7 +283,6 @@ fn a_gather_tile_lists_the_first_rows_in_the_gathers_order() {
 #[test]
 fn a_gather_the_viewer_may_not_run_renders_no_tile() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let marker = stamp();
@@ -323,7 +320,6 @@ fn a_gather_the_viewer_may_not_run_renders_no_tile() {
 #[test]
 fn a_gather_on_the_current_user_shows_each_viewer_their_own_rows() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let marker = stamp();
@@ -372,7 +368,6 @@ fn a_gather_on_the_current_user_shows_each_viewer_their_own_rows() {
 #[test]
 fn a_gather_tile_on_current_item_excludes_the_item_it_is_shown_on() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let marker = stamp();
         let a = conference(app, &format!("B186 conf {marker} A"), Uuid::nil()).await;
@@ -425,7 +420,6 @@ fn a_gather_tile_on_current_item_excludes_the_item_it_is_shown_on() {
 #[test]
 fn a_tile_with_item_types_visibility_shows_only_on_matching_item_pages() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let marker = stamp();
         let a = conference(app, &format!("B186 types {marker} A"), Uuid::nil()).await;
@@ -480,7 +474,6 @@ fn a_tile_with_item_types_visibility_shows_only_on_matching_item_pages() {
 #[test]
 fn a_gather_tile_on_a_current_item_field_lists_items_sharing_a_tag() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         app.ensure_conference_type().await;
         let marker = stamp();
@@ -599,17 +592,29 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
 
 async fn events_for(
     app: &TestApp,
-    path: &str,
+    request: Request<Body>,
     cookies: &str,
 ) -> Vec<(String, tracing::Level, String)> {
+    events_and_body(app, request, cookies).await.0
+}
+
+/// The events a request emits, and its markup.
+async fn events_and_body(
+    app: &TestApp,
+    request: Request<Body>,
+    cookies: &str,
+) -> (Vec<(String, tracing::Level, String)>, String) {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
 
     common::scoped_subscribers_see_every_callsite();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(Events(seen.clone()));
-    get(app, path, cookies).with_subscriber(subscriber).await;
-    seen.lock().unwrap().clone()
+    let body = send(app, request, cookies)
+        .with_subscriber(subscriber)
+        .await;
+    let events = seen.lock().unwrap().clone();
+    (events, body)
 }
 
 /// Panics if it counted none: a page with a gather tile reads the database,
@@ -627,12 +632,22 @@ fn statement_count(events: &[(String, tracing::Level, String)]) -> usize {
     count
 }
 
-/// The statements of two renders of `page`: the count and text of the one
-/// with fewer.
-async fn cheaper_render(app: &TestApp, page: &str) -> (usize, Vec<String>) {
+/// The statements of two renders of `page` on `site`, each with every cache
+/// of [`host_app`] emptied first: the count and text of the one with fewer.
+///
+/// Counted cold, so that no other test or process can change the count: a
+/// bump of a cache generation, from any process on the shared Redis, empties
+/// that kind here, and a warm count then pays for its refill (a Users bump
+/// made one row cost 12 statements and six 11). Emptied first, every cache
+/// the page reads once is read cold either way, and a query that grows with
+/// the rows is still in every render. `check` is given the markup of each
+/// counted render, so the page counted is the page the test asserts on.
+async fn cheaper_render(site: &OwnSite, page: &str, check: impl Fn(&str)) -> (usize, Vec<String>) {
     let mut best: Option<(usize, Vec<String>)> = None;
     for _ in 0..2 {
-        let events = events_for(app, page, "").await;
+        host_app().state.clear_local_caches().await;
+        let (events, html) = events_and_body(host_app(), site.get(page), "").await;
+        check(&html);
         let count = statement_count(&events);
         if best.as_ref().is_none_or(|(n, _)| count < *n) {
             let sql = events
@@ -646,56 +661,67 @@ async fn cheaper_render(app: &TestApp, page: &str) -> (usize, Vec<String>) {
     best.expect("two renders")
 }
 
+/// The page is counted on a site of this test's own (`common::own_site`):
+/// a network page draws the active tiles any target running beside this one
+/// on the same database places there, unless their visibility rules leave it
+/// out. An unrelated `gather_query` tile placed between the two counts adds
+/// its gather's three statements to every render of the second, 11 for one
+/// row and 14 for six, the numbers of the failure this test once had. A
+/// site's page reads only that site's tiles.
 #[test]
 fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
     run_test(async {
-        // Before any write: no sibling may bump a cache generation between
-        // the warm-up and the request counted after it.
-        COUNTS.hold().await;
-        let app = shared_app().await;
-        let page = sidebar_page(app).await;
+        let site = own_site("b575-tile-count").await;
+        let app = host_app();
+        let page = site.within(sidebar_page(app)).await;
 
         let one = stamp();
-        conference(app, &format!("B74 count {one} 1"), Uuid::nil()).await;
-        let one_query = gather(app, &one, serde_json::json!({})).await;
         let one_tile = format!("b74_count_{one}");
-        let one_tile_id = tile(
-            app,
-            &one_tile,
-            serde_json::json!({ "query_id": one_query, "items": 10 }),
-        )
-        .await;
+        let one_tile_id = site
+            .within(async {
+                conference(app, &format!("B74 count {one} 1"), Uuid::nil()).await;
+                let one_query = gather(app, &one, serde_json::json!({})).await;
+                tile(
+                    app,
+                    &one_tile,
+                    serde_json::json!({ "query_id": one_query, "items": 10 }),
+                )
+                .await
+            })
+            .await;
 
-        // Warm every cache, then count with only the one-row tile placed. The
-        // writes above bump cache generations; let those clears land first.
-        // Both cases warm the same way and count the cheaper of two renders:
-        // a query that grows with the rows is in every render, while a cache
-        // refill that lands in one capture is not the tile's cost.
-        common::settle_cache_generations().await;
-        let _ = get(app, &page, "").await;
-        let _ = get(app, &page, "").await;
-        let (one_count, one_sql) = cheaper_render(app, &page).await;
+        // Count with only the one-row tile placed. No generation bump reaches
+        // `host_app` and each counted render starts from empty caches, so the
+        // writes above leave nothing to wait for.
+        let (one_count, one_sql) = cheaper_render(&site, &page, |html| {
+            let one_html = tile_html(html, &one_tile).unwrap_or_else(|| panic!("{html}"));
+            assert_eq!(linked_titles(one_html, &one).len(), 1, "{one_html}");
+        })
+        .await;
         Tile::delete(&app.db, one_tile_id).await.unwrap();
 
         let six = stamp();
-        for n in 1..=6 {
-            conference(app, &format!("B74 count {six} {n}"), Uuid::nil()).await;
-        }
-        let six_query = gather(app, &six, serde_json::json!({})).await;
         let six_tile = format!("b74_count_{six}");
-        tile(
-            app,
-            &six_tile,
-            serde_json::json!({ "query_id": six_query, "items": 10 }),
-        )
+        site.within(async {
+            for n in 1..=6 {
+                conference(app, &format!("B74 count {six} {n}"), Uuid::nil()).await;
+            }
+            let six_query = gather(app, &six, serde_json::json!({})).await;
+            tile(
+                app,
+                &six_tile,
+                serde_json::json!({ "query_id": six_query, "items": 10 }),
+            )
+            .await;
+        })
         .await;
 
-        common::settle_cache_generations().await;
-        let _ = get(app, &page, "").await;
-        let html = get(app, &page, "").await;
-        let six_html = tile_html(&html, &six_tile).unwrap_or_else(|| panic!("{html}"));
-        assert_eq!(linked_titles(six_html, &six).len(), 6, "{six_html}");
-        let (six_count, six_sql) = cheaper_render(app, &page).await;
+        let (six_count, six_sql) = cheaper_render(&site, &page, |html| {
+            assert!(tile_html(html, &one_tile).is_none(), "{html}");
+            let six_html = tile_html(html, &six_tile).unwrap_or_else(|| panic!("{html}"));
+            assert_eq!(linked_titles(six_html, &six).len(), 6, "{six_html}");
+        })
+        .await;
 
         assert_eq!(
             one_count,
@@ -708,10 +734,45 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
     });
 }
 
+/// A gather's `canonical_url` adds a redirect on the site it is made on, and
+/// deleting the gather leaves the redirect; the removal of an own site takes
+/// the site's redirects with it. The row is the one `sync_canonical_redirect`
+/// writes, made here directly: a gather of this test would put its redirect
+/// back whenever another test's cache clear reloaded the gathers while it was
+/// being removed.
+#[test]
+fn an_own_sites_redirects_go_with_the_site() {
+    common::ensure_plugin_tables(host_app(), "trovato_redirects");
+    let tenant = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let made = tenant.clone();
+    run_test(async move {
+        let site = own_site("b575-redirect").await;
+        sqlx::query(
+            "INSERT INTO redirect (source, destination, status_code, language, tenant_id) \
+             VALUES ($1, $2, 301, 'en', $3)",
+        )
+        .bind(format!("/gather/b575_redirect_{}", stamp()))
+        .bind("/b575-redirect")
+        .bind(site.tenant)
+        .execute(&host_app().db)
+        .await
+        .expect("a redirect on the site");
+        *made.lock().unwrap() = Some(site.tenant);
+    });
+    let tenant = tenant.lock().unwrap().expect("the site was made");
+    run_test(async move {
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM redirect WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&host_app().db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the removed site's redirects are gone");
+    });
+}
+
 #[test]
 fn an_unknown_gather_renders_no_tile_and_warns_once() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let marker = stamp();
@@ -719,7 +780,12 @@ fn an_unknown_gather_renders_no_tile_and_warns_once() {
         let machine = format!("b74_unknown_{marker}");
         tile(app, &machine, serde_json::json!({ "query_id": query_id })).await;
 
-        let events = events_for(app, &page, "").await;
+        let events = events_for(
+            app,
+            Request::get(page.as_str()).body(Body::empty()).unwrap(),
+            "",
+        )
+        .await;
         let warnings: Vec<&String> = events
             .iter()
             .filter(|(_, level, text)| *level == tracing::Level::WARN && text.contains(&query_id))
@@ -852,7 +918,6 @@ fn forget_tile(app: &TestApp, machine_name: &str) {
 #[test]
 fn the_tile_form_stores_an_item_count_from_one_to_fifty() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 
@@ -901,7 +966,6 @@ fn the_tile_form_stores_an_item_count_from_one_to_fifty() {
 #[test]
 fn the_tile_form_refuses_an_item_count_outside_one_to_fifty() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 
@@ -934,7 +998,6 @@ fn the_tile_form_refuses_an_item_count_outside_one_to_fifty() {
 #[test]
 fn the_tile_form_stores_and_redisplays_item_types() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 
@@ -986,7 +1049,6 @@ fn the_tile_form_stores_and_redisplays_item_types() {
 #[test]
 fn the_tile_form_refuses_an_invalid_item_type() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 
@@ -1034,7 +1096,6 @@ fn heading_levels(html: &str) -> Vec<u8> {
 #[test]
 fn a_tile_title_is_drawn_at_the_level_its_config_names() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let marker = stamp();
         conference(app, &format!("Level conf {marker}"), Uuid::nil()).await;
@@ -1083,7 +1144,6 @@ fn a_tile_title_is_drawn_at_the_level_its_config_names() {
 #[test]
 fn a_tile_hides_its_title_only_while_its_gather_is_empty() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let marker = stamp();
         let query_id = gather(app, &marker, serde_json::json!({})).await;
@@ -1119,7 +1179,6 @@ fn a_tile_hides_its_title_only_while_its_gather_is_empty() {
 #[test]
 fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let cookies = admin_session(app).await;
         let machine = format!("b478l_form_{}", stamp());
@@ -1197,7 +1256,6 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
 #[test]
 fn a_tile_with_nothing_to_show_does_not_fill_its_region() {
     run_test(async {
-        COUNTS.hold_shared().await;
         let app = shared_app().await;
         let marker = stamp();
         conference(app, &format!("Region conf {marker}"), Uuid::nil()).await;
