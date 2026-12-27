@@ -31,7 +31,10 @@ use trovato_kernel::votes::service::{self, VoteError};
 use trovato_kernel::votes::store::{self, Ballot};
 use uuid::Uuid;
 
-const ITEM_TYPE: &str = "votes_test";
+/// This process's own: another on the same database removes its type when its
+/// tests end.
+static ITEM_TYPE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("votes_{}", &Uuid::now_v7().simple().to_string()[20..]));
 const TYPE_SEED_LOCK: i64 = 0x_B294_0000_0001;
 
 fn admin() -> UserContext {
@@ -50,7 +53,7 @@ async fn ensure_item_type(app: &TestApp) {
         *users -= 1;
         if *users == 0 {
             let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(ITEM_TYPE)
+                .bind(ITEM_TYPE.as_str())
                 .execute(&pool)
                 .await;
         }
@@ -67,7 +70,7 @@ async fn ensure_item_type(app: &TestApp) {
          VALUES ($1, 'Votes Test', 'Fixture', true, 'Title', 'core', $2) \
          ON CONFLICT (type) DO NOTHING",
     )
-    .bind(ITEM_TYPE)
+    .bind(ITEM_TYPE.as_str())
     .bind(&settings)
     .execute(&mut *tx)
     .await
@@ -75,7 +78,7 @@ async fn ensure_item_type(app: &TestApp) {
     tx.commit().await.expect("commit");
     app.state
         .content_types()
-        .replace(ITEM_TYPE, "Votes Test", Some("Fixture"), settings)
+        .replace(&ITEM_TYPE, "Votes Test", Some("Fixture"), settings)
         .await
         .ok();
 }
@@ -86,7 +89,7 @@ async fn make_kind(app: &TestApp, tag: &str, mut config: Value) -> Arc<VoteKind>
     config["name"] = json!(name);
     config["label"] = json!(tag);
     if config.get("item_types").is_none() {
-        config["item_types"] = json!([ITEM_TYPE]);
+        config["item_types"] = json!([*ITEM_TYPE]);
     }
     let kind: VoteKind = serde_json::from_value(config).expect("kind parses");
     let kind = kind.normalized().expect("kind is valid");
@@ -500,7 +503,7 @@ fn comments_take_votes_only_as_their_item_may_be_viewed() {
         let kind = make_kind(
             app,
             "vt_cmt",
-            json!({"type": "updown", "item_types": [], "comment_types": [ITEM_TYPE]}),
+            json!({"type": "updown", "item_types": [], "comment_types": [*ITEM_TYPE]}),
         )
         .await;
         let author = new_user(app, "author").await;
@@ -567,7 +570,7 @@ fn comments_take_votes_only_as_their_item_may_be_viewed() {
         assert!(matches!(r, Err(VoteError::NotFound(_))), "{r:?}");
 
         // Deleting the comment takes its votes and aggregate.
-        sqlx::query("DELETE FROM comment WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE id = $1")
             .bind(comment)
             .execute(&app.db)
             .await
@@ -851,7 +854,10 @@ fn the_example_gathers_compile_to_one_join_per_target() {
     println!("top rated:\n{top}\n");
     assert_eq!(
         top,
-        "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+        "SELECT \"item\".*, COALESCE((SELECT \"_n\".\"value\" FROM \"item_aggregate\" AS \"_n\" WHERE \
+         \"_n\".\"name\" = 'comments' AND \"_n\".\"key\" = CAST(\"item\".\"id\" AS text) AND \
+         \"_n\".\"scope\" = 'public'), 0) AS \"comment_count\", \
+         \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
          \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
          \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
          AND \"r\".\"kind\" = 'rating' AND \"r\".\"target_type\" = 'item' \
@@ -870,7 +876,10 @@ fn the_example_gathers_compile_to_one_join_per_target() {
     println!("most reacted:\n{most}\n");
     assert_eq!(
         most,
-        "SELECT \"item\".*, \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
+        "SELECT \"item\".*, COALESCE((SELECT \"_n\".\"value\" FROM \"item_aggregate\" AS \"_n\" WHERE \
+         \"_n\".\"name\" = 'comments' AND \"_n\".\"key\" = CAST(\"item\".\"id\" AS text) AND \
+         \"_n\".\"scope\" = 'public'), 0) AS \"comment_count\", \
+         \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \
          \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \
          \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
          AND \"r\".\"kind\" = 'reactions' AND \"r\".\"target_type\" = 'item' \
@@ -882,7 +891,7 @@ fn the_example_gathers_compile_to_one_join_per_target() {
 
 fn rated_by_json(kind: &str, who: Uuid) -> Value {
     json!({
-        "base_table": "item", "item_type": ITEM_TYPE, "stage_aware": true,
+        "base_table": "item", "item_type": *ITEM_TYPE, "stage_aware": true,
         "filters": [{"field": "status", "operator": "equals", "value": 1}],
         "relationships": [{
             "name": "mine", "target_table": "vote", "mode": "exists",
@@ -927,7 +936,7 @@ async fn run_gather(
         ..Default::default()
     };
     let mut definition = definition;
-    definition["item_type"] = json!(ITEM_TYPE);
+    definition["item_type"] = json!(*ITEM_TYPE);
     let result = app
         .state
         .gather()
@@ -1133,7 +1142,7 @@ fn a_kind_travels_through_config_storage_with_its_defaults_and_permissions() {
             let _ = kinds::delete(&pool, &n).await;
         });
         let kind: VoteKind = serde_json::from_value(json!({
-            "name": name, "label": "Config", "type": "reaction", "item_types": [ITEM_TYPE]
+            "name": name, "label": "Config", "type": "reaction", "item_types": [*ITEM_TYPE]
         }))
         .unwrap();
         app.config_storage()

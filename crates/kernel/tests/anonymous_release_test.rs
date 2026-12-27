@@ -115,17 +115,13 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
         .await
         .unwrap();
         let comment = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, status, \
-             created, changed) VALUES ($1, $2, NULL, $3, 'A comment', 'plain_text', 1, $4, $4)",
-        )
-        .bind(comment)
-        .bind(item)
-        .bind(user)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        common::comments::Seed {
+            id: comment,
+            created: now,
+            ..common::comments::Seed::new(item, user, "A comment")
+        }
+        .store(&app.db)
+        .await;
         ids.push((item, comment));
     }
     let file = Uuid::now_v7();
@@ -184,7 +180,7 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
             .bind(file)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = ANY($1)")
+        let _ = sqlx::query(common::comments::REMOVE_ON_ANY)
             .bind(&all_items)
             .execute(&pool)
             .await;
@@ -455,17 +451,13 @@ fn a_comment_on_someone_elses_item_is_released_or_deleted_by_its_type() {
         let mut comments = Vec::new();
         for item in [other.open_item, other.closed_item] {
             let id = Uuid::now_v7();
-            sqlx::query(
-                "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, \
-                 status, created, changed) VALUES ($1, $2, NULL, $3, 'Visiting', 'plain_text', 1, $4, $4)",
-            )
-            .bind(id)
-            .bind(item)
-            .bind(f.user)
-            .bind(now)
-            .execute(&app.db)
-            .await
-            .unwrap();
+            common::comments::Seed {
+                id,
+                created: now,
+                ..common::comments::Seed::new(item, f.user, "Visiting")
+            }
+            .store(&app.db)
+            .await;
             comments.push(id);
         }
         let preview = app
@@ -513,16 +505,13 @@ fn a_commented_media_item_keeps_its_author() {
         let media = media_of(app, other.file).await;
         assert_eq!(author_of(app, "item", media).await, other.user);
         let comment = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, \
-             status, created, changed) VALUES ($1, $2, NULL, $3, 'Nice', 'plain_text', 1, 1, 1)",
-        )
-        .bind(comment)
-        .bind(media)
-        .bind(f.user)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        common::comments::Seed {
+            id: comment,
+            created: 1,
+            ..common::comments::Seed::new(media, f.user, "Nice")
+        }
+        .store(&app.db)
+        .await;
         let preview = app.state.users().release_preview(f.user).await.unwrap();
         let preview = preview.expect("the fixture account exists");
         assert_eq!((preview.items, preview.comments), (1, 2));

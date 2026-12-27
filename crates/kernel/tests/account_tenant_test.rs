@@ -99,7 +99,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: &str, mail: &str) -> Site 
     let db = app.db.clone();
     defer_cleanup(move || async move {
         for sql in [
-            "DELETE FROM comment WHERE tenant_id = $1",
+            common::comments::REMOVE_OF_SITE,
             "UPDATE item SET current_revision_id = NULL WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE tenant_id = $1)",
             "DELETE FROM item WHERE tenant_id = $1",

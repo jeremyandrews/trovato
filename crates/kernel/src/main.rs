@@ -1432,9 +1432,6 @@ async fn run_generate_command(
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-    if generate::repair_after_crash(state.db()).await? {
-        warn!("re-enabled the comment triggers a crashed generate run left off");
-    }
     println!("Generating {options:?}");
     let report = generate::generate(state.db(), &options, admin_password, |line| {
         println!("  {line}");

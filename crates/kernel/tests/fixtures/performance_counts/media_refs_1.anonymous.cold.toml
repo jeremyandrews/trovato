@@ -20,6 +20,10 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, tenant_id from item where id = any($?)"
 
+["media_refs_1.anonymous.cold".statements."select:item_aggregate:3f4f4359"]
+count = 1
+sql = "select r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, r.changed, r.thread, coalesce((select n.value from item_aggregate n where n.name = ? and n.key = $?::uuid::text and n.scope = ?), ?) as total from item r where r.host_id = $? and r.kind = ? and r.thread > $?::text and r.status = ? order by r.thread limit $?"
+
 ["media_refs_1.anonymous.cold".statements."select:item_translation:fc36d24f"]
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
@@ -59,7 +63,3 @@ sql = "select alias from url_alias where source = $? and stage_id = $? order by 
 ["media_refs_1.anonymous.cold".statements."select:users:37216782"]
 count = 1
 sql = "select * from users where id = $?"
-
-["media_refs_1.anonymous.cold".statements."with:comment:68ebaf3a"]
-count = 1
-sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'

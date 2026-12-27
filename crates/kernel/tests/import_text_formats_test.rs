@@ -52,7 +52,7 @@ fn forget_rows(app: &TestApp, table: &'static str, ids: Vec<Uuid>) {
                     "DELETE FROM item_revision WHERE item_id = $1",
                     "DELETE FROM item WHERE id = $1",
                 ],
-                "comment" => &["DELETE FROM comment WHERE id = $1"],
+                "comment" => &["DELETE FROM item WHERE id = $1"],
                 "tile" => &["DELETE FROM tile WHERE id = $1"],
                 other => panic!("no cleanup for {other}"),
             };

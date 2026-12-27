@@ -108,7 +108,7 @@ fn forget(app: &TestApp, items: Vec<Uuid>, users: Vec<Uuid>) {
 async fn remove(pool: &sqlx::PgPool, items: &[Uuid], users: &[Uuid]) {
     for id in items {
         for sql in [
-            "DELETE FROM comment WHERE item_id = $1",
+            common::comments::REMOVE_ON,
             "DELETE FROM url_alias WHERE source = '/item/' || $1::text",
             "UPDATE item SET current_revision_id = NULL WHERE id = $1",
             "DELETE FROM item_revision WHERE item_id = $1",

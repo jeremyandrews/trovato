@@ -84,8 +84,22 @@
         {% if comment.replies_follow %}<ol class="comments__replies" role="list">{% else %}</li>{% for _ in range(end=comment.lists_closed) %}</ol>{% if loop.last and comment.ends_thread %}{% include "elements/comment-replies-end.html" ignore missing %}{% endif %}</li>{% endfor %}{% endif %}
         {% endfor %}
     </ol>
-    {# A long thread is paged at the content type's count. #}
+    {# A long thread is paged at the content type's count, by number up to 200
+       pages. A longer one has a link to the next page and to the first. #}
+    {% if comment_next or comment_first %}
+    <nav class="pager" aria-label="{{ t(s="Pagination") }}">
+        <ul class="pager__items">
+            {% if comment_first %}
+            <li class="pager__item"><a href="{{ comment_first }}#comments">{{ t(s="First page") }}</a></li>
+            {% endif %}
+            {% if comment_next %}
+            <li class="pager__item pager__item--next"><a href="{{ comment_next }}#comments" rel="next">{{ t(s="Next") }}</a></li>
+            {% endif %}
+        </ul>
+    </nav>
+    {% elif comment_pages <= 200 %}
     {{ pager::pager(current_page=comment_page, total_pages=comment_pages, base_url=current_path) }}
+    {% endif %}
     {% else %}
     {% if comments_open %}<p class="comments__empty">{{ t(s="No comments yet. Be the first to comment!") }}</p>{% endif %}
     {% endif %}

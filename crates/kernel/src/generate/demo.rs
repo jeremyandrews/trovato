@@ -594,9 +594,9 @@ pub async fn seed(
                    VALUES ($2, $1, $3, $4, 1, $5, $6, 'demo', $8) \
                  ) \
                  INSERT INTO item (id, current_revision_id, type, title, author_id, status, \
-                                   created, changed, promote, sticky, fields, comment_count, \
+                                   created, changed, promote, sticky, fields, \
                                    language, item_group_id, tenant_id) \
-                 VALUES ($1, $2, $9, $4, $3, 1, $6, $6, $11, $7, $5, 0, $10, $1, $8)",
+                 VALUES ($1, $2, $9, $4, $3, 1, $6, $6, $11, $7, $5, $10, $1, $8)",
             )
             .bind(item)
             .bind(id(&format!("revision:{key}")))
@@ -676,24 +676,30 @@ pub async fn seed(
                 // Each a quarter of an hour after the one before, from an
                 // hour after the post.
                 let at = created + 3600 + 900 * i64::try_from(n)?;
-                sqlx::query(
-                    "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, \
-                     body_format, status, created, changed, depth, tenant_id) \
-                     VALUES ($1, $2, $3, $4, $5, $6, 'filtered_html', 1, $7, $7, $8, $9)",
+                let mut fields = serde_json::json!({ "body": {
+                    "value": format!("<p>{}</p>", comment.text.trim()),
+                    "format": "filtered_html",
+                } });
+                if let Some(parent) = parents.last() {
+                    fields["parent"] = serde_json::json!(parent);
+                }
+                crate::content::comment_kind::place_import(
+                    &mut tx,
+                    &crate::content::comment_kind::ImportedComment {
+                        id: comment_id,
+                        host_id: item,
+                        parent_id: parents.last().copied(),
+                        author_id: crate::services::tenant_service::site_account_id(
+                            tenant,
+                            id(&format!("user:{}", comment.by)),
+                        ),
+                        title: comment.subject.as_deref().unwrap_or_default(),
+                        fields: &fields,
+                        status: crate::models::CommentStatus::Published.as_i16(),
+                        created: at,
+                        changed: at,
+                    },
                 )
-                .bind(comment_id)
-                .bind(item)
-                .bind(parents.last())
-                .bind(crate::services::tenant_service::site_account_id(
-                    tenant,
-                    id(&format!("user:{}", comment.by)),
-                ))
-                .bind(&comment.subject)
-                .bind(format!("<p>{}</p>", comment.text.trim()))
-                .bind(at)
-                .bind(comment.depth)
-                .bind(tenant)
-                .execute(&mut *tx)
                 .await
                 .with_context(|| format!("writing comment {n} of {key}"))?;
                 parents.push(comment_id);

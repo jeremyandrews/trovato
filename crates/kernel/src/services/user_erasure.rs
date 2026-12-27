@@ -97,11 +97,6 @@ pub const REGISTRY: &[Entry] = &[
         reason: "Apply the configured handling to audit events by this account.",
     },
     Entry {
-        column: "comment.author_id",
-        action: Action::Tombstone,
-        reason: "Preserve the position of a comment with replies and delete leaf comments.",
-    },
-    Entry {
         column: "config_revision.author_id",
         action: Action::Nullify,
         reason: "Preserve configuration history without naming its author.",
@@ -154,7 +149,7 @@ pub const REGISTRY: &[Entry] = &[
     Entry {
         column: "item.author_id",
         action: Action::DeleteContent,
-        reason: "Remove authored items and their dependent content.",
+        reason: "Remove authored items and their dependent content; a comment with replies keeps its place, empty and with no author.",
     },
     Entry {
         column: "item_revision.author_id",
@@ -418,17 +413,17 @@ pub async fn preview(pool: &sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<Impa
 /// Count across the network because accounts are shared across sites.
 pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<Impact> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT (SELECT count(*) FROM item WHERE author_id=$1) AS items,
+        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND kind<>1) AS items,
            {comments},
            (SELECT count(*) FROM item_revision r JOIN item i ON i.id=r.item_id
-            WHERE r.author_id=$1 AND i.author_id<>$1) AS revisions,
+            WHERE r.author_id=$1 AND i.author_id<>$1 AND i.kind<>1) AS revisions,
            (SELECT count(*) FROM file_managed WHERE owner_id=$1) AS files,
            (SELECT count(*) FROM file_managed f WHERE f.owner_id=$1 AND EXISTS
              (SELECT 1 FROM (SELECT f.media_id AS id UNION
                 SELECT r.source_id FROM item_reference r WHERE r.target_id=f.media_id) u
               JOIN item i ON i.id=u.id
               WHERE i.author_id<>$1 AND {names})) AS shared_files",
-        comments = crate::models::comment::ERASURE_IMPACT_SQL,
+        comments = crate::models::comment::erasure_impact_sql(),
         names = crate::content::references::names_file("i", "f"),
     )))
     .bind(id)
@@ -518,7 +513,9 @@ pub(crate) async fn erase(
     }
     loop {
         let items: Vec<crate::models::Item> = sqlx::query_as(
-            "SELECT * FROM item WHERE author_id=$1 ORDER BY id LIMIT 128 FOR UPDATE",
+            // The account's comments are not deleted with its items: each is
+            // erased below, once, or goes with the item it is on.
+            "SELECT * FROM item WHERE author_id=$1 AND kind<>1 ORDER BY id LIMIT 128 FOR UPDATE",
         )
         .bind(id)
         .fetch_all(&mut **tx)
@@ -560,8 +557,6 @@ pub(crate) async fn erase(
         crate::content::comment_kind::release_hosts(tx, &ids).await?;
         freed.recount(tx).await?;
     }
-    // Once for each item the account commented on, however many times.
-    crate::content::comment_kind::recount(tx, &hosts).await?;
     let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
         .bind(id)
         .fetch_one(&mut **tx)
@@ -580,6 +575,8 @@ pub(crate) async fn erase(
     // What stage publish records keep to undo them goes the same way.
     crate::stage::undo::erase_user(tx, id, uuid::Uuid::nil()).await?;
     crate::models::Comment::erase_author(tx, id, deleted).await?;
+    // Once for each item the account commented on, however many times.
+    crate::content::comment_kind::recount(tx, &hosts).await?;
     sqlx::query(
         "WITH gone AS (DELETE FROM file_managed WHERE owner_id=$1 RETURNING uri)
                  INSERT INTO pending_file_erasure(uri) SELECT uri FROM gone",
