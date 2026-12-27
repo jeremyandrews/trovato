@@ -1290,4 +1290,218 @@ theorem staged_alias_not_deleted {s : PublishSnapshot} {r : ConflictResolution} 
         exact (mem_deleted_items.mp hd).2 h
   · exact hs.aliasRecord a ha hrec
 
+theorem item_fate_of_skipped {s : PublishSnapshot} {k : List Key} {items : ItemsPlan}
+    {path : String} {x : Uuid} (hx : item_of_path path = some x) (h : rowKey ITEM x ∈ k) :
+    item_fate s k items path = some .Skipped := by
+  unfold item_fate; rw [hx]; dsimp only; rw [ite_eq_left (mem_item_skipped.mpr h)]
+
+theorem alias_fate_of_skipped {s : PublishSnapshot} {k : List Key} {items : ItemsPlan}
+    {a : StagedAlias} (h : (URL_ALIAS, a.alias) ∈ k ∨ ∃ x, item_of_path a.source = some x
+      ∧ rowKey ITEM x ∈ k) : alias_fate s k items a = some .Skipped := by
+  unfold alias_fate
+  split
+  · rfl
+  · rename_i hn
+    rcases h with h | ⟨x, hx, h⟩
+    · exact absurd (List.contains_iff_mem.mpr h) hn
+    · exact item_fate_of_skipped hx h
+
+theorem unmoved_of_left {s : PublishSnapshot} {k : List Key} {items : ItemsPlan} {gone : List Uuid}
+    {a : StagedAlias} (ha : a ∈ s.aliases) (hg : a.id ∉ gone)
+    (hf : alias_fate s k items a = some .Skipped) :
+    unmoved_alias s k items gone a.alias ≠ none := by
+  have : (((left_aliases s gone).filter fun b => b.alias == a.alias).map
+      (alias_fate s k items)).contains (some .Skipped) = true := by
+    rw [List.contains_iff_mem, List.mem_map]
+    refine ⟨a, ?_, hf⟩
+    simp only [left_aliases, List.mem_filter, Bool.not_eq_true', ← Bool.not_eq_true,
+      List.contains_iff_mem, beq_self_eq_true, and_true]
+    exact ⟨ha, hg⟩
+  unfold unmoved_alias
+  simp only
+  split
+  · simp
+  · simp
+
+/-- No step writes a skipped entity, nor an alias or menu link that leads to one: a skipped item keeps its aliases and its menu links, and a skipped alias keeps the menu links through it. -/
+theorem skip_writes_nothing (s : PublishSnapshot) (r : ConflictResolution) (hs : Storable s)
+    (e : Entity) (h : LeftAlone s r e) :
+    ∀ st ∈ (plan_publish s r).steps, st.entity ≠ some e := by
+  intro st hst he
+  have named : ∀ {path}, NamesSkipped s r path →
+      ∃ x, item_of_path path = some x ∧ rowKey ITEM x ∈ unwritten s r :=
+    fun ⟨x, hx, h⟩ => ⟨x, hx, mem_unwritten.mpr h⟩
+  have kept : ∀ {path}, NamesKept s r path → ∃ x, item_of_path path = some x
+      ∧ x ∈ kept_items s (deleted_items s (unwritten s r)) :=
+    fun ⟨x, hx, hd, h⟩ => ⟨x, hx, mem_kept_items.mpr
+      ⟨hd, fun hm => (mem_deleted_items.mp hm).2 (mem_unwritten.mpr h)⟩⟩
+  cases h with
+  | item x h =>
+    have h := mem_unwritten.mpr h
+    cases st <;> cases he
+    · exact (mem_moved_items.mp (moveItem_mem hst)).2 h
+    · exact (mem_deleted_items.mp (deleteItem_mem hst)).2 h
+    · obtain ⟨p, hp, hi, _⟩ := revision_mem hst
+      exact (mem_published_revisions.mp hp).2.1 (hi ▸ h)
+  | stagedAlias a ha h =>
+    have h : (URL_ALIAS, a.alias) ∈ unwritten s r ∨ ∃ x, item_of_path a.source = some x
+        ∧ rowKey ITEM x ∈ unwritten s r := h.imp mem_unwritten.mpr named
+    cases st <;> cases he
+    rotate_left
+    · obtain ⟨b, hb, hi, _, hf⟩ := mem_movedAliases.mp (moveAlias_mem hst)
+      obtain rfl := hs.aliasIds b hb a ha hi
+      rw [alias_fate_of_skipped h] at hf; cases hf
+    · exact staged_alias_not_deleted hs ha h (deleteAlias_mem hst)
+  | liveAlias a ha h =>
+    cases st <;> cases he
+    rotate_left
+    · obtain ⟨b, hb, hi, _⟩ := mem_movedAliases.mp (moveAlias_mem hst)
+      exact hs.aliasOnce b hb a ha hi
+    · rcases h with h | h
+      · exact skipped_live_alias_not_deleted hs ha (mem_unwritten.mpr h) (deleteAlias_mem hst)
+      · exact (mem_deleted_aliases.mp (deleteAlias_mem hst)).2 a ha
+          (mem_pointsInto.mpr (kept h)) rfl
+  | stagedLink l hl h =>
+    cases st <;> cases he
+    rotate_left
+    · obtain ⟨m, hm, hi, _, hf⟩ := mem_movedLinks (moveMenuLink_mem hst)
+      obtain rfl := hs.linkIds m hm l hl hi
+      unfold menu_link_fate at hf
+      split at hf
+      · cases hf
+      · rename_i hn
+        rcases h with h | h
+        · exact hn (List.contains_iff_mem.mpr (mem_unwritten.mpr h))
+        · obtain ⟨x, hx, h⟩ := named h
+          split at hf
+          · cases hf
+          · rw [item_fate_of_skipped hx h] at hf; cases hf
+    · rcases (mem_deleted_links.mp (deleteMenuLink_mem hst)).1 with ⟨hc, _⟩ | ⟨hrec, _⟩
+      · rcases mem_cascade_links.mp hc with ⟨m, hm, _, hi⟩ | ⟨m, hm, hn, ht, hi⟩
+        · exact hs.linkOnce l hl m hm (congrArg uuidText hi.symm)
+        · obtain rfl := hs.linkIds m hm l hl hi
+          rcases h with h | h
+          · exact hn (mem_unwritten.mpr h)
+          · obtain ⟨x, hx, h⟩ := named h
+            rcases link_taken_iff.mp ht with ⟨y, hy, hd⟩ | ⟨hy, _⟩ <;> rw [hx] at hy <;> cases hy
+            exact (mem_deleted_items.mp hd).2 h
+      · exact hs.linkRecord l hl hrec
+  | stagedLinkThrough l a hl ha hp ht hn h =>
+    have h : (URL_ALIAS, a.alias) ∈ unwritten s r ∨ ∃ x, item_of_path a.source = some x
+        ∧ rowKey ITEM x ∈ unwritten s r := h.imp mem_unwritten.mpr named
+    cases st <;> cases he
+    rotate_left
+    · obtain ⟨m, hm, hi, _, hf⟩ := mem_movedLinks (moveMenuLink_mem hst)
+      obtain rfl := hs.linkIds m hm l hl hi
+      unfold menu_link_fate at hf
+      split at hf
+      · cases hf
+      · split at hf
+        · cases hf
+        · rename_i hu
+          rw [← hp] at hu
+          exact unmoved_of_left ha (staged_alias_not_deleted hs ha h)
+            (alias_fate_of_skipped h) hu
+    · rcases (mem_deleted_links.mp (deleteMenuLink_mem hst)).1 with ⟨_, hc⟩ | ⟨hrec, _⟩
+      · refine hc ?_
+        have hstay : staged_alias_stays (unwritten s r) a = true := by
+          unfold staged_alias_stays
+          rw [Bool.or_eq_true]
+          rcases h with h | ⟨x, hx, h⟩
+          · exact .inl (List.contains_iff_mem.mpr h)
+          · right; rw [hx]; exact mem_item_skipped.mpr h
+        simp only [links_of_aliases_that_stay, List.mem_append, List.mem_map, List.mem_filter,
+          Bool.or_eq_true, Bool.and_eq_true, List.any_eq_true, beq_iff_eq, through_alias,
+          Option.isNone_iff_eq_none]
+        exact .inr ⟨l, ⟨hl, .inr ⟨hn, a, ha, ⟨hstay, hp⟩, ht⟩⟩, rfl⟩
+      · exact hs.linkRecord l hl hrec
+  | liveLink l hl h =>
+    cases st <;> cases he
+    rotate_left
+    · obtain ⟨m, hm, hi, _⟩ := mem_movedLinks (moveMenuLink_mem hst)
+      exact hs.linkOnce m hm l hl (congrArg uuidText hi)
+    · rcases h with h | h
+      · exact skipped_live_link_not_deleted hs hl (mem_unwritten.mpr h) (deleteMenuLink_mem hst)
+      · exact (mem_deleted_links.mp (deleteMenuLink_mem hst)).2
+          (mem_kept_links.mpr ⟨l, hl, rfl, .inl (kept h)⟩)
+  | liveLinkThrough l a hl ha hp ht hn h =>
+    cases st <;> cases he
+    rotate_left
+    · obtain ⟨m, hm, hi, _⟩ := mem_movedLinks (moveMenuLink_mem hst)
+      exact hs.linkOnce m hm l hl (congrArg uuidText hi)
+    · exact (mem_deleted_links.mp (deleteMenuLink_mem hst)).2
+        (mem_kept_links.mpr ⟨l, hl, rfl, .inr ⟨hn, a, ha, mem_pointsInto.mpr (kept h), hp, ht⟩⟩)
+
+/-- A menu link that leads through a Live alias whose recorded deletion is skipped goes only if the stage deletes the link itself, even when the alias's path is also that of a page the publish deletes. -/
+theorem a_skipped_alias_deletion_keeps_its_links (s : PublishSnapshot) (r : ConflictResolution)
+    (hs : Storable s) (row : LiveRow) (hrow : row ∈ s.live.rows)
+    (hkind : row.entity_type = URL_ALIAS) (hskip : Skipped s r (rowKey URL_ALIAS row.id))
+    (id : Uuid) (path : String) (tenant : Option Uuid)
+    (hl : (∃ l ∈ s.live.menu_links, l.id = id ∧ l.path = path ∧ l.tenant = tenant)
+      ∨ ∃ l ∈ s.menu_links, l.id = id ∧ l.path = path ∧ l.tenant = tenant)
+    (hp : row.label = path) (hn : item_of_path path = none)
+    (ht : same_site row.tenant tenant = true)
+    (h : .DeleteMenuLink id ∈ (plan_publish s r).steps) : linkRecorded s id := by
+  have _ := hs
+  rcases (mem_deleted_links.mp (deleteMenuLink_mem h)).1 with ⟨_, hc⟩ | ⟨hrec, _⟩
+  · refine absurd ?_ hc
+    have ht' : through_kept_live_alias s (unwritten s r) path tenant = true := by
+      simp only [through_kept_live_alias, through_alias, hn, Option.isNone_none, Bool.true_and,
+        List.any_eq_true, Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem]
+      exact ⟨row, hrow, ⟨⟨hkind, mem_unwritten.mpr hskip⟩, hp⟩, ht⟩
+    simp only [links_of_aliases_that_stay, List.mem_append, List.mem_map, List.mem_filter,
+      Bool.or_eq_true]
+    rcases hl with ⟨l, hl, rfl, rfl, rfl⟩ | ⟨l, hl, rfl, rfl, rfl⟩
+    · exact .inl ⟨l, ⟨hl, ht'⟩, rfl⟩
+    · exact .inr ⟨l, ⟨hl, .inl ht'⟩, rfl⟩
+  · exact hrec
+
+theorem staged_link_of {s : PublishSnapshot}
+    (ids : ∀ l ∈ s.menu_links, ∀ m ∈ s.menu_links, l.id = m.id → l = m)
+    {l : StagedMenuLink} (hl : l ∈ s.menu_links) : staged_link s l.id = some l := by
+  cases h : staged_link s l.id with
+  | none =>
+    have := lastWhere_isSome (p := fun m : StagedMenuLink => m.id == l.id) hl (by simp)
+    unfold staged_link at h; rw [h] at this; obtain ⟨_, h⟩ := this; cases h
+  | some m =>
+    have hm := lastWhere_some h
+    rw [ids m hm.1 l hl (by simpa using hm.2)]
+
+theorem staged_link_some {s : PublishSnapshot} {id : Uuid} {l : StagedMenuLink}
+    (h : staged_link s id = some l) : l ∈ s.menu_links ∧ l.id = id := by
+  have hm := lastWhere_some h; exact ⟨hm.1, by simpa using hm.2⟩
+
+/-- A menu link whose parent the stage holds moves only when the parent moves or goes: nothing is published under a link that stays, skipped or held. -/
+theorem nothing_moves_under_a_link_that_stays (s : PublishSnapshot) (r : ConflictResolution)
+    (hs : Storable s) (l p : StagedMenuLink) (hl : l ∈ s.menu_links) (hp : p ∈ s.menu_links)
+    (hlp : l.parent = some p.id)
+    (hmove : .MoveMenuLink p.id ∉ (plan_publish s r).steps)
+    (hgone : .DeleteMenuLink p.id ∉ (plan_publish s r).steps) :
+    .MoveMenuLink l.id ∉ (plan_publish s r).steps := by
+  intro h
+  have he : (plan_publish s r).steps = (itemsOf s r).steps ++ (dependentsOf s r).steps := by
+    rcases steps_eq s r with ⟨_, _, he⟩ | he
+    · rw [he] at h; cases h
+    · exact he
+  have dep : ∀ st ∈ (dependentsOf s r).steps, st ∈ (plan_publish s r).steps := fun st h => by
+    rw [he]; exact List.mem_append_right _ h
+  have hin := moveMenuLink_mem h
+  obtain ⟨pre, post, hsplit⟩ := List.append_of_mem hin
+  have hc := movedLinks_order hsplit
+  have hng : p.id ∉ deleted_links s (unwritten s r) (itemsOf s r).deleted := fun hg =>
+    hgone (dep _ (by
+      rw [dependentsOf, dependents_steps_eq]
+      simp only [List.mem_append, List.mem_map]
+      exact .inr (.inl ⟨_, hg, rfl⟩)))
+  have hab : above s (deleted_links s (unwritten s r) (itemsOf s r).deleted) l = .Staged p.id := by
+    unfold above; rw [hlp]; unfold climb; rw [staged_link_of hs.linkIds hp]; dsimp only
+    rw [ite_eq_right (by simpa [List.contains_iff_mem] using hng)]
+  unfold can_move at hc
+  rw [staged_link_of hs.linkIds hl] at hc
+  simp only [hab, List.contains_iff_mem] at hc
+  refine hmove (dep _ ?_)
+  rw [dependentsOf, dependents_steps_eq]
+  simp only [List.mem_append, List.mem_map]
+  exact .inr (.inr (.inr (.inl ⟨_, by rw [hsplit]; simp [hc], rfl⟩)))
+
 end Trovato.StagePublish

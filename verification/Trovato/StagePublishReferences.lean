@@ -1,0 +1,814 @@
+import Trovato.StagePublishTheorems
+
+/-!
+# References of a stage publish
+
+Two theorems about the state a publish writes to: every step finds what it
+refers to already there, and no reference on Live dangles afterwards that did
+not before. Both hold of any database the snapshot was read from (`Reads`) that
+keeps the menu rules (`MenuRules`), which the trigger `menu_link_parent`
+enforces for every writer.
+-/
+
+namespace Trovato.StagePublish
+
+/-! ## The state a publish starts from -/
+
+/-- Item `x` is on Live. -/
+def ItemLive (db : Db) (x : Uuid) : Prop := (db.item x).map (·.stage) = some LIVE_STAGE_ID
+
+/-- Alias `a` is on Live. -/
+def AliasLive (db : Db) (a : Uuid) : Prop := (db.alias a).map (·.stage) = some LIVE_STAGE_ID
+
+/-- Menu link `l` is on Live. -/
+def LinkLive (db : Db) (l : Uuid) : Prop := (db.link l).map (·.stage) = some LIVE_STAGE_ID
+
+/-- `path` names no item, or one on Live. -/
+def PathLive (db : Db) (path : String) : Prop := ∀ x, item_of_path path = some x → ItemLive db x
+
+/-- Menu link `i` hangs under `p`. -/
+def Up (t : Uuid → Option LinkRow) (i p : Uuid) : Prop := ∃ row, t i = some row ∧ row.parent = some p
+
+/-- The two rules every writer of a menu link keeps: a link's parent is on Live
+or on the link's own stage, and no link is above itself. Enforced by the
+deferred constraint trigger `menu_link_parent`
+(`crates/kernel/migrations/20261231181923_menu_link_parent_rule.sql`), and
+checked first, with an answer a person can act on, by `may_hang_under`
+(`crates/kernel/src/models/menu_link.rs`) and `validate_menu_link_parents`
+(config import). -/
+structure MenuRules (t : Uuid → Option LinkRow) : Prop where
+  parent : ∀ i row p, t i = some row → row.parent = some p →
+    ∃ q, t p = some q ∧ (q.stage = LIVE_STAGE_ID ∨ q.stage = row.stage)
+  noLoop : ∀ i, ¬ Relation.TransGen (Up t) i i
+
+/-- The snapshot is a faithful reading of the database, as `load_snapshot` and
+`load_live` (`crates/kernel/src/stage/execute.rs`) make it under their locks:
+what it says of a row is so, and it holds every row of the stage, every Live
+alias of an item the stage deletes, every Live menu link to such an item or
+through an alias of one, and the row of every recorded alias deletion it
+names. -/
+structure Reads (db : Db) (s : PublishSnapshot) : Prop where
+  notLive : s.stage_id ≠ LIVE_STAGE_ID
+  items : ∀ i ∈ s.items, (db.item i.id).map (·.stage) = some s.stage_id
+  liveItems : ∀ i ∈ s.live.items, ItemLive db i.id
+  aliases : ∀ a ∈ s.aliases, db.alias a.id = some ⟨s.stage_id, a.tenant, a.alias, a.source⟩
+  allAliases : ∀ id row, db.alias id = some row → row.stage = s.stage_id → ∃ a ∈ s.aliases, a.id = id
+  links : ∀ l ∈ s.menu_links, db.link l.id = some ⟨s.stage_id, l.tenant, l.path, l.parent⟩
+  allLinks : ∀ id row, db.link id = some row → row.stage = s.stage_id → ∃ l ∈ s.menu_links, l.id = id
+  parents : ∀ p ∈ s.parents, ∃ row, db.link p.id = some row ∧ row.parent = p.parent
+    ∧ (p.live = true → row.stage = LIVE_STAGE_ID)
+  liveAliases : ∀ a ∈ s.live.aliases,
+    db.alias a.id = some ⟨LIVE_STAGE_ID, a.tenant, a.alias, a.source⟩
+  allLiveAliases : ∀ id row x, db.alias id = some row → row.stage = LIVE_STAGE_ID →
+    item_of_path row.source = some x → x ∈ item_deletions s → ∃ a ∈ s.live.aliases, a.id = id
+  liveLinks : ∀ l ∈ s.live.menu_links, ∃ row, db.link l.id = some row ∧ row.stage = LIVE_STAGE_ID
+    ∧ row.path = l.path ∧ row.tenant = l.tenant
+  allLiveLinks : ∀ id row, db.link id = some row → row.stage = LIVE_STAGE_ID →
+    ((∃ x, item_of_path row.path = some x ∧ x ∈ item_deletions s)
+      ∨ ∃ a ∈ s.live.aliases, a.alias = row.path) → ∃ l ∈ s.live.menu_links, l.id = id
+  liveRows : ∀ r ∈ s.live.rows, r.entity_type = URL_ALIAS → ∃ row, db.alias r.id = some row
+    ∧ row.stage = LIVE_STAGE_ID ∧ row.alias = r.label ∧ row.tenant = r.tenant
+
+/-! ## Stages through a run of steps -/
+
+/-- What a step does to the stage of the row that `mv` moves and `dl` deletes. -/
+def eff (src : Uuid) (mv dl : PublishStep) (o : Option Uuid) (st : PublishStep) : Option Uuid :=
+  if st = dl then none else if st = mv then o.map (liveIf src) else o
+
+theorem liveIf_live (src : Uuid) : liveIf src LIVE_STAGE_ID = LIVE_STAGE_ID := by
+  unfold liveIf; split <;> rfl
+
+theorem liveIf_src (src : Uuid) : liveIf src src = LIVE_STAGE_ID := by simp [liveIf]
+
+theorem eff_keep {src : Uuid} {mv dl : PublishStep} : ∀ {steps : List PublishStep}, dl ∉ steps →
+    steps.foldl (eff src mv dl) (some LIVE_STAGE_ID) = some LIVE_STAGE_ID
+  | [], _ => rfl
+  | st :: rest, h => by
+    simp only [List.mem_cons, not_or] at h
+    have : eff src mv dl (some LIVE_STAGE_ID) st = some LIVE_STAGE_ID := by
+      unfold eff; rw [ite_eq_right (fun e => h.1 e.symm)]; split
+      · simp [liveIf_live]
+      · rfl
+    rw [List.foldl_cons, this]; exact eff_keep h.2
+
+theorem eff_moved {src : Uuid} {mv dl : PublishStep} : ∀ {steps : List PublishStep}, dl ∉ steps →
+    mv ∈ steps → steps.foldl (eff src mv dl) (some src) = some LIVE_STAGE_ID
+  | [], _, h => by cases h
+  | st :: rest, hd, hm => by
+    simp only [List.mem_cons, not_or] at hd
+    rw [List.foldl_cons]
+    by_cases he : st = mv
+    · have : eff src mv dl (some src) st = some LIVE_STAGE_ID := by
+        unfold eff; rw [ite_eq_right (fun e => hd.1 e.symm), ite_eq_left he]; simp [liveIf_src]
+      rw [this]; exact eff_keep hd.2
+    · have : eff src mv dl (some src) st = some src := by
+        unfold eff; rw [ite_eq_right (fun e => hd.1 e.symm), ite_eq_right he]
+      rw [this]
+      exact eff_moved hd.2 ((List.mem_cons.mp hm).resolve_left fun e => he e.symm)
+
+theorem eff_none {src : Uuid} {mv dl : PublishStep} : ∀ {steps : List PublishStep},
+    steps.foldl (eff src mv dl) none = none
+  | [] => rfl
+  | st :: rest => by
+    have : eff src mv dl none st = none := by
+      unfold eff; repeat' split
+      all_goals rfl
+    rw [List.foldl_cons, this]; exact eff_none
+
+theorem eff_after {src : Uuid} {mv dl : PublishStep} : ∀ {steps : List PublishStep} {o : Option Uuid}
+    {t : Uuid}, steps.foldl (eff src mv dl) o = some t →
+    dl ∉ steps ∧ ((o = some t ∧ (mv ∈ steps → t = LIVE_STAGE_ID ∨ t ≠ src))
+      ∨ (o = some src ∧ mv ∈ steps ∧ t = LIVE_STAGE_ID))
+  | [], o, t, h => ⟨by simp, .inl ⟨h, by simp⟩⟩
+  | st :: rest, o, t, h => by
+    rw [List.foldl_cons] at h
+    by_cases hd : st = dl
+    · have : eff src mv dl o st = none := by unfold eff; rw [ite_eq_left hd]
+      rw [this, eff_none] at h; cases h
+    · obtain ⟨h1, h2⟩ := eff_after h
+      refine ⟨by simp only [List.mem_cons, not_or]; exact ⟨fun e => hd e.symm, h1⟩, ?_⟩
+      by_cases hm : st = mv
+      · have he : eff src mv dl o st = o.map (liveIf src) := by
+          unfold eff; rw [ite_eq_right hd, ite_eq_left hm]
+        rw [he] at h2
+        cases o with
+        | none => rcases h2 with ⟨h2, _⟩ | ⟨h2, _⟩ <;> cases h2
+        | some u =>
+          simp only [Option.map_some, Option.some.injEq] at h2 ⊢
+          by_cases hu : u = src
+          · subst hu
+            rw [liveIf_src] at h2
+            rcases h2 with ⟨h2, _⟩ | ⟨h2, _, h3⟩
+            · exact .inr ⟨rfl, by simp [hm], h2.symm⟩
+            · exact .inr ⟨rfl, by simp [hm], h3⟩
+          · have hl : liveIf src u = u := by simp [liveIf, hu]
+            rw [hl] at h2
+            rcases h2 with ⟨h2, _⟩ | ⟨h2, _⟩
+            · exact .inl ⟨h2, fun _ => .inr (h2 ▸ hu)⟩
+            · exact absurd h2 hu
+      · have he : eff src mv dl o st = o := by
+          unfold eff; rw [ite_eq_right hd, ite_eq_right hm]
+        rw [he] at h2
+        have hmem : mv ∈ st :: rest ↔ mv ∈ rest := by
+          simp only [List.mem_cons]; exact ⟨fun h => h.resolve_left fun e => hm e.symm, .inr⟩
+        rw [hmem]; exact h2
+
+section Tables
+variable (src : Uuid)
+
+theorem item_stage (x : Uuid) : ∀ (steps : List PublishStep) (db : Db),
+    ((apply src db steps).item x).map (·.stage)
+      = steps.foldl (eff src (.MoveItem x) (.DeleteItem x)) ((db.item x).map (·.stage))
+  | [], _ => rfl
+  | st :: rest, db => by
+    rw [List.foldl_cons, apply, List.foldl_cons, ← apply, item_stage x rest]
+    congr 1
+    cases st with
+    | MoveItem id =>
+      simp only [applyStep, eff, put, reduceCtorEq, ite_false, PublishStep.MoveItem.injEq]
+      by_cases h : x = id
+      · subst h; cases db.item x <;> simp
+      · have h' : id ≠ x := fun e => h e.symm
+        simp [h, h']
+    | DeleteItem id =>
+      simp only [applyStep, eff, put, reduceCtorEq, ite_false, PublishStep.DeleteItem.injEq]
+      by_cases h : x = id
+      · subst h; simp
+      · have h' : id ≠ x := fun e => h e.symm
+        simp [h, h']
+    | PublishRevision id rev =>
+      simp only [applyStep, eff, put, reduceCtorEq, ite_false]
+      by_cases h : x = id
+      · subst h; cases db.item x <;> simp
+      · simp [h]
+    | _ => rfl
+
+theorem alias_stage (x : Uuid) : ∀ (steps : List PublishStep) (db : Db),
+    ((apply src db steps).alias x).map (·.stage)
+      = steps.foldl (eff src (.MoveAlias x) (.DeleteAlias x)) ((db.alias x).map (·.stage))
+  | [], _ => rfl
+  | st :: rest, db => by
+    rw [List.foldl_cons, apply, List.foldl_cons, ← apply, alias_stage x rest]
+    congr 1
+    cases st with
+    | MoveAlias id =>
+      simp only [applyStep, eff, put, reduceCtorEq, ite_false, PublishStep.MoveAlias.injEq]
+      by_cases h : x = id
+      · subst h; cases db.alias x <;> simp
+      · have h' : id ≠ x := fun e => h e.symm
+        simp [h, h']
+    | DeleteAlias id =>
+      simp only [applyStep, eff, put, reduceCtorEq, ite_false, PublishStep.DeleteAlias.injEq]
+      by_cases h : x = id
+      · subst h; simp
+      · have h' : id ≠ x := fun e => h e.symm
+        simp [h, h']
+    | _ => rfl
+
+theorem link_stage (x : Uuid) : ∀ (steps : List PublishStep) (db : Db),
+    ((apply src db steps).link x).map (·.stage)
+      = steps.foldl (eff src (.MoveMenuLink x) (.DeleteMenuLink x)) ((db.link x).map (·.stage))
+  | [], _ => rfl
+  | st :: rest, db => by
+    rw [List.foldl_cons, apply, List.foldl_cons, ← apply, link_stage x rest]
+    congr 1
+    cases st with
+    | MoveMenuLink id =>
+      simp only [applyStep, eff, put, reduceCtorEq, ite_false, PublishStep.MoveMenuLink.injEq]
+      by_cases h : x = id
+      · subst h; cases db.link x <;> simp
+      · have h' : id ≠ x := fun e => h e.symm
+        simp [h, h']
+    | DeleteMenuLink id =>
+      simp only [applyStep, eff, reduceCtorEq, ite_false, PublishStep.DeleteMenuLink.injEq]
+      by_cases h : x = id
+      · subst h; simp
+      · have h' : id ≠ x := fun e => h e.symm
+        cases db.link x <;> simp [h, h']
+    | _ => rfl
+
+/-- A step changes no column of an alias but its stage. -/
+theorem alias_columns (x : Uuid) : ∀ (steps : List PublishStep) (db : Db) (r : AliasRow),
+    (apply src db steps).alias x = some r →
+    ∃ q, db.alias x = some q ∧ q.alias = r.alias ∧ q.source = r.source ∧ q.tenant = r.tenant
+  | [], _, r, h => ⟨r, h, rfl, rfl, rfl⟩
+  | st :: rest, db, r, h => by
+    rw [apply, List.foldl_cons, ← apply] at h
+    obtain ⟨q, hq, h1, h2, h3⟩ := alias_columns x rest _ r h
+    cases st <;> simp only [applyStep, put] at hq <;> try exact ⟨q, hq, h1, h2, h3⟩
+    · split at hq
+      · cases hq
+      · exact ⟨q, hq, h1, h2, h3⟩
+    · split at hq
+      · rename_i he; subst he
+        obtain ⟨q', hq', rfl⟩ := Option.map_eq_some_iff.mp hq
+        exact ⟨q', hq', h1, h2, h3⟩
+      · exact ⟨q, hq, h1, h2, h3⟩
+
+/-- A step changes no column of a menu link but its stage and its parent. -/
+theorem link_columns (x : Uuid) : ∀ (steps : List PublishStep) (db : Db) (r : LinkRow),
+    (apply src db steps).link x = some r →
+    ∃ q, db.link x = some q ∧ q.path = r.path ∧ q.tenant = r.tenant
+  | [], _, r, h => ⟨r, h, rfl, rfl⟩
+  | st :: rest, db, r, h => by
+    rw [apply, List.foldl_cons, ← apply] at h
+    obtain ⟨q, hq, h1, h2⟩ := link_columns x rest _ r h
+    cases st <;> simp only [applyStep, put] at hq <;> try exact ⟨q, hq, h1, h2⟩
+    all_goals
+      split at hq
+      · first
+        | (cases hq; done)
+        | (rename_i he; subst he
+           obtain ⟨q', hq', rfl⟩ := Option.map_eq_some_iff.mp hq
+           exact ⟨q', hq', h1, h2⟩)
+      · first
+        | exact ⟨q, hq, h1, h2⟩
+        | (obtain ⟨q', hq', rfl⟩ := Option.map_eq_some_iff.mp hq
+           exact ⟨q', hq', h1, h2⟩)
+
+theorem apply_append (db : Db) (a b : List PublishStep) :
+    apply src db (a ++ b) = apply src (apply src db a) b := List.foldl_append
+
+/-- A step that touches no menu link leaves them all as they are. -/
+theorem links_untouched : ∀ (steps : List PublishStep) (db : Db),
+    (∀ st ∈ steps, (∀ x, st ≠ .MoveMenuLink x) ∧ ∀ x, st ≠ .DeleteMenuLink x) →
+    (apply src db steps).link = db.link
+  | [], _, _ => rfl
+  | st :: rest, db, h => by
+    rw [apply, List.foldl_cons, ← apply,
+      links_untouched rest _ fun x hx => h x (List.mem_cons_of_mem _ hx)]
+    have := h st (List.mem_cons_self ..)
+    cases st <;> first | rfl | exact absurd rfl (this.1 _) | exact absurd rfl (this.2 _)
+
+/-- Moves leave every menu link under the parent it had. -/
+theorem parents_unmoved (x : Uuid) : ∀ (steps : List PublishStep) (db : Db),
+    (∀ st ∈ steps, ∀ x, st ≠ .DeleteMenuLink x) →
+    ((apply src db steps).link x).map (·.parent) = (db.link x).map (·.parent)
+  | [], _, _ => rfl
+  | st :: rest, db, h => by
+    rw [apply, List.foldl_cons, ← apply,
+      parents_unmoved x rest _ fun x hx => h x (List.mem_cons_of_mem _ hx)]
+    have := h st (List.mem_cons_self ..)
+    cases st <;> first | rfl | exact absurd rfl (this _) | skip
+    simp only [applyStep, put]
+    split
+    · rename_i he; subst he; cases db.link x <;> rfl
+    · rfl
+
+end Tables
+
+/-! ## What a menu link hangs under once some are deleted -/
+
+/-- `delete_in` on the menu link table: `d` goes, and its children hang under
+its own parent. -/
+def delLink (t : Uuid → Option LinkRow) (d : Uuid) : Uuid → Option LinkRow := fun i =>
+  if i = d then none
+  else (t i).map fun r => { r with parent := handedOn d ((t d).bind (·.parent)) r.parent }
+
+theorem delLink_some {t : Uuid → Option LinkRow} {d i : Uuid} {r : LinkRow}
+    (h : delLink t d i = some r) : i ≠ d ∧ ∃ q, t i = some q
+      ∧ r = { q with parent := handedOn d ((t d).bind (·.parent)) q.parent } := by
+  unfold delLink at h
+  split at h
+  · cases h
+  · rename_i hn
+    obtain ⟨q, hq, rfl⟩ := Option.map_eq_some_iff.mp h
+    exact ⟨hn, q, hq, rfl⟩
+
+/-- `Relation.TransGen` of steps that are themselves chains. -/
+theorem chain_of_chains {α : Type} {R S : α → α → Prop}
+    (h : ∀ a b, R a b → Relation.TransGen S a b) {a b : α} (hr : Relation.TransGen R a b) :
+    Relation.TransGen S a b := by
+  induction hr with
+  | single h1 => exact h _ _ h1
+  | tail _ h1 ih => exact Relation.TransGen.trans ih (h _ _ h1)
+
+theorem up_of_delLink {t : Uuid → Option LinkRow} {d i p : Uuid} (h : Up (delLink t d) i p) :
+    Relation.TransGen (Up t) i p := by
+  obtain ⟨r, hr, hp⟩ := h
+  obtain ⟨_, q, hq, rfl⟩ := delLink_some hr
+  simp only [handedOn] at hp
+  split at hp
+  · rename_i he
+    split at hp
+    · cases hp
+    · cases hd : t d with
+      | none => rw [hd] at hp; cases hp
+      | some u =>
+        rw [hd] at hp
+        exact .tail (.single ⟨q, hq, he⟩) ⟨u, hd, hp⟩
+  · exact .single ⟨q, hq, hp⟩
+
+/-- Deleting a link keeps the menu rules: its children pass to a parent they may
+hang under, and nothing comes to be above itself. -/
+theorem MenuRules.del {t : Uuid → Option LinkRow} (h : MenuRules t) (d : Uuid) :
+    MenuRules (delLink t d) := by
+  constructor
+  · intro i row p hi hp
+    obtain ⟨_, q, hq, rfl⟩ := delLink_some hi
+    have surv : ∀ {u : Uuid} {w : LinkRow}, t u = some w → u ≠ d →
+        ∃ w', delLink t d u = some w' ∧ w'.stage = w.stage := by
+      intro u w hu hne
+      exact ⟨{ w with parent := handedOn d ((t d).bind (·.parent)) w.parent },
+        by unfold delLink; rw [ite_eq_right hne, hu]; rfl, rfl⟩
+    simp only [handedOn] at hp
+    split at hp
+    · rename_i he
+      split at hp
+      · cases hp
+      · rename_i hne
+        cases hd : t d with
+        | none => rw [hd] at hp; cases hp
+        | some u =>
+          rw [hd] at hp hne
+          simp only [Option.bind_some] at hp hne
+          obtain ⟨w, hw, hs⟩ := h.parent i q d hq he
+          rw [hd] at hw; cases hw
+          obtain ⟨v, hv, hs'⟩ := h.parent d u p hd hp
+          obtain ⟨v', hv', hsv⟩ := surv hv (fun e => hne (e ▸ hp))
+          refine ⟨v', hv', ?_⟩
+          rw [hsv]
+          rcases hs' with hs' | hs'
+          · exact .inl hs'
+          · rw [hs']; exact hs
+    · rename_i hne
+      obtain ⟨w, hw, hs⟩ := h.parent i q p hq hp
+      obtain ⟨w', hw', hsw⟩ := surv hw (fun e => hne (e ▸ hp))
+      exact ⟨w', hw', by rw [hsw]; exact hs⟩
+  · exact fun i hl => h.noLoop i (chain_of_chains (fun _ _ => up_of_delLink) hl)
+
+/-- Climbing from `x` past the links in `D` ends at `c`. -/
+inductive Climbs (t : Uuid → Option LinkRow) (D : List Uuid) : Option Uuid → Option Uuid → Prop
+  | top : Climbs t D none none
+  | stop (p : Uuid) : p ∉ D → Climbs t D (some p) (some p)
+  | step (p : Uuid) (row : LinkRow) (c : Option Uuid) : p ∈ D → t p = some row →
+      Climbs t D row.parent c → Climbs t D (some p) c
+
+theorem Climbs.unique {t : Uuid → Option LinkRow} {D : List Uuid} {x a b : Option Uuid}
+    (ha : Climbs t D x a) (hb : Climbs t D x b) : a = b := by
+  induction ha with
+  | top => cases hb; rfl
+  | stop p hp => cases hb with
+    | stop => rfl
+    | step _ _ _ hd => exact absurd hd hp
+  | step p row c hd hr _ ih => cases hb with
+    | stop _ hp => exact absurd hd hp
+    | step _ row' _ _ hr' h' => rw [hr] at hr'; cases hr'; exact ih h'
+
+theorem Climbs.not_mem {t : Uuid → Option LinkRow} {D : List Uuid} {x c : Option Uuid}
+    (h : Climbs t D x c) : ∀ p, c = some p → p ∉ D := by
+  induction h with
+  | top => intro _ e; cases e
+  | stop p hp => intro _ e; cases e; exact hp
+  | step _ _ _ _ _ _ ih => exact ih
+
+theorem climbs_before_delete {t : Uuid → Option LinkRow} {d : Uuid} {D : List Uuid}
+    (rules : MenuRules t) {x c : Option Uuid}
+    (h : Climbs (delLink t d) D x c) : x ≠ some d → Climbs t (d :: D) x c := by
+  have hself : ∀ r, t d = some r → r.parent ≠ some d :=
+    fun r hr hp => rules.noLoop d (.single ⟨r, hr, hp⟩)
+  have hup : (t d).bind (·.parent) ≠ some d := by
+    cases hd : t d with
+    | none => simp
+    | some r => simpa using hself r hd
+  induction h with
+  | top => exact fun _ => .top
+  | stop p hp => exact fun hne => .stop p (by simp only [List.mem_cons, not_or]; exact ⟨fun e => hne (by rw [e]), hp⟩)
+  | step p row c hp hr _ ih =>
+    intro hne
+    obtain ⟨_, q, hq, rfl⟩ := delLink_some hr
+    simp only at ih
+    refine .step p q c (List.mem_cons_of_mem _ hp) hq ?_
+    by_cases he : q.parent = some d
+    · have hh : handedOn d ((t d).bind (·.parent)) q.parent = (t d).bind (·.parent) := by
+        unfold handedOn; rw [ite_eq_left he, ite_eq_right hup]
+      rw [hh] at ih
+      cases hd : t d with
+      | none =>
+        obtain ⟨_, hw, _⟩ := rules.parent p q d hq he
+        rw [hd] at hw; cases hw
+      | some u =>
+        rw [hd] at ih
+        rw [he]
+        refine .step d u c (List.mem_cons_self ..) hd (ih ?_)
+        rw [hd] at hup; exact hup
+    · have hh : handedOn d ((t d).bind (·.parent)) q.parent = q.parent := by
+        unfold handedOn; rw [ite_eq_right he]
+      rw [hh] at ih; exact ih he
+
+/-- What is left of a link once all of `D` are deleted: it hangs where the climb
+past them ends. -/
+theorem parent_after_deletes : ∀ (D : List Uuid) {t : Uuid → Option LinkRow}, MenuRules t →
+    ∀ {i : Uuid} {r : LinkRow}, D.foldl delLink t i = some r →
+    ∃ q, t i = some q ∧ Climbs t D q.parent r.parent
+  | [], t, _, i, r, h => by
+    refine ⟨r, h, ?_⟩
+    cases hp : r.parent with
+    | none => exact .top
+    | some p => exact .stop p (by simp)
+  | d :: D, t, rules, i, r, h => by
+    rw [List.foldl_cons] at h
+    obtain ⟨q', hq', hc⟩ := parent_after_deletes D (rules.del d) h
+    obtain ⟨_, q, hq, rfl⟩ := delLink_some hq'
+    refine ⟨q, hq, ?_⟩
+    simp only at hc
+    have hself : ∀ r, t d = some r → r.parent ≠ some d :=
+      fun r hr hp => rules.noLoop d (.single ⟨r, hr, hp⟩)
+    by_cases he : q.parent = some d
+    · obtain ⟨u, hd, _⟩ := rules.parent i q d hq he
+      have hh : handedOn d ((t d).bind (·.parent)) q.parent = u.parent := by
+        unfold handedOn; rw [ite_eq_left he, hd, Option.bind_some, ite_eq_right (hself u hd)]
+      rw [hh] at hc
+      rw [he]
+      exact .step d u _ (List.mem_cons_self ..) hd (climbs_before_delete rules hc (hself u hd))
+    · have hh : handedOn d ((t d).bind (·.parent)) q.parent = q.parent := by
+        unfold handedOn; rw [ite_eq_right he]
+      rw [hh] at hc; exact climbs_before_delete rules hc he
+
+theorem rules_after_deletes : ∀ (D : List Uuid) {t : Uuid → Option LinkRow}, MenuRules t →
+    MenuRules (D.foldl delLink t)
+  | [], _, h => h
+  | d :: D, _, h => rules_after_deletes D (h.del d)
+
+theorem links_after_deletes (src : Uuid) : ∀ (D : List Uuid) (db : Db),
+    (apply src db (D.map .DeleteMenuLink)).link = D.foldl delLink db.link
+  | [], _ => rfl
+  | d :: D, db => by
+    rw [List.map_cons, apply, List.foldl_cons, ← apply, links_after_deletes src D]; rfl
+
+/-! ## The plan's climb is the one the deletes make -/
+
+/-- What the climb of the plan says of where a link will hang. -/
+def AboveIs (t : Uuid → Option LinkRow) (D : List Uuid) (x : Option Uuid) : Above → Prop
+  | .Top => Climbs t D x none
+  | .Live => ∃ p row, Climbs t D x (some p) ∧ t p = some row ∧ row.stage = LIVE_STAGE_ID
+  | .Staged p => Climbs t D x (some p)
+  | .Elsewhere _ => True
+
+theorem AboveIs.step {t : Uuid → Option LinkRow} {D : List Uuid} {p : Uuid} {row : LinkRow}
+    (hp : p ∈ D) (hr : t p = some row) : ∀ {a : Above}, AboveIs t D row.parent a →
+    AboveIs t D (some p) a
+  | .Top, h => Climbs.step p row _ hp hr h
+  | .Live, ⟨q, w, h, h'⟩ => ⟨q, w, Climbs.step p row _ hp hr h, h'⟩
+  | .Staged _, h => Climbs.step p row _ hp hr h
+  | .Elsewhere _, _ => trivial
+
+/-- The climb is right, and one round per link is enough of them: each round
+passes another link, as none is above itself. -/
+theorem climb_is_right {db : Db} {s : PublishSnapshot} (hr : Reads db s) (rules : MenuRules db.link)
+    (gone : List Uuid) : ∀ (n : Nat) (x : Option Uuid) (seen : List Uuid), seen.Nodup →
+    (∀ y ∈ seen, y ∈ s.menu_links.map (·.id) ++ s.parents.map (·.id)) →
+    (∀ y ∈ seen, ∀ p, x = some p → Relation.TransGen (Up db.link) y p) →
+    s.menu_links.length + s.parents.length + 1 ≤ seen.length + n →
+    AboveIs db.link gone x (climb s gone n x)
+  | 0, x, seen, hnd, hsub, _, hlen => by
+    have := length_le_of_nodup _ _ hnd hsub
+    simp only [List.length_append, List.length_map] at this
+    omega
+  | n + 1, none, _, _, _, _, _ => .top
+  | n + 1, some id, seen, hnd, hsub, habove, hlen => by
+    have next : ∀ {row : LinkRow}, db.link id = some row →
+        id ∈ s.menu_links.map (·.id) ++ s.parents.map (·.id) →
+        AboveIs db.link gone row.parent (climb s gone n row.parent) := by
+      intro row hrow hin
+      refine climb_is_right hr rules gone n row.parent (id :: seen) ?_ ?_ ?_ ?_
+      · exact List.nodup_cons.mpr
+          ⟨fun hm => rules.noLoop id (habove id hm id rfl), hnd⟩
+      · intro y hy
+        rcases List.mem_cons.mp hy with rfl | hy
+        · exact hin
+        · exact hsub y hy
+      · intro y hy p hp
+        rcases List.mem_cons.mp hy with rfl | hy
+        · exact .single ⟨row, hrow, hp⟩
+        · exact .tail (habove y hy id rfl) ⟨row, hrow, hp⟩
+      · simp only [List.length_cons]; omega
+    unfold climb
+    split
+    · rename_i row hrow
+      obtain ⟨hm, hid⟩ := staged_link_some hrow
+      have hdb := hr.links row hm
+      rw [hid] at hdb
+      split
+      · rename_i hg
+        exact .step (List.contains_iff_mem.mp hg) hdb
+          (next hdb (by simp only [List.mem_append, List.mem_map]; exact .inl ⟨row, hm, hid⟩))
+      · rename_i hg; exact .stop id fun h => hg (List.contains_iff_mem.mpr h)
+    · rename_i row _ hrow
+      have hm := lastWhere_some hrow
+      have hid : row.id = id := by simpa using hm.2
+      obtain ⟨w, hw, hp, hlive⟩ := hr.parents row hm.1
+      rw [hid] at hw
+      split
+      · rename_i hg
+        rw [← hp]
+        exact .step (List.contains_iff_mem.mp hg) hw
+          (next hw (by simp only [List.mem_append, List.mem_map]; exact .inr ⟨row, hm.1, hid⟩))
+      · rename_i hg
+        split
+        · rename_i hl
+          exact ⟨id, w, .stop id fun h => hg (List.contains_iff_mem.mpr h), hw, hlive hl⟩
+        · trivial
+    · trivial
+
+theorem above_is_right {db : Db} {s : PublishSnapshot} (hr : Reads db s) (rules : MenuRules db.link)
+    (gone : List Uuid) (l : StagedMenuLink) : AboveIs db.link gone l.parent (above s gone l) :=
+  climb_is_right hr rules gone _ _ [] List.nodup_nil (by simp) (by simp) (by simp)
+
+/-! ## The phases, for a run that has reached a step -/
+
+/-- Everything `st` refers to is there: a revision's item is on Live; an alias
+is there, and the item it leads to is on Live; a menu link is there, the item
+its path names is on Live, no alias of its path still waits on the stage, and
+it hangs at the top level or under a link on Live. The other steps refer to
+nothing but the row they write. -/
+def Satisfied (src : Uuid) (db : Db) : PublishStep → Prop
+  | .PublishRevision item _ => ItemLive db item
+  | .MoveAlias id => ∃ row, db.alias id = some row ∧ PathLive db row.source
+  | .MoveMenuLink id => ∃ row, db.link id = some row ∧ PathLive db row.path
+      ∧ (∀ a w, db.alias a = some w → w.alias = row.path → w.stage ≠ src)
+      ∧ ∀ p, row.parent = some p → LinkLive db p
+  | _ => True
+
+section Plan
+variable {db : Db} {s : PublishSnapshot} {r : ConflictResolution}
+
+theorem item_steps_only {st : PublishStep} (h : st ∈ (itemsOf s r).steps) :
+    (∃ x, st = .MoveItem x) ∨ (∃ x v, st = .PublishRevision x v) ∨ ∃ x, st = .DeleteItem x := by
+  rcases mem_items_steps.mp h with ⟨x, _, rfl⟩ | ⟨p, _, _, rfl⟩ | ⟨x, _, rfl⟩
+  · exact .inl ⟨x, rfl⟩
+  · exact .inr (.inl ⟨_, _, rfl⟩)
+  · exact .inr (.inr ⟨x, rfl⟩)
+
+/-- An item the plan takes to be on Live afterwards is, once the items phase
+has run. -/
+theorem live_after_is_live (hr : Reads db s) {x : Uuid}
+    (h : live_after s (itemsOf s r) x = true) {rest : List PublishStep}
+    (hrest : .DeleteItem x ∉ rest) :
+    ItemLive (apply s.stage_id db ((itemsOf s r).steps ++ rest)) x := by
+  unfold live_after at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, List.any_eq_true, beq_iff_eq, List.contains_iff_mem,
+    Bool.not_eq_true', ← Bool.not_eq_true] at h
+  obtain ⟨h, hd⟩ := h
+  have hd' : .DeleteItem x ∉ (itemsOf s r).steps ++ rest := by
+    rw [List.mem_append, not_or]
+    refine ⟨fun hm => ?_, hrest⟩
+    rcases mem_items_steps.mp hm with ⟨_, _, e⟩ | ⟨_, _, _, e⟩ | ⟨y, hy, e⟩ <;> cases e
+    exact hd hy
+  unfold ItemLive
+  rw [item_stage]
+  rcases h with ⟨i, hi, rfl⟩ | h
+  · rw [hr.liveItems i hi]; exact eff_keep hd'
+  · obtain ⟨i, hi, rfl⟩ := (mem_moved_items.mp h).1
+    rw [hr.items i hi]
+    exact eff_moved hd' (List.mem_append_left _ (mem_items_steps.mpr (.inl ⟨_, h, rfl⟩)))
+
+theorem fate_none {k : List Key} {items : ItemsPlan} {path : String}
+    (h : item_fate s k items path = none) : ∀ x, item_of_path path = some x →
+    live_after s items x = true := by
+  intro x hx
+  unfold item_fate at h; rw [hx] at h; dsimp only at h
+  split at h
+  · cases h
+  · split at h
+    · assumption
+    · cases h
+
+theorem alias_fate_none {k : List Key} {items : ItemsPlan} {a : StagedAlias}
+    (h : alias_fate s k items a = none) : item_fate s k items a.source = none := by
+  unfold alias_fate at h
+  split at h
+  · cases h
+  · exact h
+
+theorem link_fate_none {k : List Key} {items : ItemsPlan} {gone : List Uuid} {l : StagedMenuLink}
+    (h : menu_link_fate s k items gone l = none) :
+    item_fate s k items l.path = none ∧ unmoved_alias s k items gone l.path = none := by
+  unfold menu_link_fate at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · exact ⟨h, by assumption⟩
+
+/-- Every alias of a moving link's path that the plan leaves moves too. -/
+theorem unmoved_none {k : List Key} {items : ItemsPlan} {gone : List Uuid} {path : String}
+    (h : unmoved_alias s k items gone path = none) {a : StagedAlias} (ha : a ∈ s.aliases)
+    (hg : a.id ∉ gone) (hp : a.alias = path) : alias_fate s k items a = none := by
+  have hin : alias_fate s k items a ∈ ((left_aliases s gone).filter fun b => b.alias == path).map
+      (alias_fate s k items) := by
+    refine List.mem_map.mpr ⟨a, ?_, rfl⟩
+    simp only [left_aliases, List.mem_filter, Bool.not_eq_true', ← Bool.not_eq_true,
+      List.contains_iff_mem, beq_iff_eq]
+    exact ⟨⟨ha, hg⟩, hp⟩
+  unfold unmoved_alias at h
+  simp only at h
+  split at h
+  · cases h
+  · rename_i h1
+    split at h
+    · cases h
+    · rename_i h2
+      cases hf : alias_fate s k items a with
+      | none => rfl
+      | some f =>
+        rw [hf] at hin
+        cases f
+        · exact absurd (List.contains_iff_mem.mpr hin) h2
+        · exact absurd (List.contains_iff_mem.mpr hin) h1
+
+/-- The deleted aliases, deleted links, and moved aliases and links of the plan. -/
+abbrev AD (s : PublishSnapshot) (r : ConflictResolution) :=
+  deleted_aliases s (unwritten s r) (deleted_items s (unwritten s r))
+@[inherit_doc AD] abbrev LD (s : PublishSnapshot) (r : ConflictResolution) :=
+  deleted_links s (unwritten s r) (deleted_items s (unwritten s r))
+@[inherit_doc AD] abbrev AM (s : PublishSnapshot) (r : ConflictResolution) :=
+  movedAliases s (unwritten s r) (itemsOf s r)
+@[inherit_doc AD] abbrev LM (s : PublishSnapshot) (r : ConflictResolution) :=
+  movedLinks s (unwritten s r) (itemsOf s r)
+
+theorem dependents_eq (s : PublishSnapshot) (r : ConflictResolution) :
+    (dependentsOf s r).steps = (AD s r).map .DeleteAlias ++ ((LD s r).map .DeleteMenuLink
+      ++ ((AM s r).map .MoveAlias ++ ((LM s r).map .MoveMenuLink ++ discards s))) := by
+  rw [dependentsOf, dependents_steps_eq]; rfl
+
+theorem moving_link_satisfied (hr : Reads db s) (rules : MenuRules db.link) {id : Uuid}
+    {pre post : List Uuid} (hsplit : LM s r = pre ++ id :: post) :
+    Satisfied s.stage_id (apply s.stage_id db ((itemsOf s r).steps ++ ((AD s r).map .DeleteAlias
+      ++ ((LD s r).map .DeleteMenuLink ++ ((AM s r).map .MoveAlias
+        ++ pre.map .MoveMenuLink))))) (.MoveMenuLink id) := by
+  have hin : id ∈ LM s r := by rw [hsplit]; simp
+  obtain ⟨l, hl, rfl, hnd, hf⟩ := mem_movedLinks hin
+  obtain ⟨hf1, hf2⟩ := link_fate_none hf
+  have hdb := hr.links l hl
+  -- the row survives, under the parent the climb finds
+  generalize hsteps : (itemsOf s r).steps ++ ((AD s r).map .DeleteAlias
+      ++ ((LD s r).map .DeleteMenuLink ++ ((AM s r).map .MoveAlias
+        ++ pre.map PublishStep.MoveMenuLink))) = steps
+  have hnodel : .DeleteMenuLink l.id ∉ steps := by
+    rw [← hsteps]
+    simp only [List.mem_append, List.mem_map, not_or]
+    refine ⟨fun h => ?_, by simp, ?_, by simp, by simp⟩
+    · rcases item_steps_only h with ⟨_, e⟩ | ⟨_, _, e⟩ | ⟨_, e⟩ <;> cases e
+    · rintro ⟨y, hy, e⟩; cases e; exact hnd hy
+  have hst : ∃ t, ((apply s.stage_id db steps).link l.id).map (·.stage) = some t := by
+    rw [link_stage, hdb]
+    by_cases hm : .MoveMenuLink l.id ∈ steps
+    · exact ⟨_, eff_moved hnodel hm⟩
+    · refine ⟨s.stage_id, ?_⟩
+      have : ∀ (xs : List PublishStep), .DeleteMenuLink l.id ∉ xs → .MoveMenuLink l.id ∉ xs →
+          xs.foldl (eff s.stage_id (.MoveMenuLink l.id) (.DeleteMenuLink l.id)) (some s.stage_id)
+            = some s.stage_id := by
+        intro xs
+        induction xs with
+        | nil => intros; rfl
+        | cons y ys ih =>
+          intro h1 h2
+          simp only [List.mem_cons, not_or] at h1 h2
+          have : eff s.stage_id (.MoveMenuLink l.id) (.DeleteMenuLink l.id) (some s.stage_id) y
+              = some s.stage_id := by
+            unfold eff
+            rw [ite_eq_right (fun e => h1.1 e.symm), ite_eq_right (fun e => h2.1 e.symm)]
+          rw [List.foldl_cons, this]; exact ih h1.2 h2.2
+      exact this steps hnodel hm
+  obtain ⟨_, hst⟩ := hst
+  obtain ⟨row, hrow, _⟩ := Option.map_eq_some_iff.mp hst
+  obtain ⟨q, hq, hpath, _⟩ := link_columns _ _ _ _ _ hrow
+  rw [hdb] at hq; cases hq
+  simp only at hpath
+  refine ⟨row, hrow, ?_, ?_, ?_⟩
+  · intro x hx
+    rw [← hpath] at hx
+    rw [← hsteps]
+    refine live_after_is_live hr (fate_none hf1 x hx) ?_
+    simp
+  · intro a w ha hw hstage
+    have h1 : ((apply s.stage_id db steps).alias a).map (·.stage) = some s.stage_id := by
+      rw [ha]; simp [hstage]
+    rw [alias_stage] at h1
+    obtain ⟨hdel, h2⟩ := eff_after h1
+    rcases h2 with ⟨h2, h3⟩ | ⟨_, _, h3⟩
+    · obtain ⟨row', hrow', hs'⟩ := Option.map_eq_some_iff.mp h2
+      obtain ⟨b, hb, rfl⟩ := hr.allAliases a row' hrow' hs'
+      obtain ⟨q', hq', ha', _⟩ := alias_columns _ _ _ _ _ ha
+      rw [hr.aliases b hb] at hq'; cases hq'
+      simp only at ha'
+      have hng : b.id ∉ AD s r := fun hm => hdel (by
+        rw [← hsteps]; simp only [List.mem_append, List.mem_map]
+        exact .inr (.inl ⟨_, hm, rfl⟩))
+      have hfa := unmoved_none hf2 hb hng (by rw [ha', hw, hpath])
+      have hmv : .MoveAlias b.id ∈ steps := by
+        rw [← hsteps]; simp only [List.mem_append, List.mem_map]
+        exact .inr (.inr (.inr (.inl ⟨_, mem_movedAliases.mpr ⟨b, hb, rfl, hng, hfa⟩, rfl⟩)))
+      rcases h3 hmv with h3 | h3
+      · exact hr.notLive h3
+      · exact h3 rfl
+    · exact hr.notLive h3
+  · intro p hp
+    -- the parent after the deletes is where the climb ends
+    have hlinks : (apply s.stage_id db ((itemsOf s r).steps ++ ((AD s r).map .DeleteAlias
+        ++ (LD s r).map .DeleteMenuLink))).link = (LD s r).foldl delLink db.link := by
+      rw [apply_append, apply_append, links_after_deletes, links_untouched, links_untouched]
+      · intro st h
+        rcases item_steps_only h with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ | ⟨_, rfl⟩ <;> simp
+      · intro st h
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp h; simp
+    have hsteps' : steps = ((itemsOf s r).steps ++ ((AD s r).map .DeleteAlias
+        ++ (LD s r).map .DeleteMenuLink)) ++ ((AM s r).map .MoveAlias
+          ++ pre.map PublishStep.MoveMenuLink) := by
+      rw [← hsteps]; simp only [List.append_assoc]
+    have hpar : ((apply s.stage_id db steps).link l.id).map (·.parent)
+        = (((LD s r).foldl delLink db.link) l.id).map (·.parent) := by
+      rw [hsteps', apply_append, parents_unmoved, hlinks]
+      intro st h x e
+      rw [e] at h
+      simp at h
+    rw [hrow, Option.map_some, hp] at hpar
+    obtain ⟨w, hw, hwp⟩ := Option.map_eq_some_iff.mp hpar.symm
+    obtain ⟨q', hq', hc⟩ := parent_after_deletes _ rules hw
+    rw [hdb] at hq'; cases hq'
+    rw [hwp] at hc
+    simp only at hc
+    have hpD : p ∉ LD s r := hc.not_mem p rfl
+    have hpdel : .DeleteMenuLink p ∉ steps := by
+      rw [← hsteps]
+      simp only [List.mem_append, List.mem_map, not_or]
+      refine ⟨fun h => ?_, by simp, ?_, by simp, by simp⟩
+      · rcases item_steps_only h with ⟨_, e⟩ | ⟨_, _, e⟩ | ⟨_, e⟩ <;> cases e
+      · rintro ⟨y, hy, e⟩; cases e; exact hpD hy
+    have hcm := movedLinks_order hsplit
+    have habove := above_is_right hr rules (LD s r) l
+    unfold can_move at hcm
+    rw [staged_link_of (fun a ha b hb e => by
+      have h1 := hr.links a ha; have h2 := hr.links b hb
+      rw [e, h2] at h1
+      obtain ⟨_, _, _, _⟩ := a; obtain ⟨_, _, _, _⟩ := b
+      simp only [Option.some.injEq, LinkRow.mk.injEq] at h1 e ⊢
+      simp_all) hl] at hcm
+    simp only at hcm
+    unfold LinkLive
+    rw [link_stage]
+    have hg : (itemsOf s r).deleted = deleted_items s (unwritten s r) := rfl
+    rw [hg] at hcm
+    cases hab : above s (LD s r) l with
+    | Top => rw [hab] at habove; exact absurd (habove.unique hc) (by simp)
+    | Live =>
+      rw [hab] at habove
+      obtain ⟨p', w', h1, h2, h3⟩ := habove
+      have := h1.unique hc; cases this
+      rw [h2, Option.map_some, h3]; exact eff_keep hpdel
+    | Staged p' =>
+      rw [hab] at habove hcm
+      have := habove.unique hc; cases this
+      have hmem : p ∈ pre := List.contains_iff_mem.mp hcm
+      obtain ⟨m, hm, rfl, _⟩ := mem_movedLinks (s := s) (id := p)
+        (show p ∈ LM s r by rw [hsplit]; exact List.mem_append_left _ hmem)
+      rw [hr.links m hm]
+      refine eff_moved hpdel ?_
+      rw [← hsteps]; simp only [List.mem_append, List.mem_map]
+      exact .inr (.inr (.inr (.inr ⟨_, hmem, rfl⟩)))
+    | Elsewhere _ => rw [hab] at hcm; cases hcm
+
+end Plan
+
+end Trovato.StagePublish
