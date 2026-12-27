@@ -992,6 +992,55 @@ fn on_a_site_host_network_rows_are_read_but_never_written() {
 
 // ── The in tree plugins ────────────────────────────────────────────────
 
+/// What enabling `trovato_spam` runs.
+const SPAM_MIGRATION: &str =
+    include_str!("../../../plugins/trovato_spam/migrations/001_system_moderates_comments.sql");
+
+/// Enabling `trovato_spam` while a site is being deleted grants nothing to the
+/// role that goes with it, and does not fail on it.
+#[test]
+fn enabling_spam_leaves_out_a_role_that_is_being_deleted() {
+    run_test(async {
+        let app = host_app();
+        let (a, _, _) = two_sites(app).await;
+        let mut deleting = app.db.begin().await.unwrap();
+        let (pid, gone): (i32, Uuid) = sqlx::query_as(
+            "DELETE FROM roles WHERE tenant_id = $1 AND machine_name = 'system' \
+             RETURNING pg_backend_pid(), id",
+        )
+        .bind(a.id)
+        .fetch_one(&mut *deleting)
+        .await
+        .expect("delete the site's role");
+        let db = app.db.clone();
+        let enabling =
+            tokio::spawn(async move { sqlx::raw_sql(SPAM_MIGRATION).execute(&db).await });
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            if waits {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        deleting.commit().await.unwrap();
+        enabling.await.unwrap().expect("the plugin's migration");
+        let granted: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM role_permissions WHERE role_id = $1")
+                .bind(gone)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(granted, 0);
+    });
+}
+
 /// `trovato_spam`'s verdict, a save of the item service by the site's `system`
 /// account that names the revision it read, lands on A's comment on A's host,
 /// and there it can neither read nor save B's.
@@ -1001,12 +1050,10 @@ fn spams_verdict_works_on_a_site_host_and_touches_only_that_site() {
         let app = host_app();
         // What enabling the plugin runs, for the sites of the test too.
         let (a, b, author) = two_sites(app).await;
-        sqlx::raw_sql(include_str!(
-            "../../../plugins/trovato_spam/migrations/001_system_moderates_comments.sql"
-        ))
-        .execute(&app.db)
-        .await
-        .expect("the plugin's migration");
+        sqlx::raw_sql(SPAM_MIGRATION)
+            .execute(&app.db)
+            .await
+            .expect("the plugin's migration");
         app.state.permissions().invalidate_all();
         let title = format!("bg54a spam {}", Uuid::now_v7().simple());
         let item_a = item_on(app, a.id, &title, author).await;
