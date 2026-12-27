@@ -354,7 +354,11 @@ fn settings_round_trip_and_are_gated() {
                     .await
                     .expect("remove test 404 settings");
             }
-            app.state.not_found_log().reload_settings(&app.db).await;
+            app.state
+                .not_found_log()
+                .reload_settings(&app.db)
+                .await
+                .expect("reload the restored settings");
         });
         let (_, cookies) = user_holding(app, "b306settingsadmin", &["administer site"]).await;
 
@@ -412,6 +416,66 @@ fn settings_round_trip_and_are_gated() {
             )
             .await;
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    });
+}
+
+/// A reload that cannot read keeps the settings in use, and does not keep an
+/// older reload that can from putting in what it read.
+#[test]
+fn a_failed_reload_never_replaces_the_settings() {
+    run_test(async {
+        let app = shared_app().await;
+        let settings = |days| not_found_log::NotFoundLogSettings {
+            enabled: false,
+            retention_days: days,
+            max_rows: 7,
+            ignore: vec!["mine".to_string()],
+        };
+        let log = std::sync::Arc::new(not_found_log::NotFoundLogState::new(settings(11)));
+        let away = sqlx::PgPool::connect_lazy_with((*app.db.connect_options()).clone());
+        away.close().await;
+        assert!(log.reload_settings(&away).await.is_err());
+        assert_eq!(*log.settings(), settings(11));
+
+        // This pool's connection has a `site_config` of its own, so nobody
+        // else's settings change, and is held before the reload reads it.
+        let (held, release) = (
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        );
+        let hold = (held.clone(), release.clone());
+        let stored = settings(22).to_value();
+        let slow = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(move |connection, _| {
+                let ((held, release), stored) = (hold.clone(), stored.clone());
+                Box::pin(async move {
+                    sqlx::query(
+                        "CREATE TEMP TABLE site_config AS \
+                         SELECT $1::text AS key, $2::jsonb AS value, $3::uuid AS tenant_id",
+                    )
+                    .bind(not_found_log::SETTINGS_KEY)
+                    .bind(stored)
+                    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+                    .execute(&mut *connection)
+                    .await?;
+                    held.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+            })
+            .connect_lazy_with((*app.db.connect_options()).clone());
+        let older = tokio::spawn({
+            let (log, slow) = (log.clone(), slow.clone());
+            async move { log.reload_settings(&slow).await }
+        });
+        held.notified().await;
+        assert!(log.reload_settings(&away).await.is_err());
+        assert_eq!(*log.settings(), settings(11));
+        release.notify_one();
+        older.await.expect("join").expect("the older reload");
+        slow.close().await;
+        assert_eq!(*log.settings(), settings(22));
     });
 }
 

@@ -14,6 +14,7 @@ use sea_query::{Alias, Expr, Query};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::cache::reload::ReloadOrder;
 use crate::gather::{JoinableTable, RowScope, register_joinable_table};
 
 /// The default maximum of a `stars` kind.
@@ -387,13 +388,23 @@ pub async fn find(pool: &PgPool, name: &str) -> Result<Option<VoteKind>> {
 }
 
 /// Load the stored kinds into the registry and refresh the gather tables.
+/// Of two reloads at once the one begun last wins.
 pub async fn reload(pool: &PgPool) -> Result<()> {
-    let kinds = list(pool).await?;
-    let map: Registry = kinds
-        .into_iter()
-        .map(|k| (k.name.clone(), Arc::new(k)))
-        .collect();
-    *REGISTRY.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
+    static ORDER: ReloadOrder = ReloadOrder::new();
+    let read = async {
+        let kinds = list(pool).await?.into_iter();
+        Ok::<Arc<Registry>, anyhow::Error>(Arc::new(
+            kinds.map(|k| (k.name.clone(), Arc::new(k))).collect(),
+        ))
+    };
+    ORDER
+        .run(read, |kinds| {
+            std::mem::replace(
+                &mut *REGISTRY.write().unwrap_or_else(|e| e.into_inner()),
+                kinds,
+            )
+        })
+        .await?;
     register_gather_tables();
     Ok(())
 }

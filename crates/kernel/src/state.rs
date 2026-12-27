@@ -543,7 +543,10 @@ impl AppState {
         )?;
         let files = Arc::new(
             FileService::new(db.clone(), file_storage)
-                .with_upload_ceiling(config.runtime.upload_max_file_size),
+                .with_upload_ceiling(config.runtime.upload_max_file_size)
+                .with_hosted(
+                    config.runtime.tenant_resolution == crate::middleware::TenantResolution::Host,
+                ),
         );
 
         let direct_storage = Arc::new(
@@ -2330,7 +2333,10 @@ impl AppState {
                 services::ai_profile::invalidate();
                 services::mail_worker::forget_senders();
                 self.clear_site_config_caches();
-                self.not_found_log().reload_settings(self.db()).await;
+                if let Err(e) = self.not_found_log().reload_settings(self.db()).await {
+                    warn!(error = %e, "failed to reload the 404 log settings after a bump");
+                    return false;
+                }
             }
             CacheKind::Themes => {
                 // A failed read keeps the map in use; retried next poll.

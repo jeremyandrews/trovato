@@ -120,6 +120,8 @@ async fn put_file(app: &TestApp, id: Uuid, filename: &str, mime: &str, data: Vec
             filemime: mime.to_string(),
             alt_text: (!alt.is_empty()).then(|| alt.to_string()),
             path: String::new(),
+            uri: None,
+            public_path: None,
             data: Some(data),
         }))
         .await
