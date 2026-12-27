@@ -54,6 +54,51 @@ SELECT format FROM text_format WHERE format IN ('ai', 'stages')
 UNION ALL SELECT format FROM site_text_format WHERE format IN ('ai', 'stages');
 ```
 
+## Every item's words have a version
+
+**Who this affects:** a site that imported items with `trovato config import`
+or the admin import screen, and any site with items that something wrote
+without a version. There is no downtime and nothing has to be done first.
+
+**What changed:** an import used to overwrite an item without keeping what it
+replaced, unless the item's type is moderated. It now writes a version for every
+item it creates or changes. The upgrade gives a version, once, to every item
+whose title or fields are not those of its current version, or that has no
+version. An old upgrade that rewrote field values, and a scheduled publication
+that cleared its date, left such items too. The new version holds the words
+that are on the page now, and its log line says that they had no version. Older
+versions stay. No page, address, date or author of an item changes.
+
+**What you may notice:**
+
+- An item's history has one more entry, dated the day of the upgrade. With a
+  draft waiting, it is dated just before the draft, which still waits.
+- A stage with a change to such an item reports a conflict when you publish it.
+  Live did change after the stage took its copy, and publishing would have
+  overwritten it without a word. Compare the two and choose.
+
+**Before you upgrade,** count the items it will reach:
+
+```sql
+SELECT count(*) FROM item i
+LEFT JOIN item_revision r ON r.id = i.current_revision_id
+WHERE r.id IS NULL OR r.title <> i.title OR r.fields IS DISTINCT FROM i.fields;
+```
+
+The site is served meanwhile. On a database of 200,000 items, 100,000 of which
+needed a version, it took 38 seconds. It works through 10,000 items at a time
+and commits each batch, so saving an item can wait a few seconds for its batch.
+If it is interrupted, start the upgrade again and it goes on where it stopped.
+
+**After you upgrade,** if a server of the old version ran a config import while
+the upgrade was running, or after it, give its items their versions with the
+command below. It is safe to run at any time, and does nothing when there is
+nothing to do.
+
+```sql
+CALL versions_for_item_words(10000);
+```
+
 ## Site owners administer their site, and creating content is per type
 
 **Who this affects:** every install with a role that holds `create content`, and

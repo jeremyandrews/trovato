@@ -2,11 +2,11 @@
 //! Install pages exist on the install only (BG102).
 //!
 //! A page whose data or setting belongs to the whole install (the system
-//! log, the AI providers, the plugin list) is served on a single site and on
+//! log, the scheduled tasks, the plugin list) is served on a single site and on
 //! the network host, and answers the not found page on a Site's own host,
 //! even to an administrator signed in there; it is absent from the Site's
 //! sidebar, dashboard and admin search too. A page that belongs to the Site
-//! (content) is served on all three.
+//! (content, and since B607 its AI settings) is served on all three.
 //!
 //! Requires Postgres + Redis. Builds its own `host` mode app, once for every
 //! test in this file, and a single site app.
@@ -24,11 +24,17 @@ const NETWORK_HOST: &str = "network.bg102-install-test.invalid";
 const BASE_DOMAIN: &str = "bg102-install-test.invalid";
 const PASSWORD: &str = "test-password-123";
 
-/// Three install pages: the system log, the AI providers, the plugin list.
+/// Three install pages: the system log, the scheduled tasks, the plugin list.
 const INSTALL_PAGES: [&str; 3] = [
     "/admin/reports/log",
-    "/admin/system/ai-providers",
+    "/admin/reports/cron",
     "/admin/plugins",
+];
+/// The AI settings, each site's own (B607).
+const AI_PAGES: [&str; 3] = [
+    "/admin/system/ai-providers",
+    "/admin/system/ai-chat",
+    "/admin/system/ai",
 ];
 /// A page that belongs to the Site it is opened on.
 const SITE_PAGE: &str = "/admin/content";
@@ -266,21 +272,23 @@ fn install_pages_answer_not_found_on_a_site_and_serve_on_the_install() {
                 "a single site: {path}"
             );
         }
-        assert_eq!(
-            get(app, &site, &on_site, SITE_PAGE).await.0,
-            StatusCode::OK,
-            "a Site's host: {SITE_PAGE}"
-        );
-        assert_eq!(
-            get(app, NETWORK_HOST, &on_network, SITE_PAGE).await.0,
-            StatusCode::OK,
-            "the network host: {SITE_PAGE}"
-        );
-        assert_eq!(
-            get(single, "localhost", &on_single, SITE_PAGE).await.0,
-            StatusCode::OK,
-            "a single site: {SITE_PAGE}"
-        );
+        for path in [SITE_PAGE].into_iter().chain(AI_PAGES) {
+            assert_eq!(
+                get(app, &site, &on_site, path).await.0,
+                StatusCode::OK,
+                "a Site's host: {path}"
+            );
+            assert_eq!(
+                get(app, NETWORK_HOST, &on_network, path).await.0,
+                StatusCode::OK,
+                "the network host: {path}"
+            );
+            assert_eq!(
+                get(single, "localhost", &on_single, path).await.0,
+                StatusCode::OK,
+                "a single site: {path}"
+            );
+        }
     });
 }
 
@@ -311,15 +319,17 @@ fn install_pages_are_listed_on_the_install_only() {
                 "a Site's dashboard names {path}"
             );
         }
-        assert!(
-            site_sidebar.iter().any(|l| l == SITE_PAGE),
-            "a Site's sidebar keeps {SITE_PAGE}"
-        );
+        for path in [SITE_PAGE].into_iter().chain(AI_PAGES) {
+            assert!(
+                site_sidebar.iter().any(|l| l == path),
+                "a Site's sidebar keeps {path}"
+            );
+        }
         // Each search for an install page by its title finds nothing of the
         // install's on a Site, and finds the page on the network host.
         for (q, page) in [
             ("log", "/admin/reports/log"),
-            ("providers", "/admin/system/ai-providers"),
+            ("cron", "/admin/reports/cron"),
             ("plugins", "/admin/plugins"),
         ] {
             let found = search(app, &site, &on_site, q).await;
@@ -339,9 +349,9 @@ fn install_pages_are_listed_on_the_install_only() {
             "a Site's admin search finds {SITE_PAGE}"
         );
         // Nor does the line under the dashboard's heading lead to the AI
-        // switch, an install page, where it does not exist.
+        // switch of a Site that has no provider to switch.
         assert!(
-            !listed(&site_dashboard, "/admin/system/ai"),
+            !listed(&without_sidebar(&site_dashboard), "/admin/system/ai"),
             "a Site's dashboard leads to the AI switch"
         );
         let (network_dashboard, _) = dashboard(app, NETWORK_HOST, &on_network).await;
@@ -475,10 +485,10 @@ fn a_sites_accessibility_total_counts_its_own_content_only() {
     });
 }
 
-/// The tile editor's note on the chat tile leads to the AI chat page where
-/// that page exists, and nowhere on a Site's host.
+/// The tile editor's note on the chat tile leads to the AI chat page, which a
+/// Site has of its own (B607).
 #[test]
-fn the_chat_tile_note_links_only_where_ai_chat_exists() {
+fn the_chat_tile_note_links_to_the_sites_own_ai_chat() {
     run_test(async {
         let app = host_app();
         let site = seed_site(app, "bg102-f").await;
@@ -493,7 +503,7 @@ fn the_chat_tile_note_links_only_where_ai_chat_exists() {
             html.contains("The chat widget will be rendered in this region."),
             "the chat note is on the form"
         );
-        assert!(!without_sidebar(&html).contains(link), "a Site's tile form");
+        assert!(without_sidebar(&html).contains(link), "a Site's tile form");
         let (status, html) =
             get(app, NETWORK_HOST, &on_network, "/admin/structure/tiles/add").await;
         assert_eq!(status, StatusCode::OK);

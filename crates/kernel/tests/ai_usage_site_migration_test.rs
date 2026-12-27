@@ -19,7 +19,7 @@ use sqlx::migrate::Migrator;
 use trovato_test_utils::ScratchDb;
 
 /// The version of the migration under test.
-const MINE: i64 = 20261231230207;
+const MINE: i64 = 20270101000256;
 const NETWORK: &str = "0193a5a0-0001-7000-8000-000000000001";
 const SITE: &str = "11111111-0000-7000-8000-00000000b607";
 /// An account, a role and a visitor of the network, and the same of the site.
