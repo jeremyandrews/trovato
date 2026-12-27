@@ -305,7 +305,7 @@ impl AssistantService {
 
     /// Load the configuration, clamped. An absent key is the default config.
     pub async fn load_config(&self) -> Result<AssistantConfig> {
-        let value = SiteConfig::get(&self.db, CONFIG_KEY)
+        let value = SiteConfig::get_own_here(&self.db, CONFIG_KEY)
             .await
             .context("failed to read ai_assistant_config")?;
         let mut config = match value {
@@ -323,7 +323,7 @@ impl AssistantService {
         config.clamp();
         let value =
             serde_json::to_value(&config).context("failed to serialize ai_assistant_config")?;
-        SiteConfig::set(&self.db, CONFIG_KEY, value)
+        SiteConfig::set_here(&self.db, CONFIG_KEY, value)
             .await
             .context("failed to save ai_assistant_config")
     }

@@ -322,8 +322,6 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "run cron",
     "view timers",
     "administer timers",
-    "configure ai",
-    "view ai usage",
     "view audit log",
     "view pii",
 ];
@@ -333,9 +331,10 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
 /// format the network adds later) is network only.
 pub const SITE_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use filtered_html",
-    // Not `use ai`: a text format may be named `ai`, and its permission would
-    // be the same string. Every name below has a space, which no format's
-    // machine name has.
+    // No text format's permission: a format named `ai` has another one
+    // (`text_format::permission_for`). Every name below has a space, which no
+    // format's machine name has.
+    "use ai",
     "use ai chat",
     "use ai assistant",
     "use ai embeddings",
@@ -343,6 +342,28 @@ pub const SITE_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use block editor",
     "use page builder",
 ];
+
+/// The permissions that spend or show a site's own AI. Its own roles may hold
+/// them, and only its own roles give them there: each site pays for its own
+/// AI, so a grant of the network's (its implicit roles', or a network role an
+/// account holds) never reaches a hosted site, and a new site's roles are not
+/// given them from the network's. Until the owner grants them, the site's
+/// administrators alone hold them.
+pub const SITE_CHOSEN_PERMISSIONS: &[&str] = &["use ai", "configure ai", "view ai usage"];
+
+/// Whether an account's own network role gives `permission` on a hosted site
+/// too: everything it grants but [`SITE_CHOSEN_PERMISSIONS`].
+pub fn network_role_reaches_sites(permission: &str) -> bool {
+    !SITE_CHOSEN_PERMISSIONS.contains(&permission)
+}
+
+/// Whether a new site's `anonymous user`, `authenticated user` and `system`
+/// roles are given `permission` when the network's hold it: what a site role
+/// may hold, but for [`SITE_CHOSEN_PERMISSIONS`]. The database function
+/// `site_implicit_role_may_hold` says the same.
+pub fn copied_to_new_sites(permission: &str) -> bool {
+    !is_network_only(permission) && network_role_reaches_sites(permission)
+}
 
 /// The site permission that administers a site's own group types on the
 /// site's own host (BG65), where [`ADMINISTER_GROUP_TYPES`] opens nothing.
@@ -429,8 +450,13 @@ pub fn is_site_format_permission(site: Uuid, permission: &str) -> bool {
     !NETWORK_ONLY_PERMISSIONS.contains(&permission)
         && !KERNEL_PERMISSIONS.contains(&permission)
         && permission
-            .strip_prefix("use ")
-            .is_some_and(|format| crate::content::text_format::site_owns(site, format))
+            .strip_prefix("use text format ")
+            .or_else(|| permission.strip_prefix("use "))
+            .is_some_and(|format| {
+                use crate::content::text_format;
+                text_format::permission_for(format).as_deref() == Some(permission)
+                    && text_format::site_owns(site, format)
+            })
 }
 
 /// Whether a role of `site` may hold `permission`: anything that is not network

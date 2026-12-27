@@ -215,7 +215,20 @@ async fn render_dashboard(
         }
     };
 
-    let roles = match state.roles().list().await {
+    // On a hosted site the limits are on the site's own roles.
+    let roles = match crate::tenant_scope::job_tenant() {
+        Some(site) => crate::services::site_roles::site_roles(state.db(), site, None)
+            .await
+            .map(|roles| {
+                roles
+                    .into_iter()
+                    .map(|r| r.role)
+                    .filter(|r| r.machine_name != "system")
+                    .collect()
+            }),
+        None => state.roles().list().await,
+    };
+    let roles = match roles {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "failed to list roles for budget dashboard");
@@ -286,6 +299,17 @@ async fn render_dashboard(
         None => serde_json::to_value(&config.defaults).unwrap_or_else(|_| serde_json::json!({})),
     };
 
+    // A provider that was removed is named so on a hosted site; elsewhere by
+    // its id, as it always was.
+    let hosted = crate::tenant_scope::job_tenant().is_some();
+    let removed = |id: &str| {
+        if hosted {
+            "Removed provider".to_string()
+        } else {
+            id.to_string()
+        }
+    };
+
     // Usage by provider with labels
     let provider_usage: Vec<serde_json::Value> = usage_by_provider
         .iter()
@@ -293,8 +317,7 @@ async fn render_dashboard(
             let label = providers
                 .iter()
                 .find(|p| p.id == u.provider_id)
-                .map(|p| p.label.as_str())
-                .unwrap_or(&u.provider_id);
+                .map_or_else(|| removed(&u.provider_id), |p| p.label.clone());
             serde_json::json!({
                 "provider_id": u.provider_id,
                 "label": label,
@@ -311,8 +334,7 @@ async fn render_dashboard(
             let provider_label = providers
                 .iter()
                 .find(|p| p.id == u.provider_id)
-                .map(|p| p.label.as_str())
-                .unwrap_or(&u.provider_id);
+                .map_or_else(|| removed(&u.provider_id), |p| p.label.clone());
             serde_json::json!({
                 "user_id": u.user_id,
                 "user_name": u.user_name,
@@ -376,6 +398,11 @@ async fn render_dashboard(
         })
         .collect();
     context.insert("recent_calls", &recent);
+    context.insert(
+        "no_provider",
+        &super::admin_ai_provider::lacks_provider(state).await,
+    );
+    context.insert("can_add_provider", &viewer.can("configure ai"));
     context.insert("form", &form_html);
     context.insert("path", BASE);
 
@@ -419,9 +446,9 @@ async fn save_budget_config(
         if let Some(rest) = key.strip_prefix("limit_") {
             // Split on first underscore after provider_id
             // Provider IDs are UUIDs (36 chars), role names may contain underscores
-            if rest.len() > 37 {
-                let provider_id = &rest[..36];
-                let role_name = &rest[37..];
+            if let (Some(provider_id), Some(role_name)) = (rest.get(..36), rest.get(37..))
+                && !role_name.is_empty()
+            {
                 if !value.trim().is_empty()
                     && let Ok(limit) = value.trim().parse::<u64>()
                 {
@@ -467,6 +494,12 @@ async fn save_budget_config(
     Redirect::to(BASE).into_response()
 }
 
+/// Whether an account's limits are this site's to change: on a hosted site,
+/// only its own accounts', never the one row every site shares for visitors.
+fn is_ours(user: &User) -> bool {
+    crate::tenant_scope::job_tenant().is_none_or(|site| user.tenant_id == site)
+}
+
 /// Per-user budget detail and override form.
 ///
 /// GET /admin/system/ai-budgets/user/{id}
@@ -486,8 +519,8 @@ async fn user_budget_detail(
 
     // Load user info
     let user = match state.users().find_by_id(user_id).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return render_not_found(),
+        Ok(Some(u)) if is_ours(&u) => u,
+        Ok(_) => return render_not_found(),
         Err(e) => {
             tracing::error!(error = %e, "failed to load user");
             return render_server_error("Failed to load user.");
@@ -596,9 +629,20 @@ async fn save_user_override(
         return render_not_found();
     };
 
+    // Only a provider listed here can be limited.
+    let known: std::collections::HashSet<String> = match state.ai_providers().list_providers().await
+    {
+        Ok(providers) => providers.into_iter().map(|p| p.id).collect(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list providers");
+            return render_server_error("Failed to load providers.");
+        }
+    };
+
     // Verify user exists
     match state.users().find_by_id(user_id).await {
-        Ok(Some(_)) => {}
+        Ok(Some(user)) if is_ours(&user) => {}
+        Ok(Some(_)) => return render_not_found(),
         Ok(None) => return render_not_found(),
         Err(e) => {
             tracing::error!(error = %e, "failed to load user");
@@ -611,7 +655,7 @@ async fn save_user_override(
     // Parse overrides from form: override_{provider_id} = limit or empty
     for (key, value) in &posted.0 {
         if let Some(provider_id) = key.strip_prefix("override_") {
-            if provider_id.is_empty() {
+            if !known.contains(provider_id) {
                 continue;
             }
             let trimmed = value.trim();

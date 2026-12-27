@@ -1260,12 +1260,78 @@ impl ItemService {
     /// plugin makes from its own tap does not fire back into that plugin. Weight
     /// order and the log-and-skip handling of a failed handler are the
     /// dispatcher's, unchanged.
+    ///
+    /// `input` is the item or comment written, whose id says which site the
+    /// handlers work for ([`Self::dispatch_write_tap_for`]).
     pub(super) async fn dispatch_write_tap(
         &self,
         tap: &str,
         input: &str,
         user: &UserContext,
     ) -> Vec<TapResult> {
+        #[derive(serde::Deserialize)]
+        struct Written {
+            #[serde(default)]
+            id: Option<Uuid>,
+        }
+        // Only asked where it is needed: a request already says its site.
+        let written = if crate::tenant_scope::current().is_none() {
+            serde_json::from_str::<Written>(input)
+                .ok()
+                .and_then(|w| w.id)
+        } else {
+            None
+        };
+        self.dispatch_write_tap_for(written, tap, input, user).await
+    }
+
+    /// [`Self::dispatch_write_tap`] for a write to the stored item `written`.
+    ///
+    /// Work that runs in no site's scope (a network wide job, a command run
+    /// without `--site`) may write a hosted site's item. Its handlers run in
+    /// that item's own site, as they do for a save made there: what they
+    /// queue, store and ask of AI is the site's and never the network's.
+    async fn dispatch_write_tap_for(
+        &self,
+        written: Option<Uuid>,
+        tap: &str,
+        input: &str,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
+        let dispatcher = &self.inner.dispatcher;
+        if dispatcher.registry().get_handlers(tap).is_empty() {
+            return Vec::new();
+        }
+        let site = match written {
+            Some(id) if crate::tenant_scope::current().is_none() => {
+                match Self::site_of_item(&self.inner.pool, id).await {
+                    Ok(site) => site,
+                    // Not knowing whose item it is, no plugin is asked: one
+                    // that calls AI would spend the network's.
+                    Err(e) => {
+                        warn!(item_id = %id, tap, error = %e, "plugins not told of a write: its site was not read");
+                        return Vec::new();
+                    }
+                }
+            }
+            _ => None,
+        };
+        crate::tenant_scope::for_job(site, self.run_write_tap(tap, input, user)).await
+    }
+
+    /// The hosted site item `id` belongs to; `None` for the network's own and
+    /// for one that is not stored.
+    async fn site_of_item(pool: &PgPool, id: Uuid) -> Result<Option<Uuid>> {
+        let tenant: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .context("failed to read an item's site")?;
+        Ok(tenant.filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID))
+    }
+
+    /// Run every handler of a write tap in the current scope.
+    async fn run_write_tap(&self, tap: &str, input: &str, user: &UserContext) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
         let mut results = Vec::new();
         for handler in dispatcher.registry().get_handlers(tap).iter() {
@@ -3226,8 +3292,13 @@ impl ItemService {
         let presave_results = match presaved.take() {
             Some((given, results)) if given == presave_input => results,
             _ => {
-                self.dispatch_write_tap("tap_item_presave", &presave_input, user)
-                    .await
+                self.dispatch_write_tap_for(
+                    Some(existing.id),
+                    "tap_item_presave",
+                    &presave_input,
+                    user,
+                )
+                .await
             }
         };
 

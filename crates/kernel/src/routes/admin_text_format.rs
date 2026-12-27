@@ -273,6 +273,9 @@ impl Values {
             convert_newlines: self.convert_newlines,
             convert_urls: self.convert_urls,
         };
+        if existing.is_none() && text_format::is_reserved(&format.format) {
+            errors.push(ValidationError::field("format", text_format::RESERVED_NAME));
+        }
         errors.extend(
             text_format::validate(&format, existing)
                 .into_iter()
