@@ -591,8 +591,10 @@ async fn seed_replies(pool: &sqlx::PgPool, host: Uuid, root: &CommentItem, n: u6
 #[test]
 fn a_large_subtree_is_deleted_by_the_queue() {
     run_test(async {
-        DEFAULT_STATUS.hold_shared().await;
-        let app = shared_app().await;
+        // A database of its own: whatever else runs the queue on the shared one
+        // would start on the replies before they are counted here.
+        let own = common::migrated_db::migrated_scratch_db("comment_queue").await;
+        let app = &TestApp::with_config(|config| config.database_url = own.url()).await;
         let h = host(app).await;
         let kept = post(app, h, None, "kept").await;
         let root = post(app, h, None, "root").await;
@@ -629,17 +631,13 @@ fn a_large_subtree_is_deleted_by_the_queue() {
                 .await
                 .unwrap()
         };
-        // Another process on this database may hold the job: wait for it.
-        let mut rows = left().await;
-        assert_eq!(rows, n as i64 + 2, "the replies wait for the queue");
-        while rows != 2 {
-            tokio::task::yield_now().await;
+        assert_eq!(left().await, n as i64 + 2, "the replies wait for the queue");
+        while left().await != 2 {
             app.state
                 .cron()
                 .drain_comment_deletes()
                 .await
                 .expect("drain the queue");
-            rows = left().await;
         }
         assert_eq!(counts(app, h).await, (2, 2));
         assert!(items.comment(kept.comment.id).await.unwrap().is_some());
