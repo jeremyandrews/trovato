@@ -2687,7 +2687,9 @@ async fn site_permissions_page(
         .into_iter()
         .filter_map(|permission| {
             let name = &permission.name;
-            let held = role.permissions.contains(name);
+            // An owner holds whatever is listed here. Asked of the role, a type
+            // added since its permissions were read would show as not held.
+            let held = owner || role.permissions.contains(name);
             if !held && site_roles::never_holds(&role.machine_name, name) {
                 return None;
             }
