@@ -922,7 +922,7 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | Type | Rust Definition | Description |
 |------|-----------------|-------------|
 | Text | `FieldType::Text { max_length: Option<usize> }` | Single-line text |
-| TextLong | `FieldType::TextLong` | Multi-line text with format |
+| TextLong | `FieldType::TextLong` | Multi-line text with format. `settings.editor` is `"rich_text"` (the rich text editor) or `"plain"` (a text box, and what a missing setting means); a declaration sets it for a field the site does not have yet, and an administrator's choice on the field's page is kept after that. Added in B529a |
 | Integer | `FieldType::Integer` | Whole numbers |
 | Float | `FieldType::Float` | Decimal numbers |
 | Boolean | `FieldType::Boolean` | True/false |
