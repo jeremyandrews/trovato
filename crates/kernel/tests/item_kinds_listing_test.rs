@@ -5,7 +5,8 @@
 //! items only unless it asks for another kind.
 //!
 //! Each test seeds one type of every kind (`content`, `comment`, `tag`,
-//! `form`, `profile`, and `media` since BG15 part 2a) through `ItemType`,
+//! `form`, `profile`, `media` since BG15 part 2a, and `tile` since BG15 part
+//! 13) through `ItemType`,
 //! each with a published, promoted item and an unpublished one, and runs a
 //! listing over them. Titles carry the
 //! test's own stamp, so another file's items never decide an assertion.
@@ -32,7 +33,9 @@ use trovato_kernel::routes::feed::build_feed_router;
 use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
 use uuid::Uuid;
 
-const KINDS: [&str; 6] = ["content", "comment", "tag", "form", "profile", "media"];
+const KINDS: [&str; 7] = [
+    "content", "comment", "tag", "form", "profile", "media", "tile",
+];
 
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
@@ -158,7 +161,8 @@ async fn insert_item_of(
 }
 
 /// The settings of the seeded type of `kind`: no fields, moderated; a media
-/// type also names its source and the source field it needs (BG15 part 2a).
+/// type also names its source and the source field it needs (BG15 part 2a),
+/// and a tile type its renderer (BG15 part 13).
 fn settings_of(kind: &str) -> Value {
     if kind == "media" {
         return json!({
@@ -166,6 +170,10 @@ fn settings_of(kind: &str) -> Value {
             "media": { "source": "file", "source_field": "file" },
             "moderation": true
         });
+    }
+    // A tile type names its renderer (BG15 part 13).
+    if kind == "tile" {
+        return json!({ "fields": [], "tile": { "renderer": "text" }, "moderation": true });
     }
     json!({ "fields": [], "moderation": true })
 }
