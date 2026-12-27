@@ -481,6 +481,7 @@ async fn load_live(
                 version: r.get("version"),
                 label: r.get("label"),
                 changed: r.get("changed"),
+                tenant: Some(r.get("tenant_id")),
             }));
     }
 

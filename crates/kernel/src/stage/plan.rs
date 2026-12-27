@@ -26,7 +26,9 @@
 //!   skipped, because deleting the item would take the row with it.
 //!   And an item whose deletion is skipped or held keeps every alias and menu
 //!   link its deletion would have taken, the ones the stage deletes in records
-//!   of their own among them.
+//!   of their own among them. A menu link through an alias that stays because
+//!   it is skipped stays too, when another item's deletion takes an alias of
+//!   the same path.
 //! - A menu link reaches Live only at the top level or under a link that is on
 //!   Live by then: one whose parent stays on the stage, is on another stage or
 //!   hangs in a loop is held and reported, with what hangs under it.
@@ -285,6 +287,10 @@ pub struct LiveRow {
     pub label: String,
     /// When it last changed.
     pub changed: i64,
+    /// The site the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their site, which matches any site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<Uuid>,
 }
 
 /// What Live (the publish target) holds that the plan needs.
@@ -1050,26 +1056,40 @@ fn needed_by_skipped(
     needed
 }
 
-/// The Live aliases and menu links that stay because an item stays (B400f):
-/// what deleting each item of `kept` would have taken with it, with that item.
-/// `kept` are items whose deletion the stage recorded and the publish does not
-/// carry out, so a deletion the stage recorded of one of these rows is not
-/// carried out either.
+/// The Live aliases and menu links that stay because an item stays (B400f),
+/// with that item: its aliases, the menu links to it, and those through one of
+/// these aliases. `kept` are items whose deletion the stage recorded and the
+/// publish does not carry out, so a deletion the stage recorded of one of
+/// these rows is not carried out either. A staged alias is not on Live, so no
+/// Live link leads to the item through one.
 pub fn rows_of_kept_items(
     snapshot: &PublishSnapshot,
-    skipped: &BTreeSet<(String, String)>,
     kept: &BTreeSet<Uuid>,
 ) -> BTreeMap<(&'static str, Uuid), Uuid> {
-    let live_aliases: BTreeSet<Uuid> = snapshot.live.aliases.iter().map(|a| a.id).collect();
-    let live_links: BTreeSet<Uuid> = snapshot.live.menu_links.iter().map(|l| l.id).collect();
     let mut rows = BTreeMap::new();
-    for item in kept {
-        let (aliases, links) = cascade_of_deletions(snapshot, skipped, &BTreeSet::from([*item]));
-        for id in aliases.intersection(&live_aliases) {
-            rows.entry((URL_ALIAS, *id)).or_insert(*item);
-        }
-        for id in links.intersection(&live_links) {
-            rows.entry((MENU_LINK, *id)).or_insert(*item);
+    let kept_at = |path: &str| item_of_path(path).filter(|item| kept.contains(item));
+    let aliases: Vec<(&LiveAlias, Uuid)> = snapshot
+        .live
+        .aliases
+        .iter()
+        .filter_map(|a| Some((a, kept_at(&a.source)?)))
+        .collect();
+    for (alias, item) in &aliases {
+        rows.insert((URL_ALIAS, alias.id), *item);
+    }
+    for link in &snapshot.live.menu_links {
+        let through = || {
+            aliases
+                .iter()
+                .find(|(a, _)| {
+                    through_alias(&link.path)
+                        && a.alias == link.path
+                        && same_site(a.tenant, link.tenant)
+                })
+                .map(|(_, item)| *item)
+        };
+        if let Some(item) = kept_at(&link.path).or_else(through) {
+            rows.insert((MENU_LINK, link.id), item);
         }
     }
     rows
@@ -1189,6 +1209,67 @@ fn menu_link_skipped(skipped: &BTreeSet<(String, String)>, id: Uuid) -> bool {
     skipped.contains(&(MENU_LINK.to_string(), id.to_string()))
 }
 
+/// Whether a menu link with `path` can lead through an alias: the path of an
+/// item is served as that item, whatever alias is spelled like it
+/// (`middleware::path_alias` never looks one up under `/item`).
+fn through_alias(path: &str) -> bool {
+    item_of_path(path).is_none()
+}
+
+/// The menu links through an alias that stays because the resolution skips it
+/// or its item. One path can be the alias of several items, one per language,
+/// so another item's deletion takes an alias of the same path; the link still
+/// depends on the one that stays, and stays with it (B400f).
+///
+/// A Live alias whose recorded deletion is skipped keeps every such link. A
+/// staged alias keeps staged links alone: it does not reach Live, so it gives
+/// a Live link nothing to lead to.
+fn links_of_aliases_that_stay(
+    snapshot: &PublishSnapshot,
+    skipped: &BTreeSet<(String, String)>,
+) -> BTreeSet<Uuid> {
+    let live: Vec<&LiveRow> = snapshot
+        .live
+        .rows
+        .iter()
+        .filter(|r| {
+            r.entity_type == URL_ALIAS
+                && skipped.contains(&(URL_ALIAS.to_string(), r.id.to_string()))
+        })
+        .collect();
+    let staged: Vec<&StagedAlias> = snapshot
+        .aliases
+        .iter()
+        .filter(|a| {
+            alias_skipped(skipped, &a.alias)
+                || item_of_path(&a.source).is_some_and(|item| item_skipped(skipped, item))
+        })
+        .collect();
+    let on_live = |path: &str, tenant: Option<Uuid>| {
+        through_alias(path)
+            && live
+                .iter()
+                .any(|r| r.label == path && same_site(r.tenant, tenant))
+    };
+    let on_stage = |l: &StagedMenuLink| {
+        through_alias(&l.path)
+            && staged
+                .iter()
+                .any(|a| a.alias == l.path && same_site(a.tenant, l.tenant))
+    };
+    let live_links = snapshot.live.menu_links.iter();
+    let staged_links = snapshot.menu_links.iter();
+    live_links
+        .filter(|l| on_live(&l.path, l.tenant))
+        .map(|l| l.id)
+        .chain(
+            staged_links
+                .filter(|l| on_live(&l.path, l.tenant) || on_stage(l))
+                .map(|l| l.id),
+        )
+        .collect()
+}
+
 /// What points at the deleted items: the aliases (Live and staged) whose
 /// source is a deleted item's path, and the menu links (Live and staged) to
 /// such a path or to one of those aliases. `Item::delete_in` removes the same.
@@ -1235,9 +1316,10 @@ fn cascade_of_deletions(
         )
         .filter(|(_, tenant, path)| {
             points_at_deleted(path)
-                || alias_paths
-                    .iter()
-                    .any(|(alias_tenant, alias)| alias == path && same_site(*alias_tenant, *tenant))
+                || through_alias(path)
+                    && alias_paths.iter().any(|(alias_tenant, alias)| {
+                        alias == path && same_site(*alias_tenant, *tenant)
+                    })
         })
         .map(|(id, _, _)| id)
         .collect();
@@ -1427,6 +1509,9 @@ fn plan_dependents(
 ) -> DependentsPlan {
     let (mut delete_aliases, mut delete_links) =
         cascade_of_deletions(snapshot, skipped, &items.deleted);
+    for id in links_of_aliases_that_stay(snapshot, skipped) {
+        delete_links.remove(&id);
+    }
     let mut discards = Vec::new();
     for deletion in &snapshot.deletions {
         match deletion {
@@ -1460,7 +1545,7 @@ fn plan_dependents(
         .map(|(id, _)| id)
         .filter(|id| !items.deleted.contains(id))
         .collect();
-    for (entity, id) in rows_of_kept_items(snapshot, skipped, &kept).into_keys() {
+    for (entity, id) in rows_of_kept_items(snapshot, &kept).into_keys() {
         if entity == URL_ALIAS {
             delete_aliases.remove(&id);
         } else {

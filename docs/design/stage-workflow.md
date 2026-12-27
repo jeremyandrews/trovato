@@ -306,6 +306,11 @@ code that only follows it.
   for those, and the review says which page each stays with
   (`depends_on_skipped`). A row whose item the stage only edits is not one of
   these: its deletion is a change of its own.
+- **Which links lead through an alias** (B400f). One path can be the alias of
+  two items, one per language. When one item is deleted and the alias of the
+  other is skipped, or its item is, a menu link with that path stays with the
+  one that stays. A link whose path is an item's own (`/item/{id}`) leads to
+  that item only: an alias spelled like it is never resolved.
 - **Overwrite** publishes the entity: the last publish wins. Since B429 a
   `PerEntity` resolution that does not name a conflicted entity skips it
   (section 10); before, it overwrote it.

@@ -38,6 +38,7 @@ WHERE p.stage_id NOT IN (c.stage_id, '0193a5a0-0000-7000-8000-000000000001');
 **What to do:** when it lists nothing, nothing. Otherwise open the link in
 `/admin/structure/menus` and choose another parent, or none. Until then a
 publish holds back a staged link of such a tree and says why.
+
 ## A hosted site's imported files are read from under its prefix
 
 **Who this affects:** a `host` mode install that loads a site's files with

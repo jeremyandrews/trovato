@@ -1269,14 +1269,10 @@ pub fn build_review(
             _ => None,
         })
         .collect();
-    let kept: BTreeMap<String, Uuid> = super::plan::rows_of_kept_items(
-        snapshot,
-        &super::plan::skipped_entities(plan.conflicts(), resolution),
-        &kept,
-    )
-    .into_iter()
-    .map(|((entity, id), item)| (format!("{entity}:{id}"), item))
-    .collect();
+    let kept: BTreeMap<String, Uuid> = super::plan::rows_of_kept_items(snapshot, &kept)
+        .into_iter()
+        .map(|((entity, id), item)| (format!("{entity}:{id}"), item))
+        .collect();
     let needed: Needed = plan
         .conflicts()
         .iter()
@@ -2092,6 +2088,7 @@ mod tests {
                     version: "v1".into(),
                     label: "/moved".into(),
                     changed: 6,
+                    tenant: None,
                 }],
                 ..LiveState::default()
             },

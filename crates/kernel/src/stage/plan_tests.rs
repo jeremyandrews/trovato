@@ -593,6 +593,149 @@ fn a_skipped_item_deletion_keeps_what_the_stage_deletes_beside_it() {
     );
 }
 
+/// An alias whose text is an item path is never resolved (the alias
+/// middleware leaves `/item` alone), so a menu link with that path leads to
+/// the item it names and goes or stays with that one only (B400f).
+#[test]
+fn a_menu_link_to_an_item_is_not_a_link_through_an_alias_spelled_like_it() {
+    let (named, other) = (item(0), item(1));
+    let spelled = LiveAlias {
+        tenant: None,
+        id: Uuid::from_u128(1500),
+        alias: format!("/item/{named}"),
+        source: format!("/item/{other}"),
+    };
+    let link = Uuid::from_u128(2500);
+    let deletion = |id: Uuid| Deletion::Item {
+        id,
+        deleted_at: 10,
+        base: None,
+    };
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        deletions: vec![deletion(named), deletion(other)],
+        live: LiveState {
+            // `other` was edited on Live since, so Skip keeps it.
+            items: vec![live_item_row(named, 5), live_item_row(other, 20)],
+            aliases: vec![spelled],
+            menu_links: vec![LiveMenuLink {
+                tenant: None,
+                id: link,
+                path: format!("/item/{named}"),
+            }],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::SkipAll);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PublishStep::DeleteItem { id: named },
+            PublishStep::DeleteMenuLink { id: link },
+        ]
+    );
+    // The other way round: deleting `other` alone leaves the link to `named`.
+    let mut only_other = snapshot;
+    only_other.deletions = vec![deletion(other)];
+    let plan = plan_publish(&only_other, &ConflictResolution::OverwriteAll);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PublishStep::DeleteItem { id: other },
+            PublishStep::DeleteAlias {
+                id: Uuid::from_u128(1500)
+            },
+        ]
+    );
+}
+
+/// One path can be the alias of two items, one per language. A menu link
+/// through it depends on both, so it stays with the one that is skipped when
+/// the other's item goes (B400f).
+#[test]
+fn a_menu_link_through_two_aliases_stays_with_the_skipped_one() {
+    let (kept, gone) = (item(0), item(1));
+    let gone_alias = Uuid::from_u128(1500);
+    let live = LiveState {
+        items: vec![live_item_row(gone, 5)],
+        aliases: vec![LiveAlias {
+            tenant: None,
+            id: gone_alias,
+            alias: "/x".into(),
+            source: format!("/item/{gone}"),
+        }],
+        ..LiveState::default()
+    };
+    let deletion = Deletion::Item {
+        id: gone,
+        deleted_at: 10,
+        base: None,
+    };
+    let goes = [
+        PublishStep::DeleteItem { id: gone },
+        PublishStep::DeleteAlias { id: gone_alias },
+    ];
+
+    // A staged link, through the alias of a new page that is skipped.
+    let staged = PublishSnapshot {
+        stage_id: stage(),
+        items: vec![staged_item(kept, 5)],
+        aliases: vec![StagedAlias {
+            tenant: None,
+            id: Uuid::from_u128(1000),
+            alias: "/x".into(),
+            language: "en".into(),
+            source: format!("/item/{kept}"),
+        }],
+        menu_links: vec![StagedMenuLink {
+            tenant: None,
+            id: Uuid::from_u128(2000),
+            path: "/x".into(),
+            parent: None,
+        }],
+        deletions: vec![deletion.clone()],
+        live: live.clone(),
+        other_stages: vec![OtherStageTouch {
+            stage_id: other_stage(1),
+            touch: OtherTouch::ItemGroup { group: kept },
+        }],
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&staged, &ConflictResolution::SkipAll);
+    assert_eq!(plan.steps(), &goes);
+
+    // A Live link, through a Live alias whose own deletion is skipped.
+    let edited = Uuid::from_u128(1501);
+    let mut on_live = PublishSnapshot {
+        stage_id: stage(),
+        deletions: vec![
+            deletion,
+            Deletion::UrlAlias {
+                id: edited,
+                base: Some("v0".into()),
+            },
+        ],
+        live,
+        ..PublishSnapshot::default()
+    };
+    on_live.live.rows = vec![LiveRow {
+        entity_type: URL_ALIAS.into(),
+        id: edited,
+        version: "v1".into(),
+        label: "/x".into(),
+        changed: 1,
+        tenant: None,
+    }];
+    on_live.live.menu_links = vec![LiveMenuLink {
+        tenant: None,
+        id: Uuid::from_u128(2500),
+        path: "/x".into(),
+    }];
+    let plan = plan_publish(&on_live, &ConflictResolution::SkipAll);
+    assert_eq!(plan.steps(), &goes);
+}
+
 #[test]
 fn a_live_edit_in_the_same_second_as_a_deletion_is_live_modified() {
     let live = item(0);
@@ -841,6 +984,7 @@ fn edited_dependents(by_revision: bool) -> PublishSnapshot {
         version: "v1".into(),
         label: label.into(),
         changed: 1,
+        tenant: None,
     };
     PublishSnapshot {
         stage_id: stage(),
@@ -1026,7 +1170,14 @@ fn a_held_item_deletion_holds_everything_that_depends_on_it() {
 /// How many items the pool has. Small, so that ids, paths and stages collide
 /// often.
 const POOL: u128 = 8;
-const ALIAS_TEXTS: [&str; 4] = ["/a0", "/a1", "/a2", "/a3"];
+/// The last is spelled like the path of pool item 1, which nothing refuses.
+const ALIAS_TEXTS: [&str; 5] = [
+    "/a0",
+    "/a1",
+    "/a2",
+    "/a3",
+    "/item/00000000-0000-0000-0000-000000000002",
+];
 const LANGUAGES: [&str; 2] = ["en", "fr"];
 const CONFIG_IDS: [&str; 3] = ["t0", "t1", "t2"];
 
@@ -1324,6 +1475,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
                     version: format!("v{}", raw.row_versions[*n]),
                     label: a.alias.clone(),
                     changed: 1,
+                    tenant: None,
                 });
             }
             snapshot
@@ -1344,6 +1496,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
                     version: format!("v{}", raw.row_versions[5 + *n]),
                     label: l.path.clone(),
                     changed: 1,
+                    tenant: None,
                 });
             }
             snapshot
@@ -1633,7 +1786,13 @@ fn dangling(
     for (id, path) in &world.links {
         let missing = match item_of_path(path) {
             Some(item) => !world.items.contains(&item),
-            None => alias_items.contains_key(path.as_str()),
+            // One path can be two items' alias, one per language: a link is
+            // served while either is on Live
+            // (`a_menu_link_through_two_aliases_stays_with_the_skipped_one`).
+            None => {
+                alias_items.contains_key(path.as_str())
+                    && !world.aliases.values().any(|(alias, _)| alias == path)
+            }
         };
         if missing {
             out.insert(("menu_link", *id));
@@ -1760,6 +1919,19 @@ proptest! {
                         && (!link_records.contains(id) || item_records.contains(&item))
                     {
                         prop_assert!(!skipped.contains(&(ITEM.into(), item.to_string())), "{step:?}");
+                    }
+                    // Nor a link through an alias that stays because it, or
+                    // its item, is skipped.
+                    let path = any_link_path(&s, *id).unwrap();
+                    if !link_records.contains(id) && item_of_path(path).is_none() {
+                        // A staged alias serves only the links beside it.
+                        let staged = staged_link(&s, *id).is_some();
+                        let stays = staged && s.aliases.iter().any(|a| a.alias == path
+                            && (skipped.contains(&(URL_ALIAS.into(), a.alias.clone()))
+                                || item_of_path(&a.source).is_some_and(|i| skipped.contains(&(ITEM.into(), i.to_string())))))
+                            || s.live.rows.iter().any(|r| r.entity_type == URL_ALIAS && r.label == path
+                                && skipped.contains(&(URL_ALIAS.into(), r.id.to_string())));
+                        prop_assert!(!stays, "{step:?}: its alias stays");
                     }
                 }
                 _ => {}
@@ -2048,7 +2220,8 @@ proptest! {
                 prop_assert!(after.items.contains(&item), "link {id} leads to {item}, gone");
             }
             for (alias, (text, source)) in &before.aliases {
-                if text == path
+                if item_of_path(path).is_none()
+                    && text == path
                     && let Some(item) = item_of_path(source)
                     && item_records.contains(&item)
                 {
@@ -2076,7 +2249,7 @@ proptest! {
             for a in s.live.aliases.iter().filter(|a| leads(&a.source)) {
                 let goes = plan.steps().contains(&PublishStep::DeleteAlias { id: a.id });
                 prop_assert!(!goes, "alias {} of {}", a.id, x);
-                for l in s.live.menu_links.iter().filter(|l| l.path == a.alias) {
+                for l in s.live.menu_links.iter().filter(|l| l.path == a.alias && item_of_path(&l.path).is_none()) {
                     let goes = plan.steps().contains(&PublishStep::DeleteMenuLink { id: l.id });
                     prop_assert!(!goes, "link {} through {} to {}", l.id, a.id, x);
                 }
@@ -2153,7 +2326,8 @@ proptest! {
                 .collect();
             let needed = s.live.aliases.iter().any(|a| paths.contains(&a.source) && skip(URL_ALIAS, a.id))
                 || s.live.menu_links.iter().any(|l| skip(MENU_LINK, l.id)
-                    && (paths.contains(&l.path) || texts.contains(l.path.as_str())));
+                    && (paths.contains(&l.path)
+                        || item_of_path(&l.path).is_none() && texts.contains(l.path.as_str())));
             prop_assert_eq!(reports_needed(&plan, ITEM, &x.to_string()), needed, "item {}", x);
             if needed {
                 let goes = plan.steps().contains(&PublishStep::DeleteItem { id: x });
