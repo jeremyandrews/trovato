@@ -245,6 +245,14 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists::NONE,
     },
+    // What the kernel and the plugins ship, by owner, kind, id and hash (S4).
+    TableEntry {
+        name: "catalogue_definition",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
     TableEntry {
         name: "category",
         kind: TableKind::Both,
@@ -1034,6 +1042,14 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists::NONE,
     },
+    // Where a site's copy of a network template came from (S4).
+    TableEntry {
+        name: "template_origin",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists::NONE,
+    },
     TableEntry {
         name: "text_format",
         kind: TableKind::Operator,
@@ -1299,6 +1315,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "redirect",
     "roles",
     "role_permissions",
+    "template_origin",
     "scheduled_timer",
     "search_chunk",
     "search_daily",

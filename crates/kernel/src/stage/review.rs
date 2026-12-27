@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -909,24 +908,6 @@ pub fn canonical_snapshot(snapshot: &PublishSnapshot) -> PublishSnapshot {
     s
 }
 
-/// JSON with every object's keys sorted, recursively.
-fn canonical_json(value: &serde_json::Value) -> String {
-    fn sorted(value: &serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => {
-                let ordered: BTreeMap<&String, serde_json::Value> =
-                    map.iter().map(|(k, v)| (k, sorted(v))).collect();
-                serde_json::to_value(ordered).unwrap_or(serde_json::Value::Null)
-            }
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(sorted).collect())
-            }
-            other => other.clone(),
-        }
-    }
-    sorted(value).to_string()
-}
-
 /// The fingerprint of a canonical snapshot, its plan, the current revision
 /// of every item it names and every staged menu link's own fields: SHA-256
 /// of their canonical JSON, hex.
@@ -937,8 +918,7 @@ pub fn fingerprint(snapshot: &PublishSnapshot, plan: &PublishPlan, covered: &Cov
         "revisions": covered.revisions,
         "menu_links": covered.menu_links,
     });
-    let digest = Sha256::digest(canonical_json(&value).as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::canonical::sha256_hex(&value)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
