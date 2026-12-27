@@ -39,7 +39,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: cron
-              image: 998249988223.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:79994343f3ae51aa10fa50125ebb0b9725fa6e64322202e988b19e1f820491c9
+              image: 998249988223.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:37a271b5dd81b4163ad6867f6af0f5581dfa0abfd27278091186f5ece41369e3
               command:
                 - sh
                 - -c
