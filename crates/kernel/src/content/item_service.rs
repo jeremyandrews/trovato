@@ -1273,6 +1273,67 @@ impl ItemService {
         input: &str,
         user: &UserContext,
     ) -> Vec<TapResult> {
+        self.dispatch_write_tap_each(tap, |_| Some(std::borrow::Cow::Borrowed(input)), user)
+            .await
+    }
+
+    /// Dispatch an item write tap about an item of kind `kind` to the plugins
+    /// that hear of that kind, each with its own payload
+    /// ([`super::item_taps`]).
+    pub(super) async fn dispatch_item_tap(
+        &self,
+        tap: &str,
+        kind: i16,
+        json: &str,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
+        let Some(kind) = self.kind_heard(tap, kind).await else {
+            return Vec::new();
+        };
+        self.dispatch_write_tap_each(
+            tap,
+            |plugin| super::item_taps::payload_for(plugin, &kind, json),
+            user,
+        )
+        .await
+    }
+
+    /// The name of the kind `kind` when a plugin may hear `tap` about an item
+    /// of it. Content's needs no statement, and another kind's is read only
+    /// when a plugin with the tap names a kind at all.
+    pub(super) async fn kind_heard(
+        &self,
+        tap: &str,
+        kind: i16,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        let handlers = self.inner.dispatcher.registry().get_handlers(tap);
+        let heard = if kind == crate::content::kind::CONTENT_CODE {
+            !handlers.is_empty()
+        } else {
+            handlers
+                .iter()
+                .any(|h| !h.plugin.info.item_tap_kinds.is_empty())
+        };
+        if !heard {
+            return None;
+        }
+        match crate::content::kind::name_of(&self.inner.pool, kind).await {
+            Ok(name) => name,
+            Err(e) => {
+                warn!(tap, kind, error = %e, "the item's kind was not read; no plugin hears the tap");
+                None
+            }
+        }
+    }
+
+    /// [`Self::dispatch_write_tap`], each plugin with its own input;
+    /// a plugin whose input is `None` is not called.
+    async fn dispatch_write_tap_each<'a>(
+        &self,
+        tap: &str,
+        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
         let mut results = Vec::new();
         for handler in dispatcher.registry().get_handlers(tap).iter() {
@@ -1280,7 +1341,10 @@ impl ItemService {
             if reentry::is_handling_write(plugin) {
                 continue;
             }
-            let call = dispatcher.dispatch_to_plugin(tap, input, plugin, self.tap_state(user));
+            let Some(input) = input_for(&handler.plugin.info) else {
+                continue;
+            };
+            let call = dispatcher.dispatch_to_plugin(tap, &input, plugin, self.tap_state(user));
             if let Some(result) = reentry::handling_write(plugin, call).await {
                 results.push(result);
             }
@@ -1427,9 +1491,19 @@ impl ItemService {
             "status": input.status,
         });
         let presave_input = serde_json::to_string(&presave_json).context("serialize presave")?;
-        let presave_results = self
-            .dispatch_write_tap("tap_item_presave", &presave_input, user)
-            .await;
+        // The item is not there yet, so its kind is its type's.
+        let presave_results = if self.inner.dispatcher.registry().has_tap("tap_item_presave") {
+            let kind =
+                crate::content::kind::name_of_type(&self.inner.pool, &input.item_type).await?;
+            self.dispatch_write_tap_each(
+                "tap_item_presave",
+                |plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
+                user,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
 
         // Apply presave modifications — if any plugin returned modified fields,
         // merge them into the input. Last plugin wins for each field.
@@ -1499,27 +1573,30 @@ impl ItemService {
             warn!(user_id = %user.id, item_type = %input.item_type, "create refused: no media create permission");
             anyhow::bail!("access denied");
         }
-        // A media item is made on Live, and its source writes its metadata.
-        if let Some(media) = &media {
+        // An item of any kind but content is made on Live.
+        if let Some(kind) = kind.filter(|k| k != crate::content::kind::CONTENT_KIND) {
             match input.stage_id {
                 Some(stage) if stage != LIVE_STAGE_ID => {
-                    warn!(user_id = %user.id, stage = %stage, "create refused: media items are Live only");
-                    return Err(crate::content::media::MediaLiveOnly.into());
+                    warn!(user_id = %user.id, stage = %stage, %kind, "create refused: items of this kind are Live only");
+                    return Err(crate::content::kind::LiveOnly { kind }.into());
                 }
                 Some(_) => {}
-                // Naming no stage puts a media item on Live, not on the
-                // default stage: a move from the default, decided as an
-                // explicit one is above.
+                // Naming no stage puts the item on Live, not on the default
+                // stage: a move from the default, decided as an explicit one
+                // is above.
                 None => {
                     let view = self.stage_view().await?;
                     let from = view.default_stage();
                     if from != LIVE_STAGE_ID && !Self::may_move(&view, from, LIVE_STAGE_ID, user) {
-                        warn!(user_id = %user.id, "create refused: no transition to Live for a media item");
+                        warn!(user_id = %user.id, %kind, "create refused: no transition to Live for an item of this kind");
                         anyhow::bail!("access denied");
                     }
                     input.stage_id = Some(LIVE_STAGE_ID);
                 }
             }
+        }
+        // A media item's source writes its metadata.
+        if let Some(media) = &media {
             if let Some(fields) = input.fields.as_mut() {
                 let mut conn = self.inner.pool.acquire().await?;
                 crate::content::media::fill_metadata(
@@ -1576,7 +1653,7 @@ impl ItemService {
         // tap_item_insert is a notification: the row exists, and what a handler
         // returns is not read (BL-88). Failures are logged by the dispatcher.
         let item_json = serde_json::to_string(&item).context("serialize item")?;
-        self.dispatch_write_tap("tap_item_insert", &item_json, user)
+        self.dispatch_item_tap("tap_item_insert", item.kind, &item_json, user)
             .await;
 
         // Fire tap_item_update_index so plugins can index the new item.
@@ -2621,7 +2698,7 @@ impl ItemService {
     async fn translation_written(&self, item: &Item, user: &UserContext) -> Result<()> {
         self.invalidate(item.id);
         let item_json = serde_json::to_string(item).context("serialize item")?;
-        self.dispatch_write_tap("tap_item_update", &item_json, user)
+        self.dispatch_item_tap("tap_item_update", item.kind, &item_json, user)
             .await;
         Ok(())
     }
@@ -2844,18 +2921,25 @@ impl ItemService {
 
         // Invoke tap_item_view for rendering transformations
         let item_json = serde_json::to_string(&item).context("serialize item")?;
-        let state = self.tap_state(user);
-
-        let results = self
-            .inner
-            .dispatcher
-            .dispatch("tap_item_view", &item_json, state)
-            .await;
+        let results = match self.kind_heard("tap_item_view", item.kind).await {
+            Some(kind) => {
+                self.inner
+                    .dispatcher
+                    .dispatch_each(
+                        "tap_item_view",
+                        |plugin| super::item_taps::payload_for(plugin, &kind, &item_json),
+                        self.tap_state(user),
+                    )
+                    .await
+            }
+            None => Vec::new(),
+        };
 
         // Collect render outputs, decoding the tap-macro's JSON envelope
         // (G-VIEW-OUTPUT-JSON-ENCODED — see `decode_view_output`).
         let render_outputs: Vec<String> = results
             .into_iter()
+            .filter_map(crate::tap::HandlerOutcome::ok)
             .map(|r| decode_view_output(&r.output))
             .filter(|html| !html.is_empty())
             .collect();
@@ -3090,13 +3174,17 @@ impl ItemService {
         let base = existing.current_revision_id;
         let row_status = existing.status;
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
-        // Media items are Live only (BG15 part 2a): neither saved in a stage
-        // nor moved to one.
-        if (in_stage.is_some() || input.stage_id.is_some_and(|to| to != LIVE_STAGE_ID))
-            && self.is_media_type(&existing.item_type).await?
+        // An item of any kind but content is Live only: neither saved in a
+        // stage nor moved to one.
+        if existing.kind != crate::content::kind::CONTENT_CODE
+            && (in_stage.is_some() || input.stage_id.is_some_and(|to| to != LIVE_STAGE_ID))
         {
-            warn!(user_id = %user.id, item_id = %id, "save refused: media items are Live only");
-            return Err(crate::content::media::MediaLiveOnly.into());
+            let kind = crate::content::kind::name_of(&self.inner.pool, existing.kind)
+                .await?
+                .context("the item's kind is not registered")?
+                .into_owned();
+            warn!(user_id = %user.id, item_id = %id, %kind, "save refused: items of this kind are Live only");
+            return Err(crate::content::kind::LiveOnly { kind }.into());
         }
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
@@ -3233,7 +3321,7 @@ impl ItemService {
         let presave_results = match presaved.take() {
             Some((given, results)) if given == presave_input => results,
             _ => {
-                self.dispatch_write_tap("tap_item_presave", &presave_input, user)
+                self.dispatch_item_tap("tap_item_presave", existing.kind, &presave_input, user)
                     .await
             }
         };
@@ -3390,7 +3478,7 @@ impl ItemService {
             staged.stage_id = stage;
             info!(item_id = %id, revision_id = %revision_id, stage = %stage, "revision saved in a stage");
             let item_json = serde_json::to_string(&staged).context("serialize item")?;
-            self.dispatch_write_tap("tap_item_update", &item_json, user)
+            self.dispatch_item_tap("tap_item_update", staged.kind, &item_json, user)
                 .await;
             let mut details = Self::audit_details(&staged);
             details["revision_id"] = serde_json::Value::from(revision_id.to_string());
@@ -3458,7 +3546,7 @@ impl ItemService {
 
             // tap_item_update is a notification, as tap_item_insert is.
             let item_json = serde_json::to_string(i).context("serialize item")?;
-            self.dispatch_write_tap("tap_item_update", &item_json, user)
+            self.dispatch_item_tap("tap_item_update", i.kind, &item_json, user)
                 .await;
 
             // Fire tap_item_update_index so
@@ -3495,7 +3583,7 @@ impl ItemService {
                 return;
             }
         };
-        self.dispatch_write_tap("tap_item_update_index", &item_json, user)
+        self.dispatch_item_tap("tap_item_update_index", item.kind, &item_json, user)
             .await;
 
         self.update_accessibility_scan(item).await;
@@ -3550,14 +3638,10 @@ impl ItemService {
         let mut owners = Vec::new();
         let mut names = Vec::new();
         for item in items {
-            // No item tap hears of a comment.
-            if item.kind == crate::content::kind::COMMENT_CODE {
-                continue;
-            }
             let mut input = serde_json::to_value(item)?;
             input["account_erasure"] = serde_json::Value::Bool(true);
             for result in self
-                .dispatch_write_tap("tap_item_delete", &input.to_string(), actor)
+                .dispatch_item_tap("tap_item_delete", item.kind, &input.to_string(), actor)
                 .await
             {
                 let authorized = handlers.iter().any(|handler| {
@@ -3609,7 +3693,7 @@ impl ItemService {
         // tap_item_delete is a notification: it cannot abort the delete, and
         // what a handler returns is not read (BL-88).
         let item_json = serde_json::to_string(&item).context("serialize item")?;
-        self.dispatch_write_tap("tap_item_delete", &item_json, user)
+        self.dispatch_item_tap("tap_item_delete", item.kind, &item_json, user)
             .await;
 
         // Read first: the delete takes a file from its media item.
@@ -4913,16 +4997,19 @@ impl ItemService {
         // input; one that did gets its own, with those fields alone.
         let item_type = facts.item.item_type.as_str();
         let input_for = |info: &crate::plugin::PluginInfo| {
+            use std::borrow::Cow;
+            // Only content reaches the plugins: every other kind is decided
+            // by its own rule before them, whatever the manifest names.
+            let kind = crate::content::kind::CONTENT_KIND;
             if info.access.fields_for(item_type).is_empty() {
-                return std::borrow::Cow::Borrowed(input_json.as_str());
+                return super::item_taps::payload_for(info, kind, &input_json);
             }
             let mut own = input.clone();
             own.fields = declared_input_fields(&info.access, item_type, subject.fields);
             // A map of strings to JSON values always serializes; were it
             // not to, the plugin gets no field rather than another's.
-            std::borrow::Cow::Owned(
-                serde_json::to_string(&own).unwrap_or_else(|_| input_json.clone()),
-            )
+            let own = serde_json::to_string(&own).unwrap_or_else(|_| input_json.clone());
+            super::item_taps::payload_for(info, kind, &own).map(|j| Cow::Owned(j.into_owned()))
         };
 
         // Invoke tap_item_access, with the re-entrancy marker set: a handler
@@ -6452,7 +6539,8 @@ impl ItemService {
     /// (case-insensitive, `%` and `_` taken literally), by title, at most
     /// `limit`, restricted by `group` (see [`Self::listing_group_predicate`]): the
     /// candidates an autocomplete shows, before the caller's access decides
-    /// which of them it may (see [`Self::filter_page_for_view`]).
+    /// which of them it may (see [`Self::filter_page_for_view`]). Content
+    /// alone: a type of another kind has none.
     pub async fn title_prefix_candidates(
         &self,
         item_type: &str,
@@ -6460,6 +6548,58 @@ impl ItemService {
         group: Option<&crate::group::GroupPredicate>,
         limit: i64,
     ) -> Result<Vec<Item>> {
+        self.title_prefix_rows(item_type, prefix, group, limit, true)
+            .await
+    }
+
+    /// [`Self::title_prefix_candidates`] for a reference field that declares
+    /// `item_type` its target, whatever that type's kind: the caller has
+    /// checked the declaration, and cuts the rows of another kind to what the
+    /// viewer may browse ([`Self::browsable`]).
+    pub(crate) async fn reference_candidates(
+        &self,
+        item_type: &str,
+        prefix: &str,
+        group: Option<&crate::group::GroupPredicate>,
+        limit: i64,
+    ) -> Result<Vec<Item>> {
+        self.title_prefix_rows(item_type, prefix, group, limit, false)
+            .await
+    }
+
+    /// Those of `items` that `user` may browse: every content item (its access
+    /// is the caller's to check), and the media the library and the picker
+    /// would offer them ([`crate::content::media::may_use_among`]), not one
+    /// they only see where content uses it. Any other kind is left to the item
+    /// check. Reads nothing when no item is media.
+    pub(crate) async fn browsable(
+        &self,
+        mut items: Vec<Item>,
+        user: &UserContext,
+    ) -> Result<Vec<Item>> {
+        let is_media = |i: &Item| i.kind == crate::content::kind::MEDIA_CODE;
+        let media: Vec<Uuid> = items.iter().filter(|i| is_media(i)).map(|i| i.id).collect();
+        if !media.is_empty() {
+            let usable =
+                crate::content::media::may_use_among(&self.inner.pool, user, &media).await?;
+            items.retain(|i| !is_media(i) || usable.contains(&i.id));
+        }
+        Ok(items)
+    }
+
+    async fn title_prefix_rows(
+        &self,
+        item_type: &str,
+        prefix: &str,
+        group: Option<&crate::group::GroupPredicate>,
+        limit: i64,
+        content_only: bool,
+    ) -> Result<Vec<Item>> {
+        let kind = if content_only {
+            format!(" AND {}", crate::content::kind::listable_predicate())
+        } else {
+            String::new()
+        };
         let pattern = format!(
             "{}%",
             prefix
@@ -6473,7 +6613,7 @@ impl ItemService {
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{tenant}{group} \
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{kind}{tenant}{group} \
              ORDER BY title LIMIT $3",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
@@ -6723,7 +6863,7 @@ impl ItemService {
         match self.load(item_id).await {
             Ok(Some(item)) => match serde_json::to_string(&item) {
                 Ok(json) => {
-                    self.dispatch_write_tap("tap_item_update_index", &json, &background)
+                    self.dispatch_item_tap("tap_item_update_index", item.kind, &json, &background)
                         .await;
                 }
                 Err(e) => warn!(item_id = %item_id, error = %e, "serialize item for index tap"),

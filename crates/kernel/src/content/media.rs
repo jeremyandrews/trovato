@@ -147,21 +147,6 @@ pub const SOURCES: &[MediaSource] = &[
     },
 ];
 
-/// The refusal of a media item's save in a stage: media items are Live only
-/// until the stage work for them (BG15z).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MediaLiveOnly;
-
-impl std::fmt::Display for MediaLiveOnly {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "media items are Live only: a media item cannot be saved in a stage or moved to one",
-        )
-    }
-}
-
-impl std::error::Error for MediaLiveOnly {}
-
 /// The type [`adopt_files`] falls back to when no media type's source accepts
 /// a file's MIME type.
 pub const FALLBACK_TYPE: &str = "document";

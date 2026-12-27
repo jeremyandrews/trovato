@@ -18,7 +18,7 @@
         {% if revision.log %}{{ t(s="Log message: {log}", log=revision.log) }}{% endif %}
     </p>
     <p class="operations">
-        <a href="/item/{{ item_id }}">{{ t(s="View {title}", title=item_title) }}</a>
+        {% if item_has_page %}<a href="/item/{{ item_id }}">{{ t(s="View {title}", title=item_title) }}</a>{% endif %}
         {% if latest_state is defined %}
         <a href="/item/{{ item_id }}/edit" class="button button--small">{{ t(s="Edit {title}", title=item_title) }}</a>
         {% endif %}

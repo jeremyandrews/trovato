@@ -675,6 +675,14 @@ impl AppState {
             .load_enabled(&config.plugins_dirs, &enabled_set)
             .await
             .context("failed to load plugins")?;
+        // A manifest is checked against the kinds this site knows, which only
+        // the database can say.
+        if plugin_runtime.names_item_kinds() {
+            let kinds = crate::content::kind::all_names(&db)
+                .await
+                .context("failed to read the item kinds")?;
+            plugin_runtime.refuse_unknown_item_kinds(&kinds);
+        }
 
         // One line naming every plugin that runs SQL the kernel does not
         // compile, so an operator reading the boot log sees each grant (D-60).

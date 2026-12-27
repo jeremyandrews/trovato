@@ -395,6 +395,8 @@ pub(crate) async fn load_targets(
                     meta: super::plan::ItemMeta {
                         created: Some(item.created),
                         changed: Some(item.changed),
+                        // Only content has a page to link to.
+                        url: (item.kind != crate::content::kind::CONTENT_CODE).then(String::new),
                         ..super::plan::ItemMeta::default()
                     },
                 },

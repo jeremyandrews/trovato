@@ -116,6 +116,16 @@ pub struct PluginInfo {
     /// metadata (added by B411). See [`AccessDecl`].
     #[serde(default)]
     pub access: AccessDecl,
+
+    /// The item kinds besides content this plugin's item taps hear of, by
+    /// name (`item_tap_kinds = ["media"]`; added by BG11 part 5b). With the
+    /// key every item payload the plugin gets says its `kind`; without it the
+    /// plugin hears of content alone ([`crate::content::item_taps`]). A name
+    /// the `item_kind` registry does not hold refuses the plugin when it
+    /// loads. Naming a kind never makes the kernel ask `tap_item_access` about
+    /// its items.
+    #[serde(default)]
+    pub item_tap_kinds: Vec<String>,
 }
 
 /// The `[access]` table of a plugin manifest: the item fields the plugin's
@@ -916,6 +926,33 @@ fn is_valid_field_ref(value: &str) -> bool {
 }
 
 impl PluginInfo {
+    /// Refuse a kind in `item_tap_kinds` that is not one of `registered`
+    /// (the names of the `item_kind` registry), naming the plugin and the kind.
+    ///
+    /// # Errors
+    ///
+    /// When a named kind is not registered.
+    pub fn check_item_tap_kinds(
+        &self,
+        registered: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        if let Some(kind) = self
+            .item_tap_kinds
+            .iter()
+            .find(|k| !registered.contains(*k))
+        {
+            let mut known: Vec<&str> = registered.iter().map(String::as_str).collect();
+            known.sort_unstable();
+            anyhow::bail!(
+                "plugin '{}' names \"{kind}\" in item_tap_kinds, which is not a registered item \
+                 kind. Registered: {}",
+                self.name,
+                known.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     /// Whether the manifest grants `raw_sql`: SQL the kernel does not compile,
     /// past the table allowlist, with no viewer, stage or language applied. The
     /// admin plugin listing marks every holder and boot names them
@@ -990,6 +1027,18 @@ impl PluginInfo {
                     self.name,
                     tap,
                     KNOWN_TAPS.join(", ")
+                );
+            }
+        }
+
+        // The shape of a kind's name; whether it is registered is checked
+        // where the plugin loads, which can read the registry.
+        for kind in &self.item_tap_kinds {
+            if !crate::content::kind::is_kind_name(kind) {
+                anyhow::bail!(
+                    "plugin '{}' names \"{kind}\" in item_tap_kinds, which is not a kind's name \
+                     (lowercase letters, digits and underscores)",
+                    self.name
                 );
             }
         }
@@ -2253,6 +2302,7 @@ api_version = "1.2.3"
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         }
     }

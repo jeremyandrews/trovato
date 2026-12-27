@@ -1814,7 +1814,7 @@ fn the_autocomplete_suggests_content_unless_a_field_targets_another_kind() {
                     // administrator does; seeing one used is not browsing.
                     ("media", "an author" | "an administrator") => live(kind),
                     // The Kind step opens the rest to the administrator alone.
-                    ("tag" | "form" | "profile", "an administrator") => live(kind),
+                    (_, "an administrator") => live(kind),
                     _ => Vec::new(),
                 };
                 assert_eq!(got, expect, "{who}: a field targeting kind {kind}");
@@ -1943,6 +1943,16 @@ fn a_media_items_edit_delete_and_revision_pages_keep_working() {
         let seed = seed(app).await;
         let cookies = admin_cookies(app).await;
         let (media, _) = seed.ids_of("media");
+        // The seeded revision is the item's current one, as a save makes it.
+        sqlx::query(
+            "UPDATE item SET current_revision_id = \
+             (SELECT id FROM item_revision WHERE item_id = $1) WHERE id = $1",
+        )
+        .bind(media)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.items().invalidate(media);
         for page in ["edit", "delete", "revisions"] {
             let (status, _, body) = answer(app, &cookies, &format!("/item/{media}/{page}")).await;
             assert_eq!(status, StatusCode::OK, "{page}: {body}");
@@ -2239,8 +2249,41 @@ fn a_stage_takes_content_only() {
         });
         let seed = seed(app).await;
         let items = app.state.items();
+        // A comment item is one on a host, which stays on Live here.
+        let host = insert_item_of(
+            &app.db,
+            (DEFAULT_TENANT_ID, Uuid::nil()),
+            seed.type_of("content"),
+            "k5b host",
+            1,
+            0,
+        )
+        .await;
+        sqlx::query("UPDATE item SET comment_mode = 'open' WHERE id = $1")
+            .bind(host)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let comment = items
+            .create_comment(
+                trovato_kernel::content::comment_kind::NewComment {
+                    host_id: host,
+                    parent_id: None,
+                    subject: None,
+                    body: Some("k5b in a stage".to_string()),
+                    body_format: None,
+                },
+                &admin(),
+            )
+            .await
+            .expect("comment on the host")
+            .comment
+            .id;
         for kind in KINDS {
-            let (live, _) = seed.ids_of(kind);
+            let live = match kind {
+                "comment" => comment,
+                _ => seed.ids_of(kind).0,
+            };
             let edit = items
                 .update_in_stage(live, update(Some("staged"), None), stage, &admin())
                 .await;

@@ -519,6 +519,7 @@ mod tests {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         };
 
@@ -673,6 +674,7 @@ mod tests {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         };
 
@@ -708,6 +710,7 @@ mod tests {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         };
         let policy = DbPolicy::derive(&info, Path::new("/nonexistent"));

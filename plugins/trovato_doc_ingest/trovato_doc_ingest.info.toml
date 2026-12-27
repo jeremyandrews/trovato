@@ -4,6 +4,9 @@ version = "0.108.0"
 api_version = "0.108"
 default_enabled = false
 dependencies = []
+# Media items are edited, uploaded to and saved as content is, and this plugin
+# serves them too: its item taps hear of them.
+item_tap_kinds = ["media"]
 
 [taps]
 implements = [

@@ -223,8 +223,8 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
             .join("; ");
         return ToolError::invalid(format!("/fields/{first}"), message);
     }
-    // A media item saved in a stage, or moved to one: media are Live only.
-    if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
+    // An item that is not content saved in a stage, or moved to one.
+    if let Some(refused) = e.downcast_ref::<crate::content::kind::LiveOnly>() {
         return ToolError::conflict(refused.to_string(), None);
     }
     // A comment written as another item is, or without the right.
@@ -1678,15 +1678,16 @@ mod write_error_tests {
     /// only, never an internal failure.
     #[test]
     fn a_media_item_in_a_stage_is_a_conflict() {
-        match super::write_error(crate::content::media::MediaLiveOnly.into()) {
+        let refused = || crate::content::kind::LiveOnly {
+            kind: crate::content::kind::MEDIA_KIND.to_string(),
+        };
+        match super::write_error(refused().into()) {
             ToolError::Conflict { message, .. } => {
                 assert!(message.contains("Live only"), "{message}");
             }
             other => panic!("expected a conflict, got {other:?}"),
         }
-        let status = super::write_error(crate::content::media::MediaLiveOnly.into())
-            .to_app_error()
-            .status();
+        let status = super::write_error(refused().into()).to_app_error().status();
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
     }
 }

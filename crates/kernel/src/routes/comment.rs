@@ -1565,6 +1565,18 @@ async fn viewable_item(
     Ok(PageTarget { item, item_path })
 }
 
+/// Whether the comment pages, and the comment JSON API, show `viewer` the
+/// comment `id`: `trovato_comments` is enabled, and the comment is one they
+/// may see on an item they may see. What another address asks before it sends
+/// the viewer there.
+pub(crate) async fn opens_for(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    id: Uuid,
+) -> bool {
+    state.is_plugin_enabled("trovato_comments") && viewable_comment(state, viewer, id).await.is_ok()
+}
+
 /// Load a comment the viewer may see on an item they may see.
 ///
 /// A comment that is not published is seen only by its author and a

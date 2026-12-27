@@ -56,6 +56,8 @@ struct AuditRow {
     user_name: Option<String>,
     ip_address: String,
     details: serde_json::Value,
+    /// Whether `entity_id` is a content item, whose page the row links to.
+    has_page: bool,
 }
 
 /// GET /admin/reports/audit
@@ -94,7 +96,9 @@ async fn audit_report(
     };
     let list_sql = format!(
         "SELECT a.created, a.action, a.entity_type, a.entity_id, a.user_id, \
-                u.name AS user_name, a.ip_address, a.details \
+                u.name AS user_name, a.ip_address, a.details, \
+                (a.entity_type = 'item' AND EXISTS (SELECT 1 FROM item i \
+                 WHERE i.id::text = a.entity_id AND i.kind = 0)) AS has_page \
          FROM audit_log a LEFT JOIN users u ON u.id = a.user_id{condition} \
          ORDER BY {order_by}, {ties} LIMIT ${} OFFSET ${}",
         n + 1,

@@ -108,10 +108,11 @@ async fn your_content(state: &AppState, viewer: &UserContext) -> Option<Panel> {
         return None;
     }
     // The viewer's content on this request's site (hosted tenancy part 2), not
-    // the comments they wrote (kind 1).
+    // the comments they wrote or the media they uploaded.
+    let kind = crate::content::kind::listable_predicate();
     let tenant = crate::tenant_scope::sql_filter("tenant_id");
     let (total, unpublished): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE status <> 1) FROM item WHERE author_id = $1 AND kind <> 1{tenant}",
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE status <> 1) FROM item WHERE author_id = $1 AND {kind}{tenant}",
     )))
     .bind(viewer.id)
     .fetch_one(state.db())
@@ -128,7 +129,7 @@ async fn your_content(state: &AppState, viewer: &UserContext) -> Option<Panel> {
         return None;
     }
     let ids: Vec<(uuid::Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM item WHERE author_id = $1 AND kind <> 1{tenant} ORDER BY changed DESC, id DESC LIMIT $2",
+        "SELECT id FROM item WHERE author_id = $1 AND {kind}{tenant} ORDER BY changed DESC, id DESC LIMIT $2",
     )))
     .bind(viewer.id)
     .bind(ROWS)

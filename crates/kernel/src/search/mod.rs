@@ -586,12 +586,13 @@ impl SearchVisibility {
     }
 
     /// The statement's `WHERE` without group rules: one of three fixed
-    /// strings. A viewer the bypass does not admit sees content alone (the
-    /// Kind step), through the literal `kind = 0`.
+    /// strings. Search finds content alone, whoever asks, through the literal
+    /// `kind = 0`: the administrator may open an item of another kind, but it
+    /// is not the site's content.
     fn site_predicate(&self) -> &'static str {
         if self.admin_bypass {
             "search_vector @@ to_tsquery('english', $1) \
-             AND stage_id = ANY($2)"
+             AND kind = 0 AND stage_id = ANY($2)"
         } else if self.own_unpublished_author.is_some() {
             "search_vector @@ to_tsquery('english', $1) \
              AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
@@ -1373,8 +1374,7 @@ mod tests {
 
     /// Without group rules the three statements are fixed strings (B298b):
     /// a site with no group types, or a viewer who bypasses them, runs one
-    /// statement text per shape. A viewer the bypass does not admit is
-    /// shown content alone, as the Kind step decides.
+    /// statement text per shape. Every viewer is shown content alone.
     #[test]
     fn without_group_rules_the_search_predicate_is_fixed_and_content_only() {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
@@ -1393,7 +1393,7 @@ mod tests {
         assert_eq!(
             v.predicate(),
             "search_vector @@ to_tsquery('english', $1) \
-             AND stage_id = ANY($2)"
+             AND kind = 0 AND stage_id = ANY($2)"
         );
     }
 

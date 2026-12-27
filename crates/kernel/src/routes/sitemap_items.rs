@@ -13,8 +13,8 @@
 //! [`OVERFLOW_REBUILD_AFTER_SECS`], so a busy site does not walk its index for
 //! every row it publishes.
 //!
-//! The walk applies the site, the stage, `status` and the type exclusions,
-//! which the index carries. The group rules, the per item exclusion and the
+//! The walk applies the site, the stage, `status`, the kind (content alone) and
+//! the type exclusions. The group rules, the per item exclusion and the
 //! anonymous access pass act on the rows of one chunk, which may therefore
 //! hold fewer than [`SITEMAP_CHUNK`] entries; a chunk never borrows from the
 //! next.
@@ -120,8 +120,8 @@ impl Exclusions {
     }
 }
 
-/// The site's published Live rows the walk and the chunks both read, with the
-/// type exclusions, selecting `columns`.
+/// The site's published Live content the walk and the chunks both read, with
+/// the type exclusions, selecting `columns`.
 fn candidates(exclusions: &Exclusions) -> SelectStatement {
     let col = |name: &str| Expr::col(Alias::new(name));
     let tenant = crate::tenant_scope::tenant().unwrap_or(DEFAULT_TENANT_ID);
@@ -130,7 +130,8 @@ fn candidates(exclusions: &Exclusions) -> SelectStatement {
         .from(Alias::new("item"))
         .and_where(col("tenant_id").eq(tenant))
         .and_where(col("stage_id").eq(LIVE_STAGE_ID))
-        .and_where(col("status").eq(1));
+        .and_where(col("status").eq(1))
+        .and_where(Expr::cust(crate::content::kind::listable_predicate()));
     if !exclusions.types.is_empty() {
         query.and_where(col("type").is_not_in(exclusions.types.iter().cloned()));
     }

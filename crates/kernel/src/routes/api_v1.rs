@@ -51,11 +51,12 @@ pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
                 .paged(10, 50)
                 .query(
                     "item_type",
-                    "With type=category_term: the content type whose field is being filled in",
+                    "The content type whose reference field is being filled in: needed with \
+                     type=category_term, and for a type that is not content (media, a tag)",
                 )
                 .query(
                     "field",
-                    "With type=category_term: the term reference field being filled in",
+                    "The reference field being filled in, of `item_type`; `type` is its target",
                 )
                 .query(
                     "item",
@@ -142,6 +143,10 @@ async fn openapi_spec(State(state): State<AppState>) -> impl IntoResponse {
 /// For `type=category_term` the answer is category terms instead, in the same
 /// shape, decided by `autocomplete_terms`.
 ///
+/// Suggests content alone. A type of another kind (media, a tag) is answered
+/// only for a reference field that declares it its target, named by
+/// `item_type` and `field`, with the items the viewer may browse.
+///
 /// Answers as the viewer. The query is a coarse candidate filter — type, title
 /// prefix, published — and
 /// [`filter_page_for_view`](crate::content::ItemService::filter_page_for_view)
@@ -200,11 +205,21 @@ async fn autocomplete_items(
         .items()
         .listing_group_predicate(&user, Some(&[item_type.to_string()]))
         .await;
-    match state
-        .items()
-        .title_prefix_candidates(item_type, query, group.as_ref(), candidate_limit)
-        .await
-    {
+    let items = state.items();
+    let candidates = if declares_target(&state, &params, item_type) {
+        match items
+            .reference_candidates(item_type, query, group.as_ref(), candidate_limit)
+            .await
+        {
+            Ok(rows) => items.browsable(rows, &user).await,
+            Err(e) => Err(e),
+        }
+    } else {
+        items
+            .title_prefix_candidates(item_type, query, group.as_ref(), candidate_limit)
+            .await
+    };
+    match candidates {
         Ok(candidates) => {
             let page_size = usize::try_from(limit).unwrap_or(0);
             let visible = state
@@ -227,6 +242,21 @@ async fn autocomplete_items(
             answer(Vec::new())
         }
     }
+}
+
+/// Whether the request names (`item_type` and `field`) a reference field whose
+/// declared target is `target`. Read from the types this server holds.
+fn declares_target(state: &AppState, params: &HashMap<String, String>, target: &str) -> bool {
+    use trovato_sdk::types::FieldType;
+    let (Some(item_type), Some(field)) = (params.get("item_type"), params.get("field")) else {
+        return false;
+    };
+    state.content_types().get(item_type).is_some_and(|t| {
+        t.fields.iter().any(|f| {
+            f.field_name == *field
+                && matches!(&f.field_type, FieldType::RecordReference(to) if to == target)
+        })
+    })
 }
 
 /// The `RecordReference` target type of a category term field.
