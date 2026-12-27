@@ -2211,11 +2211,6 @@ fn validate_item_comment_modes(
     }
 }
 
-/// Refuse an imported item type whose field definitions the kernel cannot
-/// hold ([`crate::content::field_values::field_definition_problem`]), or whose
-/// rules across fields and title constraints it cannot
-/// ([`crate::content::rules::type_problem`]), as the admin forms, the type
-/// registry and a plugin's declaration refuse them.
 /// Fail every item type file that would drop a field holding values: an
 /// import never deletes content ([`crate::content::type_import`]). Read
 /// before the first write, so the whole set stops; the write itself checks
@@ -2245,35 +2240,47 @@ async fn validate_removed_fields(
                 continue;
             }
         };
-        for field in
-            crate::content::type_import::removed_fields(&stored.settings, &item_type.settings)
+        let removed =
+            crate::content::type_import::removed_fields(&stored.settings, &item_type.settings);
+        if removed.is_empty() {
+            continue;
+        }
+        match crate::content::type_import::count_holding_in(
+            pool,
+            site,
+            &item_type.type_name,
+            &removed,
+        )
+        .await
         {
-            match crate::content::type_import::count_holding(
-                pool,
-                site,
-                &item_type.type_name,
-                &field,
-            )
-            .await
-            {
-                Ok(0) => {}
-                Ok(count) => failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: crate::content::type_import::held_message(
-                        &item_type.type_name,
-                        &field,
-                        count,
-                    ),
-                }),
-                Err(e) => failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: format!("failed to count the values of field '{field}': {e:#}"),
-                }),
+            Ok(counts) => {
+                for field in &removed {
+                    let count = counts.get(field).copied().unwrap_or(0);
+                    if count > 0 {
+                        failures.push(ConfigImportFailure {
+                            filename: pe.filename.clone(),
+                            error: crate::content::type_import::held_message(
+                                &item_type.type_name,
+                                field,
+                                count,
+                            ),
+                        });
+                    }
+                }
             }
+            Err(e) => failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!("failed to count the values of the removed fields: {e:#}"),
+            }),
         }
     }
 }
 
+/// Refuse an imported item type whose field definitions the kernel cannot
+/// hold ([`crate::content::field_values::field_definition_problem`]), or whose
+/// rules across fields and title constraints it cannot
+/// ([`crate::content::rules::type_problem`]), as the admin forms, the type
+/// registry and a plugin's declaration refuse them.
 fn validate_item_type_fields(
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     kinds: &crate::content::field_kinds::FieldKinds,

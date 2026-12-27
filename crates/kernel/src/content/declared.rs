@@ -38,6 +38,9 @@ use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition};
 /// The key of the record, in a field's `settings` and in a type's.
 pub const KEY: &str = "declared";
 
+/// The title label a type is stored with when its plugin declares none.
+pub const DEFAULT_TITLE_LABEL: &str = "Title";
+
 /// The field keys that name a field rather than set it.
 const NAME: &str = "field_name";
 
@@ -284,10 +287,16 @@ pub fn merge_type(
 ) -> TypeMerge {
     let record = stored.settings.get(KEY);
     let mut assumed = Vec::new();
-    // The type's own settings, by the same rule as a field's.
-    let mut own = |key: &str, now: Option<Value>, then: Option<Value>| -> Option<Value> {
+    // The type's own settings, by the same rule as a field's. `unset` is what
+    // a record without `key` stands for: the value the row was given when the
+    // plugin declared none.
+    let mut own = |key: &str,
+                   now: Option<Value>,
+                   then: Option<Value>,
+                   unset: Option<Value>|
+     -> Option<Value> {
         let keep = match record {
-            Some(_) => now != type_setting(record, key),
+            Some(_) => now != type_setting(record, key).or(unset),
             None => {
                 let differs = now != then;
                 if differs {
@@ -302,6 +311,7 @@ pub fn merge_type(
         "label",
         Some(Value::from(stored.label)),
         Some(Value::from(def.label.as_str())),
+        None,
     )
     .and_then(|v| v.as_str().map(str::to_string))
     .unwrap_or_else(|| def.label.clone());
@@ -309,14 +319,17 @@ pub fn merge_type(
         "description",
         stored.description.map(Value::from),
         Some(Value::from(def.description.as_str())),
+        None,
     )
     .and_then(|v| v.as_str().map(str::to_string));
-    // A declaration without a title label says nothing about it.
+    // A declaration without a title label says nothing about it. A type
+    // first declared without one was stored with the default.
     let title_label = match def.title_label.as_deref() {
         Some(declared) => own(
             "title_label",
             stored.title_label.map(Value::from),
             Some(Value::from(declared)),
+            Some(Value::from(DEFAULT_TITLE_LABEL)),
         )
         .and_then(|v| v.as_str().map(str::to_string)),
         None => stored.title_label.map(str::to_string),
@@ -508,5 +521,35 @@ mod tests {
         assert!(settings["fields"][0]["settings"].get(KEY).is_none());
         carry_records(&stored, &mut settings);
         assert_eq!(settings, stored);
+    }
+
+    /// A type first declared without a title label is stored with the
+    /// default one. Nobody changed that, so the first title label the plugin
+    /// declares later reaches the type; an administrator's own stays.
+    #[test]
+    fn a_title_label_declared_later_replaces_the_default_nobody_changed() {
+        let def = |title_label: Option<&str>| ContentTypeDefinition {
+            machine_name: "event".into(),
+            label: "Event".into(),
+            description: "An event".into(),
+            title_label: title_label.map(str::to_string),
+            fields: Vec::new(),
+        };
+        let settings = new_type_settings(&def(None));
+        let merged = |title_label: &str| {
+            merge_type(
+                Stored {
+                    label: "Event",
+                    description: Some("An event"),
+                    title_label: Some(title_label),
+                    settings: &settings,
+                },
+                &def(Some("Headline")),
+                |_| None,
+            )
+            .title_label
+        };
+        assert_eq!(merged(DEFAULT_TITLE_LABEL).as_deref(), Some("Headline"));
+        assert_eq!(merged("Name").as_deref(), Some("Name"));
     }
 }

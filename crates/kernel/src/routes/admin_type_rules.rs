@@ -15,6 +15,8 @@
 //! run on each row alone so its refusal is shown beside the control it is
 //! about, and on the title constraints the same way.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use trovato_sdk::types::FieldDefinition;
 
@@ -132,11 +134,16 @@ impl RuleRow {
         };
         let kind = posted.get(&name("kind"))?.to_string();
         Some(Self {
-            names: posted
-                .checkbox_values(&name("names"))
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
+            names: {
+                let mut seen = HashSet::new();
+                posted
+                    .checkbox_values(&name("names"))
+                    .into_iter()
+                    .filter(|n| seen.insert(*n))
+                    .take(MAX_NAMES + 1)
+                    .map(str::to_string)
+                    .collect()
+            },
             left: get("left"),
             op: get("op"),
             right: get("right"),
@@ -201,10 +208,13 @@ impl RuleRow {
 
     /// The control a problem the kernel found in this row's rule belongs
     /// beside: the one naming `name` when the problem is a field the type
-    /// does not have, else the row's first.
+    /// does not have or one a comparison cannot read, else the row's first.
     fn control_for(&self, n: usize, problem: &str) -> String {
         let at = |key: &str| format!("rule_{n}_{key}");
-        let named = |name: &str| problem.contains(&format!("'{name}' is not a field"));
+        let named = |name: &str| {
+            problem.contains(&format!("'{name}' is not a field"))
+                || problem.contains(&format!("'{name}' is not a number"))
+        };
         match self.kind.as_str() {
             "compare" if !self.left.is_empty() && named(&self.left) => at("left"),
             "compare" if !self.right.is_empty() && named(&self.right) => at("right"),
@@ -279,11 +289,22 @@ pub(super) enum Action {
 pub(super) struct TypeRulesForm {
     title: TitleValues,
     rows: Vec<RuleRow>,
+    /// The type holds, or the submission carries, more rules than
+    /// [`MAX_ROWS`] or a rule of more fields than [`MAX_NAMES`]: shown as far
+    /// as the form goes and never saved, so no rule is cut off.
+    too_large: bool,
 }
 
-/// How many rows a submission may carry: far more than any type needs, so a
-/// crafted post cannot make the form loop.
+/// How many rows the form saves, and how many a submission is read for:
+/// far more than any type needs, so a crafted post cannot make the form
+/// loop. A type holding more is shown, and saved only from its config file.
 const MAX_ROWS: usize = 100;
+
+/// How many fields one rule of a submission may name.
+const MAX_NAMES: usize = 256;
+
+/// How many names a form shown again marks as no field of the type.
+const MAX_UNKNOWN: usize = 16;
 
 impl TypeRulesForm {
     /// The form of a type whose `settings` are given.
@@ -295,6 +316,11 @@ impl TypeRulesForm {
                 .map(|n| n.to_string())
                 .unwrap_or_default()
         };
+        let rows: Vec<RuleRow> = settings
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(|rules| rules.iter().map(RuleRow::of).collect())
+            .unwrap_or_default();
         Self {
             title: TitleValues {
                 required: tc
@@ -309,17 +335,18 @@ impl TypeRulesForm {
                     .unwrap_or_default()
                     .to_string(),
             },
-            rows: settings
-                .get("rules")
-                .and_then(Value::as_array)
-                .map(|rules| rules.iter().map(RuleRow::of).collect())
-                .unwrap_or_default(),
+            too_large: Self::over(&rows),
+            rows,
         }
     }
 
     /// The form a submission holds, with what it asks for.
     pub(super) fn from_posted(posted: &PostedForm) -> (Self, Action) {
         let get = |key: &str| posted.get(key).unwrap_or_default().trim().to_string();
+        // One row past the most the form saves, to know there are more.
+        let rows: Vec<RuleRow> = (0..=MAX_ROWS)
+            .map_while(|n| RuleRow::posted(posted, n))
+            .collect();
         let form = Self {
             title: TitleValues {
                 required: posted.contains("title_required"),
@@ -327,9 +354,8 @@ impl TypeRulesForm {
                 max_length: get("title_max_length"),
                 pattern: posted.get("title_pattern").unwrap_or_default().to_string(),
             },
-            rows: (0..MAX_ROWS)
-                .map_while(|n| RuleRow::posted(posted, n))
-                .collect(),
+            too_large: Self::over(&rows),
+            rows,
         };
         let action = if posted.contains("add_rule") {
             Action::Add(get("new_rule_kind"))
@@ -343,10 +369,18 @@ impl TypeRulesForm {
         (form, action)
     }
 
-    /// Apply `action`: a row added or removed. `Save` changes nothing.
+    /// Whether `rows` are more than the form saves.
+    fn over(rows: &[RuleRow]) -> bool {
+        rows.len() > MAX_ROWS || rows.iter().any(|r| r.names.len() > MAX_NAMES)
+    }
+
+    /// Apply `action`: a row added or removed. `Save` changes nothing, and no
+    /// row is added past [`MAX_ROWS`].
     pub(super) fn apply(&mut self, action: &Action) {
         match action {
-            Action::Add(kind) if KINDS.iter().any(|(k, _, _)| k == kind) => {
+            Action::Add(kind)
+                if self.rows.len() < MAX_ROWS && KINDS.iter().any(|(k, _, _)| k == kind) =>
+            {
                 self.rows.push(RuleRow::new(kind));
             }
             Action::Remove(n) if *n < self.rows.len() => {
@@ -363,6 +397,12 @@ impl TypeRulesForm {
         fields: &[FieldDefinition],
     ) -> Result<(Value, Value), Vec<ValidationError>> {
         let mut errors = Vec::new();
+        if self.too_large {
+            errors.push(ValidationError::form(
+                "This form saves at most 100 rules, each naming at most 256 fields, and this \
+                 type has more. Nothing was saved: change these rules in the type's config file.",
+            ));
+        }
         let mut title = serde_json::Map::new();
         if self.title.required {
             title.insert("required".into(), Value::Bool(true));
@@ -385,7 +425,8 @@ impl TypeRulesForm {
             }
         }
         if !self.title.pattern.trim().is_empty() {
-            title.insert("pattern".into(), Value::from(self.title.pattern.trim()));
+            // As typed: a space at either end is part of the pattern.
+            title.insert("pattern".into(), Value::from(self.title.pattern.as_str()));
         }
         let title = Value::Object(title);
         for problem in rules::type_problems(fields, &json!({ "title_constraints": title })) {
@@ -506,14 +547,20 @@ impl TypeRulesForm {
         );
         // A name a submission or a stored rule holds that the type lacks
         // keeps its place, marked, so the form shows what was typed.
-        for row in &self.rows {
-            for name in row.names_shown() {
-                if name != rules::STATUS && !names.iter().any(|(n, _)| n == name) {
-                    names.push((
-                        name.to_string(),
-                        text.plain("{name} (no such field)", &[("name", name)]),
-                    ));
-                }
+        // At most a few: they are there to show what was typed beside its
+        // refusal, which a save gives whatever the form shows.
+        let mut listed: HashSet<String> = names.iter().map(|(n, _)| n.clone()).collect();
+        let mut unknown = 0;
+        for name in self.rows.iter().flat_map(RuleRow::names_shown) {
+            if unknown == MAX_UNKNOWN {
+                break;
+            }
+            if name != rules::STATUS && listed.insert(name.to_string()) {
+                unknown += 1;
+                names.push((
+                    name.to_string(),
+                    text.plain("{name} (no such field)", &[("name", name)]),
+                ));
             }
         }
         let mut conditions = names.clone();
@@ -748,5 +795,204 @@ mod tests {
         let row = RuleRow::new("compare");
         let err = row.rule(2).unwrap_err();
         assert_eq!(err.field.as_deref(), Some("rule_2_left"));
+    }
+
+    fn fields() -> Vec<FieldDefinition> {
+        serde_json::from_value(json!([
+            { "field_name": "a", "field_type": { "Text": { "max_length": null } }, "label": "A" },
+            { "field_name": "n", "field_type": "Integer", "label": "N" },
+            { "field_name": "d", "field_type": "Date", "label": "D" },
+            { "field_name": "b", "field_type": "Boolean", "label": "B" },
+            { "field_name": "v", "field_type": { "Text": { "max_length": null } }, "label": "V",
+              "settings": { "visible_when": { "field": "b", "equals": "1" } } }
+        ]))
+        .unwrap()
+    }
+
+    /// The refusals of `form`, as (control, message).
+    fn refusals(form: &TypeRulesForm) -> Vec<(Option<String>, String)> {
+        form.settings(&fields())
+            .unwrap_err()
+            .into_iter()
+            .map(|e| (e.field, e.message))
+            .collect()
+    }
+
+    /// A type holding more rules than the form saves is shown and never
+    /// saved, so no rule past the last row is dropped; no row is added past
+    /// the most, and a submission one row over is refused as well.
+    #[test]
+    fn more_rules_than_the_form_saves_are_never_cut_off() {
+        let rule = json!({ "at_least_one": ["a"] });
+        let settings = json!({ "rules": vec![rule.clone(); MAX_ROWS + 1] });
+        let form = TypeRulesForm::from_settings(&settings);
+        assert_eq!(form.rows.len(), MAX_ROWS + 1, "every stored rule is shown");
+        let refused = refusals(&form);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].0, None, "a refusal of the whole form");
+
+        let mut full = TypeRulesForm::from_settings(&json!({ "rules": vec![rule; MAX_ROWS] }));
+        assert!(full.settings(&fields()).is_ok(), "the most the form saves");
+        full.apply(&Action::Add("compare".into()));
+        assert_eq!(full.rows.len(), MAX_ROWS, "no row added past the most");
+
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for n in 0..=MAX_ROWS {
+            pairs.push((format!("rule_{n}_kind"), "at_least_one".into()));
+            pairs.push((format!("rule_{n}_names[]"), "a".into()));
+        }
+        pairs.push((format!("remove_rule_{MAX_ROWS}"), String::new()));
+        let (mut posted, action) = TypeRulesForm::from_posted(&PostedForm(pairs));
+        assert_eq!(
+            action,
+            Action::Remove(MAX_ROWS),
+            "the last row's own button"
+        );
+        assert!(refusals(&posted).len() == 1, "one row over is not saved");
+        posted.apply(&action);
+        posted.too_large = TypeRulesForm::over(&posted.rows);
+        assert!(
+            posted.settings(&fields()).is_ok(),
+            "removed down to the most"
+        );
+    }
+
+    /// The names a row posts are read once each and no more than a rule may
+    /// name: a post of more is refused, never cut short and saved.
+    #[test]
+    fn a_rows_names_are_read_once_each_and_bounded() {
+        let mut pairs = vec![("rule_0_kind".to_string(), "at_least_one".to_string())];
+        for _ in 0..3 {
+            pairs.push(("rule_0_names[]".into(), "a".into()));
+        }
+        let (form, _) = TypeRulesForm::from_posted(&PostedForm(pairs.clone()));
+        assert_eq!(form.rows[0].names, vec!["a".to_string()]);
+        for n in 0..(MAX_NAMES * 4) {
+            pairs.push(("rule_0_names[]".into(), format!("x{n}")));
+        }
+        let (form, _) = TypeRulesForm::from_posted(&PostedForm(pairs));
+        assert_eq!(form.rows[0].names.len(), MAX_NAMES + 1);
+        assert!(form.too_large);
+        assert!(form.settings(&fields()).is_err());
+    }
+
+    /// A title pattern is stored as typed: a space at either end is part of
+    /// it, and a pattern of spaces alone is no pattern.
+    #[test]
+    fn a_title_pattern_is_stored_as_typed() {
+        let (form, _) = TypeRulesForm::from_posted(&posted(&[("title_pattern", "a| b ")]));
+        let (_, title) = form.settings(&fields()).unwrap();
+        assert_eq!(title["pattern"], "a| b ");
+        let (form, _) = TypeRulesForm::from_posted(&posted(&[("title_pattern", "  ")]));
+        let (_, title) = form.settings(&fields()).unwrap();
+        assert!(title.is_null(), "{title}");
+    }
+
+    /// Every problem the kernel's check finds in a rule or a title constraint
+    /// the form can post is shown with the form's own message, beside the
+    /// control it is about: the wording `rules.rs` gives each problem is what
+    /// this form reads, and a change to it fails here.
+    #[test]
+    fn every_problem_the_kernel_finds_is_placed_and_worded_by_the_form() {
+        let row = |pairs: &[(&str, &str)]| {
+            let (form, _) = TypeRulesForm::from_posted(&posted(pairs));
+            refusals(&form)
+        };
+        let cases: Vec<(Vec<(&str, &str)>, &str, &str)> = vec![
+            (
+                vec![("rule_0_kind", "at_least_one"), ("rule_0_names[]", "gone")],
+                "rule_0_names",
+                "Choose a field of this type.",
+            ),
+            (
+                vec![
+                    ("rule_0_kind", "compare"),
+                    ("rule_0_left", "a"),
+                    ("rule_0_op", "lt"),
+                    ("rule_0_right", "gone"),
+                ],
+                "rule_0_right",
+                "Choose a field of this type.",
+            ),
+            (
+                vec![
+                    ("rule_0_kind", "compare"),
+                    ("rule_0_left", "n"),
+                    ("rule_0_op", "lt"),
+                    ("rule_0_right", "d"),
+                ],
+                "rule_0_left",
+                "These two fields cannot be compared: choose two numbers, two dates or two texts.",
+            ),
+            (
+                vec![
+                    ("rule_0_kind", "compare"),
+                    ("rule_0_left", "n"),
+                    ("rule_0_op", "lt"),
+                    ("rule_0_right", "b"),
+                ],
+                "rule_0_right",
+                "Choose a number, date or text field.",
+            ),
+            (
+                vec![
+                    ("rule_0_kind", "compare"),
+                    ("rule_0_left", "status"),
+                    ("rule_0_op", "lt"),
+                    ("rule_0_right", "n"),
+                ],
+                "rule_0_left",
+                "The status can only be named in a condition.",
+            ),
+            (
+                vec![
+                    ("rule_0_kind", "required_when"),
+                    ("rule_0_field", "v"),
+                    ("rule_0_when_field", "a"),
+                    ("rule_0_when", "not_empty"),
+                ],
+                "rule_0_field",
+                "A condition on another field can hide this field, so no rule may require it.",
+            ),
+            (
+                vec![
+                    ("rule_0_kind", "required_when"),
+                    ("rule_0_field", "a"),
+                    ("rule_0_when_field", "gone"),
+                    ("rule_0_when", "not_empty"),
+                ],
+                "rule_0_when_field",
+                "Choose a field of this type.",
+            ),
+            (
+                vec![("title_min_length", "10"), ("title_max_length", "5")],
+                "title_min_length",
+                "The minimum length is above the maximum length.",
+            ),
+            (
+                vec![("title_max_length", "300")],
+                "title_max_length",
+                "A title holds at most 255 characters.",
+            ),
+            (
+                vec![("title_min_length", "300")],
+                "title_min_length",
+                "A title holds at most 255 characters.",
+            ),
+            (
+                vec![("title_pattern", "([a-z")],
+                "title_pattern",
+                "This pattern cannot be used: it is not a regular expression the site \
+                 understands, or it is longer than 1024 bytes.",
+            ),
+        ];
+        for (pairs, control, message) in cases {
+            let refused = row(&pairs);
+            assert_eq!(
+                refused,
+                vec![(Some(control.to_string()), message.to_string())],
+                "{pairs:?}"
+            );
+        }
     }
 }

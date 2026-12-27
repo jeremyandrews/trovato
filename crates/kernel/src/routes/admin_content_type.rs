@@ -1032,10 +1032,11 @@ async fn edit_content_type_form(
     };
 
     // Load the database model to access settings (not available on ContentTypeDefinition)
-    let db_type = crate::models::ItemType::find_by_type(state.db(), &type_name)
-        .await
-        .ok()
-        .flatten();
+    let Some(db_type) =
+        stored_for_form(crate::models::ItemType::find_by_type(state.db(), &type_name).await)
+    else {
+        return render_server_error("Failed to load the content type.");
+    };
     let title_label = db_type
         .as_ref()
         .and_then(|it| it.title_label.as_deref())
@@ -1113,6 +1114,16 @@ async fn edit_content_type_form(
         &[],
     )
     .await
+}
+
+/// The stored type the edit form is built from, `None` (logged) when the
+/// read failed: the form is then not shown, since one built from no settings
+/// would show every rule and switch empty, and its save would store them so.
+fn stored_for_form(
+    read: anyhow::Result<Option<crate::models::ItemType>>,
+) -> Option<Option<crate::models::ItemType>> {
+    read.inspect_err(|e| tracing::error!(error = %e, "failed to load the content type to edit"))
+        .ok()
 }
 
 /// Handle edit content type form submission.
@@ -1227,6 +1238,17 @@ async fn edit_content_type_submit(
         patch.insert("title_constraints".to_string(), title_constraints);
     }
     let had_page = state.content_types().has_page(&type_name);
+    // The title's constraints as they stand and as this save sets them: a
+    // tighter one is set all the same, with a count of the titles it refuses.
+    let titles_before = state.content_types().cached_rules(&type_name).title.clone();
+    let titles_after = settings.get("title_constraints").map(|tc| {
+        crate::content::rules::TypeRules::from_settings(
+            &type_name,
+            &serde_json::json!({ "title_constraints": tc }),
+            &[],
+            form.title_label.as_deref(),
+        )
+    });
 
     match state
         .content_types()
@@ -1250,6 +1272,31 @@ async fn edit_content_type_submit(
                 && let Err(e) = state.search().reindex_bundle(&type_name).await
             {
                 tracing::error!(error = %e, content_type = %type_name, "failed to reindex after content type save");
+            }
+            if let Some(after) = titles_after.filter(|a| title_tightened(&titles_before, &a.title))
+            {
+                match count_breaking_titles(&state, &type_name, &after).await {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        flash::set(
+                            &session,
+                            flash::Level::Warning,
+                            crate::i18n::UiMessage::new(
+                                "{count} item already has a title these title rules refuse. It keeps its title, and still saves while the title is left as it is.",
+                            )
+                            .plural(
+                                "{count} items already have a title these title rules refuse. They keep their titles, and still save while the title is left as it is.",
+                                count,
+                            ),
+                        )
+                        .await;
+                        return Redirect::to(&format!("/admin/structure/types/{type_name}/edit"))
+                            .into_response();
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to count the titles a new title rule refuses");
+                    }
+                }
             }
             Redirect::to("/admin/structure/types").into_response()
         }
@@ -1787,17 +1834,11 @@ struct FieldEditValues {
 /// The constraint controls of the field edit form, as the form shows them:
 /// `None` for a constraint the field's type cannot hold, which the form
 /// offers no control for ([`crate::content::constraints::applies`]).
+/// Each control is keyed by its constraint (one of [`CONSTRAINT_KEYS`]);
+/// `allowed_values`, for a Text or Integer field (a List field keeps its own
+/// list), holds one allowed value per line.
 #[derive(Debug, Clone, Default)]
-struct ConstraintValues {
-    min_length: Option<String>,
-    max_length: Option<String>,
-    min: Option<String>,
-    max: Option<String>,
-    pattern: Option<String>,
-    /// For a Text or Integer field (a List field keeps its own list), one
-    /// allowed value per line.
-    allowed_values: Option<String>,
-}
+struct ConstraintValues(std::collections::BTreeMap<&'static str, String>);
 
 /// The constraint keys the form edits, by control name: each control is
 /// named for its key.
@@ -1813,27 +1854,7 @@ const CONSTRAINT_KEYS: [&str; 6] = [
 impl ConstraintValues {
     /// The value of `key`, `None` when the form does not offer it.
     fn get(&self, key: &str) -> Option<&String> {
-        match key {
-            "min_length" => self.min_length.as_ref(),
-            "max_length" => self.max_length.as_ref(),
-            "min" => self.min.as_ref(),
-            "max" => self.max.as_ref(),
-            "pattern" => self.pattern.as_ref(),
-            "allowed_values" => self.allowed_values.as_ref(),
-            _ => None,
-        }
-    }
-
-    fn slot(&mut self, key: &str) -> Option<&mut Option<String>> {
-        match key {
-            "min_length" => Some(&mut self.min_length),
-            "max_length" => Some(&mut self.max_length),
-            "min" => Some(&mut self.min),
-            "max" => Some(&mut self.max),
-            "pattern" => Some(&mut self.pattern),
-            "allowed_values" => Some(&mut self.allowed_values),
-            _ => None,
-        }
+        self.0.get(key)
     }
 
     /// Whether the field's form offers the control `key`: the field's type
@@ -1864,9 +1885,7 @@ impl ConstraintValues {
                     .join("\n"),
                 Some(other) => other.to_string(),
             };
-            if let Some(slot) = values.slot(key) {
-                *slot = Some(shown);
-            }
+            values.0.insert(key, shown);
         }
         values
     }
@@ -1884,9 +1903,7 @@ impl ConstraintValues {
             } else {
                 text.trim().to_string()
             };
-            if let Some(slot) = values.slot(key) {
-                *slot = Some(text);
-            }
+            values.0.insert(key, text);
         }
         values
     }
@@ -2070,7 +2087,7 @@ fn constraint_fieldset(
              item still saves while the value is left as it is.",
         );
     let mut any = false;
-    if let Some(value) = &values.min_length {
+    if let Some(value) = values.get("min_length") {
         any = true;
         set = set.child(
             "min_length",
@@ -2084,7 +2101,7 @@ fn constraint_fieldset(
                 .weight(0),
         );
     }
-    if let Some(value) = &values.max_length {
+    if let Some(value) = values.get("max_length") {
         any = true;
         let description = match &field.field_type {
             FieldType::TextLong => "Counted in the text, not its markup. Empty: no maximum.",
@@ -2114,7 +2131,7 @@ fn constraint_fieldset(
         }
         control
     };
-    if let Some(value) = &values.min {
+    if let Some(value) = values.get("min") {
         any = true;
         let title = if date {
             "Earliest date"
@@ -2123,12 +2140,12 @@ fn constraint_fieldset(
         };
         set = set.child("min", bound(title, value, 2));
     }
-    if let Some(value) = &values.max {
+    if let Some(value) = values.get("max") {
         any = true;
         let title = if date { "Latest date" } else { "Largest value" };
         set = set.child("max", bound(title, value, 3));
     }
-    if let Some(value) = &values.pattern {
+    if let Some(value) = values.get("pattern") {
         any = true;
         set = set.child(
             "pattern",
@@ -2144,7 +2161,7 @@ fn constraint_fieldset(
                 .weight(4),
         );
     }
-    if let Some(value) = &values.allowed_values {
+    if let Some(value) = values.get("allowed_values") {
         any = true;
         set = set.child(
             "allowed_values",
@@ -2612,8 +2629,9 @@ async fn edit_field_submit(
             if constraints != before
                 && !(before.is_null() && constraints.as_object().is_some_and(|o| o.is_empty())) =>
         {
+            let added = constraints_added(&before, &constraints);
             settings_changes.push(("constraints", constraints));
-            true
+            added
         }
         _ => false,
     };
@@ -2721,6 +2739,70 @@ async fn count_breaking(
             .iter()
             .any(|e| e.code != crate::content::constraints::REQUIRED)
         {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Whether `after`, a field's new `settings.constraints`, sets or changes a
+/// constraint `before` did not have: only that can refuse a stored value, so
+/// a save that only removes some reads no item.
+fn constraints_added(before: &serde_json::Value, after: &serde_json::Value) -> bool {
+    after.as_object().is_some_and(|after| {
+        after
+            .iter()
+            .any(|(key, value)| before.get(key) != Some(value))
+    })
+}
+
+/// Whether `after` refuses a title `before` let through: a title newly
+/// required, a shortest length set or raised, a longest length set or
+/// lowered, or a pattern set or changed. Loosening or removing one never is,
+/// so it reads no item.
+fn title_tightened(
+    before: &crate::content::rules::TitleConstraints,
+    after: &crate::content::rules::TitleConstraints,
+) -> bool {
+    (after.required && !before.required)
+        || after
+            .min_length
+            .is_some_and(|min| before.min_length.is_none_or(|b| min > b))
+        || after
+            .max_length
+            .is_some_and(|max| before.max_length.is_none_or(|b| max < b))
+        || (after.pattern.is_some() && after.pattern != before.pattern)
+}
+
+/// How many stored items of `type_name` have a title `rules` (the title's
+/// constraints) refuse, each judged as a new title would be
+/// ([`crate::content::rules::check`]). On a site's host the site's items
+/// alone; elsewhere every item of the type.
+async fn count_breaking_titles(
+    state: &AppState,
+    type_name: &str,
+    rules: &crate::content::rules::TypeRules,
+) -> anyhow::Result<i64> {
+    use tokio_stream::StreamExt;
+    const TITLES: &str = "SELECT title FROM item WHERE type = $1";
+    const SITE_TITLES: &str = "SELECT title FROM item WHERE type = $1 AND tenant_id = $2";
+    let query = match crate::tenant_scope::site_host_tenant() {
+        Some(site) => sqlx::query_scalar::<_, String>(SITE_TITLES)
+            .bind(type_name)
+            .bind(site),
+        None => sqlx::query_scalar::<_, String>(TITLES).bind(type_name),
+    };
+    let empty = serde_json::Value::Object(serde_json::Map::new());
+    let mut rows = query.fetch(state.db());
+    let mut count = 0;
+    while let Some(title) = rows.next().await {
+        let title = title?;
+        let values = crate::content::rules::Values {
+            title: &title,
+            fields: &empty,
+            status: None,
+        };
+        if !crate::content::rules::check(rules, &[], values, None).is_empty() {
             count += 1;
         }
     }
@@ -3682,6 +3764,61 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod page_layout_choice_tests {
     use super::*;
+
+    /// Only a constraint set or changed, on a field or on the title, makes a
+    /// save count the stored items it refuses; removing or loosening one
+    /// reads no item.
+    #[test]
+    fn only_a_tighter_constraint_counts_the_items_it_refuses() {
+        use serde_json::json;
+        let before = json!({ "max_length": 5, "pattern": "[a-z]+" });
+        assert!(!constraints_added(&before, &json!({ "max_length": 5 })));
+        assert!(!constraints_added(&before, &json!({})));
+        assert!(constraints_added(&before, &json!({ "max_length": 4 })));
+        assert!(constraints_added(&json!(null), &json!({ "min": 1 })));
+
+        let title = |required, min_length, max_length, pattern: Option<&str>| {
+            crate::content::rules::TitleConstraints {
+                required,
+                min_length,
+                max_length,
+                pattern: pattern.map(str::to_string),
+            }
+        };
+        let set = title(false, Some(2), Some(40), Some("[A-Z].*"));
+        assert!(!title_tightened(&set, &title(false, None, None, None)));
+        assert!(!title_tightened(
+            &set,
+            &title(false, Some(1), Some(50), Some("[A-Z].*"))
+        ));
+        assert!(title_tightened(
+            &set,
+            &title(true, Some(2), Some(40), Some("[A-Z].*"))
+        ));
+        assert!(title_tightened(
+            &set,
+            &title(false, Some(3), Some(40), Some("[A-Z].*"))
+        ));
+        assert!(title_tightened(
+            &set,
+            &title(false, Some(2), Some(30), Some("[A-Z].*"))
+        ));
+        assert!(title_tightened(
+            &set,
+            &title(false, Some(2), Some(40), Some("[a-z].*"))
+        ));
+    }
+
+    /// A failed read of the stored type shows a server error, never a form
+    /// built from no settings, whose save would empty the type's rules.
+    #[test]
+    fn a_failed_read_of_the_type_shows_an_error_and_no_form() {
+        assert!(
+            stored_for_form(Err(anyhow::anyhow!("connection lost"))).is_none(),
+            "a form from a failed read"
+        );
+        assert!(matches!(stored_for_form(Ok(None)), Some(None)));
+    }
 
     #[test]
     fn page_layout_choice_follows_the_plugin() {

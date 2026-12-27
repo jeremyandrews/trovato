@@ -2,9 +2,10 @@
 //! writes anything (design "Everything is an item", "Editable types").
 //!
 //! The file is the truth for what it names: importing an item type replaces
-//! its label, description, title settings, rules and fields with the file's.
-//! [`item_type_changes`] lists, for one type of an import set, each setting
-//! that would change, each field that would be added or removed (with how
+//! its label, description, title settings, kind, rules and fields with the
+//! file's. [`item_type_changes`] lists, for one type of an import set, each
+//! setting that would change, a new order of the fields, each field that
+//! would be added or removed (with how
 //! many items hold a value in a removed one) and each field setting that
 //! would change, compared one by one as a plugin's declaration is
 //! ([`crate::content::declared::settings_of`]). `trovato config import
@@ -48,6 +49,14 @@ pub enum Change {
         field: String,
         /// The items holding a value in it, open stage revisions included.
         holding: i64,
+    },
+    /// The fields both the stored type and the file hold would be in a
+    /// new order (the order the item form shows them in).
+    FieldOrder {
+        /// Their stored order.
+        from: Vec<String>,
+        /// The file's order.
+        to: Vec<String>,
     },
     /// A setting of a field would change (`label`, `required`,
     /// `settings.constraints.max_length`).
@@ -106,6 +115,12 @@ impl std::fmt::Display for TypeChange {
                 shown(to.as_ref())
             ),
             Change::FieldAdded { field } => write!(f, "{name}: field {field} added"),
+            Change::FieldOrder { from, to } => write!(
+                f,
+                "{name}: field order {} becomes {}",
+                from.join(", "),
+                to.join(", ")
+            ),
             Change::FieldRemoved { field, holding: 0 } => {
                 write!(f, "{name}: field {field} removed (no item holds a value)")
             }
@@ -162,19 +177,49 @@ fn fields_by_name(settings: &Value) -> Vec<(String, Value)> {
 ///
 /// When the stored type or a count of values cannot be read.
 pub async fn item_type_changes(pool: &PgPool, incoming: &ItemType) -> Result<Vec<TypeChange>> {
+    let Some(stored) = stored_type(pool, incoming).await? else {
+        return Ok(vec![TypeChange {
+            item_type: incoming.type_name.clone(),
+            change: Change::NewType,
+        }]);
+    };
+    let site = crate::tenant_scope::site_host_tenant();
+    let mut changes = changes_between(&stored, incoming, site.is_none());
+    let removed: Vec<String> = changes
+        .iter()
+        .filter_map(|c| match &c.change {
+            Change::FieldRemoved { field, .. } => Some(field.clone()),
+            _ => None,
+        })
+        .collect();
+    if !removed.is_empty() {
+        let counts =
+            type_import::count_holding_in(pool, site, &incoming.type_name, &removed).await?;
+        for change in &mut changes {
+            if let Change::FieldRemoved { field, holding } = &mut change.change {
+                *holding = counts.get(field.as_str()).copied().unwrap_or(0);
+            }
+        }
+    }
+    Ok(changes)
+}
+
+/// The changes replacing `stored` with `incoming` makes, each removed field
+/// with a count of 0 for the caller to fill in. `network`: the write is a
+/// network type's, which also replaces the kind (a site's own type keeps
+/// its kind).
+fn changes_between(stored: &ItemType, incoming: &ItemType, network: bool) -> Vec<TypeChange> {
     let change = |change: Change| TypeChange {
         item_type: incoming.type_name.clone(),
         change,
     };
-    let Some(mut stored) = stored_type(pool, incoming).await? else {
-        return Ok(vec![change(Change::NewType)]);
-    };
-    declared::strip_type_settings(&mut stored.settings);
+    let mut stored_settings = stored.settings.clone();
+    declared::strip_type_settings(&mut stored_settings);
     let mut file = incoming.settings.clone();
     declared::strip_type_settings(&mut file);
     let mut changes = Vec::new();
 
-    for (key, from, to) in [
+    let mut own = vec![
         (
             "label",
             Some(Value::from(stored.label.as_str())),
@@ -186,11 +231,24 @@ pub async fn item_type_changes(pool: &PgPool, incoming: &ItemType) -> Result<Vec
             incoming.description.as_deref().map(Value::from),
         ),
         (
+            "has_title",
+            Some(Value::Bool(stored.has_title)),
+            Some(Value::Bool(incoming.has_title)),
+        ),
+        (
             "title_label",
             stored.title_label.as_deref().map(Value::from),
             incoming.title_label.as_deref().map(Value::from),
         ),
-    ] {
+    ];
+    if network {
+        own.push((
+            "kind",
+            Some(Value::from(stored.kind.as_str())),
+            Some(Value::from(incoming.kind.as_str())),
+        ));
+    }
+    for (key, from, to) in own {
         if from != to {
             changes.push(change(Change::Setting {
                 key: key.to_string(),
@@ -199,8 +257,7 @@ pub async fn item_type_changes(pool: &PgPool, incoming: &ItemType) -> Result<Vec
             }));
         }
     }
-    let keys: BTreeSet<&String> = stored
-        .settings
+    let keys: BTreeSet<&String> = stored_settings
         .as_object()
         .into_iter()
         .chain(file.as_object())
@@ -208,7 +265,7 @@ pub async fn item_type_changes(pool: &PgPool, incoming: &ItemType) -> Result<Vec
         .filter(|k| k.as_str() != "fields")
         .collect();
     for key in keys {
-        let (from, to) = (stored.settings.get(key), file.get(key));
+        let (from, to) = (stored_settings.get(key), file.get(key));
         if from != to {
             changes.push(change(Change::Setting {
                 key: key.clone(),
@@ -218,17 +275,29 @@ pub async fn item_type_changes(pool: &PgPool, incoming: &ItemType) -> Result<Vec
         }
     }
 
-    let before = fields_by_name(&stored.settings);
+    let before = fields_by_name(&stored_settings);
     let after = fields_by_name(&file);
-    let site = crate::tenant_scope::site_host_tenant();
+    // The fields both hold, in each one's order: a move is a change of the
+    // form the type's items are edited in.
+    let order = |of: &[(String, Value)], other: &[(String, Value)]| -> Vec<String> {
+        of.iter()
+            .map(|(n, _)| n.clone())
+            .filter(|n| other.iter().any(|(o, _)| o == n))
+            .collect()
+    };
+    let (order_from, order_to) = (order(&before, &after), order(&after, &before));
+    if order_from != order_to {
+        changes.push(change(Change::FieldOrder {
+            from: order_from,
+            to: order_to,
+        }));
+    }
     for (name, field) in &before {
         match after.iter().find(|(n, _)| n == name) {
             None => {
-                let holding =
-                    type_import::count_holding(pool, site, &incoming.type_name, name).await?;
                 changes.push(change(Change::FieldRemoved {
                     field: name.clone(),
-                    holding,
+                    holding: 0,
                 }));
             }
             Some((_, new)) => {
@@ -254,13 +323,73 @@ pub async fn item_type_changes(pool: &PgPool, incoming: &ItemType) -> Result<Vec
             }));
         }
     }
-    Ok(changes)
+    changes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn event(settings: Value) -> ItemType {
+        ItemType {
+            type_name: "event".into(),
+            label: "Event".into(),
+            description: None,
+            has_title: true,
+            title_label: Some("Title".into()),
+            plugin: "core".into(),
+            settings,
+            kind: "content".into(),
+        }
+    }
+
+    /// A change of `has_title`, of the kind, or of the order of the fields is
+    /// listed on its own, each with no other change beside it.
+    #[test]
+    fn has_title_kind_and_field_order_are_each_listed() {
+        let fields = json!({ "fields": [{ "field_name": "a" }, { "field_name": "b" }] });
+        let stored = event(fields.clone());
+
+        let mut untitled = event(fields.clone());
+        untitled.has_title = false;
+        let changes = changes_between(&stored, &untitled, true);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            changes[0].to_string(),
+            "event: has_title true becomes false"
+        );
+
+        let mut media = event(fields.clone());
+        media.kind = "media".into();
+        let changes = changes_between(&stored, &media, true);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            changes[0].to_string(),
+            "event: kind \"content\" becomes \"media\""
+        );
+        assert!(
+            changes_between(&stored, &media, false).is_empty(),
+            "a site's own type keeps its kind"
+        );
+
+        let reordered = event(json!({ "fields": [{ "field_name": "b" }, { "field_name": "a" }] }));
+        let changes = changes_between(&stored, &reordered, true);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            changes[0].to_string(),
+            "event: field order a, b becomes b, a"
+        );
+
+        let added = event(json!({ "fields": [
+            { "field_name": "a" }, { "field_name": "c" }, { "field_name": "b" } ] }));
+        let changes = changes_between(&stored, &added, true);
+        assert_eq!(
+            changes.len(),
+            1,
+            "an added field alone is no new order: {changes:?}"
+        );
+    }
 
     #[test]
     fn a_change_reads_as_one_line() {

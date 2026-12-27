@@ -390,6 +390,16 @@ impl ConfigStorage for OneType {
 // Constraints and rules set in the admin
 // =============================================================================
 
+/// One value a constraint or a rule refuses: the fields the JSON API posts,
+/// the refusal it gives (field, code), the item form's controls and the
+/// form's message.
+type Refusal = (
+    Value,
+    (&'static str, &'static str),
+    Vec<(&'static str, &'static str)>,
+    &'static str,
+);
+
 /// `max_length`, a range, a pattern and one rule of each kind, set on the
 /// field and type forms, are stored, exported, imported into a clean site
 /// unchanged, and enforced through the item form and the JSON API. A rule
@@ -521,27 +531,57 @@ fn constraints_and_rules_set_in_the_admin_round_trip_and_are_enforced() {
         assert_eq!(settings["rules"], rules);
         assert_eq!(settings["title_constraints"], json!({ "max_length": 40 }));
 
-        // Enforced through the JSON API.
-        // Short: the type's titles are at most 40 characters now.
-        let marker = Uuid::now_v7().simple().to_string()[24..].to_string();
-        let add = format!("/item/add/{item_type}");
-        for (fields, expected) in [
+        // Each value a constraint or a rule refuses: the fields the JSON API
+        // posts, the refusal it gives (field, code), the form's controls and
+        // the form's message.
+        let cases: Vec<Refusal> = vec![
             (
                 json!({ "code": "toolong", "rank": 3 }),
                 ("code", "max_length"),
+                vec![("code", "toolong"), ("rank", "3")],
+                "Code must be at most 5 characters.",
             ),
-            (json!({ "code": "ABC", "rank": 3 }), ("code", "pattern")),
-            (json!({ "code": "ok", "rank": 11 }), ("rank", "max")),
-            (json!({ "rank": 3 }), ("code", "at_least_one")),
+            (
+                json!({ "code": "ABC", "rank": 3 }),
+                ("code", "pattern"),
+                vec![("code", "ABC"), ("rank", "3")],
+                "Code is not in the required format.",
+            ),
+            (
+                json!({ "code": "ok", "rank": 11 }),
+                ("rank", "max"),
+                vec![("code", "ok"), ("rank", "11")],
+                "Rank must be at most 10.",
+            ),
+            (
+                json!({ "rank": 3 }),
+                ("code", "at_least_one"),
+                vec![("rank", "3")],
+                "Enter at least one of Code or Detail.",
+            ),
             (
                 json!({ "code": "ok", "opens": "2027-06-02", "closes": "2027-06-01" }),
                 ("opens", "compare"),
+                vec![
+                    ("code", "ok"),
+                    ("opens", "2027-06-02"),
+                    ("closes", "2027-06-01"),
+                ],
+                "Opens must be before Closes.",
             ),
             (
                 json!({ "code": "ok", "topic": "other" }),
                 ("detail", "required_when"),
+                vec![("code", "ok"), ("topic", "other")],
+                "Detail is required when Topic is other.",
             ),
-        ] {
+        ];
+
+        // Enforced through the JSON API.
+        // Short: the type's titles are at most 40 characters now.
+        let marker = Uuid::now_v7().simple().to_string()[24..].to_string();
+        let add = format!("/item/add/{item_type}");
+        for (fields, expected, _, _) in &cases {
             let title = format!("fca api {marker} {}", expected.1);
             let (status, body) = json_write(
                 app,
@@ -561,22 +601,9 @@ fn constraints_and_rules_set_in_the_admin_round_trip_and_are_enforced() {
             assert_eq!(count_titled(&app.db, &title).await, 0);
         }
 
-        // Enforced through the item form: a value the range refuses, and a
-        // field a rule set in the admin requires.
+        // Enforced through the item form, each with its own message.
         let form_path = format!("/admin/content/add/{item_type}");
-        for (n, (pairs, message)) in [
-            (
-                vec![("code", "ok"), ("rank", "11")],
-                "Rank must be at most 10.",
-            ),
-            (
-                vec![("code", "ok"), ("topic", "other")],
-                "Detail is required when Topic is other.",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (n, (_, _, pairs, message)) in cases.iter().enumerate() {
             let title = format!("fca form {marker} {n}");
             let (status, html) = get_page(app, None, &cookies, &bucket, &form_path).await;
             assert_eq!(status, StatusCode::OK);
@@ -586,10 +613,14 @@ fn constraints_and_rules_set_in_the_admin_round_trip_and_are_enforced() {
                     urlencoding::encode(&input_value(&html, "_token").unwrap()),
                     urlencoding::encode(&input_value(&html, "_form_build_id").unwrap())
                 ),
-                &[vec![("title", title.as_str()), ("status", "1")], pairs].concat(),
+                &[
+                    vec![("title", title.as_str()), ("status", "1")],
+                    pairs.clone(),
+                ]
+                .concat(),
             );
             let (status, _, html) = post_form(app, None, &cookies, &bucket, &form_path, body).await;
-            assert!(!status.is_redirection(), "the form saved it");
+            assert!(!status.is_redirection(), "the form saved it: {message}");
             assert!(html.contains(message), "{message}: {html}");
             assert_eq!(count_titled(&app.db, &title).await, 0);
         }
@@ -617,7 +648,6 @@ fn constraints_and_rules_set_in_the_admin_round_trip_and_are_enforced() {
         .await
         .expect("import into a clean site");
         let (_, _, imported) = stored(clean.pool(), &item_type).await;
-        clean.drop_at_exit();
         for field in ["code", "rank"] {
             assert_eq!(
                 field_of(&imported, field)["settings"]["constraints"],
@@ -627,6 +657,49 @@ fn constraints_and_rules_set_in_the_admin_round_trip_and_are_enforced() {
         }
         assert_eq!(imported["rules"], rules);
         assert_eq!(imported["title_constraints"], settings["title_constraints"]);
+
+        // Enforced on the clean site: its own registry reads the imported
+        // type, and the kernel's one judgement of a write (every write path
+        // calls it) refuses each value as the first site did.
+        let registry = ContentTypeRegistry::new(
+            clean.pool().clone(),
+            Duration::from_secs(60),
+            Default::default(),
+        );
+        registry
+            .reload_from_db()
+            .await
+            .expect("load the imported type");
+        let def = registry
+            .get(&item_type)
+            .expect("the imported type is loaded");
+        let type_rules = registry.rules_of(&item_type).await.expect("its rules");
+        for (fields, expected, _, _) in &cases {
+            let refused = trovato_kernel::content::item_checks::check_write(
+                &def.fields,
+                &type_rules,
+                Some(fields),
+                None,
+                trovato_kernel::content::item_checks::Titles {
+                    input: "fca clean",
+                    stored: None,
+                    status: Some(1),
+                    stored_status: None,
+                },
+                &std::collections::HashMap::new(),
+                &trovato_kernel::content::field_kinds::FieldKinds::default(),
+            );
+            let codes: Vec<(String, String)> = refused
+                .iter()
+                .map(|e| (e.field.clone(), e.code.to_string()))
+                .collect();
+            assert_eq!(
+                codes,
+                vec![(expected.0.to_string(), expected.1.to_string())],
+                "on the clean site: {fields}"
+            );
+        }
+        clean.drop_at_exit();
     });
 }
 
@@ -791,6 +864,46 @@ fn a_constraint_stored_items_break_is_set_with_their_count() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+
+        // A title rule stored titles break is set the same way, with their
+        // count on the type's own form: "fca old retitled" and "fca old
+        // alsotoolong" are longer than 12 characters, "fca old ok" is not.
+        let edit = format!("/admin/structure/types/{item_type}/edit");
+        let title_rule = |max: &'static str| {
+            let mut pairs = type_form_pairs(&item_type, &item_type);
+            pairs.extend([("title_max_length", max), ("op", "")]);
+            pairs
+        };
+        let (status, location, html) = submit(
+            app,
+            None,
+            &cookies,
+            &bucket,
+            &edit,
+            "content_type_form",
+            &title_rule("12"),
+        )
+        .await;
+        assert!(status.is_redirection(), "the title rule is set: {html}");
+        assert_eq!(location.as_deref(), Some(edit.as_str()));
+        let (_, html) = get_page(app, None, &cookies, &bucket, &edit).await;
+        assert!(
+            html.contains("2 items already have a title these title rules refuse"),
+            "{html}"
+        );
+        // Loosened, it counts nothing and says nothing.
+        let (status, location, _) = submit(
+            app,
+            None,
+            &cookies,
+            &bucket,
+            &edit,
+            "content_type_form",
+            &title_rule("200"),
+        )
+        .await;
+        assert!(status.is_redirection());
+        assert_eq!(location.as_deref(), Some("/admin/structure/types"));
     });
 }
 
@@ -1015,6 +1128,75 @@ fn the_first_boot_keeps_every_setting_that_differs_from_the_plugin() {
         assert_eq!(description.as_deref(), Some("Written by the site"));
         let body = field_of(&settings, "field_body");
         assert_eq!(body["label"], "Story");
+        assert_eq!(body["required"], false);
+        assert_eq!(field_of(&settings, "field_tags")["label"], "Tags");
+    });
+}
+
+/// A plugin type exported after a boot carries no record of the plugin's
+/// declaration in its file, though the row holds one; imported with changed
+/// values, the type keeps the stored record, and the next boot keeps the
+/// imported values as an administrator's.
+#[test]
+fn an_exported_plugin_type_has_no_record_and_its_imported_values_survive_a_reboot() {
+    run_test(async {
+        let app = shared_app().await;
+        blog_turn(app).await;
+        let (_, _, before) = stored(&app.db, BLOG).await;
+        assert!(before.get("declared").is_some(), "the boot left no record");
+        assert!(
+            field_of(&before, "field_body")["settings"]
+                .get("declared")
+                .is_some(),
+            "the boot left no field record"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let one = OneType {
+            inner: DirectConfigStorage::new(app.db.clone()),
+            item_type: BLOG.to_string(),
+        };
+        export_config(&one, &app.db, dir.path(), false)
+            .await
+            .expect("export blog");
+        let file = dir.path().join(format!("item_type.{BLOG}.yml"));
+        let yaml = std::fs::read_to_string(&file).expect("blog's file");
+        assert!(!yaml.contains("declared"), "{yaml}");
+
+        let mut doc: Value = serde_yml::from_str(&yaml).expect("blog's file reads");
+        doc["label"] = json!("Imported journal");
+        for field in doc["settings"]["fields"].as_array_mut().unwrap() {
+            if field["field_name"] == "field_body" {
+                field["label"] = json!("Imported story");
+                field["required"] = json!(false);
+            }
+        }
+        std::fs::write(&file, serde_yml::to_string(&doc).unwrap()).unwrap();
+        import_config(
+            &DirectConfigStorage::new(app.db.clone()),
+            &app.db,
+            dir.path(),
+            false,
+        )
+        .await
+        .expect("import blog");
+        let (_, _, imported) = stored(&app.db, BLOG).await;
+        assert_eq!(
+            imported["declared"], before["declared"],
+            "the type's record"
+        );
+        assert_eq!(
+            field_of(&imported, "field_body")["settings"]["declared"],
+            field_of(&before, "field_body")["settings"]["declared"],
+            "the field's record"
+        );
+
+        reboot(app).await;
+
+        let (label, _, settings) = stored(&app.db, BLOG).await;
+        assert_eq!(label, "Imported journal");
+        let body = field_of(&settings, "field_body");
+        assert_eq!(body["label"], "Imported story");
         assert_eq!(body["required"], false);
         assert_eq!(field_of(&settings, "field_tags")["label"], "Tags");
     });
@@ -1305,6 +1487,139 @@ fn an_import_never_drops_a_field_holding_values() {
                 .iter()
                 .all(|f| f["field_name"] != "legacy")
         );
+    });
+}
+
+/// A value held only in a translation counts, and a value the kernel judges
+/// empty does not: a long text wrapper around nothing, blank text and a list
+/// of empty values hold nothing, so a field holding only those may go.
+#[test]
+fn an_import_counts_translated_values_and_judges_empty_as_the_kernel_does() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_file_copy("fca_translated").await;
+        let pool = db.pool().clone();
+        let storage = DirectConfigStorage::new(pool.clone());
+        let name = "fca_translated_probe";
+        storage
+            .save(&ConfigEntity::ItemType(stored_type(name)))
+            .await
+            .expect("store the probe type");
+        for empty in [
+            json!({ "value": "", "format": "basic_html" }),
+            json!("   "),
+            json!(["", null]),
+        ] {
+            item_holding(&pool, name, json!({ "code": "a", "legacy": empty })).await;
+        }
+        // The content translation plugin's table, as its first migration
+        // makes it.
+        sqlx::raw_sql(include_str!(
+            "../../../plugins/trovato_content_translation/migrations/001_create_item_translation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("the translation table");
+        let translated = item_holding(&pool, name, json!({ "code": "b" })).await;
+        sqlx::query(
+            "INSERT INTO item_translation (item_id, language, fields) VALUES ($1, 'fr', $2)",
+        )
+        .bind(translated)
+        .bind(json!({ "code": "b", "legacy": "traduit" }))
+        .execute(&pool)
+        .await
+        .expect("a translation holding the field");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(format!("item_type.{name}.yml")),
+            changed_file(name),
+        )
+        .unwrap();
+        let err = import_config(&storage, &pool, dir.path(), false)
+            .await
+            .expect_err("a translated value stops the import");
+        let message = format!("{err:#}");
+        assert!(message.contains("legacy"), "{message}");
+        assert!(message.contains("1 item holds"), "{message}");
+        let (label, _, _) = stored(&pool, name).await;
+        assert_eq!(label, "Import probe", "the refused import wrote the type");
+
+        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
+            .bind(translated)
+            .execute(&pool)
+            .await
+            .unwrap();
+        import_config(&storage, &pool, dir.path(), false)
+            .await
+            .expect("only empty values left: the field may go");
+        let (label, _, _) = stored(&pool, name).await;
+        db.drop_at_exit();
+        assert_eq!(label, "Renamed probe");
+    });
+}
+
+/// The type's write waits for a value being written to one of its items, and
+/// then refuses to drop the field: the count and the write see the same
+/// values, so a removal never commits over a value that arrived between
+/// them.
+#[test]
+fn the_type_write_waits_for_a_value_being_written_and_then_keeps_its_field() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_file_copy("fca_race").await;
+        let pool = db.pool().clone();
+        let name = "fca_race_probe";
+        DirectConfigStorage::new(pool.clone())
+            .save(&ConfigEntity::ItemType(stored_type(name)))
+            .await
+            .expect("store the probe type");
+        let item = item_holding(&pool, name, json!({ "code": "a" })).await;
+
+        // A writer fills the field and has not committed yet.
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query("UPDATE item SET fields = fields || '{\"legacy\": \"late\"}' WHERE id = $1")
+            .bind(item)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+
+        let mut without_legacy = stored_type(name);
+        without_legacy.label = "Renamed probe".to_string();
+        without_legacy.settings["fields"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|f| f["field_name"] != "legacy");
+        let import = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                DirectConfigStorage::new(pool)
+                    .save(&ConfigEntity::ItemType(without_legacy))
+                    .await
+            }
+        });
+        // Until the type's write waits on a lock, or ends without waiting.
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 || import.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        writer.commit().await.unwrap();
+
+        let result = import.await.expect("the import task");
+        let message = format!("{:#}", result.expect_err("the late value keeps its field"));
+        assert!(message.contains("legacy"), "{message}");
+        assert!(message.contains("1 item holds"), "{message}");
+        let (label, _, settings) = stored(&pool, name).await;
+        db.drop_at_exit();
+        assert_eq!(label, "Import probe", "the refused write changed the type");
+        assert_eq!(field_of(&settings, "legacy")["label"], "Legacy");
     });
 }
 
