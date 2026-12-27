@@ -97,25 +97,9 @@ struct Site {
     owner: Uuid,
 }
 
-/// A site owned by a new account `owner` with [`PASSWORD`], removed with its
-/// accounts when the test ends.
-async fn seed_site(label: &str) -> Site {
-    let app = app();
-    let machine = format!("{label}-{}", suffix());
-    let created = tenant_service::create_site_with_new_owner(
-        &app.db,
-        label,
-        &machine,
-        "owner",
-        &format!("owner-{machine}@{BASE_DOMAIN}"),
-        Some(BASE_DOMAIN),
-        Some(NETWORK_HOST),
-        None,
-    )
-    .await
-    .expect("create site");
-    let tenant = created.tenant.id;
-    let db = app.db.clone();
+/// Remove the site `tenant` and all that is on it when the test ends.
+fn remove_site_on_exit(tenant: Uuid) {
+    let db = app().db.clone();
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM mail_outbox WHERE tenant_id = $1",
@@ -138,6 +122,27 @@ async fn seed_site(label: &str) -> Site {
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
     });
+}
+
+/// A site owned by a new account `owner` with [`PASSWORD`], removed with its
+/// accounts when the test ends.
+async fn seed_site(label: &str) -> Site {
+    let app = app();
+    let machine = format!("{label}-{}", suffix());
+    let created = tenant_service::create_site_with_new_owner(
+        &app.db,
+        label,
+        &machine,
+        "owner",
+        &format!("owner-{machine}@{BASE_DOMAIN}"),
+        Some(BASE_DOMAIN),
+        Some(NETWORK_HOST),
+        None,
+    )
+    .await
+    .expect("create site");
+    let tenant = created.tenant.id;
+    remove_site_on_exit(tenant);
     let host = created.primary_domain.expect("a primary domain");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(tenant) {
@@ -1338,6 +1343,94 @@ fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
                 .await
                 .unwrap();
         assert_eq!(left, 0);
+    });
+}
+
+/// A network type deleted while a site is being made leaves the new site's
+/// roles no grant: the delete waits for the site, and takes the grants with
+/// the type.
+#[test]
+fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
+    run_test(async {
+        let app = app();
+        let a = seed_site("b659g").await;
+        let network = network_type("raced").await;
+        let machine = format!("b659h-{}", suffix());
+
+        // The new site's host name, held so its making stops at it: after its
+        // `system` role is granted, before it commits.
+        let mut held_name = app.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
+             VALUES (gen_random_uuid(), $1, $2, FALSE, 0)",
+        )
+        .bind(a.tenant)
+        .bind(format!("{machine}.{BASE_DOMAIN}"))
+        .execute(&mut *held_name)
+        .await
+        .unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *held_name)
+            .await
+            .unwrap();
+        let blocked_by = async |pid: i32| -> Option<i32> {
+            sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+            )
+            .bind(pid)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap()
+        };
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(20));
+
+        let (db, name) = (app.db.clone(), machine.clone());
+        let making = tokio::spawn(async move {
+            tenant_service::create_site_with_new_owner(
+                &db,
+                "b659h",
+                &name,
+                "owner",
+                &format!("owner-{name}@{BASE_DOMAIN}"),
+                Some(BASE_DOMAIN),
+                Some(NETWORK_HOST),
+                None,
+            )
+            .await
+        });
+        let maker = loop {
+            if let Some(pid) = blocked_by(holder).await {
+                break pid;
+            }
+            assert!(!making.is_finished(), "the site waits for its host name");
+            pause().await;
+        };
+
+        let (db, kind) = (app.db.clone(), network.clone());
+        let deleting =
+            tokio::spawn(async move { trovato_kernel::models::ItemType::delete(&db, &kind).await });
+        while !deleting.is_finished() && blocked_by(maker).await.is_none() {
+            pause().await;
+        }
+        held_name.rollback().await.unwrap();
+        let created = making.await.unwrap().expect("the site is made");
+        remove_site_on_exit(created.tenant.id);
+        assert!(deleting.await.unwrap().unwrap(), "the type was deleted");
+
+        let site = Site {
+            host: String::new(),
+            tenant: created.tenant.id,
+            machine,
+            owner: created.owner_id,
+        };
+        for role in ["system", "author"] {
+            let grants = held(role_id(&site, role).await).await;
+            assert!(grants.contains(&"create page content".to_string()));
+            assert!(
+                !grants.contains(&format!("create {network} content")),
+                "{role} keeps a grant for a type that is gone"
+            );
+        }
     });
 }
 

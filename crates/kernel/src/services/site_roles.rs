@@ -524,12 +524,9 @@ pub async fn seed_site_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uu
         if *name == OWNER {
             owner_role = Some(id);
         } else if *name == AUTHOR {
-            // Hold the types until this commits, so one deleted meanwhile
-            // either is not granted or takes this grant with it.
             sqlx::query(
                 "INSERT INTO role_permissions (role_id, permission) \
                  SELECT $1, 'create ' || type || ' content' FROM item_type WHERE kind = $2 \
-                 ORDER BY type FOR KEY SHARE \
                  ON CONFLICT DO NOTHING",
             )
             .bind(id)
