@@ -14,4 +14,7 @@ import Trovato.GatherPagingJson
 import Trovato.Permissions
 import Trovato.PermissionsTheorems
 import Trovato.PermissionsJson
+import Trovato.StagePublish
+import Trovato.StagePublishTheorems
+import Trovato.StagePublishJson
 import Trovato.Main
