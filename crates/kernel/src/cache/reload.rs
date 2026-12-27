@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct ReloadOrder {
     /// The number of the reload begun last.
     begun: AtomicU64,
-    /// The number of the reload that published last. Held only to publish.
+    /// The number of the reload that published last. Held only to publish,
+    /// which swaps in a set already built.
     published: parking_lot::Mutex<u64>,
 }
 
@@ -30,21 +31,27 @@ impl ReloadOrder {
     /// after this one has published already. Either way, once this returns
     /// `Ok` what is held was read after this call began.
     ///
+    /// `read` builds the whole set, so that `publish` only swaps it in; what
+    /// `publish` returns, the set it took out, is dropped once the next reload
+    /// may publish.
+    ///
     /// # Errors
     ///
     /// The error of `read`; nothing is published then.
-    pub(crate) async fn run<T, E>(
+    pub(crate) async fn run<T, R, E>(
         &self,
         read: impl Future<Output = Result<T, E>>,
-        publish: impl FnOnce(T),
+        publish: impl FnOnce(T) -> R,
     ) -> Result<(), E> {
         let number = self.begun.fetch_add(1, Ordering::SeqCst) + 1;
         let fresh = read.await?;
         let mut published = self.published.lock();
-        if number > *published {
-            publish(fresh);
+        let old = (number > *published).then(|| {
             *published = number;
-        }
+            publish(fresh)
+        });
+        drop(published);
+        drop(old);
         Ok(())
     }
 }

@@ -215,16 +215,20 @@ struct Registry {
 }
 
 impl Registry {
-    fn rebuild(&mut self) {
-        self.by_site = self
-            .own
+    fn new(network: Arc<Vec<TextFormat>>, own: HashMap<Uuid, Vec<TextFormat>>) -> Self {
+        let by_site = own
             .iter()
             .map(|(site, own)| {
-                let mut all: Vec<TextFormat> = self.network.iter().cloned().collect();
+                let mut all: Vec<TextFormat> = network.iter().cloned().collect();
                 all.extend(own.iter().cloned());
                 (*site, Arc::new(sorted(all)))
             })
             .collect();
+        Self {
+            network,
+            own,
+            by_site,
+        }
     }
 }
 
@@ -280,25 +284,13 @@ pub fn site_owns(site: Uuid, format: &str) -> bool {
         .is_some_and(|own| own.iter().any(|f| f.format == format))
 }
 
-/// Replace the network's formats the registry holds.
-pub fn replace(formats: Vec<TextFormat>) {
-    let formats = Arc::new(sorted(formats));
-    let mut guard = match REGISTRY.write() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    guard.network = formats;
-    guard.rebuild();
-}
-
 /// Replace every site's own formats the registry holds.
 pub fn replace_site_owned(own: HashMap<Uuid, Vec<TextFormat>>) {
     let mut guard = match REGISTRY.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard.own = own;
-    guard.rebuild();
+    *guard = Registry::new(guard.network.clone(), own);
 }
 
 /// Load the stored formats into the registry: the network's, and every
@@ -307,16 +299,27 @@ pub fn replace_site_owned(own: HashMap<Uuid, Vec<TextFormat>>) {
 /// reloads at once the one begun last wins; a failed read changes nothing.
 pub async fn reload(pool: &PgPool) -> Result<()> {
     static ORDER: ReloadOrder = ReloadOrder::new();
+    let read = async {
+        let network = list_network(pool).await?;
+        let own = list_site_owned(pool).await?;
+        let network = if network.is_empty() {
+            match REGISTRY.read() {
+                Ok(guard) => guard.network.clone(),
+                Err(poisoned) => poisoned.into_inner().network.clone(),
+            }
+        } else {
+            Arc::new(sorted(network))
+        };
+        Ok(Registry::new(network, own))
+    };
     ORDER
-        .run(
-            async { Ok((list_network(pool).await?, list_site_owned(pool).await?)) },
-            |(network, own)| {
-                if !network.is_empty() {
-                    replace(network);
-                }
-                replace_site_owned(own);
-            },
-        )
+        .run(read, |next| {
+            let mut held = match REGISTRY.write() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::replace(&mut *held, next)
+        })
         .await
 }
 

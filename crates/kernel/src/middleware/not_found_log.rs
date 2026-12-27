@@ -486,14 +486,22 @@ impl NotFoundLogState {
     /// Read the settings again from the database and serve them from the
     /// next request: what a save on the settings form, here or on another
     /// server, does. Of two at once the one begun last wins.
-    pub async fn reload_settings(&self, pool: &PgPool) {
-        let read = async { Ok(NotFoundLogSettings::load(pool).await) };
-        let Ok::<(), std::convert::Infallible>(()) = self
-            .reloads
+    ///
+    /// # Errors
+    ///
+    /// When the settings cannot be read; those in use are kept.
+    pub async fn reload_settings(&self, pool: &PgPool) -> anyhow::Result<()> {
+        let read = async {
+            let value = crate::models::SiteConfig::get(pool, SETTINGS_KEY).await?;
+            Ok(std::sync::Arc::new(NotFoundLogSettings::from_value(
+                value.as_ref(),
+            )))
+        };
+        self.reloads
             .run(read, |settings| {
-                *self.settings.write() = std::sync::Arc::new(settings);
+                std::mem::replace(&mut *self.settings.write(), settings)
             })
-            .await;
+            .await
     }
 
     /// Hand a hit to the channel. Never waits: a full channel drops it.

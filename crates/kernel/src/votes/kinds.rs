@@ -391,16 +391,22 @@ pub async fn find(pool: &PgPool, name: &str) -> Result<Option<VoteKind>> {
 /// Of two reloads at once the one begun last wins.
 pub async fn reload(pool: &PgPool) -> Result<()> {
     static ORDER: ReloadOrder = ReloadOrder::new();
+    let read = async {
+        let kinds = list(pool).await?.into_iter();
+        Ok::<Arc<Registry>, anyhow::Error>(Arc::new(
+            kinds.map(|k| (k.name.clone(), Arc::new(k))).collect(),
+        ))
+    };
     ORDER
-        .run(list(pool), |kinds| {
-            let map: Registry = kinds
-                .into_iter()
-                .map(|k| (k.name.clone(), Arc::new(k)))
-                .collect();
-            *REGISTRY.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
-            register_gather_tables();
+        .run(read, |kinds| {
+            std::mem::replace(
+                &mut *REGISTRY.write().unwrap_or_else(|e| e.into_inner()),
+                kinds,
+            )
         })
-        .await
+        .await?;
+    register_gather_tables();
+    Ok(())
 }
 
 /// The names of the kinds whose votes anyone may read.

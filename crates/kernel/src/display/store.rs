@@ -55,16 +55,21 @@ fn snapshot() -> Arc<Registry> {
     }
 }
 
-fn replace(rows: Vec<StoredLens>) {
-    let map: Registry = rows
-        .into_iter()
-        .map(|r| ((r.item_type.clone(), r.lens.clone()), r))
-        .collect();
-    let map = Arc::new(map);
-    match REGISTRY.write() {
-        Ok(mut guard) => *guard = map,
-        Err(poisoned) => *poisoned.into_inner() = map,
-    }
+fn registry_of(rows: Vec<StoredLens>) -> Arc<Registry> {
+    Arc::new(
+        rows.into_iter()
+            .map(|r| ((r.item_type.clone(), r.lens.clone()), r))
+            .collect(),
+    )
+}
+
+/// Put `next` in, and hand back what it replaces.
+fn replace(next: Arc<Registry>) -> Arc<Registry> {
+    let mut held = match REGISTRY.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    std::mem::replace(&mut *held, next)
 }
 
 /// The configuration `item_type` draws `lens` with: the stored one, read
@@ -179,7 +184,8 @@ pub async fn find(pool: &PgPool, item_type: &str, lens_name: &str) -> Result<Opt
 /// begun last wins.
 pub async fn reload(pool: &PgPool) -> Result<()> {
     static ORDER: ReloadOrder = ReloadOrder::new();
-    ORDER.run(list(pool), replace).await
+    let read = async { Ok(registry_of(list(pool).await?)) };
+    ORDER.run(read, replace).await
 }
 
 /// Save `config` as `lens` of `item_type`, whose fields are `fields`, after
