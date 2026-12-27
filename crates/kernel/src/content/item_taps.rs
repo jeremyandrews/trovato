@@ -45,6 +45,8 @@ fn with_kind(json: &str, kind: &str) -> String {
 }
 
 #[cfg(test)]
+// Test code: an expect that fails is the failure report.
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

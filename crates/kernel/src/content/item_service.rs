@@ -1596,18 +1596,18 @@ impl ItemService {
             }
         }
         // A media item's source writes its metadata.
-        if let Some(media) = &media {
-            if let Some(fields) = input.fields.as_mut() {
-                let mut conn = self.inner.pool.acquire().await?;
-                crate::content::media::fill_metadata(
-                    &mut conn,
-                    self.file_storage(),
-                    media,
-                    fields,
-                    None,
-                )
-                .await?;
-            }
+        if let Some(media) = &media
+            && let Some(fields) = input.fields.as_mut()
+        {
+            let mut conn = self.inner.pool.acquire().await?;
+            crate::content::media::fill_metadata(
+                &mut conn,
+                self.file_storage(),
+                media,
+                fields,
+                None,
+            )
+            .await?;
         }
 
         // The types are this server's copy, so an ordinary item asks the
