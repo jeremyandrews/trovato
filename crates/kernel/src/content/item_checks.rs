@@ -142,8 +142,20 @@ fn check_rules(
     )
 }
 
-/// [`check_write`] for one write, with the tags it names looked up on
-/// `conn`: the categories it read, or `Err` carrying [`InvalidFieldValues`].
+/// When the items a write's `Link` fields name are looked up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkTargets {
+    /// With the rest of the check: the item must be there.
+    Now,
+    /// By the caller, once everything it writes is stored: an import, whose
+    /// record may name an item a later one brings.
+    Later,
+}
+
+/// [`check_write`] for one write, with the tags and the linked items it names
+/// looked up on `conn`: the categories it read, or `Err` carrying
+/// [`InvalidFieldValues`].
+#[allow(clippy::too_many_arguments)] // Each is one thing the check needs; a struct would only rename them.
 async fn check_values_in(
     conn: &mut PgConnection,
     definitions: &[FieldDefinition],
@@ -152,10 +164,11 @@ async fn check_values_in(
     previous: Option<&Value>,
     titles: Titles<'_>,
     kinds: &FieldKinds,
+    links: LinkTargets,
 ) -> Result<HashMap<Uuid, String>> {
     let ids = field_values::category_tag_ids(fields, definitions, previous);
     let categories = field_values::tag_categories(conn, &ids).await?;
-    let errors = check_write(
+    let mut errors = check_write(
         definitions,
         type_rules,
         Some(fields),
@@ -164,6 +177,10 @@ async fn check_values_in(
         &categories,
         kinds,
     );
+    if links == LinkTargets::Now {
+        let targets = field_values::link_targets(fields, definitions, previous);
+        errors.extend(field_values::check_link_targets(conn, &targets, &Default::default()).await?);
+    }
     if errors.is_empty() {
         Ok(categories)
     } else {
@@ -198,6 +215,7 @@ pub(crate) async fn check_item(
     fields: &mut Value,
     previous: Option<&Value>,
     titles: Titles<'_>,
+    links: LinkTargets,
 ) -> Result<LockedCheck> {
     let mut conn = if kinds.is_empty() {
         conn
@@ -222,6 +240,7 @@ pub(crate) async fn check_item(
         previous,
         titles,
         kinds,
+        links,
     )
     .await?;
     Ok(LockedCheck {
@@ -294,6 +313,9 @@ impl LockedCheck {
     /// the locked value). Given `fields` are judged as the first judgement judged
     /// them; the type's rules and title constraints are judged on the write
     /// merged over the locked row, whatever it gives.
+    ///
+    /// The items the write's links name are not looked up again: one may be
+    /// deleted at any time after the write too, and its link then leads nowhere.
     ///
     /// A tag the first judgement did not look up (its field looked unchanged
     /// then) is looked up on `conn`, inside the transaction; otherwise no

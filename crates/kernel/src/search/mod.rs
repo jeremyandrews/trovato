@@ -88,7 +88,8 @@ impl SearchSwitches {
 
 /// Whether a field type carries text that search indexes: `Text` (string),
 /// `TextLong` (long text, with or without a summary), `Link` (its `title`,
-/// never its `uri`) and `List` (the label of its stored key, not the key
+/// never its `uri`, and nothing of one that names an item, which not every
+/// viewer is shown) and `List` (the label of its stored key, not the key
 /// itself). Files, references, numbers, dates, booleans, Telephone and
 /// structured fields do not.
 ///
