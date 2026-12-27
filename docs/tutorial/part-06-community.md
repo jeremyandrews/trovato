@@ -6,11 +6,9 @@ on a conference and follows it. You choose who may register, approve the new
 account, set how comments work on each content type, moderate them, and see
 what the site does about mail when it has no mail server.
 
-> **Coming change.** Comments here are their own kind of record with a fixed
-> subject and body. They are becoming items with fields, so a site will be able
-> to add fields to comments and set rules such as a minimum length; see
-> [everything-is-an-item.md](../design/everything-is-an-item.md). The steps
-> below describe the current release.
+> **Coming change.** A comment is an item, with a subject and a body. Adding
+> fields of your own to comments has no screen yet; see
+> [everything-is-an-item.md](../design/everything-is-an-item.md).
 
 | | |
 | :- | :- |

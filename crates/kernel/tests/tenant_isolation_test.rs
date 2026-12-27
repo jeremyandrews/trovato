@@ -24,8 +24,8 @@ use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{
-    Comment, CreateCategory, CreateComment, CreateItem, CreateTag, Item, UpdateCategory,
-    UpdateComment, UpdateTag,
+    CreateCategory, CreateComment, CreateItem, CreateTag, Item, UpdateCategory, UpdateComment,
+    UpdateTag,
 };
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
@@ -335,7 +335,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM redirect WHERE tenant_id = $1",
             "DELETE FROM menu_link WHERE tenant_id = $1",
             "DELETE FROM tile WHERE tenant_id = $1",
-            "DELETE FROM comment WHERE tenant_id = $1",
+            common::comments::REMOVE_OF_SITE,
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM category_tag WHERE tenant_id = $1",
@@ -543,21 +543,24 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     .await
     .expect("second revision");
 
-    let comment = Comment::create(
-        &app.db,
-        CreateComment {
-            item_id: item,
-            parent_id: None,
-            author_id: author,
-            subject: Some(format!("{marker} subject")),
-            body: format!("{marker} comment body"),
-            body_format: None,
-            status: Some(1),
-        },
-    )
-    .await
-    .expect("seed comment")
-    .id;
+    let comment = app
+        .state
+        .comments()
+        .create(
+            CreateComment {
+                item_id: item,
+                parent_id: None,
+                author_id: author,
+                subject: Some(format!("{marker} subject")),
+                body: format!("{marker} comment body"),
+                body_format: None,
+                status: Some(1),
+            },
+            &UserContext::administrator(author, Vec::new()),
+        )
+        .await
+        .expect("seed comment")
+        .id;
 
     let suffix = &Uuid::now_v7().simple().to_string()[20..];
     let category = format!("bg4d_b_{suffix}");
@@ -626,7 +629,9 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     for sql in [
         "UPDATE item SET tenant_id = $1, created = $3, changed = $3 WHERE id = $2",
         "UPDATE item_revision SET tenant_id = $1 WHERE item_id = $2 AND $3 > 0",
-        "UPDATE comment SET tenant_id = $1 WHERE item_id = $2 AND $3 > 0",
+        "UPDATE item SET tenant_id = $1 WHERE host_id = $2 AND $3 > 0",
+        "UPDATE item_revision SET tenant_id = $1 WHERE $3 > 0 AND item_id IN \
+         (SELECT id FROM item WHERE host_id = $2)",
     ] {
         sqlx::query(sql)
             .bind(tenant)
@@ -639,7 +644,9 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     for sql in [
         "UPDATE item SET author_id = $1 WHERE id = $2",
         "UPDATE item_revision SET author_id = $1 WHERE item_id = $2",
-        "UPDATE comment SET author_id = $1 WHERE item_id = $2",
+        "UPDATE item SET author_id = $1 WHERE host_id = $2",
+        "UPDATE item_revision SET author_id = $1 WHERE item_id IN \
+         (SELECT id FROM item WHERE host_id = $2)",
     ] {
         sqlx::query(sql)
             .bind(b_author)
@@ -1462,20 +1469,26 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
                 ),
                 (
                     "edit B's comment",
-                    Comment::update(
-                        &app.db,
-                        b.comment,
-                        UpdateComment {
-                            body: Some("edited from site A".to_string()),
-                            ..UpdateComment::default()
-                        },
-                    )
-                    .await
-                    .is_ok_and(|updated| updated.is_some()),
+                    app.state
+                        .comments()
+                        .update(
+                            b.comment,
+                            UpdateComment {
+                                body: Some("edited from site A".to_string()),
+                                ..UpdateComment::default()
+                            },
+                            &user,
+                        )
+                        .await
+                        .is_ok_and(|updated| updated.is_some()),
                 ),
                 (
                     "delete B's comment",
-                    Comment::delete(&app.db, b.comment).await.unwrap_or(false),
+                    app.state
+                        .comments()
+                        .delete(b.comment, &user)
+                        .await
+                        .unwrap_or(false),
                 ),
                 (
                     "rename B's tag",
@@ -1531,20 +1544,22 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
                 ),
                 (
                     "comment on B's item through the model",
-                    Comment::create(
-                        &app.db,
-                        CreateComment {
-                            item_id: b.item,
-                            parent_id: None,
-                            author_id: admin,
-                            subject: None,
-                            body: "commented from site A".to_string(),
-                            body_format: None,
-                            status: Some(1),
-                        },
-                    )
-                    .await
-                    .is_ok(),
+                    app.state
+                        .comments()
+                        .create(
+                            CreateComment {
+                                item_id: b.item,
+                                parent_id: None,
+                                author_id: admin,
+                                subject: None,
+                                body: "commented from site A".to_string(),
+                                body_format: None,
+                                status: Some(1),
+                            },
+                            &user,
+                        )
+                        .await
+                        .is_ok(),
                 ),
                 (
                     "add a forward revision to B's item",

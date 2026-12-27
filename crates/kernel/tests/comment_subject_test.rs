@@ -346,8 +346,8 @@ fn a_whitespace_only_subject_is_stored_as_no_subject() {
     });
 }
 
-/// A subject over the stored length limit is refused with a 400, not a
-/// database error.
+/// A subject over the stored length limit is refused by the rule of its type with a 422,
+/// not a database error.
 #[test]
 fn a_subject_over_the_length_limit_is_refused() {
     run_test(async {
@@ -366,7 +366,7 @@ fn a_subject_over_the_length_limit_is_refused() {
             serde_json::json!({ "subject": too_long, "body": "Body text" }),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     });
 }
 

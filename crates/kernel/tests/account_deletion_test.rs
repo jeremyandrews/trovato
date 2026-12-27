@@ -177,17 +177,13 @@ async fn seed_account(app: &TestApp, label: &str, admin: bool) -> Account {
     .expect("insert revision");
 
     let comment_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, status, \
-         created, changed) VALUES ($1, $2, NULL, $3, 'A comment', 'plain_text', 1, $4, $4)",
-    )
-    .bind(comment_id)
-    .bind(item_id)
-    .bind(id)
-    .bind(now)
-    .execute(&app.db)
-    .await
-    .expect("insert comment");
+    common::comments::Seed {
+        id: comment_id,
+        created: now,
+        ..common::comments::Seed::new(item_id, id, "A comment")
+    }
+    .store(&app.db)
+    .await;
 
     Account {
         id,
@@ -198,7 +194,7 @@ async fn seed_account(app: &TestApp, label: &str, admin: bool) -> Account {
 }
 
 async fn cleanup(app: &TestApp, account: &Account) {
-    let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+    let _ = sqlx::query(common::comments::REMOVE_ON)
         .bind(account.item_id)
         .execute(&app.db)
         .await;
@@ -1169,11 +1165,28 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
         assert_eq!(matches().await.unwrap(), 2000);
         let parent = Uuid::now_v7();
         let reply = Uuid::now_v7();
-        sqlx::query("INSERT INTO comment(id,item_id,parent_id,author_id,body,subject,status,created,changed)
-                     VALUES ($1,$2,NULL,$3,'erased body','erased subject',1,1,1),
-                            ($4,$2,$1,$5,'surviving reply','surviving subject',1,2,2)")
-            .bind(parent).bind(neighbor.item_id).bind(author.id).bind(reply).bind(neighbor.id)
-            .execute(&app.db).await.unwrap();
+        for (id, parent, author, subject, body, created) in [
+            (parent, None, author.id, "erased subject", "erased body", 1),
+            (
+                reply,
+                Some(parent),
+                neighbor.id,
+                "surviving subject",
+                "surviving reply",
+                2,
+            ),
+        ] {
+            common::comments::Seed {
+                id,
+                parent,
+                subject,
+                format: "filtered_html",
+                created,
+                ..common::comments::Seed::new(neighbor.item_id, author, body)
+            }
+            .store(&app.db)
+            .await;
+        }
         let revision = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO item_revision(id,item_id,title,author_id,status,created,fields,log)

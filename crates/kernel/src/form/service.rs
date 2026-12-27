@@ -363,6 +363,20 @@ impl FormService {
             .await
     }
 
+    /// `tap_form_validate` for a JSON request that stands for the form
+    /// `form_id`, with the values that form posts: the comment API's
+    /// `comment_form`, `comment_edit` and `comment_delete`.
+    pub async fn validate_submission(
+        &self,
+        form_id: &str,
+        values: &serde_json::Map<String, Value>,
+        item_id: Option<uuid::Uuid>,
+        state: &RequestState,
+    ) -> Vec<ValidationError> {
+        self.dispatch_validate(form_id, values, item_id, state)
+            .await
+    }
+
     /// Tell plugins a submission was saved: `tap_form_submit`, once.
     ///
     /// The input is `{form_id, values, item_id}`: the posted values of the

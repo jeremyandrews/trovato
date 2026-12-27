@@ -12,13 +12,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["front.user.warm".statements."select:select:63a1919d"]
+["front.user.warm".statements."select:select:0a80ba4f"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".*, "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t._access_id), ?, to_jsonb(t._access_type), ?, to_jsonb(t._access_status), ?, to_jsonb(t._access_author_id), ?, to_jsonb(t._access_stage_id), ?, to_jsonb(t._access_kind)) from (select "item".*, coalesce((select "_n"."value" from "item_aggregate" as "_n" where "_n"."name" = ? and "_n"."key" = cast("item"."id" as text) and "_n"."scope" = ?), ?) as "comment_count", "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["front.user.warm".statements."select:select:e315c713"]
+["front.user.warm".statements."select:select:362d6b9a"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t._access_id), ?, to_jsonb(t._access_type), ?, to_jsonb(t._access_status), ?, to_jsonb(t._access_author_id), ?, to_jsonb(t._access_stage_id), ?, to_jsonb(t._access_kind)) from (select "item".*, "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".*, coalesce((select "_n"."value" from "item_aggregate" as "_n" where "_n"."name" = ? and "_n"."key" = cast("item"."id" as text) and "_n"."scope" = ?), ?) as "comment_count", "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["front.user.warm".statements."select:site_config:5ae99b77"]
 count = 1

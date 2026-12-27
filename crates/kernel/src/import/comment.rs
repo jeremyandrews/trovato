@@ -1,25 +1,27 @@
 //! Comments, with the ids and dates the file gives.
 //!
-//! The values are checked as the comment forms check them (a subject or a
-//! body, a subject within its limit, a parent on the same item); the text
-//! format: any the site has (with `--as`, one that user may use). Whether the item's type
-//! takes new comments is not asked: that setting decides what visitors may post, and a
-//! closed thread keeps the comments it already has. The database triggers set
-//! the depth, the item's comment count and its search vector, as they do for
-//! a comment posted through the site.
+//! A comment is an item ([`crate::content::comment_kind`]): its values are
+//! checked by the rules of the comment type, as every way to write one checks
+//! them, and its place in the thread, its item's counts and its revision are
+//! written there. The text format: any the site has (with `--as`, one that
+//! user may use). Whether the item's type takes new comments is not asked: that
+//! setting decides what visitors may post, and a closed thread keeps the
+//! comments it already has.
 
 use anyhow::{Context, Result};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::record::CommentRecord;
 use super::{Outcome, Run, SiteTable, refuse_other_site, require_id, require_order, require_user};
-use crate::models::Comment;
-use crate::models::comment::{
-    CommentStatus, normalize_subject, require_subject_or_body, subject_too_long,
-};
+use crate::content::comment_kind::{self, COMMENT_TYPE, ImportedComment, NewComment};
+use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
+use crate::content::media::adopt_files;
+use crate::models::CommentStatus;
+use crate::models::comment::normalize_subject;
 
 /// A stored comment, as a record would describe it.
-#[derive(Debug, PartialEq, sqlx::FromRow)]
+#[derive(Debug, PartialEq)]
 struct StoredComment {
     item_id: Uuid,
     parent_id: Option<Uuid>,
@@ -32,18 +34,59 @@ struct StoredComment {
     changed: i64,
 }
 
+/// The stored comment `id` of the run's site with its title and fields.
+#[derive(sqlx::FromRow)]
+struct StoredRow {
+    host_id: Uuid,
+    author_id: Uuid,
+    title: String,
+    fields: Value,
+    status: i16,
+    created: i64,
+    changed: i64,
+}
+
+impl StoredRow {
+    /// Read it, locked for the rest of the import when `lock`; the caller then
+    /// holds its thread ([`comment_kind::hold_thread`]), which every write takes
+    /// first.
+    async fn find(run: &mut Run<'_>, id: Uuid, lock: bool) -> Result<Option<Self>> {
+        sqlx::query_as(if lock {
+            "SELECT host_id, author_id, title, fields, status, created, changed FROM item \
+             WHERE id = $1 AND tenant_id = $2 AND kind = 1 AND host_id IS NOT NULL FOR UPDATE"
+        } else {
+            "SELECT host_id, author_id, title, fields, status, created, changed FROM item \
+             WHERE id = $1 AND tenant_id = $2 AND kind = 1 AND host_id IS NOT NULL"
+        })
+        .bind(id)
+        .bind(run.tenant)
+        .fetch_optional(&mut *run.tx)
+        .await
+        .context("failed to look up the comment")
+    }
+
+    fn as_record(&self) -> StoredComment {
+        let body = &self.fields["body"];
+        let text = |key: &str| body[key].as_str().unwrap_or_default().to_string();
+        StoredComment {
+            item_id: self.host_id,
+            parent_id: self.fields["parent"].as_str().and_then(|p| p.parse().ok()),
+            author_id: self.author_id,
+            subject: normalize_subject(Some(&self.title)),
+            body: text("value"),
+            body_format: text("format"),
+            status: self.status,
+            created: self.created,
+            changed: self.changed,
+        }
+    }
+}
+
 /// Import one `comment` record.
 pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
     require_order(r.created, r.changed)?;
     let subject = normalize_subject(r.subject.as_deref());
-    require_subject_or_body(subject.as_deref(), &r.body)?;
-    if subject.as_deref().is_some_and(subject_too_long) {
-        anyhow::bail!(
-            "subject is longer than {} characters",
-            crate::models::comment::SUBJECT_MAX_CHARS
-        );
-    }
     let body_format = r
         .body_format
         .clone()
@@ -65,24 +108,33 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         created: r.created,
         changed: r.changed,
     };
-    let stored: Option<StoredComment> = sqlx::query_as(
-        "SELECT item_id, parent_id, author_id, subject, body, body_format, status, created, \
-         changed FROM comment WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
-    )
-    .bind(r.id)
-    .bind(run.tenant)
-    .fetch_optional(&mut *run.tx)
-    .await
-    .context("failed to look up the comment")?;
+    let mut row = StoredRow::find(run, r.id, false).await?;
+    if let Some(found) = &row
+        && found.as_record() != wanted
+    {
+        comment_kind::hold_thread(&mut run.tx, found.host_id).await?;
+        row = StoredRow::find(run, r.id, true).await?;
+    }
+    let stored = row.as_ref().map(StoredRow::as_record);
     if stored.is_none() {
         refuse_other_site(run, SiteTable::Comment, r.id).await?;
+        let taken: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1")
+            .bind(r.id)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the comment's id")?;
+        if taken.is_some() {
+            anyhow::bail!(
+                "{} is the id of an item; a comment needs an id of its own",
+                r.id
+            );
+        }
     }
     if let Some(stored) = &stored {
         if *stored == wanted {
             return Ok(Outcome::Unchanged);
         }
-        // The thread a comment sits in decides its depth, set once, when it
-        // is written; moving it would leave the depth wrong.
+        // Its place in the thread is given once, when it is written.
         if stored.item_id != wanted.item_id || stored.parent_id != wanted.parent_id {
             anyhow::bail!(
                 "comment {} is stored on another item or under another parent; \
@@ -92,13 +144,15 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         }
     }
 
-    let item: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2")
-            .bind(r.item_id)
-            .bind(run.tenant)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the item")?;
+    let item: Option<i32> = sqlx::query_scalar(
+        // Not on a comment, nor on a menu link.
+        "SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2 AND kind NOT IN (1, 7)",
+    )
+    .bind(r.item_id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up the item")?;
     if item.is_none() {
         refuse_other_site(run, SiteTable::Item, r.item_id).await?;
         anyhow::bail!(
@@ -107,13 +161,14 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         );
     }
     if let Some(parent) = r.parent_id {
-        let on: Option<Uuid> =
-            sqlx::query_scalar("SELECT item_id FROM comment WHERE id = $1 AND tenant_id = $2")
-                .bind(parent)
-                .bind(run.tenant)
-                .fetch_optional(&mut *run.tx)
-                .await
-                .context("failed to look up the parent comment")?;
+        let on: Option<Uuid> = sqlx::query_scalar(
+            "SELECT host_id FROM item WHERE id = $1 AND tenant_id = $2 AND kind = 1",
+        )
+        .bind(parent)
+        .bind(run.tenant)
+        .fetch_optional(&mut *run.tx)
+        .await
+        .context("failed to look up the parent comment")?;
         match on {
             None => anyhow::bail!(
                 "parent comment {parent} does not exist (stored, or on an earlier line)"
@@ -130,65 +185,78 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         require_user(run, r.author_id, "author_id").await?;
     }
 
-    if stored.is_some() {
-        sqlx::query(
-            "UPDATE comment SET author_id = $2, subject = $3, body = $4, body_format = $5, \
-             status = $6, created = $7, changed = $8 WHERE id = $1",
-        )
-        .bind(r.id)
-        .bind(wanted.author_id)
-        .bind(&wanted.subject)
-        .bind(&wanted.body)
-        .bind(&wanted.body_format)
-        .bind(wanted.status)
-        .bind(wanted.created)
-        .bind(wanted.changed)
-        .execute(&mut *run.tx)
-        .await
-        .context("failed to update the comment")?;
-        return Ok(Outcome::Updated);
+    let new = NewComment {
+        host_id: wanted.item_id,
+        parent_id: wanted.parent_id,
+        subject: wanted.subject,
+        body: Some(wanted.body),
+        body_format: Some(wanted.body_format),
+    };
+    let (title, fields, refs): (String, Value, _) = run
+        .state
+        .items()
+        .check_imported_comment(&new, row.as_ref().map(|s| (s.title.as_str(), &s.fields)))
+        .await?;
+    let comment = ImportedComment {
+        id: r.id,
+        host_id: r.item_id,
+        parent_id: r.parent_id,
+        author_id: r.author_id,
+        title: &title,
+        fields: &fields,
+        status,
+        created: r.created,
+        changed: r.changed,
+    };
+    let late = match &row {
+        None => comment_kind::place_import(&mut run.tx, &comment).await?,
+        Some(row) => {
+            comment_kind::change_import(&mut run.tx, &comment).await?;
+            row.created != r.created
+        }
+    };
+    if late {
+        run.threads_to_order.insert(r.item_id);
     }
-    sqlx::query(
-        "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, \
-         status, created, changed, tenant_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    let item = |fields| ItemRow {
+        id: r.id,
+        item_type: COMMENT_TYPE,
+        fields,
+    };
+    adopt_files(
+        &mut run.tx,
+        item(&fields),
+        &refs.ids,
+        &refs.uris,
+        Some(run.state.files().storage().as_ref()),
+        None,
     )
-    .bind(r.id)
-    .bind(wanted.item_id)
-    .bind(wanted.parent_id)
-    .bind(wanted.author_id)
-    .bind(&wanted.subject)
-    .bind(&wanted.body)
-    .bind(&wanted.body_format)
-    .bind(wanted.status)
-    .bind(wanted.created)
-    .bind(wanted.changed)
-    .bind(run.tenant)
-    .execute(&mut *run.tx)
-    .await
-    .context("failed to insert the comment")?;
-    Ok(Outcome::Created)
+    .await?;
+    apply_row_effects(
+        &mut run.tx,
+        row.as_ref().map(|s| item(&s.fields)),
+        Some(item(&fields)),
+        WriteStage::Row,
+    )
+    .await?;
+    Ok(if row.is_none() {
+        Outcome::Created
+    } else {
+        Outcome::Updated
+    })
 }
 
 /// Import one `delete` record naming a comment: remove it, through
-/// [`Comment::delete_in`], the same path `CommentService::delete` (the
-/// admin delete link) takes. Its replies cascade with it, and the search
-/// entry and the item's comment count drop by the same database triggers a
-/// comment posted or deleted through the site fires. An id that is not a
-/// stored comment is unchanged, so a rerun is idempotent.
+/// [`comment_kind::remove_in`], the same path `CommentService::delete` (the
+/// admin delete link) takes. Its replies go with it, and the search entry and
+/// the item's comment count follow. An id that is not a stored comment is
+/// unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_comment(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    let stored: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM comment WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
-            .bind(id)
-            .bind(run.tenant)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the comment")?;
-    if stored.is_none() {
+    let Some(stored) = StoredRow::find(run, id, false).await? else {
         refuse_other_site(run, SiteTable::Comment, id).await?;
         return Ok(Outcome::Unchanged);
-    }
-    Comment::delete_in(&mut run.tx, id).await?;
+    };
+    comment_kind::remove_in(&mut run.tx, stored.host_id, id).await?;
     Ok(Outcome::Deleted)
 }

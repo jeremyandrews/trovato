@@ -103,8 +103,9 @@ pub struct Promoted {
     /// The item.
     #[sqlx(flatten)]
     pub item: Item,
-    /// Its comment count, kept by a trigger on `comment`.
-    pub comment_count: i32,
+    /// How many comments a visitor of the item sees
+    /// ([`crate::aggregate::COMMENTS`]).
+    pub comment_count: i64,
 }
 
 /// Item revision record.
@@ -443,10 +444,12 @@ impl Item {
         Ok(items)
     }
 
-    /// List items by author.
+    /// List items by author: neither their comments nor their menu links, which
+    /// are the site's and stay when an account goes (`user_erasure`).
     pub async fn list_by_author(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
         let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind FROM item WHERE author_id = $1{tenant} ORDER BY created DESC",
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind FROM item WHERE author_id = $1 AND kind NOT IN (1, {links}){tenant} ORDER BY created DESC",
+            links = crate::content::kind::MENU_LINK_CODE,
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(author_id)
@@ -530,7 +533,8 @@ impl Item {
         offset: i64,
     ) -> Result<Vec<Promoted>> {
         let items = sqlx::query_as::<_, Promoted>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, comment_count FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1 AND {kind}{tenant} ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, {count} AS comment_count FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1 AND {kind}{tenant} ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+            count = crate::aggregate::comment_count_sql("item"),
             kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))

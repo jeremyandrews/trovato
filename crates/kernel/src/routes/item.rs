@@ -112,7 +112,12 @@ pub struct ViewItemQuery {
     pub comment: Option<String>,
     /// The page of the comment thread, from 1. Read loosely: a value that is
     /// not a number is the first page, not a 400 for the whole item page.
+    /// Without [`Self::after`] it is an older address, and redirects to the
+    /// page's cursor.
     pub page: Option<String>,
+    /// The cursor the page of the comment thread starts at
+    /// (`ThreadCursor::from_param`); anything else is the first page.
+    pub after: Option<String>,
     /// The stage to read the item in, by id, in place of the session's: a
     /// link that says which version it shows (Live's id for Live). Asked of
     /// [`super::helpers::read_stages`] as the session's stage is, so without
@@ -337,7 +342,7 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for ItemSubmission {
 /// naming them is what lets a client fix its request. Everything else keeps the
 /// behaviour it had: the item-level `access denied` bail is a 403, and an
 /// unrecognized error is a 500 with `context`.
-fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
+pub(crate) fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(denied) = e.downcast_ref::<crate::content::WriteDenied>() {
         return AppError::forbidden(denied.to_string());
     }
@@ -567,7 +572,8 @@ async fn view_item(
     session: Session,
     PageId(id): PageId<Uuid>,
     Query(query): Query<ViewItemQuery>,
-) -> Result<Html<String>, AppError> {
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
     // The stage the link names, else the session's, for a holder of `use
     // stages`: its pending revision of the item is what the page shows
@@ -608,6 +614,32 @@ async fn view_item(
             StatusCode::NOT_FOUND,
             "Item not found",
         ));
+    }
+
+    // An address of before a thread's pages had cursors: `?page=N` alone.
+    let thread_place = super::comment::ThreadPlace {
+        after: query.after.as_deref(),
+        page: query.page.as_deref().and_then(|p| p.trim().parse().ok()),
+    };
+    if thread_place.after.is_none() && thread_place.page.is_some() {
+        // The address as asked, so an alias stays one. One that starts with
+        // two slashes would name another host.
+        let own = format!("/item/{id}");
+        let asked = requested
+            .as_ref()
+            .map(|Extension(crate::middleware::RequestedPath(path))| path.as_str())
+            .filter(|path| path.starts_with('/') && !path.starts_with("//"))
+            .unwrap_or(&own);
+        let query = raw_query.as_deref().unwrap_or_default();
+        if let Some(address) =
+            super::comment::numbered_page(&state, &item, asked, thread_place, query).await
+        {
+            return Ok((
+                StatusCode::MOVED_PERMANENTLY,
+                [(axum::http::header::LOCATION, address)],
+            )
+                .into_response());
+        }
     }
 
     // Overlay translation if the active language differs from the default
@@ -1035,7 +1067,7 @@ async fn view_item(
         &user,
         &canonical_path,
         query.comment.as_deref(),
-        query.page.as_deref().and_then(|p| p.trim().parse().ok()),
+        thread_place,
     )
     .await;
     let item_html = format!("{item_html}{comments_html}");
@@ -1045,7 +1077,7 @@ async fn view_item(
         .render_page(&item_path, &item.title, &item_html, &mut context)
         .map_err(|e| AppError::internal_ctx(e, "render item page"))?;
 
-    Ok(Html(crate::content::headings::settle(page_html, &headings)))
+    Ok(Html(crate::content::headings::settle(page_html, &headings)).into_response())
 }
 
 /// Render an item's fields as its page shows them, through the display plan

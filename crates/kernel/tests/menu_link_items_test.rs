@@ -31,6 +31,7 @@ use trovato_kernel::config_storage::{
     ConfigEntity, ConfigItem, ConfigItemTranslation, ConfigStorage, DirectConfigStorage,
 };
 use trovato_kernel::content::InvalidFieldValues;
+use trovato_kernel::content::comment_kind::{CommentRefused, NewComment};
 use trovato_kernel::content::menu_link_kind::{MENU_LINK_TYPE, MenuLinkRefused, NewMenuLink};
 use trovato_kernel::menu::{MenuTreeLink, item_links};
 use trovato_kernel::models::menu::Menu;
@@ -1255,6 +1256,27 @@ fn a_menu_link_is_in_no_listing() {
                     Item::count_by_author(&app.db, site.owner).await.unwrap(),
                     1,
                     "an account's items are its content"
+                );
+                // What cancelling an account unpublishes.
+                let theirs = Item::list_by_author(&app.db, site.owner).await.unwrap();
+                assert_eq!(theirs.iter().map(|i| i.id).collect::<Vec<_>>(), [post.id]);
+                let comment = NewComment {
+                    host_id: link.id,
+                    parent_id: None,
+                    subject: None,
+                    body: Some("On a link".to_string()),
+                    body_format: None,
+                };
+                let refused = items
+                    .create_comment(comment, &admin(site.owner))
+                    .await
+                    .expect_err("nobody comments on a menu link");
+                assert!(
+                    matches!(
+                        refused.downcast_ref::<CommentRefused>(),
+                        Some(CommentRefused::HostNotFound)
+                    ),
+                    "{refused:#}"
                 );
                 assert_eq!(
                     Item::count_by_type(&app.db, MENU_LINK_TYPE).await.unwrap(),

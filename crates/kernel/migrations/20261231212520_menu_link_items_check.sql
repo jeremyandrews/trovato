@@ -1,4 +1,4 @@
--- Validates the check of `20261231181622_menu_link_items.sql` (BG15 part 18),
+-- Validates the check of `20261231202352_menu_link_items.sql` (BG15 part 18),
 -- in a transaction of its own, so that the table is read under a lock that
 -- lets reads and writes through. No row breaks it: every one is of another
 -- kind and has no menu.

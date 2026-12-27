@@ -453,7 +453,7 @@ impl CronTasks {
         let rows: Vec<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
             "SELECT item.id, item.fields FROM item \
              LEFT JOIN item_accessibility ON item_accessibility.item_id = item.id \
-             WHERE item_accessibility.item_id IS NULL \
+             WHERE item_accessibility.item_id IS NULL AND item.kind <> 1 \
              LIMIT $1",
         )
         .bind(ACCESSIBILITY_BACKFILL_BATCH)

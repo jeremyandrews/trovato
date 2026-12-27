@@ -285,7 +285,7 @@ pub(crate) async fn write_document(
     for (field, query) in [
         (
             "items",
-            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,COALESCE((SELECT t.has_title FROM item_type t WHERE t.type=item.type),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,COALESCE((SELECT t.has_title FROM item_type t WHERE t.type=item.type),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND kind<>1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
         ),
         ("comments", crate::models::comment::EXPORT_SQL),
         (

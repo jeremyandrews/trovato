@@ -1208,6 +1208,8 @@ mod tests {
                 kind: 0,
                 used_by_viewable: false,
                 host_viewable: false,
+                menu_permission: None,
+                target_viewable: false,
             },
             stage,
             groups: GroupAccessFacts::none(),

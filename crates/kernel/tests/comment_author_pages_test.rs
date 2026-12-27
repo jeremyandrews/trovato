@@ -71,7 +71,7 @@ async fn item(app: &TestApp, item_type: &str) -> Uuid {
         .id;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_ON)
             .bind(id)
             .execute(&pool)
             .await;
@@ -101,7 +101,7 @@ async fn member(app: &TestApp, permissions: &[&str]) -> (String, Uuid) {
         .expect("find user");
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM comment WHERE author_id = $1")
+        let _ = sqlx::query(common::comments::REMOVE_BY)
             .bind(user_id)
             .execute(&pool)
             .await;

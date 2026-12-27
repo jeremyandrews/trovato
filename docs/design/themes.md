@@ -3813,7 +3813,8 @@ its linked title only. `filtered_html` dropped `<caption>`.
   whole week instead needs either a query of its own or an access check of
   rows the page does not draw, which decision 1 does not allow, so it is
   left for a later part.
-- **The stored count is published comments.** `item.comment_count` had
+- **The stored count is published comments.** (Since BG11 part 9 the column is
+  gone: `comment_count` is the `public` count of `item_aggregate`.) `item.comment_count` had
   counted every comment row whatever its status, so a post with pending or
   spam comments outranked a discussed one. A migration
   (`comment_count_counts_published`) makes the trigger count status 1 only,
