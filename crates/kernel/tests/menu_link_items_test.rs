@@ -20,7 +20,7 @@ mod common;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, Once};
 
-use axum::body::{Body, to_bytes};
+use axum::body::to_bytes;
 use axum::http::StatusCode;
 use common::own_site::{OwnSite, host_app, own_site};
 use common::{TestApp, defer_cleanup, run_test};
@@ -336,7 +336,7 @@ fn refused<T: std::fmt::Debug>(result: anyhow::Result<T>) -> Vec<(String, String
 fn link_refused<T: std::fmt::Debug>(result: anyhow::Result<T>) -> MenuLinkRefused {
     let e = result.expect_err("refused");
     match e.downcast_ref::<MenuLinkRefused>() {
-        Some(refused) => refused.clone(),
+        Some(refused) => *refused,
         None => panic!("not a refusal of a menu link: {e:#}"),
     }
 }
@@ -1518,7 +1518,7 @@ fn a_menus_links_are_read_by_their_index() {
             .expect("analyze");
         let sql = site
             .own
-            .within(async { item_links::links_sql(app.state.items(), "en") })
+            .within(async { item_links::links_sql(app.state.items()) })
             .await;
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, BUFFERS) {sql}"
@@ -1602,5 +1602,90 @@ fn a_menu_link_type_of_another_kind_stops_the_upgrade() {
                     .unwrap();
             assert_eq!(kinds, 0, "nothing of the migration is there");
         }
+    });
+}
+
+// =============================================================================
+// Generated links
+// =============================================================================
+
+/// `trovato generate --menu-links` writes the same links for the same seed, as
+/// a save would leave them: in a menu, with a revision, and with what they name
+/// in the reference index.
+#[test]
+fn generated_menu_links_are_the_same_for_one_seed() {
+    run_test(async {
+        let mut sites = Vec::new();
+        for label in ["bg15s_gen_a", "bg15s_gen_b"] {
+            let db = trovato_test_utils::ScratchDb::create(label).await;
+            let pool = db.pool();
+            migrate(pool, None).await.expect("migrate");
+            sqlx::query(
+                "INSERT INTO item_type (type, label, description, has_title, title_label, \
+                 plugin, settings) \
+                 VALUES ('blog', 'Blog', '', true, 'Title', 'core', '{\"fields\": []}')",
+            )
+            .execute(pool)
+            .await
+            .expect("the blog type");
+            let options = trovato_kernel::generate::GenerateOptions {
+                items: 5,
+                comments: 0,
+                tags: 2,
+                users: 2,
+                media: 0,
+                menu_links: 40,
+                seed: 5,
+                // Smaller than a branch, so a link's parent is in another batch.
+                batch: 7,
+                parallel: 2,
+            };
+            trovato_kernel::generate::generate(pool, &options, "bg15s-password-0", |_| {})
+                .await
+                .expect("generate");
+            let links: Vec<(Uuid, String, i16, Value, String)> = sqlx::query_as(
+                "SELECT id, title, status, fields, menu_name FROM item WHERE kind = 7 ORDER BY id",
+            )
+            .fetch_all(pool)
+            .await
+            .expect("read the links");
+            let count = |sql: &'static str| async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(pool)
+                    .await
+                    .expect("count")
+            };
+            assert_eq!(links.len(), 40);
+            assert_eq!(links.iter().filter(|link| link.2 == 0).count(), 2);
+            // Three in four name a post that is there, nine in ten a parent.
+            assert_eq!(
+                count(
+                    "SELECT count(*) FROM item_reference r JOIN item t ON t.id = r.target_id \
+                     WHERE r.field = 'link' AND t.type = 'blog'"
+                )
+                .await,
+                30
+            );
+            assert_eq!(
+                count(
+                    "SELECT count(*) FROM item_reference r \
+                     JOIN item p ON p.id = r.target_id AND p.menu_name = 'main' \
+                     WHERE r.field = 'parent' AND NOT p.fields ? 'parent'"
+                )
+                .await,
+                36
+            );
+            assert_eq!(
+                count(
+                    "SELECT count(*) FROM item i \
+                     JOIN item_revision r ON r.id = i.current_revision_id AND r.item_id = i.id \
+                     WHERE i.kind = 7"
+                )
+                .await,
+                40
+            );
+            sites.push(links);
+        }
+        assert_eq!(sites[0], sites[1]);
     });
 }

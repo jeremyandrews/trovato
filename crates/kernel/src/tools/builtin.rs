@@ -236,6 +236,15 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
             _ => ToolError::conflict(refused.to_string(), None),
         };
     }
+    // A menu link written as another item is, or without the right.
+    if let Some(refused) = e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>() {
+        return match refused {
+            crate::content::menu_link_kind::MenuLinkRefused::Denied => {
+                ToolError::forbidden(refused.to_string())
+            }
+            _ => ToolError::conflict(refused.to_string(), None),
+        };
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
@@ -290,6 +299,8 @@ pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
         || e.is::<crate::content::InvalidFieldValues>()
         || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
             .is_some_and(|r| *r != crate::content::comment_kind::CommentRefused::Denied)
+        || e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>()
+            .is_some_and(|r| *r != crate::content::menu_link_kind::MenuLinkRefused::Denied)
     {
         return write_error(e);
     }
@@ -826,6 +837,7 @@ fn item_delete() -> Tool {
         ACCESS_CONTENT,
         |ctx: ToolContext, input: ItemIdInput| async move {
             let id = input.id;
+            super::item_ops::must_be_shown(&ctx, id).await?;
             let deleted = ctx
                 .state
                 .items()

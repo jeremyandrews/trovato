@@ -73,6 +73,7 @@ async fn set_status(ctx: &ToolContext, id: Uuid, status: i16) -> Result<ItemOut,
             ctx.channel.as_str()
         )),
     };
+    must_be_shown(ctx, id).await?;
     let mut item = ctx
         .state
         .items()
@@ -85,6 +86,15 @@ async fn set_status(ctx: &ToolContext, id: Uuid, status: i16) -> Result<ItemOut,
         .filter_item_fields(&mut item, &ctx.user, "view")
         .await;
     out(&item)
+}
+
+/// Refuses an id that is no item a tool may show or change: a missing one, and
+/// a menu link ([`crate::content::ItemService::load_shown`]).
+pub(super) async fn must_be_shown(ctx: &ToolContext, id: Uuid) -> Result<(), ToolError> {
+    match ctx.state.items().load_shown(id).await.map_err(internal)? {
+        Some(_) => Ok(()),
+        None => Err(item_not_found(id)),
+    }
 }
 
 async fn describe_status(
@@ -156,6 +166,7 @@ fn item_revert() -> Tool {
         Effect::Write,
         ACCESS_CONTENT,
         |ctx: ToolContext, input: ItemRevisionInput| async move {
+            must_be_shown(&ctx, input.id).await?;
             let mut item = ctx
                 .state
                 .items()
@@ -216,6 +227,7 @@ fn item_revision_delete() -> Tool {
         Effect::Destructive,
         ACCESS_CONTENT,
         |ctx: ToolContext, input: ItemRevisionInput| async move {
+            must_be_shown(&ctx, input.id).await?;
             match ctx
                 .state
                 .items()
@@ -282,6 +294,7 @@ fn item_clone() -> Tool {
         Effect::Write,
         ACCESS_CONTENT,
         |ctx: ToolContext, input: ItemCloneInput| async move {
+            must_be_shown(&ctx, input.id).await?;
             let mut item = ctx
                 .state
                 .items()

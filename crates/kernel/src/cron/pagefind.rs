@@ -275,15 +275,16 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
 /// The candidate query of [`indexable_documents_for`]: published items on
 /// Live (`$1`), restricted to `$2` when it is not NULL, and to `group`, the
 /// anonymous visitor's group predicate, when there is one. Without one it is
-/// the statement this export ran before groups. Comments (kind 1) are none of it.
+/// the statement this export ran before groups. Content alone (`kind = 0`).
 fn candidate_sql(group: Option<&str>) -> String {
     let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
+    let kind = crate::content::kind::listable_predicate();
     format!(
         r#"
         SELECT id, current_revision_id, type, title, author_id, status, created, changed,
                promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
-        WHERE status = 1 AND kind <> 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
+        WHERE status = 1 AND {kind} AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
         "#
     )
 }
@@ -1075,7 +1076,7 @@ mod group_tests {
         SELECT id, current_revision_id, type, title, author_id, status, created, changed,
                promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
-        WHERE status = 1 AND kind <> 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
+        WHERE status = 1 AND kind = 0 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
         "#
         );
         assert!(candidate_sql(Some("(G)")).contains("id = ANY($2)) AND (G)\n"));

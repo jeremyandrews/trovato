@@ -26,6 +26,7 @@
 
 use serde_json::{Map, Value};
 use trovato_sdk::types::{FieldDefinition, FieldType};
+use uuid::Uuid;
 
 use crate::form::ValidationError;
 
@@ -113,11 +114,16 @@ pub fn form_text(field_type: &FieldType, value: Option<&Value>) -> String {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        FieldType::Link => value
-            .get("uri")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        // One that names an item shows that item's own path: posted back as it
+        // is, the link still names the item (`content::submission`).
+        FieldType::Link => match link_target(value) {
+            Some(id) => format!("/item/{id}"),
+            None => value
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        },
         // `FieldType` is `#[non_exhaustive]`: a kind this kernel has no arm
         // for yet shows as text (see `trovato_sdk::types::FieldType`).
         _ => scalar_text(scalar_of(value)).unwrap_or_default(),
@@ -248,6 +254,17 @@ pub fn is_valid_link_uri(uri: &str) -> bool {
     }
 }
 
+/// The item a stored Link names (`{"target_item": "<uuid>"}`), when it names
+/// one: such a link has no `uri`, and leads to the item's address as it is when
+/// it is read. A value that names an item in a way a write refuses names none.
+pub fn link_target(value: &Value) -> Option<Uuid> {
+    let obj = value.as_object()?;
+    if obj.get("uri").is_some_and(|uri| !uri.is_null()) {
+        return None;
+    }
+    obj.get("target_item")?.as_str()?.parse().ok()
+}
+
 /// The allowed keys of a `List` field, in order, read from its `settings`
 /// (`settings.allowed_values`, `[{"key": "...", "label": "..."}]`). Takes the
 /// field's `settings` rather than the whole [`FieldDefinition`], so a caller
@@ -357,16 +374,26 @@ pub fn check_value_shape(field: &FieldDefinition, value: &Value) -> Option<Strin
             // expects the stored object shape, so accepting a string here
             // would pass validation and then silently render and index as
             // nothing.
-            let (uri, title, new_tab) = match value {
-                Value::Object(obj) => (
-                    obj.get("uri").and_then(Value::as_str),
-                    obj.get("title"),
-                    obj.get("new_tab"),
-                ),
-                _ => (None, None, None),
-            };
-            if !uri.is_some_and(is_valid_link_uri) {
-                return Some("is not a valid link.".to_string());
+            let member = |name: &str| value.as_object().and_then(|obj| obj.get(name));
+            let (title, new_tab) = (member("title"), member("new_tab"));
+            let given = |name: &str| member(name).filter(|v| !v.is_null());
+            match (given("uri"), given("target_item")) {
+                (Some(_), Some(_)) => {
+                    return Some(
+                        "names both an item and an address: give one of them.".to_string(),
+                    );
+                }
+                // Whether there is such an item is asked of the database
+                // (`content::field_values::link_targets`).
+                (None, Some(_)) if link_target(value).is_none() => {
+                    return Some("target_item must be the id of an item.".to_string());
+                }
+                (None, Some(_)) => {}
+                (uri, None) => {
+                    if !uri.and_then(Value::as_str).is_some_and(is_valid_link_uri) {
+                        return Some("is not a valid link.".to_string());
+                    }
+                }
             }
             if let Some(title) = title.filter(|t| !t.is_null())
                 && title
@@ -470,7 +497,8 @@ pub fn canonicalize_field_values(
 /// Canonicalise one Link value (or array of values) in place to the stored
 /// shape [`trovato_sdk::types::FieldType::Link`] documents: an empty or null
 /// `title` and a `new_tab` of `false` (or null) are dropped, as the form
-/// never writes them. Anything that is not an object is left for
+/// never writes them, and so is a null `uri` or `target_item`; the id of a
+/// `target_item` is written the one way ids are stored. Anything that is not an object is left for
 /// [`check_value_shape`] to refuse.
 fn canonicalize_link_value(value: &mut Value) {
     match value {
@@ -480,6 +508,18 @@ fn canonicalize_link_value(value: &mut Value) {
             }
         }
         Value::Object(obj) => {
+            for name in ["uri", "target_item"] {
+                if obj.get(name).is_some_and(Value::is_null) {
+                    obj.remove(name);
+                }
+            }
+            if let Some(id) = obj
+                .get("target_item")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse::<Uuid>().ok())
+            {
+                obj.insert("target_item".to_string(), Value::String(id.to_string()));
+            }
             if obj
                 .get("title")
                 .is_some_and(|t| t.is_null() || t.as_str().is_some_and(str::is_empty))

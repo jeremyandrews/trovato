@@ -348,6 +348,14 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
         return AppError::conflict(refused.to_string());
     }
+    if let Some(refused) = e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>() {
+        return match refused {
+            crate::content::menu_link_kind::MenuLinkRefused::Denied => {
+                AppError::forbidden(refused.to_string())
+            }
+            _ => AppError::conflict(refused.to_string()),
+        };
+    }
     // A value the one field check refused (a constraint, cardinality, a tag
     // outside the field's category) is the client's to fix: 422, naming each
     // one with its own code.
@@ -634,6 +642,20 @@ async fn view_item(
         .get(&item.item_type)
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
+
+    // A link to an item becomes one to the address it has now, or goes when the
+    // viewer may not see it: the templates read `item.fields` too.
+    if let Some(settled) = crate::display::link_targets::settled(
+        &state,
+        &user,
+        &item.fields,
+        &content_type_fields,
+        &active_language,
+    )
+    .await
+    {
+        item.fields = settled;
+    }
 
     // Resolve the File and RecordReference fields once: the referenced items
     // this viewer may view, and every file of the page and of those items the
@@ -1888,7 +1910,7 @@ async fn locked_by_other_inner(state: &AppState, user: &UserContext, item_id: Uu
     if lock.user_id == user.id {
         return None;
     }
-    let item = state.items().load(item_id).await.ok().flatten()?;
+    let item = state.items().load_shown(item_id).await.ok().flatten()?;
     if !state
         .items()
         .check_access(&item, "edit", user)
@@ -2222,7 +2244,7 @@ async fn item_for_delete(
 ) -> Result<(UserContext, crate::models::Item), Response> {
     let user = super::helpers::require_login(state, session).await?;
     let viewer = super::helpers::user_context_for(state, &user).await;
-    let Some(item) = state.items().load(id).await.ok().flatten() else {
+    let Some(item) = state.items().load_shown(id).await.ok().flatten() else {
         return Err(super::helpers::render_not_found());
     };
     let items = state.items();
@@ -2377,7 +2399,7 @@ async fn delete_item(
         Err(crate::tools::ToolError::NotFound { .. }) => {
             // The tool hides an item the caller may not delete as not found;
             // this route has always told that (403, or 401 signed out) apart.
-            if state.items().load(id).await.ok().flatten().is_some() {
+            if state.items().load_shown(id).await.ok().flatten().is_some() {
                 Err(super::helpers::refusal_for(&user, "Access denied"))
             } else {
                 Err(AppError::not_found_id("item", id))
@@ -2746,7 +2768,7 @@ async fn latest_version(
     let viewer = get_user_context(&session, &state).await;
     let items = state.items();
     let item = items
-        .load(id)
+        .load_shown(id)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found("Item"))?;

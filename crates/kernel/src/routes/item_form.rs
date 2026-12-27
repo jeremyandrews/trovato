@@ -745,7 +745,7 @@ pub(crate) async fn ajax(
 /// Whether `user` may still open the form `form_state` was built for.
 async fn may_open(state: &AppState, user: &UserContext, form_state: &FormState) -> bool {
     if let Some(item_id) = form_state.item_id {
-        let Ok(Some(item)) = state.items().load(item_id).await else {
+        let Ok(Some(item)) = state.items().load_shown(item_id).await else {
             return false;
         };
         return state

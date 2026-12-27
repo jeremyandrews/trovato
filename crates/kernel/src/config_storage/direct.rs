@@ -53,6 +53,10 @@ pub struct DirectConfigStorage {
     /// import, which forgets its own when it ends (`forget_files`). Shared by
     /// every clone.
     file_alts: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, String>>>,
+    /// The items the import running now brings, which their links may name before
+    /// they are stored. Of one import, which forgets its own when it ends
+    /// (`forget_items`). Shared by every clone.
+    coming_items: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
     /// Where the themes are, for what each one offers. Without them only the
     /// stock theme's settings are checked against its options.
     themes_dirs: Vec<std::path::PathBuf>,
@@ -214,6 +218,7 @@ impl DirectConfigStorage {
             host_mode: false,
             lifecycle: None,
             file_alts: Arc::default(),
+            coming_items: Arc::default(),
             themes_dirs: Vec::new(),
         }
     }
@@ -667,10 +672,14 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        // The comment type is the kernel's own, seeded on every site.
+        // The comment and menu link types are the kernel's own, seeded on every
+        // site.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
-            .filter(|t| t.kind != crate::content::kind::COMMENT_KIND)
+            .filter(|t| {
+                t.kind != crate::content::kind::COMMENT_KIND
+                    && t.kind != crate::content::kind::MENU_LINK_KIND
+            })
             .map(ConfigEntity::ItemType)
             .collect();
 
@@ -1519,18 +1528,18 @@ impl DirectConfigStorage {
     }
 
     async fn save_item_translation(&self, translation: &ConfigItemTranslation) -> Result<()> {
-        let item_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE id = $1)")
+        let item: Option<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT type, fields FROM item WHERE id = $1")
                 .bind(translation.item_id)
-                .fetch_one(&self.pool)
+                .fetch_optional(&self.pool)
                 .await
                 .context("failed to check the translated item exists")?;
-        if !item_exists {
+        let Some((item_type, item_fields)) = item else {
             anyhow::bail!(
                 "item_translation names item {}, which does not exist",
                 translation.item_id
             );
-        }
+        };
 
         let language_exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM language WHERE id = $1)")
@@ -1545,6 +1554,30 @@ impl DirectConfigStorage {
             );
         }
 
+        // Its links are judged as an item's are; one the stored translation has,
+        // or the item itself, is not judged again.
+        let mut fields = translation.fields.clone();
+        let stored: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT fields FROM item_translation WHERE item_id = $1 AND language = $2",
+        )
+        .bind(translation.item_id)
+        .bind(&translation.language)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read the stored translation")?;
+        let mut conn = self.pool.acquire().await?;
+        let (definitions, _, _, _) =
+            crate::content::file_refs::load_type_checks(&mut conn, &item_type).await?;
+        crate::content::field_values::check_links(
+            &mut conn,
+            &mut fields,
+            &definitions,
+            stored.as_ref().or(Some(&item_fields)),
+            &Default::default(),
+        )
+        .await?;
+        drop(conn);
+
         sqlx::query(
             r#"
             INSERT INTO item_translation (item_id, language, title, fields)
@@ -1558,7 +1591,7 @@ impl DirectConfigStorage {
         .bind(translation.item_id)
         .bind(&translation.language)
         .bind(&translation.title)
-        .bind(&translation.fields)
+        .bind(&fields)
         .execute(&self.pool)
         .await
         .context("failed to save item translation")?;
@@ -1627,18 +1660,14 @@ impl DirectConfigStorage {
         let stored = row
             .as_ref()
             .map(|row| (row.item_type.clone(), row.fields.clone()));
-        // A comment is placed on its host, which a config item cannot name.
-        let of_comments: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)",
-        )
-        .bind(&item.item_type)
-        .bind(crate::content::kind::COMMENT_KIND)
-        .fetch_one(&mut *tx)
-        .await
-        .context("failed to read the imported item's kind")?;
-        if of_comments {
-            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
-        }
+        // A comment is placed on its host and a menu link in its menu, which a
+        // config item cannot name.
+        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM item_type WHERE type = $1")
+            .bind(&item.item_type)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("failed to read the imported item's kind")?;
+        crate::content::menu_link_kind::refuse_unplaced(kind.as_deref())?;
         // The upsert keeps the stored item's type, so an import under another
         // type must not carry a different kind's fields into it: an input of
         // the form type naming a content item's id would otherwise publish
@@ -1675,6 +1704,24 @@ impl DirectConfigStorage {
         )
         .await?;
         let mut fields = item.fields.clone();
+        let written_type = stored
+            .as_ref()
+            .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
+        let (definitions, _, _, _) =
+            crate::content::file_refs::load_type_checks(&mut tx, written_type).await?;
+        let coming = self
+            .coming_items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        crate::content::field_values::check_links(
+            &mut tx,
+            &mut fields,
+            &definitions,
+            stored.as_ref().map(|(_, f)| f),
+            &coming,
+        )
+        .await?;
         if let Some(media) = &media {
             crate::content::media::fill_metadata(
                 &mut tx,
@@ -1847,7 +1894,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 AND kind <> 1 ORDER BY created",
+                 FROM item WHERE type = $1 AND kind NOT IN (1, 7) ORDER BY created",
             )
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1857,7 +1904,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE kind <> 1 ORDER BY created",
+                 FROM item WHERE kind NOT IN (1, 7) ORDER BY created",
             )
             .fetch_all(&self.pool)
             .await
@@ -2598,6 +2645,20 @@ impl ConfigStorage for DirectConfigStorage {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|id, _| !files.contains(id));
+    }
+
+    fn expect_items(&self, items: &[Uuid]) {
+        self.coming_items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(items);
+    }
+
+    fn forget_items(&self, items: &[Uuid]) {
+        self.coming_items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id| !items.contains(id));
     }
 
     async fn prepare_taps(&self) -> Result<()> {

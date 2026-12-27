@@ -1067,6 +1067,17 @@ async fn import_set(
             entities.iter().collect()
         };
 
+        // A link of an item may name an item a later file holds.
+        let coming: Vec<Uuid> = if entity_type == entity_types::ITEM {
+            ordered
+                .iter()
+                .filter_map(|pe| pe.entity.id().parse().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        storage.expect_items(&coming);
+
         let mut count = 0usize;
         let mut saved_items = Vec::new();
 
@@ -1139,6 +1150,8 @@ async fn import_set(
                 }
             }
         }
+
+        storage.forget_items(&coming);
 
         // An item file may name an item a later file holds: with the group
         // saved, the items' references are written again.
@@ -2464,15 +2477,53 @@ async fn validate_item_field_values(
         }
     }
 
+    // The items the links name: one the set brings counts, and one query says
+    // which of the others the site has.
+    let brought: HashSet<Uuid> = items.iter().map(|(_, item)| item.id).collect();
+    let targets_of = |item: &ConfigItem| -> Vec<field_values::LinkTarget> {
+        let Some((defs, _)) = definitions.get(&type_of(item)) else {
+            return Vec::new();
+        };
+        let previous = stored.get(&item.id).map(|(_, _, fields, _)| fields);
+        field_values::link_targets(&item.fields, defs, previous)
+    };
+    let elsewhere: Vec<Uuid> = items
+        .iter()
+        .flat_map(|(_, item)| targets_of(item))
+        .map(|target| target.item)
+        .filter(|id| !brought.contains(id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let linkable = if elsewhere.is_empty() {
+        HashSet::new()
+    } else {
+        let found = match pool.acquire().await {
+            Ok(mut conn) => field_values::linkable_items(&mut conn, &elsewhere).await,
+            Err(e) => Err(e.into()),
+        };
+        match found {
+            Ok(found) => found,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: items[0].0.filename.clone(),
+                    error: format!("{e:#}"),
+                });
+                return;
+            }
+        }
+    };
+
     for (pe, item) in items {
         let Some((defs, type_rules)) = definitions.get(&type_of(item)) else {
             continue;
         };
+        let links = targets_of(item);
         let stored = stored.get(&item.id);
         // The one judgement every item write runs: constraints, then shape,
         // cardinality and categories, then the type's rules and title
         // constraints.
-        let errors = crate::content::item_checks::check_write(
+        let mut errors = crate::content::item_checks::check_write(
             defs,
             type_rules,
             Some(&item.fields),
@@ -2485,6 +2536,12 @@ async fn validate_item_field_values(
             },
             &categories,
             kinds,
+        );
+        errors.extend(
+            links
+                .iter()
+                .filter(|l| !brought.contains(&l.item) && !linkable.contains(&l.item))
+                .map(field_values::LinkTarget::refusal),
         );
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {

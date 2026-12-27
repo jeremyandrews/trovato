@@ -718,6 +718,15 @@ pub trait ConfigStorage: Send + Sync {
     /// what was kept of them for its items. A no-op by default.
     fn forget_files(&self, _files: &[Uuid]) {}
 
+    /// An import is about to save the items `items`: a link of one of them may
+    /// name another before that one is stored. A no-op by default, which checks
+    /// every link against what is stored.
+    fn expect_items(&self, _items: &[Uuid]) {}
+
+    /// The import of the items `items` has ended: forget them. A no-op by
+    /// default.
+    fn forget_items(&self, _items: &[Uuid]) {}
+
     /// Whether the install this storage writes resolves sites by host
     /// (`host` mode), where each site's own gathers are served apart: what
     /// config import compares feed paths by. `false` (a single site, every

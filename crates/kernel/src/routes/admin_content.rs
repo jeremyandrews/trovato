@@ -1123,6 +1123,11 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
             refused.to_string(),
         )]);
     }
+    if let Some(refused) = e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>() {
+        return Some(vec![crate::form::ValidationError::form(
+            refused.to_string(),
+        )]);
+    }
     e.downcast_ref::<crate::content::InvalidFieldValues>()
         .map(|invalid| {
             invalid
@@ -1486,7 +1491,7 @@ async fn delete_gate(
 > {
     let user = require_login(state, session).await?;
     let user_ctx = admin_user_context(state, &user).await;
-    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
+    let Some(item) = state.items().load_shown(item_id).await.ok().flatten() else {
         return Err(render_not_found());
     };
     if !allowed(state, &item, "delete", &user_ctx).await {
@@ -1598,7 +1603,7 @@ async fn clone_content_form(
         Err(refusal) => return refusal,
     };
     let viewer = admin_user_context(&state, &user).await;
-    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
+    let Some(item) = state.items().load_shown(item_id).await.ok().flatten() else {
         return render_not_found();
     };
     if !may_clone(&viewer, &item.item_type) || !allowed(&state, &item, "view", &viewer).await {
@@ -1654,7 +1659,7 @@ async fn clone_content_submit(
         Err(refusal) => return refusal,
     };
     let viewer = admin_user_context(&state, &user).await;
-    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
+    let Some(item) = state.items().load_shown(item_id).await.ok().flatten() else {
         return render_not_found();
     };
     if !may_clone(&viewer, &item.item_type) || !allowed(&state, &item, "view", &viewer).await {

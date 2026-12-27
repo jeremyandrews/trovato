@@ -3,7 +3,8 @@
 //!
 //! Loading is the only part that touches the database: the files and
 //! referenced items the fields name (resolved by the caller, in a fixed
-//! number of statements), the aliases of the items Link fields name, and the
+//! number of statements), the items and aliases Link fields name
+//! ([`super::link_targets`]), and the
 //! page builder fields, which run their gathers. The plan is then a pure
 //! function of what was loaded, and drawing fills in each node's markup.
 //!
@@ -119,6 +120,19 @@ pub(crate) async fn render(
     request: Request<'_>,
     page: &PageResolution,
 ) -> Rendered {
+    // The links to items first: everything below reads plain addresses.
+    let settled = super::link_targets::settled(
+        state,
+        viewer,
+        request.fields,
+        request.definitions,
+        request.language,
+    )
+    .await;
+    let request = Request {
+        fields: settled.as_ref().unwrap_or(request.fields),
+        ..request
+    };
     let resolved = store::resolve(request.item_type, request.lens, request.definitions);
     let walk = walked(&resolved, request.fields, request.definitions);
     let visibility = FieldVisibility::of_filtered(request.fields);
@@ -242,7 +256,7 @@ pub(crate) async fn render(
     // Items drawn through a reference look: loaded only when the lens in use
     // has one, a batch per depth, each access checked before it is kept.
     let wanted = targets_of(&resolved, request.fields, request.definitions);
-    load_targets(state, viewer, wanted, &mut support).await;
+    load_targets(state, viewer, wanted, &mut support, request.language).await;
 
     let item = ItemData {
         id: request.id,
@@ -347,6 +361,7 @@ pub(crate) async fn load_targets(
     viewer: &UserContext,
     mut wanted: Vec<Wanted>,
     support: &mut Support,
+    language: &str,
 ) {
     let mut drawn: Vec<Uuid> = Vec::new();
     for _depth in 0..=MAX_DEPTH {
@@ -401,6 +416,25 @@ pub(crate) async fn load_targets(
             );
         }
         wanted = next;
+    }
+
+    // The items their own links name, in one batch for all of them.
+    let mut named = std::collections::BTreeSet::new();
+    for item in drawn.iter().filter_map(|id| support.items.get(id)) {
+        super::link_targets::named(&item.fields, &item.definitions, &mut named);
+    }
+    if !named.is_empty() {
+        let links = super::link_targets::LinkTargets::load(state, viewer, &named, language).await;
+        for id in &drawn {
+            if let Some(item) = support.items.get_mut(id) {
+                let ItemData {
+                    fields,
+                    definitions,
+                    ..
+                } = item;
+                links.settle(fields, definitions);
+            }
+        }
     }
 
     // The files the items drawn through a lens show, not yet resolved.

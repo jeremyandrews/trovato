@@ -337,7 +337,15 @@ pub fn build_item_fields_with_kinds(
                 continue;
             }
             let mut link = Map::new();
-            link.insert("uri".to_string(), Value::String(uri.to_string()));
+            // The box of a link that names an item shows the item's own path:
+            // left as it was, the link still names the item.
+            let named = prior
+                .and_then(field_value::link_target)
+                .filter(|id| uri == format!("/item/{id}"));
+            match named {
+                Some(id) => link.insert("target_item".to_string(), Value::String(id.to_string())),
+                None => link.insert("uri".to_string(), Value::String(uri.to_string())),
+            };
             if !title.is_empty() {
                 link.insert("title".to_string(), Value::String(title.to_string()));
             }

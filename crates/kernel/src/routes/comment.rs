@@ -322,7 +322,7 @@ async fn list_item_comments(
     // Verify item exists and is viewable by this user (FR-8 Story 3.3): comments
     // on an item the viewer cannot see must not leak. Denied access returns 404
     // (same as missing) so item existence is not disclosed.
-    let item = state.items().load(item_id).await.map_err(|e| {
+    let item = state.items().load_shown(item_id).await.map_err(|e| {
         tracing::error!(error = %e, "failed to load item");
         AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
     })?;
@@ -1425,7 +1425,7 @@ async fn viewable_item(
     item_id: Uuid,
 ) -> Result<PageTarget, axum::response::Response> {
     use crate::routes::helpers::{render_not_found, render_server_error};
-    let item = match state.items().load(item_id).await {
+    let item = match state.items().load_shown(item_id).await {
         Ok(Some(item)) => item,
         Ok(None) => return Err(render_not_found()),
         Err(e) => {

@@ -1047,6 +1047,8 @@ fn own_unpublished_line(author: &str) -> String {
             kind: 0,
             used_by_viewable: false,
             host_viewable: false,
+            menu_permission: None,
+            target_viewable: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1168,6 +1170,8 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 kind: i16::try_from(i).expect("a small index"),
                 used_by_viewable: i == 9,
                 host_viewable: i == 10,
+                menu_permission: (i == 13).then(|| "menu permission".to_string()),
+                target_viewable: i == 14,
             },
             stage: if i == 12 {
                 StageFacts::Missing

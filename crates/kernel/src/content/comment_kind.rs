@@ -57,7 +57,7 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
-use super::item_checks::Titles;
+use super::item_checks::{LinkTargets, Titles};
 use super::item_service::ItemService;
 use super::kind::{COMMENT_CODE, COMMENT_KIND};
 use crate::aggregate::{self, ALL, COMMENTS, Delta, PUBLIC};
@@ -905,6 +905,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
+                LinkTargets::Now,
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -963,7 +964,7 @@ impl ItemService {
             None,
             None,
             None,
-            Some((host.id, &key)),
+            Some(crate::models::item::Place::Host(host.id, &key)),
         )
         .await?;
         if seen && status.is_visible() {
@@ -1278,6 +1279,7 @@ impl ItemService {
                     status: input.status,
                     stored_status: Some(item.status),
                 },
+                LinkTargets::Now,
             )
             .await?;
         let refs = input.fields.is_some().then_some(&refs);
