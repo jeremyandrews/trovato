@@ -174,7 +174,6 @@ impl<S: futures_core::Stream> futures_core::Stream for ScopedStream<S> {
 pub const PER_SITE_TABLES: &[&str] = &[
     "item",
     "item_revision",
-    "comment",
     "category",
     "category_tag",
     "category_tag_hierarchy",
@@ -185,6 +184,11 @@ pub const PER_SITE_TABLES: &[&str] = &[
     "file_managed",
     "redirect",
 ];
+
+/// The views over a per site table that keep the name and the columns of a
+/// table that went: `comment` shows the comment items. Read by site as its
+/// table is, and not in the table inventory, which lists what stores rows.
+pub const PER_SITE_VIEWS: &[&str] = &["comment"];
 
 /// Kernel tables whose rows name their site in `tenant_id` but which no
 /// plugin reads by site: the job queue (`NULL` for a network wide job) and
@@ -351,9 +355,10 @@ pub fn is_network_only_table(table: &str) -> bool {
     NETWORK_ONLY_TABLES.contains(&table)
 }
 
-/// Whether `table` holds one site's rows (see [`PER_SITE_TABLES`]).
+/// Whether `table` holds one site's rows (see [`PER_SITE_TABLES`] and
+/// [`PER_SITE_VIEWS`]).
 pub fn is_per_site_table(table: &str) -> bool {
-    PER_SITE_TABLES.contains(&table)
+    PER_SITE_TABLES.contains(&table) || PER_SITE_VIEWS.contains(&table)
 }
 
 /// Whether a gather, or a plugin's `query` call, over `table` lists only the

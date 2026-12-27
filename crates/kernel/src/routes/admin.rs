@@ -1086,8 +1086,8 @@ async fn render_comments(
             status_filter,
             like.as_deref(),
             &sort.order_by(),
-            PER_PAGE,
-            query.offset(),
+            usize::try_from(PER_PAGE).unwrap_or(50),
+            usize::try_from(query.page).unwrap_or(1),
         )
         .await
     {
@@ -1302,31 +1302,13 @@ async fn edit_comment_submit(
         body: posted.get("body").unwrap_or_default().to_string(),
         status: posted.get("status").unwrap_or_default().to_string(),
     };
-    let mut errors = Vec::new();
-    // The form always carries the subject's full, current value, so empty
-    // clears it rather than meaning "unchanged".
-    let subject = match crate::routes::comment::validate_subject(Some(&values.subject)) {
-        Ok(subject) => subject,
-        Err(_) => {
-            errors.push(ValidationError::field(
-                "subject",
-                format!(
-                    "Subject cannot exceed {} characters",
-                    crate::models::comment::SUBJECT_MAX_CHARS
-                ),
-            ));
-            None
-        }
-    };
-    if errors.is_empty()
-        && crate::models::comment::require_subject_or_body(subject.as_deref(), &values.body)
-            .is_err()
-    {
-        errors.push(ValidationError::field(
-            "body",
-            crate::models::comment::NoSubjectOrBody::MESSAGE,
-        ));
-    }
+    let mut errors = crate::routes::comment::form_problems(
+        &state,
+        Some(&values.subject),
+        &values.body,
+        Some(id),
+    )
+    .await;
     // A status the model does not recognise is a malformed submission, not a new
     // state to store.
     let status = values
@@ -1360,10 +1342,14 @@ async fn edit_comment_submit(
 
     let user_ctx = admin_user_context(&state, &user).await;
     let input = UpdateComment {
-        body: Some(values.body),
+        body: Some(values.body.clone()),
         body_format: None,
         status: Some(status),
-        subject: Some(subject),
+        // The form always carries the subject's full, current value, so empty
+        // clears it rather than meaning "unchanged".
+        subject: Some(crate::models::comment::normalize_subject(Some(
+            &values.subject,
+        ))),
     };
 
     // Approving out of the queue notifies the content author; re-saving an
@@ -1374,6 +1360,10 @@ async fn edit_comment_submit(
             Redirect::to("/admin/content/comments").into_response()
         }
         Ok(None) => render_not_found(),
+        // Refused by the save: a file, or the comment changed since the check.
+        Err(e) if let Some(errors) = crate::routes::comment::form_refusal(&e) => {
+            render_comment_edit(&state, &session, &user, id, Some(values), &errors).await
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to update comment");
             render_server_error("Failed to update comment")
@@ -1419,18 +1409,19 @@ async fn update_comment_notifying(
             .map(|u| u.shown_name().to_string());
         ctx = comment_mail_context(state, &item, commenter.as_deref()).await;
     }
-    match (state.email(), ctx) {
-        (Some(email), Some(ctx)) => {
-            let tera = state.theme().tera();
-            state
-                .comments()
-                .update_with_mail(id, input, user_ctx, email, |before, c| {
-                    comment_notification(tera, &ctx, c, before.map(|b| b.status))
-                })
-                .await
-        }
-        _ => state.comments().update(id, input, user_ctx).await,
-    }
+    let notice = match (state.email(), ctx) {
+        (Some(email), Some(ctx)) => Some(crate::content::comment_kind::CommentNotice {
+            email,
+            build: Box::new(move |before, c| {
+                comment_notification(state.theme().tera(), &ctx, c, before.map(|b| b.status))
+            }),
+        }),
+        _ => None,
+    };
+    state
+        .comments()
+        .update_with(id, input, notice, user_ctx)
+        .await
 }
 
 /// Set a comment's publication status (shared by approve, unpublish and

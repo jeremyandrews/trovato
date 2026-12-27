@@ -41,9 +41,8 @@ use crate::services::user::{
 /// silently reattributes a site's content to "Anonymous", nor erases who did
 /// an administrative act, without being told.
 const USER_REFERENCES: &[(&str, &str, &str)] = &[
-    ("item", "author_id", "an item's author"),
+    ("item", "author_id", "an item's or a comment's author"),
     ("item_revision", "author_id", "a revision's author"),
-    ("comment", "author_id", "a comment's author"),
     ("file_managed", "owner_id", "a file's owner"),
     ("config_revision", "author_id", "a config revision's author"),
     ("stage_deletion", "deleted_by", "a stage deletion's actor"),

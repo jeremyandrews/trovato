@@ -16,10 +16,6 @@ sql = "select prefs from admin_preference where user_id = $?"
 count = 1
 sql = "select ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, sc.machine_name, sc.visibility, sc.is_default from category_tag ct join stage_config sc on ct.id = sc.tag_id where ct.category_id = ? order by ct.weight asc, ct.label asc"
 
-["admin_dashboard.admin.cold".statements."select:comment:8332c0d6"]
-count = 1
-sql = "select count(*) from comment where status = $?"
-
 ["admin_dashboard.admin.cold".statements."select:item:4b29ae7c"]
 count = 1
 sql = "select id from item where author_id = $? and kind <> ? order by changed desc, id desc limit $?"
@@ -31,6 +27,10 @@ sql = "select count(*) from item where status = ? and kind <> ?"
 ["admin_dashboard.admin.cold".statements."select:item:6fcf364c"]
 count = 1
 sql = "select count(*), count(*) filter (where status <> ?) from item where author_id = $? and kind <> ?"
+
+["admin_dashboard.admin.cold".statements."select:item:a793b1dc"]
+count = 1
+sql = "select count(*) from item where kind = ? and status = $?"
 
 ["admin_dashboard.admin.cold".statements."select:item_type:e40ab088"]
 count = 1

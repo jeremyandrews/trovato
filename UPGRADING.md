@@ -7,6 +7,57 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Comments are items: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back. A site with no comments needs
+the stop too, and it is over at once.
+
+**What changed:**
+
+- Every comment is an item of the type `comment`, with the id, the author, the
+  dates and the status it had. Its addresses, the API, the moderation screen,
+  votes and mail are the same.
+- The table `comment` is gone. A view of that name has its columns, for your own
+  gathers and for a plugin that reads it. Nothing can be written through it: a
+  plugin that did writes comments with `save-item`.
+- `item.comment_count` is gone. A gather still shows and sorts by
+  `comment_count`. SQL of your own reads the count from `item_aggregate`, name
+  `comments`, scope `public`.
+- A published reply under a comment that is not published is no longer counted.
+  No visitor could see it, so the number beside an item now agrees with its
+  thread. Some numbers get smaller.
+- `?page=N` on a thread redirects to an address with a cursor, up to page 200. A
+  larger N goes to the first page.
+- The JSON API answers 422, naming the rule, where it answered 400 for a comment
+  with neither a subject nor a body or with too long a subject. The message
+  reads "Enter at least one of Subject or Comment."
+- Nobody comments on an item that waits in a stage; the API answers 409.
+- A new comment, or an edit, that names a file its writer may not view is
+  refused, as an item is. A file the comment named before stays.
+- A plugin's `tap_form_validate` is asked about comments sent as JSON too.
+- `trovato_spam` judges the subject with the body, and saves its verdict as an
+  item. It gives the `system` role the permission `administer comments`.
+
+**Before you upgrade:** look for a comment that has the id of an item, which can
+happen where both were imported with their ids:
+
+```sql
+SELECT c.id FROM comment c JOIN item i ON i.id = c.id;
+```
+
+A row here stops the upgrade with "comment(s) have the id of an item", followed
+by the ids. Nothing is changed then, and the version you run keeps running. Give
+that comment another id, and its replies and votes with it, or delete it, and
+start the upgrade again.
+
+**What to do:** stop every server of the site, back up the database, and start
+the new version, which migrates before it serves. 100,000 comments took half a
+minute on a busy workstation. Comments move 10,000 at a time, and an upgrade
+that is interrupted goes on where it stopped when you start it again. Leave free
+disk space of about ten times the size of the `comment` table, for the items, their
+revisions and their indexes.
+
 ## The main menu is a bar, and six menus have tiles
 
 **Who this affects:** every site. The one change to a page you will see without

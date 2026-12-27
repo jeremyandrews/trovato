@@ -6,6 +6,14 @@ every comment where they can approve, unpublish, mark as spam, edit or delete
 it. The comment code itself is in the kernel; this plugin switches it on and
 declares its permissions.
 
+A comment is an item of the type `comment`: its subject is the title, its text
+is the field `body`, and it names the item it is on. It has a revision for each
+change, plugins read and save it through `item-api`, and what a comment must
+have is the type's rules: a subject or a body, and a subject of at most 255
+characters. No listing, search result or feed shows a comment as a page of its
+own. The name `comment` in SQL is a view with the columns the table had; it can
+be read, by a gather or a plugin that declares it, and refuses every write.
+
 **On by default:** yes. The default applies only when a site first discovers
 the plugin; turn it on or off at **Plugins** (`/admin/plugins`) or with
 `trovato plugin enable trovato_comments` / `trovato plugin disable trovato_comments`.

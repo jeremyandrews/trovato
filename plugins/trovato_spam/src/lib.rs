@@ -21,7 +21,8 @@
 //! 1. `tap_comment_insert` pushes a classification job. Nothing slow happens on
 //!    the request that posted the comment.
 //! 2. `tap_queue_worker` drains it under the background principal, asks the
-//!    provider to classify, and writes the verdict back.
+//!    provider to classify the subject and the body, and saves the verdict
+//!    through the item service, as any change of a comment's status is saved.
 //!
 //! # Failure posture: closed, into the review queue
 //!
@@ -48,16 +49,17 @@
 //!   the comment is still in the status it was created in: a pending comment a
 //!   moderator has approved stays approved.
 //! - A verdict applies only to the text it was reached about: a comment edited
-//!   after it was queued keeps its status until a human looks at it.
+//!   after it was queued keeps its status until a human looks at it. The save
+//!   names the revision that was read (`expected_revision_id`), so an edit or a
+//!   decision between the reading and the save stands too.
 //!
 //! Every decision is logged, so a false positive can be found later rather than
 //! inferred.
 
-mod db_host;
-
 use serde_json::{Value, json};
+use trovato_sdk::host_errors::ERR_ITEM_CHANGED;
 use trovato_sdk::plugin_tap;
-use trovato_sdk::types::{AiMessage, AiOperationType, AiRequest, AiRequestOptions};
+use trovato_sdk::types::{AiMessage, AiOperationType, AiRequest, AiRequestOptions, Item};
 
 /// This plugin's name, for the log trail.
 const PLUGIN: &str = "trovato_spam";
@@ -65,8 +67,9 @@ const PLUGIN: &str = "trovato_spam";
 /// Logical queue this plugin owns.
 const QUEUE_NAME: &str = "comment_moderation";
 
-/// The one kernel table this plugin writes, declared in `db_tables`.
-const COMMENT_TABLE: &str = "comment";
+/// How often a verdict is tried again when the comment was saved meanwhile
+/// with its text and status as they were.
+const SAVE_ATTEMPTS: usize = 5;
 
 /// Comment status values, mirroring `CommentStatus` in the kernel.
 ///
@@ -162,6 +165,7 @@ fn tap_comment_insert(comment: Value) -> Value {
         "comment_id": id,
         "item_id": comment.get("item_id"),
         "author_id": comment.get("author_id"),
+        "subject": comment.get("subject"),
         "body": comment.get("body"),
         "status_at_insert": comment.get("status"),
     });
@@ -200,17 +204,17 @@ fn tap_queue_worker(job: Value) -> Value {
         return json!({ "status": "error", "reason": "job has no comment_id" });
     };
 
-    let body = job.get("body").and_then(|v| v.as_str()).unwrap_or_default();
-    if body.trim().is_empty() {
+    let words = Words::of_job(&job);
+    if words.is_empty() {
         trovato_sdk::host::log(
             "info",
             PLUGIN,
-            &format!("comment {comment_id}: empty body, holding for review"),
+            &format!("comment {comment_id}: nothing to classify, holding for review"),
         );
         return json!({ "status": "ok", "verdict": "hold", "applied": false });
     }
 
-    let request = classification_request(&job, body);
+    let request = classification_request(&job, &words);
 
     let response = match trovato_sdk::host::ai_request(&request) {
         Ok(response) => response,
@@ -259,7 +263,7 @@ fn tap_queue_worker(job: Value) -> Value {
     };
 
     let status_at_insert = job.get("status_at_insert").and_then(Value::as_i64);
-    let applied = apply(comment_id, verdict, body, status_at_insert);
+    let applied = apply(comment_id, verdict, &words, status_at_insert);
 
     trovato_sdk::host::log(
         "info",
@@ -294,11 +298,11 @@ contribution. Reply with the single word and nothing else.";
 /// admin AI screen points at a provider. It sets no temperature: current
 /// Anthropic models refuse any temperature with a 400, and a verdict is one
 /// word, so the provider's default costs nothing.
-fn classification_request(job: &Value, body: &str) -> AiRequest {
+fn classification_request(job: &Value, words: &Words) -> AiRequest {
     AiRequest::new(AiOperationType::Chat)
         .with_messages(vec![
             AiMessage::system(SYSTEM_PROMPT),
-            AiMessage::user(classification_prompt(job, body)),
+            AiMessage::user(classification_prompt(job, words)),
         ])
         // A verdict is a word; there is no reason to pay for more.
         .with_options(AiRequestOptions::new().with_max_tokens(64))
@@ -310,7 +314,7 @@ fn classification_request(job: &Value, body: &str) -> AiRequest {
 /// a new account's first plausible-looking comment from an established
 /// contributor's, and because the trust ladder built on top of this reads the
 /// same fields.
-fn classification_prompt(job: &Value, body: &str) -> String {
+fn classification_prompt(job: &Value, words: &Words) -> String {
     let author = job
         .get("author_id")
         .and_then(|v| v.as_str())
@@ -320,48 +324,108 @@ fn classification_prompt(job: &Value, body: &str) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
 
+    let subject = match words.subject() {
+        "" => String::new(),
+        subject => format!("Subject:\n{}\n\n", truncate(subject, 1000)),
+    };
     format!(
-        "Comment on item {item}, by account {author}.\n\nComment:\n{}\n\nOne word: publish, hold, or spam.",
-        truncate(body, 4000)
+        "Comment on item {item}, by account {author}.\n\n{subject}Comment:\n{}\n\nOne word: publish, hold, or spam.",
+        truncate(&words.body, 4000)
     )
 }
 
-/// Apply a verdict, returning whether a row changed.
+/// What a verdict is about: a comment's subject and its body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Words {
+    /// `None` in a job queued before subjects were judged.
+    subject: Option<String>,
+    body: String,
+}
+
+impl Words {
+    /// The words a job was queued with.
+    fn of_job(job: &Value) -> Self {
+        let text = |key: &str| job.get(key).and_then(Value::as_str).map(str::to_string);
+        Self {
+            subject: text("subject"),
+            body: text("body").unwrap_or_default(),
+        }
+    }
+
+    /// Whether they are what the comment says now: its title and its body's
+    /// text.
+    fn are_of(&self, item: &Item) -> bool {
+        let body = item.fields.get("body").and_then(|body| body.get("value"));
+        self.subject.as_ref().is_none_or(|s| *s == item.title)
+            && body.and_then(Value::as_str).unwrap_or_default() == self.body
+    }
+
+    fn is_empty(&self) -> bool {
+        self.subject().trim().is_empty() && self.body.trim().is_empty()
+    }
+
+    fn subject(&self) -> &str {
+        self.subject.as_deref().unwrap_or_default()
+    }
+}
+
+/// The save that applies `status` to `item`, or `None` when the verdict no
+/// longer fits it: its words are not those classified, its status is none the
+/// verdict may change, or it has no revision to name.
+fn save_for(item: &Item, status: i64, words: &Words, from: &[i64]) -> Option<Value> {
+    if !words.are_of(item) || !from.contains(&i64::from(item.status)) {
+        return None;
+    }
+    Some(json!({
+        "id": item.id,
+        "status": status,
+        "expected_revision_id": item.current_revision_id?,
+    }))
+}
+
+/// Apply a verdict, returning whether the comment changed.
 ///
-/// Each write is a compare-and-set on what the verdict was reached about, so a
-/// human decision or a later edit always stands:
-///
-/// - the `where` clause carries the status the write expects, so if a moderator
-///   got there first the update matches nothing;
-/// - it carries the body that was classified, so a comment edited after it was
-///   queued is not published (or marked spam) on a verdict about other text.
-fn apply(comment_id: &str, verdict: Verdict, body: &str, status_at_insert: Option<i64>) -> bool {
+/// The save is a compare and set on what the verdict was reached about, so a
+/// human decision or a later edit always stands: the comment is read, its words
+/// and status compared, and saved only while the revision read is still its
+/// latest. A comment saved in between is read and compared again.
+fn apply(comment_id: &str, verdict: Verdict, words: &Words, status_at_insert: Option<i64>) -> bool {
     let new_status = match verdict {
         Verdict::Publish => STATUS_PUBLISHED,
         // A hold is what the comment is already doing.
         Verdict::Hold => return false,
         Verdict::Spam => STATUS_SPAM,
     };
+    let from = expected_statuses(verdict, status_at_insert);
+    let failed = |doing: &str, code: i32| {
+        trovato_sdk::host::log(
+            "error",
+            PLUGIN,
+            &format!("comment {comment_id}: failed to {doing}: {code}"),
+        );
+        false
+    };
 
-    for from in expected_statuses(verdict, status_at_insert) {
-        let data = json!({ "status": new_status });
-        let where_clause = json!({ "id": comment_id, "status": from, "body": body });
-
-        match db_host::update(COMMENT_TABLE, &data, &where_clause) {
-            Ok(0) => continue,
-            Ok(_) => return true,
-            Err(code) => {
-                trovato_sdk::host::log(
-                    "error",
-                    PLUGIN,
-                    &format!("comment {comment_id}: failed to write verdict: {code}"),
-                );
-                return false;
-            }
+    for _ in 0..SAVE_ATTEMPTS {
+        let item = match trovato_sdk::host::get_item(comment_id) {
+            Ok(Some(item)) => item,
+            // Deleted since.
+            Ok(None) => return false,
+            Err(code) => return failed("read it for its verdict", code),
+        };
+        let Some(save) = save_for(&item, new_status, words, &from) else {
+            return false;
+        };
+        match trovato_sdk::host::save_item(&save) {
+            Ok(saved) => return saved.is_some(),
+            Err(ERR_ITEM_CHANGED) => {}
+            Err(code) => return failed("write its verdict", code),
         }
     }
-
-    false
+    failed(
+        "write its verdict, saved by others each time",
+        ERR_ITEM_CHANGED,
+    )
 }
 
 /// The statuses a verdict may move a comment out of.
@@ -399,6 +463,71 @@ fn truncate(text: &str, max_len: usize) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Words with no subject.
+    fn body(text: &str) -> Words {
+        Words {
+            body: text.to_string(),
+            ..Words::default()
+        }
+    }
+
+    fn comment(subject: &str, text: &str, status: i64) -> Item {
+        serde_json::from_value(json!({
+            "id": "0193a5a0-0000-7000-8000-0000000000c1",
+            "type": "comment",
+            "title": subject,
+            "fields": { "body": { "value": text, "format": "filtered_html" } },
+            "status": status,
+            "author_id": "0193a5a0-0000-7000-8000-0000000000a1",
+            "current_revision_id": "0193a5a0-0000-7000-8000-0000000000d1",
+            "created": 1,
+            "changed": 1,
+        }))
+        .unwrap()
+    }
+
+    /// The save names the revision that was read, and there is none for a
+    /// comment whose words or status are not those judged.
+    #[test]
+    fn a_verdict_is_saved_only_over_the_words_and_status_judged() {
+        let words = Words {
+            subject: Some("Buy".into()),
+            body: "this".into(),
+        };
+        let from = [STATUS_PENDING];
+        let judged = comment("Buy", "this", STATUS_PENDING);
+        assert_eq!(
+            save_for(&judged, STATUS_SPAM, &words, &from),
+            Some(json!({
+                "id": judged.id,
+                "status": STATUS_SPAM,
+                "expected_revision_id": judged.current_revision_id,
+            }))
+        );
+        for moved_on in [
+            comment("Buy", "that", STATUS_PENDING),
+            comment("Read", "this", STATUS_PENDING),
+            comment("Buy", "this", STATUS_PUBLISHED),
+        ] {
+            assert_eq!(save_for(&moved_on, STATUS_SPAM, &words, &from), None);
+        }
+        // Queued before the upgrade: nothing says what the subject was.
+        let queued_before = Words::of_job(&json!({ "body": "this" }));
+        assert!(save_for(&judged, STATUS_SPAM, &queued_before, &from).is_some());
+        let mut unrevised = judged;
+        unrevised.current_revision_id = None;
+        assert_eq!(save_for(&unrevised, STATUS_SPAM, &words, &from), None);
+    }
+
+    /// A subject alone is classified.
+    #[test]
+    fn a_subject_is_judged_with_the_body() {
+        let words = Words::of_job(&json!({ "subject": "Cheap pills", "body": "" }));
+        assert!(!words.is_empty());
+        assert!(classification_prompt(&json!({}), &words).contains("Subject:\nCheap pills"));
+        assert!(!classification_prompt(&json!({}), &body("hello")).contains("Subject:"));
+    }
 
     #[test]
     fn a_bare_verdict_word_is_read() {
@@ -448,7 +577,7 @@ mod tests {
             !apply(
                 "00000000-0000-0000-0000-000000000000",
                 Verdict::Hold,
-                "text",
+                &body("text"),
                 Some(STATUS_PENDING)
             ),
             "a hold must not touch the row"
@@ -524,7 +653,7 @@ mod tests {
     /// The request is a Chat request with no temperature on the wire.
     #[test]
     fn the_classification_request_is_chat_with_no_temperature() {
-        let request = classification_request(&json!({ "comment_id": "c1" }), "hello");
+        let request = classification_request(&json!({ "comment_id": "c1" }), &body("hello"));
         let wire = serde_json::to_value(&request).unwrap();
 
         assert_eq!(wire.get("operation").and_then(|v| v.as_str()), Some("chat"));
@@ -540,7 +669,7 @@ mod tests {
     fn the_prompt_carries_the_account_and_item() {
         let job = json!({ "comment_id": "c1", "item_id": "i1", "author_id": "a1" });
 
-        let prompt = classification_prompt(&job, "buy cheap things");
+        let prompt = classification_prompt(&job, &body("buy cheap things"));
 
         assert!(prompt.contains("i1"));
         assert!(prompt.contains("a1"));
@@ -549,13 +678,13 @@ mod tests {
 
     #[test]
     fn a_long_body_is_truncated_on_a_character_boundary() {
-        let body = "é".repeat(3000);
+        let text = "é".repeat(3000);
 
-        let prompt = classification_prompt(&json!({}), &body);
+        let prompt = classification_prompt(&json!({}), &body(&text));
 
         // Cut, and still valid UTF-8 (constructing the String would have panicked
         // otherwise).
-        assert!(prompt.len() < body.len() + 200);
+        assert!(prompt.len() < text.len() + 200);
     }
 
     #[test]

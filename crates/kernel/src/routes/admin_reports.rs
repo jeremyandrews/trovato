@@ -1000,7 +1000,7 @@ async fn content_missing_alt(
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM item_accessibility \
          JOIN item ON item.id = item_accessibility.item_id \
-         WHERE item_accessibility.images_missing_alt > 0{}",
+         WHERE item_accessibility.images_missing_alt > 0 AND item.kind <> 1{}",
         crate::tenant_scope::sql_filter("item.tenant_id")
     )))
     .fetch_one(state.db())
@@ -1013,7 +1013,7 @@ async fn content_missing_alt(
     let rows: Vec<(uuid::Uuid, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT item_accessibility.item_id, item_accessibility.images_missing_alt \
          FROM item_accessibility JOIN item ON item.id = item_accessibility.item_id \
-         WHERE item_accessibility.images_missing_alt > 0{} \
+         WHERE item_accessibility.images_missing_alt > 0 AND item.kind <> 1{} \
          ORDER BY item.changed DESC, item.id DESC LIMIT $1",
         crate::tenant_scope::sql_filter("item.tenant_id")
     )))

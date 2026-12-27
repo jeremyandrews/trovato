@@ -1,328 +1,274 @@
-//! Comment service with tap integration.
+//! Comments, as the comment routes, the moderation screens and votes use them:
+//! a thin layer over [`ItemService`], which stores a comment as an item
+//! ([`crate::content::comment_kind`]), and over the reads of a thread.
 //!
-//! Provides CRUD operations for comments with automatic tap invocations
-//! for plugin taps (insert, update, delete, access).
+//! The writes here decide no access, except [`CommentService::post`]: their
+//! callers ask [`CommentService::check_access`] first.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
-use tracing::info;
 use uuid::Uuid;
 
-use crate::models::{Comment, CreateComment, UpdateComment};
-use crate::services::audit::AuditTrail;
-use crate::tap::{RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::aggregate::{self, COMMENTS, PUBLIC};
+use crate::content::ItemService;
+use crate::content::comment_kind::{
+    self, CommentNotice, CommentPage, NewComment, ThreadCursor, ThreadOrder, ThreadPage,
+};
+use crate::models::{Comment, CommentStatus, CreateComment, UpdateComment};
+use crate::tap::{RequestServices, UserContext};
 use trovato_sdk::types::AccessResult;
 
-/// Service for comment CRUD operations with tap integration.
+/// Service for comments.
 ///
 /// Plugin-optional: instantiated only when the `"comments"` plugin is enabled.
 /// Stored as `Option<Arc<CommentService>>` in [`AppState`](crate::state::AppState).
 #[derive(Clone)]
 pub struct CommentService {
-    inner: Arc<CommentServiceInner>,
-}
-
-struct CommentServiceInner {
     pool: PgPool,
-    dispatcher: Arc<TapDispatcher>,
-    tap_services: RequestServices,
-    audit: AuditTrail,
+    /// Where the item service is found: it is made after these are.
+    services: RequestServices,
 }
 
 impl CommentService {
     /// Create a new comment service.
-    pub fn new(
-        pool: PgPool,
-        dispatcher: Arc<TapDispatcher>,
-        tap_services: RequestServices,
-        audit: AuditTrail,
-    ) -> Self {
-        Self {
-            inner: Arc::new(CommentServiceInner {
-                pool,
-                dispatcher,
-                tap_services,
-                audit,
-            }),
-        }
+    pub fn new(pool: PgPool, services: RequestServices) -> Self {
+        Self { pool, services }
     }
 
-    /// Record one comment write in the audit log.
-    async fn audit(&self, action: &str, id: Uuid, item_id: Option<Uuid>, user: &UserContext) {
-        self.inner
-            .audit
-            .record(
-                action,
-                "comment",
-                id,
-                user.authenticated.then_some(user.id),
-                serde_json::json!({ "item_id": item_id }),
-            )
-            .await;
-    }
-
-    /// Build a `RequestState` for tap dispatch with the user context and services.
-    fn tap_state(&self, user: &UserContext) -> RequestState {
-        RequestState::new(user.clone(), self.inner.tap_services.clone())
+    /// The service that stores comments.
+    fn items(&self) -> Result<Arc<ItemService>> {
+        self.services
+            .item_service()
+            .context("comments are items, and the item service is not there")
     }
 
     /// Load a comment by ID.
-    pub async fn load(&self, id: Uuid) -> Result<Option<Comment>> {
-        Comment::find_by_id(&self.inner.pool, id).await
-    }
-
-    /// Create a comment with `tap_comment_insert` invocation.
-    pub async fn create(&self, input: CreateComment, user: &UserContext) -> Result<Comment> {
-        let comment = Comment::create(&self.inner.pool, input).await?;
-        self.created(&comment, user).await?;
-        Ok(comment)
-    }
-
-    /// [`Self::create`], queueing the mail `mail` builds for the new comment in
-    /// the same transaction as the insert (BG18), so the notification commits
-    /// or rolls back with the comment.
     ///
     /// # Errors
     ///
-    /// When the insert or queueing fails; then neither happened.
-    pub async fn create_with_mail(
+    /// The statement's failure.
+    pub async fn load(&self, id: Uuid) -> Result<Option<Comment>> {
+        Comment::find_by_id(&self.pool, id).await
+    }
+
+    /// The status a comment `user` posts gets
+    /// ([`ItemService::status_of_new_comment`]).
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn status_of_new_comment(&self, user: &UserContext) -> Result<CommentStatus> {
+        self.items()?.status_of_new_comment(user).await
+    }
+
+    /// Post `user`'s comment, by every rule of
+    /// [`ItemService::create_comment`], with `status` and the notice to queue
+    /// with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`ItemService::post_comment`].
+    pub async fn post(
         &self,
-        input: CreateComment,
+        new: NewComment,
+        status: CommentStatus,
+        notice: Option<CommentNotice<'_>>,
         user: &UserContext,
-        email: &crate::services::email::EmailService,
-        mail: impl FnOnce(&Comment) -> Option<crate::services::email::NewMail>,
     ) -> Result<Comment> {
-        let mut tx = self.inner.pool.begin().await?;
-        let comment = Comment::create(&mut *tx, input).await?;
-        if let Some(message) = mail(&comment) {
-            email.queue(&mut *tx, message).await?;
-        }
-        tx.commit().await?;
-        email.wake();
-        self.created(&comment, user).await?;
-        Ok(comment)
+        let made = self
+            .items()?
+            .post_comment(new, Some(status), notice, user)
+            .await?;
+        Ok(made.comment)
     }
 
-    /// What follows a committed insert: `tap_comment_insert`, search, audit.
-    async fn created(&self, comment: &Comment, user: &UserContext) -> Result<()> {
-        // A comment changes the page it was posted on. Also purge `items`:
-        // once a page is large enough to drop its individual item tags (see
-        // `middleware::edge_cache::tags_header_value`'s overflow fallback),
-        // `items` is the only tag left that still covers it.
-        crate::edge_cache::purge([
-            crate::edge_cache::tags::item_tag(comment.item_id),
-            crate::edge_cache::tags::ITEMS.to_string(),
-        ]);
-
-        let json = serde_json::to_string(comment).context("serialize comment")?;
-        let state = self.tap_state(user);
-        let _ = self
-            .inner
-            .dispatcher
-            .dispatch("tap_comment_insert", &json, state)
-            .await;
-
-        info!(comment_id = %comment.id, item_id = %comment.item_id, "comment created");
-        self.audit("create", comment.id, Some(comment.item_id), user)
-            .await;
-        Ok(())
+    /// Create a comment for `input.author_id` with `input.status`, published
+    /// when it says none. The field rules and the taps are those of any
+    /// comment; no access is decided.
+    ///
+    /// # Errors
+    ///
+    /// As [`ItemService::create_comment`].
+    pub async fn create(&self, input: CreateComment, user: &UserContext) -> Result<Comment> {
+        let status = match input.status {
+            None => CommentStatus::Published,
+            Some(status) => CommentStatus::from_i16(status)
+                .ok_or(comment_kind::CommentRefused::UnknownStatus)?,
+        };
+        let new = NewComment {
+            host_id: input.item_id,
+            parent_id: input.parent_id,
+            subject: input.subject,
+            body: Some(input.body),
+            body_format: input.body_format,
+        };
+        let made = self
+            .items()?
+            .create_comment_as(new, input.author_id, status, user)
+            .await?;
+        Ok(made.comment)
     }
 
-    /// Update a comment with `tap_comment_update` invocation.
+    /// Update a comment; `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// As [`ItemService::update_comment`].
     pub async fn update(
         &self,
         id: Uuid,
         input: UpdateComment,
         user: &UserContext,
     ) -> Result<Option<Comment>> {
-        let comment = Comment::update(&self.inner.pool, id, input).await?;
-        self.updated(comment.as_ref(), user).await?;
-        Ok(comment)
+        self.update_with(id, input, None, user).await
     }
 
-    /// [`Self::update`], queueing the mail `mail` builds from the comment as it
-    /// was and as it is in the same transaction as the update (BG18).
+    /// [`Self::update`], queueing `notice` in the update's transaction.
     ///
     /// # Errors
     ///
-    /// When the update or queueing fails; then neither happened.
-    pub async fn update_with_mail(
+    /// As [`Self::update`], and the notice's; then neither happened.
+    pub async fn update_with(
         &self,
         id: Uuid,
         input: UpdateComment,
+        notice: Option<CommentNotice<'_>>,
         user: &UserContext,
-        email: &crate::services::email::EmailService,
-        mail: impl FnOnce(Option<&Comment>, &Comment) -> Option<crate::services::email::NewMail>,
     ) -> Result<Option<Comment>> {
-        let mut tx = self.inner.pool.begin().await?;
-        let before = Comment::find_by_id(&mut *tx, id).await?;
-        let comment = Comment::update_in(&mut tx, id, input).await?;
-        if let Some(c) = &comment
-            && let Some(message) = mail(before.as_ref(), c)
-        {
-            email.queue(&mut *tx, message).await?;
-        }
-        tx.commit().await?;
-        email.wake();
-        self.updated(comment.as_ref(), user).await?;
-        Ok(comment)
+        let saved = self
+            .items()?
+            .change_comment(id, input, false, notice, user)
+            .await?;
+        Ok(saved.map(|c| c.comment))
     }
 
-    /// What follows a committed update: `tap_comment_update`, audit. The
-    /// search index queue row was written with the update, by the database.
-    async fn updated(&self, comment: Option<&Comment>, user: &UserContext) -> Result<()> {
-        if let Some(c) = comment {
-            crate::edge_cache::purge([
-                crate::edge_cache::tags::item_tag(c.item_id),
-                crate::edge_cache::tags::ITEMS.to_string(),
-            ]);
-
-            let json = serde_json::to_string(c).context("serialize comment")?;
-            let state = self.tap_state(user);
-            let _ = self
-                .inner
-                .dispatcher
-                .dispatch("tap_comment_update", &json, state)
-                .await;
-
-            info!(comment_id = %c.id, "comment updated");
-            self.audit("update", c.id, Some(c.item_id), user).await;
-        }
-        Ok(())
-    }
-
-    /// Delete a comment with `tap_comment_delete` invocation (before delete).
+    /// Delete a comment and its replies; `false` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// As [`ItemService::delete_comment`].
     pub async fn delete(&self, id: Uuid, user: &UserContext) -> Result<bool> {
-        // Load to dispatch tap before deletion
-        let existing = self.load(id).await?;
-        if let Some(ref comment) = existing {
-            let json = serde_json::to_string(&comment).context("serialize comment")?;
-            let state = self.tap_state(user);
-            let _ = self
-                .inner
-                .dispatcher
-                .dispatch("tap_comment_delete", &json, state)
-                .await;
-        }
-
-        let deleted = Comment::delete(&self.inner.pool, id).await?;
-        if deleted {
-            if let Some(item_id) = existing.as_ref().map(|c| c.item_id) {
-                crate::edge_cache::purge([
-                    crate::edge_cache::tags::item_tag(item_id),
-                    crate::edge_cache::tags::ITEMS.to_string(),
-                ]);
-            }
-            info!(comment_id = %id, "comment deleted");
-            self.audit("delete", id, existing.as_ref().map(|c| c.item_id), user)
-                .await;
-        }
-        Ok(deleted)
+        self.items()?.remove_comment(id, false, user).await
     }
 
-    /// List comments for an item (threaded order).
-    pub async fn list_for_item(&self, item_id: Uuid) -> Result<Vec<Comment>> {
-        Comment::list_for_item(&self.inner.pool, item_id).await
+    /// How many comments a visitor of item `host` sees.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    pub async fn count(&self, host: Uuid) -> Result<i64> {
+        aggregate::value(&self.pool, COMMENTS, &host.to_string(), PUBLIC).await
     }
 
-    /// List an item's comments in thread order, the threads oldest or newest
-    /// first.
-    pub async fn list_for_item_ordered(
+    /// A page of `host`'s thread ([`comment_kind::read_thread`]), for a reader
+    /// who may see the host. It is short only at the end of the thread,
+    /// however many hidden comments it reads past: the next page starts after
+    /// the comments a visitor sees, so what one left out no page would show.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn thread(
         &self,
-        item_id: Uuid,
-        newest_first: bool,
-    ) -> Result<Vec<Comment>> {
-        Comment::list_for_item_ordered(&self.inner.pool, item_id, newest_first).await
+        host: Uuid,
+        order: ThreadOrder,
+        after: Option<&ThreadCursor>,
+        limit: usize,
+    ) -> Result<ThreadPage> {
+        let mut page = comment_kind::read_thread(&self.pool, host, order, after, limit).await?;
+        while page.comments.len() < limit
+            && let Some(next) = page.next.take()
+        {
+            let left = limit - page.comments.len();
+            let more =
+                comment_kind::read_thread(&self.pool, host, order, Some(&next), left).await?;
+            page.comments.extend(more.comments);
+            page.next = more.next;
+        }
+        Ok(page)
     }
 
-    /// List all comments (admin moderation).
-    pub async fn list_all(&self, limit: i64, offset: i64) -> Result<Vec<Comment>> {
-        Comment::list_all(&self.inner.pool, limit, offset).await
-    }
-
-    /// List comments by status (admin moderation).
-    pub async fn list_by_status(
+    /// Where the page after the first `skip` comments starts
+    /// ([`comment_kind::page_start`]).
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn page_start(
         &self,
-        status: i16,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Comment>> {
-        Comment::list_by_status(&self.inner.pool, status, limit, offset).await
+        host: Uuid,
+        order: ThreadOrder,
+        skip: usize,
+    ) -> Result<Option<ThreadCursor>> {
+        comment_kind::page_start(&self.pool, host, order, skip).await
+    }
+
+    /// The page `comment` is on ([`comment_kind::page_of_comment`]).
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn page_of(
+        &self,
+        comment: &Comment,
+        order: ThreadOrder,
+        per_page: usize,
+        pages: usize,
+    ) -> Result<Option<CommentPage>> {
+        comment_kind::page_of_comment(
+            &self.pool,
+            comment.item_id,
+            order,
+            per_page,
+            comment.id,
+            pages,
+        )
+        .await
     }
 
     /// One page of the admin comment listing, and how many comments match
     /// (see [`Comment::admin_page`]).
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
     pub async fn admin_page(
         &self,
         status: Option<i16>,
         like: Option<&str>,
         order_by: &str,
-        limit: i64,
-        offset: i64,
+        limit: usize,
+        page: usize,
     ) -> Result<(Vec<Comment>, i64)> {
-        Comment::admin_page(&self.inner.pool, status, like, order_by, limit, offset).await
+        Comment::admin_page(&self.pool, status, like, order_by, limit, page).await
     }
 
-    /// Count all comments.
-    pub async fn count_all(&self) -> Result<i64> {
-        Comment::count_all(&self.inner.pool).await
-    }
-
-    /// Check if a user has access to perform an operation on a comment.
+    /// Whether `user` may perform `operation` on a comment: the comment rule
+    /// ([`crate::access::comment`]), as every item's access is decided. A
+    /// comment that is gone may not be touched.
     ///
-    /// Access control flow:
-    /// 1. Admin users always have access
-    /// 2. `tap_comment_access` dispatch (Deny/Grant/Neutral aggregation)
-    /// 3. Permission fallback based on operation and ownership
+    /// # Errors
+    ///
+    /// A statement's failure.
     pub async fn check_access(
         &self,
         comment: &Comment,
         operation: &str,
         user: &UserContext,
     ) -> Result<bool> {
-        // Admin short-circuit
-        if user.principal().is_admin() {
-            return Ok(true);
-        }
-
-        // Build access check input
-        let input = serde_json::json!({
-            "comment_id": comment.id,
-            "item_id": comment.item_id,
-            "author_id": comment.author_id,
-            "operation": operation,
-            "user_id": user.id,
-        });
-
-        let input_json = input.to_string();
-        let state = self.tap_state(user);
-
-        let results = self
-            .inner
-            .dispatcher
-            .dispatch("tap_comment_access", &input_json, state)
-            .await;
-
-        match comment_tap_verdict(
-            results
-                .iter()
-                .map(|r| (r.plugin_name.as_str(), r.output.as_str())),
-        ) {
-            // A credential narrower than `full` is never opened past by a
-            // plugin grant: its permissions decide, a Deny still wins.
-            Some(true) if user.is_scope_limited() => {
-                Ok(permission_allows(comment, operation, user))
+        let items = self.items()?;
+        match items.load(comment.id).await? {
+            Some(item) if item.kind == crate::content::kind::COMMENT_CODE => {
+                items.check_access(&item, operation, user).await
             }
-            Some(allowed) => Ok(allowed),
-            None => Ok(permission_allows(comment, operation, user)),
+            _ => Ok(false),
         }
     }
 }
 
-/// One plugin's `tap_comment_access` answer, as the comment rule of a comment
-/// item reads it ([`crate::access::comment`]). An unreadable answer, or a
+/// One plugin's `tap_comment_access` answer, as the comment rule reads it ([`crate::access::comment`]). An unreadable answer, or a
 /// verdict this kernel does not map, denies.
 pub(crate) fn plugin_verdict(plugin: &str, output: &str) -> crate::access::PluginVerdict {
     use crate::access::PluginVerdict;
@@ -338,36 +284,10 @@ pub(crate) fn plugin_verdict(plugin: &str, output: &str) -> crate::access::Plugi
     }
 }
 
-/// The `tap_comment_access` answers aggregated: a Deny wins (`Some(false)`),
-/// then a Grant (`Some(true)`); `None` leaves it to the permissions. An
-/// unreadable answer denies.
-///
-/// [`AccessResult::GrantUnpublished`] is Neutral here. It is the item tap's
-/// grant past an unpublished status; a comment has no such status, and a
-/// plugin that returns it from the comment tap has mistaken the tap, so it
-/// grants nothing. A verdict this kernel does not map denies.
-fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<bool> {
-    use crate::access::PluginVerdict;
-    let mut has_grant = false;
-    let mut denied = false;
-    for (plugin, output) in outputs {
-        match plugin_verdict(plugin, output) {
-            PluginVerdict::Deny => denied = true,
-            PluginVerdict::Grant => has_grant = true,
-            PluginVerdict::GrantUnpublished | PluginVerdict::Neutral => {}
-        }
-    }
-    if denied {
-        Some(false)
-    } else {
-        has_grant.then_some(true)
-    }
-}
-
 /// The permission rule for one operation on one comment, with no tap asked.
 ///
-/// The fallback [`CommentService::check_access`] ends on, and what the comment
-/// thread asks to decide which Edit and Delete links to show, so a link is
+/// What [`crate::access::comment`] decides for a comment no plugin answered for,
+/// asked by the comment thread to decide which Edit and Delete links to show, so a link is
 /// offered exactly where the page behind it would let the viewer in (a plugin
 /// grant through `tap_comment_access` aside).
 ///
@@ -409,16 +329,25 @@ pub fn permission_allows(comment: &Comment, operation: &str, user: &UserContext)
 mod tests {
     use super::*;
 
+    /// What the comment rule decides for an edit by someone with no permission,
+    /// from what two plugins answered `tap_comment_access`: `None` when the
+    /// answers leave it to the permissions.
+    fn aggregate<const N: usize>(outputs: [&str; N]) -> Option<bool> {
+        use crate::access::PluginVerdict;
+        let verdicts: Vec<PluginVerdict> = outputs
+            .into_iter()
+            .enumerate()
+            .map(|(i, output)| plugin_verdict(if i == 0 { "first" } else { "second" }, output))
+            .collect();
+        if verdicts.contains(&PluginVerdict::Deny) {
+            Some(false)
+        } else {
+            verdicts.contains(&PluginVerdict::Grant).then_some(true)
+        }
+    }
+
     #[test]
     fn the_unpublished_grant_is_neutral_for_a_comment() {
-        fn aggregate<const N: usize>(outputs: [&str; N]) -> Option<bool> {
-            comment_tap_verdict(
-                outputs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, output)| (if i == 0 { "first" } else { "second" }, output)),
-            )
-        }
         assert_eq!(aggregate(["\"GrantUnpublished\""]), None);
         assert_eq!(aggregate(["\"GrantUnpublished\"", "\"Neutral\""]), None);
         assert_eq!(aggregate(["\"GrantUnpublished\"", "\"Grant\""]), Some(true));
@@ -434,8 +363,8 @@ mod tests {
         let ((), log) = crate::test_log::capture_logs(tracing::Level::INFO, || {
             for _ in 0..3 {
                 assert_eq!(
-                    comment_tap_verdict([("warning_capture_plugin", "bad")]),
-                    Some(false)
+                    plugin_verdict("warning_capture_plugin", "bad"),
+                    crate::access::PluginVerdict::Deny
                 );
             }
         });
@@ -466,26 +395,6 @@ mod tests {
             depth: 0,
         }
     }
-
-    #[test]
-    fn comment_access_input_serialization() {
-        let input = serde_json::json!({
-            "comment_id": Uuid::nil(),
-            "item_id": Uuid::nil(),
-            "author_id": Uuid::nil(),
-            "operation": "edit",
-            "user_id": Uuid::nil(),
-        });
-        let json = input.to_string();
-        assert!(json.contains("\"operation\":\"edit\""));
-    }
-
-    // check_access tests exercise the synchronous permission-fallback logic.
-    // The tap dispatch returns empty results in unit tests (no dispatcher),
-    // so we validate the fallback path directly via CommentService::check_access
-    // using a real service instance — but since we can't construct a real
-    // TapDispatcher or PgPool in unit tests, we test the permission logic
-    // by verifying UserContext permissions match expected outcomes.
 
     #[test]
     fn check_access_admin_bypass() {

@@ -1,9 +1,14 @@
-//! Comment model for threaded discussions on content items.
+//! Comments on content items: their statuses and settings, and the statements
+//! on them the rest of the kernel needs. A comment is an item of kind
+//! `comment` ([`crate::content::comment_kind`], which writes them and reads a
+//! thread).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
+
+use crate::content::comment_kind::{COLUMNS, CommentItem, Row, Visible};
 
 /// Publication status of a comment.
 ///
@@ -253,7 +258,7 @@ pub struct Comment {
 ///
 /// `subject` is already normalized (trimmed, empty turned into `None`) and
 /// length-checked by the caller — see [`normalize_subject`] and
-/// [`subject_too_long`] — so this layer trusts what it is given, the same way
+/// the rules of the comment type — so this layer trusts what it is given, the same way
 /// it already trusts `body_format` and `status`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateComment {
@@ -281,10 +286,8 @@ pub struct UpdateComment {
     pub subject: Option<Option<String>>,
 }
 
-/// The limit the `comment_subject_length` CHECK constraint also enforces.
-///
-/// Checked here first so a submission over the limit gets a clean 400 rather
-/// than a database error surfacing as a 500.
+/// The most characters a subject holds, as an item's title does: what the
+/// comment forms' field says. The save's own rules refuse a longer one.
 pub const SUBJECT_MAX_CHARS: usize = 255;
 
 /// Trim a submitted subject and turn an empty (or whitespace-only) one into
@@ -300,222 +303,45 @@ pub fn normalize_subject(raw: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A comment with neither a subject nor a body: nothing to show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NoSubjectOrBody;
-
-impl NoSubjectOrBody {
-    /// The refusal as a form or an API client shows it.
-    pub const MESSAGE: &'static str = "A comment needs a subject or a body.";
-}
-
-impl std::fmt::Display for NoSubjectOrBody {
-    /// The refusal as an import report lists it, beside the other record
-    /// errors, which start in lower case.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a comment needs a subject or a body")
-    }
-}
-
-impl std::error::Error for NoSubjectOrBody {}
-
-/// The one rule for what a comment must hold: a subject or a body, either
-/// will do. `subject` is the [`normalize_subject`]d one; a subject or a body
-/// of nothing but whitespace counts as none.
-///
-/// Import, the comment forms (new comment and edit), the moderation form and
-/// the JSON API all ask this, so the rule cannot drift between them. Older
-/// sites (Drupal 4 and 5) stored comments with a subject and no body, and a
-/// migrated site keeps them.
-pub fn require_subject_or_body(subject: Option<&str>, body: &str) -> Result<(), NoSubjectOrBody> {
-    if subject.is_some_and(|s| !s.trim().is_empty()) || !body.trim().is_empty() {
-        Ok(())
-    } else {
-        Err(NoSubjectOrBody)
-    }
-}
-
-/// Whether an already-[`normalize_subject`]d subject is within the stored
-/// length limit. Counts characters, not bytes, so the limit means the same
-/// thing to the person typing as it does to the column.
-pub fn subject_too_long(subject: &str) -> bool {
-    subject.chars().count() > SUBJECT_MAX_CHARS
-}
-
 impl Comment {
-    /// Create a new comment.
-    pub async fn create<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        input: CreateComment,
-    ) -> Result<Self> {
-        let id = Uuid::now_v7();
-        let now = chrono::Utc::now().timestamp();
-        let body_format = input
-            .body_format
-            .unwrap_or_else(|| "filtered_html".to_string());
-        let status = input
-            .status
-            .unwrap_or_else(|| CommentStatus::Published.as_i16());
+    /// Its status; `None` for a stored value this build does not know.
+    pub fn status(&self) -> Option<CommentStatus> {
+        CommentStatus::from_i16(self.status)
+    }
 
-        // The comment takes its item's site, and only an item the request's
-        // site can see takes one: on another site's item nothing is written.
-        let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tenant_id) \
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, tenant_id FROM item WHERE id = $2{} \
-             RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .bind(input.item_id)
-        .bind(input.parent_id)
-        .bind(input.author_id)
-        .bind(&input.subject)
-        .bind(&input.body)
-        .bind(&body_format)
-        .bind(status)
-        .bind(now)
-        .bind(now)
-        .fetch_optional(executor)
-        .await
-        .context("failed to create comment")?;
-
-        comment.ok_or_else(|| anyhow::anyhow!("item not found: {}", input.item_id))
+    /// The comments of a page's statement, as stored.
+    async fn fetch(
+        query: sqlx::query::QueryAs<'_, sqlx::Postgres, Row, sqlx::postgres::PgArguments>,
+        pool: &PgPool,
+        what: &'static str,
+    ) -> Result<Vec<Self>> {
+        let rows = query.fetch_all(pool).await.context(what)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| CommentItem::from(r).comment)
+            .collect())
     }
 
     /// Find a comment by ID.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
     pub async fn find_by_id<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
     ) -> Result<Option<Self>> {
         // Another site's comment does not exist in this request's site.
-        let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth FROM comment WHERE id = $1{}",
-            crate::tenant_scope::sql_filter("tenant_id")
+        let row: Option<Row> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM item r WHERE r.id = $1 AND r.kind = 1 \
+             AND r.host_id IS NOT NULL AND r.thread IS NOT NULL{}",
+            crate::tenant_scope::sql_filter("r.tenant_id")
         )))
         .bind(id)
         .fetch_optional(executor)
         .await
         .context("failed to fetch comment by id")?;
-
-        Ok(comment)
-    }
-
-    /// List comments for an item (threaded order, oldest thread first).
-    pub async fn list_for_item(pool: &PgPool, item_id: Uuid) -> Result<Vec<Self>> {
-        Self::list_for_item_ordered(pool, item_id, false).await
-    }
-
-    /// List an item's published comments in thread order: each reply under its
-    /// parent, replies in the order they were written, and the threads oldest
-    /// first or, with `newest_first`, newest first.
-    ///
-    /// Newest first reverses the threads, not the thread: Drupal 6 sorted its
-    /// thread path descending, which put every reply above the comment it
-    /// answers. Ties on the second are broken by id, so the order is stable.
-    pub async fn list_for_item_ordered(
-        pool: &PgPool,
-        item_id: Uuid,
-        newest_first: bool,
-    ) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            r#"
-            WITH RECURSIVE comment_tree AS (
-                -- Base case: top-level comments
-                SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth,
-                       -- One key per level: the time, zero-padded so text order is
-                       -- time order, then the id to break a tie. The top level
-                       -- counts down from a far future instant when newest first.
-                       ARRAY[lpad((CASE WHEN $3 THEN 99999999999 - created ELSE created END)::text, 12, '0') || id::text] AS sort_path
-                FROM comment
-                WHERE item_id = $1 AND parent_id IS NULL AND status = $2{tenant}
-
-                UNION ALL
-
-                -- Recursive case: replies
-                SELECT c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth,
-                       ct.sort_path || (lpad(c.created::text, 12, '0') || c.id::text)
-                FROM comment c
-                JOIN comment_tree ct ON c.parent_id = ct.id
-                WHERE c.status = $2
-            )
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
-            FROM comment_tree
-            ORDER BY sort_path COLLATE "C"
-            "#,
-            tenant = crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(item_id)
-        .bind(CommentStatus::Published.as_i16())
-        .bind(newest_first)
-        .fetch_all(pool)
-        .await
-        .context("failed to list comments for item")?;
-
-        Ok(comments)
-    }
-
-    /// List comments for an item with pagination (flat, newest first).
-    pub async fn list_for_item_paged(
-        pool: &PgPool,
-        item_id: Uuid,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            r#"
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
-            FROM comment
-            WHERE item_id = $1 AND status = $4{tenant}
-            ORDER BY created DESC
-            LIMIT $2 OFFSET $3
-            "#,
-            tenant = crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(item_id)
-        .bind(limit)
-        .bind(offset)
-        .bind(CommentStatus::Published.as_i16())
-        .fetch_all(pool)
-        .await
-        .context("failed to list comments for item")?;
-
-        Ok(comments)
-    }
-
-    /// Count comments for an item.
-    pub async fn count_for_item(pool: &PgPool, item_id: Uuid) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM comment WHERE item_id = $1 AND status = $2{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(item_id)
-        .bind(CommentStatus::Published.as_i16())
-        .fetch_one(pool)
-        .await
-        .context("failed to count comments for item")?;
-
-        Ok(count)
-    }
-
-    /// List all comments (for admin moderation).
-    pub async fn list_all(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            r#"
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
-            FROM comment
-            WHERE 1=1{tenant}
-            ORDER BY created DESC
-            LIMIT $1 OFFSET $2
-            "#,
-            tenant = crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await
-        .context("failed to list all comments")?;
-
-        Ok(comments)
+        Ok(row.map(|r| CommentItem::from(r).comment))
     }
 
     /// Every comment an author wrote, newest first.
@@ -523,100 +349,80 @@ impl Comment {
     /// Every status, including unpublished and spam: this is the author's own
     /// writing, and a data export that quietly omitted what a moderator hid would
     /// not be a copy of their data.
-    pub async fn list_by_author(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, \
-             created, changed, tombstone, depth FROM comment WHERE author_id = $1{} ORDER BY created DESC",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(author_id)
-        .fetch_all(pool)
-        .await
-        .context("failed to list comments by author")?;
-
-        Ok(comments)
-    }
-
-    /// How many comments an author has, at any status.
     ///
-    /// Distinct from [`Self::approved_count_for_author`], which counts published only
-    /// because it feeds the trust ladder. This one answers "how much of my writing is
-    /// here", which includes what a moderator hid.
-    pub async fn count_by_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM comment WHERE author_id = $1{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(author_id)
-        .fetch_one(pool)
+    /// # Errors
+    ///
+    /// The statement's failure.
+    pub async fn list_by_author(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM item r WHERE r.author_id = $1 AND r.kind = 1 \
+             AND r.host_id IS NOT NULL AND r.thread IS NOT NULL{} \
+             ORDER BY r.created DESC, r.id DESC",
+            crate::tenant_scope::sql_filter("r.tenant_id")
+        );
+        Self::fetch(
+            sqlx::query_as(AssertSqlSafe(sql)).bind(author_id),
+            pool,
+            "failed to list comments by author",
+        )
         .await
-        .context("failed to count comments by author")?;
-
-        Ok(count)
     }
 
-    /// How many published comments an author has.
+    /// How many published comments an author has, counted no further than
+    /// `enough`.
     ///
     /// The trust ladder's input. Counts published only: a pending, hidden or spam
     /// comment is not evidence of anything, which is what stops a spammer from
     /// earning trust by posting into the queue.
-    pub async fn approved_count_for_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM comment WHERE author_id = $1 AND status = $2{}",
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    pub async fn approved_count_for_author(
+        pool: &PgPool,
+        author_id: Uuid,
+        enough: i64,
+    ) -> Result<i64> {
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*) FROM (SELECT 1 FROM item WHERE author_id = $1 AND kind = 1 \
+             AND status = $2{} LIMIT $3) approved",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(author_id)
         .bind(CommentStatus::Published.as_i16())
+        .bind(enough)
         .fetch_one(pool)
         .await
-        .context("failed to count approved comments for author")?;
-
-        Ok(count)
+        .context("failed to count approved comments for author")
     }
 
-    /// List comments by status (for moderation).
-    pub async fn list_by_status(
-        pool: &PgPool,
-        status: i16,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            r#"
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
-            FROM comment
-            WHERE status = $1{tenant}
-            ORDER BY created DESC
-            LIMIT $2 OFFSET $3
-            "#,
-            tenant = crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(status)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await
-        .context("failed to list comments by status")?;
-
-        Ok(comments)
-    }
-
-    /// One page of the admin comment listing, and how many comments match.
+    /// One page of the admin comment listing, and how many comments match, up
+    /// to [`MODERATION_ROWS`].
     ///
     /// `status` narrows to one [`CommentStatus`]; `like` is an `ILIKE`
     /// pattern matched against the subject, the body and the author's name.
     /// Both are bound as parameters. `order_by` must come from the listing's
     /// own list of sortable columns (see `routes::admin_list`), never from
     /// the request; it may name the comment as `c` and its author as `u`.
+    ///
+    /// Two statements, neither an `OFFSET` nor a count of every comment: the
+    /// ids of the first [`MODERATION_ROWS`] matches in order, which are the
+    /// total and the page, and then the page's rows by id.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
     pub async fn admin_page(
         pool: &PgPool,
         status: Option<i16>,
         like: Option<&str>,
         order_by: &str,
-        limit: i64,
-        offset: i64,
+        limit: usize,
+        page: usize,
     ) -> Result<(Vec<Self>, i64)> {
-        let mut conditions = String::new();
+        // Each filter is a term of its own, so an unfiltered list reads the
+        // index of its order and stops.
+        let mut conditions = crate::tenant_scope::sql_filter("c.tenant_id").to_string();
         let mut n = 0;
         if status.is_some() {
             n += 1;
@@ -625,205 +431,77 @@ impl Comment {
         if like.is_some() {
             n += 1;
             conditions.push_str(&format!(
-                " AND (c.subject ILIKE ${n} OR c.body ILIKE ${n} OR u.name ILIKE ${n})"
+                " AND (c.title ILIKE ${n} OR c.fields->'body'->>'value' ILIKE ${n} \
+                 OR u.name ILIKE ${n})"
             ));
         }
-        conditions.push_str(&crate::tenant_scope::sql_filter("c.tenant_id"));
-        let from = "FROM comment c LEFT JOIN users u ON u.id = c.author_id WHERE 1=1";
         // Ties: newest first, then the id; a sort by `c.created` needs only
         // the id after it.
-        let ties = if order_by.starts_with("c.created ") {
+        let ties = if order_by == "c.created ASC" {
+            "c.id ASC"
+        } else if order_by.starts_with("c.created ") {
             "c.id DESC"
         } else {
             "c.created DESC, c.id DESC"
         };
-        let list_sql = format!(
-            "SELECT c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, \
-             c.status, c.created, c.changed, c.tombstone, c.depth {from}{conditions} \
-             ORDER BY {order_by}, {ties} LIMIT ${} OFFSET ${}",
-            n + 1,
-            n + 2
+        // The account is read only when the filter or the order names it.
+        let author = if like.is_some() || order_by.contains("u.") {
+            " LEFT JOIN users u ON u.id = c.author_id"
+        } else {
+            ""
+        };
+        let ids_sql = format!(
+            "SELECT c.id FROM item c{author} WHERE c.kind = 1 AND c.host_id IS NOT NULL{conditions} \
+             ORDER BY {order_by}, {ties} LIMIT {MODERATION_ROWS}"
         );
-        let count_sql = format!("SELECT COUNT(*) {from}{conditions}");
-
-        let mut list = sqlx::query_as::<_, Comment>(AssertSqlSafe(list_sql));
-        let mut count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
+        let mut ids = sqlx::query_scalar::<_, Uuid>(AssertSqlSafe(ids_sql));
         if let Some(s) = status {
-            list = list.bind(s);
-            count = count.bind(s);
+            ids = ids.bind(s);
         }
         if let Some(l) = like {
-            list = list.bind(l);
-            count = count.bind(l);
+            ids = ids.bind(l);
         }
-        let comments = list
-            .bind(limit)
-            .bind(offset)
+        let ids = ids
             .fetch_all(pool)
             .await
             .context("failed to list the admin comment page")?;
-        let total = count
-            .fetch_one(pool)
-            .await
-            .context("failed to count the admin comment page")?;
+        let total = i64::try_from(ids.len()).unwrap_or(i64::MAX);
+        let shown: Vec<Uuid> = ids
+            .into_iter()
+            .skip(page.saturating_sub(1).saturating_mul(limit))
+            .take(limit)
+            .collect();
+        if shown.is_empty() {
+            return Ok((Vec::new(), total));
+        }
+        let sql = format!(
+            "SELECT {COLUMNS} FROM unnest($1::uuid[]) WITH ORDINALITY AS shown(id, at) \
+             JOIN item r ON r.id = shown.id AND r.kind = 1 ORDER BY shown.at"
+        );
+        let comments = Self::fetch(
+            sqlx::query_as(AssertSqlSafe(sql)).bind(shown),
+            pool,
+            "failed to read the admin comment page",
+        )
+        .await?;
         Ok((comments, total))
     }
-
-    /// Count all comments.
-    pub async fn count_all(pool: &PgPool) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM comment WHERE 1=1{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .fetch_one(pool)
-        .await
-        .context("failed to count all comments")?;
-
-        Ok(count)
-    }
-
-    /// Update a comment.
-    pub async fn update(pool: &PgPool, id: Uuid, input: UpdateComment) -> Result<Option<Self>> {
-        let mut conn = pool
-            .acquire()
-            .await
-            .context("failed to acquire a connection")?;
-        Self::update_in(&mut conn, id, input).await
-    }
-
-    /// [`Self::update`] on `conn`, which may be a transaction.
-    ///
-    /// The row is locked from the read to the write, and an update that
-    /// touches the subject or the body is checked against
-    /// [`require_subject_or_body`] on what it would store: a field the input
-    /// leaves out keeps the stored value as it is now, not as the caller last
-    /// saw it, so two edits that each leave one field cannot together leave
-    /// neither.
-    ///
-    /// # Errors
-    ///
-    /// [`NoSubjectOrBody`] (in the `anyhow` error) when the update would
-    /// leave the comment with neither; nothing is written then.
-    pub async fn update_in(
-        conn: &mut sqlx::PgConnection,
-        id: Uuid,
-        input: UpdateComment,
-    ) -> Result<Option<Self>> {
-        use sqlx::Connection;
-
-        // A savepoint when `conn` is already in a transaction.
-        let mut tx = conn.begin().await.context("failed to begin")?;
-        let existing = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, \
-             created, changed, tombstone, depth FROM comment WHERE id = $1{} FOR UPDATE",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .context("failed to lock the comment")?;
-        let Some(existing) = existing else {
-            return Ok(None);
-        };
-
-        let now = chrono::Utc::now().timestamp();
-        let content_changes = input.body.is_some() || input.subject.is_some();
-        let body = input.body.unwrap_or(existing.body);
-        let body_format = input.body_format.unwrap_or(existing.body_format);
-        let status = input.status.unwrap_or(existing.status);
-        // `None` (no `subject` key at all) leaves it alone; `Some(_)` replaces
-        // it, including with `Some(None)` to clear it.
-        let subject = input.subject.unwrap_or(existing.subject);
-        // A status change alone is moderation, not an edit: it is not asked.
-        if content_changes {
-            require_subject_or_body(subject.as_deref(), &body)?;
-        }
-
-        let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            r#"
-            UPDATE comment
-            SET body = $1, body_format = $2, status = $3, changed = $4, subject = $5
-            WHERE id = $6{tenant}
-            RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
-            "#,
-            tenant = crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(&body)
-        .bind(&body_format)
-        .bind(status)
-        .bind(now)
-        .bind(&subject)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .context("failed to update comment")?;
-        tx.commit().await.context("failed to commit")?;
-
-        Ok(comment)
-    }
-
-    /// Delete a comment.
-    pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM comment WHERE id = $1{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("failed to delete comment")?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// [`Self::delete`] inside the caller's transaction. Replies cascade by
-    /// `ON DELETE CASCADE` on `parent_id`, as they do for [`Self::delete`].
-    pub async fn delete_in(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        id: Uuid,
-    ) -> Result<bool> {
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM comment WHERE id = $1{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .context("failed to delete comment")?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Get replies to a comment.
-    pub async fn get_replies(pool: &PgPool, comment_id: Uuid) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            r#"
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
-            FROM comment
-            WHERE parent_id = $1 AND status = $2{tenant}
-            ORDER BY created ASC
-            "#,
-            tenant = crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(comment_id)
-        .bind(CommentStatus::Published.as_i16())
-        .fetch_all(pool)
-        .await
-        .context("failed to get replies")?;
-
-        Ok(comments)
-    }
 }
+
+/// How many comments the moderation list sorts and pages through: 200 pages.
+/// Past them a filter finds a comment.
+pub const MODERATION_ROWS: usize = 10_000;
 
 // ---------------------------------------------------------------------------
 // The statements of the rest of the kernel
 // ---------------------------------------------------------------------------
 //
-// Everything below is a statement on the `comment` table that another part of
-// the kernel needs: an erasure, an export, the static search index. They live
-// here so that this file is the one place that knows how a comment is stored;
-// `the_table_is_named_nowhere_else` holds the rest of the kernel to it. A
-// fragment (`*_SQL`) is a condition a larger statement of the caller's holds.
+// Everything below is a statement on comment items that another part of the
+// kernel needs: an erasure, an export, the static search index. They live here
+// so that this file and `content::comment_kind` are the places that know how a
+// comment is stored; `the_old_table_is_named_nowhere` holds the rest of the
+// kernel to it. A fragment (`*_SQL`) is a condition a larger statement of the
+// caller's holds.
 
 /// The subject and body of a comment an anonymous visitor sees, for the item
 /// it is on.
@@ -837,71 +515,97 @@ pub(crate) struct VisibleText {
     pub body: String,
 }
 
-/// Whether account `$1` wrote any comment, on any site.
-pub(crate) const WROTE_ANY_SQL: &str = "EXISTS (SELECT 1 FROM comment WHERE author_id = $1)";
-
 /// Whether account `$1` wrote a comment on the item row named `i`.
-pub(crate) const WROTE_ON_ITEM_SQL: &str =
-    "EXISTS (SELECT 1 FROM comment c WHERE c.item_id = i.id AND c.author_id = $1)";
+pub(crate) const WROTE_ON_ITEM_SQL: &str = "EXISTS (SELECT 1 FROM item c WHERE c.host_id = i.id \
+     AND c.kind = 1 AND c.author_id = $1)";
 
 /// Whether the row of `vote` is on a comment of site `$2`.
-pub(crate) const VOTE_IS_ON_SITE_SQL: &str = "EXISTS (SELECT 1 FROM comment c \
-     WHERE vote.target_type='comment' AND c.id=vote.target_id AND c.tenant_id=$2)";
+pub(crate) const VOTE_IS_ON_SITE_SQL: &str = "EXISTS (SELECT 1 FROM item c \
+     WHERE vote.target_type='comment' AND c.id=vote.target_id AND c.kind=1 AND c.tenant_id=$2)";
 
 /// The comments of account `$1`, on site `$2` or on every site when it is
 /// NULL, as the account's data export holds them: one JSON object a row.
-pub(crate) const EXPORT_SQL: &str = "SELECT to_jsonb(entry) FROM (SELECT id,item_id,parent_id,subject,body,body_format,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM comment WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry";
+pub(crate) const EXPORT_SQL: &str = "SELECT to_jsonb(entry) FROM (SELECT id,host_id AS item_id,(fields->>'parent')::uuid AS parent_id,NULLIF(title,'') AS subject,COALESCE(fields->'body'->>'value','') AS body,COALESCE(fields->'body'->>'format','filtered_html') AS body_format,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM item WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry";
 
 /// How many comments hold a link matching `$1`, for a domain move.
-pub(crate) const LINK_COUNT_SQL: &str = "SELECT COUNT(*) FROM comment WHERE body ~* $1";
+pub(crate) const LINK_COUNT_SQL: &str =
+    "SELECT COUNT(*) FROM item WHERE kind = 1 AND fields->'body'->>'value' ~* $1";
 
 /// The text around the first link matching `$1` in each of `$2` comments.
-pub(crate) const LINK_EXAMPLES_SQL: &str = "SELECT substring(body FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM comment WHERE body ~* $1 ORDER BY id LIMIT $2";
+pub(crate) const LINK_EXAMPLES_SQL: &str = "SELECT substring(fields->'body'->>'value' FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE kind = 1 AND fields->'body'->>'value' ~* $1 ORDER BY id LIMIT $2";
 
-/// Rewrite every link matching `$1` in a comment to `$2`.
-pub(crate) const LINK_UPDATE_SQL: &str =
-    "UPDATE comment SET body = regexp_replace(body, $1, $2, 'gi') WHERE body ~* $1";
+/// Rewrite every link matching `$1` in a comment to `$2`, each as a new
+/// revision of its comment. `changed` stays: no reader saw an edit.
+pub(crate) const LINK_UPDATE_SQL: &str = "WITH hit AS MATERIALIZED ( \
+       SELECT id, gen_random_uuid() AS revision, \
+              jsonb_set(fields, '{body,value}', to_jsonb(regexp_replace(fields->'body'->>'value', $1, $2, 'gi'))) AS fields \
+       FROM item WHERE kind = 1 AND fields->'body'->>'value' ~* $1 FOR UPDATE \
+     ), kept AS ( \
+       INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, tenant_id) \
+       SELECT h.revision, i.id, COALESCE(r.author_id, i.author_id), i.title, i.status, h.fields, \
+              extract(epoch FROM now())::bigint, 'Links rewritten', i.tenant_id \
+       FROM hit h JOIN item i ON i.id = h.id LEFT JOIN item_revision r ON r.id = i.current_revision_id \
+     ) \
+     UPDATE item SET fields = h.fields, current_revision_id = h.revision FROM hit h WHERE item.id = h.id";
+
+/// Whether the comment row named `c` has a reply.
+const HAS_REPLY_SQL: &str = "EXISTS (SELECT 1 FROM item reply WHERE reply.host_id = c.host_id \
+     AND reply.kind = 1 AND reply.thread > c.thread AND reply.thread < c.thread || '/')";
 
 /// What deleting an account does to comments, as columns of one row: how many
 /// it wrote, how many others wrote on its items, and how many of its own must
 /// stay as placeholders for the replies to them. `$1` is the account.
-pub(crate) const ERASURE_IMPACT_SQL: &str =
-    "(SELECT count(*) FROM comment WHERE author_id=$1) AS comments,
-           (SELECT count(*) FROM comment c JOIN item i ON i.id=c.item_id
-            WHERE i.author_id=$1 AND c.author_id<>$1) AS other_comments,
-           (SELECT count(*) FROM comment c JOIN item i ON i.id=c.item_id
-            WHERE c.author_id=$1 AND i.author_id<>$1 AND EXISTS
-               (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)) AS tombstones";
+pub(crate) fn erasure_impact_sql() -> String {
+    format!(
+        "(SELECT count(*) FROM item WHERE author_id=$1 AND kind=1) AS comments,
+           (SELECT count(*) FROM item c JOIN item i ON i.id=c.host_id
+            WHERE i.author_id=$1 AND c.kind=1 AND c.author_id<>$1) AS other_comments,
+           (SELECT count(*) FROM item c JOIN item i ON i.id=c.host_id
+            WHERE c.author_id=$1 AND c.kind=1 AND i.author_id<>$1
+              AND {HAS_REPLY_SQL}) AS tombstones"
+    )
+}
 
 impl Comment {
     /// Every comment an anonymous visitor sees on the given items, in one
     /// query, whatever the request's site: the items are the caller's.
     ///
-    /// The rule the item page's thread follows ([`Self::list_for_item`]):
-    /// published, and under a published parent all the way up, so a published
-    /// reply to a comment a moderator hid is hidden with it. Ordered as the
-    /// thread is, which keeps the static search index stable between builds.
+    /// The rule the item page's thread follows
+    /// ([`crate::content::comment_kind::read_thread`]): published, and under
+    /// a published parent all the way up, so a published reply to a comment a
+    /// moderator hid is hidden with it. In thread order, which keeps the
+    /// static search index stable between builds.
     pub(crate) async fn visible_on(pool: &PgPool, items: &[Uuid]) -> Result<Vec<VisibleText>> {
-        sqlx::query_as(
-            r#"
-    WITH RECURSIVE visible AS (
-        SELECT id, item_id, subject, body, ARRAY[created] AS sort_path
-        FROM comment
-        WHERE item_id = ANY($1) AND parent_id IS NULL AND status = $2
-        UNION ALL
-        SELECT c.id, c.item_id, c.subject, c.body, v.sort_path || c.created
-        FROM comment c
-        JOIN visible v ON c.parent_id = v.id
-        WHERE c.status = $2
-    )
-    SELECT item_id, subject, body FROM visible ORDER BY item_id, sort_path
-"#,
+        #[derive(sqlx::FromRow)]
+        struct Placed {
+            thread: String,
+            status: i16,
+            #[sqlx(flatten)]
+            text: VisibleText,
+        }
+        let rows: Vec<Placed> = sqlx::query_as(
+            "SELECT host_id AS item_id, thread, status, NULLIF(title, '') AS subject, \
+             COALESCE(fields->'body'->>'value', '') AS body FROM item \
+             WHERE host_id = ANY($1) AND kind = 1 AND thread IS NOT NULL \
+             ORDER BY host_id, thread",
         )
         .bind(items)
-        .bind(CommentStatus::Published.as_i16())
         .fetch_all(pool)
         .await
-        .context("failed to query the visible comments of some items")
+        .context("failed to query the visible comments of some items")?;
+        let mut on = None;
+        let mut seen = Visible::default();
+        let mut visible = Vec::new();
+        for row in rows {
+            if on != Some(row.text.item_id) {
+                on = Some(row.text.item_id);
+                seen = Visible::default();
+            }
+            if seen.add(row.thread, row.status) {
+                visible.push(row.text);
+            }
+        }
+        Ok(visible)
     }
 
     /// How many comments of the request's site hold `status`.
@@ -910,7 +614,7 @@ impl Comment {
         status: CommentStatus,
     ) -> Result<i64, sqlx::Error> {
         sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM comment WHERE status = $1{}",
+            "SELECT COUNT(*) FROM item WHERE kind = 1 AND status = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(status.as_i16())
@@ -926,8 +630,8 @@ impl Comment {
         items: &[Uuid],
     ) -> Result<std::collections::HashMap<Uuid, i64>> {
         Ok(sqlx::query_as::<_, (Uuid, i64)>(
-            "SELECT item_id, count(*) FROM comment
-             WHERE author_id = $1 AND item_id = ANY($2) GROUP BY item_id",
+            "SELECT host_id, count(*) FROM item
+             WHERE author_id = $1 AND kind = 1 AND host_id = ANY($2) GROUP BY host_id",
         )
         .bind(author)
         .bind(items)
@@ -945,33 +649,70 @@ impl Comment {
         to: Uuid,
         items: &[Uuid],
     ) -> Result<()> {
-        sqlx::query("UPDATE comment SET author_id = $2 WHERE author_id = $1 AND item_id = ANY($3)")
-            .bind(from)
-            .bind(to)
-            .bind(items)
-            .execute(conn)
-            .await
-            .context("failed to give an author's comments to another")?;
+        sqlx::query(
+            "UPDATE item SET author_id = $2 \
+             WHERE author_id = $1 AND kind = 1 AND host_id = ANY($3)",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(items)
+        .execute(conn)
+        .await
+        .context("failed to give an author's comments to another")?;
         Ok(())
     }
 
     /// Erase what `author` wrote, on every site: a comment with replies stays
     /// as an empty placeholder of `deleted`'s, and the rest go.
+    ///
+    /// The earlier revisions of a placeholder go too, whoever wrote them: they
+    /// hold what is being erased. It has one revision after this, empty.
+    ///
+    /// The caller holds the counts of every item the account commented on
+    /// (`comment_kind::hold_hosts_of_author`) and counts them again.
     pub(crate) async fn erase_author(
         conn: &mut sqlx::PgConnection,
         author: Uuid,
         deleted: Uuid,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE comment c SET subject=NULL,body='',author_id=$2,tombstone=true
-                 WHERE c.author_id=$1 AND EXISTS (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)",
-        )
+        // The body's format stays; what it formatted does not.
+        let kept: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "UPDATE item c SET title='', author_id=$2, current_revision_id=NULL, \
+                 fields=jsonb_build_object('tombstone', true, 'body', jsonb_build_object( \
+                     'value', '', 'format', COALESCE(c.fields->'body'->>'format', 'filtered_html'))) \
+                 || CASE WHEN c.fields ? 'parent' \
+                    THEN jsonb_build_object('parent', c.fields->'parent') ELSE '{{}}'::jsonb END \
+             WHERE c.author_id=$1 AND c.kind=1 AND {HAS_REPLY_SQL} RETURNING c.id"
+        )))
         .bind(author)
         .bind(deleted)
-        .execute(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
         .context("failed to leave placeholders for an erased account's comments")?;
-        sqlx::query("DELETE FROM comment WHERE author_id=$1")
+        if !kept.is_empty() {
+            sqlx::query("DELETE FROM item_revision WHERE item_id = ANY($1)")
+                .bind(&kept)
+                .execute(&mut *conn)
+                .await
+                .context("failed to delete the revisions of erased comments")?;
+            sqlx::query(
+                "WITH made AS ( \
+                     INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                                                created, log, tenant_id) \
+                     SELECT gen_random_uuid(), id, author_id, title, status, fields, \
+                            extract(epoch FROM now())::bigint, 'Erased', tenant_id \
+                     FROM item WHERE id = ANY($1) RETURNING id, item_id) \
+                 UPDATE item i SET current_revision_id = made.id FROM made \
+                 WHERE i.id = made.item_id",
+            )
+            .bind(&kept)
+            .execute(&mut *conn)
+            .await
+            .context("failed to write the revision of erased comments")?;
+            // The media an erased comment showed is no longer shown by it.
+            crate::content::references::rewrite(conn, &kept, false).await?;
+        }
+        sqlx::query("DELETE FROM item WHERE author_id=$1 AND kind=1")
             .bind(author)
             .execute(conn)
             .await
@@ -986,8 +727,9 @@ impl Comment {
         user: Uuid,
     ) -> Result<Vec<Option<Uuid>>> {
         sqlx::query_scalar(
-            "SELECT DISTINCT CASE v.target_type WHEN 'item' THEN v.target_id ELSE c.item_id END \
-             FROM vote v LEFT JOIN comment c ON v.target_type = 'comment' AND c.id = v.target_id \
+            "SELECT DISTINCT CASE v.target_type WHEN 'item' THEN v.target_id ELSE c.host_id END \
+             FROM vote v LEFT JOIN item c \
+             ON v.target_type = 'comment' AND c.id = v.target_id AND c.kind = 1 \
              WHERE v.user_id = $1",
         )
         .bind(user)
@@ -1000,28 +742,12 @@ impl Comment {
     /// before the caller commits. `false` when there is none.
     pub(crate) async fn hold(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool> {
         let held: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM comment WHERE id = $1 FOR KEY SHARE")
+            sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1 AND kind = 1 FOR KEY SHARE")
                 .bind(id)
                 .fetch_optional(conn)
                 .await
                 .context("failed to hold a comment")?;
         Ok(held.is_some())
-    }
-
-    /// Every row of `from`'s, on every site, given to `to`: an account's comments
-    /// when the account goes and its writing stays.
-    pub(crate) async fn give_all(
-        conn: &mut sqlx::PgConnection,
-        from: Uuid,
-        to: Uuid,
-    ) -> Result<()> {
-        sqlx::query("UPDATE comment SET author_id = $1 WHERE author_id = $2")
-            .bind(to)
-            .bind(from)
-            .execute(conn)
-            .await
-            .context("failed to reattribute comment.author_id")?;
-        Ok(())
     }
 }
 
@@ -1031,11 +757,11 @@ impl Comment {
 mod tests {
     use super::*;
 
-    /// The door this file is: a statement on the table anywhere else in the
-    /// kernel would have to be found again when what is stored changes. The
-    /// import and the generator write rows of their own, by design.
+    /// `comment` is a view for what a site and a plugin read, which refuses
+    /// every write. The kernel reads and writes the items: a statement of its
+    /// own that names the view is one the move missed.
     #[test]
-    fn the_table_is_named_nowhere_else() {
+    fn the_old_table_is_named_nowhere() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         // A keyword a table name follows, then the bare name: not `comment.id`,
         // `comment_thread` or `comments`, and not the prose "update comment"
@@ -1060,14 +786,7 @@ mod tests {
             assert!(!names.is_match(not), "{not}");
         }
         // Statements that are test data of the SQL rewriter, not run.
-        let allowed = [
-            "models/comment.rs",
-            "import/",
-            "generate.rs",
-            "generate/",
-            "host/db.rs",
-            "host/sql_scope_tests.rs",
-        ];
+        let allowed = ["models/comment.rs", "host/db.rs", "host/sql_scope_tests.rs"];
         let mut dirs = vec![src.clone()];
         let mut found = Vec::new();
         while let Some(dir) = dirs.pop() {
@@ -1094,7 +813,7 @@ mod tests {
         }
         assert!(
             found.is_empty(),
-            "a statement on the comment table belongs in models/comment.rs: {found:#?}"
+            "comments are items; these name the old table: {found:#?}"
         );
     }
 
@@ -1267,33 +986,5 @@ mod tests {
             normalize_subject(Some("  Breaking   News  ")),
             Some("Breaking   News".to_string())
         );
-    }
-
-    /// A subject or a body, either will do; neither is refused, and whitespace
-    /// is nothing.
-    #[test]
-    fn a_comment_needs_a_subject_or_a_body() {
-        assert_eq!(require_subject_or_body(Some("Subject"), ""), Ok(()));
-        assert_eq!(require_subject_or_body(None, "Body"), Ok(()));
-        assert_eq!(require_subject_or_body(Some("Subject"), "Body"), Ok(()));
-        assert_eq!(require_subject_or_body(None, ""), Err(NoSubjectOrBody));
-        assert_eq!(
-            require_subject_or_body(Some("  "), " \n\t "),
-            Err(NoSubjectOrBody)
-        );
-        assert_eq!(
-            NoSubjectOrBody.to_string(),
-            "a comment needs a subject or a body"
-        );
-    }
-
-    /// The limit counts characters, not bytes, so a 255-character subject
-    /// made entirely of multi-byte characters is not wrongly refused.
-    #[test]
-    fn the_length_limit_is_exactly_two_hundred_fifty_five_characters() {
-        let exactly_at_limit = "é".repeat(255);
-        assert!(!subject_too_long(&exactly_at_limit));
-        let one_over = "é".repeat(256);
-        assert!(subject_too_long(&one_over));
     }
 }
