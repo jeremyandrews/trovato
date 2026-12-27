@@ -770,14 +770,51 @@ fn loopback_allowed_for_tests(base_url: &str) -> bool {
         .contains(base_url.trim_end_matches('/'))
 }
 
-/// Whether a provider may have this address, asked when one is saved, tested
-/// and sent to: [`validate_base_url`], but for a loopback stand-in a test
-/// allowed by name.
+/// Whether a provider of the current site may have this address, asked when
+/// one is saved, tested and sent to: [`validate_base_url`], `https` on a hosted
+/// site, but for a loopback stand-in a test allowed by name.
 pub fn check_provider_address(base_url: &str) -> Result<(), String> {
+    check_address(base_url, crate::tenant_scope::job_tenant().is_some())
+}
+
+/// [`check_provider_address`] for a hosted site, or for any other.
+fn check_address(base_url: &str, hosted: bool) -> Result<(), String> {
     if loopback_allowed_for_tests(base_url) {
         return Ok(());
     }
-    validate_base_url(base_url)
+    validate_base_url(base_url)?;
+    if hosted && !url::Url::parse(base_url).is_ok_and(|url| url.scheme() == "https") {
+        return Err("The base URL must start with https://.".to_string());
+    }
+    Ok(())
+}
+
+/// Why a provider names an environment variable it may not.
+pub const SITE_ENV_REFUSED: &str =
+    "A site's provider keeps its key here, not in the server's environment. Enter the key instead.";
+
+/// Whether a hosted site may have this provider: its key is one the site
+/// stored, never the name of an environment variable of the server's (whose
+/// value is the network's), and its address is `https`.
+fn check_site_provider(config: &AiProviderConfig) -> Result<(), String> {
+    if !config.api_key_env.is_empty() {
+        return Err(SITE_ENV_REFUSED.to_string());
+    }
+    check_address(&config.base_url, true)
+}
+
+/// Refuse an `ai_providers` value a hosted site may not store, naming the
+/// provider: asked of every write of a site's row
+/// (`SiteConfig::set_in`), whatever wrote it.
+pub(crate) fn check_site_providers(value: &serde_json::Value) -> Result<()> {
+    let providers: Vec<AiProviderConfig> =
+        serde_json::from_value(value.clone()).context("failed to parse ai_providers config")?;
+    for provider in &providers {
+        if let Err(problem) = check_site_provider(provider) {
+            anyhow::bail!("AI provider '{}' was not saved: {problem}", provider.label);
+        }
+    }
+    Ok(())
 }
 
 /// Result of a connection test against a provider endpoint.
@@ -1062,14 +1099,16 @@ pub struct AiProviderService {
     /// Serializes read-modify-write operations on `site_config` rows to
     /// prevent lost updates from concurrent admin requests.
     write_lock: Mutex<()>,
-    /// Circuit breaker for the connection-test / connectivity-probe path. Its
-    /// state is what the metrics endpoint reports (`circuit_breaker()`).
-    circuit_breaker: CircuitBreaker,
+    /// Circuit breakers for the connection-test / connectivity-probe path, by
+    /// site. The network's is what the metrics endpoint reports
+    /// (`circuit_breaker()`).
+    test_breakers: std::sync::Mutex<HashMap<uuid::Uuid, Arc<CircuitBreaker>>>,
     /// Per-operation circuit breakers for the outbound AI request path
-    /// (P11c / D-43). Keyed by operation `config_key`, each lazily created with
+    /// (P11c / D-43). Keyed by site, so one site's failing provider never opens
+    /// another's, and by operation `config_key`, each lazily created with
     /// that operation's configured failure window, so a legitimately slow
     /// analyze-class call does not trip a breaker sized for fast decide calls.
-    generate_breakers: std::sync::Mutex<HashMap<String, Arc<CircuitBreaker>>>,
+    generate_breakers: std::sync::Mutex<HashMap<(uuid::Uuid, String), Arc<CircuitBreaker>>>,
     /// Budget checks and usage recording for every send.
     budgets: AiTokenBudgetService,
     /// Seals and opens stored keys. `None` without `ENCRYPTION_KEY`: then no
@@ -1133,14 +1172,7 @@ impl AiProviderService {
             switch,
             http,
             write_lock: Mutex::new(()),
-            circuit_breaker: CircuitBreaker::new(
-                "ai_provider",
-                BreakerConfig {
-                    failure_threshold: 3,
-                    recovery_timeout: Duration::from_secs(60),
-                    failure_window: Duration::from_secs(DEFAULT_BREAKER_WINDOW_SECS),
-                },
-            ),
+            test_breakers: std::sync::Mutex::new(HashMap::new()),
             generate_breakers: std::sync::Mutex::new(HashMap::new()),
             budgets: AiTokenBudgetService::new(db.clone()),
             secret_box: None,
@@ -1160,9 +1192,12 @@ impl AiProviderService {
         self.secret_box.is_some()
     }
 
-    /// The site whose providers and keys this call reads and writes.
+    /// The site whose providers and keys this call reads and writes: a hosted
+    /// site's own on its host and in its jobs, the network's everywhere else.
+    /// There is no fallback from one to the other, and this is the one place
+    /// it is decided.
     fn site(&self) -> uuid::Uuid {
-        crate::models::tenant::DEFAULT_TENANT_ID
+        crate::tenant_scope::write_tenant()
     }
 
     /// Check whether this site permits work for a feature.
@@ -1210,21 +1245,39 @@ impl AiProviderService {
         self.switch.peek(Some(feature)).await
     }
 
-    /// The effective policy and the restrictions in force, for an `ai_switch`
-    /// value the caller has already read (`None` when the row is absent), so
-    /// a page that loaded the site settings asks no second question.
+    /// Whether an interface should offer a control for `feature`: the switch
+    /// allows it, and a hosted site has a provider of its own to answer it.
+    pub async fn ai_offered(&self, feature: super::ai_switch::AiFeature) -> bool {
+        if self.switch.peek(Some(feature)).await.is_some() {
+            return false;
+        }
+        self.switch
+            .site()
+            .await
+            .is_ok_and(|policy| policy.can_serve(feature))
+    }
+
+    /// The settings deciding for the current site, `None` when they cannot be
+    /// read, which refuses everything.
+    pub(crate) async fn switch_policy(&self) -> Option<super::ai_switch::SitePolicy> {
+        self.switch
+            .site()
+            .await
+            .map_err(|e| tracing::warn!(error = %e, "could not read the AI switch"))
+            .ok()
+    }
+
+    /// The effective policy and the restrictions in force, for stored settings
+    /// the caller has already read (`None` when they do not parse), so a page
+    /// that loaded the site settings asks no second question.
     pub(crate) fn switch_view(
         &self,
-        value: Option<&serde_json::Value>,
+        policy: Option<&super::ai_switch::SitePolicy>,
     ) -> (
         super::ai_switch::SwitchStatus,
         Vec<super::ai_switch::OffNotice>,
     ) {
-        let site = super::ai_switch::parse_site(value);
-        (
-            self.switch.status_of(site.as_ref()),
-            self.switch.notices(site.as_ref()),
-        )
+        (self.switch.status_of(policy), self.switch.notices(policy))
     }
 
     /// Whether the operator setting covers `feature`, or all AI for `None`:
@@ -1233,13 +1286,24 @@ impl AiProviderService {
         self.switch.operator_covers(feature)
     }
 
-    /// Get the connection-test circuit breaker for monitoring.
-    pub fn circuit_breaker(&self) -> &CircuitBreaker {
-        &self.circuit_breaker
+    /// The current site's connection-test circuit breaker, made on first use.
+    /// Monitoring runs outside any site, so it reads the network's.
+    pub fn circuit_breaker(&self) -> Arc<CircuitBreaker> {
+        let mut map = self.test_breakers.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(map.entry(self.site()).or_insert_with(|| {
+            Arc::new(CircuitBreaker::new(
+                "ai_provider",
+                BreakerConfig {
+                    failure_threshold: 3,
+                    recovery_timeout: Duration::from_secs(60),
+                    failure_window: Duration::from_secs(DEFAULT_BREAKER_WINDOW_SECS),
+                },
+            ))
+        }))
     }
 
-    /// Get (creating on first use) the per-operation circuit breaker for the
-    /// outbound AI request path (P11c / D-43).
+    /// Get (creating on first use) the current site's per-operation circuit
+    /// breaker for the outbound AI request path (P11c / D-43).
     ///
     /// The breaker is created once per operation `config_key` with the supplied
     /// failure `window`; the threshold (3) and recovery (60s) match the
@@ -1252,31 +1316,37 @@ impl AiProviderService {
             .generate_breakers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(map.entry(op_key.to_string()).or_insert_with(|| {
-            Arc::new(CircuitBreaker::new(
-                format!("ai_provider:{op_key}"),
-                BreakerConfig {
-                    failure_threshold: 3,
-                    recovery_timeout: Duration::from_secs(60),
-                    failure_window: window,
-                },
-            ))
-        }))
+        Arc::clone(
+            map.entry((self.site(), op_key.to_string()))
+                .or_insert_with(|| {
+                    Arc::new(CircuitBreaker::new(
+                        format!("ai_provider:{op_key}"),
+                        BreakerConfig {
+                            failure_threshold: 3,
+                            recovery_timeout: Duration::from_secs(60),
+                            failure_window: window,
+                        },
+                    ))
+                }),
+        )
     }
 
-    /// The state of every per-operation breaker, by operation key, for the
-    /// metrics gauge. An operation whose breaker has not been created yet has
+    /// The state of the current site's per-operation breakers, by operation
+    /// key, for the metrics gauge, which reads the network's. An operation whose breaker has not been created yet has
     /// made no call on this server, so it reads `closed`.
     pub fn operation_breaker_states(&self) -> Vec<(&'static str, &'static str)> {
         let map = self
             .generate_breakers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let site = self.site();
         AiOperationType::ALL
             .iter()
             .map(|op| {
                 let key = op.config_key();
-                let state = map.get(key).map_or("closed", |b| b.state_name());
+                let state = map
+                    .get(&(site, key.to_string()))
+                    .map_or("closed", |b| b.state_name());
                 (key, state)
             })
             .collect()
@@ -1286,7 +1356,7 @@ impl AiProviderService {
     /// falling back to defaults when unset. Read per request, so config changes
     /// take effect without a rebuild.
     pub async fn get_timeout_config(&self) -> Result<AiTimeoutConfig> {
-        let value = SiteConfig::get(&self.db, CONFIG_KEY_TIMEOUTS)
+        let value = SiteConfig::get_own_here(&self.db, CONFIG_KEY_TIMEOUTS)
             .await
             .context("failed to read ai_timeouts config")?;
         match value {
@@ -1299,7 +1369,7 @@ impl AiProviderService {
     pub async fn save_timeout_config(&self, config: &AiTimeoutConfig) -> Result<()> {
         let _guard = self.write_lock.lock().await;
         let value = serde_json::to_value(config).context("failed to serialize ai_timeouts")?;
-        SiteConfig::set(&self.db, CONFIG_KEY_TIMEOUTS, value)
+        SiteConfig::set_here(&self.db, CONFIG_KEY_TIMEOUTS, value)
             .await
             .context("failed to save ai_timeouts config")
     }
@@ -1315,7 +1385,7 @@ impl AiProviderService {
 
     /// List all configured providers.
     pub async fn list_providers(&self) -> Result<Vec<AiProviderConfig>> {
-        let value = SiteConfig::get(&self.db, CONFIG_KEY_PROVIDERS)
+        let value = SiteConfig::get_own_here(&self.db, CONFIG_KEY_PROVIDERS)
             .await
             .context("failed to read ai_providers config")?;
         match value {
@@ -1423,7 +1493,7 @@ impl AiProviderService {
         if removed {
             let value =
                 serde_json::to_value(&providers).context("failed to serialize ai_providers")?;
-            SiteConfig::set(&self.db, CONFIG_KEY_PROVIDERS, value)
+            SiteConfig::set_here(&self.db, CONFIG_KEY_PROVIDERS, value)
                 .await
                 .context("failed to save ai_providers config")?;
 
@@ -1431,7 +1501,7 @@ impl AiProviderService {
             let mut defaults = self.get_defaults().await?;
             defaults.defaults.retain(|_, pid| pid != id);
             let dv = serde_json::to_value(&defaults).context("failed to serialize ai_defaults")?;
-            SiteConfig::set(&self.db, CONFIG_KEY_DEFAULTS, dv)
+            SiteConfig::set_here(&self.db, CONFIG_KEY_DEFAULTS, dv)
                 .await
                 .context("failed to save ai_defaults config")?;
         }
@@ -1445,7 +1515,7 @@ impl AiProviderService {
 
     /// Get the default provider assignments.
     pub async fn get_defaults(&self) -> Result<AiDefaults> {
-        let value = SiteConfig::get(&self.db, CONFIG_KEY_DEFAULTS)
+        let value = SiteConfig::get_own_here(&self.db, CONFIG_KEY_DEFAULTS)
             .await
             .context("failed to read ai_defaults config")?;
         match value {
@@ -1461,7 +1531,7 @@ impl AiProviderService {
         let mut defaults = self.get_defaults().await?;
         defaults.defaults.insert(op, provider_id.to_string());
         let value = serde_json::to_value(&defaults).context("failed to serialize ai_defaults")?;
-        SiteConfig::set(&self.db, CONFIG_KEY_DEFAULTS, value)
+        SiteConfig::set_here(&self.db, CONFIG_KEY_DEFAULTS, value)
             .await
             .context("failed to save ai_defaults config")
     }
@@ -1473,7 +1543,7 @@ impl AiProviderService {
         let mut defaults = self.get_defaults().await?;
         defaults.defaults.remove(&op);
         let value = serde_json::to_value(&defaults).context("failed to serialize ai_defaults")?;
-        SiteConfig::set(&self.db, CONFIG_KEY_DEFAULTS, value)
+        SiteConfig::set_here(&self.db, CONFIG_KEY_DEFAULTS, value)
             .await
             .context("failed to save ai_defaults config")
     }
@@ -1485,7 +1555,7 @@ impl AiProviderService {
         let _guard = self.write_lock.lock().await;
 
         let value = serde_json::to_value(&defaults).context("failed to serialize ai_defaults")?;
-        SiteConfig::set(&self.db, CONFIG_KEY_DEFAULTS, value)
+        SiteConfig::set_here(&self.db, CONFIG_KEY_DEFAULTS, value)
             .await
             .context("failed to save ai_defaults config")
     }
@@ -1522,6 +1592,10 @@ impl AiProviderService {
             _ => return Ok(None),
         };
 
+        if !self.may_use(&config) {
+            return Ok(None);
+        }
+
         let model = match config.models.iter().find(|m| m.operation == op) {
             Some(m) => m.model.clone(),
             None => return Ok(None),
@@ -1540,6 +1614,22 @@ impl AiProviderService {
         }))
     }
 
+    /// Whether the current site may use `config` at all. A hosted site's row
+    /// written past every check on saving is refused here, before its key is
+    /// looked for: such a provider is not there.
+    fn may_use(&self, config: &AiProviderConfig) -> bool {
+        if crate::tenant_scope::job_tenant().is_none() {
+            return true;
+        }
+        match check_site_provider(config) {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::warn!(provider = %config.id, reason = %reason, "a site's AI provider was refused");
+                false
+            }
+        }
+    }
+
     /// The API key `config` is called with, the one place a key is resolved:
     /// every send, the stream, embeddings and the connection test use it.
     ///
@@ -1552,6 +1642,10 @@ impl AiProviderService {
         config: &AiProviderConfig,
     ) -> Result<Result<Option<String>, KeyUnusable>> {
         if !config.api_key_env.is_empty() {
+            // A site is never given what the server's environment holds.
+            if crate::tenant_scope::job_tenant().is_some() {
+                return Ok(Err(KeyUnusable));
+            }
             return Ok(Ok(std::env::var(&config.api_key_env).ok()));
         }
         let Some(row) = AiProviderKey::find(&self.db, self.site(), &config.id).await? else {
@@ -1939,41 +2033,46 @@ impl AiProviderService {
         let caller = caller.clone();
         let provider_id = resolved.config.id.clone();
         let model = resolved.model.clone();
-        Ok(Box::pin(async_stream::stream! {
-            use tokio_stream::StreamExt;
-            let mut events = events;
-            let feature = caller.feature(AiOperationType::Chat);
-            let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            heartbeat.tick().await;
-            loop {
-                let event = tokio::select! {
-                    event = events.next() => match event { Some(event) => Some(event), None => break },
-                    _ = heartbeat.tick() => None,
-                };
-                if switch.check(Some(feature), "chat_stream_chunk").await.is_err() {
-                    yield ChatStreamEvent::Error(super::ai_switch::DISABLED_MESSAGE.into());
-                    break;
+        // Polled after the request has returned, so it is kept in the scope it
+        // was started in: the switch it asks and the usage it records are that
+        // site's.
+        Ok(Box::pin(crate::tenant_scope::scoped_stream(
+            async_stream::stream! {
+                use tokio_stream::StreamExt;
+                let mut events = events;
+                let feature = caller.feature(AiOperationType::Chat);
+                let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+                heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                heartbeat.tick().await;
+                loop {
+                    let event = tokio::select! {
+                        event = events.next() => match event { Some(event) => Some(event), None => break },
+                        _ = heartbeat.tick() => None,
+                    };
+                    if switch.check(Some(feature), "chat_stream_chunk").await.is_err() {
+                        yield ChatStreamEvent::Error(super::ai_switch::DISABLED_MESSAGE.into());
+                        break;
+                    }
+                    let Some(event) = event else { continue };
+                    if let ChatStreamEvent::Done { prompt_tokens, completion_tokens, total_tokens } = &event {
+                        record_call(
+                            &budgets,
+                            &db,
+                            &caller,
+                            &provider_id,
+                            &model,
+                            AiOperationType::Chat,
+                            &model,
+                            (*prompt_tokens, *completion_tokens, *total_tokens),
+                            started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                            trace.clone(),
+                        )
+                        .await;
+                    }
+                    yield event;
                 }
-                let Some(event) = event else { continue };
-                if let ChatStreamEvent::Done { prompt_tokens, completion_tokens, total_tokens } = &event {
-                    record_call(
-                        &budgets,
-                        &db,
-                        &caller,
-                        &provider_id,
-                        &model,
-                        AiOperationType::Chat,
-                        &model,
-                        (*prompt_tokens, *completion_tokens, *total_tokens),
-                        started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                        trace.clone(),
-                    )
-                    .await;
-                }
-                yield event;
-            }
-        }))
+            },
+        )))
     }
 
     /// Generate an embedding vector for `text` using the configured
@@ -2197,7 +2296,7 @@ impl AiProviderService {
         let base_url = config.base_url.clone();
         let protocol = config.protocol;
         let result = self
-            .circuit_breaker
+            .circuit_breaker()
             .call(|| async {
                 match protocol {
                     ProviderProtocol::OpenAiCompatible => {

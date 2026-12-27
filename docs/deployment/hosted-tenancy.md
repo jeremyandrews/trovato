@@ -149,6 +149,7 @@ What each cache, Redis key family, plugin storage call and job is:
 | Item embeddings and similarity search (`item_embeddings`) | per site (part 6) |
 | Search statistics (`search_query_daily`, `search_daily`) | per site; the main site's are its own (part 6) |
 | AI assistant conversations (`ai_conversation`) | per site (part 6) |
+| AI providers, keys, budgets, chat, assistant, profile and switch; `ai_usage_log` | per site, no fallback to the network (B607) |
 | Static search index (Pagefind bundle) | off in `host` mode: not built, not served (part 6) |
 | Plugin `variables` | per site, falling back to the network's value |
 | Plugin `cache-api` | per site |
@@ -282,7 +283,7 @@ What to do with a site on the report:
 
 Still shared between sites today (accounts and sessions are each site's own
 since BG56): the grants the network's `anonymous user` and `authenticated
-user` roles hold that no site role may (`use ai`), the network's item types, text formats, shared
+user` roles hold that no site role may, the network's item types, text formats, shared
 gathers, categories (`tags`, `topics`) and workflow stages (every site reads
 them), the network's group types, search settings, languages and
 translations and the cron cycle itself. The
@@ -640,9 +641,11 @@ other until a grant is taken from one of them. Taking `access content` from
 both closes the site's published items to everyone who holds no role
 granting it on that site (its members with `owner`, `author` or `moderator`
 still read them; nothing changes on any other site). Network only
-permissions, `use ai` for one, are never a site role's: the network's two
+permissions are never a site role's: the network's two
 roles keep granting them on every site. Roles assigned to an account network
-wide keep applying on every site.
+wide keep applying on every site. The three AI permissions (`use ai`,
+`configure ai`, `view ai usage`) are the exception both ways: only the site's
+own roles give them on a site ([AI on a site](#ai-on-a-site)).
 
 A site may add its own roles, and add permissions to any of its roles:
 
@@ -704,6 +707,45 @@ A change shows at once and reaches no other site. Registration, SMTP, the
 session cookie, maintenance mode, the update check, audit handling, items per
 page, view counting and `robots.txt` stay the network's, on the main site's
 own settings page.
+
+## AI on a site
+
+Each site pays for its own AI. A hosted site has none until its owner adds a
+provider with a key, on the site's own host under **Extend, AI providers**
+(`/admin/system/ai-providers`). The network's providers, keys and budgets never
+serve a site.
+
+**The operator, once, before any site can store a key:**
+
+1. Make a key with `openssl rand -hex 32` and set it as `ENCRYPTION_KEY` in the
+   environment of every kernel process, the same on all of them.
+2. Back it up apart from the database. Without it the stored keys, and the two
+   step sign in secrets, cannot be opened again.
+3. Restart. Until then a site's provider form says that its network's operator
+   has to set this up.
+
+**The site's owner:**
+
+1. Add a provider: its address, which must be `https`, its models and its key.
+   The key is stored encrypted and never shown again but for its last four
+   characters. A site cannot name an environment variable: those are the
+   server's. A site's new provider serves every operation that has no default
+   yet; the defaults form below the list changes that.
+2. Choose who may use it, on the site's Permissions page. At first only the
+   site's administrators can. Tick `use ai` for a role to let its members spend
+   the key, and for `anonymous` to let visitors.
+3. Set limits and read what was used under **AI budgets**
+   (`/admin/system/ai-budgets`), which counts this site's calls alone.
+4. Turn it off, all of it or one feature, under **AI on and off**
+   (`/admin/system/ai`).
+
+`TROVATO_AI` and the network's own switch (`trovato ai off`, or the same page on
+the network host) still stop AI on every site, and no site can undo that. The AI
+gauges in the metrics describe the network's own providers. Removing a site
+removes its providers, keys and usage records.
+
+`trovato config export --site` and `import --site` carry a site's AI settings
+and never a key: after an import the owner enters the key again.
 
 ## A site's own tiles
 

@@ -17,7 +17,7 @@
         <li>
             <span class="badge badge--warning">{{ t(s="Off") }}</span>
             {% if n.all %}<strong>{{ t(s="All AI is off.") }}</strong>{% else %}<strong>{{ t(s="Off:") }} {% for f in n.features %}{{ t(s=f) }}{% if not loop.last %}, {% endif %}{% endfor %}</strong>{% endif %}
-            {% if n.level == "operator" %}{{ t(s="Set by the server's TROVATO_AI setting.") }}{% elif n.level == "emergency" %}{{ t(s="Set for the whole site.") }}{% else %}{{ t(s="Set feature by feature.") }}{% endif %}
+            {% if n.level == "operator" %}{{ t(s="Set by the server's TROVATO_AI setting.") }}{% elif n.level == "network" %}{{ t(s="Set by the network this site belongs to.") }}{% elif n.level == "emergency" %}{{ t(s="Set for the whole site.") }}{% else %}{{ t(s="Set feature by feature.") }}{% endif %}
             {% if n.level != "operator" and n.changed_by %}{{ t(s="Who:") }} {{ n.changed_by }}.{% endif %}
             {% if n.changed_at_utc %}{{ t(s="When:") }} <time datetime="{{ n.changed_at_utc }}">{{ n.changed_at_local }}</time>.{% endif %}
             {% if n.level != "operator" and n.reason %}{{ t(s="Why:") }} {{ n.reason }}{% endif %}
@@ -31,6 +31,8 @@
     <h2 id="ai-switch-all-heading">{{ t(s="All AI") }}</h2>
     {% if operator_all %}
     <p class="ai-switch-operator">{{ t(s="All AI is turned off where this site is deployed, by the server's TROVATO_AI setting, so it cannot be turned on here. To turn it on, change TROVATO_AI to on (or remove it) on every server and restart them.") }}</p>
+    {% elif network_all %}
+    <p class="ai-switch-network">{{ t(s="All AI is turned off by the network this site belongs to, so it cannot be turned on here.") }}</p>
     {% elif unknown %}
     <p class="ai-switch-unknown">{{ t(s="The AI switch setting could not be read, so every AI feature is refused until it can be. Nothing can be turned on or off here until then; see the system log.") }}</p>
     {% elif emergency %}
@@ -45,7 +47,7 @@
 
 <section class="admin-card ai-switch-features" aria-labelledby="ai-switch-features-heading">
     <h2 id="ai-switch-features-heading">{{ t(s="One feature at a time") }}</h2>
-    {% if emergency and not operator_all %}<p>{{ t(s="All AI is off, so every feature is off whatever its own switch says. A feature switched off here stays off when all AI is turned back on.") }}</p>{% endif %}
+    {% if emergency and not operator_all and not network_all %}<p>{{ t(s="All AI is off, so every feature is off whatever its own switch says. A feature switched off here stays off when all AI is turned back on.") }}</p>{% endif %}
     <ul class="ai-switch-features__list">
         {% for f in features %}
         <li class="ai-switch-feature" id="feature-{{ f.name }}">
@@ -58,6 +60,8 @@
             <p>{{ t(s=f.description) }}</p>
             {% if f.state == "operator" %}
             <p class="ai-switch-operator">{{ t(s="Turned off where this site is deployed, by the server's TROVATO_AI setting. It cannot be turned on here.") }}</p>
+            {% elif f.state == "network" %}
+            <p class="ai-switch-network">{{ t(s="Turned off by the network this site belongs to. It cannot be turned on here.") }}</p>
             {% elif f.state == "unknown" %}
             {% else %}
             {{ f.form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
@@ -84,6 +88,6 @@
     {% else %}
     <p>{{ t(s="The switch has not been changed yet.") }}</p>
     {% endif %}
-    <p><a href="/admin/reports/log?type=ai_switch">{{ t(s="All switch changes in the system log") }}</a></p>
+    {% if log_here %}<p><a href="/admin/reports/log?type=ai_switch">{{ t(s="All switch changes in the system log") }}</a></p>{% endif %}
 </section>
 {% endblock content %}

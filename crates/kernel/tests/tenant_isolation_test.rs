@@ -7564,8 +7564,8 @@ fn a_sites_own_role_is_its_own_and_never_a_network_role() {
 /// assigned on a site (by the service or by a raw row), a member holds at
 /// least one role, a site role never takes over a network role holding its
 /// storage name, a config import naming a site role's id is refused before
-/// it moves anything, `use ai` (which a text format named `ai` would share)
-/// is never a site permission, and the uncached permission loader reads the
+/// it moves anything, a permission of the network's (`run cron`) is never a
+/// site permission, and the uncached permission loader reads the
 /// same site assignments as the cached one.
 #[test]
 fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
@@ -7653,12 +7653,12 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
             failures.push("the network role became A's".into());
         }
 
-        // `use ai` is never a site permission.
-        if site_roles::add_role(&app.db, &machine_a, site_roles::AUTHOR, &["use ai"])
+        // A permission of the network's is never a site permission.
+        if site_roles::add_role(&app.db, &machine_a, site_roles::AUTHOR, &["run cron"])
             .await
             .is_ok()
         {
-            failures.push("a site role was granted use ai".into());
+            failures.push("a site role was granted run cron".into());
         }
 
         // A config import naming a site role's id moves nothing onto it.
@@ -8862,7 +8862,8 @@ fn a_site_format_named_like_a_network_permission_grants_nothing() {
             problems.iter().any(|(field, _)| *field == "format"),
             "a site format named `ai` was accepted: {problems:?}"
         );
-        // Even stored by hand, the permission stays the network's.
+        // Even stored by hand, it is not granted by the kernel's `use ai`,
+        // which a site may give its roles (B607).
         sqlx::query(
             "INSERT INTO site_text_format (tenant_id, format, name, filter, created, changed) \
              VALUES ($1, 'ai', 'x', 'escape', 1, 1)",
@@ -8873,11 +8874,24 @@ fn a_site_format_named_like_a_network_permission_grants_nothing() {
         .expect("store the format by hand");
         text_format::changed(&app.db).await;
         let machine = machine_name_of(app, tenant_a).await;
-        assert!(
-            site_roles::add_role(&app.db, &machine, "sneaky", &["use ai"])
+        site_roles::add_role(&app.db, &machine, "sneaky", &["use ai"])
+            .await
+            .expect("a site gives its own role `use ai`");
+        let sneaky = account(app, "sneaky").await;
+        member_of(app, tenant_a, &sneaky, &["sneaky"]).await;
+        let held = tenant_scope::scope(scope_of(tenant_a), async {
+            app.state
+                .permissions()
+                .load_user_permissions(&sneaky)
                 .await
-                .is_err(),
-            "a site role held the network only `use ai`"
+                .expect("the member's permissions")
+        })
+        .await;
+        assert!(held.contains("use ai"), "{held:?}");
+        let of_format = text_format::permission_for("ai").expect("a permission");
+        assert!(
+            !held.contains(of_format.as_str()),
+            "`use ai` granted the format named `ai`: {held:?}"
         );
         sqlx::query("DELETE FROM site_text_format WHERE tenant_id = $1")
             .bind(tenant_a)
