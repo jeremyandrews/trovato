@@ -1316,7 +1316,9 @@ impl ItemService {
             }
             _ => None,
         };
-        crate::tenant_scope::for_job(site, self.run_write_tap(tap, input, user)).await
+        // Boxed: every item write waits on this, and a scope around the handlers
+        // held inline makes each of those futures too large for a worker's stack.
+        crate::tenant_scope::for_job(site, Box::pin(self.run_write_tap(tap, input, user))).await
     }
 
     /// The hosted site item `id` belongs to; `None` for the network's own and
