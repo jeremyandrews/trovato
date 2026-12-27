@@ -439,6 +439,13 @@ async fn chat_config_page(State(state): State<AppState>, session: Session) -> Re
         Err(redirect) => return redirect,
     };
 
+    if let Some(page) =
+        super::admin_ai_provider::no_provider_page(&state, &user, "AI Chat Configuration", PATH)
+            .await
+    {
+        return page;
+    }
+
     let config = match state.ai_chat().load_config().await {
         Ok(c) => c,
         Err(e) => {

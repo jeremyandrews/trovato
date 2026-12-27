@@ -4,6 +4,7 @@ import Trovato.Schema
 import Trovato.EdgeCacheJson
 import Trovato.GatherPagingJson
 import Trovato.PermissionsJson
+import Trovato.StagePublishJson
 
 /-!
 # `trovato_spec`: the model as an oracle
@@ -30,6 +31,10 @@ filter case and writes the row `Trovato.FieldFilter.filter_gather_row` leaves
 principal, role grants and access facts and writes the decision of
 `Trovato.Access.decide`, the access rule asking the permission model
 (`Trovato.PermissionsJson`, B400c).
+
+`trovato_spec --publish` reads a stage publish snapshot and a resolution per
+line and writes the plan of `Trovato.StagePublish.plan_publish`
+(`Trovato.StagePublishJson`, B400f).
 
 `trovato_spec --schema` prints `Trovato.Schema.schema` instead.
 
@@ -80,6 +85,9 @@ def main (args : List String) : IO UInt32 := do
   | ["--edge-cache"] =>
     loop Trovato.EdgeCacheJson.answer (← IO.getStdin) (← IO.getStdout)
     return 0
+  | ["--publish"] =>
+    loop Trovato.StagePublishJson.answer (← IO.getStdin) (← IO.getStdout)
+    return 0
   | _ =>
-    IO.eprintln "usage: trovato_spec [--schema | --echo | --edge-cache | --paging | --fields | --permissions | --access-principal]  (facts on stdin, one JSON object a line)"
+    IO.eprintln "usage: trovato_spec [--schema | --echo | --edge-cache | --paging | --fields | --permissions | --access-principal | --publish]  (facts on stdin, one JSON object a line)"
     return 2

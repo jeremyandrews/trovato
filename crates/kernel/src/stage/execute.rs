@@ -24,8 +24,8 @@ use uuid::Uuid;
 use super::PublishPhase;
 use super::plan::{
     Deletion, LiveAlias, LiveConfig, LiveCurrent, LiveItem, LiveMenuLink, OtherStageTouch,
-    OtherTouch, PendingRevision, PublishSnapshot, PublishStep, StagedAlias, StagedConfig,
-    StagedItem, StagedMenuLink, item_of_path, item_paths,
+    OtherTouch, ParentLink, PendingRevision, PublishSnapshot, PublishStep, StagedAlias,
+    StagedConfig, StagedItem, StagedMenuLink, item_of_path, item_paths,
 };
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -178,6 +178,31 @@ pub(crate) async fn load_snapshot(
             path: r.get("path"),
             parent: r.get("parent_id"),
             tenant: Some(r.get("tenant_id")),
+        })
+        .collect();
+
+    // The links above those that are not on the stage, held so that none
+    // leaves Live, or is hung elsewhere, under the publish.
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "WITH RECURSIVE above(id) AS ( \
+           SELECT parent_id FROM menu_link WHERE stage_id = $1 AND parent_id IS NOT NULL \
+           UNION SELECT m.parent_id FROM menu_link m JOIN above a ON m.id = a.id \
+           WHERE m.parent_id IS NOT NULL) \
+         SELECT m.id, m.parent_id, m.stage_id, m.title FROM menu_link m \
+         WHERE m.id IN (SELECT id FROM above) AND m.stage_id <> $1 ORDER BY m.id{}",
+        for_share(lock)
+    )))
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the links above the stage's menu links")?;
+    snapshot.parents = rows
+        .iter()
+        .map(|r| ParentLink {
+            id: r.get("id"),
+            parent: r.get("parent_id"),
+            live: r.get::<Uuid, _>("stage_id") == target,
+            title: r.get("title"),
         })
         .collect();
 
@@ -457,6 +482,7 @@ async fn load_live(
                 label: r.get("label"),
                 changed: r.get("changed"),
                 item: r.get("item"),
+                tenant: Some(r.get("tenant_id")),
             }));
     }
 

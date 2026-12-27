@@ -227,6 +227,9 @@ pub enum ConflictCode {
     LiveModified,
     /// It points at something that will not be on Live.
     MissingTarget,
+    /// The deletion of an item a skipped Live alias or menu link leads to
+    /// (B400f).
+    NeededBySkipped,
 }
 
 /// One conflict, in words.
@@ -251,7 +254,8 @@ pub struct ReviewConflict {
     pub live_changed_by: Option<String>,
     /// When it was staged (live modified).
     pub staged_at: Option<i64>,
-    /// What it points at (missing target).
+    /// What it points at (missing target), or the skipped aliases and menu
+    /// links that lead to it, by label (needed by skipped).
     pub target: Option<String>,
     /// What the resolution reviewed chooses: `None` under Cancel.
     pub choice: Option<Resolution>,
@@ -269,6 +273,9 @@ pub enum HeldReason {
     Skipped,
     /// What it points at will not be on Live.
     MissingTarget,
+    /// The deletion of an item a skipped Live alias or menu link leads to
+    /// (B400f).
+    NeededBySkipped,
     /// It depends on a skipped entity (its item, alias or parent link).
     DependsOnSkipped,
     /// The resolution is Cancel and there are conflicts: nothing publishes.
@@ -898,6 +905,7 @@ pub fn canonical_snapshot(snapshot: &PublishSnapshot) -> PublishSnapshot {
     s.items.sort_by_key(|i| i.id);
     s.aliases.sort_by_key(|a| a.id);
     s.menu_links.sort_by_key(|l| l.id);
+    s.parents.sort_by_key(|l| l.id);
     by_json(&mut s.deletions);
     s.live.items.sort_by_key(|i| i.id);
     s.live.aliases.sort_by_key(|a| a.id);
@@ -972,6 +980,8 @@ struct Lookup<'a> {
     live: HashMap<Uuid, &'a LiveItem>,
     live_aliases_by_item: HashMap<Uuid, Vec<&'a LiveAlias>>,
     live_links_by_path: HashMap<&'a str, Vec<&'a LiveMenuLink>>,
+    /// The titles of the Live links above the staged ones.
+    live_parents: HashMap<Uuid, &'a str>,
 }
 
 impl<'a> Lookup<'a> {
@@ -990,6 +1000,12 @@ impl<'a> Lookup<'a> {
             live: snapshot.live.items.iter().map(|l| (l.id, l)).collect(),
             live_aliases_by_item: HashMap::new(),
             live_links_by_path: HashMap::new(),
+            live_parents: snapshot
+                .parents
+                .iter()
+                .filter(|l| l.live)
+                .map(|l| (l.id, l.title.as_str()))
+                .collect(),
         };
         for a in &snapshot.live.aliases {
             if let Some(item) = item_of_path(&a.source) {
@@ -1232,10 +1248,41 @@ pub fn build_review(
         .filter(|c| c.choice == Some(Resolution::Skip))
         .map(|c| c.entity_key.clone())
         .collect();
-    let missing: BTreeSet<String> = conflicts
+    let missing: BTreeMap<String, String> = plan
+        .conflicts()
         .iter()
-        .filter(|c| c.code == ConflictCode::MissingTarget)
-        .map(|c| c.entity_key.clone())
+        .filter_map(|c| match &c.conflict_type {
+            ConflictType::MissingTarget { target } => {
+                Some((format!("{}:{}", c.entity_type, c.entity_id), target.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    // The rows a deletion of the stage leaves, as the item they lead to stays.
+    let kept: BTreeSet<Uuid> = snapshot
+        .deletions
+        .iter()
+        .filter_map(|d| match d {
+            Deletion::Item { id, .. } if !steps.has(&PublishStep::DeleteItem { id: *id }) => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect();
+    let kept: BTreeMap<String, Uuid> = super::plan::rows_of_kept_items(snapshot, &kept)
+        .into_iter()
+        .map(|((entity, id), item)| (format!("{entity}:{id}"), item))
+        .collect();
+    let needed: Needed = plan
+        .conflicts()
+        .iter()
+        .filter_map(|c| match &c.conflict_type {
+            ConflictType::NeededBySkipped { rows } => Some((
+                format!("{}:{}", c.entity_type, c.entity_id),
+                (rows.first()?.clone(), needed_labels(rows, &lookup, details)),
+            )),
+            _ => None,
+        })
         .collect();
     let held_back = held_back(
         &items,
@@ -1245,6 +1292,9 @@ pub fn build_review(
         cancelled,
         &skipped,
         &missing,
+        &needed,
+        &kept,
+        &|target| target_label(target, &lookup, details),
     );
 
     let mut review = StageReview {
@@ -1469,20 +1519,81 @@ fn describe_conflict(
             };
         }
         ConflictType::MissingTarget { target } => {
+            let target = &target_label(target, lookup, details);
             conflict.code = ConflictCode::MissingTarget;
             conflict.target = Some(target.clone());
             conflict.skip_keeps = format!(
                 "It stays on this stage either way: {target} will not be on Live after this publish."
             );
+            conflict.overwrite_loses =
+                format!("Overwrite cannot publish it either: {target} is not there.");
+        }
+        ConflictType::NeededBySkipped { rows } => {
+            let labels = needed_labels(rows, lookup, details);
+            conflict.code = ConflictCode::NeededBySkipped;
+            conflict.skip_keeps =
+                format!("Skip keeps {quoted} on Live and the deletion on this stage.");
             conflict.overwrite_loses = format!(
-                "Overwrite cannot publish it either: Live would get a link to {target}, which is not there."
+                "Overwrite deletes it only when Overwrite is chosen for {labels} too; until then it stays on Live."
             );
+            conflict.target = Some(labels);
         }
     }
     conflict
 }
 
-/// Every entry that will not publish, and why.
+/// What a missing target is called: a path as it is, and a parent link
+/// (`menu_link:{id}`) by its title when it is on the stage or on Live.
+fn target_label(target: &str, lookup: &Lookup<'_>, details: &ReviewDetails) -> String {
+    let Some(id) = target
+        .strip_prefix(MENU_LINK)
+        .and_then(|rest| Uuid::parse_str(rest.strip_prefix(':')?).ok())
+    else {
+        return target.to_string();
+    };
+    let title = details
+        .menu_links
+        .get(&id)
+        .map(|(title, _)| title.as_str())
+        .or_else(|| lookup.live_parents.get(&id).copied());
+    match title {
+        Some(title) => format!("the parent link \u{201c}{title}\u{201d}"),
+        None => "its parent link".to_string(),
+    }
+}
+
+/// The skipped Live rows `rows` (`entity_type:entity_id`) by label, as a
+/// sentence names them.
+fn needed_labels(rows: &[String], lookup: &Lookup<'_>, details: &ReviewDetails) -> String {
+    let labels: Vec<String> = rows
+        .iter()
+        .map(|key| {
+            let (entity, id) = key.split_once(':').unwrap_or(("", key));
+            let id = Uuid::parse_str(id).ok();
+            let alias = || {
+                let of = |a: &&&LiveAlias| Some(a.id) == id;
+                lookup.live_aliases_by_item.values().flatten().find(of)
+            };
+            match entity {
+                URL_ALIAS => alias().map(|a| format!("the URL alias {}", a.alias)),
+                _ => id
+                    .and_then(|id| details.menu_links.get(&id))
+                    .map(|(t, _)| format!("the menu link \u{201c}{t}\u{201d}")),
+            }
+            .unwrap_or_else(|| key.clone())
+        })
+        .collect();
+    labels.join(" and ")
+}
+
+/// The item deletions skipped Live rows hold, by the item's conflict key: the
+/// conflict key of the first row, and the rows by label.
+type Needed = BTreeMap<String, (String, String)>;
+
+/// Every entry that will not publish, and why. `missing` is what each held
+/// reference points at, `kept` the item each Live row stays with, and `named`
+/// what a missing target is called.
+#[allow(clippy::too_many_arguments)] // One list per group of the review.
 fn held_back(
     items: &[ReviewItem],
     aliases: &[ReviewAlias],
@@ -1490,7 +1601,10 @@ fn held_back(
     deletions: &[ReviewDeletion],
     cancelled: bool,
     skipped: &BTreeSet<String>,
-    missing: &BTreeSet<String>,
+    missing: &BTreeMap<String, String>,
+    needed: &Needed,
+    kept: &BTreeMap<String, Uuid>,
+    named: &dyn Fn(&str) -> String,
 ) -> Vec<HeldBack> {
     let cancelled_detail = "The resolution is Cancel and there are conflicts: nothing publishes.";
     let mut held = Vec::new();
@@ -1498,6 +1612,14 @@ fn held_back(
         let own_key = format!("{ITEM}:{}", i.id);
         let (reason, detail) = if cancelled {
             (HeldReason::Cancelled, cancelled_detail.to_string())
+        } else if let Some((_, rows)) = needed.get(&own_key) {
+            (
+                HeldReason::NeededBySkipped,
+                format!(
+                    "\u{201c}{}\u{201d} is not deleted: Skip keeps {rows} on Live, leading to it.",
+                    i.title
+                ),
+            )
         } else if skipped.contains(&own_key) {
             (
                 HeldReason::Skipped,
@@ -1518,7 +1640,11 @@ fn held_back(
                 format!("\u{201c}{}\u{201d} does not publish.", i.title),
             )
         };
-        let waits_on = (reason == HeldReason::Skipped).then(|| own_key.clone());
+        let waits_on = match reason {
+            HeldReason::NeededBySkipped => needed.get(&own_key).map(|(row, _)| row.clone()),
+            HeldReason::Skipped => Some(own_key.clone()),
+            _ => None,
+        };
         held.push(HeldBack {
             waits_on,
             key: i.key.clone(),
@@ -1539,12 +1665,12 @@ fn held_back(
         let own_key = format!("{URL_ALIAS}:{}", a.alias);
         let (reason, detail) = if cancelled {
             (HeldReason::Cancelled, cancelled_detail.to_string())
-        } else if skipped.contains(&own_key) && !missing.contains(&own_key) {
+        } else if skipped.contains(&own_key) && !missing.contains_key(&own_key) {
             (
                 HeldReason::Skipped,
                 format!("The alias {} is skipped: it stays on this stage.", a.alias),
             )
-        } else if missing.contains(&own_key) {
+        } else if missing.contains_key(&own_key) {
             (
                 HeldReason::MissingTarget,
                 format!(
@@ -1567,7 +1693,7 @@ fn held_back(
             HeldReason::DependsOnSkipped => {
                 item_of_path(&a.source).map(|id| format!("{ITEM}:{id}"))
             }
-            HeldReason::Cancelled => None,
+            HeldReason::Cancelled | HeldReason::NeededBySkipped => None,
         };
         held.push(HeldBack {
             waits_on,
@@ -1590,12 +1716,17 @@ fn held_back(
         };
         let (reason, detail) = if cancelled {
             (HeldReason::Cancelled, cancelled_detail.to_string())
-        } else if missing.contains(&own_key) {
+        } else if let Some(target) = missing.get(&own_key) {
+            let verb = if *target == l.path {
+                "links to"
+            } else {
+                "hangs under"
+            };
             (
                 HeldReason::MissingTarget,
                 format!(
-                    "The menu link \u{201c}{label}\u{201d} links to {}, which will not be on Live.",
-                    l.path
+                    "The menu link \u{201c}{label}\u{201d} {verb} {}, which will not be on Live.",
+                    named(target)
                 ),
             )
         } else if skipped.contains(&own_key) {
@@ -1615,9 +1746,9 @@ fn held_back(
         };
         let waits_on = match reason {
             HeldReason::Skipped => Some(own_key.clone()),
-            HeldReason::MissingTarget => Some(l.path.clone()),
+            HeldReason::MissingTarget => missing.get(&own_key).cloned(),
             HeldReason::DependsOnSkipped => item_of_path(&l.path).map(|id| format!("{ITEM}:{id}")),
-            HeldReason::Cancelled => None,
+            HeldReason::Cancelled | HeldReason::NeededBySkipped => None,
         };
         held.push(HeldBack {
             waits_on,
@@ -1633,16 +1764,32 @@ fn held_back(
         .iter()
         .filter(|d| d.outcome == EntryOutcome::HeldBack && d.entity_type != ITEM)
     {
+        let own_key = format!("{}:{}", d.entity_type, d.entity_id);
         let (reason, detail) = if cancelled {
             (HeldReason::Cancelled, cancelled_detail.to_string())
+        } else if let Some(item) = kept.get(&own_key).filter(|_| !skipped.contains(&own_key)) {
+            let title = items
+                .iter()
+                .find(|i| i.id == *item)
+                .map_or_else(|| item.to_string(), |i| i.title.clone());
+            (
+                HeldReason::DependsOnSkipped,
+                format!(
+                    "{} is not deleted: it leads to \u{201c}{title}\u{201d}, which stays on Live.",
+                    d.label
+                ),
+            )
         } else {
             (
                 HeldReason::Skipped,
                 format!("The deletion of {} is not applied.", d.label),
             )
         };
-        let waits_on =
-            (reason == HeldReason::Skipped).then(|| format!("{}:{}", d.entity_type, d.entity_id));
+        let waits_on = match reason {
+            HeldReason::DependsOnSkipped => kept.get(&own_key).map(|item| format!("{ITEM}:{item}")),
+            HeldReason::Skipped => Some(own_key),
+            _ => None,
+        };
         held.push(HeldBack {
             waits_on,
             key: d.key.clone(),
@@ -1824,6 +1971,7 @@ pub fn render_text(review: &StageReview) -> String {
                 ConflictCode::CrossStage => "cross_stage",
                 ConflictCode::LiveModified => "live_modified",
                 ConflictCode::MissingTarget => "missing_target",
+                ConflictCode::NeededBySkipped => "needed_by_skipped",
             };
             let choice = match c.choice {
                 Some(Resolution::Skip) => "skip",
@@ -1901,6 +2049,114 @@ mod tests {
             plan_publish(&s, &resolution_from(&[], true)),
             PublishPlan::Cancelled { .. }
         ));
+    }
+
+    /// B400f: an item kept for a skipped alias says so, naming the alias,
+    /// wherever the review speaks of it, and is not called skipped.
+    #[test]
+    fn a_deletion_held_for_a_skipped_row_names_that_row() {
+        let (x, a) = (Uuid::from_u128(1), Uuid::from_u128(1500));
+        let snapshot = PublishSnapshot {
+            stage_id: Uuid::from_u128(99),
+            deletions: vec![
+                Deletion::Item {
+                    id: x,
+                    deleted_at: 20,
+                    base: None,
+                },
+                Deletion::UrlAlias {
+                    id: a,
+                    base: Some("v0".into()),
+                },
+            ],
+            live: LiveState {
+                items: vec![LiveItem {
+                    id: x,
+                    group: x,
+                    changed: 5,
+                    title: "Page".into(),
+                }],
+                aliases: vec![LiveAlias {
+                    id: a,
+                    alias: "/moved".into(),
+                    source: format!("/item/{x}"),
+                    tenant: None,
+                }],
+                rows: vec![crate::stage::plan::LiveRow {
+                    entity_type: URL_ALIAS.into(),
+                    id: a,
+                    version: "v1".into(),
+                    label: "/moved".into(),
+                    changed: 6,
+                    tenant: None,
+                    item: None,
+                }],
+                ..LiveState::default()
+            },
+            ..PublishSnapshot::default()
+        };
+        let resolution = resolution_from(&[format!("{ITEM}:{x}")], false);
+        let plan = plan_publish(&snapshot, &resolution);
+        let review = build_review(
+            snapshot.stage_id,
+            &snapshot,
+            &plan,
+            &resolution,
+            &ReviewDetails::default(),
+            true,
+            100,
+        );
+        let conflict = review
+            .conflicts
+            .iter()
+            .find(|c| c.entity_type == ITEM)
+            .unwrap();
+        assert_eq!(conflict.code, ConflictCode::NeededBySkipped);
+        assert_eq!(
+            conflict.skip_keeps,
+            "Skip keeps \u{201c}Page\u{201d} on Live and the deletion on this stage."
+        );
+        assert_eq!(
+            conflict.overwrite_loses,
+            "Overwrite deletes it only when Overwrite is chosen for the URL alias /moved too; until \
+             then it stays on Live."
+        );
+        let held = review
+            .held_back
+            .iter()
+            .find(|h| h.reason == HeldReason::NeededBySkipped)
+            .unwrap();
+        assert_eq!(
+            held.detail,
+            "\u{201c}Page\u{201d} is not deleted: Skip keeps the URL alias /moved on Live, \
+             leading to it."
+        );
+        assert_eq!(held.waits_on, Some(format!("{URL_ALIAS}:{a}")));
+        assert!(render_text(&review).contains("[needed_by_skipped]"));
+
+        // The item was edited on Live too: one decision says what Overwrite
+        // loses and what it still waits for, as one sentence.
+        let mut edited = snapshot.clone();
+        edited.live.items[0].changed = 25;
+        let review = build_review(
+            edited.stage_id,
+            &edited,
+            &plan_publish(&edited, &resolution),
+            &resolution,
+            &ReviewDetails::default(),
+            true,
+            100,
+        );
+        let decision = review
+            .decisions(&review.groups())
+            .into_iter()
+            .find(|d| d.conflict_key == format!("{ITEM}:{x}"))
+            .unwrap();
+        let loses = &decision.overwrite_loses;
+        assert!(
+            loses.contains("; deletes it only when") && !loses.contains(".;"),
+            "{loses}"
+        );
     }
 
     #[test]

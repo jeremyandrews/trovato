@@ -1489,6 +1489,18 @@ enum MenuProblem {
     Failed(anyhow::Error),
 }
 
+impl MenuProblem {
+    /// A failed write: the parent was moved while the form was saved, or the
+    /// database failed.
+    fn of_write(error: anyhow::Error) -> Self {
+        if crate::models::menu_link::ParentProblem::of_error(&error).is_some() {
+            Self::ParentGone
+        } else {
+            Self::Failed(error)
+        }
+    }
+}
+
 /// The write [`apply_menu`] makes, or why it made none.
 async fn save_menu_link(
     state: &AppState,
@@ -1550,7 +1562,8 @@ async fn save_menu_link(
         .map(|menu| menu.name.as_str())
         .find(|m| *m == menu)
         .ok_or(MenuProblem::ParentGone)?;
-    // A parent must be a link of the chosen menu, and neither the item's own
+    // A parent must be a link of the chosen menu, on Live or the item's stage
+    // (the only ones `menu_choices` reads), and neither the item's own
     // link nor one under it, which would make a cycle (the menu admin refuses
     // the same). An empty parent is the top of the menu.
     let own_subtree = current
@@ -1589,7 +1602,7 @@ async fn save_menu_link(
                 stage_id: Some(item.stage_id),
             })
             .await
-            .map_err(MenuProblem::Failed)?;
+            .map_err(MenuProblem::of_write)?;
         return Ok(());
     };
     if link.menu_name == menu
@@ -1610,7 +1623,7 @@ async fn save_menu_link(
             .menu_links()
             .move_to_menu(&subtree, menu)
             .await
-            .map_err(MenuProblem::Failed)?;
+            .map_err(MenuProblem::of_write)?;
     }
     state
         .menu_links()
@@ -1628,7 +1641,7 @@ async fn save_menu_link(
             },
         )
         .await
-        .map_err(MenuProblem::Failed)?;
+        .map_err(MenuProblem::of_write)?;
     Ok(())
 }
 

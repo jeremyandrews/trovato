@@ -265,8 +265,10 @@ code that only follows it.
   publish (`MissingTarget`): an item on another stage, an item that does not
   exist, or a staged item that is skipped. It is never moved, whatever the
   resolution, and stays on its stage. So does a staged menu link whose
-  staged parent stays on the stage: a child never reaches Live under a
-  parent that is not there. A path is read as an item reference in each form
+  parent will not be on Live, reported with the parent link as its target
+  (`menu_link:{id}`): a child never reaches Live under a parent that is not
+  there. The parent may be one that stays on the stage, one on another stage,
+  or, in data from before B400f, part of a loop. A path is read as an item reference in each form
   the item route accepts and the kernel could have written: `/item/` and the
   UUID hyphenated or simple, all lower case or all upper case.
 
@@ -279,6 +281,37 @@ code that only follows it.
   that path, and the staged menu links to it, on the stage, even when the
   same publish deletes the item it points at. Skip applies to every conflict
   reported, the held references included.
+- **Skip of a Live alias or menu link holds its item** (B400f). A stage may
+  delete an item and, separately, an alias or menu link that leads to it. When
+  the row was edited on Live since, it is a conflict of its own (section 14),
+  and an editor may Skip it while the item's deletion goes ahead. Deleting the
+  item removes every alias and menu link that leads to it, so the skipped row
+  went with it, whatever the review page promised: `cascade_of_deletions` left
+  out the staged rows a resolution skips and never looked at the Live ones.
+  Keeping the row alone would leave it leading to nothing, so the item's
+  deletion is held back instead, whatever its own resolution, and reported as
+  `NeededBySkipped` with the rows it is kept for. The item is then planned as
+  skipped: its pending revision, its staged aliases and menu links and the
+  links under those stay on the stage, and everything that leads to it on Live
+  stays there. "Leads to" is what the item's deletion would have removed: an
+  alias to it, a menu link to it, or a menu link to one of its aliases. The rule reads the recorded deletion of the item, so it
+  is the same whether that deletion was by revision or by time, and whether the
+  item was itself overwritten, skipped or not in conflict.
+- **A skipped deletion keeps the item whole** (B400f). An undo of a publish
+  that made a page records the deletion of the page, of its alias and of its
+  menu link, each on its own. Skipping the page used to leave the other two
+  running, so the page stayed without its address. Now every alias and menu
+  link an item's deletion would have taken stays while the item does, the ones
+  the stage deletes in records of their own among them and whatever was chosen
+  for those, and the review says which page each stays with
+  (`depends_on_skipped`). A row whose item the stage only edits is not one of
+  these: its deletion is a change of its own.
+- **Which links lead through an alias** (B400f). One path can be the alias of
+  two items, one per language. When one item is deleted and the alias of the
+  other is skipped, or its item is, a menu link with that path stays with the
+  one that stays. A link whose path is an item's own (`/item/{id}`) leads to
+  that item only: an alias spelled like it is never resolved, and a staged link
+  to an item never waits for one.
 - **Overwrite** publishes the entity: the last publish wins. Since B429 a
   `PerEntity` resolution that does not name a conflicted entity skips it
   (section 10); before, it overwrote it.
@@ -298,25 +331,79 @@ recorded, rather than being dropped unapplied. References from other stages are 
 stages: when one is published, its reference to the deleted item is held
 back as a missing target.
 
+**Menu parents, at every write** (B400f). A menu is a tree, and a link's parent
+is on Live or on the link's own stage, so a Live link's parent is on Live.
+Both rules are kept in the database, below every writer, by the deferred
+constraint trigger `menu_link_parent` (migration
+`20270101000854_menu_link_parent_rule`): what a transaction commits is checked,
+not what it passes through. A commit that hangs a link takes one advisory lock
+before it looks, so two saves that are each allowed by what they read cannot
+store a loop between them. That needs a commit to see what others committed, so
+the trigger refuses a link hung in a repeatable read or serializable
+transaction; the kernel writes menu links in none. What each writer does first is for the person:
+
+- the menu form, the item form and the menu tools refuse the parent at its
+  field (`menu_edit::check_link`, `item_form::save_menu_link`), and say the same
+  of a save the trigger refused;
+- a config import checks the tree the import leaves, following a chain out of
+  the files through the stored links, names the file, and saves the links of a
+  set in one transaction (`validate_menu_link_parents`, `save_menu_links`);
+- a publish holds back a link whose parent will not be on Live;
+- an undo puts a link back under its parent only when that is on Live or on the
+  undo's stage, else under the nearest link above it that is, else at the top
+  (`undo::nearest_parent`);
+- an item moved to another stage takes its link along and leaves the links
+  around it, so that link, and a link left behind under it, hang under their
+  nearest ancestor where they may, else at the top (`MenuLink::rehang_in`).
+
+Nothing stored is changed. A loop or a parent on another stage from before
+stays as it is, its links can be edited, and a write that moves one of them has
+to end where the rule allows.
+
 **Order.** Steps run config, categories, items, dependents. Within items:
 moves, then deletes. Within dependents: deletes, then alias moves, then menu
 link moves (parents before children), then discarded records, so a moved
 alias never collides with a Live alias the same publish deletes. Each step's reference is satisfied by
 Live plus the steps before it.
 
-**Guarantees, held by property tests** (`stage/plan_tests.rs`, `proptest`
+**Guarantees, held by property tests** (`stage/plan.rs`, `proptest`
 over random snapshots and resolutions; run at 10,000 cases each):
 
 1. steps run in phase order and each step's reference is on Live or put
    there by an earlier step;
 2. Cancel with any conflict yields no steps, and only Cancel cancels;
-3. a skipped entity and its dependents appear in no step;
+3. a skipped entity and its dependents appear in no step, a skipped Live
+   alias or menu link included, whatever deletes it; what a skipped Live row
+   leads to stays on Live, and an item deletion is held for that reason only
+   when a skipped row needs it; an item that stays though the stage deletes it
+   keeps every alias and menu link its deletion would have taken; and a staged
+   menu link moves only under a parent on Live, and one that stays is skipped,
+   depends on something skipped or is reported (B400f);
 4. every entity touched by another stage or changed on Live after staging
    is reported (checked against an independent oracle);
 5. every step names an entity of the stage: a staged row, a deletion it
    recorded, or a reference to an item the same plan deletes;
-6. the published state has no dangling reference the publish made;
+6. the published state has no dangling reference the publish made (an alias
+   deletion recorded without its page's is an exception: a menu link through that
+   alias stays, as when an alias is deleted by hand);
 7. a snapshot survives a JSON round trip and plans the same.
+
+**And proven** (B400f). `verification/` holds a Lean model of `plan_publish`,
+function for function, and of what its steps write, and proves 1 to 6 for every
+snapshot and resolution, not for the ones a test happens to draw. The theorems
+are in `verification/Trovato/StagePublishTheorems.lean` (Cancel, Skip, the
+conflicts, containment) and `verification/Trovato/StagePublishReferences.lean`
+(reference order, nothing left dangling, the menu still a tree), and
+`verification/Trovato/Main.lean` joins them with the access rule: a publish
+shows a viewer nothing that the access decision does not grant on the stage an
+item is then on. Where a proof starts from a database, it assumes what the code
+above enforces: the snapshot `load_snapshot` reads under its locks, and the menu
+rules of the trigger `menu_link_parent`.
+`stage_publish_lean_differential_test` holds the Rust to the model on generated
+snapshots, 20,000 on every pull request and a million every night.
+[verification/README.md](../../verification/README.md#publishing-a-stage-b400f)
+lists the theorems. A change to `plan.rs` changes the model with it, or that
+test fails.
 
 **What did not change.** The counts (`items_published` is the items moved,
 `items_deleted` the items deleted, `dependents_published` the aliases and
@@ -345,14 +432,15 @@ resolution, and describes it (`stage/review.rs`, all of it serde):
   deletion listing the Live aliases and menu links it takes with it (from the
   plan's dependent delete steps);
 - conflicts, each with a stable `code` (`cross_stage`, `live_modified`,
-  `missing_target`), the `entity_key` an Overwrite names (`type:id`, as
+  `missing_target`, `needed_by_skipped`), the `entity_key` an Overwrite names (`type:id`, as
   `ConflictResolution` reads it), a label, the other stage by name only when
   the viewer holds `use stages` (otherwise "another stage"), when Live
   changed and who changed it when its current revision records the author,
   and two sentences: what Skip keeps and what Overwrite loses ("Overwrite
   replaces the Live edit Anna made on 1 December.");
 - held back: every entry that will not publish, and why (`skipped`,
-  `missing_target`, `depends_on_skipped`, or `cancelled`);
+  `missing_target`, `needed_by_skipped`, `depends_on_skipped`, or
+  `cancelled`);
 - counts, and a `fingerprint`.
 
 Every entry carries a `key` (`item:{id}`, `url_alias:{id}`,
@@ -771,7 +859,9 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   for, is refused with a sentence before anything is written. The review of
   that stage is the ordinary review: a Live save since the publish is a
   `live_modified` conflict, Skip by default. A link whose parent is restored
-  after it is put under that parent once the parent is back. The stage is
+  after it is put under that parent once the parent is back, and one whose
+  parent is on another stage hangs under the nearest link above that it may
+  (section 9). The stage is
   built with a digest of what it holds (`stage_publish.undo_stage_digest`);
   until its undo, a direct publish of it and a discard from it are refused,
   and the undo is refused when the digest no longer matches.
@@ -785,7 +875,8 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   delete itself, as it was. `Deletion::UrlAlias` and `Deletion::MenuLink`
   may carry `base` too (`stage_deletion.base_version`), with the current
   versions in `LiveState::rows`: a row whose version differs is a
-  `live_modified` conflict of its own, and Skip keeps it. Without a base a
+  `live_modified` conflict of its own, and Skip keeps it, with the item it
+  leads to when the stage deletes that item (section 9, B400f). Without a base a
   deletion is decided as before, and serializes as before. The properties
   `every_live_modified_item_has_a_cause`, `every_live_modified_row_has_a_cause`
   and `a_changed_row_goes_only_by_an_overwrite`, with the existing conflict

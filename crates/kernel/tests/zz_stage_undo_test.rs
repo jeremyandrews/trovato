@@ -2005,3 +2005,206 @@ fn the_cli_undoes_a_publish_and_prunes_old_records() {
         assert_eq!(gone, 0);
     });
 }
+
+/// A page the publish made, with an alias and a menu link through that alias
+/// it made too. The alias or the link is edited on Live since, and the undo
+/// is asked to Overwrite the page and Skip the edited row. Deleting the page
+/// would take that row with it, so the page's deletion is held back too:
+/// the row the editor skipped stays as it was edited, the page it leads to
+/// stays, and the review says so. The alias a kept link goes through stays
+/// with it, though nobody changed it.
+#[test]
+fn a_skipped_alias_or_menu_link_holds_the_deletion_of_its_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b400fsk").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+
+        for edited in ["url_alias", "menu_link"] {
+            let stage = create_stage(&app.db, &owned, "b400fsk").await;
+            let item = insert_item(&app.db, stage.id, author, "B400f page", at).await;
+            let path = format!("/b400f-{edited}-{tag}");
+            let alias = insert_alias(&app.db, stage.id, &format!("/item/{item}"), &path).await;
+            let link = insert_link(&app.db, stage.id, &path, "B400f link").await;
+            let published = owned.publish(publish(app, &cookies, stage.id).await);
+
+            let later = format!("{path}-later");
+            let (sql, value, id) = if edited == "url_alias" {
+                (
+                    "UPDATE url_alias SET alias = $1 WHERE id = $2",
+                    later.as_str(),
+                    alias,
+                )
+            } else {
+                (
+                    "UPDATE menu_link SET title = $1 WHERE id = $2",
+                    "B400f edited",
+                    link,
+                )
+            };
+            sqlx::query(sql)
+                .bind(value)
+                .bind(id)
+                .execute(&app.db)
+                .await
+                .unwrap();
+
+            let item_key = format!("item:{item}");
+            let row_key = format!("{edited}:{id}");
+            let chosen = vec![item_key.clone()];
+            let review = undo_review(app, &cookies, published, &chosen).await;
+            let conflict = conflict_on(&review, &row_key)
+                .unwrap_or_else(|| panic!("the edit of {row_key} is a conflict: {review}"));
+            assert_eq!(conflict["choice"], "skip", "{conflict}");
+
+            undo_with(app, &owned, &cookies, published, &chosen).await;
+            if edited == "url_alias" {
+                assert_eq!(
+                    live_alias(&app.db, alias).await,
+                    Some(later),
+                    "Skip keeps the alias"
+                );
+            } else {
+                assert_eq!(
+                    live_link(&app.db, link).await.as_deref(),
+                    Some("B400f edited"),
+                    "Skip keeps the menu link"
+                );
+                assert_eq!(
+                    live_alias(&app.db, alias).await,
+                    Some(path),
+                    "the alias the kept link goes through stays"
+                );
+            }
+            assert!(
+                current_title(&app.db, item).await.is_some(),
+                "the page the kept {edited} leads to stays"
+            );
+            let said =
+                review["conflicts"].as_array().unwrap().iter().find(|c| {
+                    c["entity_key"] == item_key.as_str() && c["code"] == "needed_by_skipped"
+                });
+            assert!(
+                said.is_some(),
+                "the review says the page's deletion is held: {review}"
+            );
+        }
+    });
+}
+
+/// Skipping an item's deletion keeps its alias and menu link too, though the
+/// undo's stage recorded their deletions separately (B400f, Jeremy's rule 3):
+/// a publish made a page, its alias and its menu link, the page was edited on
+/// Live since, and the undo skips the page.
+#[test]
+fn skipping_a_pages_deletion_keeps_its_alias_and_menu_link() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b400fpg").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+        let stage = create_stage(&app.db, &owned, "b400fpg").await;
+        let item = insert_item(&app.db, stage.id, author, "B400f page", at).await;
+        let path = format!("/b400f-kept-{tag}");
+        let source = format!("/item/{item}");
+        let alias = insert_alias(&app.db, stage.id, &source, &path).await;
+        let link = insert_link(&app.db, stage.id, &source, "B400f link").await;
+        let through = insert_link(&app.db, stage.id, &path, "B400f through").await;
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        add_revision(
+            &app.db,
+            item,
+            author,
+            "B400f edited",
+            "B400f edited",
+            at + 700,
+        )
+        .await;
+
+        let review = undo_review(app, &cookies, published, &[]).await;
+        assert!(
+            conflict_on(&review, &format!("item:{item}")).is_some(),
+            "the edited page is a conflict: {review}"
+        );
+        undo_with(app, &owned, &cookies, published, &[]).await;
+        assert_eq!(
+            current_title(&app.db, item).await.as_deref(),
+            Some("B400f edited"),
+            "Skip keeps the page"
+        );
+        assert_eq!(
+            live_alias(&app.db, alias).await,
+            Some(path),
+            "and its alias"
+        );
+        for (id, title) in [(link, "B400f link"), (through, "B400f through")] {
+            assert_eq!(
+                live_link(&app.db, id).await.as_deref(),
+                Some(title),
+                "and its menu links"
+            );
+        }
+        // The review says why each of them stays.
+        let held = review["held_back"].as_array().unwrap();
+        for key in [
+            format!("deletion:url_alias:{alias}"),
+            format!("deletion:menu_link:{link}"),
+            format!("deletion:menu_link:{through}"),
+        ] {
+            let entry = held.iter().find(|h| h["key"] == key.as_str());
+            assert_eq!(
+                entry.map(|h| &h["reason"]),
+                Some(&serde_json::json!("depends_on_skipped")),
+                "{key}: {review}"
+            );
+        }
+    });
+}
+
+/// An undo puts a menu link back under its parent only when that parent is on
+/// Live or on the undo's own stage (B400f, Jeremy's rule 2). Here the parent
+/// is on a second undo's stage: the link comes back at the top level, never on
+/// Live under a parent Live does not have.
+#[test]
+fn a_link_does_not_come_back_under_a_parent_on_another_stage() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let a = create_stage(&app.db, &owned, "b400fpa").await;
+        let parent = insert_link(&app.db, a.id, &format!("/b400f-p-{tag}"), "B400f parent").await;
+        let publish_a = owned.publish(publish(app, &cookies, a.id).await);
+        let b = create_stage(&app.db, &owned, "b400fpb").await;
+        let child = insert_link(&app.db, b.id, &format!("/b400f-c-{tag}"), "B400f child").await;
+        sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
+            .bind(parent)
+            .bind(child)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let publish_b = owned.publish(publish(app, &cookies, b.id).await);
+        // Undo both, the child first; prepare the undo of the parent's undo
+        // without carrying it out; and undo the child's undo.
+        let undo_b = owned.publish(undo_clean(app, &cookies, publish_b).await);
+        let undo_a = owned.publish(undo_clean(app, &cookies, publish_a).await);
+        undo_review(app, &cookies, undo_a, &[]).await;
+        owned.publish(undo_clean(app, &cookies, undo_b).await);
+        let row: (Option<Uuid>, Uuid) =
+            sqlx::query_as("SELECT parent_id, stage_id FROM menu_link WHERE id = $1")
+                .bind(child)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            (None, LIVE_STAGE_ID),
+            "the child is on Live, at the top"
+        );
+    });
+}

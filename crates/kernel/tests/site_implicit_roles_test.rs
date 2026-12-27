@@ -25,8 +25,8 @@ use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::models::role::is_network_only;
 use trovato_kernel::models::role::well_known::{ANONYMOUS_ROLE_ID, AUTHENTICATED_ROLE_ID};
+use trovato_kernel::models::role::{copied_to_new_sites, is_network_only};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItem, Role, User};
@@ -439,7 +439,7 @@ async fn site_holdable_grants_of(app: &TestApp, role: Uuid) -> BTreeSet<String> 
         .await
         .expect("read the network role's grants")
         .into_iter()
-        .filter(|p| !is_network_only(p))
+        .filter(|p| copied_to_new_sites(p))
         .collect()
 }
 
@@ -733,8 +733,8 @@ fn a_network_role_holding_an_implicit_roles_name_stops_the_site() {
     });
 }
 
-/// The database's rule for what a seeded site role may hold is the kernel's
-/// (`is_network_only`): for every network only permission, every format a
+/// The database's rule for what a new site's roles are given from the
+/// network's is the kernel's (`copied_to_new_sites`): for every network only permission, every format a
 /// site role may use, every permission a role holds now, and a few others.
 #[test]
 fn the_database_and_the_kernel_agree_on_what_a_site_role_may_hold() {
@@ -772,7 +772,7 @@ fn the_database_and_the_kernel_agree_on_what_a_site_role_may_hold() {
         assert_eq!(answers.len(), permissions.len());
         let disagree: Vec<&(String, bool)> = answers
             .iter()
-            .filter(|(p, may)| *may == is_network_only(p))
+            .filter(|(p, may)| *may != copied_to_new_sites(p))
             .collect();
         assert!(
             disagree.is_empty(),
@@ -960,18 +960,18 @@ fn a_network_only_grant_of_the_networks_authenticated_role_holds_on_a_site() {
         let app = host_app();
         NETWORK_ROLES.hold().await;
         let owner = account(app, "owner").await;
-        let user = account(app, "aiuser").await;
-        let (_host, one, machine) = seed_site(app, "bg52b-ai", owner.id).await;
-        assert!(is_network_only("use ai"), "premise: use ai is network only");
-        let added = Role::add_permission(&app.db, AUTHENTICATED_ROLE_ID, "use ai")
+        let user = account(app, "cronuser").await;
+        let (_host, one, machine) = seed_site(app, "bg52b-cron", owner.id).await;
+        assert!(is_network_only("run cron"), "premise: it is network only");
+        let added = Role::add_permission(&app.db, AUTHENTICATED_ROLE_ID, "run cron")
             .await
-            .expect("grant use ai to the network's authenticated user");
+            .expect("grant run cron to the network's authenticated user");
         if added {
             let db = app.db.clone();
             let state = app.state.clone();
             defer_cleanup(move || async move {
                 let _ = sqlx::query(
-                    "DELETE FROM role_permissions WHERE role_id = $1 AND permission = 'use ai'",
+                    "DELETE FROM role_permissions WHERE role_id = $1 AND permission = 'run cron'",
                 )
                 .bind(AUTHENTICATED_ROLE_ID)
                 .execute(&db)
@@ -982,11 +982,11 @@ fn a_network_only_grant_of_the_networks_authenticated_role_holds_on_a_site() {
         app.state.permissions().invalidate_all();
 
         assert!(
-            permissions_on(app, one, &user).await.contains("use ai"),
-            "use ai from the network's authenticated user on the site"
+            permissions_on(app, one, &user).await.contains("run cron"),
+            "run cron from the network's authenticated user on the site"
         );
         assert!(
-            site_roles::add_role(&app.db, &machine, AUTHENTICATED, &["use ai"])
+            site_roles::add_role(&app.db, &machine, AUTHENTICATED, &["run cron"])
                 .await
                 .is_err(),
             "the site's authenticated user role took a network only grant"
@@ -995,8 +995,8 @@ fn a_network_only_grant_of_the_networks_authenticated_role_holds_on_a_site() {
             !site_role_grants(app, one, AUTHENTICATED)
                 .await
                 .expect("the site's authenticated user role")
-                .contains("use ai"),
-            "the site's role holds use ai"
+                .contains("run cron"),
+            "the site's role holds run cron"
         );
     });
 }
@@ -1319,7 +1319,7 @@ fn a_site_role_holds_the_derived_permissions_of_a_content_type() {
             assert!(held.contains(name), "the site role lacks {name}");
         }
         assert!(
-            site_roles::add_role(&app.db, &machine, "b597_editors", &["use ai"])
+            site_roles::add_role(&app.db, &machine, "b597_editors", &["run cron"])
                 .await
                 .is_err(),
             "a network only permission was granted to a site role"
