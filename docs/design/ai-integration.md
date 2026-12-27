@@ -15,7 +15,7 @@ Providers live in `site_config` under `ai_providers`, with the default provider 
 | `id`, `label` | A UUID and a name for the screens |
 | `protocol` | `openai_compatible` or `anthropic` |
 | `base_url` | The API root, such as `https://api.openai.com/v1` |
-| `api_key_env` | The name of the environment variable that holds the key |
+| `api_key_env` | The name of the environment variable that holds the key, empty for a provider with a stored key or none |
 | `models` | One model name per operation the provider serves |
 | `rate_limit_rpm` | Requests a minute for this provider across all servers, 0 for unlimited |
 | `enabled` | A disabled provider is never resolved |
@@ -26,7 +26,24 @@ A request names a provider, or takes the default for its operation. A request ma
 
 ### Keys never leave the kernel
 
-The database holds the name of an environment variable, never the key. The kernel reads the variable when it sends a request. The name must be uppercase letters, digits and underscores, and a list of process variables that hold other secrets (the database and Redis URLs, session and encryption secrets, cloud credentials) cannot be used. The admin screen shows only whether the variable is set. A plugin cannot read it, and the response a plugin receives never carries it.
+A provider's key is stored encrypted, or named as an environment variable, never both. `AiProviderService::resolve_api_key` is the one place either becomes a key, and every send, the stream, embeddings and the connection test use it.
+
+**A stored key** is typed on the provider form. It is kept in `ai_provider_key`, a table of its own keyed by site and provider id, so no settings export, revision or bulk read of `site_config` can carry it. The row holds:
+
+| Column | Meaning |
+|---|---|
+| `sealed` | The key, sealed by `SecretBox` under `ENCRYPTION_KEY` with the purpose `ai.provider_key` |
+| `last_four` | Its last four characters, empty for a key shorter than twelve |
+| `sealed_with` | A name for the `ENCRYPTION_KEY` that sealed it, derived so that it says nothing about that key |
+| `set_at` | When it was set |
+
+The site, the provider id and the scheme, host and port of the base URL are bound in as associated data. So a row copied to another site or provider does not open, and neither does the key of a provider pointed at another server, whether the form, a config import or a direct write moved it. A key that does not open is never replaced by an unauthenticated request: the provider answers as one that is not there, and the screens ask for the key again.
+
+The field on the form is write only. It says "A key is set, ending in" and the last four characters. A blank field keeps the key, and a checkbox removes it. The key leaves the submission before `tap_form_validate` and `tap_form_submit` hand the rest to plugins. Deleting a provider deletes its key, by a config import as well. On a server without `ENCRYPTION_KEY` the field is absent, the form says what the operator must set, and nothing is stored. No plugin reaches the table (`PROTECTED_TABLES`), and no gather lists it.
+
+**An environment variable** is named on the same form, and the kernel reads it when it sends a request. The name must be uppercase letters, digits and underscores, and a list of process variables that hold other secrets (the database and Redis URLs, session and encryption secrets, cloud credentials) cannot be used. The admin screen shows only whether the variable is set.
+
+A plugin cannot read either kind of key, and the response a plugin receives never carries it.
 
 ### Where requests may go
 
@@ -204,7 +221,7 @@ The `SemanticSimilarity` filter in a gather embeds its text, runs a similarity s
 
 - **Kernel, not plugin, for providers and keys.** The key and the budget are security and cost controls. A WASM plugin that held them could leak or exceed them.
 - **One send path.** Before it existed, each feature carried its own request builder and parser, and they disagreed on details such as token counts and tool calls.
-- **Environment variables for keys.** The database holds a name, so a database copy or a config export never carries a secret.
+- **Keys sealed, in a table of their own.** A database copy carries a key only in a form that `ENCRYPTION_KEY` opens, and a config export carries none. An environment variable still works, for an operator who keeps secrets out of the database altogether.
 - **MCP as its own binary.** MCP exposes Trovato to outside AI tools. It shares the tool registry and the access rules of the user whose token it holds, and needs no plugin.
 - **Humans apply changes.** A model proposes. A person applies. The AI Assistant enforces this in the route structure, and field rules run only inside a save a person made.
 

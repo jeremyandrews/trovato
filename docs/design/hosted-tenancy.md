@@ -155,6 +155,7 @@ so 29 are open.
 | `admin_preference` | site | `user_id` | via user | - | a person's admin screen preferences |
 | `ai_conversation` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `ai_proposal` | site | `conversation_id` | via conversation | - | follows its conversation |
+| `ai_provider_key` | both | `tenant_id` | `tenant_id`, resealed | V31 | sealed under `ENCRYPTION_KEY`, bound to the site and the provider's address (B607) |
 | `ai_usage_log` | site | none | via user | V29 | AI spend; budgets read it |
 | `api_tokens` | site | `user_id` | via user | - | moves with its account |
 | `audit_log` | site | none (`NETWORK_ONLY_TABLES`) | `tenant_id` | V29 | plugin `trovato_audit_log` |
@@ -323,7 +324,7 @@ move has to plan for:
 | `TEMPLATES_DIR`, `THEMES_DIR`, `STATIC_DIR` | operator | one set for every site; a site's own look cannot live here | V24 |
 | `UPLOADS_DIR`, `FILES_URL`, `FILE_STORAGE`, `S3_*` | operator | where a site's prefix lives; a move copies the prefix between stores | - |
 | `SERVE_UNMANAGED_FILES` | operator | serves unregistered paths on the network host only in `host` mode (S16) | - |
-| `ENCRYPTION_KEY` | operator | seals TOTP secrets (`secret_box.rs`, `models/user_totp.rs`); another install cannot open them | V31 |
+| `ENCRYPTION_KEY` | operator | seals TOTP secrets (`secret_box.rs`, `models/user_totp.rs`) and AI provider keys (`models/ai_provider_key.rs`); another install cannot open them | V31 |
 | `JWT_SECRET` | operator | signs OAuth tokens; a moved site's OAuth clients issue new tokens | - |
 | `SMTP_*`, `SLOT_MAIL_TRANSPORT*`, `MESSAGE_SENDER` | operator | transport; the site's name is the sender name since BG52a | - |
 | `TENANT_RESOLUTION_METHOD`, `NETWORK_HOST`, `BASE_DOMAIN`, `DOMAIN_CHECK_SECRET` | operator | routing; a site's domains are rows (`tenant_domain`) and move | - |
@@ -592,7 +593,9 @@ within each group by what breaks a move.
   by `secret_box.rs` `SecretBox` under `ENCRYPTION_KEY`, and each
   `user_recovery_codes` hash is an HMAC under a key derived from it
   (`services/totp.rs` `hash_recovery_code`); another install can open
-  neither. A sealed secret can be resealed on export, but a recovery code
+  neither. The same holds for `ai_provider_key.sealed` (B607), which a move
+  carries only resealed under the operator's transfer key. A sealed secret
+  can be resealed on export, but a recovery code
   hash cannot be recomputed without the code. Part S27 keys each account's
   recovery code hashes with a random per account key, stored sealed, so the
   key moves like the TOTP secret; part S29 reseals both on export.
