@@ -177,8 +177,11 @@ BEGIN
 END;
 $$;
 
--- 20261231003700_search_vector_skips_limited_fields.sql with one change: the
--- words of the comments come from the comment items (`comment_words`).
+-- 20261231003700_search_vector_skips_limited_fields.sql with two changes: the
+-- words of the comments come from the comment items (`comment_words`), and the
+-- function never scans a table. A session keeps the plans it made first; made
+-- while `item` was empty they would scan it, and an import would read every
+-- item before it for each item it writes.
 CREATE OR REPLACE FUNCTION item_search_vector(
     p_id UUID,
     p_type TEXT,
@@ -343,7 +346,7 @@ BEGIN
 
     RETURN vector;
 END;
-$$ LANGUAGE plpgsql STABLE;
+$$ LANGUAGE plpgsql STABLE SET enable_seqscan = off;
 
 -- A write of comments folds the words of each host's thread into the host's
 -- search vector again, and queues the host, never the comment, for the static

@@ -875,7 +875,9 @@ async fn save_page_not_found_settings(
     // `SiteConfig::set` bumps the `SiteConfig` cache kind, which every
     // server (this one included) picks up within `cache::generation::SETTLE`;
     // reload this server's copy at once so the save is visible immediately.
-    state.not_found_log().reload_settings(state.db()).await;
+    if let Err(e) = state.not_found_log().reload_settings(state.db()).await {
+        tracing::warn!(error = %e, "failed to reload the 404 log settings after a save");
+    }
     super::admin_form::submitted(&state, &user, &form_state, &posted).await;
 
     tracing::info!(

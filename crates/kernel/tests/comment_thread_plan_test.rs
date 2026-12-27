@@ -224,3 +224,32 @@ fn a_page_of_a_hundred_thousand_replies_reads_one_page() {
         }
     });
 }
+
+/// Writing many items on a site that had none reads each by its key: the search
+/// words of an item, its comments' among them, never cost a scan of `item`,
+/// whose plan the session would keep as the table grows.
+#[test]
+fn the_search_words_of_an_item_never_scan_the_items() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("bg11p9_bulk").await;
+        let mut tx = db.pool().begin().await.unwrap();
+        for sql in [
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
+             sticky, fields, language) \
+             SELECT gen_random_uuid(), 'page', 'item ' || n, \
+             '00000000-0000-0000-0000-000000000000', 1, n, n, 0, 0, '{}', 'en' \
+             FROM generate_series(1, 500) n",
+            "UPDATE item SET title = title || ' again' WHERE id = (SELECT min(id::text)::uuid FROM item)",
+        ] {
+            sqlx::query(sql).execute(&mut *tx).await.expect(sql);
+        }
+        let read: i64 = sqlx::query_scalar(
+            "SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relname = 'item'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        // The update's own statement reads the table twice at most.
+        assert!(read <= 1_000, "{read} rows of item were read by scans");
+    });
+}
