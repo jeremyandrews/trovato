@@ -65,6 +65,11 @@ members = [
     # Built with --target wasm32-wasip1 like the other plugin cdylibs.
     "plugins/test_assistant_scope",
     "plugins/trovato_series",
+    # B478i: the worked example of a plugin adding a spread, a look, a lens
+    # preset and a lens layout as data, and a fixture of definitions the
+    # kernel refuses. Built with --target wasm32-wasip1.
+    "plugins/trovato_display_example",
+    "plugins/test_display_refusals",
     # Book-style page trees: ordered hierarchy with prev/next/up navigation.
     # Built with --target wasm32-wasip1 like the other plugin cdylibs.
     "plugins/trovato_book",
@@ -146,6 +151,9 @@ members = [
     # confined to its own timers; built with --target wasm32-wasip1.
     "plugins/test_timer",
     "plugins/test_lifecycle_taps",
+    # BG11p8 fixture: records the comment write taps and votes on
+    # tap_comment_access as told; built with --target wasm32-wasip1.
+    "plugins/test_comment_taps",
     "plugins/test_mail_slot_faulty",
     # BG54a fixture: a plugin table declared per site (`site_tables`); built
     # with --target wasm32-wasip1.

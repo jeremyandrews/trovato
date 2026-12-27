@@ -469,6 +469,61 @@ async fn save_display(
     (status, html, stored)
 }
 
+/// A stored `cell_width` the builder carries is saved in the grammar, whatever
+/// it said: the free text the grammar replaced as what it meant, and a text
+/// nothing can read as the full content width its page is drawn with, so the
+/// save goes through and the page's warning stops.
+#[test]
+fn a_stored_cell_width_is_saved_in_the_grammar() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, cookies) = user_holding(app, "b478l-width", &["administer site"]).await;
+        for (stored, saved) in [
+            ("calc(50vw - 1rem)", "1/1"),
+            ("100vw / columns", "1/columns"),
+            ("1/2", "1/2"),
+        ] {
+            let id = query_id();
+            plain_gather(app, &id, "B478l width").await;
+            let mut query = app.state.gather().get_query(&id).expect("registered");
+            query.display = serde_json::from_value(json!({
+                "format": "grid",
+                "items_per_page": 10,
+                "spread": { "name": "grid" },
+                "cell_width": stored,
+            }))
+            .unwrap();
+            app.state.gather().register_query(query).await.unwrap();
+
+            // What the builder posts: the display it was given.
+            let path = format!("/admin/gather/{id}/edit");
+            let page = get(app, &cookies, "b478l-width", &path).await;
+            let display =
+                serde_json::to_value(&app.state.gather().get_query(&id).unwrap().display).unwrap();
+            assert_eq!(display["cell_width"], stored, "stored as written");
+            let body = format!(
+                "{}&query_id={id}&label=B478l&description=&definition_json={}&display_json={}",
+                common::form_fields(&page, QUERY_FORM_ID),
+                urlencoding::encode(r#"{"base_table":"item","item_type":"page"}"#),
+                urlencoding::encode(&display.to_string()),
+            );
+            let action = common::form_in(&page, QUERY_FORM_ID)
+                .and_then(|form| form.split("action=\"").nth(1)?.split('"').next())
+                .unwrap_or(&path)
+                .replace("&#x2F;", "/");
+            let (status, html) = post_body(app, &cookies, "b478l-width", &action, body).await;
+            let after = app.state.gather().get_query(&id);
+            forget(app, &id).await;
+            assert!(status.is_redirection(), "{stored}: {status} {html}");
+            assert_eq!(
+                after.expect("kept").display.layout.cell_width,
+                Some(json!(saved)),
+                "{stored}"
+            );
+        }
+    });
+}
+
 /// **Bug 4, closed in the builder.** "Unformatted", posted as an older
 /// builder did, saves as the `list` spread with style `plain`, its `format`
 /// written as `list` for the previous release.

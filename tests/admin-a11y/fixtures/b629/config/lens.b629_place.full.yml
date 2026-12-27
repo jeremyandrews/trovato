@@ -1,0 +1,16 @@
+item_type: b629_place
+lens: full
+fields:
+- field: title
+  label: hidden
+- field: field_lat
+  look: map
+  label: hidden
+  settings:
+    longitude_field: field_lon
+    route_field: field_route
+    route_minutes_field: field_drive
+    route_distance_field: field_km
+    origin_latitude: 43.4703
+    origin_longitude: 11.0436
+    origin_label: Casa Ulivo

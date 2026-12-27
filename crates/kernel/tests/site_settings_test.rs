@@ -845,11 +845,26 @@ fn a_sites_form_reaches_no_network_setting_and_no_other_site() {
             body.push_str(&format!("&{name}={}", enc(&value)));
         }
         saved(&owner.post(PATH, body).await);
+        let given = json!([
+            "main_menu",
+            "footer_menu",
+            "social_menu",
+            "legal_menu",
+            "utility_menu",
+            "account_menu"
+        ]);
         assert_eq!(
             rows_of(app, a.tenant).await,
-            BTreeMap::from([("site_name".to_string(), json!("Only this one"))])
+            BTreeMap::from([
+                ("site_name".to_string(), json!("Only this one")),
+                ("theme_tiles_placed".to_string(), given.clone()),
+            ])
         );
-        assert_eq!(rows_of(app, b.tenant).await, BTreeMap::new());
+        // What every site is made with: the tiles of the standard menus.
+        assert_eq!(
+            rows_of(app, b.tenant).await,
+            BTreeMap::from([("theme_tiles_placed".to_string(), given)])
+        );
         assert_eq!(rows_of(app, DEFAULT_TENANT_ID).await, before);
         // The tool has no such input at all.
         for extra in ["tenant_id", "site", "user_registration", "items_per_page"] {

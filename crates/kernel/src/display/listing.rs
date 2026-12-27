@@ -170,7 +170,10 @@ pub struct Options<'a> {
     pub lead: Option<Lead<'a>>,
     /// The `sizes` the rows' images are read with: the enclosing spread's
     /// cell width per breakpoint. `None` (`100vw`) outside a spread.
-    pub image_sizes: Option<&'a str>,
+    pub image_sizes: Option<&'a super::cell_width::CellSizes>,
+    /// Whether each row is one link to its item
+    /// ([`super::plan::DisplayInput::card_link`]).
+    pub card_link: bool,
     /// Whether the first row's first image is the page's first, drawn
     /// eager and fetched first (the first spread of a page).
     pub eager_first_image: bool,
@@ -206,6 +209,7 @@ impl<'a> Options<'a> {
             also_files: &[],
             lead: None,
             image_sizes: None,
+            card_link: false,
             eager_first_image: false,
             brief: false,
         }
@@ -282,6 +286,8 @@ pub struct Listing {
     pub rows: Vec<Drawn>,
     /// The kernel behaviours the rows' looks need, for the page head.
     pub behaviours: BTreeSet<Behaviour>,
+    /// The stylesheets the rows' plugin looks and layouts declare.
+    pub stylesheets: BTreeSet<String>,
     /// Those of [`Options::also_files`] the viewer may be served.
     pub files: HashMap<Uuid, Value>,
 }
@@ -290,6 +296,11 @@ impl Listing {
     /// The module addresses the page attaches.
     pub fn scripts(&self) -> Vec<String> {
         super::behaviour::scripts(&self.behaviours)
+    }
+
+    /// The stylesheet addresses the page links.
+    pub fn stylesheets(&self) -> Vec<String> {
+        self.stylesheets.iter().cloned().collect()
     }
 }
 
@@ -533,8 +544,9 @@ pub async fn render(
         stage: options.stage_ids.first().copied(),
         heading_level: options.heading_level,
         now: chrono::Utc::now().timestamp(),
-        image_sizes: options.image_sizes.map(str::to_string),
+        image_sizes: options.image_sizes.cloned(),
         eager_first_image: false,
+        card_link: options.card_link,
     };
     let theme = state.theme();
     let tera = theme.tera();
@@ -620,6 +632,7 @@ pub async fn render(
             crate::edge_cache::tags::record_tag(tag);
         }
         listing.behaviours.extend(tree.behaviours.iter().copied());
+        listing.stylesheets.extend(tree.stylesheets.iter().cloned());
         let html = if options.templates {
             render_row(tera, &tree, &item, in_thread, &log, brief.as_ref())
         } else {

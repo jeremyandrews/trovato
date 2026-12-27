@@ -98,6 +98,10 @@ fn link_title(value: Option<&serde_json::Value>) -> String {
 /// them. A type that has gone away leaves the title, which is always
 /// translatable because it is a column.
 ///
+/// A long text field edited in the rich text editor has it here too, in the
+/// format of the original, which is the one a translation is stored in. A
+/// format `may_use` refuses leaves the plain box.
+///
 /// Each field's hint is its original text. That is a value the form templates
 /// cannot put into their words, so `original` translates the hint here.
 fn translation_form(
@@ -106,9 +110,11 @@ fn translation_form(
     content_type: Option<&trovato_sdk::types::ContentTypeDefinition>,
     values: &std::collections::HashMap<String, String>,
     original: &dyn Fn(UiMessage) -> String,
+    may_use: &dyn Fn(&str) -> bool,
     offer_prefill: bool,
     machine_draft: bool,
 ) -> crate::form::Form {
+    use crate::content::rich_text;
     use trovato_sdk::types::FieldType;
 
     let value = |name: &str| values.get(name).cloned().unwrap_or_default();
@@ -129,7 +135,12 @@ fn translation_form(
     for (weight, field) in (1..).zip(fields) {
         let element = match field.field_type {
             FieldType::Text { .. } => FormElement::textfield(),
-            FieldType::TextLong => FormElement::textarea(6),
+            FieldType::TextLong => {
+                let format = rich_text::format_without_select(item.fields.get(&field.field_name));
+                rich_text::attach(FormElement::textarea(6), field, |f| {
+                    f == format && may_use(f)
+                })
+            }
             // A link's address is the same in every language; its title is
             // text to translate, in a box of its own.
             FieldType::Link => {
@@ -392,12 +403,14 @@ async fn render_translation_edit(
             Some(posted) => posted.get(MACHINE_DRAFT_NAME) == Some("1"),
             None => state.items().is_machine_draft(id, lang).await,
         };
+    let permitted_formats = crate::content::submission::permitted_text_formats(&user_ctx);
     let form = translation_form(
         &item,
         lang,
         content_type.as_ref(),
         &values,
         &translated,
+        &|format| permitted_formats.iter().any(|f| f == format),
         offer_prefill,
         machine_draft,
     );

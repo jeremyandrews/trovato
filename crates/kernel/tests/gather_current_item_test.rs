@@ -165,6 +165,7 @@ async fn gather_rows(
         current_item_id: current_item.as_ref().map(|(id, _)| *id),
         current_item_fields: current_item.map(|(_, fields)| fields),
         page_at: None,
+        page_size_cap: None,
     };
 
     app.state

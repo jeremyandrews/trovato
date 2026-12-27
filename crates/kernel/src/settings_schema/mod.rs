@@ -152,12 +152,23 @@ impl SettingsSchema {
 
     /// Check and build `raw`, a display definition's settings.
     pub fn from_raw(raw: RawSettingsSchema) -> Result<Self, SchemaError> {
-        let settings = kind::check_fields(raw.settings, &[], 0, Surface::Display).map_err(|e| {
-            SchemaError {
-                setting: String::new(),
-                message: format!("{e:#}"),
-            }
-        })?;
+        Self::from_raw_with_classes(raw, &[])
+    }
+
+    /// [`Self::from_raw`] for a definition that declares `classes`: a
+    /// `select` option's `class` must be one of them, as a page builder
+    /// component's must.
+    pub fn from_raw_with_classes(
+        raw: RawSettingsSchema,
+        classes: &[String],
+    ) -> Result<Self, SchemaError> {
+        let settings =
+            kind::check_fields(raw.settings, classes, 0, Surface::Display).map_err(|e| {
+                SchemaError {
+                    setting: String::new(),
+                    message: format!("{e:#}"),
+                }
+            })?;
         Self::new(settings, raw.constraints)
     }
 
@@ -614,7 +625,7 @@ static LOGGED: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<
 
 /// Log a lenient read's replacement once per owner, setting and message.
 /// Past [`LOGGED_CAP`] distinct warnings no new one is logged.
-fn log_once(owner: &str, setting: &str, message: &str) {
+pub(crate) fn log_once(owner: &str, setting: &str, message: &str) {
     let cut = |s: &str| s.chars().take(LOGGED_NAME_CHARS).collect::<String>();
     let (owner, setting) = (cut(owner), cut(setting));
     let key = format!("{owner}\u{0}{setting}\u{0}{message}");

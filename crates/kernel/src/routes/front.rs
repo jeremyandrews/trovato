@@ -90,7 +90,7 @@ pub(crate) async fn render_front_page(
     super::helpers::merge_page_assets(
         state.theme(),
         &mut context,
-        &[],
+        &listing.stylesheets,
         &listing.scripts,
         state.runtime().map_tiles.as_ref(),
     );
@@ -116,6 +116,7 @@ pub(crate) async fn render_front_page(
         &mut context,
         "/",
         Some(&sections),
+        None,
     )
     .await;
     let (content, headings) = sections.into_parts();

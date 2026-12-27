@@ -58,6 +58,7 @@ async fn run_as(
         current_item_fields: None,
         language: None,
         page_at: None,
+        page_size_cap: None,
     };
     app.state
         .gather()

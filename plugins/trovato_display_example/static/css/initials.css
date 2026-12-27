@@ -1,0 +1,18 @@
+/* The `initials` look of trovato_display_example. */
+.look-initials__badge {
+  display: inline-grid;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 50%;
+  background: var(--color-accent, #335);
+  color: var(--color-surface, #fff);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.look-initials--large .look-initials__badge {
+  width: 4rem;
+  height: 4rem;
+  font-size: 1.5rem;
+}

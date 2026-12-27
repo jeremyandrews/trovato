@@ -1,0 +1,22 @@
+# The `card` lens of the `display_example_person` type, until a site builder
+# saves their own: the name as initials in the badge region, then the name
+# linked and the role. A saved configuration always wins, and this file is
+# never written over one.
+layout = "badge"
+
+[[fields]]
+field = "title"
+look = "initials"
+label = "hidden"
+region = "badge"
+
+[[fields]]
+field = "title"
+look = "title"
+label = "hidden"
+settings = { heading_level = 3 }
+
+[[fields]]
+field = "field_role"
+look = "text_plain"
+label = "hidden"

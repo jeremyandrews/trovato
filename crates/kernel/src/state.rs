@@ -695,8 +695,9 @@ impl AppState {
             .collect();
         enabled_plugin_dirs.sort();
         // The kernel's spreads are compiled in: one that does not load, or a
-        // name declared twice, stops the start. Plugin `spreads/`
-        // directories are reserved for B478i and not read yet.
+        // name declared twice, stops the start. The enabled plugins'
+        // spreads, looks, lens presets and layouts are read once the item
+        // types are known, below; a refused one only disables itself.
         crate::display::spread::check_kernel().context("failed to load the kernel spreads")?;
         let page_builder_components = Arc::new(
             crate::content::page_builder_components::ComponentRegistry::load(
@@ -1219,6 +1220,41 @@ impl AppState {
             .sync_from_plugins(&tap_dispatcher)
             .await
             .context("failed to sync content types")?;
+
+        // What the enabled plugins add to the display layer, as data
+        // (`docs/design/display.md`, section 8): read before the theme engine
+        // loads templates, so it lints each plugin's display templates under
+        // the plugin rules. Lens presets apply only to the declaring plugin's
+        // own item types.
+        {
+            let owners: std::collections::HashMap<String, String> =
+                crate::models::ItemType::list_network(&db)
+                    .await
+                    .context("failed to list item types for lens presets")?
+                    .into_iter()
+                    .map(|t| (t.type_name, t.plugin))
+                    .collect();
+            let fields_of = |item_type: &str| content_types.get(item_type).map(|t| t.fields);
+            let refused = crate::display::plugin_defs::load(
+                &enabled_plugin_dirs
+                    .iter()
+                    .map(|(name, dir)| crate::display::plugin_defs::PluginDir {
+                        name: name.clone(),
+                        dir: dir.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+                &crate::display::plugin_defs::ItemTypes {
+                    owners: &owners,
+                    fields: &fields_of,
+                },
+            );
+            if !refused.is_empty() {
+                tracing::warn!(
+                    count = refused.len(),
+                    "plugin display definitions refused; each is disabled and the site keeps working"
+                );
+            }
+        }
 
         // Build the lightweight-record type registry (P11g / D-53, D-54) from
         // every loaded plugin's `[[record_types]]` declarations. Validated here

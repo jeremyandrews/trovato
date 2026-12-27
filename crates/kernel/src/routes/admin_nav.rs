@@ -204,6 +204,10 @@ pub enum Gate {
     /// host `administer site tiles`, for that site's own
     /// ([`crate::services::tile_edit::permission_here`]).
     ManagesTiles,
+    /// Whoever edits the menus here: `administer menus`, or on a site's own
+    /// host `administer site menus`, for that site's own
+    /// ([`crate::services::site_menu::permission_here`]).
+    ManagesMenus,
     /// The site administrator (a holder of a role with `is_admin`), as `require_admin` asks.
     Administrator,
 }
@@ -223,6 +227,7 @@ impl Gate {
             Self::ManagesPeople => viewer.can(crate::services::people::permission_here()),
             Self::ManagesSettings => viewer.can(crate::services::site_settings::permission_here()),
             Self::ManagesTiles => viewer.can(crate::services::tile_edit::permission_here()),
+            Self::ManagesMenus => viewer.can(crate::services::site_menu::permission_here()),
             Self::Administrator => viewer.is_admin(),
         }
     }
@@ -238,6 +243,7 @@ impl Gate {
             Self::ManagesPeople => vec![crate::services::people::permission_here()],
             Self::ManagesSettings => vec![crate::services::site_settings::permission_here()],
             Self::ManagesTiles => vec![crate::services::tile_edit::permission_here()],
+            Self::ManagesMenus => vec![crate::services::site_menu::permission_here()],
             Self::Administrator => Vec::new(),
         }
     }
@@ -466,8 +472,8 @@ const fn page(
 }
 
 use Gate::{
-    Administrator, AnyPermission, CreatesContent, ManagesPeople, ManagesSettings, ManagesTiles,
-    Permission,
+    Administrator, AnyPermission, CreatesContent, ManagesMenus, ManagesPeople, ManagesSettings,
+    ManagesTiles, Permission,
 };
 use Group::{Appearance, Configuration, Content, Extend, Network, People, Reports, Structure};
 
@@ -683,7 +689,7 @@ pub const LINKS: &[Link] = &[
             Structure,
             "Menus",
             "/admin/structure/menus",
-            Permission("administer site"),
+            ManagesMenus,
             "Navigation menus and the links in them.",
         )
     },
@@ -1414,7 +1420,7 @@ pub async fn status_line_at(
             }
             // This request's site's items (hosted tenancy part 2).
             let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM item WHERE status = 0{}",
+                "SELECT COUNT(*) FROM item WHERE status = 0 AND kind <> 1{}",
                 crate::tenant_scope::sql_filter("tenant_id")
             )))
             .fetch_one(state.db())
@@ -1428,12 +1434,10 @@ pub async fn status_line_at(
             })
         }
         Status::CommentsWaiting => {
-            let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM comment WHERE status = $1{}",
-                crate::tenant_scope::sql_filter("tenant_id")
-            )))
-            .bind(crate::models::comment::CommentStatus::Pending.as_i16())
-            .fetch_one(state.db())
+            let n = crate::models::Comment::count_by_status(
+                state.db(),
+                crate::models::comment::CommentStatus::Pending,
+            )
             .await
             .map_err(failed)
             .ok()?;
@@ -3493,6 +3497,29 @@ mod tests {
         let href = "/admin/structure/tiles";
         let site = "administer site";
         let own = crate::services::tile_edit::ADMINISTER_SITE_TILES;
+        let offered_to = |permission: &'static str| {
+            let viewer = UserContext::authenticated(Uuid::now_v7(), vec![permission.to_string()]);
+            offered_pages(&viewer, &[], &[], &[])
+                .iter()
+                .any(|p| p.href == href)
+        };
+        for (network_host, opens, closed) in [(true, site, own), (false, own, site)] {
+            assert!(on_host(network_host, || offered_to(opens)).await);
+            assert!(!on_host(network_host, || offered_to(closed)).await);
+            let who = on_host(network_host, || placement_here(href, &[], &[])).await;
+            assert_eq!(who.permissions, [opens]);
+        }
+        assert!(offered_to(site), "a single site");
+        assert!(!offered_to(own), "a single site");
+    }
+
+    /// The menus are on every host, for whoever holds `administer menus` or,
+    /// on a site's own host, for the site's own permission.
+    #[tokio::test]
+    async fn the_menus_are_the_sites_own_on_a_site() {
+        let href = "/admin/structure/menus";
+        let site = crate::services::site_menu::ADMINISTER_MENUS;
+        let own = crate::services::site_menu::ADMINISTER_SITE_MENUS;
         let offered_to = |permission: &'static str| {
             let viewer = UserContext::authenticated(Uuid::now_v7(), vec![permission.to_string()]);
             offered_pages(&viewer, &[], &[], &[])

@@ -27,6 +27,9 @@ pub struct DisplayTree {
     /// The kernel behaviours its looks and groups need, nested lenses
     /// included: what the page attaches, each once.
     pub behaviours: std::collections::BTreeSet<Behaviour>,
+    /// The stylesheets its plugin looks and layout declare, nested lenses
+    /// included: what the page links, each once, only where used.
+    pub stylesheets: std::collections::BTreeSet<String>,
     /// The item's page builder content holds the page's `<h1>` (a Hero at
     /// level 1): a lens leaves out its own title heading when it is set.
     pub page_heading: bool,
@@ -54,6 +57,11 @@ pub struct LensNode {
     pub layout: Layout,
     /// The layout's regions in drawing order; `stack` has one, `body`.
     pub regions: Vec<RegionNode>,
+    /// A plugin layout's drawing of the regions, through its template and
+    /// cleaned ([`super::draw`]); `lens/_regions.html` prints it in place
+    /// of the kernel's region wrappers. `None` for a kernel layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_html: Option<String>,
 }
 
 impl LensNode {

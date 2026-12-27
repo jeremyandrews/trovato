@@ -239,23 +239,25 @@ pub struct Context {
     /// date ([`cache_key`]), so every other key holds across requests.
     #[serde(skip)]
     pub now: i64,
-    /// The `sizes` its images are read with: the enclosing spread's cell
-    /// width at each breakpoint ([`crate::services::image_set::sizes`]),
-    /// `None` outside any spread, which is `100vw`. In a fragment cache key.
-    pub image_sizes: Option<String>,
+    /// The width its images are read with: the enclosing spread's cell
+    /// ([`super::cell_width`]), `None` outside any spread, which is the
+    /// whole viewport. In a fragment cache key.
+    pub image_sizes: Option<super::cell_width::CellSizes>,
     /// Whether the item's first image is the page's first: the first image
     /// of the first spread, drawn eager and fetched first. In a fragment
     /// cache key.
     pub eager_first_image: bool,
+    /// Whether the lens is one link to its item ([`DisplayInput::card_link`]).
+    /// In a fragment cache key.
+    pub card_link: bool,
 }
 
 impl Context {
     /// The `sizes` its images are read with.
-    pub fn image_sizes(&self) -> String {
+    pub fn image_sizes(&self) -> &str {
         self.image_sizes
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "100vw".to_string())
+            .as_ref()
+            .map_or("100vw", super::cell_width::CellSizes::text)
     }
 }
 
@@ -278,6 +280,34 @@ pub struct DisplayInput<'a> {
     pub path: TraversalPath,
 }
 
+impl DisplayInput<'_> {
+    /// Whether this lens is drawn as one link: the title's, stretched over
+    /// it. Only the row's own lens, not one nested in it, and only a lens
+    /// that draws the item's title: without one nothing could carry the
+    /// link, so its other links stay.
+    pub fn card_link(&self) -> bool {
+        self.card_link_look().is_some()
+    }
+
+    /// The look of the title that carries the card's link: `title`, or
+    /// `text_linked` in a lens that draws its title no other way (`compact`).
+    fn card_link_look(&self) -> Option<&'static str> {
+        if !self.context.card_link || self.path.depth() > 0 {
+            return None;
+        }
+        let drawn_as = |look: &str| {
+            self.lens
+                .config
+                .fields
+                .iter()
+                .any(|f| f.field == "title" && f.look.as_deref().unwrap_or("title") == look)
+        };
+        ["title", "text_linked"]
+            .into_iter()
+            .find(|look| drawn_as(look))
+    }
+}
+
 /// Plan one item's display: its fields in the lens's order, each with its
 /// look, label and prepared values, grouped and placed in the layout's
 /// regions. A field the viewer may not see is not in the tree; a field with
@@ -289,10 +319,13 @@ pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
     collect_tags(&lens, &mut tags);
     let mut behaviours = std::collections::BTreeSet::new();
     collect_behaviours(&lens, &mut behaviours);
+    let mut stylesheets = std::collections::BTreeSet::new();
+    collect_stylesheets(&lens, &mut stylesheets);
     DisplayTree {
         lens,
         cache_tags: tags.into_iter().collect(),
         behaviours,
+        stylesheets,
         page_heading: input.support.page_heading,
         eager_image,
     }
@@ -349,6 +382,38 @@ fn mark_first_image_eager(node: &mut LensNode) -> bool {
         }
     }
     false
+}
+
+/// The stylesheets the looks and the layout of `node`, and of every lens
+/// nested in it, declare: a plugin look's or layout's, linked only on a
+/// page it draws on.
+fn collect_stylesheets(node: &LensNode, out: &mut std::collections::BTreeSet<String>) {
+    if let Some(layout) = node.layout.plugin_layout() {
+        for url in layout.stylesheet_urls() {
+            if !out.contains(url) {
+                out.insert(url.clone());
+            }
+        }
+    }
+    for field in node.fields() {
+        if let Some(look) = looks::find(&field.look)
+            && !look.stylesheets().is_empty()
+            && !matches!(field.values, Prepared::Empty)
+        {
+            for url in look.stylesheet_urls() {
+                if !out.contains(url) {
+                    out.insert(url.clone());
+                }
+            }
+        }
+        if let Prepared::Targets { targets } = &field.values {
+            for target in targets {
+                if let super::tree::Target::Lens { node } = target {
+                    collect_stylesheets(node, out);
+                }
+            }
+        }
+    }
 }
 
 /// The behaviours the looks and groups of `node`, and of every lens nested
@@ -528,6 +593,29 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
         })
         .collect();
     let mut group_at: HashMap<String, (usize, usize)> = HashMap::new();
+    // Each region that is a column of the layout reads its images at the
+    // column's width, and so does every lens nested in it.
+    let narrowed: Vec<Option<Context>> = regions
+        .iter()
+        .map(|region| {
+            config.layout.column(&region.name).map(|(from, part)| {
+                let cell = input.context.image_sizes.clone().unwrap_or_default();
+                Context {
+                    image_sizes: Some(cell.column(from, part)),
+                    ..input.context.clone()
+                }
+            })
+        })
+        .collect();
+    let columns: Vec<Option<DisplayInput<'_>>> = narrowed
+        .iter()
+        .map(|context| {
+            context.as_ref().map(|context| DisplayInput {
+                context,
+                ..input.clone()
+            })
+        })
+        .collect();
 
     for entry in &entries {
         let fallback;
@@ -561,9 +649,6 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
             },
         };
         let definition = definitions.iter().find(|d| d.field_name == entry.field);
-        let Some(node) = plan_field(input, entry, definition, pseudo, value) else {
-            continue;
-        };
         let group = entry
             .group
             .as_ref()
@@ -576,6 +661,10 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
             .iter()
             .position(|r| r.name == region_name)
             .unwrap_or(0);
+        let in_region = columns[region].as_ref().unwrap_or(input);
+        let Some(node) = plan_field(in_region, entry, definition, pseudo, value) else {
+            continue;
+        };
         match group {
             None => regions[region].items.push(Part::Field { field: node }),
             Some(group) => {
@@ -619,8 +708,9 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
         item_type: item.item_type.clone(),
         title: item.title.clone(),
         url: prepare::item_url(item),
-        layout: config.layout,
+        layout: config.layout.clone(),
         regions,
+        layout_html: None,
     }
 }
 
@@ -719,18 +809,30 @@ fn plan_field(
     } else {
         value
     };
-    let values = match prepare::prepare(input, &look_name, &settings, definition, &values_of(value))
+    let mut values =
+        match prepare::prepare(input, &look_name, &settings, definition, &values_of(value)) {
+            Some(prepared) => prepared,
+            None => prepare(
+                input,
+                &look_name,
+                &settings,
+                &entry.field,
+                definition,
+                value,
+            ),
+        };
+    // The `title` look knows it is the card's link; a title drawn as linked
+    // text is told here, where the field's name is known.
+    if entry.field == "title"
+        && look_name == "text_linked"
+        && input.card_link_look() == Some("text_linked")
+        && let Prepared::Values { values } = &mut values
     {
-        Some(prepared) => prepared,
-        None => prepare(
-            input,
-            &look_name,
-            &settings,
-            &entry.field,
-            definition,
-            value,
-        ),
-    };
+        for value in values {
+            value["href"] = Value::from(prepare::item_url(input.item));
+            value["card_link"] = Value::Bool(true);
+        }
+    }
     Some(FieldNode {
         field: entry.field.clone(),
         look: look_name,

@@ -456,8 +456,12 @@ fn without_descendants_of(links: Vec<MenuLink>, mut dropped: HashSet<Uuid>) -> V
 /// Refused when the path serves a gather the viewer may not run (the same
 /// [`authorize_gather`](crate::gather::authorize_gather) check the gather's own
 /// routes make), or a plugin route whose registered permission they lack.
+/// An address off the site is never hidden: nobody here can say who may read it.
 /// Anything else is assumed reachable: this hides links, it does not gate pages.
 pub fn viewer_may_follow(state: &AppState, viewer: &UserContext, path: &str) -> bool {
+    if super::link_path::leaves_site(path) {
+        return true;
+    }
     if let Some(query) = state.gather().query_for_path(path)
         && crate::gather::authorize_gather(viewer, &query).is_err()
     {
@@ -518,8 +522,11 @@ fn item_id_from_source(path: &str) -> Option<Uuid> {
 /// requested path starts with the link path followed by `/`), so `/devices`
 /// is active on `/devices/new`. `/` is active only on `/`, or it would be
 /// active everywhere. A link's query string and fragment are not part of the
-/// comparison.
+/// comparison. A link off the site is never active.
 pub fn is_active(link_path: &str, requested: &str) -> bool {
+    if super::link_path::leaves_site(link_path) {
+        return false;
+    }
     let link_path = strip_query(link_path);
     if link_path == requested {
         return true;
@@ -737,13 +744,19 @@ pub struct SiteMenus {
     pub footer_menu: Vec<MenuLink>,
     /// Whether the site has a `main` config menu at all, whoever is looking.
     pub main_menu_owned: bool,
-    /// Plugin root entries this viewer may see.
+    /// Plugin root entries this viewer may see: what a single site's header
+    /// draws when it has no `main` menu. None on a hosted network, where a
+    /// site's main navigation is its own `main` menu and nothing else (BG79).
     pub menus: Vec<MenuDefinition>,
     /// The same entries as a tree, each with the entries under it and its
     /// active flag.
     pub menus_tree: Vec<MenuTreeLink>,
     /// Every config menu as a tree, by menu name.
     pub menus_by_name: BTreeMap<String, Vec<MenuTreeLink>>,
+    /// Whether the site has a `user` menu beside its `account` one, which the
+    /// `user` menu became (`services::standard_menus`).
+    #[serde(skip)]
+    pub old_account_owned: bool,
     /// Plugin entries this viewer may see as trees, by parent path.
     pub menus_by_parent: BTreeMap<String, Vec<MenuTreeLink>>,
 }
@@ -777,12 +790,18 @@ pub async fn site_menus(
         &known_languages,
         !languages.prefix(language).is_empty(),
     );
-    let (menus_tree, menus_by_parent) = plugin_trees(state, viewer, &requested);
+    let (mut menus_tree, menus_by_parent) = plugin_trees(state, viewer, &requested);
+    let mut menus = state.menu_registry().root_menus_for(viewer);
+    if state.runtime().tenant_resolution == crate::middleware::TenantResolution::Host {
+        menus.clear();
+        menus_tree.clear();
+    }
     SiteMenus {
         main_menu: menu("main"),
         footer_menu: menu("footer"),
         main_menu_owned: config.has_menu("main"),
-        menus: state.menu_registry().root_menus_for(viewer),
+        old_account_owned: config.has_menu(crate::services::standard_menus::OLD_ACCOUNT),
+        menus,
         menus_tree,
         menus_by_name: config_trees(&followable, &requested),
         menus_by_parent,

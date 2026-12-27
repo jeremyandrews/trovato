@@ -1,4 +1,4 @@
-// What the map checks share (b627.spec.mjs, b628.spec.mjs): a page opened with
+// What the map checks share (b627.spec.mjs to b629.spec.mjs): a page opened with
 // every request to another origin answered by the test, the tile server's
 // included, and axe.
 import { expect } from '@playwright/test';
@@ -59,13 +59,15 @@ export async function expectNoAxeViolations(page, label) {
  * `outside`. Nothing reaches a real tile server, whichever one the kernel
  * names.
  */
-export async function open(browser, info, path, { width = 1440, tiles = 'serve', blockScripts = false, reducedMotion = 'no-preference' } = {}) {
+export async function open(browser, info, path, { width = 1440, tiles = 'serve', blockScripts = false, reducedMotion = 'no-preference', hasTouch = false, colorScheme = 'light' } = {}) {
   const origin = new URL(info.project.use.baseURL).origin;
   const context = await browser.newContext({
     baseURL: info.project.use.baseURL,
     storageState: '.auth/admin.json',
     viewport: { width, height: width < 768 ? 844 : 900 },
     reducedMotion,
+    hasTouch,
+    colorScheme,
   });
   const page = await context.newPage();
   const asked = [];

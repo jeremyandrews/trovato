@@ -74,7 +74,7 @@ pub(super) fn degrees(value: f64) -> String {
 }
 
 /// A number from a stored value (`1.5`, `"1.5"`, `{value: 1.5}`).
-fn number(value: &Value) -> Option<f64> {
+pub(super) fn number(value: &Value) -> Option<f64> {
     let inner = value.get("value").unwrap_or(value);
     match inner {
         Value::Number(n) => n.as_f64(),
@@ -145,6 +145,18 @@ pub fn origin(settings: &Map<String, Value>) -> Option<Point> {
         number_setting(settings, "origin_latitude")?,
         number_setting(settings, "origin_longitude")?,
     )
+}
+
+/// The builder's start as a map draws it, `{lat, lon, label}`, the one its
+/// directions have.
+pub(super) fn start(settings: &Map<String, Value>) -> Option<Value> {
+    origin(settings).map(|at| {
+        json!({
+            "lat": degrees(at.lat),
+            "lon": degrees(at.lon),
+            "label": origin_label(settings),
+        })
+    })
 }
 
 /// Whether a stored value is a plugin kind's point rather than a number.

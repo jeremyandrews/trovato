@@ -51,7 +51,7 @@ eachView(async (page) => {
 // fill could meet the text's own colour.
 if (theme === 'stock') {
   const TILE = '<div class="region region--footer"><div class="tile tile--custom tile--owner" id="tile-owner">' +
-    '<h3 class="tile__title">Owner</h3><div class="tile__content"><p>Words and <a href="/">a link</a>.</p></div></div></div>';
+    '<h2 class="tile__title">Owner</h2><div class="tile__content"><p>Words and <a href="/">a link</a>.</p></div></div></div>';
   eachView(async (page, view) => {
     const targets = (results) => results.flatMap((r) => r.nodes.map((n) => n.target.join(' ')));
     const contrast = async (...within) => {

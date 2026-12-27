@@ -505,7 +505,8 @@ impl FormElement {
         self
     }
 
-    /// Set placeholder text.
+    /// Set placeholder text. On a select it labels the blank choice, and an
+    /// empty one leaves that choice out: one of the options always holds.
     pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
         self.placeholder = Some(placeholder.into());
         self

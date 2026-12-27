@@ -15,6 +15,7 @@ use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
+use crate::gather::page_size;
 use crate::i18n::{UiMessage, data_html};
 use crate::models::SiteConfig;
 use crate::routes::admin_nav::AdminText;
@@ -55,6 +56,7 @@ struct SiteValues {
     front_page: String,
     llms_txt: String,
     items_per_page: String,
+    show_all_cap: String,
     registration_mode: String,
     audit_handling: Option<String>,
     notify_admin_on_register: bool,
@@ -101,6 +103,7 @@ impl SiteValues {
                 .flatten()
                 .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_else(|| DEFAULT_ITEMS_PER_PAGE.to_string()),
+            show_all_cap: state.gather().site_show_all_cap().await.to_string(),
             // The effective mode, so a site that opened registration through
             // the legacy boolean sees "open" here rather than a form that
             // disagrees with its own register route.
@@ -147,6 +150,7 @@ impl SiteValues {
             front_page: text("front_page"),
             llms_txt: text("llms_txt"),
             items_per_page: text("items_per_page"),
+            show_all_cap: text(page_size::CAP_SETTING),
             registration_mode: text("registration_mode"),
             audit_handling: posted
                 .get("account_deletion_audit_handling")
@@ -448,6 +452,18 @@ fn site_form(
                         .attribute("min", "1")
                         .attribute("max", "100")
                         .weight(1),
+                )
+                .child(
+                    page_size::CAP_SETTING,
+                    FormElement::input("number")
+                        .title("Most results on one page")
+                        .description(
+                            "Where a listing lets visitors choose how many results a page shows, no page holds more than this. A listing that fits under it can be shown whole.",
+                        )
+                        .default_value(values.show_all_cap.clone())
+                        .attribute("min", "1")
+                        .attribute("max", page_size::MAX_CAP.to_string())
+                        .weight(2),
                 ),
         )
         .element(
@@ -761,6 +777,18 @@ async fn validate_site(
         }
     }
 
+    let cap = values.show_all_cap.trim();
+    if !cap.is_empty()
+        && !cap
+            .parse::<u32>()
+            .is_ok_and(|n| (1..=page_size::MAX_CAP).contains(&n))
+    {
+        errors.push(ValidationError::field(
+            page_size::CAP_SETTING,
+            "Most results on one page must be a whole number between 1 and 1000.",
+        ));
+    }
+
     if values
         .audit_handling
         .as_deref()
@@ -875,6 +903,19 @@ async fn site_config_submit(
     if let Err(e) = SiteConfig::set(pool, "items_per_page", serde_json::json!(ipp)).await {
         tracing::error!(error = %e, "failed to save items_per_page");
         return render_server_error("Failed to save site settings.");
+    }
+    // Blank is the default; a form without the field leaves it alone.
+    if posted.contains(page_size::CAP_SETTING) {
+        let cap = values
+            .show_all_cap
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(page_size::DEFAULT_CAP);
+        if let Err(e) = SiteConfig::set(pool, page_size::CAP_SETTING, serde_json::json!(cap)).await
+        {
+            tracing::error!(error = %e, "failed to save the page size cap");
+            return render_server_error("Failed to save site settings.");
+        }
     }
     // Gathers with no page size of their own page by it (B160): this server
     // at once, the others on the bump.

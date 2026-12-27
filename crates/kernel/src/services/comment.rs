@@ -321,6 +321,23 @@ impl CommentService {
     }
 }
 
+/// One plugin's `tap_comment_access` answer, as the comment rule of a comment
+/// item reads it ([`crate::access::comment`]). An unreadable answer, or a
+/// verdict this kernel does not map, denies.
+pub(crate) fn plugin_verdict(plugin: &str, output: &str) -> crate::access::PluginVerdict {
+    use crate::access::PluginVerdict;
+    match serde_json::from_str::<AccessResult>(output) {
+        Ok(AccessResult::Deny) => PluginVerdict::Deny,
+        Ok(AccessResult::Grant) => PluginVerdict::Grant,
+        Ok(AccessResult::GrantUnpublished) => PluginVerdict::GrantUnpublished,
+        Ok(AccessResult::Neutral) => PluginVerdict::Neutral,
+        Ok(_) | Err(_) => {
+            crate::access::warn_unreadable(plugin, "tap_comment_access");
+            PluginVerdict::Deny
+        }
+    }
+}
+
 /// The `tap_comment_access` answers aggregated: a Deny wins (`Some(false)`),
 /// then a Grant (`Some(true)`); `None` leaves it to the permissions. An
 /// unreadable answer denies.
@@ -330,20 +347,14 @@ impl CommentService {
 /// plugin that returns it from the comment tap has mistaken the tap, so it
 /// grants nothing. A verdict this kernel does not map denies.
 fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<bool> {
+    use crate::access::PluginVerdict;
     let mut has_grant = false;
     let mut denied = false;
     for (plugin, output) in outputs {
-        match serde_json::from_str::<AccessResult>(output) {
-            Ok(AccessResult::Deny) => denied = true,
-            Ok(AccessResult::Grant) => has_grant = true,
-            Ok(AccessResult::GrantUnpublished | AccessResult::Neutral) => {}
-            // A verdict this kernel does not map, one a newer SDK added,
-            // fails closed: it denies, as Deny does. Access never opens by
-            // accident.
-            Ok(_) | Err(_) => {
-                crate::access::warn_unreadable(plugin, "tap_comment_access");
-                denied = true;
-            }
+        match plugin_verdict(plugin, output) {
+            PluginVerdict::Deny => denied = true,
+            PluginVerdict::Grant => has_grant = true,
+            PluginVerdict::GrantUnpublished | PluginVerdict::Neutral => {}
         }
     }
     if denied {

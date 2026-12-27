@@ -34,12 +34,22 @@ fn admin() -> UserContext {
 /// A place type of this test's own: a latitude, a longitude and a town.
 /// With `limited`, an anonymous visitor may not see the latitude.
 async fn place_type(app: &TestApp, limited: bool) -> String {
+    let limited: &[&str] = if limited { &["field_lat"] } else { &[] };
+    place_type_limiting(app, limited).await
+}
+
+/// [`place_type`], with the fields named in `limited` hidden from an
+/// anonymous visitor.
+async fn place_type_limiting(app: &TestApp, limited: &[&str]) -> String {
     let name = format!("b628_{}", &Uuid::now_v7().simple().to_string()[20..]);
     app.cleanup_content_type_on_exit(&name);
     let fields = vec![
         FieldDefinition::new("field_lat", FieldType::Float),
         FieldDefinition::new("field_lon", FieldType::Float),
         FieldDefinition::new("field_town", FieldType::Text { max_length: None }),
+        FieldDefinition::new("field_route", FieldType::TextLong),
+        FieldDefinition::new("field_drive", FieldType::Integer),
+        FieldDefinition::new("field_km", FieldType::Float),
     ];
     let types = app.state.content_types();
     types
@@ -51,15 +61,16 @@ async fn place_type(app: &TestApp, limited: bool) -> String {
         )
         .await
         .expect("create the place type");
-    if limited {
+    if !limited.is_empty() {
         let view = FieldLimits {
             view: true,
             edit: false,
         };
+        let limits: Vec<_> = limited.iter().map(|f| ((*f).into(), view)).collect();
         types
-            .set_field_limits(&name, &[("field_lat".into(), view)])
+            .set_field_limits(&name, &limits)
             .await
-            .expect("limit the latitude");
+            .expect("limit the fields");
     }
     name
 }
@@ -181,7 +192,7 @@ fn between(html: &str, from: &str, to: &str) -> Option<String> {
 
 /// The lists of a page, each the name of its map and its cards.
 fn lists(html: &str) -> Vec<(String, Vec<Card>)> {
-    html.split("data-map-list>")
+    html.split("data-map-list=\"\">")
         .skip(1)
         .map(|list| {
             let name = between(list, "aria-label=\"", "\"").unwrap_or_default();
@@ -194,7 +205,7 @@ fn lists(html: &str) -> Vec<(String, Vec<Card>)> {
                     let lon = between(tag, "data-lon=\"", "\"");
                     Card {
                         pin: between(tag, "data-number=\"", "\""),
-                        printed: between(card, "data-row-number>", "<"),
+                        printed: between(card, "data-row-number=\"\">", "<"),
                         at: lat.zip(lon).map(|(a, b)| format!("{a},{b}")),
                         show: card.contains("data-map-show"),
                         directions: card.contains("data-behaviour=\"open_in_maps\""),
@@ -254,14 +265,18 @@ fn cards_and_pins_carry_the_same_numbers() {
         ] {
             assert!(html.contains(needle), "{needle} missing");
         }
-        let from = html.find("data-map-list>").unwrap();
+        let from = html.find("data-map-list=\"\">").unwrap();
         let drawn = &html[from..html.find("</main>").unwrap()];
         assert!(!drawn.contains("style=\""), "no inline style: {drawn}");
         assert!(!drawn.contains("<script"), "no inline script: {drawn}");
         // Without script: the map box and every "Show on map" are hidden.
         let map = between(drawn, "<div class=\"map ", ">").expect("a map box");
-        assert!(map.ends_with(" hidden"), "{map}");
-        assert_eq!(drawn.matches("data-map-show hidden>").count(), 3, "{drawn}");
+        assert!(map.ends_with(" hidden=\"\""), "{map}");
+        assert_eq!(
+            drawn.matches("data-map-show=\"\" hidden=\"\">").count(),
+            3,
+            "{drawn}"
+        );
     });
 }
 
@@ -432,7 +447,11 @@ fn a_later_page_numbers_on() {
         assert!(second.contains("start=\"3\""), "the list starts at 3");
         for html in [&first, &second] {
             assert_eq!(html.matches("data-rows-section").count(), 1);
-            assert_eq!(html.matches("data-rows-list data-rows-numbered").count(), 1);
+            assert_eq!(
+                html.matches("data-rows-list=\"\" data-rows-numbered=\"\"")
+                    .count(),
+                1
+            );
         }
     });
 }
@@ -467,5 +486,157 @@ fn numbers_and_directions_can_be_left_out() {
         );
         assert!(html.contains("map-lists--start"), "the side");
         assert!(html.contains("map map--small"), "the height");
+    });
+}
+
+/// The spread's settings with a start and the fields a route is read from.
+fn routed() -> serde_json::Value {
+    serde_json::json!({ "spread": { "name": "map", "settings": {
+        "place_field": "field_lat", "longitude_field": "field_lon",
+        "route_field": "field_route", "route_minutes_field": "field_drive",
+        "route_distance_field": "field_km",
+        "origin_latitude": 43.4703, "origin_longitude": 11.0436,
+        "origin_label": "The <house>",
+    } } })
+}
+
+/// A place at 43.`n`, 11.5 with a route of its own there.
+fn with_route(n: u32, route: &str, minutes: serde_json::Value) -> serde_json::Value {
+    let mut fields = at(43.0 + f64::from(n) / 10.0, 11.5, "");
+    fields["field_route"] = serde_json::json!({ "value": route, "format": "plain_text" });
+    fields["field_drive"] = minutes;
+    fields
+}
+
+/// B629: a place's stored route, minutes and distance are its card's data and
+/// its time is on the card as text; the map has the start its directions
+/// have. A route that cannot be drawn is left out and the card keeps its
+/// place and time.
+#[test]
+fn a_card_carries_its_route_and_the_map_its_start() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        let kind = place_type(app, false).await;
+        let good = r#"{"type":"LineString","coordinates":[[11.0436,43.4703],[11.5,43.1]]}"#;
+        let mut first = with_route(1, good, serde_json::json!(70));
+        first["field_km"] = serde_json::json!(61.6);
+        place(app, &kind, &format!("Place 1 {marker}"), first).await;
+        let point = r#"{"type":"Point","coordinates":[11.77777,43.1]}"#;
+        for (n, route, minutes) in [
+            (2, point, serde_json::json!(45)),
+            (3, good, serde_json::json!(null)),
+        ] {
+            place(
+                app,
+                &kind,
+                &format!("Place {n} {marker}"),
+                with_route(n, route, minutes),
+            )
+            .await;
+        }
+        let id = gather(app, &marker, routed()).await;
+        let html = get(app, &format!("/gather/{id}")).await;
+        let map = between(&html, "<div class=\"map ", ">").expect("a map box");
+        assert!(
+            map.contains(
+                "data-origin-latitude=\"43.4703\" data-origin-longitude=\"11.0436\" \
+                 data-origin-label=\"The &lt;house&gt;\""
+            ),
+            "the start: {map}"
+        );
+        assert!(
+            html.contains("origin=43.4703,11.0436&amp;destination=43.1,11.5"),
+            "directions from the same start"
+        );
+        let cards: Vec<&str> = html.split("<li class=\"map-list__card\"").skip(1).collect();
+        let tag = |n: usize| &cards[n][..cards[n].find('>').unwrap()];
+        assert!(
+            tag(0).contains(&format!(
+                "data-route=\"{}\" data-route-minutes=\"70\" data-route-distance=\"62\"",
+                good.replace('"', "&quot;")
+            )),
+            "{}",
+            tag(0)
+        );
+        let time = |n: usize| between(cards[n], "<p class=\"map-list__time\">", "</p>");
+        assert_eq!(time(0).as_deref(), Some("About 1 h 10 min by car, 62 km"));
+        // The bad route: no line, and the place and its time still there.
+        assert!(!tag(1).contains("data-route"), "{}", tag(1));
+        assert!(tag(1).contains("data-lat=\"43.2\""), "{}", tag(1));
+        assert_eq!(time(1).as_deref(), Some("About 45 min by car"));
+        assert!(!html.contains("11.77777"), "nothing of the bad route");
+        // No minutes: no route, and no time to say.
+        assert!(!tag(2).contains("data-route"), "{}", tag(2));
+        assert_eq!(time(2), None);
+    });
+}
+
+/// B629: a route its viewer may not see is nowhere in the page, nor is its
+/// time when that is hidden; whoever may see them gets both.
+#[test]
+fn a_hidden_route_never_reaches_the_page() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        let secret =
+            r#"{"type":"LineString","coordinates":[[11.0436,43.4703],[8.765432,47.654321]]}"#;
+        let open = r#"{"type":"LineString","coordinates":[[11.0436,43.4703],[11.5,43.4]]}"#;
+        for (n, limited) in [
+            (1, &["field_route"][..]),
+            (2, &["field_drive"][..]),
+            (3, &["field_lat"][..]),
+            (4, &["field_km"][..]),
+        ] {
+            let kind = place_type_limiting(app, limited).await;
+            let mut fields = with_route(n, secret, serde_json::json!(130 + n));
+            fields["field_km"] = serde_json::json!(if n == 4 { 98.0 } else { 71.0 });
+            // The fourth may be seen: a route with nothing secret in it.
+            if n == 4 {
+                fields["field_route"]["value"] = serde_json::json!(open);
+            }
+            place(app, &kind, &format!("Place {n} {marker}"), fields).await;
+        }
+        let id = gather(app, &marker, routed()).await;
+        let html = get(app, &format!("/gather/{id}")).await;
+        assert_eq!(lists(&html)[0].1.len(), 4, "every card stays");
+        // The distance as the card's text and its data would say it: two digits
+        // alone are in any random id.
+        for hidden in [
+            "47.65",
+            "8.76",
+            "2 h 12 min",
+            "2 h 13 min",
+            "98 km",
+            "distance=\"98\"",
+        ] {
+            assert!(!html.contains(hidden), "{hidden} is in the page source");
+        }
+        assert!(
+            html.contains("About 2 h 11 min by car, 71 km"),
+            "a time in sight"
+        );
+        assert!(
+            html.contains("About 2 h 14 min by car</p>"),
+            "no distance in sight"
+        );
+        assert_eq!(html.matches("data-route=\"").count(), 1, "the fourth's");
+
+        let (_, cookies) = common::owned_login(app, "b629admin", true).await;
+        let response = app
+            .request_with_cookies(
+                Request::get(format!("/gather/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&bytes);
+        assert_eq!(html.matches("data-route=\"").count(), 4, "all of them");
+        assert!(html.contains("About 2 h 14 min by car, 98 km"));
+        assert!(html.contains("data-route-distance=\"98\""));
     });
 }

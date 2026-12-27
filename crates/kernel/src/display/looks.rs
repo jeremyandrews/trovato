@@ -4,10 +4,12 @@
 //! accepts, its settings schema (the B478b settings kinds and constraints),
 //! and how it draws. The kernel's own declarations are compiled in from
 //! `crates/kernel/looks/` and read at startup with `deny_unknown_fields`;
-//! [`load`] takes any number of sources, so plugin looks (B478i) are a
-//! second source, not a second loader. A declaration that does not parse or
-//! validate is disabled with an error naming its file, and two sources
-//! declaring one name are both disabled, naming both.
+//! [`load`] takes any number of sources, so each enabled plugin's `looks/`
+//! directory is a second source, not a second loader ([`install`], called
+//! at startup by [`super::plugin_defs`]). A declaration that does not parse
+//! or validate is disabled with an error naming its file. A plugin may not
+//! redefine a kernel look: its declaration is disabled and the kernel's
+//! kept. Two plugins declaring one name are both disabled, naming both.
 //!
 //! Most looks draw through a template, `looks/<name>.html`, once per value
 //! (or once for all values, `values = "all"`), and the kernel wraps what
@@ -101,6 +103,8 @@ struct RawLook {
     #[serde(default)]
     template: Option<String>,
     #[serde(default)]
+    stylesheets: Vec<String>,
+    #[serde(default)]
     settings: Vec<RawField>,
     #[serde(default)]
     constraints: Vec<Constraint>,
@@ -118,8 +122,12 @@ pub struct Look {
     behaviour: Option<Behaviour>,
     classes: Vec<String>,
     template: String,
+    stylesheets: Vec<String>,
+    /// The addresses of `stylesheets`, resolved once when it is read.
+    stylesheet_urls: Vec<String>,
     schema: SettingsSchema,
     source: String,
+    plugin: Option<String>,
 }
 
 impl Look {
@@ -182,14 +190,33 @@ impl Look {
     pub fn source(&self) -> &str {
         &self.source
     }
+
+    /// The plugin that declares it; `None` for a kernel look.
+    pub fn plugin(&self) -> Option<&str> {
+        self.plugin.as_deref()
+    }
+
+    /// Its stylesheets, relative paths under its declarer's `static/`.
+    pub fn stylesheets(&self) -> &[String] {
+        &self.stylesheets
+    }
+
+    /// The addresses of its stylesheets, same origin: `/static/<path>` for
+    /// the kernel, `/static/plugins/<plugin>/<path>` for a plugin. A page
+    /// links them once, only when the look draws a value on it.
+    pub fn stylesheet_urls(&self) -> &[String] {
+        &self.stylesheet_urls
+    }
 }
 
-/// Where look declarations come from: the kernel's compiled in set, or (from
-/// B478i) a plugin's `looks/` directory.
+/// Where look declarations come from: the kernel's compiled in set, or a
+/// plugin's `looks/` directory.
 #[derive(Debug, Clone)]
 pub struct LookSource {
-    /// Who declares them (`kernel`, a plugin's name), for error messages.
+    /// Who declares them (`kernel`, `plugin <name>`), for error messages.
     pub origin: String,
+    /// The plugin that declares them; `None` for the kernel's.
+    pub plugin: Option<String>,
     /// `(file name, contents)` of each `<name>.look.toml`.
     pub files: Vec<(String, String)>,
 }
@@ -265,6 +292,7 @@ pub const KERNEL_LOOK_FILES: &[(&str, &str)] = kernel_looks![
 pub fn kernel_source() -> LookSource {
     LookSource {
         origin: "kernel".to_string(),
+        plugin: None,
         files: KERNEL_LOOK_FILES
             .iter()
             .map(|(name, text)| (format!("{name}.look.toml"), (*text).to_string()))
@@ -273,7 +301,8 @@ pub fn kernel_source() -> LookSource {
 }
 
 /// Read one declaration.
-fn parse(origin: &str, file: &str, text: &str) -> Result<Look, String> {
+fn parse(source: &LookSource, file: &str, text: &str) -> Result<Look, String> {
+    let origin = source.origin.as_str();
     let name = file
         .strip_suffix(".look.toml")
         .ok_or_else(|| "a look file is named <name>.look.toml".to_string())?;
@@ -281,6 +310,12 @@ fn parse(origin: &str, file: &str, text: &str) -> Result<Look, String> {
         return Err(format!("'{name}' is not a machine name"));
     }
     let raw: RawLook = toml::from_str(text).map_err(|e| e.to_string())?;
+    if source.plugin.is_some() && raw.draw != Draw::Template {
+        return Err(
+            "a plugin look draws through its template (`draw = \"kernel\"` is the kernel's own)"
+                .into(),
+        );
+    }
     if raw.accepts.is_empty() {
         return Err("accepts names no field type".into());
     }
@@ -297,10 +332,20 @@ fn parse(origin: &str, file: &str, text: &str) -> Result<Look, String> {
     }) {
         return Err(format!("class '{bad}' is not a plain class name"));
     }
-    let schema = SettingsSchema::from_raw(RawSettingsSchema {
-        settings: raw.settings,
-        constraints: raw.constraints,
-    })
+    if let Some(bad) = raw
+        .stylesheets
+        .iter()
+        .find(|s| !super::spread::is_asset_path(s, ".css"))
+    {
+        return Err(format!("stylesheet '{bad}' is not a relative .css path"));
+    }
+    let schema = SettingsSchema::from_raw_with_classes(
+        RawSettingsSchema {
+            settings: raw.settings,
+            constraints: raw.constraints,
+        },
+        &raw.classes,
+    )
     .map_err(|e| e.to_string())?;
     let template = match raw.template {
         Some(t) if t.starts_with("looks/") && t.ends_with(".html") => t,
@@ -316,21 +361,32 @@ fn parse(origin: &str, file: &str, text: &str) -> Result<Look, String> {
         behaviour: raw.behaviour,
         classes: raw.classes,
         template,
+        stylesheet_urls: raw
+            .stylesheets
+            .iter()
+            .map(|s| match &source.plugin {
+                Some(plugin) => format!("/static/plugins/{plugin}/{s}"),
+                None => format!("/static/{s}"),
+            })
+            .collect(),
+        stylesheets: raw.stylesheets,
         schema,
         source: format!("{origin}: {file}"),
+        plugin: source.plugin.clone(),
     })
 }
 
 /// Load every declaration of `sources`. A file that does not parse or
-/// validate is left out, and two declarations of one name are both left
-/// out; each refusal is returned (and logged by the caller), naming the
-/// file. A kernel look may only be declared by the kernel.
+/// validate is left out; each refusal is returned (and logged by the
+/// caller), naming the file. A kernel look may only be declared by the
+/// kernel: a plugin's declaration of one is disabled and the kernel's kept.
+/// Any other name declared twice is disabled in every source.
 pub fn load(sources: &[LookSource]) -> (Vec<Look>, Vec<String>) {
     let mut errors = Vec::new();
     let mut by_name: BTreeMap<String, Vec<Look>> = BTreeMap::new();
     for source in sources {
         for (file, text) in &source.files {
-            match parse(&source.origin, file, text) {
+            match parse(source, file, text) {
                 Ok(look) => by_name.entry(look.name.clone()).or_default().push(look),
                 Err(e) => errors.push(format!("{}: {file}: {e}; disabled", source.origin)),
             }
@@ -340,47 +396,111 @@ pub fn load(sources: &[LookSource]) -> (Vec<Look>, Vec<String>) {
     for (name, mut found) in by_name {
         if found.len() == 1 {
             looks.extend(found.pop());
-        } else {
-            let all: Vec<&str> = found.iter().map(|l| l.source.as_str()).collect();
+            continue;
+        }
+        let all: Vec<&str> = found.iter().map(|l| l.source.as_str()).collect();
+        let all = all.join(", ");
+        let kernel: Vec<usize> = (0..found.len())
+            .filter(|i| found[*i].plugin.is_none())
+            .collect();
+        if let [only] = kernel.as_slice() {
             errors.push(format!(
-                "look '{name}' is declared more than once ({}); every declaration is disabled",
-                all.join(", ")
+                "look '{name}' is declared more than once ({all}); it is a kernel look, so the kernel's declaration is kept and every plugin's is disabled"
+            ));
+            looks.push(found.swap_remove(*only));
+        } else {
+            errors.push(format!(
+                "look '{name}' is declared more than once ({all}); every declaration is disabled"
             ));
         }
     }
     (looks, errors)
 }
 
-static LOOKS: LazyLock<Vec<Look>> = LazyLock::new(|| {
+/// The loaded looks, with an index by name.
+struct Registry {
+    looks: Vec<Look>,
+    by_name: HashMap<String, usize>,
+}
+
+impl Registry {
+    fn new(looks: Vec<Look>) -> Self {
+        let by_name = looks
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.name.clone(), i))
+            .collect();
+        Self { looks, by_name }
+    }
+}
+
+/// The kernel's own looks.
+static KERNEL: LazyLock<Registry> = LazyLock::new(|| {
     let (looks, errors) = load(&[kernel_source()]);
     for error in errors {
         tracing::error!(error = %error, "look declaration refused");
     }
-    looks
+    Registry::new(looks)
 });
 
-static BY_NAME: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
-    LOOKS
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (l.name.clone(), i))
-        .collect()
-});
+/// The registry renders read: the kernel's until [`install`] puts the
+/// kernel's and the enabled plugins' in its place at startup.
+static CURRENT: LazyLock<parking_lot::RwLock<&'static Registry>> =
+    LazyLock::new(|| parking_lot::RwLock::new(&KERNEL));
+
+fn current() -> &'static Registry {
+    *CURRENT.read()
+}
+
+/// Load the kernel's looks and every source in `plugins` and make them the
+/// registry every render reads; the refusals are returned for the caller to
+/// log. Called once per server start (`AppState::new`); the registry it
+/// replaces stays alive, since a render may still hold it, so each start
+/// leaks one small registry: a start step, never a request step.
+///
+/// `check` is asked about each plugin look that loaded (its template and
+/// its lint); one it refuses is disabled with its reason.
+pub fn install(plugins: &[LookSource], check: &dyn Fn(&Look) -> Result<(), String>) -> Vec<String> {
+    let mut sources = vec![kernel_source()];
+    sources.extend(plugins.iter().cloned());
+    let (mut looks, mut errors) = load(&sources);
+    looks.retain(|look| {
+        if look.plugin.is_none() {
+            return true;
+        }
+        match check(look) {
+            Ok(()) => true,
+            Err(e) => {
+                errors.push(format!("{}: {e}; disabled", look.source));
+                false
+            }
+        }
+    });
+    let registry: &'static Registry = Box::leak(Box::new(Registry::new(looks)));
+    *CURRENT.write() = registry;
+    errors
+}
 
 /// Every look.
 pub fn all() -> &'static [Look] {
-    &LOOKS
+    &current().looks
 }
 
 /// The look named `name`.
 pub fn find(name: &str) -> Option<&'static Look> {
-    BY_NAME.get(name).map(|i| &LOOKS[*i])
+    let registry = current();
+    registry.by_name.get(name).map(|i| &registry.looks[*i])
+}
+
+/// Whether `name` is a kernel look.
+pub fn is_kernel(name: &str) -> bool {
+    KERNEL.by_name.contains_key(name)
 }
 
 /// Every look with the field types it draws, for the settings schema's
 /// `look` kind.
 pub fn accepted_types() -> BTreeMap<String, Vec<String>> {
-    LOOKS
+    all()
         .iter()
         .map(|l| (l.name.clone(), l.accepts.clone()))
         .collect()
@@ -1018,6 +1138,7 @@ mod tests {
     fn a_declaration_is_read_strictly() {
         let source = |files: &[(&str, &str)]| LookSource {
             origin: "test".into(),
+            plugin: Some("test".into()),
             files: files
                 .iter()
                 .map(|(a, b)| ((*a).into(), (*b).into()))
@@ -1057,12 +1178,34 @@ mod tests {
             source(&[("a.look.toml", ok)]),
             LookSource {
                 origin: "other".into(),
+                plugin: Some("other".into()),
                 files: vec![("a.look.toml".into(), ok.into())],
             },
         ]);
         assert!(looks.is_empty());
         assert!(
             errors[0].contains("test: a.look.toml") && errors[0].contains("other: a.look.toml"),
+            "{errors:?}"
+        );
+        // A plugin naming a kernel look: the kernel's is kept, the plugin's
+        // disabled, both named.
+        let (looks, errors) = load(&[kernel_source(), source(&[("title.look.toml", ok)])]);
+        let titles: Vec<&Look> = looks.iter().filter(|l| l.name() == "title").collect();
+        assert_eq!(titles.len(), 1);
+        assert!(titles[0].plugin().is_none());
+        assert!(
+            errors[0].contains("kernel: title.look.toml")
+                && errors[0].contains("test: title.look.toml"),
+            "{errors:?}"
+        );
+        // A plugin look draws through its template.
+        let (looks, errors) = load(&[source(&[(
+            "k.look.toml",
+            "label = \"K\"\naccepts = [\"text\"]\ndraw = \"kernel\"\n",
+        )])]);
+        assert!(looks.is_empty());
+        assert!(
+            errors[0].contains("draws through its template"),
             "{errors:?}"
         );
     }

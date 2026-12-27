@@ -800,6 +800,14 @@ async fn view_item(
         &crate::display::behaviour::scripts(&display.behaviours),
         state.runtime().map_tiles.as_ref(),
     );
+    // The stylesheets the item's plugin looks and layout declare.
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &display.stylesheets.iter().cloned().collect::<Vec<_>>(),
+        &[],
+        state.runtime().map_tiles.as_ref(),
+    );
     // What the page builder's gather references draw needs, after the
     // item's own behaviours.
     super::helpers::merge_page_assets(
@@ -1046,8 +1054,8 @@ pub(crate) type PageFiles = std::collections::HashMap<Uuid, serde_json::Value>;
 /// value the viewer may view, in the field's order, each
 /// `{id, title, type, url, files, image, caption, credit}`. `files` are the referenced item's
 /// own File field values the viewer may be served, each a [`PageFiles`] entry
-/// whose `alt` is the referenced item's `field_alt_text`, else the file's alt
-/// text, else the referenced item's title; `image` is the first of them that
+/// whose `alt` is the referenced item's `field_alt_text`, else the alt text of the
+/// file's media item, else the referenced item's title; `image` is the first of them that
 /// is an `image/*` file, or null; `caption` is the item's `field_caption` through
 /// its text format (filtered HTML) and `credit` its `field_credit` (plain
 /// text), each null when empty. A field with no viewable target is left out.
@@ -1984,7 +1992,9 @@ async fn edit_item_form(
 
     let content_type = state
         .content_types()
-        .get(&item.item_type)
+        .get_or_load(&item.item_type)
+        .await
+        .map_err(|e| AppError::internal_ctx(e, "load the item's type"))?
         .ok_or_else(|| AppError::not_found("content type"))?;
 
     item_form_page(
@@ -2036,7 +2046,9 @@ async fn update_item(
         refuse_unless_may_edit(&state, &user, &stored).await?;
         let content_type = state
             .content_types()
-            .get(&stored.item_type)
+            .get_or_load(&stored.item_type)
+            .await
+            .map_err(|e| AppError::internal_ctx(e, "load the item's type"))?
             .ok_or_else(|| AppError::not_found("content type"))?;
         match submitted_fields(
             &state,

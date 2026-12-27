@@ -1,0 +1,40 @@
+query_id: stories_ribbon
+label: Story ribbon
+description: The photo stories side by side, through the example plugin's ribbon spread.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: story
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 14
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: ribbon
+    settings:
+      separator: slash
+      show_count: true
+      gap: lg
+  row:
+    lens: card
+plugin: core

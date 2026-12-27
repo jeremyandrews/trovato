@@ -1046,6 +1046,7 @@ async fn create_media(
         None,
         None,
         Some(adoption),
+        None,
     )
     .await?;
     Ok(id)
@@ -1144,8 +1145,19 @@ async fn describe_media(
         author_id: None,
         created: None,
     };
-    let written =
-        Item::update_in(tx, id, saving.user, input, None, state, None, None, None).await?;
+    let written = Item::update_in(
+        tx,
+        id,
+        saving.user,
+        input,
+        None,
+        state,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
     Ok(if written {
         Described::Written
     } else {
@@ -1206,9 +1218,6 @@ pub async fn release(
             "SELECT i.id FROM item i JOIN item_kind k ON k.code = i.kind AND k.name = $3 \
              WHERE i.id = $1 AND i.tenant_id = $2 AND i.status = 0 \
                AND NOT EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = i.id) \
-               AND NOT EXISTS (SELECT 1 FROM file_managed f \
-                               JOIN file_reference r ON r.file_id = f.id \
-                               WHERE f.media_id = i.id AND r.item_id <> i.id) \
                AND NOT EXISTS (SELECT 1 FROM site_config c, unnest($5::text[]) AS s(slot) \
                                WHERE c.tenant_id = i.tenant_id AND starts_with(c.key, $4) \
                                  AND c.value -> 'values' ->> s.slot = i.id::text)",

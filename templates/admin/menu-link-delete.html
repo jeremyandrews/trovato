@@ -10,6 +10,6 @@
     <p>{{ t(s="Delete this link?") }}</p>
     {% endif %}
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
-    <p><a href="/admin/structure/menus/{{ menu_name }}">{{ t(s="Cancel") }}</a></p>
+    <p><a href="/admin/structure/menus/{{ menu.name }}">{{ t(s="Cancel") }}</a></p>
 </div>
 {% endblock content %}

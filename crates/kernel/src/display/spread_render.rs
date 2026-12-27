@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::behaviour::Behaviour;
+use super::cell_width::{CellSizes, ContentRegion};
 use super::lens::{LabelPosition, LensConfig, LensField, ResolvedLens};
 use super::listing::{self, Options, Row};
 use super::plan::{
@@ -80,6 +81,14 @@ pub struct Page<'a> {
     pub argument: Option<String>,
     /// The exposed filter form, already drawn; empty for none.
     pub exposed_form: String,
+    /// Whether a visitor's exposed filter cut the rows: an empty result is
+    /// then "no matches", not "no content".
+    pub filtered: bool,
+    /// Whether the visitor may choose the page's size: every row must then be
+    /// within reach of a page link, whatever pager the wrapper names.
+    pub page_sizes: bool,
+    /// The place it is drawn in, for the `sizes` of its images.
+    pub region: ContentRegion,
     /// Whether the wrapper draws a title (a gather page does; a tile, under
     /// its own title, does not unless one is configured).
     pub default_title: bool,
@@ -98,7 +107,7 @@ pub struct Page<'a> {
 pub struct Rendered {
     /// The wrapper and the spread.
     pub html: String,
-    /// The spread's stylesheets, each once.
+    /// The spread's stylesheets and its rows' looks' and layouts', each once.
     pub stylesheets: Vec<String>,
     /// The ES modules the page attaches: the behaviours the rows and the
     /// wrapper need, then the spread's own module.
@@ -161,7 +170,37 @@ fn context(state: &AppState, page: &Page<'_>, heading_level: u8) -> Context {
         now: chrono::Utc::now().timestamp(),
         image_sizes: None,
         eager_first_image: false,
+        card_link: false,
     }
+}
+
+/// The text an empty `query` shows where no spread draws it (a theme's own
+/// gather template, a tile's list), in `language` and through the
+/// `filtered_html` text format: the one for no matches when a visitor's
+/// filter cut the rows (`filtered`), else the one for no content. `None` when
+/// the gather has none of its own for the case, which is the template's
+/// translated default.
+pub fn empty_html(query: &GatherQuery, filtered: bool, language: &str) -> Option<String> {
+    empty_source(query, filtered, language)
+        .map(|text| crate::content::FilterPipeline::for_format("filtered_html").process(&text))
+}
+
+/// The source of [`empty_html`]: the display's own translation, else the
+/// site's for that text, else the text as stored.
+fn empty_source(query: &GatherQuery, filtered: bool, language: &str) -> Option<String> {
+    let layout = &query.display.layout;
+    let (key, stored) = if filtered {
+        ("no_matches_text", &layout.no_matches_text)
+    } else {
+        ("empty_text", &query.display.empty_text)
+    };
+    let stored = stored.as_deref().filter(|t| !t.trim().is_empty())?;
+    let own = layout
+        .translations
+        .get(language)
+        .and_then(|texts| texts.get(key))
+        .filter(|t| !t.trim().is_empty());
+    Some(own.map_or_else(|| crate::i18n::text(stored, &[]), Clone::clone))
 }
 
 /// The theme `post_list` shape a legacy list took: its preset groups (each a
@@ -180,8 +219,10 @@ async fn lens_rows(
     first: Option<&(u32, String)>,
     theme_shape: bool,
     row_level: u8,
-    image_sizes: &str,
+    image_sizes: &CellSizes,
+    card_link: bool,
     behaviours: &mut BTreeSet<Behaviour>,
+    sheets: &mut BTreeSet<String>,
     shape_out: &mut ThemeShape,
 ) -> Option<Vec<PlannedRow>> {
     let item_type = page.query.definition.item_type.as_deref();
@@ -237,12 +278,14 @@ async fn lens_rows(
         options.image = image;
         options.categories = Some(&categories);
         options.image_sizes = Some(image_sizes);
+        options.card_link = card_link;
         // The page's first image is the first a batch draws: lead rows that
         // draw none leave it to the rows after them.
         options.eager_first_image = eager_pending;
         let drawn = listing::render(state, page.viewer, rows, options).await;
         eager_pending &= !drawn.rows.iter().any(|row| row.tree.eager_image);
         behaviours.extend(drawn.behaviours.iter().copied());
+        sheets.extend(drawn.stylesheets.iter().cloned());
         planned.extend(drawn.rows.into_iter().map(|row| PlannedRow {
             id: row.id,
             lens: Some(row.tree.lens.lens.clone()),
@@ -287,8 +330,9 @@ fn field_rows(
     page: &Page<'_>,
     fields: &[RowField],
     heading_level: u8,
-    image_sizes: &str,
+    image_sizes: &CellSizes,
     behaviours: &mut BTreeSet<Behaviour>,
+    sheets: &mut BTreeSet<String>,
 ) -> Vec<PlannedRow> {
     let item_fields = page
         .query
@@ -310,6 +354,17 @@ fn field_rows(
             .iter()
             .map(|f| {
                 let kind = schema.get(&f.field).cloned().flatten();
+                if let Some(named) = f.look.as_deref()
+                    && !super::columns::allows(&kind, named)
+                {
+                    super::plugin_defs::warn_once(
+                        &format!("look:gather.{}:{}:{named}", page.query.query_id, f.field),
+                        &format!(
+                            "gather {}, field {}, names the look '{named}', which is missing, disabled or cannot draw the field; its default look is used",
+                            page.query.query_id, f.field
+                        ),
+                    );
+                }
                 let look = f
                     .look
                     .as_deref()
@@ -343,7 +398,7 @@ fn field_rows(
     };
     let mut ctx = context(state, page, heading_level);
     // The rows' images are read with the cell's width, as a lens row's are.
-    ctx.image_sizes = Some(image_sizes.to_string());
+    ctx.image_sizes = Some(image_sizes.clone());
     let first_ctx = Context {
         eager_first_image: page.eager_first_image,
         ..ctx.clone()
@@ -421,6 +476,7 @@ fn field_rows(
             eager_pending &= !tree.eager_image;
             super::draw::draw(&mut tree, theme);
             behaviours.extend(tree.behaviours.iter().copied());
+            sheets.extend(tree.stylesheets.iter().cloned());
             let drawn: Vec<&super::tree::FieldNode> = tree.lens.fields().collect();
             let cells: Vec<Cell> = fields
                 .iter()
@@ -522,6 +578,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     let display = &page.query.display;
     let wrapper = &display.layout.wrapper;
     let mut behaviours = BTreeSet::new();
+    let mut sheets: BTreeSet<String> = BTreeSet::new();
     // Rows sit below the title when the wrapper draws one (as `plan_spread`
     // places the group headings), else below the place they are drawn in.
     let titled = wrapper.title.as_ref().is_some_and(|t| !t.trim().is_empty()) || page.default_title;
@@ -541,12 +598,16 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     }
     let mut shape: ThemeShape = (None, Vec::new());
     // The `sizes` every row's images are read with, from the cell width.
-    let image_sizes = spread_plan::image_sizes(
+    let image_sizes = spread_plan::cell_sizes(
         effective.spread,
         &effective.settings,
+        display.layout.cell_width.as_ref(),
         &tokens_theme,
         &page.query.query_id,
+        page.region.clone(),
     );
+    let card_link = matches!(effective.row, RowPlan::Lens { .. })
+        && display.layout.row.as_ref().is_some_and(|row| row.card_link);
 
     let (mut rows, fields_used) = match &effective.row {
         RowPlan::Lens {
@@ -561,7 +622,9 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             *theme_shape,
             row_level,
             &image_sizes,
+            card_link,
             &mut behaviours,
+            &mut sheets,
             &mut shape,
         )
         .await
@@ -577,6 +640,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
                         row_level,
                         &image_sizes,
                         &mut behaviours,
+                        &mut sheets,
                     ),
                     Some(fields),
                 )
@@ -592,6 +656,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
                     row_level,
                     &image_sizes,
                     &mut behaviours,
+                    &mut sheets,
                 ),
                 Some(fields),
             )
@@ -606,7 +671,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             .collect();
     }
     if let Some(named) = &named {
-        name_rows(state, &page, named, &image_sizes, &mut rows);
+        name_rows(state, &page, named, image_sizes.text(), &mut rows);
     }
 
     if effective.spread.name() == spread::MAP {
@@ -639,12 +704,21 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         .as_ref()
         .map(|f| columns(f, &page))
         .unwrap_or_default();
-    let pager_kind = wrapper
+    let pager_kind = match wrapper
         .pager
-        .unwrap_or_else(|| PagerKind::from_config(&display.pager));
+        .unwrap_or_else(|| PagerKind::from_config(&display.pager))
+    {
+        // Rows past the page a visitor sized must stay within reach.
+        PagerKind::None | PagerKind::ShowMore if page.page_sizes => PagerKind::Full,
+        kind => kind,
+    };
+    if card_link {
+        shape.1.push("spread--card-links".to_string());
+    }
     let input = SpreadInput {
         spread: effective.spread,
         settings: &effective.settings,
+        cell_width: display.layout.cell_width.as_ref(),
         tokens: &tokens_theme,
         gather: &page.query.query_id,
         instance: page.instance.as_deref(),
@@ -657,10 +731,8 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         title,
         header_html: filtered(&display.header),
         footer_html: filtered(&display.footer),
-        empty_text: display
-            .empty_text
-            .as_ref()
-            .map(|t| tokens(t, &page, &escape_text)),
+        empty_html: filtered(&empty_source(page.query, page.filtered, page.language)),
+        filtered: page.filtered,
         pager: PagerInput {
             kind: Some(pager_kind),
             page: page.result.page,
@@ -694,23 +766,47 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             ..Rendered::default()
         };
     }
-    let html = draw(state, effective.spread, &tree, &page);
+    let (html, drawn) = draw(state, effective.spread, &tree, &page);
     let mut scripts = super::behaviour::scripts(&behaviours);
-    if let Some(module) = effective.spread.module() {
-        scripts.push(format!("/static/{module}"));
+    // A spread's own module and stylesheets, only on a page its template
+    // drew rows on (not for an empty result, which the wrapper draws as its
+    // empty text, nor when the template failed and the rows were drawn
+    // bare); a plugin's from its own `/static/plugins/<name>/`, same origin
+    // (`docs/design/display.md`, section 8).
+    let own_assets = drawn && !tree.empty;
+    if own_assets {
+        scripts.extend(effective.spread.module_url());
     }
     Rendered {
         html,
-        stylesheets: effective
-            .spread
-            .stylesheets()
-            .iter()
-            .map(|s| format!("/static/{s}"))
-            .collect(),
+        // The spread's own stylesheets (only when its template drew rows),
+        // the one link card's whatever the spread, then those its rows'
+        // plugin looks and layouts declare.
+        stylesheets: {
+            let mut all = if own_assets {
+                effective.spread.stylesheet_urls()
+            } else {
+                Vec::new()
+            };
+            if card_link {
+                all.push(CARD_LINKS_CSS.to_string());
+            }
+            all.extend(
+                sheets
+                    .into_iter()
+                    .filter(|s| !all.contains(s))
+                    .collect::<Vec<_>>(),
+            );
+            all
+        },
         scripts,
         hidden: false,
     }
 }
+
+/// The rules that stretch a title's link over its card (the row's
+/// `card_link`).
+const CARD_LINKS_CSS: &str = "/static/css/spreads/card-links.css";
 
 /// What an interactive spread reads from each row beyond its drawing.
 struct Named {
@@ -851,7 +947,8 @@ fn name_rows(
 /// Give each row its place for the `map` spread, read as the `map` look
 /// reads one ([`super::maps::located_by`]) from the gather's own row: a
 /// field the viewer may not see is already gone from it, so neither the
-/// place nor its links are ever written, and nothing is loaded. A row has
+/// place, its links nor its stored route ([`super::route`]) is ever written,
+/// and nothing is loaded. A row has
 /// one pin: the first place of a field that holds several.
 fn place_rows(
     page: &Page<'_>,
@@ -902,6 +999,11 @@ fn place_rows(
                 } else {
                     Vec::new()
                 },
+                drive: super::route::drive(
+                    raw.get("id").and_then(Value::as_str).unwrap_or_default(),
+                    &settings,
+                    &sibling,
+                ),
             });
     }
 }
@@ -984,13 +1086,39 @@ fn finish_columns(tree: &mut SpreadTree) {
     }
 }
 
-/// The spread through its template, inside the wrapper.
-fn draw(state: &AppState, spread: &spread::Spread, tree: &SpreadTree, page: &Page<'_>) -> String {
+/// `tree` with each row's and cell's drawn markup put in `slots` and a
+/// marker in its place ([`super::walls`]).
+fn slotted(tree: &SpreadTree, slots: &mut super::walls::Slots) -> SpreadTree {
+    let mut out = tree.clone();
+    for section in &mut out.sections {
+        for row in &mut section.rows {
+            row.html = slots.slot(std::mem::take(&mut row.html));
+            for cell in &mut row.cells {
+                cell.html = slots.slot(std::mem::take(&mut cell.html));
+            }
+        }
+    }
+    out
+}
+
+/// The spread through its template, inside the wrapper, and whether its
+/// template drew it (`false` when none was found or it failed, and its
+/// rows were drawn bare). What the spread's
+/// template writes, kernel or plugin, passes the display policy before the
+/// page sees it; the rows and cells it places are the plan's drawing and
+/// come back untouched ([`super::walls`]).
+fn draw(
+    state: &AppState,
+    spread: &spread::Spread,
+    tree: &SpreadTree,
+    page: &Page<'_>,
+) -> (String, bool) {
     let theme = state.theme();
     let tera = theme.tera();
     let suggestions = spread.template_suggestions(&page.query.query_id);
+    let mut slots = super::walls::Slots::new();
     let mut context = tera::Context::new();
-    context.insert("display", tree);
+    context.insert("display", &slotted(tree, &mut slots));
     context.insert("query", page.query);
     let spread_html = suggestions
         .iter()
@@ -1000,19 +1128,23 @@ fn draw(state: &AppState, spread: &spread::Spread, tree: &SpreadTree, page: &Pag
                 .inspect_err(|e| tracing::warn!(template = %template, error = ?e, "spread template failed; its rows are drawn bare"))
                 .ok()
         })
-        .unwrap_or_else(|| bare(tree));
+        .map(|html| slots.clean(&html));
+    let drawn = spread_html.is_some();
+    let spread_html = spread_html.unwrap_or_else(|| bare(tree));
+    context.insert("display", tree);
     context.insert("spread_html", &spread_html);
     context.insert("exposed_filter_form", &page.exposed_form);
     if let Some(term) = page.term {
         context.insert("term", term);
     }
-    match tera.render("gather/spread.html", &context) {
+    let html = match tera.render("gather/spread.html", &context) {
         Ok(html) => html,
         Err(e) => {
             tracing::warn!(error = ?e, "the spread wrapper failed; the spread is drawn alone");
             spread_html
         }
-    }
+    };
+    (html, drawn)
 }
 
 /// A spread without a template that draws it: its rows in a list, so no

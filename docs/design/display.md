@@ -654,7 +654,7 @@ A spread is declared in `<name>.spread.toml`:
 | `stylesheets` | Relative `.css` paths, as for components. |
 | `module` | At most one same origin ES module. |
 | `classes` | The classes its templates and settings may add. |
-| `cell_width` | An expression over its settings giving one cell's width per breakpoint, for image `sizes`, such as `100vw / columns`. |
+| `cell_width` | One cell's width as a part of the content region, for image `sizes`: a fraction (`1/3`), one over an integer setting (`1/columns`), or a fraction per breakpoint (`{ base = "1/1", md = "1/2" }`). See "The width of a cell". |
 
 **Gather display.** `QueryDisplay` gains, by addition:
 
@@ -702,6 +702,58 @@ the first image field, and the theme's `featured_images = off` class hides it
 in lists, as [themes.md](themes.md) specifies today; no per theme lens is
 needed.
 
+**The width of a cell.** `cell_width` is a closed grammar, checked when a
+declaration loads and when the builder saves a display:
+
+```
+cell_width = part | { breakpoint: part, … }     # "base" is required in the map
+part       = "n/d" | "1/<an integer setting>"   # 1 <= n <= d <= 12; the setting not in a map
+```
+
+A breakpoint is `base` or one the theme declares (`sm`, `md`, `lg`, `xl`), and
+a part holds from it up. A display may carry its own `cell_width`, which wins
+over its spread's, for a theme or a template that lays one gather out
+differently. The part is of the **content region**, never of the viewport, and
+three widths are multiplied for an image's `sizes`:
+
+1. the region: the viewport, no wider than the theme's page
+   (`[page_layout] content_max`), less every declared sidebar that stands beside
+   the content at that width and holds a tile on this page. A tile's own
+   region, when it is a sidebar, is that sidebar's width;
+2. the cell's part of it, at each breakpoint;
+3. the column of the lens layout the image is drawn in (`media_left`,
+   `two_column`), and of every lens it is nested in.
+
+Gaps and padding are left out, so `sizes` errs wide: a browser may fetch one
+width more than it needs, never one too few. The one exception is a reader who
+changed their browser's own text size: the widths are written in pixels, for
+the usual 16, while most themes lay out in `rem`, so with larger text a cell
+can be wider than `sizes` says.
+
+**Items per page.** A display may let the visitor choose the page's size from
+a closed list the site builder writes:
+
+```json
+{ "items_per_page": 10, "page_sizes": { "sizes": [25, 50], "all": true } }
+```
+
+The gather's own size is always one of the choices, as the site's cap when it
+is larger than that. "All" is offered only when
+it is true: when every result fits under the site's cap (`gather_show_all_cap`,
+200 unless changed, at most 1000). On a longer list the same choice is the
+cap's own number, and the pager reaches the rest. The choice is a select in
+the exposed form and travels as `?per_page=`, so it needs no script, is part of
+the address (and so of the edge cache key) and stays in every pager link; the
+gather's own size is written without the parameter, so one page has one
+address. A number the gather does not offer is ignored.
+
+**One link a card.** `"row": { "lens": "card", "card_link": true }` makes the
+whole card a link: the title's link is stretched over the card by the
+stylesheet, and no other link to the item is drawn in it. There is one link in
+the page and one stop in the tab order, named by the title; every other link or
+control in the card is raised above it and stays reachable; links never nest.
+A lens that does not draw the title keeps its own links.
+
 **The kernel wrapper**, drawn around every spread so none implements it:
 
 - grouping by one or more fields in order, each with a transform (`none`,
@@ -715,7 +767,12 @@ needed.
   reset link, and the exposed sorts below;
 - a result summary ("Showing 21 to 40 of 312"), as a live region only when the
   results change in place;
-- empty behaviour: `empty_text`, or hide the whole spread;
+- empty behaviour: `empty_text` for a list with no content, `no_matches_text`
+  when a visitor's exposed filter is what emptied it, both through
+  `filtered_html` and each with a translation per language
+  (`"translations": { "it": { "empty_text": "…" } }`), or hide the whole
+  spread. A gather tile may instead hide only its title while it has no rows
+  (`hide_title_when_empty`);
 - a pager: `none`, `full`, `mini`, `load_more`, `show_more` (N rows, then a
   button revealing the rest already on the page). `load_more` is a real link
   to the next page, which the module enhances to append rows and move focus to
@@ -825,9 +882,9 @@ these paths and differences:
   takes a list of sources and refuses a name declared twice, naming both
   files; the kernel set is checked at startup (`spread::check_kernel`, from
   `AppState::new`). A plugin's `spreads/` directory is reserved
-  (`PLUGIN_SPREADS_DIR`) and not read until B478i. `cell_width` accepts
-  `100vw` or `100vw / <integer setting>`, resolved per breakpoint
-  (`Spread::cell_widths`) for image sets to read.
+  (`PLUGIN_SPREADS_DIR`) and not read until B478i. `cell_width` accepted
+  `100vw` or `100vw / <integer setting>`, resolved per breakpoint, until
+  B478l gave it the grammar above.
 - **Stored display.** `QueryDisplay` gains, by addition and flattened into
   the same JSON object, `spread`, `row`, `wrapper` (`title`, `grouping`,
   `summary`, `hide_empty`, `pager`, `show_more_count`), `exposed_sorts` and
@@ -850,13 +907,11 @@ these paths and differences:
 - **`exposed_sorts` and `offset` are on the display**, not the definition the
   section names: both are about what a page shows, the definition is shared
   by the JSON API, feeds and plugins, and the display already travels with
-  every reader that draws. An `offset` is a window: the gather runs from its
-  first row for `offset` plus the rows of the pages up to the one shown, and
-  drops the first `offset` (`routes::gather::run_gather`), so it stays
-  correct with every access pass the engine applies. The window is bounded
-  by the engine's largest page (`MAX_ITEMS_PER_PAGE`, 100 rows), and the
-  total counts only the rows after the offset within it, the same on every
-  page, so the pager ends where the rows do.
+  every reader that draws. The rows an `offset` skips are rows this viewer
+  may see: page `n` starts `offset` rows further into the visible ones
+  (`GatherService::execute_definition_after`, `gather/paging.rs`), so a page
+  costs its own rows, not the ones before it, and every later page is
+  reached. The total counts the rows after the offset.
 - **Reading `format`** (`spread::effective`) is as section 4 says, with one
   addition: a `list` of items with no stored spread keeps the theme's
   `post_list` shape (lens, image, year or category groups, the `post-list`
@@ -936,8 +991,7 @@ these paths and differences:
   rows `load_more` appends (a trimmed text's toggle in a new row); checking
   `exposed_sorts` fields against the gather and field access when saved (a
   visitor's choice is already limited to the list); page builder references
-  in the shared traversal budget, and their own spread or row; rows past
-  the engine's largest page for a gather with an `offset`.
+  in the shared traversal budget, and their own spread or row.
 
 ### Where it is (B478f)
 
@@ -1235,7 +1289,7 @@ and what a plugin's page may write; every value escaped by whoever writes it:
   the place's "open in maps" menu, the markup of "Open in maps" above
   (`templates/looks/_maps_menu.html`, which both looks include).
 - `data-zoom` is the zoom a map of one place opens at (1 to 19, 15 by
-  default, a street). A map of several places opens showing them all.
+  default, a street), unless the place has a route to show whole. A map of several places opens showing them all.
 - `map--small`, `map--medium` and `map--large` set the height. No `style`
   attribute is needed or allowed.
 - The words are the `data-label-*` attributes, written from the locale
@@ -1247,9 +1301,9 @@ and what a plugin's page may write; every value escaped by whoever writes it:
   reads only that, so a plugin cannot name another server (and the policy
   would refuse its images if it tried).
 - Later parts extend it by addition: a list of results beside a map and
-  "Show on map" (B628, "A list with its map" below) and routes are new
-  attributes and children, and a module that knows none of them draws what is
-  described here.
+  "Show on map" (B628, "A list with its map" below) and a start and routes
+  (B629, "Driving routes" below) are new attributes and children, and a
+  module that knows none of them draws what is described here.
 
 **The behaviour.** `map` joins the closed set
 (`crates/kernel/src/display/behaviour.rs`, `static/js/behaviours/map.js`)
@@ -1257,7 +1311,8 @@ and brings `open_in_maps` with it for its popups. The module waits until the
 map comes within 300 px of the window, then loads Leaflet, draws the map and
 hides the list:
 
-- It opens on all its places (`fitBounds`), or on one place at `data-zoom`.
+- It opens on all its places (`fitBounds`), or on one place at `data-zoom`;
+  with routes, on those and the start too ("Driving routes" below).
 - Zoom buttons, double click, pinch and the keyboard move it (Tab to the
   map, then the arrow keys, `+` and `-`). The mouse wheel scrolls the page
   and does not zoom (`scrollWheelZoom: false`).
@@ -1298,8 +1353,15 @@ both apply, keeping report only mode and the report address. An error page
 that replaced a map page's body, and a `304`, get the plain policy. Leaflet's
 own script is loaded by the module from the site; the map's rules, with and
 without script, are in `static/css/base.css`, and those of a list with its
-map in `static/css/spreads/map.css`. A page without a map gains no
+map in `static/css/spreads/map.css`. The start's and the routes' are in
+`static/css/map.css`, attached with Leaflet's, so a page without a map does not
+load them. A page without a map gains no
 source, script or stylesheet.
+
+The canvas is its own stacking context (`isolation: isolate` on `.map__canvas`),
+so the numbers Leaflet gives its layers and controls, up to 1000, stay inside
+the map, and a theme's menu or the sticky bar opened over it is drawn above it
+whatever its own number (`tests/admin-a11y/specs/bg30w.spec.mjs`).
 
 **Plugin pages.** A themed page a plugin answers with
 (`routes::plugin_api`, `themed_response`) gets every kernel behaviour its
@@ -1321,13 +1383,14 @@ or a Float latitude beside a Float longitude, with `latitude_field`,
 | Setting | Default | Meaning |
 |---|---|---|
 | `height` | `medium` | `small`, `medium` or `large`. |
-| `zoom` | 15 | The zoom a map of one place opens at, 1 to 19. |
+| `zoom` | 15 | The zoom a map of one place opens at, 1 to 19; not used when the place has a route. |
 | `menu` | on | Whether each place's popup and the list carry the map apps menu. |
 | `numbered` | off | The markers show 1, 2, 3 in the field's order, and the list is an `ol`. |
 
 `apple`, `google`, `openstreetmap` and the directions start
 (`origin_latitude`, `origin_longitude`, `origin_label`) build the menu's
-links exactly as in "Open in maps".
+links exactly as in "Open in maps", and mark the start on the map. The
+settings of "Driving routes" below add the drive from there.
 
 **Checks.** `crates/kernel/tests/map_test.rs`: the policy with and without a
 map on a rendered item page, a page cache hit, a plugin's page with and
@@ -1369,7 +1432,8 @@ chosen).
 
 `apple`, `google`, `openstreetmap` and the directions start
 (`origin_latitude`, `origin_longitude`, `origin_label`) are as in "Open in
-maps".
+maps", and mark the start on the map; "Driving routes" below adds the drive
+from there.
 
 - **Groups.** A grouped gather draws a list and a map for each group, the map
   named for its group and numbered from 1. In one list without groups the
@@ -1448,8 +1512,10 @@ is escaped by whoever writes it:
 **Selection.** One place of each map is selected at a time, the first when
 the page opens. Its card and its pin have `aria-current="true"`; a line under
 the map, a polite live region, names it ("Selected: 3. Torre Grossa"). "Show
-on map" centres the pin and scrolls the map into view only when it is not.
-Choosing a pin scrolls its card into view and leaves focus on the pin; a pin
+on map" centres the pin (a place with a route shows the route instead) and
+scrolls the map into view only when it is not. Choosing a pin scrolls its card
+into view, except where the list is under the map and the place has a route,
+which that would scroll away, and leaves focus on the pin; a pin
 here opens no popup, since its card has the menu. The selected card has a
 thick edge and a squared, filled number, and the selected pin is larger and
 ringed, so neither is told apart by colour alone.
@@ -1485,6 +1551,184 @@ selected pin on its place at each zoom, load more, show more, the map beside
 its own list only, a list with no place, Leaflet refused, the plugin's page
 and no script. `docs/screenshots/b628/` holds the pages with real tiles.
 
+### Driving routes (B629)
+
+A map may have a start, and a place a stored driving route from it. Pointing at
+the place, focusing it or tapping it draws the route as one line and says its
+time. It works on every map above: the `map` look, the `map` spread and the
+markup a plugin's page writes. The site stores the route; neither the server
+nor the browser asks a routing service for one, and showing one fetches
+nothing.
+
+**The settings.** The start is the directions start of the look and the spread
+(`origin_latitude`, `origin_longitude`, `origin_label`): the map marks it with
+a square pin named for screen readers ("Start: The house"), and the
+directions menus start there. Both have three more settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `route_field` | none | A text field holding the route, a GeoJSON `LineString` from the start to the place. GeoJSON writes each point longitude first. |
+| `route_minutes_field` | none | A number field holding the driving time in minutes. |
+| `route_distance_field` | none | A number field holding the distance in kilometres, said after the time. |
+
+- **What is checked** (`display/route.rs`): the type is `LineString`, there are
+  2 to 2,000 points and every point is in range. Latitude and longitude swapped
+  is refused when it puts a point out of range. A route that fails is left out
+  and logged once with the item's id and the reason; the place, its pin and
+  its time still show. The page carries each point to six decimals and no
+  heights. Stored text over 256 KB is refused unread, and a distance that is
+  not above zero and at most 20,000 km is not said.
+- **What needs what.** The minutes are the drive: a route without them is not
+  drawn, and minutes without a route are said as text and draw nothing. Zero,
+  a negative number and more than a week are no time.
+- **Who sees it.** A route, time or distance in a field the viewer may not see
+  never reaches the page, as with the place itself.
+- **Several places.** An item has one route, so a `map` look drawing several
+  places of one field draws none; in the spread the route goes with the row's
+  pin.
+- **Cost.** All of it is read from the row or item already loaded: no
+  statement and no plugin call (`performance_test`,
+  `a_list_with_driving_routes_costs_the_same_at_5_and_20_rows`). A route of
+  2,000 points adds about 40 KB to the page before compression; a few hundred
+  points draw a road well.
+
+**The markup contract, extended.** The start is on the map's element and the
+route on the place's, a `.map__place` or a `data-map-card`. A complete map of
+one place with its route, every value escaped by whoever writes it:
+
+```html
+<div class="map map--medium" data-behaviour="map" role="region"
+     aria-label="Map: a day out"
+     data-origin-latitude="43.4703" data-origin-longitude="11.0436"
+     data-origin-label="The house">
+  <ul class="map__places">
+    <li class="map__place" data-lat="43.4022" data-lon="10.8609"
+        data-route="{&quot;type&quot;:&quot;LineString&quot;,&quot;coordinates&quot;:[[11.0436,43.4703],[10.99,43.42],[10.92,43.41],[10.8609,43.4022]]}"
+        data-route-minutes="45" data-route-distance="31">
+      <span class="map__name">Volterra</span>
+      <span class="map__time">About 45 min by car, 31 km</span>
+      <details class="look-maps" data-behaviour="open_in_maps">
+        <summary class="look-maps__button"><span class="look-maps__label">Volterra</span></summary>
+        <div class="look-maps__menu"><ul class="look-maps__links">
+          <li><a class="look-maps__link" rel="noopener"
+            href="https://www.google.com/maps/dir/?api=1&amp;origin=43.4703,11.0436&amp;destination=43.4022,10.8609&amp;travelmode=driving">Google
+            Maps</a></li>
+        </ul></div>
+      </details>
+    </li>
+  </ul>
+</div>
+```
+
+The route's data, before escaping, is what a site stores in the text field too:
+
+```json
+{"type":"LineString","coordinates":[[11.0436,43.4703],[10.99,43.42],[10.92,43.41],[10.8609,43.4022]]}
+```
+
+- `data-origin-latitude` and `data-origin-longitude` are both needed for a
+  start; `data-origin-label` is optional. The kernel builds no links for a
+  plugin: it writes the same start into its directions.
+- `data-route` and `data-route-minutes` are both needed for a route;
+  `data-route-distance`, in kilometres, is optional. The module makes the
+  checks above again and draws no route that fails one.
+- The time in words is the page's to write, so it is there without script. The
+  popup of a plain map's place repeats it from `.map__time`, and the module
+  says the same words over the map, from the minutes and the page's
+  translated table: "About 45 min by car", "About 1 h 10 min by car, 62 km".
+
+`test_plugin_api`'s pages `/tpa/map?routes` and `/tpa/map?cards&routes` write
+this for a map of places and for cards tied to a map.
+
+**Showing it** (`showRoutes` in `map.js`):
+
+- **Pointing or focusing.** A pin, the card of a list's place and the popup of
+  a plain map's place all stand for the place. The route shown is that of the
+  one pointed at or focused, whichever came last; leaving hides it, and so
+  does Escape.
+- **Tapping.** A tap on a pin or a card (not on a link or button in it) shows
+  the route; a second tap there, or a tap elsewhere on the map, hides it. On a
+  plain map it goes with the popup the tap opens. On a list's map the tap
+  selects the place too; a tap on a card does not scroll the page to the map.
+- **Selecting.** On a list's map, a pin clicked or "Show on map" keeps the
+  place's route as the one shown while nothing is pointed at; on a plain map
+  a pin clicked does while its popup is open. Pointing at
+  another place still shows that one's. The first place, selected when the
+  page opens, shows none until the visitor asks.
+- **Tap or mouse** is read at `pointerdown`: WebKit reports the click that
+  follows a tap as a mouse's.
+- **The map** opens showing its places, the start and every route when a place
+  has one, and as before when none has. It moves for a route only when part
+  of it would lie outside. When it moves under a resting pointer, what then
+  lies under the pointer counts only once the pointer leaves that spot.
+- **The line** is dark blue over a wider white one, readable on any tile, in
+  the pane below the pins. It draws itself in over half a second; with reduced
+  motion asked for it is there at once.
+- **The label** is a polite live region in the map's corner. While the place's
+  own popup is open, which says the time, only screen readers get the label.
+  Such a popup is kept low enough that its pin, where the route ends, stays in
+  sight below it; its links scroll inside when the map is short.
+
+**Checks.** `display::route` (each reason a route is refused, the time, the
+log), `map_spread_test.rs` (the card's data and time, a bad route, fields the
+viewer may not see), `map_test.rs` (the look in English and Italian, a hidden
+route), `static/js/test/map-route.test.js`, and
+`tests/admin-a11y/specs/b629.spec.mjs` in Chromium and WebKit at 390 and 1440
+pixels with the tile server answered by the test: hover, focus, tap, second
+tap, a click followed by pointing at another place, the map's move, reduced
+motion and no script, with axe on each page. `docs/screenshots/b629/` holds the
+pages with real tiles and real roads.
+
+### Where it is (B478l)
+
+- **`display/cell_width.rs`** holds the grammar (`CellWidth`, `Fraction`), the
+  region (`ContentRegion`) and what an image is drawn with (`CellSizes`, in
+  `Context::image_sizes`, narrowed by `Layout::column` for each region of a
+  lens layout). `spread::stored_cell_width` reads a stored value:
+  the old `100vw` and `100vw / <setting>` read as `1/1` and `1/<setting>`, and
+  anything else as the whole content width, with one warning in the log naming
+  the gather. The next save of the gather writes the grammar. No released
+  builder wrote the key on a gather, so only a display written by hand or by a
+  configuration import holds one.
+- **`theme/page_layout.rs`** reads `[page_layout]` from `theme.toml`
+  ([themes.md](themes.md), "The page's widths"). A theme that declares none is
+  measured by the viewport, and so are the front page, item pages and page
+  builder references, whose layouts the kernel does not know. A sidebar counts
+  only when a tile in it drew something, so its tiles are drawn before the
+  gather (`services::tile::draw_first`) and handed on to the page, which reads
+  and draws each once as before. A tile that needs the page's own content or
+  the AI switch (a section menu, a docs display, a chat) cannot be drawn yet
+  and does not count: a sidebar with nothing else is taken for empty, and the
+  content for wider than it is. A sidebar that wraps under the content when
+  the other one is there says so with `from_alone`.
+- **`gather/page_size.rs`** decides what is offered, what a request's
+  `per_page` means and what the pager carries. A display that offers sizes gets
+  a `full` pager when it had none or `show_more`, because a pager must reach
+  the rest. The cap holds for the gather's own size too, and is the engine's
+  largest page while a visitor chooses. Tiles, feeds and the JSON API ignore the parameter. A gather whose own
+  exposed filter is called `per_page` offers none: the builder refuses the
+  pair, and an imported one keeps the filter.
+- **Empty texts.** Only a visitor's own filter counts: a value from the
+  address's path (a topic page's topic) is what the page is about, and a value
+  the engine reads as none (an empty text, `null`, an empty list) is no filter.
+  A gather
+  with no `no_matches_text` says "Nothing matches your filters." when a filter
+  emptied it, where it used to say its `empty_text`. A theme's own gather
+  template gets `filtered` and `empty_html`, which the stock blog listing's
+  prints beside the exposed form.
+- **Link names.** `read_more` already carried the item's title as hidden text;
+  `text_linked` does now, and a gather tile's "More" link names its tile. A
+  card's one link is its title's, whether the `title` look draws it or a title
+  drawn through `text_linked` does, as in the `compact` lens.
+- **Tile titles** are `h2` by default and `h3`, `h4` or no title by the tile's
+  `title_heading`. What is drawn in the tile starts one level under the title,
+  or at `h2` under the page's own heading when it shows none. Themes style
+  `.tile__title`, never the element.
+- **The builder** has a "Whole card is a link" box, the no matches text and
+  the page sizes; `cell_width` and `translations` are written by configuration
+  import only. An import is not checked against the grammar, so a value it
+  brings in is read as any stored one is.
+
 ---
 
 ## 5. Image sets
@@ -1517,8 +1761,9 @@ The `image` look emits:
 </picture>
 ```
 
-- `sizes` comes from the enclosing spread's `cell_width`, per breakpoint; an
-  item page uses the content width.
+- `sizes` comes from the enclosing spread's `cell_width`, a part of the
+  content region at each breakpoint, and the lens layout's column (section 4,
+  "The width of a cell"); an item page uses the content width.
 - `width` and `height` are the file's stored dimensions scaled to the set's
   ratio, so the page does not shift.
 - Loading is lazy, except the first image of the first spread on a page and
@@ -1596,13 +1841,13 @@ with these paths and differences:
   markup is `templates/looks/_picture.html`, included by `image`,
   `image_background`, `image_carousel` and `image_gallery`. Without the
   plugin the original is drawn alone, with its stored size.
-- **`sizes`.** `spread_plan::image_sizes` reads the spread's `cell_width` at
-  each breakpoint before the rows are drawn and `image_set::sizes` writes it
-  widest first: a grid of 1, 2 and 4 columns is `(min-width: 1024px)
-  25.00vw, (min-width: 768px) 50.00vw, 100vw`. The record gives an item page
-  the content width; the kernel knows no theme's content width, so a lens
-  outside a spread (an item page, a theme's `post_list`) uses `100vw`, which
-  can only make a browser fetch a larger width, never a blurred one.
+- **`sizes`.** `spread_plan::cell_sizes` reads the spread's `cell_width` at
+  each breakpoint before the rows are drawn and `cell_width::CellSizes` writes
+  it widest first: a grid of 1, 2 and 4 columns across the whole viewport is
+  `(min-width: 1024px) 25.00vw, (min-width: 768px) 50.00vw, 100vw`. B478l made
+  the width a part of the content region ("Where it is (B478l)"). A lens
+  outside a spread (an item page, a theme's `post_list`) still uses `100vw`,
+  which can only make a browser fetch a larger width, never a blurred one.
 - **Priority.** `Context::eager_first_image` marks the page's first spread,
   and `plan_display` marks the first image a row draws eager and fetched
   first: an `image` or `image_background` value, a gallery's or carousel's
@@ -1863,11 +2108,16 @@ Departures from the text above:
   the locale and time zone; the request time rounded to the finest relative
   date granularity it shows (a row with both a "days ago" and a "minutes ago"
   date is keyed to the minute); the resolved heading level it starts at; the
-  `sizes` value its images receive from the enclosing spread's `cell_width`;
+  `sizes` value its images receive from the enclosing spread's `cell_width`
+  and the content region; whether it is one link (`card_link`);
   the stage; the theme and its settings version; the tenant; and whether its
   images are eager. A spread's key adds
-  the gather display version, the spread definition version, the row keys in
-  order, and the pager state and total. Theme and tenant are in both because
+  the gather as it is stored (its description, which the wrapper prints, and
+  its last save with the rest), the spread's name with its settings and cell
+  width as they are read, the row keys in order, the pager state (the page
+  size a visitor chose included) and total, and whether a filter emptied it
+  (`spread_plan::cache_key`). A spread's definition has no version of its own:
+  the kernel's change with a release. Theme and tenant are in both because
   [themes.md](themes.md) requires every in-process render cache to be keyed
   by tenant, and theme settings change the markup.
 - The plan records, through the request's edge cache tag collector
@@ -1923,6 +2173,95 @@ would change stored page content, a broken spread only a layout.
 - add setting kinds before 1.0;
 - redefine a kernel spread, look, lens or layout name. A theme may restyle and
   override their templates.
+
+### Where it is (B478i)
+
+Section 8 shipped as written, with these paths and departures:
+
+- **One loader per concept, shared with the kernel.** `display/plugin_defs.rs`
+  reads each enabled plugin's `spreads/*.spread.toml`, `looks/*.look.toml`,
+  `lenses/<item_type>.<lens>.toml` and `lens_layouts/<name>.toml` once, from
+  `AppState::new` after the item types are synced and before the theme engine
+  loads templates. Spreads and looks go through the kernel's own readers into
+  the kernel's own registries (`spread::install`, `looks::install`), which a
+  start replaces whole; renders read them without a lock held across the
+  render. `plugin_defs::refusals` holds what was refused, as logged.
+- **Templates** resolve from the plugin's `templates/` on the search path as
+  before: `templates/spreads/`, `templates/looks/` and
+  `templates/lens/layouts/`, the kernel's names. A plugin display template
+  is named for a definition the same plugin declares (`<dir>/<name>.html`,
+  `<dir>/<name>--<suffix>.html`, or under `<dir>/<name>/`), and no plugin
+  ships a lens template (`lens/<lens>...`): its presets are data, drawn by
+  the kernel's lens templates. So no plugin template draws in place of the
+  kernel's or another plugin's (a `spreads/grid--front.html` would draw the
+  kernel's grid for the gather `front`), and no plugin markup reaches an item
+  page except through a cleaned look or layout. A definition whose template
+  another enabled plugin also ships is refused.
+- **Duplicates.** A plugin naming a kernel spread, look or layout is refused
+  and the kernel's is kept; two plugins declaring one name both lose it,
+  each refusal naming every file.
+- **Refusals** disable only the definition, with an error naming the plugin,
+  the file and the reason: a parse or validation failure, a setting kind
+  that holds free text (`text`, `rich_text`, `url`, `image`, `link`, `list`,
+  `reference`, `email`, `secret`: a plugin's settings choose, they never say),
+  a missing template, stylesheet or module, a template the lint refuses
+  (with its line), a template that pulls itself in again or extends or
+  imports one that is not loaded (the theme engine disables such a template
+  alone and the start goes on), a module that imports anything, a preset for a
+  type the plugin does not declare or that does not validate against the
+  type's fields. A gather naming a missing or disabled spread draws as
+  `list` and a lens naming a missing look or layout draws with the type's
+  default look or `stack`, each logged once per server (`plugin_defs::warn_once`).
+- **The plugin lint** is `lint::check_plugin`: every kernel rule, `safe` only
+  on `row.html`, `field.html` and `group.html` reached through a loop over the
+  display tree, `include`, `import` and `extends` only of the plugin's own
+  display templates named literally, and no inline `<script>`, `<style>`,
+  `style` attribute, `on*` attribute, `javascript:` address, or `base`,
+  `meta`, `link`, `iframe`, `object`, `embed`, `form`, `template`, `svg` or
+  `math` element, the markup read with every tag removed so a tag cannot
+  split a word past it (`<scr{{ "" }}ipt>`). The theme engine applies it,
+  and the naming rule above, to every file under a plugin's display
+  directories; the loader applies it to each definition's template and what
+  it includes.
+- **The second wall.** Every spread's template output, kernel and plugin,
+  passes `Policy::Spread`: `Policy::Display` with ids as the spread wrote
+  them (a spread names its rows for its behaviour and pager). The rows and
+  cells it places are put in the context as slot markers and put back after
+  cleaning (`display/walls.rs`), so the plan's markup is not rewritten, and a
+  slot printed inside an attribute's value or name loses the attribute. A plugin look's
+  output passes `Policy::Display`; a plugin layout's passes `Policy::Spread`
+  with its fields and groups as slots. Kernel looks are not cleaned again, so
+  `full` stays byte identical.
+- **Classes.** A spread with no class rule of its own draws, from its
+  settings, only the classes it declares: a `select` option's `class`, a true
+  `boolean` as `spread-<name>--<setting>`, a token as
+  `spread-<name>--<setting>-<token>` (`spread_plan::declared_classes`).
+- **Assets.** A spread's stylesheets and module, a look's and a layout's
+  stylesheets (a `stylesheets` key, by addition) are served from
+  `/static/plugins/<name>/` and attached once per page, only where drawn,
+  through the trees (`DisplayTree::stylesheets`, `Listing::stylesheets`).
+  The Content Security Policy is unchanged.
+- **Layouts.** `lens::Layout` gains `Plugin(name)`, stored as its name; one no
+  enabled plugin declares reads as `stack`. A field with no region goes in
+  `body`, or the layout's first region when it has none. Layouts take no
+  constraints or settings in 1.0.
+- **Presets** are read by `store::resolve` after a stored configuration and
+  before the generated default, never written to `lens_config`.
+- **The example** is `plugins/trovato_display_example` (its `README.md` is
+  the author's guide); `plugins/test_display_refusals` holds one definition
+  per refusal; `crates/kernel/tests/plugin_display_test.rs` runs both.
+- **Cost.** `performance_test`,
+  `a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows`: the
+  example's `ribbon` through `card`, and a `list` whose rows each draw the
+  next item through `compact` to depth 3, each pinned in absolute counts
+  with zero plugin calls and the same statements at 5 and 20 rows; the
+  carousel's pinned counts assert zero plugin calls too. A grid of image
+  cards was already measured (B478h). The page builder gather cycle is not
+  measured: page builder references are not yet in the shared traversal
+  budget (B478e, "Not yet"), so there is no cycle path to pin.
+- **Not yet:** plugin setting kinds (after 1.0), a layout's own constraints,
+  and cache lookups on nested references grow with the rows (two per row at
+  depth 3; statements do not).
 
 ---
 
@@ -1983,4 +2322,5 @@ screenshots in each core theme.
 | B547 | The page wide lightbox (`sequence`, `group_label`, the crossfade and the in place full file), the `open_in_maps` look and its behaviour, the stock theme's sticky bar (`docs/design/themes.md`). |
 | B627 | Maps: the `map` look, the tile server and the markup a plugin's page writes. |
 | B628 | A list with its map: the `map` spread and the same markup for a plugin's page. |
+| B478l | Page sizes a visitor chooses, a text for no matches, links that name their item, a card that is one link, the `cell_width` grammar over the content region, the level of a tile's title. |
 | B400g | The Lean proof and its differential test. |

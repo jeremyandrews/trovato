@@ -1,0 +1,113 @@
+/* What the script draws on a map: its places' pins and popups, its start and
+   the driving routes from it (docs/design/display.md, "Maps" and "Driving
+   routes"; static/js/behaviours/map.js). Attached with Leaflet's stylesheet,
+   only on a page with a map: the list a page shows without script is in
+   base.css. */
+.map__time { color: var(--gray-700, #374151); }
+
+/* The start of the drives (docs/design/display.md, "Driving routes"): a
+   square, light pin, so it is told from the places' round dark ones by shape
+   as well as colour. */
+.map__start {
+    display: grid;
+    place-items: center;
+    box-sizing: border-box;
+    inline-size: 28px;
+    block-size: 28px;
+    border: 3px solid #111827;
+    border-radius: 6px;
+    background: #fff;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+}
+
+.map__start::before {
+    content: "";
+    inline-size: 10px;
+    block-size: 10px;
+    background: #111827;
+    transform: rotate(45deg);
+}
+
+/* A route: a dark blue line over a wider white one, readable on any tile. */
+.map .map__line-edge { stroke: #fff; }
+.map .map__line { stroke: #1e3a8a; }
+
+@media (prefers-reduced-motion: no-preference) {
+    .map .map__line-edge,
+    .map .map__line { animation: map-route-draw 0.5s ease-out; }
+}
+
+@keyframes map-route-draw {
+    from { stroke-dasharray: 1; stroke-dashoffset: 1; }
+    to { stroke-dasharray: 1; stroke-dashoffset: 0; }
+}
+
+/* The shown route's time, over the map's corner; empty, it is not drawn. */
+.map__route {
+    position: absolute;
+    inset-block-start: 10px;
+    right: 10px;
+    z-index: 900;
+    max-inline-size: calc(100% - 5rem);
+    margin: 0;
+    color: var(--gray-900, #111827);
+    font-size: 1rem;
+    font-weight: 600;
+    line-height: 1.4;
+    pointer-events: none;
+}
+
+.map__route:not(:empty) {
+    padding: 0.375rem 0.75rem;
+    border: 1px solid var(--gray-500, #6b7280);
+    border-radius: var(--radius-md, 0.375rem);
+    background: var(--surface, #fff);
+}
+
+/* Clear of the popup's close button. */
+.map__popup .map__time { display: block; margin-block-end: 0.5rem; padding-inline-end: 1rem; color: #374151; font-size: 0.875rem; }
+
+/* A marker: a round 32 px button on its place, its number on it when it
+   has one, else a dot. */
+.map__pin { background: none; border: 0; }
+
+.map__marker {
+    display: grid;
+    place-items: center;
+    inline-size: 32px;
+    block-size: 32px;
+    padding: 0;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    background: var(--primary, #1d4ed8);
+    color: #fff;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+    cursor: pointer;
+}
+
+.map__marker::before {
+    content: "";
+    inline-size: 10px;
+    block-size: 10px;
+    border-radius: 50%;
+    background: #fff;
+}
+
+.map__marker--numbered::before { content: none; }
+
+.map__marker-number {
+    font-size: 0.875rem;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.map__marker:focus-visible {
+    outline: 3px solid #111827;
+    outline-offset: 2px;
+}
+
+.map__marker[aria-expanded="true"] { background: #111827; }
+
+.map__popup .look-maps { display: block; }
+.map__popup .look-maps__menu { box-shadow: none; border: 0; padding: 0; }
+.map__popup-name { margin: 0; font-weight: 600; }

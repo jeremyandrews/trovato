@@ -16,6 +16,7 @@ pub mod accessibility_scan;
 pub mod block_render;
 pub mod block_types;
 pub mod body_field;
+pub mod comment_kind;
 pub mod comment_settings;
 pub mod compound;
 pub mod constraints;
@@ -45,6 +46,7 @@ mod record_type;
 pub mod reentry;
 pub mod references;
 pub mod revision_compare;
+pub mod rich_text;
 pub mod rules;
 pub mod submission;
 pub mod text_format;
@@ -57,8 +59,8 @@ pub use block_render::render_blocks;
 pub use block_types::{BlockTypeDefinition, BlockTypeRegistry};
 pub use field_values::{FieldValueError, InvalidFieldValues};
 pub use filter::{
-    FilterPipeline, MarkdownFilter, Policy, TextFilter, TrustedHtmlFilter, set_site_origin,
-    strip_html,
+    FilterPipeline, MarkdownFilter, Policy, SPREAD_SLOT_MARK, TextFilter, TrustedHtmlFilter,
+    set_site_origin, strip_html,
 };
 pub use form::{
     FieldMode, FormBuilder, LOG_WEIGHT, STATUS_WEIGHT, SUBMIT_WEIGHT, extract_reference_id,

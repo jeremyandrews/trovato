@@ -54,13 +54,26 @@
 //   place (`separate`).
 // - Cards a pager appends or reveals (`display:rows-added`,
 //   `display:rows-shown`) gain their pins, and the map moves to show them.
+//
+// Driving routes (docs/design/display.md, "Driving routes"), on both kinds of
+// map: the region may name a start (`data-origin-latitude`,
+// `data-origin-longitude`, `data-origin-label`), drawn as a pin of its own,
+// and a place a stored route to it (`data-route`, a GeoJSON LineString, with
+// `data-route-minutes` and an optional `data-route-distance` in kilometres).
+// Pointing at a place or focusing it, on its pin or its card, draws the route
+// and says its time; so does a tap, or selecting a card's place. One route
+// shows at a time, and nothing is ever fetched for one (`showRoutes`).
 
 const MAP = '[data-behaviour="map"]';
 const MENU = 'details[data-behaviour="open_in_maps"]';
 const LIST = "[data-map-list]";
 const CARD = "[data-map-card]";
 
-const tr = (source) => (typeof window.trovatoText === "function" ? window.trovatoText(source) : source);
+/** `source` in the page's language, its `{name}` placeholders from `args`. */
+const tr = (source, args = {}) =>
+  typeof window.trovatoText === "function"
+    ? window.trovatoText(source, args)
+    : source.replace(/\{([a-z_]+)\}/g, (whole, name) => String(args[name] ?? whole));
 
 /** A word from the map's own attributes, else the translated table. */
 const word = (element, key, source) => element.dataset[key] || tr(source);
@@ -136,7 +149,60 @@ function places(root) {
       number: item.dataset.number || "",
       name: (item.dataset.name || item.querySelector(".map__name")?.textContent || "").trim(),
     }))
-    .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon) && Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180);
+    .filter((p) => inRange(p.lat, p.lon));
+}
+
+/** The most points a route may have, as the kernel checks (display/route.rs). */
+const MAX_ROUTE_POINTS = 2000;
+/** The longest drive, in minutes (a week), and distance, in kilometres. */
+const MAX_MINUTES = 7 * 24 * 60;
+const MAX_KILOMETRES = 20000;
+
+const inRange = (lat, lon) => Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+
+/** A drive's time, and its distance when there is one, in words. */
+function driveText(minutes, distance) {
+  const total = Math.max(1, Math.round(minutes));
+  const [hours, rest] = [Math.floor(total / 60), total % 60];
+  let time = tr("{minutes} min", { minutes: rest });
+  if (hours && rest) time = tr("{hours} h {minutes} min", { hours, minutes: rest });
+  else if (hours) time = tr("{hours} h", { hours });
+  return distance > 0 && distance <= MAX_KILOMETRES
+    ? tr("About {time} by car, {distance} km", { time, distance: Math.max(1, Math.round(distance)) })
+    : tr("About {time} by car", { time });
+}
+
+/**
+ * The route in a place's data, `{points: [[lat, lon]], label}`, or null when
+ * it has none that can be drawn. GeoJSON writes a point longitude first.
+ */
+export function readRoute(data) {
+  const minutes = Number(data.routeMinutes);
+  if (!data.route || !(minutes > 0 && minutes <= MAX_MINUTES)) return null;
+  let line = null;
+  try {
+    line = JSON.parse(data.route);
+  } catch {
+    return null;
+  }
+  const stored = line?.type === "LineString" && Array.isArray(line.coordinates) ? line.coordinates : [];
+  if (stored.length < 2 || stored.length > MAX_ROUTE_POINTS) return null;
+  if (!stored.every((point) => Array.isArray(point) && inRange(point[1], point[0]))) return null;
+  return { points: stored.map(([lon, lat]) => [lat, lon]), label: driveText(minutes, Number(data.routeDistance)) };
+}
+
+/** Each place's route, read once, by the element that carries it. */
+const routes = new WeakMap();
+
+function routeOf(place) {
+  if (!routes.has(place.item)) routes.set(place.item, readRoute(place.item.dataset));
+  return routes.get(place.item);
+}
+
+/** The start a map names, `[lat, lon]`, or null. */
+function startOf(root) {
+  const start = [root.dataset.originLatitude, root.dataset.originLongitude].map((n) => Number.parseFloat(n));
+  return inRange(...start) ? start : null;
 }
 
 /** A marker: a button named for its place, with its number when it has one. */
@@ -157,10 +223,19 @@ function markerButton(place) {
   return button;
 }
 
-/** A popup's content: the place's menu, open, or its name alone. */
+/**
+ * A pin that listens for a double click keeps it from the map, which would
+ * zoom: a second quick tap on a pin only hides what the first showed.
+ */
+const keepDoubleTap = () => {};
+
+/** A popup's content: the place's driving time, and its menu, open, or its name alone. */
 function popupContent(L, place) {
   const content = document.createElement("div");
   content.className = "map__popup";
+  // The list that says the time is hidden once the map is drawn.
+  const time = place.item.querySelector(".map__time");
+  if (time) content.append(time.cloneNode(true));
   const menu = place.item.querySelector(MENU);
   if (menu) {
     // Opened each time the popup opens (`popupopen` below).
@@ -240,25 +315,213 @@ function createMap(L, root, canvas, server, reduced) {
   return map;
 }
 
-/** The map moved to show all of `found`, or its one place. */
+/** Clear of the zoom buttons (top left) and the attribution (bottom right). */
+const CLEAR = { paddingTopLeft: [72, 72], paddingBottomRight: [48, 48] };
+
+/**
+ * The map moved to show all of `found`, or its one place. When any has a
+ * route, all the routes and the start too, so showing one moves nothing.
+ */
 function fit(L, map, root, found) {
-  if (found.length === 1) {
+  const drives = found.map(routeOf).filter(Boolean);
+  if (found.length === 1 && drives.length === 0) {
     const zoom = Number.parseInt(root.dataset.zoom, 10);
     map.setView([found[0].lat, found[0].lon], Number.isFinite(zoom) ? Math.min(Math.max(zoom, 1), 19) : 15);
   } else {
     const bounds = L.latLngBounds(found.map((p) => [p.lat, p.lon]));
-    // Clear of the zoom buttons (top left) and the attribution (bottom
-    // right), so no marker lies under a control.
-    map.fitBounds(bounds, { paddingTopLeft: [72, 72], paddingBottomRight: [48, 48], maxZoom: 17 });
+    for (const { points } of drives) for (const point of points) bounds.extend(point);
+    const start = startOf(root);
+    if (drives.length > 0 && start) bounds.extend(start);
+    map.fitBounds(bounds, { ...CLEAR, maxZoom: 17 });
   }
 }
 
+/** How far the pointer may drift, in pixels, and still count as at rest. */
+const AT_REST = 24;
+
+/** What in a card or popup takes a tap for itself. */
+const CONTROLS = "a, button, summary, input, select, textarea, label";
+
+/**
+ * The start's pin and the places' routes on one map. `scope` holds the map
+ * and whatever else stands for its places (a list's cards): the caller says
+ * which element is whose with `own(element, place)`.
+ *
+ * The route shown is that of the place pointed at or focused, whichever came
+ * last, else of the one chosen: tapped, its popup open, or selected on a list's
+ * map. So a place chosen with a click never keeps the next one pointed at from
+ * showing. `tapped` is told of a tap on an element of `scope` off the map.
+ */
+function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
+  const start = startOf(root);
+  if (start) {
+    const name = (root.dataset.originLabel || "").trim();
+    const mark = document.createElement("span");
+    mark.className = "map__start";
+    mark.setAttribute("role", "img");
+    mark.setAttribute("aria-label", name ? tr("Start: {name}", { name }) : tr("Start"));
+    const icon = L.divIcon({ html: mark, className: "map__pin", iconSize: [28, 28], iconAnchor: [14, 14] });
+    // Under the places' pins, which take taps.
+    L.marker(start, { icon, keyboard: false, interactive: false, zIndexOffset: -10000 }).addTo(map);
+  }
+
+  const label = document.createElement("p");
+  label.className = "map__route";
+  label.setAttribute("role", "status");
+  canvas.append(label);
+  const drawing = L.layerGroup().addTo(map);
+
+  const owners = new WeakMap(); // element -> place
+  let pointed = null;
+  let focused = null;
+  let chosen = null;
+  let focusLast = false;
+  let shown = null;
+  let opened = null; // the place whose popup is open
+  // How the click now arriving began. Read at `pointerdown`: WebKit says the
+  // click after a tap came from a mouse.
+  let began = "";
+  let pointer = { x: 0, y: 0 };
+  // Where the pointer was when the map moved under it, or a finger touched:
+  // until it leaves there, what now lies under it was not pointed at.
+  let rest = null;
+  let zooming = false;
+  let waiting = false;
+
+  const tapping = () => began === "touch" || began === "pen";
+
+  const placeAt = (target) => {
+    for (let at = target; at instanceof Element; at = at.parentElement) {
+      if (owners.has(at)) return owners.get(at);
+      if (at === scope) break;
+    }
+    return null;
+  };
+
+  /** The map moved to hold the whole route, only when it does not. */
+  const makeRoom = () => {
+    if (!shown) return;
+    if (zooming) {
+      waiting = true; // Leaflet drops a move asked for during a zoom.
+      return;
+    }
+    const { points } = routeOf(shown);
+    const size = map.getSize();
+    const fits = points.every((point) => {
+      const { x, y } = map.latLngToContainerPoint(point);
+      return x >= 0 && y >= 0 && x <= size.x && y <= size.y;
+    });
+    if (fits) return;
+    rest = pointer;
+    map.fitBounds(L.latLngBounds(points), { ...CLEAR, maxZoom: map.getZoom(), animate: !reducedMotion() });
+  };
+  map.on("zoomstart", () => (zooming = true));
+  map.on("zoomend", () => {
+    zooming = false;
+    if (!waiting) return;
+    waiting = false;
+    makeRoom();
+  });
+
+  const update = () => {
+    const current = (focusLast ? focused || pointed : pointed || focused) || chosen;
+    const next = current && routeOf(current) ? current : null;
+    // An open popup says its place's time itself: the label, which would lie
+    // over the popup's corner, is then for screen readers alone.
+    label.classList.toggle("visually-hidden", next !== null && next === opened);
+    if (next === shown) return;
+    shown = next;
+    drawing.clearLayers();
+    label.textContent = next ? routeOf(next).label : "";
+    if (!next) return;
+    for (const [className, weight] of [["map__line-edge", 9], ["map__line", 5]]) {
+      const line = L.polyline(routeOf(next).points, { className, weight, opacity: 1, interactive: false, noClip: true });
+      line.addTo(drawing);
+      // The whole length as 1, for the stylesheet to draw it in.
+      line.getElement()?.setAttribute("pathLength", "1");
+    }
+    makeRoom();
+  };
+
+  const choose = (place) => {
+    chosen = place;
+    if (tapping()) pointed = focused = null;
+    update();
+  };
+  const toggle = (place) => choose(chosen === place ? null : place);
+
+  scope.addEventListener("pointerdown", (event) => {
+    began = event.pointerType;
+    if (tapping()) rest = { x: event.clientX, y: event.clientY };
+  }, true);
+  scope.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "mouse") return;
+    pointer = { x: event.clientX, y: event.clientY };
+    if (rest && Math.hypot(pointer.x - rest.x, pointer.y - rest.y) < AT_REST) return;
+    rest = null;
+    const place = placeAt(event.target);
+    if (place === pointed) return;
+    pointed = place;
+    focusLast = false;
+    update();
+  }, { passive: true });
+  scope.addEventListener("pointerleave", (event) => {
+    if (event.pointerType !== "mouse") return;
+    pointed = null;
+    update();
+  });
+  scope.addEventListener("focusin", (event) => {
+    focused = event.target.matches(":focus-visible") ? placeAt(event.target) : null;
+    focusLast = focused !== null;
+    update();
+  });
+  scope.addEventListener("focusout", (event) => {
+    if (event.relatedTarget instanceof Node && scope.contains(event.relatedTarget)) return;
+    focused = null;
+    update();
+  });
+  scope.addEventListener("click", (event) => {
+    if (!tapping() || canvas.contains(event.target) || event.target.closest(CONTROLS)) return;
+    const place = placeAt(event.target);
+    if (place) tapped(place);
+  });
+  document.addEventListener("keydown", (event) => {
+    began = "key";
+    if (event.key !== "Escape" || !shown) return;
+    rest = pointer;
+    pointed = focused = chosen = null;
+    update();
+  });
+  map.on("click", () => choose(null));
+
+  return {
+    own: (element, place) => owners.set(element, place),
+    tapping,
+    choose,
+    toggle,
+    /** The popup of `place` opened: all of it stands for the place. */
+    open: (place, popup) => {
+      owners.set(popup, place);
+      opened = place;
+      choose(place);
+    },
+    /** That popup closed. */
+    close: (place) => {
+      if (opened === place) opened = null;
+      if (chosen === place) chosen = null;
+      if (tapping()) pointed = focused = null;
+      update();
+    },
+  };
+}
+
 /** A marker for each place, opening a popup with the place's menu. */
-function drawPopups(L, map, root, canvas, found) {
+function drawPopups(L, map, root, canvas, found, drives) {
   const close = word(root, "labelClose", "Close");
   let byKeyboard = false;
   for (const place of found) {
     const button = markerButton(place);
+    drives.own(button, place);
     const icon = L.divIcon({
       html: button,
       className: "map__pin",
@@ -270,18 +533,23 @@ function drawPopups(L, map, root, canvas, found) {
     // Built when the popup first opens, then kept: a map of many places
     // copies no menu the visitor never opens.
     let content = null;
+    // Escape in the popup, its close button included, closes it and puts
+    // focus back on its marker.
+    const escape = (key) => {
+      if (key.key !== "Escape") return;
+      marker.closePopup();
+      button.focus();
+    };
     const popupFor = () => {
       if (content) return content;
       content = popupContent(L, place);
-      // Escape inside the popup closes it and puts focus back on its marker.
-      content.addEventListener("keydown", (key) => {
-        if (key.key !== "Escape") return;
-        marker.closePopup();
-        button.focus();
-      });
       return content;
     };
-    marker.bindPopup(popupFor, { maxWidth: 300, autoPanPadding: [16, 16] });
+    marker.on("dblclick", keepDoubleTap);
+    // A popup that says a driving time leaves its pin in sight below it, clear
+    // of the credit in the corner: the pin is where the route ends.
+    const timed = place.item.querySelector(".map__time") !== null;
+    marker.bindPopup(popupFor, { maxWidth: 300, autoPanPadding: [16, timed ? 8 : 16] });
     button.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") byKeyboard = true;
     });
@@ -294,6 +562,9 @@ function drawPopups(L, map, root, canvas, found) {
     marker.on("popupopen", (event) => {
       button.setAttribute("aria-expanded", "true");
       const popup = event.popup;
+      // The place's route stays as long as its popup.
+      drives.open(place, popup.getElement());
+      popup.getElement()?.addEventListener("keydown", escape);
       const closeButton = popup.getElement()?.querySelector(".leaflet-popup-close-button");
       if (closeButton) {
         closeButton.setAttribute("aria-label", close);
@@ -310,13 +581,15 @@ function drawPopups(L, map, root, canvas, found) {
       window.setTimeout(() => {
         const copy = popupFor().querySelector(MENU);
         if (copy) copy.open = true;
-        popup.options.maxHeight = Math.max(96, canvas.clientHeight - 64);
+        const credit = map.attributionControl?.getContainer()?.offsetHeight || 0;
+        popup.options.maxHeight = Math.max(96, canvas.clientHeight - (timed ? 78 + credit : 64));
         if (popup.isOpen()) popup.update();
         if (keyboard) (popupFor().querySelector(".look-maps__links a[href]") || popupFor().querySelector("summary"))?.focus();
       }, 0);
     });
     marker.on("popupclose", (event) => {
       button.setAttribute("aria-expanded", "false");
+      drives.close(place);
       const popup = event.popup.getElement();
       if (popup && popup.contains(document.activeElement)) button.focus();
     });
@@ -339,8 +612,8 @@ async function draw(root) {
   }
   const canvas = canvasIn(root);
   const map = createMap(L, root, canvas, server, reducedMotion());
-  drawPopups(L, map, root, canvas, found);
   fit(L, map, root, found);
+  drawPopups(L, map, root, canvas, found, showRoutes(L, map, root, canvas, root));
   root.querySelector(".map__places")?.setAttribute("hidden", "");
   root.classList.add("map--drawn");
   root.dataset.mapDrawn = "true";
@@ -419,6 +692,7 @@ function tie(root, list) {
   let selected = null;
   let L = null;
   let map = null;
+  let drives = null;
   let drawing = null;
   let failed = false;
 
@@ -468,6 +742,16 @@ function tie(root, list) {
   const intoView = (element) =>
     element.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "instant" : "smooth" });
 
+  /**
+   * The card of a chosen pin brought into view, unless the list is under the
+   * map (a phone) and that would scroll the place's route away.
+   */
+  const cardIntoView = (place) => {
+    const [above, below] = [root.getBoundingClientRect(), place.item.getBoundingClientRect()];
+    const stacked = above.left < below.right && below.left < above.right;
+    if (!(stacked && routeOf(place))) intoView(place.item);
+  };
+
   /** Pins for the cards that have none yet. Returns whether any were added. */
   const addPins = () => {
     let added = false;
@@ -489,8 +773,13 @@ function tie(root, list) {
       // Leaflet's click, not the button's: it leaves out the end of a drag.
       marker.on("click", () => {
         select(place.item);
-        intoView(place.item);
+        if (drives.tapping()) drives.toggle(place);
+        else drives.choose(place);
+        cardIntoView(place);
       });
+      drives.own(button, place);
+      drives.own(place.item, place);
+      marker.on("dblclick", keepDoubleTap);
       marker.addTo(map);
       pins.set(place.item, { place, marker, button });
     }
@@ -509,6 +798,10 @@ function tie(root, list) {
       return false;
     }
     fit(L, map, root, places(root));
+    drives = showRoutes(L, map, root, canvas, list, (place) => {
+      select(place.item);
+      drives.toggle(place);
+    });
     addPins();
     select(places(root)[0].item);
     // After the first selection, so only a change is announced.
@@ -526,7 +819,9 @@ function tie(root, list) {
     const pin = pins.get(card);
     if (!pin) return;
     select(card);
-    map.panTo(pin.marker.getLatLng(), { animate: !reducedMotion() });
+    drives.choose(pin.place);
+    // A route is shown whole, its place with it; without one the pin is centred.
+    if (!routeOf(pin.place)) map.panTo(pin.marker.getLatLng(), { animate: !reducedMotion() });
     intoView(root);
   });
 

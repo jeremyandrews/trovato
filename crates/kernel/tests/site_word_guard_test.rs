@@ -73,6 +73,10 @@ const KEPT: &[(&str, &str)] = &[
          \"Blog\" is a label)",
     ),
     (
+        r"(?-i:'Blog', '/blog')",
+        "the label of the link to /blog a new site's main menu starts with",
+    ),
+    (
         r#"/blog([/"'`\s)?#.,;:\]>|\\*]|$)"#,
         "the blog content type's URL path (/blog, /blog/feed, /item/add/blog)",
     ),

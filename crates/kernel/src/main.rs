@@ -888,7 +888,8 @@ enum AggregatesAction {
     /// lost or counted twice. Safe to run on a live site, and again. Run once
     /// after upgrading to the release that adds the store, and to repair it.
     Rebuild {
-        /// The aggregate to rebuild (`tagged`); every one otherwise.
+        /// The aggregate to rebuild (`tagged`, `comments` or `media_public_uses`); every
+        /// one otherwise.
         name: Option<String>,
         /// Rebuild only this site (its machine name); every site otherwise.
         #[arg(long)]
@@ -1710,6 +1711,15 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .record_site_store()
         .await
         .context("failed to record the file store")?;
+
+    // Only a server knows whether this install hosts sites, which decides
+    // whether its own site has a main menu to be given.
+    trovato_kernel::services::site_menu::seed_main_site(
+        state.db(),
+        state.runtime().tenant_resolution,
+    )
+    .await
+    .context("failed to give the main site its main menu")?;
 
     // The site log (`/admin/reports/log`): warnings and errors from here on
     // are written to `system_log`.

@@ -1914,6 +1914,35 @@ jobs:
             exit 1
           }
 
+  # The rich text editor: its tests, its types, and that the committed
+  # bundle is what its source builds (the kernel serves the bundle from
+  # static/, so a source change without a rebuild would never reach a site).
+  rich-text-editor:
+    if: github.event_name != 'schedule'
+    name: Rich text editor
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editor/rich-text
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editor/rich-text/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build
+      - name: The committed bundle matches the source
+        working-directory: .
+        run: |
+          git diff --exit-code -- static/js/rich-text-editor.js static/css/rich-text-editor.css || {
+            echo "::error::static/js/rich-text-editor.js or static/css/rich-text-editor.css is stale: run 'npm run build' in editor/rich-text and commit the result."
+            exit 1
+          }
+
   # The kernel's own browser scripts under static/js: their tests run on
   # Node's built-in runner, with no packages to install.
   static-js:

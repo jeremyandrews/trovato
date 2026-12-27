@@ -178,6 +178,8 @@ pub(crate) struct PageOutcome {
 pub(crate) struct PagePlanner {
     page: u32,
     page_size: u64,
+    /// Visible rows before the first page ([`Self::after`]).
+    skipped: u64,
     cfg: GatherAccessConfig,
     anchor: Option<PageAnchor>,
     /// Where the anchor's counting starts: just after its guard and skip.
@@ -213,6 +215,7 @@ impl PagePlanner {
         Self {
             page: request.page.max(1),
             page_size: u64::from(per_page.max(1)),
+            skipped: 0,
             cfg,
             anchor,
             anchor_offset: anchor.filter(|a| a.guard.is_none()).map_or(0, |a| a.skip),
@@ -237,14 +240,30 @@ impl PagePlanner {
         }
     }
 
+    /// The first page begins after `rows` visible rows, which no page shows (a
+    /// display's `offset`). Every count below, the outcome's total and the
+    /// anchors' among them, still counts from the very first visible row.
+    #[must_use]
+    pub(crate) fn after(mut self, rows: u64) -> Self {
+        self.skipped = rows;
+        self
+    }
+
+    /// The visible rows before page `page`'s first.
+    fn before_page(&self, page: u32) -> u64 {
+        (u64::from(page.max(1)) - 1)
+            .saturating_mul(self.page_size)
+            .saturating_add(self.skipped)
+    }
+
     /// The visible rows before this page's first.
     fn first_visible(&self) -> u64 {
-        u64::from(self.page - 1) * self.page_size
+        self.before_page(self.page)
     }
 
     /// The visible rows up to and including this page's last.
     fn end_visible(&self) -> u64 {
-        u64::from(self.page) * self.page_size
+        self.first_visible().saturating_add(self.page_size)
     }
 
     /// The guard whose position and visibility must be looked up before the
@@ -428,7 +447,7 @@ impl PagePlanner {
     fn plain_link_reaches(&self, q: u32) -> bool {
         q <= 1
             || self
-                .visible_at(u64::from(q - 1) * self.page_size)
+                .visible_at(self.before_page(q))
                 .is_some_and(|position| position < u64::from(self.cfg.max_scan))
     }
 
@@ -511,7 +530,7 @@ impl PagePlanner {
             if q == self.page || self.plain_link_reaches(q) {
                 continue;
             }
-            let first = u64::from(q - 1) * self.page_size;
+            let first = self.before_page(q);
             let anchor = match self.anchor_for(first) {
                 Some(anchor) => Some(anchor),
                 None if q < self.page => self
@@ -572,7 +591,11 @@ pub(crate) fn plan_page(
     per_page: u32,
     cfg: GatherAccessConfig,
 ) -> PlannedPage {
-    let mut planner = PagePlanner::new(request, per_page, cfg);
+    drive(candidates, PagePlanner::new(request, per_page, cfg))
+}
+
+/// Run `planner` over `candidates`.
+fn drive(candidates: &[Candidate], mut planner: PagePlanner) -> PlannedPage {
     if let Some(guard) = planner.guard_lookup() {
         let found = candidates
             .iter()
@@ -813,8 +836,57 @@ mod tests {
             .unwrap_or(256)
     }
 
+    /// A listing whose first rows another listing shows: its pages, followed
+    /// link by link, are every visible row after those, once and in order,
+    /// however far past one scan they run.
+    fn assert_pages_after(cands: &[Candidate], skipped: usize, per_page: u32) {
+        let cfg = GatherAccessConfig {
+            max_backfill_rounds: 20,
+            ..small_bounds()
+        };
+        let visible: Vec<Uuid> = cands.iter().filter(|c| c.visible).map(|c| c.id).collect();
+        let mut request = PageRequest::page(1);
+        let mut shown = Vec::new();
+        for _ in 0..=cands.len() * 2 {
+            let planner = PagePlanner::new(&request, per_page, cfg).after(skipped as u64);
+            let got = drive(cands, planner);
+            shown.extend(got.ids);
+            assert!(got.outcome.total <= visible.len() as u64);
+            match got.outcome.next {
+                Some(next) => request = next,
+                None => {
+                    assert_eq!(shown, visible[skipped.min(visible.len())..]);
+                    return;
+                }
+            }
+        }
+        panic!("the links never end");
+    }
+
+    #[test]
+    fn pages_after_skipped_rows_reach_every_row() {
+        // One scan is 60 candidates: 250 rows run through several.
+        assert_pages_after(&candidates(250, 100, false, 1), 3, 8);
+        assert_pages_after(&candidates(250, 40, true, 7), 70, 8);
+        assert_pages_after(&candidates(5, 100, false, 1), 9, 8);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+        /// Rows skipped before the first page change nothing but where it
+        /// begins.
+        #[test]
+        fn pages_after_any_skipped_rows_reach_every_row(
+            n in 0usize..300,
+            rate in 0u32..=100,
+            clustered: bool,
+            seed: u64,
+            skipped in 0usize..150,
+            per_page in 1u32..12,
+        ) {
+            assert_pages_after(&candidates(n, rate, clustered, seed), skipped, per_page);
+        }
 
         /// The planner's page is the reference's page, under the default
         /// bounds and under small ones that put most lists past the cap.

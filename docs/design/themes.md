@@ -4798,10 +4798,8 @@ the `sticky_bar` region like any other region; the kernel draws no region
 by a fixed name in Rust, the stock `page.html` does.
 
 **The Menu button** opens the site's `main` menu, the one the header's
-navigation draws (`menus_by_name.main`, else the plugin menu tree). When
-menus become configuration (BG100, not yet on `main`) it should open the
-`menu` tile the owner placed in `navigation` instead; the bar names no menu
-of its own.
+navigation draws, in the header or in its tile (`menus_by_name.main`, else the
+plugin menu tree). The bar names no menu of its own.
 
 **How a site theme adopts it.**
 
@@ -4960,9 +4958,11 @@ a menu of that name.
   `theme_tiles_placed`, in one transaction under a per site lock; a recorded
   name is never placed again, so a tile the owner moved, edited or removed
   stays that way across theme switches. A theme's own tiles only; a child
-  does not inherit its base's. A site that only inherits the network's
+  does not inherit its base's, but for the standard menus' ([menus.md](menus.md)),
+  which every theme has. A site that only inherits the network's
   default theme writes no `theme_default`, so it is given none until its
-  theme is chosen.
+  theme is chosen; it has the standard menus' tiles from when it was made, or
+  from the upgrade.
 - **Stock styles** in `base.css`, from the palette's properties only, so
   every theme gets them: plain lists, the current page marked by weight and
   a rule (never colour alone), third level contents indented, the pager as
@@ -5038,9 +5038,10 @@ rather than opening it.
   front page does any of this.
 - **The header** `compact` stays in view from 64rem only while it holds one
   row: the name, the slogan (which gives way first), the navigation (which
-  scrolls) and the language switcher. Any other tile in the `header` region,
-  or one in `navigation`, makes it as tall as its content, so it scrolls
-  away. `scroll-padding-block-start` on the root clears it.
+  scrolls) and the language switcher. The main menu's bar in `navigation` is a
+  second such row, `--ma-bar` high, its links under a link beside it. Any
+  other tile in the `header` region or in `navigation` makes it as tall as its
+  content, so it scrolls away. `scroll-padding-block-start` on the root clears it.
 - **Tiles.** `[[tiles]]` places the docs tree, the contents, the pager and
   the language switcher the first time a site uses the theme. As with every
   placed tile they stay with the site: on another theme the docs tiles go on
@@ -5245,3 +5246,36 @@ retention) and the unit tests in `site_theme.rs` (the `theme.toml` round
 trip, what TOML cannot hold). The contact sheet
 `docs/images/bg90b/unchanged.png` shows a demo site's front page, light and
 dark at 1440 and 390, before and after the migration.
+
+## The page's widths (B478l)
+
+A theme may say how wide its page is, so the `sizes` of an image in a grid is
+a part of the content and not of the window
+([display.md](display.md#4-spreads), "The width of a cell"):
+
+```toml
+[page_layout]
+content_max = 1152       # the widest the page's container grows, in CSS pixels
+
+[[page_layout.sidebars]]
+region = "sidebar"       # one of the theme's regions
+width = 256              # what it takes from the content, its gap included
+from = 768               # the viewport width it stands beside the content from
+from_alone = 640         # optional: the same when no other sidebar holds a tile
+column = "end"           # optional: sidebars that name one column share it
+when = ["right"]         # optional: the `sidebar` settings it stands beside under
+```
+
+These are numbers the stylesheet already holds; nothing is laid out from them.
+A sidebar counts only on a page where it holds a tile. `from_alone` is for a
+theme whose sidebars wrap: a second one that needs a wider window beside the
+first than it does by itself. The table is the
+theme's own, never its base's: a child that moves its columns would otherwise
+get wrong widths without being told, so one that declares none is measured by
+the viewport, which fetches a larger image and never a blurred one. A region
+the theme does not have, or a width outside 1 to 8192, refuses the manifest.
+Every theme under `themes/` declares its table, and
+`theme::page_layout::tests` keeps it so.
+
+A tile's title is `.tile__title` at whatever level the tile chooses, so a
+theme styles the class and sets its `font-size`, never `.tile h3`.

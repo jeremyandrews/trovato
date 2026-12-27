@@ -22,11 +22,12 @@ use crate::form::{FormElement, ValidationError};
 use crate::i18n::UiMessage;
 use crate::middleware::language::NO_LANGUAGE;
 use crate::models::tile::{
-    GATHER_TILE_DEFAULT_ITEMS, SECTION_MENU_DEFAULT_MIN, SECTION_MENU_LEVEL_ERROR, Tile,
-    gather_tile_items, gather_tile_route_args, parse_gather_tile_items, parse_section_menu_min,
-    section_menu_settings, switcher_languages,
+    GATHER_TILE_DEFAULT_ITEMS, SECTION_MENU_DEFAULT_MIN, SECTION_MENU_LEVEL_ERROR,
+    TITLE_HEADING_DEFAULT, Tile, gather_tile_hides_title, gather_tile_items,
+    gather_tile_route_args, parse_gather_tile_items, parse_section_menu_min, section_menu_settings,
+    switcher_languages, tile_title_heading,
 };
-use crate::models::{Language, User};
+use crate::models::{Language, Menu, User};
 use crate::services::people::site;
 use crate::services::tile_edit::{self, DEFAULT_FORMAT, DEFAULT_MENU, TILE_TYPES, TileFields};
 use crate::state::AppState;
@@ -80,6 +81,12 @@ struct TileFormData {
     /// Whether a `gather_query` tile runs its gather with the arguments of
     /// the gather route page it is shown on.
     route_args: bool,
+    /// Whether a `gather_query` tile leaves its title out when its gather has
+    /// no rows.
+    hide_title_when_empty: bool,
+    /// The heading the tile's title is: `h2`, `h3`, `h4`, or `none` for a
+    /// tile that shows no title.
+    title_heading: String,
     /// A `search_form` tile's visible label. Blank for "Search".
     search_label: String,
     /// A `search_form` tile's placeholder text. Blank for "Search…".
@@ -111,6 +118,12 @@ const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
         "menu_display_options",
         &[
             ("", "The menu"),
+            ("main_nav", "Navigation bar"),
+            ("footer_nav", "Row of links"),
+            ("social_nav", "Social icons"),
+            ("legal_nav", "Small print"),
+            ("utility_nav", "Top bar links"),
+            ("account_nav", "Account links"),
             ("docs_tree", "Docs tree"),
             ("docs_pager", "Previous and next links"),
             ("page_contents", "On this page"),
@@ -121,6 +134,15 @@ const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
         &[
             ("2", "Second level headings"),
             ("3", "Second and third level headings"),
+        ],
+    ),
+    (
+        "title_heading_options",
+        &[
+            ("h2", "Heading 2"),
+            ("h3", "Heading 3"),
+            ("h4", "Heading 4"),
+            ("none", "No title"),
         ],
     ),
     (
@@ -235,6 +257,7 @@ impl TileFormData {
             ),
             menu_name: DEFAULT_MENU.to_string(),
             items: GATHER_TILE_DEFAULT_ITEMS.to_string(),
+            title_heading: "h2".to_string(),
             section_levels: "2".to_string(),
             section_min: SECTION_MENU_DEFAULT_MIN.to_string(),
             weight: "0".to_string(),
@@ -267,6 +290,11 @@ impl TileFormData {
                 .unwrap_or(GATHER_TILE_DEFAULT_ITEMS)
                 .to_string(),
             route_args: gather_tile_route_args(&tile.config),
+            hide_title_when_empty: gather_tile_hides_title(&tile.config),
+            title_heading: match tile_title_heading(&tile.config) {
+                Ok(None) => "none".to_string(),
+                level => format!("h{}", level.ok().flatten().unwrap_or(TITLE_HEADING_DEFAULT)),
+            },
             search_label: config("label", ""),
             search_placeholder: config("placeholder", ""),
             languages: switcher_languages(&tile.config).unwrap_or_default(),
@@ -299,6 +327,8 @@ impl TileFormData {
             query_id: value("query_id"),
             items: value("items"),
             route_args: posted.get("route_args").is_some(),
+            hide_title_when_empty: posted.get("hide_title_when_empty").is_some(),
+            title_heading: value("title_heading"),
             search_label: value("search_label"),
             search_placeholder: value("search_placeholder"),
             languages: posted
@@ -336,6 +366,7 @@ impl TileFormData {
         let mut fields = TileFields {
             label: Some(self.label.clone()),
             region: Some(self.region.clone()),
+            title_heading: sent("title_heading", &self.title_heading),
             tile_type: sent("tile_type", &self.tile_type),
             active: Some(self.status),
             audience: Some(self.audience.trim().to_string()),
@@ -364,6 +395,7 @@ impl TileFormData {
                 fields.query_id = Some(self.query_id.trim().to_string());
                 fields.items = number("items", parse_gather_tile_items(&self.items));
                 fields.route_args = Some(self.route_args);
+                fields.hide_title_when_empty = Some(self.hide_title_when_empty);
             }
             "search_form" => {
                 fields.search_label = Some(self.search_label.clone());
@@ -404,9 +436,10 @@ impl TileFormData {
 
 /// The form's fields in the order it shows them, which the errors above it
 /// follow.
-const FIELD_ORDER: [&str; 19] = [
+const FIELD_ORDER: [&str; 21] = [
     "machine_name",
     "label",
+    "title_heading",
     "region",
     "tile_type",
     "body",
@@ -416,6 +449,7 @@ const FIELD_ORDER: [&str; 19] = [
     "query_id",
     "items",
     "route_args",
+    "hide_title_when_empty",
     "search_label",
     "search_placeholder",
     "languages",
@@ -541,12 +575,18 @@ async fn tile_form(
                 .map_or_else(|| not_offered(value), |format| format.name)
         },
     );
-    let menus = tile_edit::menus(state).await.unwrap_or_else(|e| {
+    let menus = Menu::list(state.db()).await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "failed to read the menus");
-        vec![DEFAULT_MENU.to_string()]
+        Vec::new()
     });
     let menu_options = keeping(
-        menus.into_iter().map(|menu| (menu.clone(), menu)).collect(),
+        menus
+            .into_iter()
+            .map(|menu| {
+                let label = format!("{} ({})", menu.label, menu.name);
+                (menu.name, label)
+            })
+            .collect(),
         &of_type("menu", &stored.menu_name),
         not_offered,
     );
@@ -601,19 +641,19 @@ async fn tile_form(
         .default_value(values.tile_type.clone())
         .required()
         .data_options()
-        .weight(3);
+        .weight(4);
     let mut body = FormElement::textarea(8)
         .title("Body")
         .default_value(values.body.clone())
         .prefix(group_start("custom_html"))
-        .weight(4);
+        .weight(5);
     let mut format = FormElement::select(format_options)
         .title("Text format")
         .default_value(values.format.clone())
         .required()
         .data_options()
         .suffix(GROUP_END)
-        .weight(5);
+        .weight(6);
     if kept {
         tile_type = tile_type
             .description("The type stays as it is, because the body does.")
@@ -637,12 +677,22 @@ async fn tile_form(
                 .weight(1),
         )
         .element(
+            "title_heading",
+            FormElement::select(choices("title_heading_options"))
+                .title("Title heading")
+                .description(
+                    "The heading level the label is shown at, so the page's headings follow one another in order. The title looks the same at every level.",
+                )
+                .default_value(values.title_heading.clone())
+                .weight(2),
+        )
+        .element(
             "region",
             FormElement::select(region_options)
                 .title("Region")
                 .default_value(values.region.clone())
                 .required()
-                .weight(2),
+                .weight(3),
         )
         .element("tile_type", tile_type)
         .element("body", body)
@@ -651,23 +701,23 @@ async fn tile_form(
             "menu_name",
             FormElement::select(menu_options)
                 .title("Menu")
-                .description("The menu to show.")
+                .description("The menu to show. A menu with no links shows nothing.")
                 .default_value(values.menu_name.clone())
                 .required()
                 .data_options()
                 .prefix(group_start("menu"))
-                .weight(6),
+                .weight(7),
         )
         .element(
             "menu_display",
             FormElement::select(choices("menu_display_options"))
                 .title("Show as")
                 .description(
-                    "The docs displays show only on a page the menu links to: the menu as a tree with that page marked, links to the pages before and after it, or a list of its headings.",
+                    "The docs displays show only on a page the menu links to: the menu as a tree with that page marked, links to the pages before and after it, or a list of its headings. From the navigation bar to the account links, a menu shows as the theme shows its standard ones: without a box, and with its title for screen readers only.",
                 )
                 .default_value(values.menu_display.clone())
                 .suffix(GROUP_END)
-                .weight(7),
+                .weight(8),
         )
         .element(
             "query_id",
@@ -677,7 +727,7 @@ async fn tile_form(
                 .default_value(values.query_id.clone())
                 .data_options()
                 .prefix(group_start("gather_query"))
-                .weight(8),
+                .weight(9),
         )
         .element(
             "items",
@@ -688,7 +738,7 @@ async fn tile_form(
                 .attribute("min", "1")
                 .attribute("max", "50")
                 .attribute("step", "1")
-                .weight(9),
+                .weight(10),
         )
         .element(
             "route_args",
@@ -698,8 +748,16 @@ async fn tile_form(
                     "On a gather route page, such as /trips/2031/05, run the gather with that page's arguments.",
                 )
                 .default_value(values.route_args)
+                .weight(11),
+        )
+        .element(
+            "hide_title_when_empty",
+            FormElement::checkbox()
+                .title("Hide the title when there is nothing to list")
+                .description("Leaves the tile's title out while its gather has no rows.")
+                .default_value(values.hide_title_when_empty)
                 .suffix(GROUP_END)
-                .weight(10),
+                .weight(12),
         )
         .element(
             "search_label",
@@ -708,7 +766,7 @@ async fn tile_form(
                 .description("The visible label above the search box. \"Search\" when blank.")
                 .default_value(values.search_label.clone())
                 .prefix(group_start("search_form"))
-                .weight(11),
+                .weight(13),
         )
         .element(
             "search_placeholder",
@@ -719,7 +777,7 @@ async fn tile_form(
                 )
                 .default_value(values.search_placeholder.clone())
                 .suffix(GROUP_END)
-                .weight(12),
+                .weight(14),
         )
         .element(
             "chat_note",
@@ -739,7 +797,7 @@ async fn tile_form(
                     note
                 }
             })
-            .weight(13),
+            .weight(15),
         )
         .element(
             "languages",
@@ -752,7 +810,7 @@ async fn tile_form(
                 .data_options()
                 .prefix(group_start("language_switcher"))
                 .suffix(GROUP_END)
-                .weight(14),
+                .weight(16),
         )
         .element(
             "user_login_note",
@@ -763,7 +821,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(15),
+            .weight(17),
         )
         .element(
             "section_levels",
@@ -774,7 +832,7 @@ async fn tile_form(
                 )
                 .default_value(values.section_levels.clone())
                 .prefix(group_start("section_menu"))
-                .weight(16),
+                .weight(18),
         )
         .element(
             "section_min",
@@ -786,7 +844,7 @@ async fn tile_form(
                 .attribute("max", "50")
                 .attribute("step", "1")
                 .suffix(GROUP_END)
-                .weight(17),
+                .weight(19),
         )
         .element(
             "audience",
@@ -795,25 +853,25 @@ async fn tile_form(
                 .description("Who may see this tile, regardless of its other visibility rules.")
                 .default_value(values.audience.clone())
                 .required()
-                .weight(18),
+                .weight(20),
         )
         .element(
             "item_types",
-            item_types.title("Content types").weight(19),
+            item_types.title("Content types").weight(21),
         )
         .element(
             "weight",
             FormElement::input("number")
                 .title("Weight")
                 .default_value(values.weight.clone())
-                .weight(20),
+                .weight(22),
         )
         .element(
             "status",
             FormElement::checkbox()
                 .title("Active")
                 .default_value(values.status)
-                .weight(21),
+                .weight(23),
         )
         .element(
             "op",
@@ -822,7 +880,7 @@ async fn tile_form(
                     r#"<a href="{BASE}" class="button button--secondary">{}</a>"#,
                     text.html("Cancel", &[])
                 ))
-                .weight(23),
+                .weight(25),
         )
 }
 

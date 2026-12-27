@@ -16,9 +16,12 @@ pub fn tap_item_info() -> Vec<ContentTypeDefinition> {
         description: "A blog entry with body and tags".into(),
         title_label: None,
         fields: vec![
-            FieldDefinition::new("field_body", FieldType::TextLong)
-                .required()
-                .label("Body"),
+            FieldDefinition {
+                settings: serde_json::json!({ "editor": "rich_text" }),
+                ..FieldDefinition::new("field_body", FieldType::TextLong)
+                    .required()
+                    .label("Body")
+            },
             FieldDefinition::new(
                 "field_tags",
                 FieldType::RecordReference("category_term".into()),

@@ -25,25 +25,39 @@ use trovato_kernel::config_storage::{
     ConfigPluginStatus, ConfigStorage, DirectConfigStorage, PluginConfigSet, entity_types,
     plugin_config,
 };
-
-/// A database created for one test and dropped when the test ends.
+/// A database created for one test and dropped when the process exits.
 ///
 /// "Imports clean against a fresh database" is the claim under test, so the test
 /// gets an actually fresh database: a copy of a template that holds what the
 /// kernel's migrations leave and nothing else, used by this test alone and then
 /// dropped. No test here is about running the migrations, so none runs them
-/// itself. The value inside is `trovato_test_utils::ScratchDb`, which drops the
-/// database in `Drop` rather than on the last line of the test body — this file
-/// used to leave one behind on the server for every test that failed part way.
-struct ScratchDb(trovato_test_utils::ScratchDb);
+/// itself. The value inside is `trovato_test_utils::ScratchDb`, handed over in
+/// `Drop` rather than on the last line of the test body; this file used to
+/// leave one behind on the server for every test that failed part way.
+///
+/// The test closes its connections as it ends and the database is dropped as
+/// the process exits, with the others ([`common::migrated_db::migrated_scratch_file_copy`]
+/// says why): each `DROP DATABASE` checkpoints, and a test that dropped its
+/// own copy waited for the copies of the tests beside it to be written out.
+/// A killed run leaves its copies to the next run, which drops them.
+struct ScratchDb(Option<trovato_test_utils::ScratchDb>);
 
 impl ScratchDb {
     async fn new(label: &str) -> Self {
-        Self(common::migrated_db::migrated_scratch_db(label).await)
+        Self(Some(
+            common::migrated_db::migrated_scratch_file_copy(label).await,
+        ))
+    }
+
+    /// The database, which only `Drop` takes.
+    fn db(&self) -> &trovato_test_utils::ScratchDb {
+        self.0
+            .as_ref()
+            .expect("the scratch database is held until drop")
     }
 
     fn pool(&self) -> &PgPool {
-        self.0.pool()
+        self.db().pool()
     }
 
     fn storage(&self) -> DirectConfigStorage {
@@ -61,14 +75,22 @@ impl ScratchDb {
     /// This database's own connection URL, for the one test that drives the
     /// `trovato` binary as a subprocess.
     fn url(&self) -> String {
-        self.0.url()
+        self.db().url()
     }
 
-    /// Drop the database at a chosen point. `Drop` does the same work for a
-    /// test that fails before reaching it, so this is a convenience rather than
-    /// the guarantee it used to be.
+    /// Close the database's connections at a chosen point. `Drop` does the
+    /// same work for a test that fails before reaching it, so this is a
+    /// convenience rather than the guarantee it used to be.
     async fn cleanup(self) {
         drop(self);
+    }
+}
+
+impl Drop for ScratchDb {
+    fn drop(&mut self) {
+        if let Some(db) = self.0.take() {
+            db.drop_at_exit();
+        }
     }
 }
 
@@ -320,11 +342,15 @@ async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
         );
     }
 
-    // Tiles and menu links were in the failing set too.
-    let tiles: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tile")
-        .fetch_one(db.pool())
-        .await
-        .expect("failed to count tiles");
+    // Tiles and menu links were in the failing set too. The install's own tiles,
+    // of the standard menus, are told by their ids.
+    let tiles: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tile \
+         WHERE id <> md5(tenant_id::text || ':' || machine_name)::uuid",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("failed to count tiles");
     assert_eq!(tiles, 1, "the fixture's tile should have landed");
 
     let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link")

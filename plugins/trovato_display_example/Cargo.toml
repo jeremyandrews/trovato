@@ -1,0 +1,17 @@
+[package]
+name = "trovato_display_example"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The worked example of a plugin that adds a spread, a look, a lens preset and a lens layout as data"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }

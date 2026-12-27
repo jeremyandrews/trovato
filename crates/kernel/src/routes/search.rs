@@ -664,6 +664,7 @@ async fn search_page(
     );
     let drawn = crate::display::listing::render(&state, &viewer, rows, options).await;
     let display_behaviours = drawn.scripts();
+    let display_sheets = drawn.stylesheets();
     let drawn_rows: HashMap<Uuid, String> = drawn
         .rows
         .into_iter()
@@ -802,7 +803,7 @@ async fn search_page(
     super::helpers::merge_page_assets(
         state.theme(),
         &mut context,
-        &[],
+        &display_sheets,
         &display_behaviours,
         state.runtime().map_tiles.as_ref(),
     );

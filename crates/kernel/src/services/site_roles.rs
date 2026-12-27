@@ -119,6 +119,7 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer site plugins",
     "administer site settings",
     "administer site tiles",
+    "administer site menus",
     "use filtered_html",
     "use page builder",
 ];
@@ -1753,6 +1754,9 @@ mod tests {
                     // Granted to existing sites' owners by BG151's migration,
                     // which `tests/site_tiles_test.rs` runs.
                     .filter(|p| **p != crate::services::tile_edit::ADMINISTER_SITE_TILES)
+                    // Granted to existing sites' owners by BG79's migration,
+                    // which `tests/site_main_menu_test.rs` runs.
+                    .filter(|p| **p != crate::services::site_menu::ADMINISTER_SITE_MENUS)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
@@ -1778,6 +1782,7 @@ mod tests {
         for own in [
             crate::services::site_settings::ADMINISTER_SITE_SETTINGS,
             crate::services::tile_edit::ADMINISTER_SITE_TILES,
+            crate::services::site_menu::ADMINISTER_SITE_MENUS,
         ] {
             for (role, permissions) in SEEDED_ROLES {
                 assert_eq!(permissions.contains(&own), *role == OWNER, "{role} {own}");

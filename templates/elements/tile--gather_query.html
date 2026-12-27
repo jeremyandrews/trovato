@@ -9,7 +9,9 @@
                  gather with only a `format`, which keeps the list below
     rows         the gather's rows, in its order, at most the tile's `items`;
                  an item row carries `title` and `url` (its alias when it has one)
-    empty_text   the gather's empty text, when it has one
+    empty_text   the gather's empty text as stored, when it has one
+    empty_html   the same in the page's language, through the filtered_html
+                 text format
     more_url     the gather's own page; empty for a gather about the item
                  in view, whose own page shows no item and so lists nothing
 
@@ -24,7 +26,7 @@
     <li class="tile-gather__item">{% if row.url is defined %}<a href="{{ row.url }}">{{ row.title | default(value="") }}</a>{% else %}{{ row.title | default(value="") }}{% endif %}</li>
 {% endfor %}
 </ul>
-{% elif empty_text %}
-<p class="tile-gather__empty">{{ empty_text }}</p>
+{% elif empty_html %}
+<div class="tile-gather__empty">{{ empty_html | safe }}</div> {# SAFE: the gather's empty text through the filtered_html text format (FilterPipeline) #}
 {% endif %}
-{% if more_url %}<p class="tile-gather__more"><a href="{{ more_url }}">{{ t(s="More") }}</a></p>{% endif %}
+{% if more_url %}<p class="tile-gather__more"><a href="{{ more_url }}">{{ t(s="More") }}<span class="visually-hidden">: {{ tile.label }}</span></a></p>{% endif %}

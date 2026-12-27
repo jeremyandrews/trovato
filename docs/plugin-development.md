@@ -922,7 +922,7 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | Type | Rust Definition | Description |
 |------|-----------------|-------------|
 | Text | `FieldType::Text { max_length: Option<usize> }` | Single-line text |
-| TextLong | `FieldType::TextLong` | Multi-line text with format |
+| TextLong | `FieldType::TextLong` | Multi-line text with format. `settings.editor` is `"rich_text"` (the rich text editor) or `"plain"` (a text box, and what a missing setting means); a declaration sets it for a field the site does not have yet, and an administrator's choice on the field's page is kept after that. Added in B529a |
 | Integer | `FieldType::Integer` | Whole numbers |
 | Float | `FieldType::Float` | Decimal numbers |
 | Boolean | `FieldType::Boolean` | True/false |
@@ -1513,6 +1513,16 @@ let updated = host::save_item(&json!({ "id": id, "title": "Hello again" }))?;
 // `ERR_ITEM_ACCESS_DENIED`. Without `stage`, a create lands on the default
 // stage and an update stays where it is.
 let moved = host::save_item(&json!({ "id": id, "stage": "curated" }))?;
+
+// Save a decision that took a while (a verdict from a queue job) only over what
+// it was decided on: refused with `ERR_ITEM_CHANGED`, nothing written, once
+// somebody has saved the item since, or while a draft is ahead of the published
+// revision, so decide again a few times at most. Never read again and then save
+// without it. It guards the revision: an item made by a config import has none
+// until its first save (then leave the key out), and a second config import or
+// a domain move rewrites an item without making one.
+let judged = item.current_revision_id;
+let verdict = host::save_item(&json!({ "id": id, "status": 1, "expected_revision_id": judged }))?;
 
 // Delete: `Err(ERR_ITEM_NOT_FOUND)` when no item has that id.
 host::delete_item(&id)?;

@@ -157,6 +157,7 @@ async fn run(
         current_item_id: None,
         current_item_fields: None,
         page_at: None,
+        page_size_cap: None,
     };
     app.state
         .gather()
@@ -485,10 +486,6 @@ fn a_manual_relationship_cannot_join_on_a_jsonb_field_value() {
             .upload(Uuid::nil(), "join.png", "image/png", &png_bytes())
             .await
             .expect("upload");
-        files
-            .set_alt_text(photo.id, Some("Joined alt text"))
-            .await
-            .expect("set alt text");
 
         create_item(
             app,
@@ -524,9 +521,9 @@ fn a_manual_relationship_cannot_join_on_a_jsonb_field_value() {
                     label: Some("photo_uri".to_string()),
                 },
                 trovato_kernel::gather::QueryField {
-                    field_name: "alt_text".to_string(),
+                    field_name: "filename".to_string(),
                     table_alias: Some("photo".to_string()),
-                    label: Some("photo_alt".to_string()),
+                    label: Some("photo_name".to_string()),
                 },
             ],
             stage_aware: true,
@@ -550,6 +547,7 @@ fn a_manual_relationship_cannot_join_on_a_jsonb_field_value() {
                     current_item_fields: None,
                     language: None,
                     page_at: None,
+                    page_size_cap: None,
                 },
             )
             .await;
@@ -681,6 +679,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             current_item_fields: None,
             language: None,
             page_at: None,
+            page_size_cap: None,
         };
         let result = app
             .state
@@ -819,7 +818,7 @@ fn the_shipped_tile_template_prints_the_configured_empty_text() {
         .expect("the shipped template parses");
     let mut context = tera::Context::new();
     context.insert("rows", &Vec::<serde_json::Value>::new());
-    context.insert("empty_text", "Nothing here yet.");
+    context.insert("empty_html", "Nothing here yet.");
     context.insert("more_url", &Option::<String>::None);
     let html = tera.render("shipped", &context).expect("renders");
     assert!(

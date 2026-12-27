@@ -10,7 +10,7 @@ rows = "items"
 row_mode = "lens"
 stylesheets = ["css/spreads/carousel.css"]
 classes = ["spread-carousel--peek", "spread-carousel--fade"]
-cell_width = "100vw / per_view"
+cell_width = "1/per_view"
 
 [[settings]]
 name = "label"

@@ -40,7 +40,8 @@
     {% endif %}
 
     {% if display.empty %}
-    <p class="gather-empty">{% if display.empty_text %}{{ display.empty_text }}{% else %}{{ t(s="No results found.") }}{% endif %}</p>
+    {# Two texts: the gather has nothing at all, or the visitor's filters match nothing. #}
+    <div class="gather-empty{% if display.filtered %} gather-empty--filtered{% endif %}">{% if display.empty_html %}{{ display.empty_html | safe }}{% elif display.filtered %}{{ t(s="Nothing matches your filters.") }}{% else %}{{ t(s="No results found.") }}{% endif %}</div> {# SAFE: the display's empty text through the filtered_html text format (FilterPipeline), its tokens escaped before filtering #}
     {% else %}
     <div class="gather-query__content">
         {{ spread_html | safe }} {# SAFE: the spread template's output (spreads/<name>.html, checked by the display template lint), which prints only the plan's row and cell html #}

@@ -70,9 +70,13 @@
 
     {{ form::select(name="", id="display_row", label=t(s="Each row"), options=row_options, value="", translate_options=true, errors=errs) }}
 
+    {{ form::checkbox(name="", id="row_card_link", label=t(s="The whole card is a link to its item"), hint=t(s="For rows drawn through a lens that shows the title: the title's link covers the card, and links to anything else in it still work."), value="") }}
+
     {{ form::field(name="", id="items_per_page", type="number", label=t(s="Items per page"), hint=t(s="Maximum: 100. Leave blank to use the site's items per page (Site settings)."), errors=errs, width="4", attrs='min="1" max="100"') }}
 
     {{ form::field(name="", id="empty_text", label=t(s="Empty text"), hint=t(s="Shown when the query finds nothing, such as “{example}”.", example="No results found."), errors=errs) }}
+
+    {{ form::field(name="", id="no_matches_text", label=t(s="No matches text"), hint=t(s="Shown instead when a visitor's filters match nothing, such as “{example}”.", example="Nothing matches your filters."), errors=errs) }}
 
     {{ form::field(name="", id="canonical_url", label=t(s="Canonical URL"), hint=t(s="Optional. When set, pager links and filter form actions use this URL instead of {path}, for example {example}.", path="/gather/{query_id}", example="/conferences"), errors=errs, width="30", attrs='spellcheck="false" autocapitalize="none"') }}
 
@@ -80,6 +84,11 @@
         {{ form::checkbox(name="", id="pager_enabled", label=t(s="Enable pager"), checked=true, value="") }}
         {{ form::checkbox(name="", id="pager_show_count", label=t(s="Show result count"), value="") }}
         {{ form::checkbox(name="", id="pager_zero_based", label=t(s="Count {parameter} from 0 (keeps older links working)", parameter="?page="), value="") }}
+    {{ form::fieldset_end() }}
+
+    {{ form::fieldset_start(legend=t(s="Results per page"), hint=t(s="Lets visitors choose how many results a page shows, beside the filters.")) }}
+        {{ form::field(name="", id="page_sizes", label=t(s="Page sizes offered"), hint=t(s="Whole numbers separated by commas, such as {example}. Leave blank to offer none.", example="10, 25, 50"), errors=errs, attrs='inputmode="numeric" spellcheck="false"') }}
+        {{ form::checkbox(name="", id="page_sizes_all", label=t(s="Also offer every result on one page"), hint=t(s="Offered as All while the results fit under the site's limit (Site settings), and as that number when there are more."), value="") }}
     {{ form::fieldset_end() }}
 
     {# Shown only for a gather that has a feed (display.feed). #}

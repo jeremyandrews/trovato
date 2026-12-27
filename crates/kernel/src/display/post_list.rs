@@ -219,6 +219,8 @@ pub struct Drawn {
     pub html: String,
     /// The behaviour modules the rows need.
     pub scripts: Vec<String>,
+    /// The stylesheets the rows' plugin looks and layouts declare.
+    pub stylesheets: Vec<String>,
     /// The newest post, for a theme's front page signature.
     pub latest: Option<Latest>,
     /// The `also_files` the viewer may be served, from the rows' one file
@@ -392,6 +394,7 @@ pub async fn render(
     Drawn {
         html,
         scripts: listing.scripts(),
+        stylesheets: listing.stylesheets(),
         latest,
         files: listing.files,
     }

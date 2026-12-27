@@ -1,0 +1,21 @@
+{#
+  The `ribbon` spread of trovato_display_example. `display` is the spread
+  tree the kernel planned: `display.classes` (the spread's classes, chosen by
+  its settings from its declared list), `display.sections` and their rows,
+  each row's `html` already drawn through its lens. The template lint lets a
+  plugin template print only `row.html`, `field.html` and `group.html`
+  unescaped; everything this template writes passes the display policy
+  before it reaches the page.
+#}
+<div class="{{ display.classes | join(sep=" ") }}" data-ribbon>
+    {% if display.settings.show_count %}
+    <p class="spread-ribbon__count" data-ribbon-count>{{ t(s="{count} items", count=display.row_count) }}</p>
+    {% endif %}
+    <ul class="spread-ribbon__items" id="{{ display.rows_id }}" role="list" tabindex="0" aria-label="{{ t(s="Items") }}">
+    {% for section in display.sections %}
+        {% for row in section.rows %}
+        <li class="spread-ribbon__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li> {# SAFE: the plan's drawn row (its lens template and looks) #}
+        {% endfor %}
+    {% endfor %}
+    </ul>
+</div>

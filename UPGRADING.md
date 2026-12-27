@@ -7,6 +7,200 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## The main menu is a bar, and six menus have tiles
+
+**Who this affects:** every site. The one change to a page you will see without
+doing anything is on hosted sites with the seeded main menu: the boxed list
+titled "Main menu" under the header is now a horizontal bar, folded behind the
+Menu button on a phone. An owner who gave that tile a display of their own keeps
+it.
+
+**What changed:**
+
+- Every site gets three more tiles: `social_menu`, `legal_menu` and
+  `utility_menu`. Each draws nothing until its menu has a link. A site that
+  already has links in a menu of one of those names, or a tile that shows it,
+  gets no tile for it.
+- The menu named `user` is called `account`, on each site that has no `account`
+  menu already. Its links, and what a page shows, are the same. A menu a site
+  already called `account` stays out of its account links, as before.
+- The main, footer and account links an existing site draws in its header and
+  foot stay there. They move into tiles when the site's owner chooses another
+  theme, or adds a tile that shows one of them its standard way.
+- A theme with a `page.html` of its own, from outside this repository, keeps
+  every context variable and draws its menus as before.
+- The rules of the lightbox and of a map's pins left `static/css/base.css` for
+  `lightbox.css` and `map.css`, linked on a page that has one.
+
+**What to do:** nothing is required. A template or a script of your own that
+names the menu `user` in SQL reads `account` now; a template still finds it as
+`menus_by_name.user`. While servers of the previous release run beside the
+migrated database, they show an empty box where a new tile's menu has no link
+and leave out the site's own account links; both end when they stop.
+
+## Alternative text is the media item's, and two old places are dropped: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back.
+
+**What changed:**
+
+- An image's alternative text is a field of its media item, and is edited on the
+  media item's form. The form on the file's page is gone. The media library, the
+  file's page and the accessibility report link to the media item instead.
+- The column `file_managed.alt_text` is dropped. Before it goes, a media item
+  with no alternative text of its own takes its file's. Text a media item has is
+  never replaced.
+- The table `file_reference` is dropped: which items use a file is said by the
+  index of references to its media item. Before it goes, every permanent file
+  that still has no media item gets one, with the rows of the items that use it.
+  Those are images placed in a text by their address, and files attached while
+  `trovato_media` was not enabled.
+- Saving an item gives a media item to every file it uses, in its text too, and
+  adds the media type the file needs if the site has none. So the person who
+  uploaded a file placed in a text can open it whatever uses it, as was already
+  so for an attached file.
+- A file a public page uses is served after one read of the database, where it
+  took two. This takes effect for the files you have when you run the second
+  command below.
+- The accessibility report lists the images of the media library that nobody has
+  described. An image marked decorative, and an upload with no media item yet,
+  are no longer listed.
+- Deleting a media item that a page uses leaves the page without its file until
+  the page is saved again, which gives the file a new media item.
+
+**What to do:**
+
+1. Take a backup of the database.
+2. Stop every server, run `trovato migrate` with the new version and start it.
+   The old version refuses to become ready once the new one has migrated. The
+   change is one transaction: if it fails, nothing has changed.
+3. With the site running again, run:
+
+   ```sh
+   trovato aggregates rebuild media_public_uses
+   ```
+
+   Until it has run, files are served as they were before, at the old cost.
+
+**How to find out whether something of yours reads the old places:** search your
+plugins and scripts for `file_reference` and `alt_text`. A plugin that lists
+`file_reference` under `db_tables` or in raw SQL has to read `item_reference`
+instead. A configuration set may keep `alt_text` in a `file.*.yml`: it gives an
+image its first alternative text, and never replaces what its media item says.
+
+## Menus are records, with a permission of their own
+
+**Who this affects:** every site. Pages look the same as before.
+
+**What changed:**
+
+- Each menu in use has a row in the new `menu` table, made by the upgrade. No
+  link is changed.
+- On a single site and on a network's own site, **Structure > Menus**, the menu
+  tools and the item form's menu settings take `administer menus`, no longer
+  `administer site`. The upgrade gives it to every role there that holds
+  `administer site`. A hosted site keeps `administer site menus`.
+- A config import refuses a menu link whose path the menu form would refuse:
+  one that is neither a path beginning with `/` nor a whole `http`, `https` or
+  `mailto` address.
+
+**What to do:** if you load roles from a config set you keep in files, add
+`administer menus` to each role in it that has `administer site`. Loading the
+old file takes the new permission away again.
+
+**How to find out whether that is you:** `grep -l "administer site$" role.*.yml`
+in the config directory. This lists the links an export of today could not load
+again:
+
+```sql
+SELECT id, menu_name, path FROM menu_link
+WHERE path !~* '^(/([^/]|$)|https?://[^/?#]|mailto:[^@?]+@[^?])'
+   OR path ~ '[[:space:][:cntrl:]\\]'
+   OR path ~* '(^|[/?#])(\.|%2e)(\.|%2e)([/?#]|$)';
+```
+
+Give each one an address the form takes, or delete it.
+
+A menu with the machine name `add` keeps working, but its list of links can no
+longer be opened, because that address now adds a menu. If a plugin of your own
+made a table named `menu`, rename it before the upgrade: the kernel makes one of
+that name.
+
+## Every hosted site has its own main menu
+
+**Who this affects:** a network that hosts sites (`TENANT_RESOLUTION_METHOD=host`).
+A single site is not changed.
+
+**What changed:**
+
+- The entries plugins register are no longer shown as a hosted site's main
+  navigation, on any site or on the main site. A site shows the links of its
+  own `main` menu.
+- The upgrade gave every site without a `main` menu one: Home, and the posts at `/blog`
+  where the site runs `trovato_blog`, in a tile in the Navigation region. A site that
+  has a `main` menu is not touched, even one whose links are all hidden. The
+  main site is given the same when the first new server starts.
+- Every site's `owner` role holds `administer site menus`, which opens
+  **Structure > Menus** on the site's own host.
+
+**How to find out whether that is you:** this lists the sites without a `main`
+menu, which show the plugins' entries today and will show the new one:
+
+```sql
+SELECT machine_name FROM tenant t
+WHERE NOT EXISTS (SELECT 1 FROM menu_link m
+                  WHERE m.tenant_id = t.id AND m.menu_name = 'main');
+```
+
+**What to do:** nothing is required. To keep a link a plugin supplied, add it
+to the site's menu. While servers of the previous release still run beside the
+migrated database, a site just given its menu shows it twice, in the header and
+in the tile; that ends when they stop. A site created by one of them during
+those minutes has no menu, and its owner adds the first link.
+
+A theme with a page template of its own needs no change unless its header reads
+`menus_by_name.main` without looking at `main_menu_owned` or `main_menu`: it
+would then draw the menu beside the tile.
+
+## Tile titles are second level headings, and `cell_width` has a grammar
+
+**Who this affects:** a site with tiles whose own HTML starts its headings at
+`h4`, a theme that styles `.tile h3`, and a gather whose display carries a
+`cell_width` written by hand or by a configuration import. Nothing has to be
+done before the upgrade, and the old version reads the same database.
+
+**What changed:**
+
+- A tile's title is an `h2` where it was an `h3`. The bundled themes draw it at
+  the same size as before. Each tile has a **Title heading** setting (`h2`,
+  `h3`, `h4` or no title), and what a gather lists in the tile starts one level
+  under it. A custom HTML tile whose body starts at `h4` now skips a level under
+  an `h2` title: give that tile the `h3` title it had, or raise its headings.
+  A theme of your own that styles `.tile h3` should style `.tile__title`.
+- `cell_width`, which tells a browser how wide the images in a grid are, is now
+  a part of the content region: `1/3`, `1/columns`, or one per breakpoint. The
+  old `100vw` and `100vw / columns` keep their meaning, and are rewritten the
+  next time the gather is saved. Anything else is read as the whole content
+  width, which may fetch an image larger than its cell but never a smaller one,
+  and the log has one warning naming the gather. A width you write yourself is
+  believed: one that names less than the cell takes gives blurred images. The old release
+  ignored a gather's own `cell_width` altogether, so one you wrote takes effect
+  now for the first time, and a rollback loses nothing.
+- A gather with an exposed filter says "Nothing matches your filters." when a
+  visitor's filter finds nothing. It used to show its empty text there. Write
+  the new "no matches" text in the gather builder to say something else.
+
+**How to tell whether you have a `cell_width` of your own:** export the
+configuration and search it.
+
+```sh
+trovato config export ./config
+grep -rl cell_width ./config
+```
+
+An empty answer means there is nothing to look at.
+
 ## Plugins: form alterations, raw answers, reserved paths and page templates are narrower
 
 **Who this affects:** a site running a plugin that is not in this repository

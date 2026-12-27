@@ -13,7 +13,7 @@ use axum::{Form, Json, Router};
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::content::{AddFieldError, CreateContentTypeError};
+use crate::content::{AddFieldError, CreateContentTypeError, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
 use crate::state::AppState;
@@ -185,7 +185,14 @@ struct ContentTypeFormData {
     /// defaults to on.
     has_page: Option<String>,
     allow_anonymous_release: Option<String>,
+    /// The menus the item form offers, `None` when the form that was sent did
+    /// not ask ([`MENUS_SHOWN`]): what is stored then stays.
+    menus: Option<Vec<String>>,
 }
+
+/// Posted beside the menu checkboxes: none ticked posts nothing, so without
+/// it "no menu" and "never asked" are the same request.
+const MENUS_SHOWN: &str = "_menus_shown";
 
 /// The per-type defaults the content type form edits, by settings key. Each
 /// is a checkbox, stored as a boolean in the type's `settings`.
@@ -223,6 +230,13 @@ impl ContentTypeFormData {
             comment_per_page: get("comment_per_page"),
             has_page: get("has_page"),
             allow_anonymous_release: get("allow_anonymous_release"),
+            menus: posted.contains(MENUS_SHOWN).then(|| {
+                posted
+                    .checkbox_values(crate::services::menu_edit::TYPE_SETTING)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            }),
         }
     }
 
@@ -278,6 +292,12 @@ impl ContentTypeFormData {
         );
         for (key, value) in self.comment_settings().to_settings() {
             settings.insert(key.to_string(), value);
+        }
+        if let Some(menus) = &self.menus {
+            settings.insert(
+                crate::services::menu_edit::TYPE_SETTING.to_string(),
+                serde_json::json!(menus),
+            );
         }
         serde_json::Value::Object(settings)
     }
@@ -342,6 +362,9 @@ impl ContentTypeFormData {
             serde_json::Value::from(self.preview_mode().as_str());
         for (key, value) in self.comment_settings().to_settings() {
             values[key] = value;
+        }
+        if let Some(menus) = &self.menus {
+            values[crate::services::menu_edit::TYPE_SETTING] = serde_json::json!(menus);
         }
         values
     }
@@ -420,6 +443,7 @@ fn content_type_form(
     boolean_fields: &[(String, String)],
     cancel: String,
     workflows: &[crate::content::moderation::ModerationWorkflow],
+    menus: Vec<(String, String)>,
 ) -> crate::form::Form {
     let mut machine_name = FormElement::textfield()
         .title("Machine name")
@@ -683,6 +707,31 @@ fn content_type_form(
                 ),
         )
         .element(
+            "menu_settings",
+            FormElement::fieldset()
+                .title("Menus")
+                .weight(8)
+                .child(
+                    crate::services::menu_edit::TYPE_SETTING,
+                    FormElement::checkboxes(menus)
+                        .title("Menus an item can be added to")
+                        .description(
+                            "The menus the item form offers under Menu settings. None ticked \
+                             leaves the menu settings out of the form. A menu that already has \
+                             a link to an item is always offered for that item.",
+                        )
+                        .default_value(serde_json::json!(
+                            crate::services::menu_edit::menus_of_type(Some(values))
+                        ))
+                        .data_options()
+                        .weight(0),
+                )
+                .child(
+                    MENUS_SHOWN,
+                    FormElement::hidden().default_value("1").weight(1),
+                ),
+        )
+        .element(
             "op",
             FormElement::submit("Save content type")
                 .suffix(cancel)
@@ -739,6 +788,23 @@ async fn render_content_type_form(
         .list_moderation_workflows()
         .await
         .unwrap_or_else(|_| vec![crate::content::moderation::builtin_editorial()]);
+    let mut menus: Vec<(String, String)> = match crate::models::Menu::list(state.db()).await {
+        Ok(menus) => menus
+            .into_iter()
+            .map(|menu| (menu.name, menu.label))
+            .collect(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list the menus");
+            return render_server_error("Failed to load menus.");
+        }
+    };
+    // A menu the type names that is not here keeps its place, marked, so
+    // saving the type does not drop it.
+    for name in crate::services::menu_edit::menus_of_type(Some(values)) {
+        if !menus.iter().any(|(menu, _)| *menu == name) {
+            menus.push((name.clone(), format!("{name} (no such menu here)")));
+        }
+    }
     let form_html = match admin_form::render(
         state,
         session,
@@ -750,6 +816,7 @@ async fn render_content_type_form(
             &boolean_fields,
             cancel,
             &workflows,
+            menus,
         ),
         errors,
     )
@@ -974,6 +1041,9 @@ async fn edit_content_type_form(
             .as_ref()
             .map(|it| crate::content::moderation::workflow_of(&it.settings))
             .unwrap_or_else(|| crate::content::moderation::EDITORIAL.to_string()),
+    );
+    values[crate::services::menu_edit::TYPE_SETTING] = serde_json::json!(
+        crate::services::menu_edit::menus_of_type(db_type.as_ref().map(|it| &it.settings))
     );
 
     render_content_type_form(&state, &session, &user, Some(&type_name), &values, &[]).await
@@ -1595,6 +1665,8 @@ struct FieldEditValues {
     allowed_values: Option<String>,
     /// A Date and time field's default zone, `None` for any other kind.
     default_zone: Option<String>,
+    /// How people edit a long text field, `None` for any other kind.
+    editor: Option<String>,
 }
 
 /// Parse a List field's "Allowed values" textarea: one `key|label` per line,
@@ -1701,6 +1773,30 @@ fn field_edit_form(
                 .weight(2),
         );
     }
+    if let Some(editor) = &values.editor {
+        form = form.element(
+            rich_text::SETTING,
+            FormElement::radio(vec![
+                (
+                    rich_text::RICH_TEXT.to_string(),
+                    "Rich text editor".to_string(),
+                ),
+                (rich_text::PLAIN.to_string(), "Plain text box".to_string()),
+            ])
+            .title("How people edit this field")
+            .description(if field.cardinality == 1 {
+                "The rich text editor shows headings, lists and links as they will look, and \
+                 offers only what the text format keeps. Text already saved is not changed."
+            } else {
+                "The rich text editor shows headings, lists and links as they will look. This \
+                 field holds several values, and a new one is always plain text, so only a \
+                 value already saved as HTML opens in the editor."
+            })
+            .default_value(editor.clone())
+            .required()
+            .weight(2),
+        );
+    }
     if let Some(allowed_values) = &values.allowed_values {
         form = form.element(
             "allowed_values",
@@ -1801,6 +1897,8 @@ async fn render_field_edit(
         allowed_values: is_list_field.then(|| allowed_values_text(field)),
         default_zone: matches!(field.field_type, trovato_sdk::types::FieldType::DateTime)
             .then(|| crate::content::datetime::default_zone_setting(&field.settings)),
+        editor: matches!(field.field_type, trovato_sdk::types::FieldType::TextLong)
+            .then(|| rich_text::editor_of(field).to_string()),
     });
     let path = format!("/admin/structure/types/{type_name}/fields/{field_name}/edit");
     let viewer = super::helpers::user_context_for(state, user).await;
@@ -1931,6 +2029,21 @@ async fn edit_field_submit(
             "The default time zone is not a time zone the kernel knows.",
         ));
     }
+    // A form that did not offer the choice changes nothing.
+    let editor = matches!(field.field_type, trovato_sdk::types::FieldType::TextLong).then(|| {
+        posted
+            .get(rich_text::SETTING)
+            .unwrap_or_else(|| rich_text::editor_of(field))
+            .to_string()
+    });
+    if let Some(editor) = &editor
+        && ![rich_text::RICH_TEXT, rich_text::PLAIN].contains(&editor.as_str())
+    {
+        errors.push(ValidationError::field(
+            rich_text::SETTING,
+            "Choose the rich text editor or the plain text box.",
+        ));
+    }
     let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
     let allowed_values_input = posted.get("allowed_values").unwrap_or_default().to_string();
     let allowed_values = if is_list_field {
@@ -1988,6 +2101,7 @@ async fn edit_field_submit(
                     filterable,
                     allowed_values: is_list_field.then_some(allowed_values_input),
                     default_zone: is_datetime_field.then(|| default_zone_input.clone()),
+                    editor,
                 };
                 return render_field_edit(
                     &state,
@@ -2021,6 +2135,11 @@ async fn edit_field_submit(
                 serde_json::Value::String(default_zone_input.clone())
             },
         ));
+    }
+    if let Some(editor) = editor
+        && editor != rich_text::editor_of(field)
+    {
+        settings_changes.push((rich_text::SETTING, serde_json::Value::String(editor)));
     }
     let edit = crate::content::FieldEdit {
         label: &label,

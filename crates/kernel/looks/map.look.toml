@@ -75,6 +75,30 @@ types = ["text"]
 default = ""
 
 [[settings]]
+name = "route_field"
+label = "Route field"
+help = "A text field holding the driving route from the start to the place, as a GeoJSON LineString of at most 2,000 points. Pointing at the place draws it. It needs the minutes too. A map of several places draws none."
+type = "field"
+types = ["text", "text_long"]
+default = ""
+
+[[settings]]
+name = "route_minutes_field"
+label = "Driving minutes field"
+help = "The driving time from the start, shown with the place and with its route."
+type = "field"
+types = ["integer", "float"]
+default = ""
+
+[[settings]]
+name = "route_distance_field"
+label = "Driving distance field"
+help = "In kilometres, shown after the time. Empty shows the time alone."
+type = "field"
+types = ["integer", "float"]
+default = ""
+
+[[settings]]
 name = "apple"
 label = "Link to Apple Maps"
 type = "boolean"
@@ -95,7 +119,7 @@ default = false
 [[settings]]
 name = "origin_latitude"
 label = "Directions start: latitude"
-help = "Where directions start (the house, the station). Empty: the visitor's own place."
+help = "Where directions and routes start (the house, the station), marked on the map. Empty: no mark, and directions start at the visitor's own place."
 type = "number"
 min = -90
 max = 90

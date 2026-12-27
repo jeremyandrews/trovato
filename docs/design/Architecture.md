@@ -156,7 +156,7 @@ Migrations in `crates/kernel/migrations/` run at startup under a lock. Each leav
 | `item_field_index` | Index support for fields marked filterable and sortable ([field-indexes.md](field-indexes.md)) |
 | `item_counter`, `item_accessibility` | The optional view counter and the stored accessibility finding count |
 | `comment` | Comments on items |
-| `file_managed`, `file_reference` | Uploaded files and where they are used |
+| `file_managed` | Uploaded files, each with the media item it belongs to (`item_reference` says where they are used) |
 | `url_alias` | Path aliases |
 | `menu_link` | Menu links |
 | `tile` | Tiles (blocks of content placed on pages) |

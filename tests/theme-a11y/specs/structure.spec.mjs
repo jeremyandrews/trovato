@@ -76,6 +76,42 @@ for (const [name, address, shows] of pages) {
   });
 }
 
+// A tile chooses its title's level (`title_heading`) for the outline alone: the
+// title is drawn the same at each, in the sidebar, the footer and the text.
+test('a tile title looks the same at every heading level', async ({ page }) => {
+  const [, address, shows] = pages.find(([name]) => name === 'front');
+  await open(page, address, shows);
+  const looks = await page.evaluate(() => {
+    const drawn = (region, holder, level) => {
+      const tile = document.createElement('div');
+      tile.className = `region region--${region}`;
+      tile.innerHTML = '<div class="tile tile--gather_query"></div>';
+      const title = document.createElement(`h${level}`);
+      title.className = 'tile__title';
+      title.textContent = 'The same title';
+      tile.firstChild.append(title);
+      holder.append(tile);
+      const style = getComputedStyle(title);
+      const look = Object.fromEntries([...style].map((name) => [name, style.getPropertyValue(name)]));
+      tile.remove();
+      return look;
+    };
+    const differing = [];
+    for (const [region, selector] of [['sidebar', 'main'], ['content_top', 'main'], ['footer', 'footer']]) {
+      const holder = [...document.querySelectorAll(selector)].at(-1);
+      const two = drawn(region, holder, 2);
+      for (const level of [3, 4]) {
+        const other = drawn(region, holder, level);
+        for (const name of Object.keys(two)) {
+          if (two[name] !== other[name]) differing.push(`${region} h${level} ${name}: ${two[name]} is ${other[name]}`);
+        }
+      }
+    }
+    return differing;
+  });
+  expect(looks).toEqual([]);
+});
+
 test('replies nest in their parent comment list', async ({ page }) => {
   const [, address, shows] = pages.find(([name]) => name === 'thread');
   await open(page, address, shows);

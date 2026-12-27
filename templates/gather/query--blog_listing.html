@@ -5,8 +5,18 @@
     <p class="gather-query__description">{{ query.description }}</p>
     {% endif %}
 
+    {% if exposed_filter_form is defined and exposed_filter_form %}
+    {{ exposed_filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::gather::exposed_filter_form); every value is escaped by the form templates #}
+    {% endif %}
+
     {% if rows | length == 0 %}
+    {% if empty_html is defined and empty_html %}
+    <div class="empty">{{ empty_html | safe }}</div> {# SAFE: the display's empty text through the filtered_html text format (FilterPipeline) #}
+    {% elif filtered is defined and filtered %}
+    <p class="empty">{{ t(s="Nothing matches your filters.") }}</p>
+    {% else %}
     <p class="empty">{{ t(s="No blog posts yet.") }}</p>
+    {% endif %}
     {% else %}
     <div class="blog-listing__items">
         {% if post_list is defined %}

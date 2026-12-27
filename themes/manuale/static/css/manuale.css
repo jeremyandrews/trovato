@@ -10,6 +10,7 @@
     --ma-small: 0.875rem;
     --ma-side: 15rem;
     --ma-header: 4rem;
+    --ma-bar: 0rem;
     /* How far a sticky column stays below the window's top. */
     --ma-top: 1rem;
     --shadow-xs: none;
@@ -44,7 +45,8 @@ h1, h2, h3, h4, h5, h6 {
 
 h1 { font-size: clamp(1.875rem, 1.5rem + 1.5vw, 2.5rem); }
 h2 { font-size: 1.5rem; }
-h3 { font-size: 1.1875rem; }
+/* A tile's title is this size at every level its tile chooses. */
+h3, .tile__title { font-size: 1.1875rem; }
 h4, h5, h6 { font-size: 1.0625rem; }
 
 a {
@@ -59,8 +61,8 @@ a {
     padding-inline: 1.25rem;
 }
 
-/* ═══ Header: the name, then the navigation and the language switcher at the
-   inline end, wrapping where they do not fit. ═══ */
+/* Header: the name, then the navigation and the language switcher at the
+   inline end, wrapping where they do not fit. */
 .header {
     background: var(--page);
     border-block-end: var(--ma-hairline);
@@ -211,14 +213,41 @@ a {
     border: 0.0625rem solid var(--control-border);
 }
 
-/* `compact` stays in view from 64rem, where it is one row of a fixed height
-   whose navigation scrolls rather than wraps, and the page's anchors land
-   below it. A header an owner gave more than the switcher is as tall as
-   what it holds, so it scrolls away. */
+/* `compact` stays in view from 64rem: a row of a fixed height whose
+   navigation scrolls, the main menu's bar a second one, and anchors land
+   below. With other tiles it scrolls away. */
 @media (min-width: 64rem) {
-    :root:has(.theme-header--compact):not(:has(.site-navigation, .region--header .tile:not(.tile--language_switcher))) {
-        --ma-top: calc(var(--ma-header) + 1rem);
-        scroll-padding-block-start: calc(var(--ma-header) + 0.5rem);
+    :root:has(.theme-header--compact):not(:has(.region--navigation .tile:not(.menu-tile--main_nav), .region--header .tile:not(.tile--language_switcher))) {
+        --ma-top: calc(var(--ma-header) + var(--ma-bar) + 1rem);
+        scroll-padding-block-start: calc(var(--ma-header) + var(--ma-bar) + 0.5rem);
+
+        &:has(.region--navigation) {
+            --ma-bar: 3.25rem;
+        }
+
+        & .region--navigation {
+            padding-block: 0;
+        }
+
+        & .main-nav {
+            overflow-x: auto;
+            margin-inline: -0.375rem;
+            padding-inline: 0.375rem;
+            white-space: nowrap;
+        }
+
+        & .main-nav :is(ul, li) {
+            position: static;
+            display: flex;
+            flex-wrap: nowrap;
+            gap: 1.25rem;
+            padding: 0;
+            border: 0;
+        }
+
+        & .main-nav li > a::after {
+            content: none;
+        }
 
         & .header {
             position: sticky;
@@ -273,8 +302,8 @@ a {
     }
 }
 
-/* ═══ The front page: the project's name behind a spine in the accent, its
-   documentation as numbered chapters, then the news. ═══ */
+/* The front page: the project's name behind a spine in the accent, its
+   documentation as numbered chapters, then the news. */
 .project {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -393,7 +422,7 @@ a {
     margin: 0;
 }
 
-/* ═══ Lists of posts ═══ */
+/* Lists of posts */
 .post-list--cards {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
     gap: 1rem;
@@ -435,11 +464,11 @@ a {
     font-weight: 700;
 }
 
-/* ═══ Page layout: one column on a phone; from 48rem the sidebar beside the
+/* Page layout: one column on a phone; from 48rem the sidebar beside the
    text, before it (`left`) or after it (`right`); from 75rem the second
    sidebar at the inline end, until then after the text. With `none` the
    sidebar keeps its place in the one column. An empty region has no markup,
-   so no column. ═══ */
+   so no column. */
 .page-layout {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -502,10 +531,10 @@ a {
     }
 }
 
-/* ═══ The docs tiles. The tree and the contents are each one disclosure,
+/* The docs tiles. The tree and the contents are each one disclosure,
    closed until the reader opens it; where its region stands beside the text
    the sheet unfolds it under a plain label. A browser without
-   `::details-content` keeps the disclosure. ═══ */
+   `::details-content` keeps the disclosure. */
 .docs-fold__label {
     display: none;
     margin: 0 0 0.5rem;
@@ -660,7 +689,7 @@ a {
     }
 }
 
-/* ═══ Regions: tiles as plain blocks, a sidebar's under a rule. ═══ */
+/* Regions: tiles as plain blocks, a sidebar's under a rule. */
 .region .tile,
 .region-band .tile,
 .site-footer .tile,
@@ -870,7 +899,7 @@ a {
     border-radius: var(--radius);
 }
 
-/* ═══ A page or a post ═══ */
+/* A page or a post */
 .item__title {
     margin-block: 0 0.5rem;
     font-size: clamp(1.875rem, 1.5rem + 1.5vw, 2.5rem);
@@ -1007,16 +1036,16 @@ th {
     background: var(--surface);
 }
 
-/* ═══ Forms: forms.css, linked after this sheet, draws a submit label
-   white, which a dark palette's light accent cannot carry. ═══ */
+/* Forms: forms.css, linked after this sheet, draws a submit label
+   white, which a dark palette's light accent cannot carry. */
 button.form-submit {
     color: var(--on-primary);
 }
 
-/* ═══ Page builder components: the palette's colours, light and dark, and
+/* Page builder components: the palette's colours, light and dark, and
    the front page's own hand: a headline behind the spine, everything on the
    page's one start edge. page-builder.css is linked after this sheet, so a
-   rule that replaces one of its own names two classes. ═══ */
+   rule that replaces one of its own names two classes. */
 :root {
     --pb-accent: var(--accent);
     --pb-accent-dark: var(--accent);

@@ -2276,6 +2276,7 @@ mod tests {
             title: "A Post".into(),
             url: String::new(),
             layout: crate::display::lens::Layout::Stack,
+            layout_html: None,
             regions: vec![crate::display::tree::RegionNode {
                 name: "body".into(),
                 items: fields

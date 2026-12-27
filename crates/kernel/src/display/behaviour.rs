@@ -89,11 +89,13 @@ impl Behaviour {
     }
 
     /// The stylesheets the behaviour needs beside the site's own, attached
-    /// only on a page that uses it: Leaflet's for a map. The rules for the
-    /// markup itself, with or without script, are in `static/css/base.css`.
+    /// only on a page that uses it: for the lightbox its
+    /// dialog's, for a map Leaflet's and those of its pins and routes. The
+    /// rules for the markup itself, with or without script, are in `static/css/base.css`.
     pub fn stylesheets(self) -> &'static [&'static str] {
         match self {
-            Behaviour::Map => &[MAP_STYLESHEET],
+            Behaviour::Lightbox => &[LIGHTBOX_STYLESHEET],
+            Behaviour::Map => &[MAP_STYLESHEET, MAP_ROUTES_STYLESHEET],
             _ => &[],
         }
     }
@@ -109,6 +111,13 @@ impl Behaviour {
 
 /// Leaflet's stylesheet, served from the site (`static/vendor/leaflet/`).
 pub const MAP_STYLESHEET: &str = "/static/vendor/leaflet/leaflet.css";
+
+/// The styles of the lightbox's dialog, which its script makes.
+const LIGHTBOX_STYLESHEET: &str = "/static/css/lightbox.css";
+
+/// The styles of a map's pins, its start and its driving routes: a page
+/// without a map does not load them.
+const MAP_ROUTES_STYLESHEET: &str = "/static/css/map.css";
 
 /// The styles of a list with its map (the `map` spread declares them too).
 const MAP_LIST_STYLESHEET: &str = "/static/css/spreads/map.css";
@@ -161,6 +170,9 @@ pub fn stylesheets(used: &BTreeSet<Behaviour>) -> Vec<String> {
     }
     sheets
 }
+
+/// The lightbox module's address, without its version.
+pub static LIGHTBOX_SCRIPT: LazyLock<String> = LazyLock::new(|| Behaviour::Lightbox.script());
 
 /// The map module's address, without its version: what marks a page's
 /// modules as holding a map.
@@ -253,8 +265,8 @@ mod tests {
         }
     }
 
-    /// A map brings the maps menu its popups hold, and Leaflet's
-    /// stylesheet; nothing else does.
+    /// A map brings the maps menu its popups hold, Leaflet's stylesheet and
+    /// its own; the lightbox brings its dialog's; nothing else brings any.
     #[test]
     fn a_map_brings_the_maps_menu_and_its_stylesheet() {
         let map: BTreeSet<_> = [Behaviour::Map].into_iter().collect();
@@ -265,12 +277,15 @@ mod tests {
                 "/static/js/behaviours/map.js"
             ]
         );
-        assert_eq!(stylesheets(&map), ["/static/vendor/leaflet/leaflet.css"]);
+        assert_eq!(
+            stylesheets(&map),
+            ["/static/vendor/leaflet/leaflet.css", "/static/css/map.css"]
+        );
         let others: BTreeSet<_> = Behaviour::ALL
             .into_iter()
             .filter(|b| *b != Behaviour::Map)
             .collect();
-        assert!(stylesheets(&others).is_empty());
+        assert_eq!(stylesheets(&others), ["/static/css/lightbox.css"]);
         assert!(!scripts(&others).contains(&Behaviour::Map.script()));
         assert_eq!(*MAP_SCRIPT, "/static/js/behaviours/map.js");
     }

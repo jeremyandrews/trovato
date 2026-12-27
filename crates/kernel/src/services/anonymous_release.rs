@@ -223,6 +223,58 @@ impl ReleaseCounts {
     }
 }
 
+/// Count the media items `media` of `user` that may be released, once it is
+/// known which content items are `released`: one such an item uses is part of
+/// that post and not counted beside it.
+async fn count_media(
+    conn: &mut sqlx::PgConnection,
+    media: &[uuid::Uuid],
+    released: &[uuid::Uuid],
+    counts: &mut ReleaseCounts,
+) -> anyhow::Result<()> {
+    if media.is_empty() {
+        return Ok(());
+    }
+    let alone: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM unnest($1::uuid[]) AS m(id) WHERE NOT EXISTS
+           (SELECT 1 FROM item_reference r WHERE r.target_id = m.id AND r.source_id = ANY($2))",
+    )
+    .bind(media)
+    .bind(released)
+    .fetch_one(conn)
+    .await?;
+    counts.items += u64::try_from(alone).unwrap_or(0);
+    Ok(())
+}
+
+/// Give the files of `user` that the `released` items show, or hold as their
+/// media item, to `deleted`. A file whose media item is still the account's
+/// goes with it: something forbids releasing that one.
+async fn release_files(
+    conn: &mut sqlx::PgConnection,
+    user: uuid::Uuid,
+    deleted: uuid::Uuid,
+    released: &[uuid::Uuid],
+) -> anyhow::Result<()> {
+    if released.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE file_managed SET owner_id = $2 WHERE owner_id = $1 AND id IN
+           (SELECT used.id FROM item i CROSS JOIN LATERAL (SELECT f.id {}) used
+            WHERE i.id = ANY($3))
+         AND NOT EXISTS (SELECT 1 FROM item m
+                         WHERE m.id = file_managed.media_id AND m.author_id = $1)",
+        crate::content::references::files_of("i")
+    )))
+    .bind(user)
+    .bind(deleted)
+    .bind(released)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Decide, and when `apply` write, the release of `user`'s items, comments
 /// and the files attached to released items. With `apply` false nothing is
 /// written: the confirmation screen's counts.
@@ -255,19 +307,19 @@ pub(crate) async fn release(
     let providers = policies.snapshot();
     let mut counts = ReleaseCounts::default();
     let mut last: Option<uuid::Uuid> = None;
+    // The ids alone: an account may have written any number of items. The media
+    // items among them are counted after the content that uses them.
+    let mut media: Vec<uuid::Uuid> = Vec::new();
+    let mut released: Vec<uuid::Uuid> = Vec::new();
     loop {
         // A preview only reads; only a deletion locks the rows it rewrites.
-        let items: Vec<Item> = sqlx::query_as(if apply {
+        let items: Vec<Item> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM item i WHERE ($2::uuid IS NULL OR i.id > $2)
-               AND (i.author_id = $1 OR EXISTS
-                    (SELECT 1 FROM comment c WHERE c.item_id = i.id AND c.author_id = $1))
-             ORDER BY i.id LIMIT 128 FOR UPDATE"
-        } else {
-            "SELECT * FROM item i WHERE ($2::uuid IS NULL OR i.id > $2)
-               AND (i.author_id = $1 OR EXISTS
-                    (SELECT 1 FROM comment c WHERE c.item_id = i.id AND c.author_id = $1))
-             ORDER BY i.id LIMIT 128"
-        })
+               AND (i.author_id = $1 OR {commented})
+             ORDER BY i.id LIMIT 128{lock}",
+            commented = crate::models::comment::WROTE_ON_ITEM_SQL,
+            lock = if apply { " FOR UPDATE" } else { "" },
+        )))
         .bind(user)
         .bind(last)
         .fetch_all(&mut *conn)
@@ -277,16 +329,8 @@ pub(crate) async fn release(
         let mut released_items = Vec::new();
         let mut released_comment_items = Vec::new();
         let page_ids: Vec<uuid::Uuid> = items.iter().map(|i| i.id).collect();
-        let comment_counts: HashMap<uuid::Uuid, i64> = sqlx::query_as(
-            "SELECT item_id, count(*) FROM comment
-             WHERE author_id = $1 AND item_id = ANY($2) GROUP BY item_id",
-        )
-        .bind(user)
-        .bind(&page_ids)
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .collect();
+        let comment_counts: HashMap<uuid::Uuid, i64> =
+            crate::models::Comment::counts_by_author_on(conn, user, &page_ids).await?;
         for item in &items {
             let decision = decide(item, &types, &providers).await;
             let own = item.author_id == user;
@@ -295,7 +339,12 @@ pub(crate) async fn release(
             match decision {
                 Decision::Allowed => {
                     if own {
-                        counts.items += 1;
+                        if item.kind == crate::content::kind::MEDIA_CODE {
+                            media.push(item.id);
+                        } else {
+                            counts.items += 1;
+                            released.push(item.id);
+                        }
                         released_items.push(item.id);
                     }
                     if comments > 0 {
@@ -316,16 +365,6 @@ pub(crate) async fn release(
             continue;
         }
         if !released_items.is_empty() {
-            // The file stays, owned by the `deleted user`, when a released item shows it.
-            sqlx::query(
-                "UPDATE file_managed SET owner_id = $2 WHERE owner_id = $1 AND id IN
-                   (SELECT file_id FROM file_reference WHERE item_id = ANY($3))",
-            )
-            .bind(user)
-            .bind(deleted)
-            .bind(&released_items)
-            .execute(&mut *conn)
-            .await?;
             sqlx::query("UPDATE item SET author_id = $2 WHERE id = ANY($1)")
                 .bind(&released_items)
                 .bind(deleted)
@@ -333,15 +372,13 @@ pub(crate) async fn release(
                 .await?;
         }
         if !released_comment_items.is_empty() {
-            sqlx::query(
-                "UPDATE comment SET author_id = $2 WHERE author_id = $1 AND item_id = ANY($3)",
-            )
-            .bind(user)
-            .bind(deleted)
-            .bind(&released_comment_items)
-            .execute(&mut *conn)
-            .await?;
+            crate::models::Comment::give_on(conn, user, deleted, &released_comment_items).await?;
         }
+    }
+    count_media(conn, &media, &released, &mut counts).await?;
+    if apply {
+        released.extend(&media);
+        release_files(conn, user, deleted, &released).await?;
     }
     Ok(Some(counts))
 }

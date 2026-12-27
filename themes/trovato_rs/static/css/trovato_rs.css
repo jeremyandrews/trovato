@@ -68,7 +68,7 @@ p, li, figcaption {
     background: #FFD9A8;
 }
 
-/* ═══ Buttons ═══ */
+/* Buttons */
 .tr-button,
 button.form-submit,
 .button:not(.button--secondary, .button--danger) {
@@ -95,10 +95,14 @@ button.form-submit,
     text-decoration-line: underline;
 }
 
-/* ═══ Header: the lockup, the search box, languages and account on one row,
-   the menu on the next. ═══ */
+/* Header: the lockup, the search box, languages and account on one row,
+   the menu on the next. */
 .header {
     background: var(--page);
+}
+
+:root:not(:has(.tr-nav)) {
+    --ma-header: 4.5rem;
 }
 
 .tr-header {
@@ -320,7 +324,7 @@ button.form-submit,
     }
 }
 
-/* ═══ The front page ═══ */
+/* The front page */
 .front {
     padding-block-start: var(--ma-gap);
 }
@@ -377,7 +381,7 @@ button.form-submit,
     block-size: auto;
 }
 
-.front h2 {
+.front h2:not(.tile__title) {
     font-size: 1.75rem;
 }
 
@@ -450,9 +454,9 @@ button.form-submit,
     }
 }
 
-/* ═══ The gallery: a strip that scrolls sideways in its own box, one slide to
+/* The gallery: a strip that scrolls sideways in its own box, one slide to
    a view. The script adds the buttons, the dots and the counter, and only
-   then is the scrollbar hidden. ═══ */
+   then is the scrollbar hidden. */
 .front-listing {
     margin-block: 3.5rem;
 }
@@ -589,7 +593,7 @@ button.form-submit,
     }
 }
 
-/* ═══ Recent posts and the listings, as cards with the brand's dot. ═══ */
+/* Recent posts and the listings, as cards with the brand's dot. */
 .front > .tile > .tile__title {
     display: none;
 }
@@ -692,7 +696,7 @@ button.form-submit,
     color: var(--text-muted);
 }
 
-/* ═══ Items ═══ */
+/* Items */
 .breadcrumb {
     margin-block-end: 1.25rem;
 }
@@ -858,7 +862,7 @@ button.form-submit,
     }
 }
 
-/* ═══ Documentation pages ═══ */
+/* Documentation pages */
 .docs__section {
     margin: 0 0 0.25rem;
     font-size: var(--ma-small);
@@ -945,7 +949,7 @@ pre .tok-comment {
     min-block-size: 1.5rem;
 }
 
-/* ═══ The documentation index ═══ */
+/* The documentation index */
 .docs-tint--start { --docs-tint: light-dark(#96421F, #E08963); }
 .docs-tint--tutorial { --docs-tint: light-dark(#4A6B3D, #A8C48F); }
 .docs-tint--plugins { --docs-tint: light-dark(#2F5F73, #8FBFD4); }
@@ -1172,7 +1176,7 @@ pre .tok-comment {
     }
 }
 
-/* ═══ The login card: one panel, as the site's other panels. ═══ */
+/* The login card: one panel, as the site's other panels. */
 .login-card {
     box-shadow: none;
 }
@@ -1196,7 +1200,7 @@ pre .tok-comment {
     padding: 1.25rem 1.5rem 1.5rem;
 }
 
-/* ═══ Search ═══ */
+/* Search */
 .main :is(.form-text, .form-textarea, .search-filter-sort select) {
     padding: 0.4375rem 0.75rem;
     font: inherit;
@@ -1308,7 +1312,7 @@ pre .tok-comment {
     border-block-start: var(--ma-hairline);
 }
 
-/* ═══ Footer ═══ */
+/* Footer */
 .footer {
     margin-block-start: 5rem;
     padding-block: 3rem 2rem;
@@ -1374,8 +1378,8 @@ pre .tok-comment {
     }
 }
 
-/* ═══ Motion: the hero settles, the path draws itself and the dot lands at its
-   end, once, and only for a reader who has not asked for less. ═══ */
+/* Motion: the hero settles, the path draws itself and the dot lands at its
+   end, once, and only for a reader who has not asked for less. */
 @media (prefers-reduced-motion: no-preference) {
     .carousel__track {
         scroll-behavior: smooth;

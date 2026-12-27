@@ -228,6 +228,20 @@ impl std::fmt::Display for MovedSinceRead {
 
 impl std::error::Error for MovedSinceRead {}
 
+/// A save named the revision it was decided on, and the item has another one
+/// now. Nothing was written, and the save is not decided again: that is its
+/// caller's to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionChanged;
+
+impl std::fmt::Display for RevisionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the item has changed since the revision this save was decided on")
+    }
+}
+
+impl std::error::Error for RevisionChanged {}
+
 /// Input for updating an item.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateItem {
@@ -559,6 +573,7 @@ impl Item {
             group,
             retention_days,
             adoption,
+            None,
         )
         .await?;
         tx.commit().await.context("failed to commit transaction")?;
@@ -586,6 +601,7 @@ impl Item {
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
         adoption: Option<crate::content::media::Adoption<'_>>,
+        comment: Option<(Uuid, &str)>,
     ) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
@@ -593,11 +609,13 @@ impl Item {
         // Insert item (without current_revision_id first)
         sqlx::query(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
                     $12, $13, $15,
-                    COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4)))
+                    CASE WHEN $17::uuid IS NULL THEN
+                        COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4))
+                    END, $17, $18)
             "#,
         )
         .bind(item_id)
@@ -623,6 +641,10 @@ impl Item {
         .bind(crate::tenant_scope::write_tenant())
         // `None` takes the author's own default, `users.data_retention_days`.
         .bind(retention_days)
+        // A comment's host and thread key. It is kept as long as its host is:
+        // its author's default is for the items they write.
+        .bind(comment.map(|(host, _)| host))
+        .bind(comment.map(|(_, key)| key))
         .execute(&mut **tx)
         .await
         .context("failed to insert item")?;
@@ -656,9 +678,6 @@ impl Item {
             .await
             .context("failed to update item with revision id")?;
 
-        if let Some(refs) = refs {
-            crate::content::file_refs::sync_item_file_references(tx, item_id, refs).await?;
-        }
         if let Some(group) = group {
             group.write(tx, item_id).await?;
         }
@@ -689,7 +708,10 @@ impl Item {
         author_id: Uuid,
         input: UpdateItem,
     ) -> Result<Option<Self>> {
-        Self::update_with_file_refs(pool, id, author_id, input, None, None, None, None, None).await
+        Self::update_with_file_refs(
+            pool, id, author_id, input, None, None, None, None, None, None,
+        )
+        .await
     }
 
     /// The item row `id`, locked `FOR UPDATE` in the caller's transaction:
@@ -734,6 +756,7 @@ impl Item {
         decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
+        expected: Option<Uuid>,
     ) -> Result<Option<Self>> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
         let found = Self::update_in(
@@ -746,6 +769,7 @@ impl Item {
             decided_on,
             check,
             adoption,
+            expected,
         )
         .await?;
         if !found {
@@ -762,11 +786,13 @@ impl Item {
 
     /// [`Self::update_with_file_refs`] in the caller's transaction; `false`
     /// when the request's site has no such item. The caller invalidates the
-    /// navigation cache once the transaction commits.
+    /// navigation cache once the transaction commits. With `expected`, the
+    /// locked row's current revision must be that one.
     ///
     /// # Errors
     ///
-    /// As [`Self::update_with_file_refs`]; the caller rolls back.
+    /// As [`Self::update_with_file_refs`], and [`RevisionChanged`]; the caller
+    /// rolls back.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -778,6 +804,7 @@ impl Item {
         decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
+        expected: Option<Uuid>,
     ) -> Result<bool> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
@@ -786,6 +813,7 @@ impl Item {
             return Ok(false);
         };
         Self::unmoved(tx, id, decided_on).await?;
+        Self::still_at(expected, current.current_revision_id, decided_on)?;
         if let Some(check) = check {
             check
                 .run(
@@ -883,9 +911,6 @@ impl Item {
             crate::content::references::move_rows(tx, &[id], current.stage_id, stage_id).await?;
         }
 
-        if let Some(refs) = refs {
-            crate::content::file_refs::sync_item_file_references(tx, id, refs).await?;
-        }
         // What decides whether the row is listed under its tags, before and
         // after: a write that moves none of it and no field rewrites nothing.
         let listing = (
@@ -1071,8 +1096,8 @@ impl Item {
         crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
 
-        // Its tag index rows and their counts go first, in this transaction.
-        crate::aggregate::tag_index::release(tx, &[id]).await?;
+        // It leaves the counts first, in this transaction.
+        let freed = crate::aggregate::release(tx, &[id]).await?;
         let result = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM item WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
@@ -1081,6 +1106,11 @@ impl Item {
         .execute(&mut **tx)
         .await
         .context("failed to delete item")?;
+        if result.rows_affected() > 0 {
+            // Its comments went with it, and their counts go too.
+            crate::content::comment_kind::release_hosts(tx, &[id]).await?;
+        }
+        freed.recount(tx).await?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -1187,8 +1217,25 @@ impl Item {
             moderation_state,
             None,
             None,
+            None,
         )
         .await
+    }
+
+    /// Whether the locked item is still at revision `expected`, for a save
+    /// decided on it: that is its current revision, `current`, and on a
+    /// moderated type no draft is ahead of it, which the save would build on.
+    fn still_at(
+        expected: Option<Uuid>,
+        current: Option<Uuid>,
+        decided_on: Option<&DecidedOn>,
+    ) -> Result<(), RevisionChanged> {
+        if expected.is_some()
+            && (current != expected || decided_on.is_some_and(|d| d.latest != expected))
+        {
+            return Err(RevisionChanged);
+        }
+        Ok(())
     }
 
     /// Lock the item row `id` (`FOR UPDATE`) in the caller's transaction, as
@@ -1333,6 +1380,7 @@ impl Item {
         moderation_state: &str,
         decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
+        expected: Option<Uuid>,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut tx = pool
@@ -1344,6 +1392,7 @@ impl Item {
             anyhow::bail!("item not found: {id}");
         }
         Self::unmoved(&mut tx, id, decided_on).await?;
+        Self::still_at(expected, decided_on.and_then(|d| d.current), decided_on)?;
         let continued = if check.is_some() || title.is_none() || fields.is_none() {
             let row: (String, serde_json::Value, i16) = sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields), i.status FROM item i \

@@ -690,10 +690,12 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
         .unwrap();
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM file_reference WHERE file_id = $1")
-                .bind(file)
-                .execute(&pool)
-                .await;
+            let _ = sqlx::query(
+                "DELETE FROM item WHERE id = (SELECT media_id FROM file_managed WHERE id = $1)",
+            )
+            .bind(file)
+            .execute(&pool)
+            .await;
             let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
                 .bind(file)
                 .execute(&pool)
@@ -701,20 +703,31 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
         });
         // The item's body references the file, as an uploaded image does, so
         // every save (and the publish) keeps the reference.
+        let fields = serde_json::json!({
+            "field_body": {"value": format!("<img src=\"/files/b441/{marker}.txt\">")}
+        });
         sqlx::query("UPDATE item SET fields = $1 WHERE id = $2")
-            .bind(serde_json::json!({
-                "field_body": {"value": format!("<img src=\"/files/b441/{marker}.txt\">")}
-            }))
+            .bind(&fields)
             .bind(item.id)
             .execute(&app.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO file_reference (file_id, item_id) VALUES ($1, $2)")
-            .bind(file)
-            .bind(item.id)
-            .execute(&app.db)
-            .await
-            .unwrap();
+        let mut conn = app.db.acquire().await.unwrap();
+        trovato_kernel::content::media::adopt_files(
+            &mut conn,
+            trovato_kernel::content::item_write::ItemRow {
+                id: item.id,
+                item_type: &item.item_type,
+                fields: &fields,
+            },
+            &[file],
+            &[],
+            None,
+            None,
+        )
+        .await
+        .expect("give the file its media item");
+        drop(conn);
         sqlx::query(
             "INSERT INTO item_translation (item_id, language, title, fields) \
              VALUES ($1, 'b4', 'b441 translated', '{}')",
@@ -798,7 +811,8 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
             .unwrap();
         assert_eq!(comment_item, item.id);
         let referenced: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM file_reference WHERE file_id = $1 AND item_id = $2",
+            "SELECT COUNT(*) FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id \
+             WHERE f.id = $1 AND r.source_id = $2",
         )
         .bind(file)
         .bind(item.id)

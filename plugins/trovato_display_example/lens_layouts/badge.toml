@@ -1,0 +1,5 @@
+# The `badge` lens layout: a badge beside the rest. A lens configuration
+# names it as `layout = "badge"` and places fields in its regions.
+label = "Badge beside the text"
+regions = ["badge", "body"]
+stylesheets = ["css/badge.css"]

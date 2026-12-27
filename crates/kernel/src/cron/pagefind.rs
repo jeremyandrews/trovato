@@ -133,34 +133,6 @@ struct TypeFieldsRow {
     settings: Option<serde_json::Value>,
 }
 
-/// One publicly visible comment's subject and body, for the item it is on.
-#[derive(sqlx::FromRow)]
-struct CommentRow {
-    item_id: Uuid,
-    subject: Option<String>,
-    body: String,
-}
-
-/// Every comment an anonymous visitor sees on the given items, in one query.
-///
-/// The rule the item page's thread follows ([`crate::models::Comment::list_for_item`]):
-/// published, and under a published parent all the way up, so a published
-/// reply to a comment a moderator hid is hidden with it. Ordered as the thread
-/// is, which keeps the fragment, and so the index, stable between builds.
-const VISIBLE_COMMENTS_SQL: &str = r#"
-    WITH RECURSIVE visible AS (
-        SELECT id, item_id, subject, body, ARRAY[created] AS sort_path
-        FROM comment
-        WHERE item_id = ANY($1) AND parent_id IS NULL AND status = $2
-        UNION ALL
-        SELECT c.id, c.item_id, c.subject, c.body, v.sort_path || c.created
-        FROM comment c
-        JOIN visible v ON c.parent_id = v.id
-        WHERE c.status = $2
-    )
-    SELECT item_id, subject, body FROM visible ORDER BY item_id, sort_path
-"#;
-
 /// Ask for a **full** rebuild of the static index at the next cron run.
 ///
 /// Ordinary writes do not call this: they queue the items they changed
@@ -303,7 +275,7 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
 /// The candidate query of [`indexable_documents_for`]: published items on
 /// Live (`$1`), restricted to `$2` when it is not NULL, and to `group`, the
 /// anonymous visitor's group predicate, when there is one. Without one it is
-/// the statement this export ran before groups.
+/// the statement this export ran before groups. Comments (kind 1) are none of it.
 fn candidate_sql(group: Option<&str>) -> String {
     let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
     format!(
@@ -311,7 +283,7 @@ fn candidate_sql(group: Option<&str>) -> String {
         SELECT id, current_revision_id, type, title, author_id, status, created, changed,
                promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
-        WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
+        WHERE status = 1 AND kind <> 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
         "#
     )
 }
@@ -333,7 +305,7 @@ fn candidate_sql(group: Option<&str>) -> String {
 ///
 /// Comments follow the same rule from the other side: only the comments on an
 /// item that survived the seam, and of those only the ones the item page shows
-/// a visitor ([`VISIBLE_COMMENTS_SQL`]).
+/// a visitor ([`crate::models::Comment::visible_on`]).
 ///
 /// Six queries whatever the number of items (the group predicate for the
 /// anonymous visitor reads none): the candidates, the anonymous
@@ -513,12 +485,7 @@ pub async fn indexable_documents_for(
         .filter(|item| switches_for(&item.item_type).comments)
         .map(|item| item.id)
         .collect();
-    let comment_rows = sqlx::query_as::<_, CommentRow>(VISIBLE_COMMENTS_SQL)
-        .bind(&visible_ids)
-        .bind(crate::models::CommentStatus::Published.as_i16())
-        .fetch_all(pool)
-        .await
-        .context("failed to query comments for pagefind index")?;
+    let comment_rows = crate::models::Comment::visible_on(pool, &visible_ids).await?;
     let mut comments_by_item: HashMap<Uuid, Vec<String>> = HashMap::new();
     for row in comment_rows {
         // The subject folded in alongside the body, at the body's own weight:
@@ -848,6 +815,7 @@ fn search_result_meta(
     let context = plan::Context {
         now: chrono::Utc::now().timestamp(),
         image_sizes: None,
+        card_link: false,
         eager_first_image: false,
         ..plan::Context::default()
     };
@@ -1107,7 +1075,7 @@ mod group_tests {
         SELECT id, current_revision_id, type, title, author_id, status, created, changed,
                promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
-        WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
+        WHERE status = 1 AND kind <> 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
         "#
         );
         assert!(candidate_sql(Some("(G)")).contains("id = ANY($2)) AND (G)\n"));

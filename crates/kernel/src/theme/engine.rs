@@ -818,7 +818,24 @@ fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
         );
         return false;
     }
-    let problems = crate::display::lint::check(&source);
+    // A plugin's display template is read under the plugin rules: `safe`
+    // only on the tree's row, field and group markup, includes only of its
+    // own display templates, no inline script, style or event handler.
+    // Its name must belong to a definition the same plugin declares, so it
+    // never draws in place of the kernel's or another plugin's template, and
+    // no plugin ships a lens template.
+    let problems = match crate::display::plugin_defs::plugin_template_root(path) {
+        Some((root, plugin)) => {
+            let mut problems = crate::display::lint::check_plugin(&source, &|n| {
+                crate::display::plugin_defs::own_template(root, n)
+            });
+            problems.extend(crate::display::plugin_defs::template_name_problem(
+                plugin, name,
+            ));
+            problems
+        }
+        None => crate::display::lint::check(&source),
+    };
     if problems.is_empty() {
         return true;
     }
@@ -828,6 +845,89 @@ fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
         "display template refused by the template lint; disabled"
     );
     false
+}
+
+/// `files` without every display template whose inheritance cannot resolve:
+/// one that `extends` or imports macros from a template not loaded (a
+/// missing file, or one the lint refused), or that pulls itself in again
+/// through `extends`, `import` or `include`. Tera refuses such a set whole
+/// when it is loaded, and an include cycle recurses without end when drawn,
+/// so each is disabled alone with an error naming its file, and the
+/// templates it breaks follow it: never a failed start. A template that does
+/// not parse is left for the parse check to name.
+fn drop_unresolved_display_templates(
+    mut files: Vec<(PathBuf, Option<String>)>,
+) -> Vec<(PathBuf, Option<String>)> {
+    // What each display template needs loaded (its parent and macro
+    // files), and every template it names literally.
+    let mut nodes: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    for (path, name) in &files {
+        let Some(name) = name
+            .as_deref()
+            .filter(|n| crate::display::lint::applies_to(n))
+        else {
+            continue;
+        };
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(template) = tera::Template::new(name, None, &source) else {
+            continue;
+        };
+        let mut needs: Vec<String> = template.parent.into_iter().collect();
+        needs.extend(template.imported_macro_files.into_iter().map(|(f, _)| f));
+        nodes.insert(
+            name.to_string(),
+            (needs, crate::display::lint::pulled_in(&source)),
+        );
+    }
+    // Whether `from` reaches `to` through the names display templates pull
+    // in.
+    let reaches = |nodes: &HashMap<String, (Vec<String>, Vec<String>)>, from: &str, to: &str| {
+        let mut stack = vec![from.to_string()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(at) = stack.pop() {
+            let Some((_, pulls)) = nodes.get(&at) else {
+                continue;
+            };
+            for next in pulls {
+                if next == to {
+                    return true;
+                }
+                if seen.insert(next.clone()) {
+                    stack.push(next.clone());
+                }
+            }
+        }
+        false
+    };
+    loop {
+        let loaded: std::collections::HashSet<&str> =
+            files.iter().filter_map(|(_, n)| n.as_deref()).collect();
+        let broken = nodes.iter().find_map(|(name, (needs, _))| {
+            if let Some(missing) = needs.iter().find(|n| !loaded.contains(n.as_str())) {
+                return Some((
+                    name.clone(),
+                    format!("it needs {missing}, which is not loaded"),
+                ));
+            }
+            reaches(&nodes, name, name)
+                .then(|| (name.clone(), "it pulls itself in again".to_string()))
+        });
+        let Some((name, why)) = broken else {
+            break;
+        };
+        if let Some(at) = files.iter().position(|(_, n)| n.as_deref() == Some(&name)) {
+            let (path, _) = files.remove(at);
+            tracing::error!(
+                template = %path.display(),
+                problem = %why,
+                "display template's inheritance does not resolve; disabled"
+            );
+        }
+        nodes.remove(&name);
+    }
+    files
 }
 
 /// The per site theme map, shared by the engine and the Tera functions that
@@ -1056,6 +1156,43 @@ pub struct ThemeEngine {
     /// The enabled plugins' template directories, by plugin name: on the
     /// search path like any other, but held to [`plugin_may_ship`] (B364).
     plugin_templates: Vec<(String, PathBuf)>,
+    /// The themes whose page template draws the menus itself
+    /// ([`draws_menus_itself`]).
+    own_menus: std::collections::HashSet<String>,
+}
+
+/// What a page template reads to know a tile draws the account links: one that
+/// names it leaves every standard menu to its tile when there is one
+/// (`services::standard_menus`).
+const READS_MENU_TILES: &str = "account_in_tiles";
+
+/// Whether a page template found along `dirs`, the last one of a name being
+/// the one in use, draws the menus itself whatever tiles there are: it neither
+/// reads [`READS_MENU_TILES`] nor extends a page template that may.
+fn draws_menus_itself(dirs: &[PathBuf]) -> bool {
+    let mut pages: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let front = name == "page.html"
+                || (name.starts_with("page--")
+                    && !name.starts_with("page--admin")
+                    && name.ends_with(".html"));
+            if front {
+                pages.insert(name.to_string(), path);
+            }
+        }
+    }
+    pages.values().any(|path| {
+        std::fs::read_to_string(path).is_ok_and(|source| {
+            !source.contains(READS_MENU_TILES) && !source.contains("{% extends \"page")
+        })
+    })
 }
 
 impl ThemeEngine {
@@ -1129,6 +1266,7 @@ impl ThemeEngine {
                     .map(|path| (path.clone(), Some(name)))
             })
             .collect();
+        let files = drop_unresolved_display_templates(files);
 
         let mut tera = Tera::default();
         if let Err(e) = tera.add_template_files(files.clone()) {
@@ -1201,6 +1339,10 @@ impl ThemeEngine {
             render_consumer: RenderTreeConsumer::new(),
             components: Arc::new(Default::default()),
             plugin_templates: plugin_templates.to_vec(),
+            own_menus: draws_menus_itself(template_dirs)
+                .then(|| super::registry::STOCK.to_string())
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -1267,6 +1409,7 @@ impl ThemeEngine {
             render_consumer: RenderTreeConsumer::new(),
             components: Arc::new(Default::default()),
             plugin_templates: Vec::new(),
+            own_menus: Default::default(),
         })
     }
 
@@ -1664,6 +1807,10 @@ impl ThemeEngine {
             "t_message",
             crate::i18n::TranslateMessageFunction::new(locale.clone()),
         );
+        tera.register_function(
+            "rich_text_strings",
+            crate::content::rich_text::StringsFunction::new(locale.clone()),
+        );
         // `admin_time(ts)` and `admin_time_text(ts)`: an admin date in the
         // viewer's timezone and language (see `crate::i18n::admin_time_text_for`).
         tera.register_function("admin_time", crate::i18n::AdminTimeFunction);
@@ -1727,6 +1874,34 @@ impl ThemeEngine {
             .find(|(info, _)| info.machine_name == name)
             .map(|(info, _)| info.schema.tokens.clone())
             .unwrap_or_default()
+    }
+
+    /// How wide the page of the theme this request renders with is, and
+    /// where its sidebars stand. The stock page for the stock theme; for a
+    /// theme not loaded, one as wide as the viewport.
+    pub fn current_page_layout(&self) -> super::page_layout::PageLayout {
+        let name = self.current_theme_name();
+        if name == super::registry::STOCK {
+            return super::page_layout::PageLayout::stock();
+        }
+        self.loaded(&name)
+            .map(|info| info.page_layout.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the page template of the theme named `machine_name` draws the
+    /// main, footer and account menus itself, whatever tiles there are: one
+    /// written before there were tiles for them, or that chooses to. The
+    /// tiles for those menus then stand aside
+    /// (`services::standard_menus::settle`).
+    pub fn theme_draws_its_own_menus(&self, machine_name: &str) -> bool {
+        self.own_menus.contains(machine_name)
+    }
+
+    /// [`Self::theme_draws_its_own_menus`] for the theme this request renders
+    /// with.
+    pub fn draws_its_own_menus(&self) -> bool {
+        self.theme_draws_its_own_menus(&self.current_theme_name())
     }
 
     /// The stock theme's Tera instance, whatever theme is active.
@@ -2028,6 +2203,9 @@ impl ThemeEngine {
             dirs.extend(info.chain_templates_dirs());
             match Self::build_tera(&dirs, &self.plugin_templates, locale.clone()) {
                 Ok(mut tera) => {
+                    if draws_menus_itself(&dirs) {
+                        self.own_menus.insert(info.machine_name.clone());
+                    }
                     Self::register_theme_name(&mut tera, &info.machine_name);
                     self.versions.write().add_own(
                         &format!("/static/themes/{}", info.machine_name),
