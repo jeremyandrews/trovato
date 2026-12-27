@@ -299,13 +299,14 @@ pub fn children_sql() -> String {
 }
 
 /// Tag `$2` on site `$1` and every tag below it, each once, the tag first:
-/// one range of `idx_item_tag_parent_parent` per tag it reaches.
+/// one range of `idx_item_tag_parent_parent` per tag it reaches, asked as a
+/// subquery of each tag so that no plan reads the whole table in a join.
 pub fn descendants_sql() -> String {
     "WITH RECURSIVE down(id) AS ( \
          SELECT i.id FROM item i WHERE i.id = $2 AND i.tenant_id = $1 AND i.kind = 2 \
          UNION \
-         SELECT e.tag_id FROM item_tag_parent e JOIN down d ON e.parent_id = d.id \
-         WHERE e.tenant_id = $1 \
+         SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e \
+                             WHERE e.parent_id = d.id AND e.tenant_id = $1)) FROM down d \
      ) SELECT id FROM down"
         .to_string()
 }
@@ -464,7 +465,8 @@ pub(crate) async fn row_effects(
             "WITH RECURSIVE up(id) AS ( \
                  SELECT unnest($1::uuid[]) \
                  UNION \
-                 SELECT e.parent_id FROM item_tag_parent e JOIN up ON e.tag_id = up.id \
+                 SELECT unnest(ARRAY(SELECT e.parent_id FROM item_tag_parent e \
+                                     WHERE e.tag_id = up.id)) FROM up \
              ) SELECT EXISTS (SELECT 1 FROM up WHERE id = $2)",
         )
         .bind(&ids)
