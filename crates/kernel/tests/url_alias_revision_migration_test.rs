@@ -27,7 +27,7 @@ use trovato_kernel::models::UrlAlias;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 
 /// The version of the migration under test.
-const MINE: i64 = 20261231210545;
+const MINE: i64 = 20261231233608;
 
 const AUTHOR: &str = "aaaaaaaa-0000-7000-8000-0000000b0015";
 const STAGE: &str = "cccccccc-0000-7000-8000-0000000b0015";
