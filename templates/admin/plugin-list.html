@@ -98,4 +98,29 @@
 {% else %}
 <div class="empty-state"><p>{{ t(s="No plugins found.") }}</p></div>
 {% endif %}
+{% if undeclared | length > 0 %}
+<div class="table-scroll" role="region" aria-labelledby="undeclared-caption" tabindex="0">
+    <table class="table" id="plugin-undeclared-fields">
+        <caption id="undeclared-caption">{{ t(s="Fields a plugin no longer declares") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Plugin") }}</th>
+                <th scope="col">{{ t(s="Content type") }}</th>
+                <th scope="col">{{ t(s="Field") }}</th>
+                <th scope="col">{{ t(s="What happens") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in undeclared %}
+            <tr data-undeclared-field="{{ row.item_type }}.{{ row.field }}">
+                <th scope="row"><code>{{ row.plugin }}</code></th>
+                <td><a href="/admin/structure/types/{{ row.item_type }}/fields"><code>{{ row.item_type }}</code></a></td>
+                <td>{{ row.label }} <code>{{ row.field }}</code></td>
+                <td>{{ t(s="The field and its values stay on the content type. Delete it from the type's fields when it is no longer wanted.") }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endif %}
 {% endblock content %}

@@ -1148,6 +1148,36 @@ FieldDefinition::new("cfp_closes", FieldType::Date)
           - compare: { left: cfp_closes, op: lt, right: event_ends }
 ```
 
+#### What a plugin update can change afterwards
+
+A site builder may edit any type or field a plugin declares: its label,
+`required`, constraints, visibility, `filterable` and the rest, on the admin
+forms. The kernel keeps those edits. At every boot it merges the plugin's
+declaration into the stored type setting by setting, against the declaration
+the plugin made last (kept in each field's `settings.declared`, and the type's):
+
+- a setting nobody changed since the last declaration takes your new value, so
+  a new version of the plugin reaches it;
+- a setting an administrator changed keeps the administrator's value: a new
+  version of the plugin cannot change it back, and its new declaration of
+  that setting is ignored;
+- your change to one setting and an administrator's change to another setting
+  of the same field both arrive;
+- a field you add is added; a field you stop declaring stays on the type, with
+  its values, and the plugins page lists it for the administrator to delete;
+- the type's label, description and title label follow the same rule.
+
+A setting is a top-level key of the field definition, one key of its
+`settings`, or one constraint of `settings.constraints`. The first boot of a
+site on 0.108 has no record of your last declaration, so a stored setting that
+differs from your declaration is taken as an administrator's and kept, and
+the log says so once for each. A declaration whose merge with an
+administrator's settings gives a field the kernel cannot hold (your new
+`max_length` below their `min_length`) leaves that field as it is, with a
+warning, and is tried again at the next boot. A config import replaces a
+type with the file's definition and keeps the record, so the file's values are
+kept like an administrator's.
+
 ### Working with Items
 
 ```rust

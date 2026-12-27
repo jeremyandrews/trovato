@@ -193,6 +193,9 @@ pub struct ConfigOpResult {
     /// Per entity type, the ids an import into one site replaced because
     /// another site holds them.
     pub remapped: BTreeMap<String, usize>,
+    /// On a dry run, every change the import would make to the item types
+    /// it names ([`super::preview::item_type_changes`]).
+    pub changes: Vec<super::preview::TypeChange>,
 }
 
 impl ConfigOpResult {
@@ -928,6 +931,7 @@ async fn import_set(
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
+    validate_removed_fields(pool, &parsed, &mut failures).await;
     // An `env:` value is the operator's, never resolved into a site's row.
     let no_env = |_: &str| None;
     let env: &SecretLookup = if site.is_some() { &no_env } else { env };
@@ -957,6 +961,13 @@ async fn import_set(
     }
 
     if dry_run {
+        for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+            if let Some(item_type) = pe.entity.as_item_type() {
+                result
+                    .changes
+                    .extend(super::preview::item_type_changes(pool, item_type).await?);
+            }
+        }
         for (entity_type, entities) in &parsed {
             if !entities.is_empty() {
                 result.counts.insert(entity_type.clone(), entities.len());
@@ -2205,6 +2216,64 @@ fn validate_item_comment_modes(
 /// rules across fields and title constraints it cannot
 /// ([`crate::content::rules::type_problem`]), as the admin forms, the type
 /// registry and a plugin's declaration refuse them.
+/// Fail every item type file that would drop a field holding values: an
+/// import never deletes content ([`crate::content::type_import`]). Read
+/// before the first write, so the whole set stops; the write itself checks
+/// again under the type's lock.
+async fn validate_removed_fields(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let site = crate::tenant_scope::site_host_tenant();
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(item_type) = pe.entity.as_item_type() else {
+            continue;
+        };
+        let stored = match site {
+            Some(site) => ItemType::find_own(pool, site, &item_type.type_name).await,
+            None => ItemType::find_network(pool, &item_type.type_name).await,
+        };
+        let stored = match stored {
+            Ok(Some(stored)) => stored,
+            Ok(None) => continue,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!("failed to read the stored type: {e:#}"),
+                });
+                continue;
+            }
+        };
+        for field in
+            crate::content::type_import::removed_fields(&stored.settings, &item_type.settings)
+        {
+            match crate::content::type_import::count_holding(
+                pool,
+                site,
+                &item_type.type_name,
+                &field,
+            )
+            .await
+            {
+                Ok(0) => {}
+                Ok(count) => failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: crate::content::type_import::held_message(
+                        &item_type.type_name,
+                        &field,
+                        count,
+                    ),
+                }),
+                Err(e) => failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!("failed to count the values of field '{field}': {e:#}"),
+                }),
+            }
+        }
+    }
+}
+
 fn validate_item_type_fields(
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     kinds: &crate::content::field_kinds::FieldKinds,

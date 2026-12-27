@@ -285,7 +285,7 @@ fn input_value(html: &str, name: &str) -> Option<String> {
 /// Whether `html` shows a refusal beside the control named `name`: the
 /// control is marked invalid and its message follows it.
 fn refused_beside(html: &str, name: &str) -> bool {
-    html.contains(&format!(r#"id="error-{name}""#))
+    html.contains(&format!(r#"id="{name}-error""#)) && html.contains(&format!(r#"name="{name}""#))
 }
 
 /// POST JSON to an item route with the CSRF token of the form at
@@ -522,7 +522,8 @@ fn constraints_and_rules_set_in_the_admin_round_trip_and_are_enforced() {
         assert_eq!(settings["title_constraints"], json!({ "max_length": 40 }));
 
         // Enforced through the JSON API.
-        let marker = Uuid::now_v7().simple().to_string();
+        // Short: the type's titles are at most 40 characters now.
+        let marker = Uuid::now_v7().simple().to_string()[24..].to_string();
         let add = format!("/item/add/{item_type}");
         for (fields, expected) in [
             (
@@ -563,7 +564,7 @@ fn constraints_and_rules_set_in_the_admin_round_trip_and_are_enforced() {
         // Enforced through the item form: a value the range refuses, and a
         // field a rule set in the admin requires.
         let form_path = format!("/admin/content/add/{item_type}");
-        for (pairs, message) in [
+        for (n, (pairs, message)) in [
             (
                 vec![("code", "ok"), ("rank", "11")],
                 "Rank must be at most 10.",
@@ -572,8 +573,11 @@ fn constraints_and_rules_set_in_the_admin_round_trip_and_are_enforced() {
                 vec![("code", "ok"), ("topic", "other")],
                 "Detail is required when Topic is other.",
             ),
-        ] {
-            let title = format!("fca form {marker} {message}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = format!("fca form {marker} {n}");
             let (status, html) = get_page(app, None, &cookies, &bucket, &form_path).await;
             assert_eq!(status, StatusCode::OK);
             let body = encoded(
@@ -1044,7 +1048,7 @@ fn a_field_the_plugin_stops_declaring_stays_and_the_plugin_page_says_so() {
         assert_eq!(status, StatusCode::OK);
         assert!(
             html.contains(r#"data-undeclared-field="blog.field_teaser""#),
-            "{html}"
+            "the plugin page does not name the field; blog holds {settings}"
         );
     });
 }

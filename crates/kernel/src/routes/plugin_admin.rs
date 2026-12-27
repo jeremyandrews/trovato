@@ -83,6 +83,53 @@ struct DroppedDeclaration {
     reason: String,
 }
 
+/// A field a plugin declared on one of its types and no longer declares: the
+/// type keeps it, with its values ([`crate::content::declared`]).
+#[derive(Debug, Serialize)]
+struct UndeclaredField {
+    plugin: String,
+    item_type: String,
+    field: String,
+    label: String,
+}
+
+/// Every field a plugin stopped declaring, by plugin, type and field.
+async fn undeclared_fields(state: &AppState) -> Vec<UndeclaredField> {
+    let types = match crate::models::ItemType::list_network(state.db()).await {
+        Ok(types) => types,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read the item types for the plugin page");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for row in types {
+        for field in crate::content::declared::undeclared_fields(&row.settings) {
+            let label = row
+                .settings
+                .get("fields")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|f| f.get("field_name").and_then(serde_json::Value::as_str) == Some(&field))
+                .and_then(|f| f.get("label"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            out.push(UndeclaredField {
+                plugin: row.plugin.clone(),
+                item_type: row.type_name.clone(),
+                field,
+                label,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        (&a.plugin, &a.item_type, &a.field).cmp(&(&b.plugin, &b.item_type, &b.field))
+    });
+    out
+}
+
 /// What a toggle submission asks: the plugin and `enable` or `disable`.
 ///
 /// A listing button posts its action as its name and the plugin as its
@@ -272,6 +319,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     let dropped = dropped_declarations(&state);
     let mut context = tera::Context::new();
     context.insert("dropped", &dropped);
+    context.insert("undeclared", &undeclared_fields(&state).await);
     let raw_sql_count = rows.iter().filter(|row| row.raw_sql).count();
     context.insert("plugins", &rows);
     context.insert("raw_sql_count", &raw_sql_count);

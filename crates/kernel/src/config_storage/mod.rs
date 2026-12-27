@@ -36,6 +36,7 @@
 
 mod direct;
 pub mod plugin_config;
+pub mod preview;
 pub mod site;
 pub mod yaml;
 

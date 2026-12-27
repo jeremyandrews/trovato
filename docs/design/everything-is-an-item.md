@@ -1053,11 +1053,18 @@ admin afterwards; nothing is locked. Each source treats later admin edits so:
 - **Config import**: the file is the truth for what it names. Importing an
   item type replaces its label, description, title settings, form settings,
   rules and fields with the file's, so admin edits made since the export are
-  replaced, as today. `trovato config import --dry-run` and the admin import
-  screen list, per type, each field or setting the import will replace or
-  remove, before anything is written. A field present in the database and not
-  in the file is removed only if it holds no values; otherwise the import
-  stops with that field named, so an import never deletes content.
+  replaced, as today. `trovato config import --dry-run` lists, per type, each
+  field or setting the import will replace or remove, before anything is
+  written; `main` has no admin import screen, and one that previews an import
+  calls the same function (`config_storage::preview::item_type_changes`). A
+  field present in the database and not in the file is removed only if no item
+  holds a value in it, an open stage revision's included; otherwise the import
+  stops before writing anything, naming the type, the field and how many items
+  hold it, so an import never deletes content. This binds every writer of a
+  type through config storage, a plugin's default config included. The stored
+  record of a plugin's last declaration is kept through an import, and the
+  file's values are compared with it at the next boot like an
+  administrator's.
 - **Importer** (`trovato import`, the migrator): creates types through config
   import, then the admin owns them.
 
@@ -1399,8 +1406,8 @@ every kind is an item.
    type form gains a rules editor (rows of rule kind and fields, no
    JavaScript required); config export and import round trip both; plugin
    declared fields keep admin edits of every setting through
-   `settings.declared`, compared setting by setting; `config import --dry-run` and the admin import
-   screen list what an import replaces; an import that would remove a field
+   `settings.declared`, compared setting by setting; `config import --dry-run` lists what an import
+   replaces; an import that would remove a field
    holding values stops.
    Files: `crates/kernel/src/routes/admin_content_type.rs`,
    `crates/kernel/src/content/type_registry.rs`,
@@ -1414,6 +1421,24 @@ every kind is an item.
    survive the next boot; a dry run lists a
    changed label; an import dropping a field with values stops.
    Depends on: 2.
+   Done (BG11p3). The field form offers the constraints of
+   `content::constraints::applies` and refuses through
+   `constraints::definition_problems`, each beside its control; the type form
+   has the title's constraints and a rules editor of rows
+   (`routes/admin_type_rules.rs`) whose rows are added and removed by
+   submitting, each row checked alone by `rules::type_problems`. The merge of a
+   plugin's declaration is `content::declared`, run under the row's lock, the
+   record kept in the field's and the type's `settings.declared` and stripped
+   from every definition the registry reads and from config export; a config
+   import keeps the stored record. The first boot with no record keeps every
+   setting that differs from the plugin's and logs it once. A field the
+   plugin stops declaring is listed on the plugins page. There is no admin
+   import screen on `main`, so the preview is `trovato config import
+   --dry-run`, built on `config_storage::preview::item_type_changes`, which a
+   screen can call later. An import removing a field that items hold
+   (live or in an open stage revision) is refused in validation and again
+   under the type's lock (`content::type_import`). A constraint stored items
+   break is allowed, with their count on the field form.
 
 4. **Unique fields (BG11e).** Split in two:
    **4a (BG11p4, done):** `item_unique` and the `unique` setting, claims
