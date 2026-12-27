@@ -1186,6 +1186,168 @@ async fn menu_link_import_fails_on_a_parent_cycle() {
     db.cleanup().await;
 }
 
+/// Import `links` (`id`, parent, stage) as menu link files, and the stages the
+/// links name with them.
+async fn import_links(
+    db: &ScratchDb,
+    links: &[(&str, Option<&str>, &str)],
+) -> Result<(), ConfigImportFailed> {
+    let dir = TempConfigDir::new("b400flinks");
+    dir.write(&format!("stage.{OTHER_STAGE_ID}.yml"), &other_stage_yaml());
+    for (id, parent, stage) in links {
+        let path = format!("/rt/{id}");
+        dir.write(
+            &format!("menu_link.{id}.yml"),
+            &menu_link_yaml(
+                id,
+                "roundtrip",
+                &path,
+                "Link",
+                *parent,
+                0,
+                false,
+                "core",
+                stage,
+            ),
+        );
+    }
+    import_config(&db.storage(), db.pool(), dir.path(), false)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.downcast::<ConfigImportFailed>().expect("a failed import"))
+}
+
+/// Every stored link and its parent, as text.
+async fn stored_links(db: &ScratchDb) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT id::text, parent_id::text FROM menu_link WHERE menu_name = 'roundtrip' ORDER BY id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap()
+}
+
+const LINK_A: &str = "0193a5a0-0004-7000-8000-000000000f0a";
+const LINK_B: &str = "0193a5a0-0004-7000-8000-000000000f0b";
+const LINK_C: &str = "0193a5a0-0004-7000-8000-000000000f0c";
+
+/// A loop that closes through a link already stored is refused as one inside
+/// the files is (B400f): `b` is stored under `a`, and a set with only `a` puts
+/// it under `b`.
+#[tokio::test]
+async fn menu_link_import_fails_on_a_cycle_through_a_stored_link() {
+    let db = ScratchDb::new("b400floop").await;
+    let live = LIVE_STAGE_ID_STR;
+    import_links(&db, &[(LINK_A, None, live), (LINK_B, Some(LINK_A), live)])
+        .await
+        .expect("a tree imports");
+    let before = stored_links(&db).await;
+    let second = import_links(&db, &[(LINK_A, Some(LINK_B), live)]).await;
+    let after = stored_links(&db).await;
+    db.cleanup().await;
+    assert_eq!(after, before, "no loop may be stored");
+    let failed = second.expect_err("an import that closes a loop must fail");
+    assert!(
+        failed.failures.iter().any(|f| f.error.contains("ancestor")),
+        "the report must say the parents loop, got: {failed}"
+    );
+}
+
+/// A file may put a link only under a link on Live or on its own stage, and a
+/// Live link only under a Live one, whether the parent is in the set or stored
+/// (B400f).
+#[tokio::test]
+async fn menu_link_import_fails_on_a_parent_on_another_stage() {
+    let db = ScratchDb::new("b400fstage").await;
+    let live = LIVE_STAGE_ID_STR;
+    let in_the_set = import_links(
+        &db,
+        &[(LINK_A, None, OTHER_STAGE_ID), (LINK_B, Some(LINK_A), live)],
+    )
+    .await;
+    let nothing = stored_links(&db).await;
+    let parent_alone = import_links(&db, &[(LINK_A, None, OTHER_STAGE_ID)]).await;
+    let stored = import_links(&db, &[(LINK_B, Some(LINK_A), live)]).await;
+    let under_live = import_links(
+        &db,
+        &[(LINK_C, None, live), (LINK_B, Some(LINK_C), OTHER_STAGE_ID)],
+    )
+    .await;
+    let after = stored_links(&db).await;
+    db.cleanup().await;
+    assert!(
+        parent_alone.is_ok() && under_live.is_ok(),
+        "both are allowed"
+    );
+    assert_eq!(nothing, vec![], "nothing of the refused set is written");
+    for refused in [in_the_set, stored] {
+        let failed = refused.expect_err("a Live link under a staged one must be refused");
+        assert!(
+            failed.failures.iter().any(|f| f.error.contains("stage")),
+            "the report must name the stage, got: {failed}"
+        );
+    }
+    assert_eq!(
+        after,
+        vec![
+            (LINK_A.to_string(), None),
+            (LINK_B.to_string(), Some(LINK_C.to_string())),
+            (LINK_C.to_string(), None),
+        ]
+    );
+}
+
+/// A set may turn a stored tree around, though saving its files one by one
+/// passes through a loop: only what it ends as counts (B400f). Stored: `a`,
+/// `c` under `a`, `b` under `c`. The set puts `b` at the top and `a` under
+/// `b`, and leaves `c`, which it does not name, under `a`.
+#[tokio::test]
+async fn menu_link_import_may_turn_a_stored_tree_around() {
+    let db = ScratchDb::new("b400fturn").await;
+    let live = LIVE_STAGE_ID_STR;
+    import_links(
+        &db,
+        &[
+            (LINK_A, None, live),
+            (LINK_C, Some(LINK_A), live),
+            (LINK_B, Some(LINK_C), live),
+        ],
+    )
+    .await
+    .expect("a tree imports");
+    // `b` onto the other stage with the link above it, both of which are
+    // stored on Live, one under the other.
+    let turned = import_links(&db, &[(LINK_A, Some(LINK_B), live), (LINK_B, None, live)]).await;
+    let after = stored_links(&db).await;
+    let moved = import_links(
+        &db,
+        &[
+            (LINK_B, None, OTHER_STAGE_ID),
+            (LINK_A, Some(LINK_B), OTHER_STAGE_ID),
+            (LINK_C, Some(LINK_A), OTHER_STAGE_ID),
+        ],
+    )
+    .await;
+    let stages: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT stage_id::text FROM menu_link WHERE menu_name = 'roundtrip'",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    db.cleanup().await;
+    turned.expect("the turned tree imports");
+    moved.expect("a whole tree moves to a stage");
+    assert_eq!(stages, vec![(OTHER_STAGE_ID.to_string(),)]);
+    assert_eq!(
+        after,
+        vec![
+            (LINK_A.to_string(), Some(LINK_B.to_string())),
+            (LINK_B.to_string(), None),
+            (LINK_C.to_string(), Some(LINK_A.to_string())),
+        ]
+    );
+}
+
 /// A link that names itself as parent is the degenerate cycle.
 #[tokio::test]
 async fn menu_link_import_fails_when_a_link_is_its_own_parent() {

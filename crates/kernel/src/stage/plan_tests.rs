@@ -477,6 +477,122 @@ fn a_child_menu_link_stays_with_a_parent_held_on_the_stage() {
     );
 }
 
+/// A staged link whose parent will not be on Live is held with what hangs
+/// under it, and reported (B400f): a parent on another stage or one the
+/// snapshot does not know, and a loop, which data stored before the rule can
+/// still hold.
+#[test]
+fn a_menu_link_whose_parent_will_not_be_on_live_is_held() {
+    let id = |n: u128| Uuid::from_u128(2000 + n);
+    let link = |n: u128, parent: Option<u128>| StagedMenuLink {
+        tenant: None,
+        id: id(n),
+        path: format!("/page-{n}"),
+        parent: parent.map(id),
+    };
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        menu_links: vec![
+            link(0, None),
+            // Under a link that is neither on Live nor on the stage.
+            link(1, Some(90)),
+            link(2, Some(1)),
+            // A loop, and a link under it.
+            link(3, Some(4)),
+            link(4, Some(3)),
+            link(5, Some(4)),
+        ],
+        ..PublishSnapshot::default()
+    };
+    for resolution in [
+        ConflictResolution::OverwriteAll,
+        ConflictResolution::SkipAll,
+    ] {
+        let plan = plan_publish(&snapshot, &resolution);
+        assert_eq!(plan.steps(), &[PublishStep::MoveMenuLink { id: id(0) }]);
+        for n in 1..=5 {
+            assert!(has_conflict(&plan, MENU_LINK, &id(n).to_string()), "{n}");
+        }
+    }
+    let plan = plan_publish(&snapshot, &ConflictResolution::Cancel);
+    assert!(matches!(plan, PublishPlan::Cancelled { .. }));
+}
+
+/// Skipping an item's deletion keeps its aliases and menu links, the ones the
+/// stage deletes separately among them (B400f), and nothing else's.
+#[test]
+fn a_skipped_item_deletion_keeps_what_the_stage_deletes_beside_it() {
+    let (page, gone) = (item(0), item(1));
+    let row = |n: u128| Uuid::from_u128(n);
+    let alias = |n: u128, path: &str, of: Uuid| LiveAlias {
+        tenant: None,
+        id: row(n),
+        alias: path.into(),
+        source: format!("/item/{of}"),
+    };
+    let link = |n: u128, path: String| LiveMenuLink {
+        tenant: None,
+        id: row(n),
+        path,
+    };
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        deletions: vec![
+            Deletion::Item {
+                id: page,
+                deleted_at: 10,
+                base: None,
+            },
+            Deletion::Item {
+                id: gone,
+                deleted_at: 10,
+                base: None,
+            },
+            Deletion::UrlAlias {
+                id: row(1500),
+                base: None,
+            },
+            Deletion::UrlAlias {
+                id: row(1501),
+                base: None,
+            },
+            Deletion::MenuLink {
+                id: row(2500),
+                base: None,
+            },
+            Deletion::MenuLink {
+                id: row(2501),
+                base: None,
+            },
+            Deletion::MenuLink {
+                id: row(2502),
+                base: None,
+            },
+        ],
+        live: LiveState {
+            // `page` was edited on Live since; `gone` was not.
+            items: vec![live_item_row(page, 20), live_item_row(gone, 5)],
+            aliases: vec![alias(1500, "/page", page), alias(1501, "/gone", gone)],
+            menu_links: vec![
+                link(2500, format!("/item/{page}")),
+                link(2501, "/page".into()),
+                link(2502, "/gone".into()),
+            ],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::SkipAll);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PublishStep::DeleteItem { id: gone },
+            PublishStep::DeleteAlias { id: row(1501) },
+            PublishStep::DeleteMenuLink { id: row(2502) },
+        ]
+    );
+}
+
 #[test]
 fn a_live_edit_in_the_same_second_as_a_deletion_is_live_modified() {
     let live = item(0);
