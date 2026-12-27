@@ -16,7 +16,8 @@ use crate::form::{FormElement, ValidationError};
 use crate::models::User;
 use crate::services::ai_provider::{
     AiDefaults, AiOperationType, AiProviderConfig, KeyChange, KeyRefDisplay, OperationModel,
-    ProviderKey, ProviderProtocol, check_provider_address, same_origin, validate_env_var_name,
+    ProviderKey, ProviderProtocol, SITE_ENV_REFUSED, check_provider_address, same_origin,
+    validate_env_var_name,
 };
 use crate::state::AppState;
 
@@ -134,6 +135,36 @@ fn provider_view(config: &AiProviderConfig, key: &KeyRefDisplay) -> serde_json::
         // Its state, as every listing shows one (`ListState`).
         "state": super::admin_list::ListState::of_enabled(config.enabled).view(),
     })
+}
+
+/// Whether this is a hosted site with no enabled AI provider of its own, so
+/// with no AI.
+pub(super) async fn lacks_provider(state: &AppState) -> bool {
+    state
+        .ai_providers()
+        .switch_policy()
+        .await
+        .is_some_and(|policy| !policy.has_provider)
+}
+
+/// On a hosted site with no provider, the page shown at `path` in place of an
+/// AI settings page: one line saying so and a link to add one. `None` anywhere
+/// else, where the page itself is shown.
+pub(super) async fn no_provider_page(
+    state: &AppState,
+    user: &User,
+    title: &str,
+    path: &str,
+) -> Option<Response> {
+    if !lacks_provider(state).await {
+        return None;
+    }
+    let viewer = user_context_for(state, user).await;
+    let mut context = tera::Context::new();
+    context.insert("title", title);
+    context.insert("path", path);
+    context.insert("can_add_provider", &viewer.can("configure ai"));
+    Some(render_admin_template(state, &viewer, "admin/ai-no-provider.html", context).await)
 }
 
 /// A Cancel link back to the list, in the page's language, for beside a
@@ -271,17 +302,26 @@ fn provider_form(
     form = if can_store {
         form.element("api_key", key_field(text, key))
     } else {
+        let hosted = crate::tenant_scope::job_tenant().is_some();
         form.element(
             "api_key_unavailable",
             FormElement::markup(format!(
                 r#"<p class="form-item__label">{}</p><p class="ai-key-status">{}</p>"#,
                 text.html("API key", &[]),
-                text.html(
-                    "This server cannot store a key yet. Its operator has to set \
-                     ENCRYPTION_KEY in the server's environment and restart it. Until then, \
-                     name an environment variable that holds the key.",
-                    &[],
-                )
+                if hosted {
+                    text.html(
+                        "This server cannot store a key yet, so a provider that needs one \
+                         cannot be used here. The network's operator has to set it up first.",
+                        &[],
+                    )
+                } else {
+                    text.html(
+                        "This server cannot store a key yet. Its operator has to set \
+                         ENCRYPTION_KEY in the server's environment and restart it. Until then, \
+                         name an environment variable that holds the key.",
+                        &[],
+                    )
+                }
             ))
             .weight(3),
         )
@@ -295,6 +335,25 @@ fn provider_form(
             FormElement::checkbox()
                 .title("Remove the stored key")
                 .weight(4),
+        );
+    }
+    // A hosted site's key is stored here and nowhere else: the server's
+    // environment is the network's, so the field for it is not offered.
+    if crate::tenant_scope::job_tenant().is_none() {
+        form = form.element(
+            "api_key_env",
+            FormElement::textfield()
+                .title("API Key Environment Variable")
+                .description(
+                    "Instead of a stored key: the name of an environment variable of the \
+                     server that holds it, for example OPENAI_API_KEY. A provider uses one or \
+                     the other, so naming a variable removes a stored key.",
+                )
+                .default_value(values.api_key_env.clone())
+                .attribute("autocomplete", "off")
+                .attribute("spellcheck", "false")
+                .attribute("autocapitalize", "characters")
+                .weight(5),
         );
     }
     form.action(action)
@@ -337,21 +396,6 @@ fn provider_form(
                 .attribute("autocomplete", "off")
                 .attribute("spellcheck", "false")
                 .weight(2),
-        )
-        .element(
-            "api_key_env",
-            FormElement::textfield()
-                .title("API Key Environment Variable")
-                .description(
-                    "Instead of a stored key: the name of an environment variable of the \
-                     server that holds it, for example OPENAI_API_KEY. A provider uses one or \
-                     the other, so naming a variable removes a stored key.",
-                )
-                .default_value(values.api_key_env.clone())
-                .attribute("autocomplete", "off")
-                .attribute("spellcheck", "false")
-                .attribute("autocapitalize", "characters")
-                .weight(5),
         )
         .element(
             "rate_limit_rpm",
@@ -533,7 +577,10 @@ fn read_provider(
         .unwrap_or_default()
         .trim()
         .to_string();
-    if let Err(msg) = validate_env_var_name(&api_key_env) {
+    if !api_key_env.is_empty() && crate::tenant_scope::job_tenant().is_some() {
+        // The form has no such field on a hosted site; a crafted post does.
+        errors.push(ValidationError::form(SITE_ENV_REFUSED));
+    } else if let Err(msg) = validate_env_var_name(&api_key_env) {
         errors.push(ValidationError::field("api_key_env", msg));
     }
     let rate_limit_rpm = posted
@@ -659,12 +706,16 @@ async fn test_provider(
     let Ok(form_state) =
         admin_form::check(&state, &session, &user, &posted, TEST_FORM_ID, Vec::new()).await
     else {
-        return test_reply(&session, false, "CSRF validation failed.", 0).await;
+        let reply = test_reply(&session, false, "CSRF validation failed.", 0).await;
+        return (axum::http::StatusCode::FORBIDDEN, reply).into_response();
     };
 
     let config = match state.ai_providers().get_provider(&provider_id).await {
         Ok(Some(c)) => c,
-        Ok(None) => return test_reply(&session, false, "Provider not found.", 0).await,
+        Ok(None) => {
+            let reply = test_reply(&session, false, "Provider not found.", 0).await;
+            return (axum::http::StatusCode::NOT_FOUND, reply).into_response();
+        }
         Err(e) => {
             let message = format!("Failed to load provider: {e}");
             return test_reply(&session, false, &message, 0).await;
@@ -718,10 +769,19 @@ async fn save_defaults(
         Err(Err(response)) => return response,
     };
 
+    // Only a provider listed here can be chosen.
+    let known: std::collections::HashSet<String> = match state.ai_providers().list_providers().await
+    {
+        Ok(providers) => providers.into_iter().map(|p| p.id).collect(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list AI providers");
+            return render_server_error("Failed to load AI providers.");
+        }
+    };
     let mut defaults = AiDefaults::default();
     for op in AiOperationType::ALL {
         if let Some(provider_id) = posted.get(&format!("default_{}", operation_key(op)))
-            && !provider_id.is_empty()
+            && known.contains(provider_id)
         {
             defaults.defaults.insert(*op, provider_id.to_string());
         }
@@ -888,6 +948,32 @@ async fn edit_provider_submit(
     save_provider(state, session, PostedForm(pairs), Some(provider_id)).await
 }
 
+/// Make a hosted site's new provider the default for each operation it serves
+/// that has none, so that a site whose owner has added a key has AI. On a
+/// single site and the network's host the defaults form alone decides.
+async fn serve_a_sites_undecided_operations(
+    state: &AppState,
+    id: &str,
+    serves: &[AiOperationType],
+) {
+    if crate::tenant_scope::job_tenant().is_none() {
+        return;
+    }
+    let ai = state.ai_providers();
+    let result = async {
+        let decided = ai.get_defaults().await?.defaults;
+        for op in serves.iter().filter(|op| !decided.contains_key(op)) {
+            ai.set_default(*op, id).await?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    // The provider is saved; its owner can still choose it by hand.
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "failed to make a new AI provider the site's default");
+    }
+}
+
 /// Check and save a submission of the provider form: a new provider when
 /// `editing` is `None`, else the provider of that id.
 async fn save_provider(
@@ -957,15 +1043,18 @@ async fn save_provider(
         return render_not_found();
     };
 
+    let id = editing
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let models = parse_operation_models(&posted);
+    let serves: Vec<AiOperationType> = models.iter().map(|m| m.operation).collect();
     let config = AiProviderConfig {
-        id: editing
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        id: id.clone(),
         label: label.clone(),
         protocol,
         base_url,
         api_key_env,
-        models: parse_operation_models(&posted),
+        models,
         rate_limit_rpm,
         enabled,
     };
@@ -976,6 +1065,9 @@ async fn save_provider(
         .await
     {
         Ok(()) => {
+            if editing.is_none() {
+                serve_a_sites_undecided_operations(&state, &id, &serves).await;
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let msg = match &editing {
                 Some(id) => {

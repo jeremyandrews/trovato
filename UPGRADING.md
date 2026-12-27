@@ -41,6 +41,52 @@ WHERE p.stage_id NOT IN (c.stage_id, '0193a5a0-0000-7000-8000-000000000001');
 `/admin/structure/menus` and choose another parent, or none. Until then a
 publish holds back a staged link of such a tree and says why.
 
+## Each hosted site has its own AI settings and key
+
+**Who this affects:** every network with hosted sites. A standalone site and the
+network's own host keep their providers, settings and environment variables, and
+behave as before. No downtime.
+
+**What changed:** a hosted site no longer uses the network's AI. **Every hosted
+site loses AI at this upgrade until its owner adds a provider with a key of
+their own**, on the site's own host at `/admin/system/ai-providers`. Nothing of
+the network's is copied to a site. Without a provider the chat, the writing
+assistant, AI search, semantic search and the plugins that use AI do nothing on
+that site; everything else works, and its AI pages say what is missing.
+
+**What to do before you upgrade:**
+
+- Set `ENCRYPTION_KEY` on every kernel process, the same on all of them, and
+  back it up. A site's key is only ever stored encrypted, so without it no site
+  can have AI. `openssl rand -hex 32` makes one. If it is set already, leave it.
+- Tell your sites' owners that they need an account with an AI provider, and
+  that they alone pay for it.
+
+**Who may use AI on a site:** its administrators, until its owner ticks `use ai`
+for another role on the site's Permissions page. What the network's roles grant
+no longer reaches a site: a visitor who could ask the search for an AI answer
+yesterday cannot until the owner allows it. `configure ai` and `view ai usage`
+are the site's to grant as well. A row that already gave a site's role one of
+the three did nothing before, and the migration deletes it.
+
+**Also:**
+
+- `ai_usage_log` records the site. A past call is counted for the site of the
+  account that made it. Past calls of visitors and of plugins say no site and
+  stay with the network. This release's AI reports on the network host show the
+  network's own use.
+- While the previous version is still running beside this one, its processes
+  serve hosted sites from the network's key as before. Finish the roll out to
+  end that.
+- A text format named `ai` or `stages` shares its permission's name with one of
+  the kernel's. No new format can take such a name, and one that exists is now
+  granted by `use text format <name>`, which no role holds until you tick it.
+  See whether you have one:
+
+```sql
+SELECT format FROM text_format WHERE format IN ('ai', 'stages')
+UNION ALL SELECT format FROM site_text_format WHERE format IN ('ai', 'stages');
+```
 ## Every item's words have a version
 
 **Who this affects:** a site that imported items with `trovato config import`

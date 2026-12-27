@@ -856,7 +856,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
+        at: At::Anywhere,
         synonyms: &[
             "ai off",
             "kill switch",
@@ -873,7 +873,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
+        at: At::Anywhere,
         synonyms: &["openai", "anthropic", "llm", "api keys", "models"],
         ..page(
             Extend,
@@ -884,7 +884,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
+        at: At::Anywhere,
         synonyms: &["tokens", "usage", "limits", "spending", "cost"],
         ..page(
             Extend,
@@ -895,7 +895,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
+        at: At::Anywhere,
         synonyms: &["chatbot", "assistant", "conversation"],
         ..page(
             Extend,
@@ -906,7 +906,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
+        at: At::Anywhere,
         synonyms: &["writing assistant", "copilot", "help"],
         ..page(
             Extend,
@@ -2420,54 +2420,45 @@ pub async fn insert_context(
     context.insert("admin_palette_form", &palette_form);
     // The site name and the AI switch (B409b) in one statement: every admin
     // page carries the banner while any AI is off. On a site's own host the
-    // name is the site's own when it has one (BG52a), listed after the
-    // network's so it wins; the AI switch is always the network's.
-    let rows: Result<Vec<(String, serde_json::Value)>, sqlx::Error> =
-        match crate::tenant_scope::site_host_tenant() {
-            Some(site) => {
-                sqlx::query_as(
-                    "SELECT key, value FROM site_config WHERE (tenant_id = $1 \
-                     AND key IN ('site_name', 'ai_switch')) \
-                     OR (tenant_id = $2 AND key = 'site_name') \
-                     ORDER BY tenant_id = $2",
-                )
-                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-                .bind(site)
-                .fetch_all(state.db())
-                .await
-            }
-            None => {
-                sqlx::query_as(
-                    "SELECT key, value FROM site_config WHERE tenant_id = $1 \
-                     AND key IN ('site_name', 'ai_switch')",
-                )
-                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-                .fetch_all(state.db())
-                .await
-            }
-        };
-    let (site_name, ai_switch) = match rows {
+    // name is the site's own when it has one (BG52a), and the network's switch
+    // stands above the site's own.
+    let default = crate::models::tenant::DEFAULT_TENANT_ID;
+    let site = crate::tenant_scope::write_tenant();
+    let rows: Result<Vec<(uuid::Uuid, String, serde_json::Value)>, sqlx::Error> = sqlx::query_as(
+        "SELECT tenant_id, key, value FROM site_config \
+         WHERE (tenant_id IN ($1, $2) AND key IN ('site_name', 'ai_switch')) \
+         OR (tenant_id = $2 AND $1 <> $2 AND key = 'ai_providers')",
+    )
+    .bind(default)
+    .bind(site)
+    .fetch_all(state.db())
+    .await;
+    let (site_name, ai_policy) = match &rows {
         Ok(rows) => {
-            // The last row of a key wins: a site's own name follows the
-            // network's.
-            let value = |key: &str| {
+            let value = |tenant: uuid::Uuid, key: &str| {
                 rows.iter()
-                    .rev()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.clone())
+                    .find(|(t, k, _)| *t == tenant && k == key)
+                    .map(|(_, _, v)| v)
             };
-            (value("site_name"), value("ai_switch"))
+            (
+                value(site, "site_name").or_else(|| value(default, "site_name")),
+                crate::services::ai_switch::SitePolicy::from_rows(
+                    site != default,
+                    value(default, "ai_switch"),
+                    value(site, "ai_switch"),
+                    value(site, "ai_providers"),
+                ),
+            )
         }
         Err(e) => {
             tracing::warn!(error = %e, "could not read the site name and AI switch");
             // Unreadable: the banner says AI is off for that reason, as the
             // switch itself refuses everything then.
-            (None, Some(serde_json::Value::Null))
+            (None, None)
         }
     };
     if !context.contains_key("site_name") {
         let site_name = site_name
-            .as_ref()
             .and_then(|v| v.as_str())
             .unwrap_or("Trovato")
             .to_string();
@@ -2475,7 +2466,7 @@ pub async fn insert_context(
     }
     context.insert(
         "admin_ai",
-        &AdminAi::new(state, viewer, path, ai_switch.as_ref(), tz),
+        &AdminAi::new(state, viewer, path, ai_policy.as_ref(), tz),
     );
     AdminShell {
         lang,
@@ -2503,7 +2494,7 @@ pub struct AdminAi {
 /// One restriction as the banner and the switch page word it.
 #[derive(Debug, Serialize)]
 pub struct AiNoticeView {
-    /// `operator`, `emergency` or `feature`.
+    /// `operator`, `network`, `emergency` or `feature`.
     pub level: &'static str,
     /// Whether it covers all AI.
     pub all: bool,
@@ -2529,6 +2520,7 @@ impl AiNoticeView {
         Self {
             level: match notice.level {
                 AiLevel::Operator => "operator",
+                AiLevel::Network => "network",
                 AiLevel::Emergency => "emergency",
                 AiLevel::Feature => "feature",
             },
@@ -2551,25 +2543,24 @@ impl AiNoticeView {
 }
 
 impl AdminAi {
-    /// What `viewer` is told on the admin page at `path`, with `ai_switch`
-    /// the stored site setting (`None` when absent, a value that does not
-    /// parse when unreadable).
-    pub fn new(
+    /// What `viewer` is told on the admin page at `path`, with `policy` the
+    /// stored settings (`None` when they could not be read).
+    pub(crate) fn new(
         state: &crate::state::AppState,
         viewer: &UserContext,
         path: &str,
-        ai_switch: Option<&serde_json::Value>,
+        policy: Option<&crate::services::ai_switch::SitePolicy>,
         tz: chrono_tz::Tz,
     ) -> Self {
-        let (_, notices) = state.ai_providers().switch_view(ai_switch);
-        // The switch is an install page: on a Site's host there is nowhere
-        // to lead (BG102).
-        let can_manage =
-            viewer.can(super::admin_ai_switch::PERMISSION) && path_exists_here(AI_SWITCH_PATH);
+        let (_, notices) = state.ai_providers().switch_view(policy);
+        let can_manage = viewer.can(super::admin_ai_switch::PERMISSION);
         Self {
             notices: notices.iter().map(|n| AiNoticeView::new(n, tz)).collect(),
             can_manage,
-            show_link: can_manage && (path == "/admin" || path.starts_with("/admin/system/ai-")),
+            // A hosted site with no provider has no AI to call on.
+            show_link: can_manage
+                && policy.is_some_and(|p| p.has_provider)
+                && (path == "/admin" || path.starts_with("/admin/system/ai-")),
         }
     }
 }
@@ -3563,11 +3554,6 @@ mod tests {
     /// single site and the network host, never on a Site's own host.
     const INSTALL_PAGES: &[&str] = &[
         "/admin/plugins",
-        "/admin/system/ai",
-        "/admin/system/ai-providers",
-        "/admin/system/ai-budgets",
-        "/admin/system/ai-chat",
-        "/admin/system/ai-assistant",
         "/admin/config/performance",
         "/admin/reports/log",
         "/admin/reports/status",
@@ -3610,8 +3596,6 @@ mod tests {
             "/admin/reports/log",
             "/admin/plugins/toggle",
             "/admin/plugins/trovato_search/settings",
-            "/admin/system/ai/off",
-            "/admin/system/ai-providers/defaults",
             "/admin/content/stages/3",
             "/admin/reports/mail/5/retry",
             "/admin/network/sites",
@@ -3635,6 +3619,8 @@ mod tests {
             "/admin/stage/switch",
             "/admin/stage/current",
             "/admin/systematic",
+            "/admin/system/ai/off",
+            "/admin/system/ai-providers/defaults",
             "/admin/system/ai-providersx",
         ] {
             assert!(on_site(path).await, "{path} on a Site");
@@ -3695,6 +3681,16 @@ mod tests {
         // A page that belongs to the Site stays on every host.
         assert!(on_host(false, || offers("/admin/content")).await);
         assert!(on_host(false, || offers("/admin/mail")).await);
+        // So does its AI, which is its own (B607).
+        for href in [
+            "/admin/system/ai",
+            "/admin/system/ai-providers",
+            "/admin/system/ai-budgets",
+            "/admin/system/ai-chat",
+            "/admin/system/ai-assistant",
+        ] {
+            assert!(on_host(false, || offers(href)).await, "{href}: a Site");
+        }
     }
 
     #[tokio::test]
@@ -3729,10 +3725,10 @@ mod tests {
             assert!(!landings.iter().any(|h| h == href), "{href}: landing");
             assert!(!found.iter().any(|h| h == href), "{href}: search");
         }
-        // The Extend group holds nothing a Site's administrator may use here,
-        // so the dashboard offers no Extend card on a Site.
+        // The Extend group holds the Site's own AI pages, so the dashboard
+        // offers its card on a Site too.
         let cards = on_host(false, || dashboard(&admin, &[], &[], &[])).await;
-        assert!(!cards.iter().any(|c| c.group == Some(Extend)));
+        assert!(cards.iter().any(|c| c.group == Some(Extend)));
         assert!(
             dashboard(&admin, &[], &[], &[])
                 .iter()

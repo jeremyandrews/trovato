@@ -14,7 +14,7 @@ use super::field_types::{Outcome, map_field_type};
 use super::ids::IdSpace;
 use super::php::PhpValue;
 use super::report::ReportBuilder;
-use crate::content::text_format::{FilterKind, TextFormat, built_in};
+use crate::content::text_format::{FilterKind, TextFormat, built_in, is_reserved};
 use crate::models::role::{KERNEL_PERMISSIONS, well_known};
 use crate::models::{Category, ItemType};
 
@@ -456,6 +456,14 @@ fn text_formats(configs: &Configs, report: &mut ReportBuilder) -> Vec<TextFormat
             );
             continue;
         }
+        if is_reserved(&id) {
+            report.unmapped(
+                "text_format_unmapped",
+                "text format has a name a permission here takes; rename it in the source",
+                &id,
+            );
+            continue;
+        }
         let empty = PhpValue::Array(Vec::new());
         let filters = data.get("filters").unwrap_or(&empty);
         let enabled: BTreeMap<String, &PhpValue> = filters
@@ -682,6 +690,30 @@ mod tests {
                 .map(|e| e.count)
                 .sum::<usize>(),
             3
+        );
+    }
+
+    /// Carried over, a format `ai` would turn "use text format ai" into the
+    /// permission that spends the site's AI key.
+    #[test]
+    fn a_format_named_like_a_kernel_permission_grants_nothing() {
+        let mut configs = Configs::new();
+        configs.insert(
+            "filter.format.ai".to_string(),
+            format_config("ai", true, &[]),
+        );
+        configs.insert(
+            "user.role.writer".to_string(),
+            role_config("writer", &["use text format ai"]),
+        );
+        let (out, report) = built(&configs);
+        assert!(out.text_formats.is_empty(), "{:?}", out.text_formats);
+        assert!(out.roles[0].permissions.is_empty(), "{:?}", out.roles[0]);
+        assert!(
+            report
+                .unmapped
+                .iter()
+                .any(|e| e.kind == "text_format_unmapped")
         );
     }
 
