@@ -517,8 +517,10 @@ alone. Another stage's address is never touched, and no other item may take
 the stage's address on Live or in another stage meanwhile (the address
 claims in `item_unique`). A translation's address cannot be changed in a
 stage; translations,
-which are not revisioned, are refused in a stage for an item that is not the
-stage's own (the translate and withdraw pages say so).
+which have no versions yet, are refused in a stage for an item that is not the
+stage's own (the translate and withdraw pages say so). That ends when a
+translation is an item with stage revisions of its own
+([translations-as-items.md](translations-as-items.md), parts T3 and T6).
 
 **Reads.** Live item and gather reads are unchanged: no join, no condition,
 no cache key gains the stage. (The Live history reads above leave a stage's
@@ -579,7 +581,9 @@ pointers, and queues the items for reindexing. An address the stage changed
 is made current by the same publish: its deletion record removes the item's
 Live row and the stage's row moves to Live; undoing the publish brings the old
 row back. The menu links, comments, files and translations of the item stay
-where they are, on the same id. The publish record lists the
+where they are, on the same id (from part T6 of
+[translations-as-items.md](translations-as-items.md) a translation the stage
+changed is an entry of its own and is published as one). The publish record lists the
 item with Live's revision before (the old current) and after (the stage's).
 Review lists each pending revision as a changed item, keyed `revision:{item
 id}` for discard, with the Live revision it replaces and the author and time
@@ -741,7 +745,9 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   replaced (revisions are kept, so no copy) and the revision a new item was
   published at; URL aliases and menu links moved to Live keep their ids; a
   deletion keeps the whole row (`to_jsonb`), and for an item its revisions,
-  its `stage_published_revision` rows, its translations, the Live alias
+  its `stage_published_revision` rows, its translations (rows today, items
+  with their versions after part T3 of
+  [translations-as-items.md](translations-as-items.md)), the Live alias
   and menu link rows its delete took (not those the stage deleted itself,
   which are entries of their own), and the items whose references name it.
   A URL alias or menu link the publish made keeps the version of its row

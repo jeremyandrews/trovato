@@ -50,6 +50,18 @@ WHERE s.stage_id <> l.stage_id AND s.source <> l.source;
 **What to do:** plan the downtime. Resolve any conflict listed above in its
 stage before or after the upgrade.
 
+## AI provider keys can be stored encrypted
+
+**Who this affects:** nobody who does nothing. Providers that name an
+environment variable keep working unchanged.
+
+**To store a key instead:** set `ENCRYPTION_KEY` for every server of the install
+(`openssl rand -hex 32`), restart, and enter the key at
+`/admin/system/ai-providers`. Every server needs the same value. Back it up apart
+from the database: without it, or with another value, each stored key has to be
+entered again. A stored key belongs to the server its provider points at, so
+changing the base URL to another host asks for the key again.
+
 ## Comments are items: planned downtime
 
 **Who this affects:** every site. The upgrade needs planned downtime, and it
