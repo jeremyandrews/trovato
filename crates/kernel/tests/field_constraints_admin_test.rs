@@ -1471,3 +1471,85 @@ fn an_owner_edits_rules_on_their_own_sites_type_and_no_other() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{html}");
     });
 }
+
+/// A rule the rows cannot show (a `required_when` with several conditions,
+/// as the stock Image type has) is shown as stored in a read only box, which
+/// the template prints as data, and a save of the type form keeps it.
+#[test]
+fn a_rule_kept_as_written_is_shown_as_data_and_survives_a_save() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = probe_type(app).await;
+        let rule = json!({ "required_when": { "field": "detail", "when": [
+            { "field": "topic", "equals": "other" },
+            { "field": "status", "equals": "1" }
+        ] } });
+        let mut settings = json!({ "fields": probe_fields() });
+        settings["rules"] = json!([rule.clone()]);
+        app.state
+            .content_types()
+            .replace(&item_type, &item_type, None, settings)
+            .await
+            .expect("a type with a rule of several conditions");
+        let (bucket, cookies) = admin_session(app, "fca-kept").await;
+        let edit = format!("/admin/structure/types/{item_type}/edit");
+
+        let (status, html) = get_page(app, None, &cookies, &bucket, &edit).await;
+        assert_eq!(status, StatusCode::OK);
+        let at = html
+            .find(r#"name="rule_0_json""#)
+            .expect("the kept rule has its box");
+        let start = html[..at].rfind('<').unwrap();
+        assert!(
+            html[start..].starts_with("<textarea"),
+            "{}",
+            &html[start..at]
+        );
+        assert!(html[at..].contains("readonly"), "the box is read only");
+        let stored: Value = serde_json::from_str(&html_unescape(&textarea_text(&html[at..])))
+            .expect("the box holds the rule as JSON");
+        assert_eq!(stored, rule);
+
+        let body = encoded(
+            common::form_fields(&html, "content_type_form"),
+            &[
+                type_form_pairs(&item_type, &item_type),
+                vec![
+                    ("rule_0_kind", "kept"),
+                    ("rule_0_json", &rule.to_string()),
+                    ("op", ""),
+                ],
+            ]
+            .concat(),
+        );
+        let (status, _, html) = post_form(app, None, &cookies, &bucket, &edit, body).await;
+        assert!(status.is_redirection(), "saved: {status} {html}");
+        let (_, _, settings) = stored_settings(app, &item_type).await;
+        assert_eq!(settings["rules"], json!([rule]));
+    });
+}
+
+/// The text of the textarea whose tag starts `tag`.
+fn textarea_text(tag: &str) -> String {
+    let open = tag.find('>').expect("the textarea tag ends") + 1;
+    let close = tag[open..]
+        .find("</textarea>")
+        .expect("the textarea closes")
+        + open;
+    tag[open..close].to_string()
+}
+
+/// `text` with the entities Tera writes read back.
+fn html_unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#x2F;", "/")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// [`stored`] on the shared app's database.
+async fn stored_settings(app: &TestApp, item_type: &str) -> (String, Option<String>, Value) {
+    stored(&app.db, item_type).await
+}

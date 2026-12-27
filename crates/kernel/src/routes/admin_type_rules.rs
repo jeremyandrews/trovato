@@ -547,7 +547,7 @@ impl TypeRulesForm {
         for (n, row) in self.rows.iter().enumerate() {
             rules_set = rules_set.child(
                 format!("rule_{n}"),
-                row_element(n, row, &names, &conditions, text).weight(n as i32),
+                row_element(n, row, &names, &conditions).weight(n as i32),
             );
         }
         rules_set = rules_set
@@ -584,7 +584,6 @@ fn row_element(
     row: &RuleRow,
     names: &[(String, String)],
     conditions: &[(String, String)],
-    text: &super::admin_nav::AdminText,
 ) -> FormElement {
     let at = |key: &str| format!("rule_{n}_{key}");
     let legend = KINDS
@@ -668,24 +667,20 @@ fn row_element(
                     .default_value(row.equals.clone())
                     .weight(4),
             ),
-        _ => set
-            .child(
-                at("json"),
-                FormElement::hidden().default_value(row.json.clone()),
-            )
-            .child(
-                at("shown"),
-                FormElement::markup(format!(
-                    "<p class=\"form-item__description\">{}</p><pre><code>{}</code></pre>",
-                    text.html(
-                        "This rule cannot be edited here. It is kept as it is unless you \
-                         remove it.",
-                        &[]
-                    ),
-                    super::helpers::html_escape(&row.json)
-                ))
+        // The rule as stored, in a read only box: its template prints the
+        // value as data, and the box posts it back so a save keeps it.
+        _ => set.child(
+            at("json"),
+            FormElement::textarea(3)
+                .title("The rule, as stored")
+                .description(
+                    "This rule cannot be edited here. It is kept as it is unless you remove it.",
+                )
+                .default_value(row.json.clone())
+                .attribute("readonly", "readonly")
+                .attribute("spellcheck", "false")
                 .weight(1),
-            ),
+        ),
     };
     set.child(
         format!("remove_rule_{n}"),
