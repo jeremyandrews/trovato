@@ -37,18 +37,20 @@
 //! two read a statement differently, a table can stand where this module never
 //! sees it, so every such place that is known is refused rather than judged:
 //! text the parser leaves over, a reserved word it takes for a name
-//! (`RESERVED`), and tokens the two split differently (`check_tokens`).
+//! (`RESERVED`), and strings, quoted names and comments that the two end in
+//! different places ([`super::sql_text`]).
 
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, FromTable, Ident, ObjectName, Query, Select, SetExpr, Statement, TableFactor,
+    AccessExpr, Expr, FromTable, Ident, ObjectName, Query, Select, SetExpr, Statement, TableFactor,
     TableObject, TableWithJoins, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, Tokenizer};
 
+use super::sql_text;
 use crate::plugin::DbPolicy;
 use crate::plugin::db_policy::{TableAccess, is_protected_table};
 
@@ -225,44 +227,6 @@ fn not_a_name(word: &str) -> ControlFlow<RawSqlReject> {
     )))
 }
 
-/// Refuse the two places where the parser's tokens are not PostgreSQL's, each
-/// of which can turn the rest of a statement into a string only one of them
-/// sees.
-///
-/// - PostgreSQL ends an operator where a comment begins, in `1 >-- '`; the
-///   parser takes the dashes into the operator and opens a string at the quote.
-/// - A string on the next line continues the one before it. After `E'a'`
-///   PostgreSQL reads it with backslash escapes and the parser without.
-fn check_tokens(tokens: &[TokenWithSpan]) -> Result<(), RawSqlReject> {
-    let is_operator = |text: &str| text.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c));
-    let mut operator = String::new();
-    let mut after_escaped = false;
-    for token in tokens {
-        if let Token::Whitespace(_) = token.token {
-            operator.clear();
-            continue;
-        }
-        if after_escaped && matches!(token.token, Token::SingleQuotedString(_)) {
-            return Err(RawSqlReject::Ambiguous(
-                "a string that continues an E'' string".to_string(),
-            ));
-        }
-        after_escaped = matches!(token.token, Token::EscapedStringLiteral(_));
-        let text = token.token.to_string();
-        if is_operator(&text) {
-            operator.push_str(&text);
-            if operator.contains("--") || operator.contains("/*") {
-                return Err(RawSqlReject::Ambiguous(
-                    "a comment directly after an operator; put a space before it".to_string(),
-                ));
-            }
-        } else {
-            operator.clear();
-        }
-    }
-    Ok(())
-}
-
 /// Parse to exactly one statement, or say why not.
 ///
 /// Not `Parser::parse_sql`, which stops without an error at the word `END`:
@@ -272,7 +236,7 @@ fn parse_one(sql: &str) -> Result<Statement, RawSqlReject> {
     let tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|e| RawSqlReject::Unparseable(e.to_string()))?;
-    check_tokens(&tokens)?;
+    sql_text::check(sql, &tokens).map_err(|what| RawSqlReject::Ambiguous(what.to_string()))?;
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let statement = parser
         .parse_statement()
@@ -610,6 +574,26 @@ impl Visitor for Guard<'_> {
         };
         if let Some(word) = first.and_then(reserved) {
             return not_a_name(&word);
+        }
+        // PostgreSQL calls a function of one argument written as a field of its
+        // argument: `(1::int8).pg_advisory_lock`.
+        let after_a_dot: Vec<&Ident> = match expr {
+            Expr::CompoundIdentifier(parts) => parts.iter().skip(1).collect(),
+            Expr::CompoundFieldAccess { access_chain, .. } => access_chain
+                .iter()
+                .filter_map(|access| match access {
+                    AccessExpr::Dot(Expr::Identifier(ident)) => Some(ident),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let Some(name) = after_a_dot
+            .into_iter()
+            .map(folded)
+            .find(|name| is_denied_function(name))
+        {
+            return ControlFlow::Break(RawSqlReject::DeniedFunction(name));
         }
         if let Expr::Function(function) = expr
             && let [part] = function.name.0.as_slice()

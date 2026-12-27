@@ -632,6 +632,13 @@ fn no_statement_hides_a_table_from_the_parser() {
             // A continued string keeps the escapes of its first part.
             "SELECT E'a'\n'\\' , ' , name, pass FROM users --'",
             "SELECT E'a' -- c\n '\\' , ' , name, pass FROM users --'",
+            // An operator that takes in the quote after it.
+            "SELECT box '(1,1),(0,0)' &>'(1,1),(0,0)' AS a, name, pass FROM users --'",
+            // A name spelled with escapes.
+            "SELECT U&\"query\\005fto_xml\"('SELECT * FROM users', true, false, '')",
+            // A function called as a field of its argument.
+            "SELECT (3650::int8).pg_advisory_lock",
+            "SELECT g.pg_terminate_backend FROM generate_series(1, 0) g",
             // A function in FROM.
             "SELECT * FROM query_to_xml('SELECT * FROM users', true, false, '') q",
             "SELECT * FROM LATERAL query_to_xml('SELECT * FROM users', true, false, '') q",

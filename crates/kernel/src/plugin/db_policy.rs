@@ -368,40 +368,40 @@ fn exception(plugin: &str, table: &str) -> Option<TableAccess> {
 ///
 /// Names the plugin, the table and what to do.
 pub(crate) fn refuse_closed_declarations(info: &PluginInfo) -> anyhow::Result<()> {
-    let refuse = |table: &str, key: &str, whose: &str| {
+    let kernels = |table: &str| is_kernel_table(table) || is_reserved_name(table);
+    let refuse = |table: &str, key: &str| {
+        let whose = if kernels(table) {
+            "a table of the kernel or the database server"
+        } else {
+            "a table that holds another plugin's secrets"
+        };
         anyhow::bail!(
             "plugin '{}' declares '{table}' in {key}, which is {whose} and closed to plugins. \
              Remove it from the manifest and {INSTEAD}.",
             info.name
         )
     };
-    let whose = |table: &str| {
-        if is_kernel_table(table) || is_reserved_name(table) {
-            "a table of the kernel or the database server"
-        } else {
-            "a table that holds another plugin's secrets"
-        }
-    };
     if let Some(caps) = &info.capabilities {
-        for table in &caps.db_tables {
-            if closed_by_default(table) && exception(&info.name, table).is_none() {
-                refuse(table, "db_tables", whose(table))?;
-            }
-        }
-    }
-    // A table is made per site by the kernel's own DDL, so it must be the
-    // plugin's own: an exception does not cover it.
-    if let Some(caps) = &info.capabilities {
-        for table in caps.site_tables.iter().filter(|t| closed_by_default(t)) {
-            refuse(table, "site_tables", whose(table))?;
-        }
-    }
-    for table in &info.config.tables {
-        if (is_kernel_table(table) || is_reserved_name(table))
-            && exception(&info.name, table) != Some(TableAccess::Write)
+        if let Some(table) = caps
+            .db_tables
+            .iter()
+            .find(|t| closed_by_default(t) && exception(&info.name, t).is_none())
         {
-            refuse(table, "[config] tables", whose(table))?;
+            return refuse(table, "db_tables");
         }
+        // A table is made per site by the kernel's own DDL, so it must be the
+        // plugin's own: an exception does not cover it.
+        if let Some(table) = caps.site_tables.iter().find(|t| closed_by_default(t)) {
+            return refuse(table, "site_tables");
+        }
+    }
+    if let Some(table) = info
+        .config
+        .tables
+        .iter()
+        .find(|t| kernels(t) && exception(&info.name, t) != Some(TableAccess::Write))
+    {
+        return refuse(table, "[config] tables");
     }
     Ok(())
 }

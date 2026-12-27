@@ -27,8 +27,8 @@ table is refused, to read as well as to write:
 - A few SQL shapes the kernel's parser cannot follow are refused with -11
   (`ERR_DDL_REJECTED`), for the plugin's own tables too: `ONLY` before a table's
   name, the `TABLE name` command, a reserved word as a name or label without
-  quotes or `AS`, a comment directly after an operator, and a string that
-  continues an `E''` string.
+  quotes or `AS`, a comment directly after an operator, a string continued on
+  the next line, and a name with Unicode escapes.
 - A refused plugin can still be disabled and uninstalled. Until its manifest is
   corrected, `trovato config export` leaves out its `[config] tables`.
 

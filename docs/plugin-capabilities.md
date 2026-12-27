@@ -97,9 +97,9 @@ access.
 The kernel's parser does not read every statement as PostgreSQL does, so a few
 shapes are refused (`ERR_DDL_REJECTED`, -11) over the plugin's own tables too:
 `ONLY` before a table's name, the `TABLE name` command, a reserved word used as a
-name or a label without quotes or `AS`, a comment written directly after an
-operator with no space, and a string that continues an `E''` string on the next
-line. The host log says which.
+name or a label without quotes or `AS`, a comment or a quote written directly
+after an operator the parser reads on from (`&>'a'`), a string continued on the
+next line, and a name with Unicode escapes (`U&"..."`). The host log says which.
 
 The only way past the rule is one entry in `EXCEPTIONS`
 (`crates/kernel/src/plugin/db_policy.rs`): one plugin, one table, to read or to
