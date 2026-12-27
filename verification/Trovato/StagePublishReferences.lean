@@ -1101,6 +1101,277 @@ theorem a_publish_keeps_references_closed (hr : Reads db s) (closed : ReferenceC
       rw [LinkLive, hq] at hb
       exact absurd (closed.links l q hq (by simpa using hb) x (hp ▸ hx)) hn
 
+theorem alias_stays {a : Uuid} (ha : AliasLive db a)
+    (hd : .DeleteAlias a ∉ (plan_publish s r).steps) :
+    AliasLive (apply s.stage_id db (plan_publish s r).steps) a := by
+  unfold AliasLive at ha ⊢; rw [alias_stage, ha]; exact eff_keep hd
+
+/-- When a publish deletes a page, no menu link on Live is left leading through that page's old address: the link goes too, unless another Live alias of the same address still serves it. -/
+theorem no_menu_link_outlives_its_alias (hr : Reads db s) (hs : Storable s)
+    (r : ConflictResolution) (a : Uuid) (old : AliasRow) (x : Uuid) (ha : db.alias a = some old)
+    (hlive : old.stage = LIVE_STAGE_ID) (hx : item_of_path old.source = some x)
+    (hd : .DeleteItem x ∈ (plan_publish s r).steps) (l : Uuid) (row : LinkRow)
+    (hl : (apply s.stage_id db (plan_publish s r).steps).link l = some row)
+    (hls : row.stage = LIVE_STAGE_ID) (hpath : row.path = old.alias)
+    (hsite : same_site old.tenant row.tenant = true) (hn : item_of_path row.path = none) :
+    ∃ b new, (apply s.stage_id db (plan_publish s r).steps).alias b = some new
+      ∧ new.stage = LIVE_STAGE_ID ∧ new.alias = row.path
+      ∧ same_site new.tenant row.tenant = true := by
+  have hw : (plan_publish s r).steps ≠ [] := fun e => by rw [e] at hd; cases hd
+  obtain ⟨b, hb, rfl⟩ := hr.allLiveAliases a old x ha hlive hx (deleted_of_step hd)
+  rw [hr.liveAliases b hb] at ha; cases ha
+  simp only at hx hpath hsite
+  have hcasc : (⟨b.id, b.tenant, b.alias⟩ : AliasRef) ∈ cascade_aliases s (unwritten s r)
+      (deleted_items s (unwritten s r)) := mem_cascade_aliases.mpr
+    (.inl ⟨b, hb, mem_pointsInto.mpr ⟨x, hx, deleteItem_mem hd⟩, rfl⟩)
+  -- a Live alias of the path that the plan does not delete serves the link
+  have serve : ∀ c, .DeleteAlias c ∉ (plan_publish s r).steps → ∀ w, db.alias c = some w →
+      w.stage = LIVE_STAGE_ID → w.alias = row.path → same_site w.tenant row.tenant = true →
+      ∃ b new, (apply s.stage_id db (plan_publish s r).steps).alias b = some new
+        ∧ new.stage = LIVE_STAGE_ID ∧ new.alias = row.path
+        ∧ same_site new.tenant row.tenant = true := by
+    intro c hc w hw hws hwa hwt
+    have h1 : AliasLive (apply s.stage_id db (plan_publish s r).steps) c :=
+      alias_stays (by unfold AliasLive; rw [hw]; simp [hws]) hc
+    obtain ⟨new, hnew, hns⟩ := Option.map_eq_some_iff.mp h1
+    obtain ⟨q, hq, h2, _, h3⟩ := alias_columns _ _ _ _ _ hnew
+    rw [hw] at hq; cases hq
+    exact ⟨c, new, hnew, hns, h2 ▸ hwa, h3 ▸ hwt⟩
+  have byRow : through_kept_live_alias s (unwritten s r) row.path row.tenant = true →
+      ∃ b new, (apply s.stage_id db (plan_publish s r).steps).alias b = some new
+        ∧ new.stage = LIVE_STAGE_ID ∧ new.alias = row.path
+        ∧ same_site new.tenant row.tenant = true := by
+    intro h
+    simp only [through_kept_live_alias, Bool.and_eq_true, List.any_eq_true, beq_iff_eq,
+      List.contains_iff_mem] at h
+    obtain ⟨_, k, hk, ⟨⟨hkind, hskip⟩, hlab⟩, ht⟩ := h
+    obtain ⟨w, hw, hws, hwa, hwt⟩ := hr.liveRows k hk hkind
+    refine serve k.id (fun hdel => ?_) w hw hws (hwa.trans hlab) (hwt ▸ ht)
+    rcases (mem_deleted_aliases.mp (deleteAlias_mem hdel)).1 with ⟨c, hc, he⟩ | ⟨_, hnk⟩
+    · rcases mem_cascade_aliases.mp hc with ⟨c', hc', _, rfl⟩ | ⟨c', hc', _, _, rfl⟩
+      · simp only at he
+        refine skipped_live_alias_not_deleted hs hc' (by rw [he]; exact hskip) ?_
+        rw [he]; exact deleteAlias_mem hdel
+      · simp only at he
+        have := hr.aliases c' hc'
+        rw [he, hw] at this; cases this
+        exact hr.notLive hws
+    · exact hnk hskip
+  have byKept : l ∈ kept_links s (kept_items s (deleted_items s (unwritten s r))) →
+      ∃ b new, (apply s.stage_id db (plan_publish s r).steps).alias b = some new
+        ∧ new.stage = LIVE_STAGE_ID ∧ new.alias = row.path
+        ∧ same_site new.tenant row.tenant = true := by
+    intro h
+    obtain ⟨n, hn', rfl, hk0⟩ := mem_kept_links.mp h
+    obtain ⟨q, hq, hqp, hqt⟩ := link_columns _ _ _ _ _ hl
+    obtain ⟨w, hw', _, hwp, hwt⟩ := hr.liveLinks n hn'
+    rw [hq] at hw'; cases hw'
+    have hp : n.path = row.path := hwp.symm.trans hqp
+    have ht : n.tenant = row.tenant := hwt.symm.trans hqt
+    rw [hp, ht, hn] at hk0
+    rcases hk0 with ⟨_, h, _⟩ | ⟨_, c, hc, hk, hca, hct⟩
+    · cases h
+    · exact serve c.id (fun hdel => (mem_deleted_aliases.mp (deleteAlias_mem hdel)).2 c hc hk rfl)
+        _ (hr.liveAliases c hc) rfl hca hct
+  have taken : link_taken (cascade_aliases s (unwritten s r) (deleted_items s (unwritten s r)))
+      (deleted_items s (unwritten s r)) row.path row.tenant = true :=
+    link_taken_iff.mpr (.inr ⟨hn, _, hcasc, hpath.symm, hsite⟩)
+  have notDeleted : ∀ {k : Uuid}, .DeleteMenuLink k ∉ (plan_publish s r).steps → k ∉ LD s r :=
+    fun h hm => h (dep_step hw (by
+      rw [dependents_eq]
+      exact List.mem_append_right _ (List.mem_append_left _ (List.mem_map.mpr ⟨_, hm, rfl⟩))))
+  have h1 : ((apply s.stage_id db (plan_publish s r).steps).link l).map (·.stage)
+      = some LIVE_STAGE_ID := by rw [hl]; simp [hls]
+  obtain ⟨q, hq, hqp, hqt⟩ := link_columns _ _ _ _ _ hl
+  rw [link_stage] at h1
+  obtain ⟨hnd, ⟨h1, _⟩ | ⟨h1, hm, _⟩⟩ := eff_after h1
+  · -- it was on Live already
+    have hqs : q.stage = LIVE_STAGE_ID := by rw [hq] at h1; simpa using h1
+    obtain ⟨m, hm, rfl⟩ := hr.allLiveLinks l q hq hqs (.inr ⟨b, hb, by rw [hqp, hpath]⟩)
+    obtain ⟨w, hw', _, hwp, hwt⟩ := hr.liveLinks m hm
+    rw [hq] at hw'; cases hw'
+    have hp : m.path = row.path := hwp.symm.trans hqp
+    have ht : m.tenant = row.tenant := hwt.symm.trans hqt
+    have hc : m.id ∈ cascade_links s (unwritten s r) (deleted_items s (unwritten s r)) :=
+      mem_cascade_links.mpr (.inl ⟨m, hm, by rw [hp, ht]; exact taken, rfl⟩)
+    by_cases hk : m.id ∈ kept_links s (kept_items s (deleted_items s (unwritten s r)))
+    · exact byKept hk
+    · by_cases ha : m.id ∈ links_of_aliases_that_stay s (unwritten s r)
+      · simp only [links_of_aliases_that_stay, List.mem_append, List.mem_map, List.mem_filter] at ha
+        rcases ha with ⟨n, ⟨hn', h⟩, he⟩ | ⟨n, ⟨hn', _⟩, he⟩
+        · obtain ⟨w, hw', _, hwp', hwt'⟩ := hr.liveLinks n hn'
+          rw [he, hq] at hw'; cases hw'
+          rw [← hwp', ← hwt', hqp, hqt] at h
+          exact byRow h
+        · have := hr.links n hn'
+          rw [he, hq] at this; cases this
+          exact absurd hqs hr.notLive
+      · exact absurd (mem_deleted_links.mpr ⟨.inl ⟨hc, ha⟩, hk⟩) (notDeleted hnd)
+  · -- it moved there with this publish
+    obtain ⟨m, hm', rfl, hng, hf⟩ := mem_movedLinks (moveMenuLink_mem hm)
+    have hdb := hr.links m hm'
+    rw [hdb] at hq; cases hq
+    simp only at hqp hqt
+    have hskip : rowKey MENU_LINK m.id ∉ unwritten s r := fun h => by
+      unfold menu_link_fate at hf
+      rw [ite_eq_left (show menu_link_skipped _ _ = true from List.contains_iff_mem.mpr h)] at hf
+      cases hf
+    have hc : m.id ∈ cascade_links s (unwritten s r) (deleted_items s (unwritten s r)) :=
+      mem_cascade_links.mpr (.inr ⟨m, hm', hskip, by rw [hqp, hqt]; exact taken, rfl⟩)
+    by_cases hk : m.id ∈ kept_links s (kept_items s (deleted_items s (unwritten s r)))
+    · exact byKept hk
+    · by_cases ha : m.id ∈ links_of_aliases_that_stay s (unwritten s r)
+      · simp only [links_of_aliases_that_stay, List.mem_append, List.mem_map, List.mem_filter,
+          Bool.or_eq_true, Bool.and_eq_true, List.any_eq_true, beq_iff_eq] at ha
+        rcases ha with ⟨n, ⟨hn', _⟩, he⟩ | ⟨n, ⟨hn', h⟩, he⟩
+        · obtain ⟨w, hw', hws, _⟩ := hr.liveLinks n hn'
+          rw [he, hdb] at hw'; cases hw'
+          exact absurd hws hr.notLive
+        · obtain rfl := hs.linkIds n hn' m hm' he
+          rw [hqp, hqt] at h
+          rcases h with h | ⟨_, c, hc', ⟨hstay, hca⟩, _⟩
+          · exact byRow h
+          · have hc2 : (URL_ALIAS, c.alias) ∈ unwritten s r ∨ ∃ y, item_of_path c.source = some y
+                ∧ rowKey ITEM y ∈ unwritten s r := by
+              unfold staged_alias_stays at hstay
+              rw [Bool.or_eq_true] at hstay
+              rcases hstay with h | h
+              · exact .inl (List.contains_iff_mem.mp h)
+              · split at h
+                · rename_i y hy; exact .inr ⟨y, hy, mem_item_skipped.mp h⟩
+                · cases h
+            have := unmoved_of_left (items := itemsOf s r) hc'
+              (staged_alias_not_deleted hs hc' hc2) (alias_fate_of_skipped hc2)
+            rw [hca, ← hqp] at this
+            exact absurd (link_fate_none hf).2 this
+      · exact absurd (mem_deleted_links.mpr ⟨.inl ⟨hc, ha⟩, hk⟩) hng
+
 end Plan
+
+/-! ## The assumptions are met by a real state
+
+A stage that holds a new page and a menu link to it under a link on Live. -/
+
+/-- The stage of the example. -/
+def exampleStage : Uuid := 7
+
+/-- The path of the example's page. -/
+def examplePath : String := String.ofList (itemPrefix ++ hyphenated 2)
+
+/-- A site with one Live menu link (id 1) and a stage with a page (id 2) and a
+menu link to it (id 3) under the Live one. -/
+def exampleDb : Db where
+  item := fun i => if i = 2 then some ⟨exampleStage, none⟩ else none
+  alias := fun _ => none
+  link := fun i =>
+    if i = 1 then some ⟨LIVE_STAGE_ID, none, "/", none⟩
+    else if i = 3 then some ⟨exampleStage, none, examplePath, some 1⟩ else none
+
+/-- What a publish reads of it. -/
+def exampleSnapshot : PublishSnapshot where
+  stage_id := exampleStage
+  items := [⟨2, 2, 0⟩]
+  menu_links := [⟨3, examplePath, some 1, none⟩]
+  parents := [⟨1, none, true⟩]
+
+theorem example_reads : Reads exampleDb exampleSnapshot where
+  notLive := by decide
+  items := by intro i hi; simp [exampleSnapshot] at hi; subst hi; rfl
+  liveItems := by intro i hi; cases hi
+  aliases := by intro a ha; cases ha
+  allAliases := by intro a row ha; cases ha
+  links := by intro l hl; simp [exampleSnapshot] at hl; subst hl; rfl
+  allLinks := by
+    intro id row h hs
+    simp only [exampleDb] at h
+    split at h
+    · cases h; exact absurd hs (by decide)
+    · split at h
+      · rename_i e; exact ⟨_, List.mem_singleton.mpr rfl, e.symm⟩
+      · cases h
+  parents := by
+    intro p hp; simp [exampleSnapshot] at hp; subst hp
+    exact ⟨_, rfl, rfl, fun _ => rfl⟩
+  liveAliases := by intro a ha; cases ha
+  allLiveAliases := by intro a row x ha; cases ha
+  liveLinks := by intro l hl; cases hl
+  allLiveLinks := by
+    intro id row _ _ h
+    rcases h with ⟨_, _, h⟩ | ⟨_, h, _⟩ <;> cases h
+  liveRows := by intro x hx; cases hx
+
+theorem example_rules : MenuRules exampleDb.link where
+  parent := by
+    intro i row p hi hp
+    simp only [exampleDb] at hi
+    split at hi
+    · cases hi; cases hp
+    · split at hi
+      · cases hi; cases hp; exact ⟨_, rfl, .inl rfl⟩
+      · cases hi
+  noLoop := by
+    -- every link hangs under a smaller id
+    have down : ∀ i p, Up exampleDb.link i p → p < i := by
+      rintro i p ⟨row, hi, hp⟩
+      simp only [exampleDb] at hi
+      split at hi
+      · cases hi; cases hp
+      · split at hi
+        · rename_i e; cases hi; cases hp; rw [e]; decide
+        · cases hi
+    have : ∀ i j, Relation.TransGen (Up exampleDb.link) i j → j < i := by
+      intro i j h
+      induction h with
+      | single h => exact down _ _ h
+      | tail _ h ih => exact Nat.lt_trans (down _ _ h) ih
+    exact fun i h => Nat.lt_irrefl i (this i i h)
+
+/-- The assumptions of the theorems hold of a real state: a stage with a new page and a menu link to it under a Live one, whose publish moves the page and then the link. -/
+theorem the_assumptions_are_met : Reads exampleDb exampleSnapshot
+    ∧ ReferenceClosed exampleDb ∧ Storable exampleSnapshot
+    ∧ .MoveItem 2 ∈ (plan_publish exampleSnapshot .SkipAll).steps := by
+  refine ⟨example_reads, ⟨?_, ?_, example_rules⟩, ?_, ?_⟩
+  · intro a row h; cases h
+  · intro l row h hs x hx
+    simp only [exampleDb] at h
+    split at h
+    · cases h
+      have hn : item_of_path "/" = none := by decide
+      rw [show item_of_path _ = none from hn] at hx; cases hx
+    · split at h
+      · cases h; exact absurd hs (by decide)
+      · cases h
+  · constructor <;> intro a ha <;>
+      first | (cases ha; done) | skip
+    all_goals simp [exampleSnapshot] at ha
+    all_goals subst ha
+    · intro m hm; cases hm
+    · intro m hm; simp [exampleSnapshot] at hm; exact fun _ => hm.symm
+    · rintro ⟨_, h⟩; cases h
+  · decide
+
+/-- An item that a run of steps neither moves nor gives a revision is the row it
+was, or gone. -/
+theorem item_untouched (src : Uuid) (x : Uuid) : ∀ (steps : List PublishStep) (db : Db)
+    (row : ItemRow), .MoveItem x ∉ steps → (∀ v, .PublishRevision x v ∉ steps) →
+    (apply src db steps).item x = some row → db.item x = some row
+  | [], _, _, _, _, h => h
+  | st :: rest, db, row, hm, hp, h => by
+    rw [apply, List.foldl_cons, ← apply] at h
+    have := item_untouched src x rest _ row (fun e => hm (List.mem_cons_of_mem _ e))
+      (fun v e => hp v (List.mem_cons_of_mem _ e)) h
+    cases st with
+    | MoveItem id =>
+      have hne : x ≠ id := fun e => hm (by simp [e])
+      simpa [applyStep, put, hne] using this
+    | PublishRevision id v =>
+      have hne : x ≠ id := fun e => hp v (by simp [e])
+      simpa [applyStep, put, hne] using this
+    | DeleteItem id =>
+      simp only [applyStep, put] at this
+      split at this
+      · cases this
+      · exact this
+    | _ => exact this
 
 end Trovato.StagePublish
