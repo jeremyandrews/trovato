@@ -470,10 +470,18 @@ pub fn get_item(id: &str) -> Result<Option<crate::types::Item>, i32> {
 /// item has that id. Without one it is a create, which needs `"type"` and
 /// takes `title`, `status`, `fields`, `log` and `language`.
 ///
+/// An update may carry `"expected_revision_id"`, the `current_revision_id` of
+/// the item as [`get_item`] returned it: it is written only while that is
+/// still the item's latest revision, compared under the lock the save itself
+/// takes. Use it for a save decided on what the item said some time ago, such
+/// as a verdict that took a queue job to reach: reading the item again and then
+/// saving would leave a moment in which somebody's edit is overwritten.
+///
 /// # Errors
 ///
 /// A host error code; see [`crate::host_errors`], "Item API". A refusal is
-/// [`crate::host_errors::ERR_ITEM_ACCESS_DENIED`].
+/// [`crate::host_errors::ERR_ITEM_ACCESS_DENIED`]; an item saved since the
+/// expected revision is [`crate::host_errors::ERR_ITEM_CHANGED`].
 #[cfg(target_arch = "wasm32")]
 pub fn save_item(item: &serde_json::Value) -> Result<Option<crate::types::Item>, i32> {
     let json = serde_json::to_string(item).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;

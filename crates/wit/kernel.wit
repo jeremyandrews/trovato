@@ -39,6 +39,11 @@ interface item-api {
     /// (`title`, `status`, `fields`, `log`; null if no item has that id), a
     /// create otherwise (`type` required; `title`, `status`, `fields`, `log`,
     /// and `language`, which must be one of the site's languages, else -14).
+    /// An update may name the revision it was decided on in
+    /// `expected_revision_id` (the item's `current_revision_id` as `get-item`
+    /// returned it): it is written only while that is still the item's latest
+    /// revision, compared under the save's own row lock, else -69
+    /// (ERR_ITEM_CHANGED) with nothing written. Added by BG11p9.
     save-item: func(item-json: string) -> result<string, string>;
 
     /// Delete an item by ID. An id that names no item is -62

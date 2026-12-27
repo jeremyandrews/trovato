@@ -465,9 +465,10 @@ fn trovato_working_objects_are_never_served() {
     });
 }
 
-/// A deleted image's derivatives stay in the bucket, but are never served:
-/// with the original gone there is no row to check access against, so the
-/// derivative of a private image would otherwise become public. Derivatives
+/// A deleted image's derivatives go with it, and one a failed removal left in
+/// the bucket is never served: with the original gone there is no row to
+/// check access against, so the derivative of a private image would otherwise
+/// become public. Derivatives
 /// also carry `nosniff`, as originals do.
 #[test]
 fn a_deleted_images_derivative_is_not_served() {
@@ -490,6 +491,7 @@ fn a_deleted_images_derivative_is_not_served() {
         let derivative = format!("local://styles/{}/{path}", w8_dir());
         assert!(other_server(f).exists(&derivative).await.unwrap());
 
+        let made_bytes = other_server(f).read(&derivative).await.unwrap();
         let id: Uuid = sqlx::query_scalar("SELECT id FROM file_managed WHERE uri = $1")
             .bind(&uri)
             .fetch_one(&f.app.db)
@@ -498,9 +500,14 @@ fn a_deleted_images_derivative_is_not_served() {
         assert!(f.app.state.files().delete(id).await.unwrap());
         assert!(!other_server(f).exists(&uri).await.unwrap());
         assert!(
-            other_server(f).exists(&derivative).await.unwrap(),
-            "the leftover derivative is still stored: the route must refuse it"
+            !other_server(f).exists(&derivative).await.unwrap(),
+            "the derivative goes with its original"
         );
+        // One a failed removal left behind: the route must refuse it.
+        other_server(f)
+            .write(&derivative, &made_bytes)
+            .await
+            .unwrap();
 
         let resp = get(&f.app, &url, None).await;
         assert_eq!(

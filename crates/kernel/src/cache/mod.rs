@@ -5,6 +5,7 @@
 
 pub mod generation;
 pub mod page;
+pub(crate) mod reload;
 pub mod site_share;
 
 use crate::redis_conn::BoundedRedis;

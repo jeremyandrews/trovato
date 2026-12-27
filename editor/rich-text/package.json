@@ -1,0 +1,36 @@
+{
+  "name": "trovato-rich-text-editor",
+  "private": true,
+  "version": "0.108.0",
+  "description": "The visual editor for Trovato's long text fields, its toolbar drawn from the text format",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@tiptap/core": "3.35.3",
+    "@tiptap/extension-blockquote": "3.35.3",
+    "@tiptap/extension-bold": "3.35.3",
+    "@tiptap/extension-code": "3.35.3",
+    "@tiptap/extension-document": "3.35.3",
+    "@tiptap/extension-hard-break": "3.35.3",
+    "@tiptap/extension-heading": "3.35.3",
+    "@tiptap/extension-horizontal-rule": "3.35.3",
+    "@tiptap/extension-italic": "3.35.3",
+    "@tiptap/extension-list": "3.35.3",
+    "@tiptap/extension-paragraph": "3.35.3",
+    "@tiptap/extension-strike": "3.35.3",
+    "@tiptap/extension-text": "3.35.3",
+    "@tiptap/extensions": "3.35.3",
+    "@tiptap/pm": "3.35.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "jsdom": "31.3.0",
+    "typescript": "5.9.3",
+    "vitest": "5.1.1"
+  }
+}

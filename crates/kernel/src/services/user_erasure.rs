@@ -419,12 +419,7 @@ pub async fn preview(pool: &sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<Impa
 pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<Impact> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT count(*) FROM item WHERE author_id=$1) AS items,
-           (SELECT count(*) FROM comment WHERE author_id=$1) AS comments,
-           (SELECT count(*) FROM comment c JOIN item i ON i.id=c.item_id
-            WHERE i.author_id=$1 AND c.author_id<>$1) AS other_comments,
-           (SELECT count(*) FROM comment c JOIN item i ON i.id=c.item_id
-            WHERE c.author_id=$1 AND i.author_id<>$1 AND EXISTS
-               (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)) AS tombstones,
+           {comments},
            (SELECT count(*) FROM item_revision r JOIN item i ON i.id=r.item_id
             WHERE r.author_id=$1 AND i.author_id<>$1) AS revisions,
            (SELECT count(*) FROM file_managed WHERE owner_id=$1) AS files,
@@ -433,6 +428,7 @@ pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Re
                 SELECT r.source_id FROM item_reference r WHERE r.target_id=f.media_id) u
               JOIN item i ON i.id=u.id
               WHERE i.author_id<>$1 AND {names})) AS shared_files",
+        comments = crate::models::comment::ERASURE_IMPACT_SQL,
         names = crate::content::references::names_file("i", "f"),
     )))
     .bind(id)
@@ -583,13 +579,7 @@ pub(crate) async fn erase(
         .await?;
     // What stage publish records keep to undo them goes the same way.
     crate::stage::undo::erase_user(tx, id, uuid::Uuid::nil()).await?;
-    sqlx::query("UPDATE comment c SET subject=NULL,body='',author_id=$2,tombstone=true
-                 WHERE c.author_id=$1 AND EXISTS (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)")
-        .bind(id).bind(deleted).execute(&mut **tx).await?;
-    sqlx::query("DELETE FROM comment WHERE author_id=$1")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
+    crate::models::Comment::erase_author(tx, id, deleted).await?;
     sqlx::query(
         "WITH gone AS (DELETE FROM file_managed WHERE owner_id=$1 RETURNING uri)
                  INSERT INTO pending_file_erasure(uri) SELECT uri FROM gone",
