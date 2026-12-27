@@ -1,0 +1,1242 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Tags as items (BG11 part 12): `ItemService` creates, edits, deletes and
+//! reads category tags stored as items of kind `tag`, with the rules the
+//! `category_tag` table's writers hold, and the tree in `item_tag_parent`.
+//!
+//! The site still uses `category_tag`: no route here writes a tag item. The
+//! tests write through `ItemService` and read rows back with SQL, and the
+//! listing test shows that a tag item is on no page.
+//!
+//! This file builds its own app over the shared database with the in tree
+//! plugins on its search path and `test_owned_vocabulary` installed, so an
+//! owned category's tags ask a real owner plugin; the category tag taps go to
+//! `test_lifecycle_taps`, loaded in a runtime of the test's own as
+//! `plugin_lifecycle_taps_test` does. Every category here is named `bg11p12_…`
+//! and is removed with its tags when its test ends. The plans of the reads are
+//! in `tag_items_plan_test`.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use common::{SiteLock, TestApp, defer_cleanup, run_test};
+use serde_json::{Value, json};
+use trovato_kernel::content::InvalidFieldValues;
+use trovato_kernel::content::owned_vocabulary::{self, OwnerAccess};
+use trovato_kernel::content::tag_kind::{self, NewTag, TagChange, TagItem, TagRefused};
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::models::{Category, CreateItem, SiteConfig, UpdateItem};
+use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
+use trovato_kernel::tap::{RequestServices, TapDispatcher, TapRegistry, UserContext};
+use uuid::Uuid;
+
+const OWNER_PLUGIN: &str = "test_owned_vocabulary";
+const TAPS_PLUGIN: &str = "test_lifecycle_taps";
+/// The owner type `test_owned_vocabulary` declares, and its declared
+/// permission.
+const CLUB: &str = "club";
+const ALL_CLUBS: &str = "administer every club's categories";
+
+/// The lock `plugin_lifecycle_taps_test` takes around the taps fixture.
+static TAPS: SiteLock = SiteLock::new("plugin_test_lifecycle_taps");
+
+// =============================================================================
+// Fixture
+// =============================================================================
+
+static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// An app over the shared database with `test_owned_vocabulary` installed and
+/// loaded, so `tap_vocabulary_owner_access` reaches it.
+fn app() -> &'static TestApp {
+    APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || handle.block_on(build_app()))
+            .join()
+            .expect("tag items app init thread panicked")
+    })
+}
+
+async fn build_app() -> TestApp {
+    trovato_test_utils::env::load_dotenv();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    common::ensure_database_migrated(&database_url).await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("failed to connect for fixture setup");
+    trovato_kernel::plugin::status::install_plugin(&pool, OWNER_PLUGIN, "1.0.0")
+        .await
+        .unwrap_or_else(|e| panic!("failed to install '{OWNER_PLUGIN}': {e:#}"));
+    pool.close().await;
+    TestApp::with_config(|config| {
+        if std::env::var_os("PLUGINS_DIR").is_none() {
+            config.plugins_dirs = vec![common::project_root().join("plugins")];
+        }
+    })
+    .await
+}
+
+fn suffix() -> String {
+    Uuid::now_v7().simple().to_string()[20..].to_string()
+}
+
+fn admin() -> UserContext {
+    UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
+}
+
+fn holder(permissions: &[&str]) -> UserContext {
+    UserContext::authenticated(
+        Uuid::now_v7(),
+        permissions.iter().map(|p| p.to_string()).collect(),
+    )
+}
+
+fn visitor(permissions: &[&str]) -> UserContext {
+    let mut user = UserContext::anonymous();
+    user.permissions = permissions.iter().map(|p| p.to_string()).collect();
+    user
+}
+
+/// A category of the test's own with `hierarchy` (0 flat, 1 one parent, 2
+/// several), and `owner` when an owner plugin owns it; removed with its tag
+/// items when the test ends.
+async fn category(app: &TestApp, hierarchy: i16, owner: Option<(&str, &str)>) -> String {
+    let id = format!("bg11p12_{}", suffix());
+    let (pool, owned) = (app.db.clone(), id.clone());
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM site_config WHERE key IN (SELECT 'plugin.test_lifecycle_taps.t.' \
+             || replace(id::text, '-', '') FROM item WHERE category_id = $1)",
+            "DELETE FROM item WHERE category_id = $1",
+            "DELETE FROM category WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+        }
+    });
+    sqlx::query(
+        "INSERT INTO category (id, label, hierarchy, weight, owner_type, owner_id) \
+         VALUES ($1, 'Tag items', $2, 0, $3, $4)",
+    )
+    .bind(&id)
+    .bind(hierarchy)
+    .bind(owner.map(|o| o.0))
+    .bind(owner.map(|o| o.1))
+    .execute(&app.db)
+    .await
+    .expect("create the category");
+    app.state.categories().invalidate_cache(&id);
+    id
+}
+
+fn new_tag(category: &str, label: &str, parents: &[Uuid]) -> NewTag {
+    NewTag {
+        category_id: category.to_string(),
+        label: label.to_string(),
+        description: None,
+        slug: None,
+        weight: None,
+        parent_ids: parents.to_vec(),
+    }
+}
+
+async fn make(app: &TestApp, category: &str, label: &str, parents: &[Uuid]) -> TagItem {
+    app.state
+        .items()
+        .create_tag(new_tag(category, label, parents), &admin())
+        .await
+        .unwrap_or_else(|e| panic!("create the tag {label}: {e:#}"))
+}
+
+fn reparent(parents: &[Uuid]) -> TagChange {
+    TagChange {
+        parent_ids: Some(parents.to_vec()),
+        ..Default::default()
+    }
+}
+
+/// The field and code of the one field error `result` was refused with.
+fn field_error<T: std::fmt::Debug>(result: anyhow::Result<T>) -> (String, String) {
+    let e = result.expect_err("refused");
+    match e.downcast_ref::<InvalidFieldValues>() {
+        Some(InvalidFieldValues(errors)) => {
+            assert_eq!(errors.len(), 1, "one error: {errors:?}");
+            (errors[0].field.clone(), errors[0].code.to_string())
+        }
+        None => panic!("not a field error: {e:#}"),
+    }
+}
+
+/// The tag refusal `result` carries.
+fn refusal<T: std::fmt::Debug>(result: anyhow::Result<T>) -> TagRefused {
+    let e = result.expect_err("refused");
+    match e.downcast_ref::<TagRefused>() {
+        Some(refused) => *refused,
+        None => panic!("not a tag refusal: {e:#}"),
+    }
+}
+
+/// The parents `item_tag_parent` holds for `tag`.
+async fn edges(app: &TestApp, tag: Uuid) -> BTreeSet<Uuid> {
+    sqlx::query_scalar::<_, Uuid>("SELECT parent_id FROM item_tag_parent WHERE tag_id = $1")
+        .bind(tag)
+        .fetch_all(&app.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+fn set(ids: &[Uuid]) -> BTreeSet<Uuid> {
+    ids.iter().copied().collect()
+}
+
+// =============================================================================
+// Parents
+// =============================================================================
+
+/// A category that takes several parents gives a tag item all it names, in
+/// its `parent` field and in `item_tag_parent`, in the item's own row.
+#[test]
+fn a_tag_takes_several_parents_where_its_category_allows_them() {
+    run_test(async {
+        let app = app();
+        let c = category(app, 2, None).await;
+        let a = make(app, &c, "A", &[]).await;
+        let b = make(app, &c, "B", &[]).await;
+        let child = make(app, &c, "Child", &[b.id, a.id]).await;
+        assert_eq!(set(&child.parent_ids), set(&[a.id, b.id]));
+        assert_eq!(edges(app, child.id).await, set(&[a.id, b.id]));
+        assert!(edges(app, a.id).await.is_empty(), "a root has no edge");
+
+        let (kind, category_id, fields): (i16, Option<String>, Value) =
+            sqlx::query_as("SELECT kind, category_id, fields FROM item WHERE id = $1")
+                .bind(child.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(kind, 2, "a tag item is of kind tag");
+        assert_eq!(category_id.as_deref(), Some(c.as_str()));
+        let mut held: Vec<String> = fields["parent"]
+            .as_array()
+            .expect("the parent field holds a list")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        held.sort();
+        let mut wanted = vec![a.id.to_string(), b.id.to_string()];
+        wanted.sort();
+        assert_eq!(held, wanted, "the field is the source, the table its index");
+
+        // Dropping one parent drops its edge.
+        let changed = app
+            .state
+            .items()
+            .update_tag(child.id, reparent(&[a.id]), &admin())
+            .await
+            .unwrap()
+            .expect("the tag");
+        assert_eq!(changed.parent_ids, vec![a.id]);
+        assert_eq!(edges(app, child.id).await, set(&[a.id]));
+    });
+}
+
+/// One parent where the category allows one, none where it is flat: what
+/// asks for more is refused on the `parent` field, and nothing is written.
+#[test]
+fn a_second_parent_is_refused_where_one_is_allowed_and_any_where_none_is() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let single = category(app, 1, None).await;
+        let a = make(app, &single, "A", &[]).await;
+        let b = make(app, &single, "B", &[]).await;
+        let child = make(app, &single, "Child", &[a.id]).await;
+        assert_eq!(edges(app, child.id).await, set(&[a.id]));
+        assert_eq!(
+            field_error(
+                items
+                    .create_tag(new_tag(&single, "Two", &[a.id, b.id]), &admin())
+                    .await
+            ),
+            ("parent".to_string(), tag_kind::ONE_PARENT.to_string())
+        );
+        assert_eq!(
+            field_error(
+                items
+                    .update_tag(child.id, reparent(&[a.id, b.id]), &admin())
+                    .await
+            ),
+            ("parent".to_string(), tag_kind::ONE_PARENT.to_string())
+        );
+        assert_eq!(edges(app, child.id).await, set(&[a.id]), "left as it was");
+
+        let flat = category(app, 0, None).await;
+        let root = make(app, &flat, "Root", &[]).await;
+        let other = make(app, &flat, "Other", &[]).await;
+        assert_eq!(
+            field_error(
+                items
+                    .create_tag(new_tag(&flat, "Under", &[root.id]), &admin())
+                    .await
+            ),
+            ("parent".to_string(), tag_kind::FLAT.to_string())
+        );
+        assert_eq!(
+            field_error(
+                items
+                    .update_tag(other.id, reparent(&[root.id]), &admin())
+                    .await
+            ),
+            ("parent".to_string(), tag_kind::FLAT.to_string())
+        );
+        let titles: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM item WHERE category_id = ANY($1)")
+                .bind(vec![single.clone(), flat.clone()])
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(titles, 5, "no refused tag was stored");
+    });
+}
+
+/// A parent must be a tag of the same category on the same site: one of
+/// another category, of another site, an item of another kind, or the tag
+/// itself is refused.
+#[test]
+fn a_parent_of_another_category_or_site_is_refused() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 2, None).await;
+        let elsewhere = category(app, 2, None).await;
+        let mine = make(app, &c, "Mine", &[]).await;
+        let theirs = make(app, &elsewhere, "Theirs", &[]).await;
+        let not_found = ("parent".to_string(), tag_kind::PARENT_NOT_FOUND.to_string());
+        assert_eq!(
+            field_error(
+                items
+                    .create_tag(new_tag(&c, "Child", &[theirs.id]), &admin())
+                    .await
+            ),
+            not_found
+        );
+        assert_eq!(
+            field_error(
+                items
+                    .update_tag(mine.id, reparent(&[theirs.id]), &admin())
+                    .await
+            ),
+            not_found
+        );
+        assert_eq!(
+            field_error(
+                items
+                    .update_tag(mine.id, reparent(&[mine.id]), &admin())
+                    .await
+            ),
+            ("parent".to_string(), tag_kind::CYCLE.to_string()),
+            "a tag is not its own parent"
+        );
+
+        // A tag item of the same category on another site.
+        let site = Uuid::now_v7();
+        let machine = format!("bg11p12-{}", suffix());
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE tenant_id = $1",
+                "DELETE FROM tenant WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(site).execute(&pool).await;
+            }
+        });
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(&machine)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let foreign = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
+                               sticky, fields, language, tenant_id, category_id) \
+             VALUES ($1, 'tag', 'Foreign', $2, 1, 1, 1, 0, 0, '{\"weight\": 0}', 'en', $3, $4)",
+        )
+        .bind(foreign)
+        .bind(Uuid::nil())
+        .bind(site)
+        .bind(&c)
+        .execute(&app.db)
+        .await
+        .expect("another site's tag");
+        assert_eq!(
+            field_error(
+                items
+                    .create_tag(new_tag(&c, "Child", &[foreign]), &admin())
+                    .await
+            ),
+            not_found
+        );
+
+        // A content item is no parent.
+        let page = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "page".to_string(),
+                    title: format!("bg11p12 page {}", suffix()),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({})),
+                    stage_id: None,
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &admin(),
+            )
+            .await
+            .expect("a page");
+        let page_id = page.id;
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(page_id)
+                .execute(&pool)
+                .await;
+        });
+        assert_eq!(
+            field_error(
+                items
+                    .create_tag(new_tag(&c, "Child", &[page_id]), &admin())
+                    .await
+            ),
+            not_found
+        );
+        assert!(edges(app, mine.id).await.is_empty());
+    });
+}
+
+/// A change of parents that would make a tag its own ancestor is refused,
+/// however long the way round.
+#[test]
+fn a_cycle_is_refused() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 2, None).await;
+        let a = make(app, &c, "A", &[]).await;
+        let b = make(app, &c, "B", &[a.id]).await;
+        let d = make(app, &c, "D", &[b.id]).await;
+        let cycle = ("parent".to_string(), tag_kind::CYCLE.to_string());
+        assert_eq!(
+            field_error(items.update_tag(a.id, reparent(&[d.id]), &admin()).await),
+            cycle
+        );
+        assert_eq!(
+            field_error(items.update_tag(a.id, reparent(&[b.id]), &admin()).await),
+            cycle
+        );
+        assert!(edges(app, a.id).await.is_empty(), "nothing was written");
+        // A second way down is no cycle.
+        items
+            .update_tag(d.id, reparent(&[b.id, a.id]), &admin())
+            .await
+            .expect("a second parent above")
+            .expect("the tag");
+        assert_eq!(edges(app, d.id).await, set(&[a.id, b.id]));
+    });
+}
+
+/// Two changes at once that would make a cycle together: one of them waits
+/// for the other's lock on the category, reads the tree it left, and is
+/// refused. No cycle is ever stored.
+#[test]
+fn two_concurrent_changes_never_make_a_cycle_together() {
+    run_test(async {
+        let app = app();
+        let c = category(app, 2, None).await;
+        for round in 0..10 {
+            let a = make(app, &c, &format!("A{round}"), &[]).await;
+            let b = make(app, &c, &format!("B{round}"), &[]).await;
+            let items = app.state.items();
+            let (first, second) = tokio::join!(
+                items.update_tag(a.id, reparent(&[b.id]), &admin()),
+                items.update_tag(b.id, reparent(&[a.id]), &admin()),
+            );
+            let outcomes = [first.is_ok(), second.is_ok()];
+            assert_eq!(
+                outcomes.iter().filter(|ok| **ok).count(),
+                1,
+                "round {round}: exactly one change stands"
+            );
+            let refused = if first.is_ok() { second } else { first };
+            assert_eq!(
+                field_error(refused),
+                ("parent".to_string(), tag_kind::CYCLE.to_string())
+            );
+            let stored = edges(app, a.id).await.len() + edges(app, b.id).await.len();
+            assert_eq!(stored, 1, "round {round}: one edge");
+        }
+    });
+}
+
+// =============================================================================
+// Slugs
+// =============================================================================
+
+/// A slug is unique in its category on its site: a second tag of the
+/// category with it is a `unique` refusal of the `slug` field, a tag of
+/// another category may have it, and a tag made without one gets a free one
+/// from its label, as today's tags do.
+#[test]
+fn a_slug_is_unique_in_its_category() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let other = category(app, 0, None).await;
+        let rust = items
+            .create_tag(
+                NewTag {
+                    slug: Some("rust".to_string()),
+                    ..new_tag(&c, "Rust", &[])
+                },
+                &admin(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rust.slug.as_deref(), Some("rust"));
+        let unique = ("slug".to_string(), "unique".to_string());
+        assert_eq!(
+            field_error(
+                items
+                    .create_tag(
+                        NewTag {
+                            slug: Some("rust".to_string()),
+                            ..new_tag(&c, "Rust again", &[])
+                        },
+                        &admin()
+                    )
+                    .await
+            ),
+            unique
+        );
+        let go = make(app, &c, "Go", &[]).await;
+        assert_eq!(go.slug.as_deref(), Some("go"), "a slug from the label");
+        assert_eq!(
+            field_error(
+                items
+                    .update_tag(
+                        go.id,
+                        TagChange {
+                            slug: Some("rust".to_string()),
+                            ..Default::default()
+                        },
+                        &admin()
+                    )
+                    .await
+            ),
+            unique
+        );
+        let free = make(app, &c, "Rust", &[]).await;
+        assert_eq!(free.slug.as_deref(), Some("rust-1"), "the next free slug");
+        let elsewhere = items
+            .create_tag(
+                NewTag {
+                    slug: Some("rust".to_string()),
+                    ..new_tag(&other, "Rust", &[])
+                },
+                &admin(),
+            )
+            .await
+            .expect("another category may have the slug");
+        assert_eq!(elsewhere.slug.as_deref(), Some("rust"));
+
+        let found = items
+            .tag_by_slug(&c, "rust")
+            .await
+            .unwrap()
+            .expect("by slug");
+        assert_eq!(found.id, rust.id);
+        assert_eq!(
+            items
+                .tag_by_slug(&other, "rust")
+                .await
+                .unwrap()
+                .map(|t| t.id),
+            Some(elsewhere.id)
+        );
+        assert!(items.tag_by_slug(&c, "python").await.unwrap().is_none());
+    });
+}
+
+// =============================================================================
+// Reads
+// =============================================================================
+
+/// Children and descendants are read through `item_tag_parent`, a tag with
+/// two ways down to it once; the category's tags page in order by weight,
+/// label and id, by cursor; the autocomplete finds a prefix of the label.
+#[test]
+fn the_tree_and_the_lists_are_read_through_their_indexes() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 2, None).await;
+        let root = make(app, &c, "Root", &[]).await;
+        let a = make(app, &c, "Apple", &[root.id]).await;
+        let b = items
+            .create_tag(
+                NewTag {
+                    weight: Some(-1),
+                    ..new_tag(&c, "Banana", &[root.id])
+                },
+                &admin(),
+            )
+            .await
+            .unwrap();
+        let deep = make(app, &c, "Apricot", &[a.id, b.id]).await;
+        let deeper = make(app, &c, "Avocado", &[deep.id]).await;
+
+        let children: Vec<Uuid> = items
+            .tag_children(root.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(children, vec![b.id, a.id], "by weight, then label");
+        let mut below = items.tag_and_descendant_ids(root.id).await.unwrap();
+        below.sort();
+        let mut wanted = vec![root.id, a.id, b.id, deep.id, deeper.id];
+        wanted.sort();
+        assert_eq!(below, wanted, "each once, the tag itself first among them");
+        assert_eq!(
+            items.tag_and_descendant_ids(deeper.id).await.unwrap(),
+            vec![deeper.id]
+        );
+
+        // Ordered pages of two, by cursor.
+        let mut seen = Vec::new();
+        let mut after = None;
+        for _ in 0..10 {
+            let page = items.tags_in_order(&c, after.as_ref(), 2).await.unwrap();
+            assert!(page.tags.len() <= 2);
+            seen.extend(page.tags.iter().map(|t| t.label.clone()));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            vec!["Banana", "Apple", "Apricot", "Avocado", "Root"],
+            "weight first, then the label"
+        );
+
+        let found: Vec<String> = items
+            .tags_by_prefix(&c, "ap", 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.label)
+            .collect();
+        assert_eq!(found, vec!["Apple", "Apricot"], "case blind, in order");
+        assert_eq!(items.tags_by_prefix(&c, "a", 1).await.unwrap().len(), 1);
+        assert!(items.tags_by_prefix(&c, "%", 10).await.unwrap().is_empty());
+    });
+}
+
+/// Deleting a tag treats what it leaves as today's delete does: its children
+/// lose it as a parent and stay, and an item holding it keeps its field.
+#[test]
+fn deleting_a_tag_leaves_its_children_and_the_items_holding_it() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 2, None).await;
+        let parent = make(app, &c, "Parent", &[]).await;
+        let other = make(app, &c, "Other", &[]).await;
+        let child = make(app, &c, "Child", &[parent.id, other.id]).await;
+        assert!(items.delete_tag(parent.id, &admin()).await.unwrap());
+        assert!(items.tag(parent.id).await.unwrap().is_none());
+        let left = items.tag(child.id).await.unwrap().expect("the child stays");
+        assert_eq!(left.parent_ids, vec![other.id]);
+        assert_eq!(edges(app, child.id).await, set(&[other.id]));
+        assert!(!items.delete_tag(parent.id, &admin()).await.unwrap());
+        // The generic delete is the tag delete.
+        assert!(items.delete(other.id, &admin()).await.unwrap());
+        assert!(edges(app, child.id).await.is_empty());
+    });
+}
+
+// =============================================================================
+// Taps
+// =============================================================================
+
+/// The directory the taps fixture is loaded from.
+fn taps_fixture() -> std::path::PathBuf {
+    common::project_root().join("plugins").join(TAPS_PLUGIN)
+}
+
+/// Dispatch the category tag taps to `test_lifecycle_taps` in this process.
+async fn connect_taps(app: &TestApp) {
+    TAPS.hold().await;
+    static RUNTIME: tokio::sync::OnceCell<Arc<PluginRuntime>> = tokio::sync::OnceCell::const_new();
+    let runtime = RUNTIME
+        .get_or_init(|| async {
+            let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
+            runtime
+                .load_plugin(&taps_fixture())
+                .expect("build the fixture first: ./scripts/ci-build-plugins.sh");
+            Arc::new(runtime)
+        })
+        .await
+        .clone();
+    let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+    let dispatcher = Arc::new(TapDispatcher::new(Arc::clone(&runtime), registry));
+    let services =
+        RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
+            .with_plugin_runtime(runtime);
+    trovato_kernel::gather::term_taps::connect(dispatcher, services);
+}
+
+/// The calls the fixture recorded for tag `id`.
+async fn term_calls(app: &TestApp, id: Uuid) -> Vec<Value> {
+    let key = format!("plugin.{TAPS_PLUGIN}.t.{}", id.simple());
+    let (pool, forget) = (app.db.clone(), key.clone());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+            .bind(&forget)
+            .execute(&pool)
+            .await;
+    });
+    match SiteConfig::get_for_tenant(&app.db, &key, DEFAULT_TENANT_ID)
+        .await
+        .unwrap()
+    {
+        Some(Value::String(raw)) => serde_json::from_str(&raw).unwrap(),
+        Some(other) => other.as_array().cloned().unwrap_or_default(),
+        None => Vec::new(),
+    }
+    .as_array()
+    .cloned()
+    .unwrap_or_default()
+}
+
+async fn taps_of(app: &TestApp, id: Uuid) -> Vec<String> {
+    term_calls(app, id)
+        .await
+        .iter()
+        .map(|call| call["tap"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A tag item's create, edit and delete each send their category tag tap
+/// once, with today's `TermEventData` built from the item; deleting a parent
+/// announces each child it leaves as changed, as today's delete does.
+#[test]
+fn the_term_taps_fire_once_each_with_todays_payload() {
+    run_test(async {
+        let app = app();
+        connect_taps(app).await;
+        let items = app.state.items();
+        let c = category(app, 2, None).await;
+        let parent = make(app, &c, "Parent", &[]).await;
+        let tag = items
+            .create_tag(
+                NewTag {
+                    description: Some("A language".to_string()),
+                    slug: Some("rust".to_string()),
+                    weight: Some(3),
+                    ..new_tag(&c, "Rust", &[parent.id])
+                },
+                &admin(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(taps_of(app, tag.id).await, vec!["insert"]);
+        let term = &term_calls(app, tag.id).await[0]["term"];
+        assert_eq!(
+            *term,
+            json!({
+                "id": tag.id.to_string(),
+                "category": c,
+                "label": "Rust",
+                "description": "A language",
+                "slug": "rust",
+                "parent_ids": [parent.id.to_string()],
+                "weight": 3,
+                "tenant": DEFAULT_TENANT_ID.to_string(),
+            }),
+            "exactly today's keys and values"
+        );
+
+        items
+            .update_tag(
+                tag.id,
+                TagChange {
+                    label: Some("Rust lang".to_string()),
+                    parent_ids: Some(Vec::new()),
+                    ..Default::default()
+                },
+                &admin(),
+            )
+            .await
+            .unwrap()
+            .expect("the tag");
+        assert_eq!(taps_of(app, tag.id).await, vec!["insert", "update"]);
+        let term = &term_calls(app, tag.id).await[1]["term"];
+        assert_eq!(term["label"], json!("Rust lang"));
+        assert_eq!(term["parent_ids"], json!([]));
+        assert_eq!(term["slug"], json!("rust"));
+
+        let child = make(app, &c, "Child", &[tag.id]).await;
+        assert!(items.delete_tag(tag.id, &admin()).await.unwrap());
+        assert_eq!(
+            taps_of(app, tag.id).await,
+            vec!["insert", "update", "delete"]
+        );
+        assert_eq!(
+            term_calls(app, tag.id).await[2]["term"],
+            json!(tag.id.to_string())
+        );
+        assert_eq!(taps_of(app, child.id).await, vec!["insert", "update"]);
+        assert_eq!(
+            term_calls(app, child.id).await[1]["term"]["parent_ids"],
+            json!([])
+        );
+        // A refused write announces nothing.
+        let _ = items
+            .create_tag(
+                NewTag {
+                    slug: Some("child".to_string()),
+                    ..new_tag(&c, "Child", &[])
+                },
+                &admin(),
+            )
+            .await
+            .expect_err("the slug is taken");
+        assert_eq!(taps_of(app, child.id).await, vec!["insert", "update"]);
+    });
+}
+
+// =============================================================================
+// Access
+// =============================================================================
+
+/// Today's answer for `operation` on the terms of `category`: what the
+/// category routes, the admin screens and the owner routes decide.
+async fn todays_answer(
+    app: &TestApp,
+    category: &Category,
+    operation: &str,
+    user: &UserContext,
+) -> bool {
+    if operation == "view" {
+        return owned_vocabulary::may_view(&app.state, user, category).await;
+    }
+    if user.can("administer categories") {
+        return true;
+    }
+    match category.owner() {
+        None => {
+            let term_permission = match operation {
+                "create" => "create category terms",
+                "update" | "edit" => "edit category terms",
+                "delete" => "delete category terms",
+                _ => return false,
+            };
+            user.can(term_permission)
+        }
+        Some((owner_type, owner_id)) => {
+            let owners = owned_vocabulary::owners_of(app.state.plugin_runtime());
+            let Some(owner) = owners.iter().find(|o| o.decl.owner_type == owner_type) else {
+                return false;
+            };
+            matches!(
+                owned_vocabulary::check_access(&app.state, owner, owner_id, user).await,
+                OwnerAccess::Granted { .. }
+            )
+        }
+    }
+}
+
+/// A club of `test_owned_vocabulary` whose slug is its id, managed by
+/// `manager`; removed when the test ends.
+async fn club(app: &TestApp, manager: Uuid) -> String {
+    let id = format!("bg11p12club{}", suffix());
+    let (pool, owned) = (app.db.clone(), id.clone());
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM tov_manager WHERE club_id = $1",
+            "DELETE FROM tov_club WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+        }
+    });
+    sqlx::query("INSERT INTO tov_club (slug, id, name) VALUES ($1, $1, 'Club')")
+        .bind(&id)
+        .execute(&app.db)
+        .await
+        .expect("a club");
+    sqlx::query("INSERT INTO tov_manager (club_id, user_id) VALUES ($1, $2)")
+        .bind(&id)
+        .bind(manager)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    id
+}
+
+/// Every case of today's category rule gives the same answer on a tag item,
+/// for a site-wide category and an owned one, whose owner plugin is asked;
+/// and the content grants (`view any content`, `edit any content`, `{op} any
+/// {type}`) never reach a tag item.
+#[test]
+fn the_tag_rule_is_todays_category_rule() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let manager = holder(&["access content"]);
+        let club_id = club(app, manager.id).await;
+        let site_wide = category(app, 0, None).await;
+        let owned = category(app, 0, Some((CLUB, &club_id))).await;
+        let viewers = [
+            ("anonymous", visitor(&[])),
+            (
+                "anonymous with access content",
+                visitor(&["access content"]),
+            ),
+            ("signed in", holder(&["access content"])),
+            ("administer categories", holder(&["administer categories"])),
+            (
+                "the term permissions",
+                holder(&[
+                    "create category terms",
+                    "edit category terms",
+                    "delete category terms",
+                ]),
+            ),
+            ("the owner's permission", holder(&[ALL_CLUBS])),
+            ("the club's manager", manager.clone()),
+            (
+                "every content grant",
+                holder(&[
+                    "access content",
+                    "view any content",
+                    "edit any content",
+                    "delete any content",
+                    "create content",
+                    "create tag content",
+                    "edit any tag content",
+                    "delete any tag content",
+                    "bypass group access",
+                ]),
+            ),
+        ];
+        for c in [&site_wide, &owned] {
+            let category = Category::find_by_id(&app.db, c).await.unwrap().unwrap();
+            let tag = make(app, c, "Rule", &[]).await;
+            let item = items.load(tag.id).await.unwrap().expect("the tag item");
+            for (who, user) in &viewers {
+                for op in ["view", "update", "edit", "delete", "publish"] {
+                    let today = todays_answer(app, &category, op, user).await;
+                    let now = items.check_access(&item, op, user).await.unwrap();
+                    assert_eq!(now, today, "{who} {op} on a tag of {c}");
+                }
+                let today = todays_answer(app, &category, "create", user).await;
+                let made = items.create_tag(new_tag(c, "Made", &[]), user).await;
+                match made {
+                    Ok(made) => {
+                        assert!(today, "{who} created a tag of {c}");
+                        items.delete_tag(made.id, &admin()).await.unwrap();
+                    }
+                    Err(e) => {
+                        assert!(!today, "{who} was refused a tag of {c}: {e:#}");
+                        assert_eq!(e.downcast_ref::<TagRefused>(), Some(&TagRefused::Denied));
+                    }
+                }
+            }
+        }
+        // The content grants alone open nothing on an owned category.
+        let category = Category::find_by_id(&app.db, &owned)
+            .await
+            .unwrap()
+            .unwrap();
+        let tag = make(app, &owned, "Closed", &[]).await;
+        let item = items.load(tag.id).await.unwrap().unwrap();
+        let content = &viewers[7].1;
+        for op in ["view", "update", "delete"] {
+            assert!(
+                !items.check_access(&item, op, content).await.unwrap(),
+                "{op}"
+            );
+            assert!(!todays_answer(app, &category, op, content).await);
+        }
+    });
+}
+
+// =============================================================================
+// Listings and stages
+// =============================================================================
+
+async fn get(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), cookies)
+        .await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A published tag item is in no listing, feed, search, Pagefind document,
+/// sitemap, dashboard count or API list of content, for a visitor or for the
+/// administrator who made it.
+#[test]
+fn a_tag_item_is_in_no_listing() {
+    run_test(async {
+        let app = app();
+        let (name, cookies) = common::owned_login(app, "bg11p12", true).await;
+        let me = common::user_id_of(app, &name).await;
+        let writer = UserContext::administrator(me, vec!["administer site".to_string()]);
+        let c = category(app, 0, None).await;
+        let marker = format!("zq{}", suffix());
+        let tag = app
+            .state
+            .items()
+            .create_tag(
+                NewTag {
+                    description: Some(format!("{marker} description")),
+                    ..new_tag(&c, &format!("{marker} label"), &[])
+                },
+                &writer,
+            )
+            .await
+            .unwrap();
+        let id = tag.id.to_string();
+        let shown = |body: &str| body.contains(&id) || body.contains(&marker);
+
+        let (_, sitemap) = get(app, "", "/sitemap.xml").await;
+        let mut pages = vec![
+            "/".to_string(),
+            "/rss.xml".to_string(),
+            "/sitemap.xml".to_string(),
+            format!("/search?q={marker}"),
+            format!("/api/v1/search?q={marker}"),
+            "/api/v1/items?per_page=100".to_string(),
+            "/api/v1/items?type=tag&per_page=100".to_string(),
+            "/api/v1/items/tag".to_string(),
+            format!("/admin/content?q={marker}"),
+            "/admin/content?type=tag".to_string(),
+            "/admin/content".to_string(),
+            "/admin".to_string(),
+        ];
+        pages.extend(common::sitemap_chunk_paths(&sitemap));
+        for viewer in ["", cookies.as_str()] {
+            for uri in &pages {
+                let (_, body) = get(app, viewer, uri).await;
+                assert!(!shown(&body), "{uri} shows a tag item: {body}");
+            }
+        }
+        let (status, _) = get(app, &cookies, &format!("/item/{id}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a tag item has no page");
+
+        let documents = trovato_kernel::cron::indexable_documents(&app.db, app.state.items())
+            .await
+            .unwrap();
+        assert!(
+            documents.iter().all(|d| !shown(&format!("{d:?}"))),
+            "a Pagefind document of a tag item"
+        );
+        let vector: String =
+            sqlx::query_scalar("SELECT search_vector::text FROM item WHERE id = $1")
+                .bind(tag.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(
+            vector.is_empty(),
+            "a tag item has no search entry: {vector}"
+        );
+
+        // The dashboard's counts of the author's own items leave it out.
+        let (status, dashboard) = get(app, &cookies, "/admin").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!shown(&dashboard), "the dashboard lists a tag");
+        let types: Vec<String> = app
+            .state
+            .content_types()
+            .list_all()
+            .await
+            .into_iter()
+            .map(|t| t.machine_name)
+            .collect();
+        assert!(!types.contains(&"tag".to_string()), "{types:?}");
+    });
+}
+
+/// Tag items are Live only: none is made in a stage, and none is saved in one.
+#[test]
+fn a_tag_item_in_a_stage_is_refused() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let tag = make(app, &c, "Live", &[]).await;
+        let stage = common::create_test_stage(app, "bg11p12").await;
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM url_alias WHERE stage_id = $1",
+                "DELETE FROM item WHERE stage_id = $1",
+                "DELETE FROM stage_config WHERE tag_id = $1",
+                "DELETE FROM category_tag WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(stage).execute(&pool).await;
+            }
+        });
+        let change = UpdateItem {
+            title: Some("staged".to_string()),
+            status: None,
+            promote: None,
+            sticky: None,
+            fields: None,
+            log: None,
+            stage_id: None,
+            author_id: None,
+            created: None,
+        };
+        assert_eq!(
+            refusal(
+                items
+                    .update_in_stage(tag.id, change.clone(), stage, &admin())
+                    .await
+            ),
+            TagRefused::LiveOnly
+        );
+        assert_eq!(
+            refusal(
+                items
+                    .update(
+                        tag.id,
+                        UpdateItem {
+                            stage_id: Some(stage),
+                            ..change
+                        },
+                        &admin()
+                    )
+                    .await
+            ),
+            TagRefused::LiveOnly
+        );
+        let staged = items
+            .create(
+                CreateItem {
+                    item_type: tag_kind::TAG_TYPE.to_string(),
+                    title: "staged".to_string(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({})),
+                    stage_id: Some(stage),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &admin(),
+            )
+            .await;
+        assert!(staged.is_err(), "a tag item made in a stage");
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM item WHERE stage_id = $1 AND kind = 2")
+                .bind(stage)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(stored, 0);
+        assert_eq!(
+            items.tag(tag.id).await.unwrap().map(|t| t.label),
+            Some("Live".to_string())
+        );
+    });
+}
+
+/// A generic create names no category, so it makes no tag; and a tag item
+/// written by another writer of item rows (an import) without a category, or
+/// with a parent the rules refuse, is refused by the same row effects.
+#[test]
+fn every_writer_of_a_tag_row_follows_the_same_rules() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        assert_eq!(
+            refusal(
+                items
+                    .create(
+                        CreateItem {
+                            item_type: tag_kind::TAG_TYPE.to_string(),
+                            title: "no category".to_string(),
+                            author_id: Uuid::nil(),
+                            status: Some(1),
+                            promote: Some(0),
+                            sticky: Some(0),
+                            fields: Some(json!({})),
+                            stage_id: None,
+                            language: Some("en".to_string()),
+                            log: None,
+                        },
+                        &admin(),
+                    )
+                    .await
+            ),
+            TagRefused::NoCategory
+        );
+
+        // The row effects every writer calls judge the parent field of a
+        // tag row, whatever wrote it.
+        let flat = category(app, 0, None).await;
+        let root = make(app, &flat, "Root", &[]).await;
+        let other = make(app, &flat, "Other", &[]).await;
+        let mut tx = app.db.begin().await.unwrap();
+        let fields = json!({ "weight": 0, "parent": [root.id.to_string()] });
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(other.id)
+            .bind(&fields)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let old = json!({ "weight": 0 });
+        let refused = trovato_kernel::content::item_write::apply_row_effects(
+            &mut tx,
+            Some(trovato_kernel::content::item_write::ItemRow {
+                id: other.id,
+                item_type: tag_kind::TAG_TYPE,
+                fields: &old,
+            }),
+            Some(trovato_kernel::content::item_write::ItemRow {
+                id: other.id,
+                item_type: tag_kind::TAG_TYPE,
+                fields: &fields,
+            }),
+            trovato_kernel::content::item_write::WriteStage::Row,
+        )
+        .await;
+        assert_eq!(
+            field_error(refused),
+            ("parent".to_string(), tag_kind::FLAT.to_string())
+        );
+        tx.rollback().await.unwrap();
+        assert!(edges(app, other.id).await.is_empty());
+    });
+}
