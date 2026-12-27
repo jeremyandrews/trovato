@@ -112,6 +112,7 @@ LANGUAGE plpgsql AS $$
 DECLARE
     live CONSTANT UUID := '0193a5a0-0000-7000-8000-000000000001';
     holder UUID;
+    released INTEGER;
 BEGIN
     IF TG_OP IN ('INSERT', 'UPDATE') THEN
         IF NEW.item_id IS NOT NULL THEN
@@ -166,6 +167,22 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM url_alias a
                           WHERE a.item_id = OLD.item_id AND a.language = OLD.language
                             AND a.alias = OLD.alias AND a.tenant_id = OLD.tenant_id);
+        GET DIAGNOSTICS released = ROW_COUNT;
+        -- Another item's row the upgrade left at the address without its
+        -- claim (a stage's, where Live held it) takes the claim over, Live's
+        -- first, then the oldest: the address stays held.
+        IF released > 0 THEN
+            INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id)
+            SELECT a.tenant_id, '*', 'alias:' || a.language, 'v:' || a.alias, a.item_id,
+                   NULLIF(a.stage_id, live)
+            FROM url_alias a
+            WHERE a.tenant_id = OLD.tenant_id AND a.alias = OLD.alias
+              AND a.language = OLD.language AND a.item_id IS NOT NULL
+              AND a.item_id <> OLD.item_id
+            ORDER BY (a.stage_id = live) DESC, a.created, a.id
+            LIMIT 1
+            ON CONFLICT DO NOTHING;
+        END IF;
     END IF;
     RETURN NULL;
 END;
@@ -179,7 +196,8 @@ CREATE TRIGGER url_alias_claim
 
 -- The address item `p_item` has on `p_stage` (its own stage when NULL) in
 -- its language: the value a revision saved there records when the save does
--- not change it. On another stage than the item's own, the stage's row, or
+-- not change it. On another stage than the item's own, the stage's row (one a
+-- revision wrote there: another is an extra address of the stage), or
 -- nothing when the stage removed the address (a deletion record of the
 -- item's row), or the item's own; the empty string when it has none.
 CREATE OR REPLACE FUNCTION item_alias_value(p_item UUID, p_stage UUID) RETURNS VARCHAR
@@ -196,7 +214,7 @@ LANGUAGE sql STABLE AS $$
     SELECT COALESCE(
         (SELECT a.alias FROM url_alias a, i
          WHERE i.stage <> i.stage_id AND a.item_id = i.id AND a.language = i.language
-           AND a.stage_id = i.stage
+           AND a.stage_id = i.stage AND a.revision_id IS NOT NULL
          ORDER BY a.created DESC, a.id DESC LIMIT 1),
         (SELECT CASE WHEN i.stage <> i.stage_id AND EXISTS (
                          SELECT 1 FROM stage_deletion d

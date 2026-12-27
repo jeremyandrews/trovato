@@ -791,13 +791,13 @@ async fn discard_set(
             // The address the revision gave the item in the stage (BG15x): the
             // stage's row of it, and the stage's removal of Live's row.
             if !rows.is_empty() {
-                preview.aliases = stage_ids(
-                    format!(
-                        "SELECT id FROM url_alias WHERE stage_id = $1 AND item_id::text = ANY($2) \
-                         AND revision_id IS NOT NULL ORDER BY id{lock_clause}"
-                    ),
-                    vec![id.to_string()],
-                )
+                // By the item's index (`item_id`, then the stage).
+                preview.aliases = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT id FROM url_alias WHERE item_id = $2 AND stage_id = $1 \
+                     AND revision_id IS NOT NULL ORDER BY id{lock_clause}"
+                )))
+                .bind(stage_id)
+                .bind(*id)
                 .fetch_all(&mut **tx)
                 .await
                 .context("failed to find the revision's address")?;
@@ -877,6 +877,49 @@ async fn discard_set(
     }
     if preview == DiscardPreview::default() {
         return Err(not_found());
+    }
+    // An item's address in the stage is a value of its pending revision
+    // (BG15x): the stage's row of it and the stage's removal of the item's
+    // Live row go with the revision, never alone, or the revision would
+    // record an address the stage no longer gives and the publish would take
+    // the Live one away.
+    let part_of_revision = match target {
+        DiscardTarget::AliasId(_) | DiscardTarget::AliasPath(_) => sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM url_alias a \
+                 JOIN stage_item_revision p ON p.stage_id = a.stage_id AND p.item_id = a.item_id \
+                 WHERE a.id = ANY($1) AND a.stage_id = $2 AND a.revision_id IS NOT NULL)",
+        )
+        .bind(&preview.aliases)
+        .bind(stage_id)
+        .fetch_one(&mut **tx)
+        .await
+        .context("failed to read whether the alias is a revision's address")?,
+        DiscardTarget::Deletion {
+            entity_type,
+            entity_id,
+        } if entity_type == URL_ALIAS => match Uuid::parse_str(entity_id) {
+            Err(_) => false,
+            Ok(row) => sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM url_alias a \
+                 JOIN stage_item_revision p ON p.stage_id = $1 AND p.item_id = a.item_id \
+                 JOIN item_revision r ON r.id = p.revision_id \
+                 WHERE a.id = $2 AND r.alias IS NOT NULL)",
+            )
+            .bind(stage_id)
+            .bind(row)
+            .fetch_one(&mut **tx)
+            .await
+            .context("failed to read whether the deletion is a revision's address")?,
+        },
+        _ => false,
+    };
+    if part_of_revision {
+        return Err(StageRequestError::Refused(format!(
+            "'{key}' is part of an item's address in its pending revision on this stage: \
+             discard the item's revision to discard it, or save the item with the address \
+             wanted. Nothing was discarded."
+        ))
+        .into());
     }
     // Deleting a menu link hands its children to its own parent. A child
     // that is not on this stage (on Live, or another stage) would change,

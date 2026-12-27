@@ -648,9 +648,9 @@ async fn restore_revision(
     let new_revision = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         moderation_state, tenant_id, stage_id, retention_days) \
+         moderation_state, tenant_id, stage_id, retention_days, alias) \
          SELECT $1, i.id, $3, r.title, r.status, r.fields, $4, $5, r.moderation_state, \
-         i.tenant_id, $6, i.retention_days \
+         i.tenant_id, $6, i.retention_days, r.alias \
          FROM item i JOIN item_revision r ON r.id = $7 AND r.item_id = i.id WHERE i.id = $2",
     )
     .bind(new_revision)
