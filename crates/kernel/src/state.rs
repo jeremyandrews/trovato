@@ -2330,7 +2330,10 @@ impl AppState {
                 services::ai_profile::invalidate();
                 services::mail_worker::forget_senders();
                 self.clear_site_config_caches();
-                self.not_found_log().reload_settings(self.db()).await;
+                if let Err(e) = self.not_found_log().reload_settings(self.db()).await {
+                    warn!(error = %e, "failed to reload the 404 log settings after a bump");
+                    return false;
+                }
             }
             CacheKind::Themes => {
                 // A failed read keeps the map in use; retried next poll.
