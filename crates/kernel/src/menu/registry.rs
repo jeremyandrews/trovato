@@ -391,7 +391,7 @@ impl Default for MenuRegistry {
 ///
 /// Empty permission means public. A site administrator holds every permission
 /// implicitly, which is what `can` carries.
-fn viewer_may_see(menu: &MenuDefinition, viewer: &crate::tap::UserContext) -> bool {
+pub(crate) fn viewer_may_see(menu: &MenuDefinition, viewer: &crate::tap::UserContext) -> bool {
     menu.permission.is_empty() || crate::models::role::holds_here(viewer, &menu.permission)
 }
 

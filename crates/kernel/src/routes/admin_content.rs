@@ -184,7 +184,7 @@ async fn list_content(
         tracing::warn!(error = %e, "failed to read the stage's versions for the content list");
     }
     let editor = viewer.can(EDIT_ANY_CONTENT);
-    let admitted = editor || viewer.can(ADMIN_PAGES);
+    let admitted = admits_to_edit_form(&viewer);
     let deleter = viewer.can("delete any content");
     let mut shown = Vec::with_capacity(items.len());
     let mut operations: std::collections::HashMap<String, serde_json::Value> =
@@ -1142,6 +1142,13 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
                 })
                 .collect()
         })
+}
+
+/// Whether the admin edit form lets `viewer` ask to edit an item at all: the
+/// permissions [`edit_gate`] requires before it asks about the item itself.
+/// Whoever may edit an item without them edits it at `/item/{id}/edit`.
+pub(crate) fn admits_to_edit_form(viewer: &crate::tap::UserContext) -> bool {
+    viewer.can(ADMIN_PAGES) || viewer.can(EDIT_ANY_CONTENT)
 }
 
 /// Who may edit item `id`, and the item as the route shows it: the admin
