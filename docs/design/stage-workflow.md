@@ -366,7 +366,7 @@ link moves (parents before children), then discarded records, so a moved
 alias never collides with a Live alias the same publish deletes. Each step's reference is satisfied by
 Live plus the steps before it.
 
-**Guarantees, held by property tests** (`stage/plan_tests.rs`, `proptest`
+**Guarantees, held by property tests** (`stage/plan.rs`, `proptest`
 over random snapshots and resolutions; run at 10,000 cases each):
 
 1. steps run in phase order and each step's reference is on Live or put
